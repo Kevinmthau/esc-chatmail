@@ -254,7 +254,6 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let bubble = MessageBubble(
             message: row,
             messageBubbleLoader: loader,
-            htmlContentHandler: fixture.htmlContentHandler,
             fullEmailOpener: InertRowFullEmailOpener(),
             originalEmailSourceWarmer: InertRowSourceWarmer(),
             isEffectivelyOneToOneConversation: true,

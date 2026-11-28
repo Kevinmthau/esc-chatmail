@@ -15,22 +15,14 @@ import CoreData
 final class MessageBubbleInputsTests: XCTestCase {
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
-    private var htmlContentHandler: HTMLContentHandler!
 
     override func setUp() {
         super.setUp()
         stack = TestCoreDataStack()
         viewContext = stack.makeMainQueueViewContext()
-        let messagesDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MessageBubbleInputsTests-\(UUID().uuidString)", isDirectory: true)
-        htmlContentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: messagesDirectory)
-        }
     }
 
     override func tearDown() {
-        htmlContentHandler = nil
         viewContext = nil
         stack = nil
         super.tearDown()
@@ -131,7 +123,6 @@ final class MessageBubbleInputsTests: XCTestCase {
         XCTAssertEqual(labels.sorted(), [
             "dynamicTypeSize",
             "fullEmailOpener",
-            "htmlContentHandler",
             "inputs",
             "isSendingRevealDue",
             "isShowingSendRecovery",
@@ -168,7 +159,6 @@ final class MessageBubbleInputsTests: XCTestCase {
         MessageBubble(
             message: row,
             messageBubbleLoader: MockMessageBubbleLoader(senderResults: [], contentResults: []),
-            htmlContentHandler: htmlContentHandler,
             fullEmailOpener: InertBubbleFullEmailOpener(),
             originalEmailSourceWarmer: InertBubbleSourceWarmer(),
             prefetchedSenderName: prefetchedSenderName,
