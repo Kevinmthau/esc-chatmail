@@ -100,7 +100,9 @@ final class AccessibilityNameHostedTests: XCTestCase {
             elements.contains { $0.label == "Remove Ada Lovelace" }
         }
 
-        XCTAssertTrue(try XCTUnwrap(elements.first { $0.label == "Remove Ada Lovelace" }).traits.contains(.button))
+        let remove = try XCTUnwrap(elements.first { $0.label == "Remove Ada Lovelace" })
+        XCTAssertTrue(remove.traits.contains(.button), remove.description)
+        XCTAssertTrue(remove.hint.isEmpty, "No tooltip as a hint on iOS (`macHelp`): \(remove.description)")
     }
 
     /// The iPhone's quote row is its label and its X, named; the arrow before the label is not an

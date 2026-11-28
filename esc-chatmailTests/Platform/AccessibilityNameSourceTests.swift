@@ -19,10 +19,12 @@ final class AccessibilityNameSourceTests: XCTestCase {
         let send = try repositorySource("esc-chatmail/Views/Components/SendButton.swift")
         let thumbnail = try repositorySource("esc-chatmail/Views/Components/DraftAttachmentThumbnail.swift")
         let chat = try repositorySource("esc-chatmail/Views/Chat/ChatView.swift")
+        let chip = try repositorySource("esc-chatmail/Views/Compose/RecipientChip.swift")
 
         XCTAssertTrue(send.contains("        .macHelp(\"Send\")\n"))
         XCTAssertTrue(thumbnail.contains(".macHelp(\"Remove \\(attachment.filenameValue)\")"))
         XCTAssertTrue(chat.contains("                .macHelp(\"More\")\n"))
+        XCTAssertTrue(chip.contains(".macHelp(\"Remove \\(recipient.display)\")"))
         XCTAssertFalse(send.contains(".help("))
     }
 
