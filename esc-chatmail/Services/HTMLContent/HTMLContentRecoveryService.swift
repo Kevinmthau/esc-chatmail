@@ -674,7 +674,10 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     }
 
     /// Fetches large body content via the attachment API
-    /// Gmail returns body parts larger than ~25KB with attachmentId instead of inline data
+    /// Gmail serves some body parts by attachmentId instead of inline data; where it starts
+    /// is not measured here (an outside measurement put it near 3 MB, with a 300 KB body still
+    /// inline). The bytes are the sender's own and are read by the part's charset
+    /// (`TransferEncodingDecoder.fetchedBodyText`).
     private func fetchLargeBodyContent(
         attachmentId: String,
         messageId: String,
@@ -683,11 +686,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     ) async -> String? {
         do {
             let attachmentData = try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
-            let text = String(decoding: attachmentData, as: UTF8.self)
-            return TransferEncodingDecoder.decodingQuotedPrintableIfNamed(
-                text,
-                contentTransferEncoding: TransferEncodingDecoder.contentTransferEncoding(in: headers)
-            )
+            return TransferEncodingDecoder.fetchedBodyText(attachmentData, headers: headers)
         } catch {
             Log.warning("Failed to fetch large body \(attachmentId) for message \(messageId): \(error)", category: .ui)
             return nil

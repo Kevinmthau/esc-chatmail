@@ -604,6 +604,32 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
 
     // MARK: - Attachment fetch memo
 
+    /// A message with no HTML and 200 unnamed text/plain parts: the main walk takes part one
+    /// and fetches nothing more (MIMEBodyExtractor wants no second plain part), and the
+    /// embedded-HTML probe, which walked every part and fetched each one, stops at its budget.
+    /// It does not throw: a spent budget finds nothing, like a probe that found no HTML.
+    ///
+    /// Revert-check: the `probeBudget.admitsFetch` guard in `MessageProcessor.decodedTextualBody`
+    /// fails this test (200 fetches).
+    func testSalvageProbe_ofManyUnnamedTextParts_stopsAtItsFetchBudget() async throws {
+        let message = ManyUnnamedTextPartsMessage.make(id: "m-many", partCount: 200)
+        let fetched = FetchCounter()
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            fetched.record(attachmentId)
+            return Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(
+            processed?.plainTextBody,
+            "Body of \(ManyUnnamedTextPartsMessage.attachmentId(ofPart: 0, messageId: "m-many"))"
+        )
+        XCTAssertNil(processed?.htmlBody)
+        XCTAssertLessThanOrEqual(fetched.count, 1 + MessageProcessor.embeddedHTMLProbeFetchBudget)
+        XCTAssertGreaterThan(fetched.count, 1, "The probe still looks within its budget")
+    }
+
     func testAttachmentFetchMemoCancelledHitThrowsWithoutFetching() async throws {
         let memo = MessageProcessor.AttachmentFetchMemo(maxSuccessBytes: 4)
         let script = FetchScript([.success(Data([1, 2, 3, 4]))])
@@ -706,6 +732,25 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
         }
 
         XCTAssertEqual(script.recordedCallCount, 1)
+    }
+}
+
+/// Counts attachment fetches, from any thread.
+private final class FetchCounter: @unchecked Sendable {
+    /// Guards `ids`.
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    func record(_ attachmentId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        ids.append(attachmentId)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.count
     }
 }
 

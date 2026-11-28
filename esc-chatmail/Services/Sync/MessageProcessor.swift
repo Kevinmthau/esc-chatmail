@@ -11,6 +11,13 @@ class MessageProcessor: @unchecked Sendable {
     /// 12 MiB while still covering normal large Gmail body parts.
     private static let attachmentFetchMemoMaxSuccessBytes = 2 * 1024 * 1024
 
+    /// How many parts the embedded-HTML salvage probe may fetch for one message, beyond what
+    /// the main walk already fetched (`ProbeFetchBudget`). A message with no HTML and many
+    /// unnamed text parts made one `attachments.get` per part, serially, which could hold a
+    /// sync batch or a background refresh for minutes (architecture review 2026-11,
+    /// gap-message-shape-extremes#6). Unmeasured; the review's number.
+    static let embeddedHTMLProbeFetchBudget = 8
+
     private let emailTextProcessor = EmailTextProcessor.self
     private let emailNormalizer = EmailNormalizer.self
     private let previewClassifier = EmailPreviewClassifier()
@@ -478,11 +485,19 @@ class MessageProcessor: @unchecked Sendable {
         // The cleaning will be done only when creating snippets
 
         if extracted.html == nil {
+            let probeBudget = ProbeFetchBudget(fetches: Self.embeddedHTMLProbeFetchBudget)
             extracted.html = try await extractEmbeddedHTMLFromTextualBodies(
                 from: part,
                 messageId: messageId,
-                fetchMemo: fetchMemo
+                fetchMemo: fetchMemo,
+                probeBudget: probeBudget
             )
+            if probeBudget.isSpent {
+                Log.info(
+                    "Embedded-HTML probe stopped at its fetch budget (\(Self.embeddedHTMLProbeFetchBudget)) for message \(Log.hashIdentifier(messageId))",
+                    category: .sync
+                )
+            }
         }
 
         return (extracted.html, normalizedPlainTextBody(extracted.plainText))
@@ -522,15 +537,24 @@ class MessageProcessor: @unchecked Sendable {
     /// the time this runs, so a failed probe fetch must NOT fail the message —
     /// non-account-scoped errors are swallowed and the probe simply yields
     /// nothing. Only account-scoped API failures and task cancellation
-    /// propagate.
+    /// propagate. Once its fetch budget is spent it stops walking, which is the
+    /// same deterministic, non-throwing outcome as finding nothing: the main
+    /// walk already gave the message its body.
     private func extractEmbeddedHTMLFromTextualBodies(
         from part: MessagePart,
         messageId: String,
-        fetchMemo: AttachmentFetchMemo
+        fetchMemo: AttachmentFetchMemo,
+        probeBudget: ProbeFetchBudget
     ) async throws -> String? {
+        guard !probeBudget.isSpent else { return nil }
         var decodedText: String?
         do {
-            decodedText = try await decodedTextualBody(from: part, messageId: messageId, fetchMemo: fetchMemo)
+            decodedText = try await decodedTextualBody(
+                from: part,
+                messageId: messageId,
+                fetchMemo: fetchMemo,
+                probeBudget: probeBudget
+            )
         } catch {
             if let apiError = error as? APIError, apiError.isAccountScopedSyncAbort {
                 throw apiError
@@ -554,7 +578,8 @@ class MessageProcessor: @unchecked Sendable {
                 if let html = try await extractEmbeddedHTMLFromTextualBodies(
                     from: subpart,
                     messageId: messageId,
-                    fetchMemo: fetchMemo
+                    fetchMemo: fetchMemo,
+                    probeBudget: probeBudget
                 ) {
                     return html
                 }
@@ -567,7 +592,8 @@ class MessageProcessor: @unchecked Sendable {
     private func decodedTextualBody(
         from part: MessagePart,
         messageId: String,
-        fetchMemo: AttachmentFetchMemo
+        fetchMemo: AttachmentFetchMemo,
+        probeBudget: ProbeFetchBudget
     ) async throws -> String? {
         if let data = part.body?.data {
             return decodeBody(data, headers: part.headers)
@@ -577,6 +603,8 @@ class MessageProcessor: @unchecked Sendable {
         // archives) are never message bodies — downloading them just to probe
         // for embedded HTML wastes bandwidth and adds needless failure modes.
         if let attachmentId = part.body?.attachmentId, !MIMEBodyExtractor.isAttachmentContentPart(part) {
+            // A part the memo holds costs nothing; any other spends one fetch of the budget.
+            guard probeBudget.admitsFetch(of: attachmentId, memo: fetchMemo) else { return nil }
             return try await fetchLargeBodyContent(
                 attachmentId: attachmentId,
                 messageId: messageId,
@@ -586,6 +614,42 @@ class MessageProcessor: @unchecked Sendable {
         }
 
         return nil
+    }
+
+    /// The embedded-HTML probe's fetches for one `processGmailMessage` call,
+    /// beside its `AttachmentFetchMemo` and as short-lived: a part the memo
+    /// already holds costs nothing, any other spends one, and a fetch asked for
+    /// once none is left is refused and marks the budget spent, which ends the
+    /// probe. Per call, never shared, so `MessageProcessor`'s immutable state
+    /// is unchanged. `@unchecked Sendable`: `remaining` and `spent` are read
+    /// and written only under `lock`.
+    final class ProbeFetchBudget: @unchecked Sendable {
+        /// Guards `remaining` and `spent`.
+        private let lock = NSLock()
+        private var remaining: Int
+        private var spent = false
+
+        init(fetches: Int) {
+            remaining = max(0, fetches)
+        }
+
+        var isSpent: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return spent
+        }
+
+        func admitsFetch(of attachmentId: String, memo: AttachmentFetchMemo) -> Bool {
+            if memo.holdsOutcome(for: attachmentId) { return true }
+            lock.lock()
+            defer { lock.unlock() }
+            guard remaining > 0 else {
+                spent = true
+                return false
+            }
+            remaining -= 1
+            return true
+        }
     }
 
     /// Per-`processGmailMessage` memo of attachment fetches, keyed by
@@ -649,6 +713,11 @@ class MessageProcessor: @unchecked Sendable {
             }
         }
 
+        /// Whether a fetch of `attachmentId` would be answered from the memo.
+        func holdsOutcome(for attachmentId: String) -> Bool {
+            memoizedOutcome(for: attachmentId) != nil
+        }
+
         private func memoizedOutcome(for attachmentId: String) -> Result<Data, any Error>? {
             lock.lock()
             defer { lock.unlock() }
@@ -680,7 +749,10 @@ class MessageProcessor: @unchecked Sendable {
     }
 
     /// Fetches large body content via the attachment API.
-    /// Gmail returns body parts larger than ~25KB with attachmentId instead of inline data.
+    /// Gmail serves some body parts by attachmentId instead of inline data; where it starts
+    /// is not measured here (an outside measurement put it near 3 MB, with a 300 KB body still
+    /// inline). The bytes are the sender's own and are read by the part's charset
+    /// (`TransferEncodingDecoder.fetchedBodyText`).
     ///
     /// Error contract: deterministic per-part failures return nil — a 404
     /// (attachment gone server-side) or an undecodable response
@@ -702,11 +774,7 @@ class MessageProcessor: @unchecked Sendable {
             let attachmentData = try await fetchMemo.data(for: attachmentId) {
                 try await self.fetchAttachmentData(messageId, attachmentId)
             }
-            let text = String(decoding: attachmentData, as: UTF8.self)
-            return TransferEncodingDecoder.decodingQuotedPrintableIfNamed(
-                text,
-                contentTransferEncoding: TransferEncodingDecoder.contentTransferEncoding(in: headers)
-            )
+            return TransferEncodingDecoder.fetchedBodyText(attachmentData, headers: headers)
         } catch let error as APIError {
             switch error {
             case .notFound:

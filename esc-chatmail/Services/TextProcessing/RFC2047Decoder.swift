@@ -169,7 +169,10 @@ enum RFC2047Decoder {
         return String(data: bytes, encoding: .isoLatin1) ?? ""
     }
 
-    private static func stringEncoding(forCharset charset: String) -> String.Encoding? {
+    /// The encoding of a lowercased charset label, or nil where neither the common names nor
+    /// CoreFoundation's IANA table knows it. `BodyCharsetDecoder` reads a fetched body part's
+    /// label through it too.
+    static func stringEncoding(forCharset charset: String) -> String.Encoding? {
         // Common cases first so the CF round-trip is rarely needed.
         switch charset {
         case "utf-8", "utf8": return .utf8

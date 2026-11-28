@@ -75,6 +75,15 @@ enum TransferEncodingDecoder {
         )
     }
 
+    /// The text of a part fetched by attachmentId: the sender's own bytes, quoted-printable
+    /// decoded on the bytes where the header names it, then read by the part's charset
+    /// (`BodyCharsetDecoder`). Read as UTF-8 before, a windows-1252 or Shift_JIS body lost every
+    /// non-ASCII character to U+FFFD (gap-mime-decoding-i18n#1).
+    static func fetchedBodyText(_ bytes: Data, headers: [MessageHeader]?) -> String {
+        let decoded = decodingQuotedPrintableIfNamed(bytes, contentTransferEncoding: contentTransferEncoding(in: headers))
+        return BodyCharsetDecoder.decode(decoded, charsetLabel: charset(in: headers))
+    }
+
     /// `text` with quoted-printable decoded where `contentTransferEncoding` names it and the
     /// text does not prove it was decoded already.
     static func decodingQuotedPrintableIfNamed(_ text: String, contentTransferEncoding: String?) -> String {
