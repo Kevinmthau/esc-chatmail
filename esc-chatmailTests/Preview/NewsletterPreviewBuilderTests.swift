@@ -988,6 +988,38 @@ final class EmailContentSectionTests: XCTestCase {
         )
     }
 
+    /// The load key holds what the pipeline's request reads off the row as the request reads it:
+    /// the header's sender address (the row's load components carry the effective sender's) and
+    /// the newsletter and forwarded flags.
+    ///
+    /// Revert-check: dropping `senderEmail` or `isNewsletter` from `EmailContentSection.makeLoadKey`
+    /// fails this (each run alone).
+    /// HONEST SCOPE: `isForwardedEmail` is read off the subject, which the key holds as well, so no
+    /// row changes it alone; only that the key carries the row's value is pinned. The row is the
+    /// user's own here, so its cleanup mode stays `.none` whatever `isNewsletter` says and the
+    /// newsletter flag is the only thing that changes.
+    func testLoadKey_holdsWhatThePipelinesRequestReads() {
+        let message = MessageBuilder()
+            .withId("message-id")
+            .withSubject("Fwd: Subject")
+            .withSender(email: "sender@example.com", name: "Sender")
+            .build(in: context)
+        message.isFromMe = true
+        let base = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertTrue(base.isForwardedEmail)
+
+        message.senderEmail = "other@example.com"
+        let otherSender = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertEqual(otherSender.senderEmail, "other@example.com")
+        XCTAssertNotEqual(base, otherSender)
+
+        message.senderEmail = "sender@example.com"
+        message.isNewsletter = !message.isNewsletter
+        let otherNewsletter = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertEqual(otherNewsletter.cleanupMode, base.cleanupMode, "Precondition: only the flag changes")
+        XCTAssertNotEqual(base, otherNewsletter)
+    }
+
     /// The card's keys read no file and hash nothing in its body, and the revision reaches it from
     /// the bubble's view model through `MessageContentView`.
     ///

@@ -2,8 +2,9 @@ import SwiftUI
 import CoreData
 
 /// The identity of a card's preview load (`EmailContentSection`): the row's own load inputs
-/// (`ChatMessageRowModel.loadSignatureComponents`, worked out when the row was mapped), what
-/// else the preview pipeline reads off the row, the appearance, and the bubble's revision of the
+/// (`ChatMessageRowModel.loadSignatureComponents`, worked out when the row was mapped), the rest
+/// of what the preview pipeline's request reads off the row (`loadHTML`), as that request reads it,
+/// the appearance, and the bubble's revision of the
 /// message's HTML source on disk (`MessageBubbleViewModel.sourceRevision`). Built from values
 /// the row and the bubble already hold, so the card's body reads no file and hashes nothing
 /// (architecture review 2026-11, `web-content-rendering#4` step 3, `chat-transcript-ui#4`): the
@@ -15,6 +16,11 @@ struct EmailContentSectionLoadKey: Equatable {
     let messageId: String
     let loadSignatureComponents: MessageBubbleLoadSignatureComponents
     let subject: String?
+    /// The header's address, which the request sends: the components carry the effective
+    /// sender's (`ChatMessageRowModelMapper`), which can be another one.
+    let senderEmail: String?
+    let isNewsletter: Bool
+    let isForwardedEmail: Bool
     let isDarkMode: Bool
     let cleanupMode: HTMLContentCleanupMode
     /// Gates the reservation card in the pipeline request, so a row whose .ics metadata lands
@@ -88,6 +94,9 @@ struct EmailContentSection: View {
             messageId: message.id,
             loadSignatureComponents: message.loadSignatureComponents,
             subject: message.subject,
+            senderEmail: message.senderEmail,
+            isNewsletter: message.isNewsletter,
+            isForwardedEmail: message.isForwardedEmail,
             isDarkMode: isDarkMode,
             cleanupMode: message.htmlDisplayCleanupMode,
             isLikelyCalendarInvite: message.isLikelyCalendarInvite,
