@@ -6,10 +6,11 @@ import SwiftUI
 /// timed.
 ///
 /// It posts through `post`, in the app `AccessibilityNotification.Announcement` of the text as a
-/// queued announcement (`queued(_:)`), which VoiceOver speaks after whatever it is saying and
-/// which does nothing while VoiceOver is off, on iOS and the Mac alike: two layouts close
-/// together are both spoken, the second after the first. Tests record instead. Nothing here
-/// reads a body file or logs a text.
+/// queued announcement (`queued(_:)`), which UIKit documents as spoken after VoiceOver's current
+/// speech instead of interrupting it (`UIAccessibilityPriorityLow`), so two layouts close
+/// together are both spoken, the second after the first. That has not been heard, and what the
+/// Mac does with the priority is not measured. Nothing is spoken while VoiceOver is off. Tests
+/// record instead. Nothing here reads a body file or logs a text.
 @MainActor
 final class ChatAnnouncer {
     private let post: @MainActor (String) -> Void

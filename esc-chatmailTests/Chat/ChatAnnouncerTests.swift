@@ -8,7 +8,8 @@ import XCTest
 /// which here records.
 ///
 /// HONEST SCOPE: that VoiceOver queues a `.low`-priority announcement behind its current speech,
-/// rather than dropping it, is Apple's documented behavior; nothing was heard here.
+/// rather than dropping it, is UIKit's documented behavior (`UIAccessibilityPriorityLow`);
+/// nothing was heard here, and what the Mac does with the priority is not measured.
 @MainActor
 final class ChatAnnouncerTests: XCTestCase {
     private var stack: TestCoreDataStack!
@@ -63,11 +64,12 @@ final class ChatAnnouncerTests: XCTestCase {
 
         announcer.announceSendOutcomes(old: [first: .sending, second: .sending], new: [first: .sendFailed, second: .notSent])
 
-        XCTAssertEqual(spoken, ["Your message was not sent. Your message failed to send"])
+        XCTAssertEqual(spoken, ["1 message was not sent. 1 message failed to send"])
     }
 
-    /// The app's post queues: the announcement waits behind VoiceOver's current speech instead
-    /// of interrupting it, so a second layout's arrivals are spoken after the first's.
+    /// The app's post is a low-priority announcement, which UIKit documents
+    /// (`UIAccessibilityPriorityLow`) as waiting behind VoiceOver's current speech instead of
+    /// interrupting it, so a second layout's arrivals are spoken after the first's.
     ///
     /// Revert-check: `.default` in place of `.low` in `ChatAnnouncer.queued` (which interrupts
     /// VoiceOver's current speech) fails this.

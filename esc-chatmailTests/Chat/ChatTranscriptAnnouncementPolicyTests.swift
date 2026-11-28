@@ -29,10 +29,12 @@ final class ChatTranscriptAnnouncementPolicyTests: XCTestCase {
     // MARK: - Send outcomes
 
     /// Replies leaving `.sending` for failed or uncertain states are announced in one text, so
-    /// that none cuts another off; two of one kind are counted.
+    /// that none cuts another off; where they had several outcomes each is counted, and two of
+    /// one kind are counted.
     ///
-    /// Revert-check: returning nothing for `.deliveryUnknown` in `sendOutcomeText` fails the
-    /// first assertion; `"Your message was not sent"` for any count fails the second.
+    /// Revert-check: returning nothing for `.deliveryUnknown` in `countedSendOutcomeText` fails
+    /// the first assertion; `"Your message was not sent"` for any count in
+    /// `yourSendOutcomeText` fails the second.
     func testSendOutcome_failedReplies_areOneAnnouncement() {
         let a = Self.reply("a")
         let b = Self.reply("b")
@@ -44,7 +46,7 @@ final class ChatTranscriptAnnouncementPolicyTests: XCTestCase {
                 old: [a: .sending, b: .sending, c: .sending],
                 new: [a: .notSent, b: .deliveryUnknown, c: .sendFailed]
             ),
-            "Your message was not sent. Delivery of your message is unknown. Your message failed to send"
+            "1 message was not sent. Delivery of 1 message is unknown. 1 message failed to send"
         )
         XCTAssertEqual(
             ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement(
@@ -52,6 +54,45 @@ final class ChatTranscriptAnnouncementPolicyTests: XCTestCase {
                 new: [a: .notSent, d: .notSent]
             ),
             "2 of your messages were not sent"
+        )
+    }
+
+    /// "Your message" is said only where the replies had one outcome; mixed outcomes are each
+    /// counted, so two replies are never heard as one reply with two outcomes.
+    ///
+    /// Revert-check: `if true` in place of `if counts.count == 1` in
+    /// `ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement` fails the mixed assertions
+    /// (it said "Your message was not sent" alone); `"\(messages) were not sent"` for any count in
+    /// `countedSendOutcomeText` fails the first.
+    func testSendOutcome_mixedOutcomes_countEachKind_andOneReplyIsYourMessage() {
+        let a = Self.reply("a")
+        let b = Self.reply("b")
+        let c = Self.reply("c")
+
+        XCTAssertEqual(
+            ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement(
+                old: [a: .sending, b: .sending],
+                new: [a: .notSent, b: .deliveryUnknown]
+            ),
+            "1 message was not sent. Delivery of 1 message is unknown"
+        )
+        XCTAssertEqual(
+            ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement(
+                old: [a: .sending, b: .sending, c: .sending],
+                new: [a: .notSent, b: .notSent, c: .sendFailed]
+            ),
+            "2 messages were not sent. 1 message failed to send"
+        )
+        XCTAssertEqual(
+            ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement(old: [a: .sending], new: [a: .sendFailed]),
+            "Your message failed to send"
+        )
+        XCTAssertEqual(
+            ChatTranscriptAnnouncementPolicy.sendOutcomeAnnouncement(
+                old: [a: .sending, b: .sending],
+                new: [a: .deliveryUnknown, b: .deliveryUnknown]
+            ),
+            "Delivery of 2 of your messages is unknown"
         )
     }
 

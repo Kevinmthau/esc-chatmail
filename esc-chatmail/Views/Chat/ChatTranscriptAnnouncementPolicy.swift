@@ -16,7 +16,9 @@ enum ChatTranscriptAnnouncementPolicy {
     /// arrival, or nil for none: every one of them, in one announcement, since each is now read in
     /// Gmail and the user would otherwise not learn of it. The user's own rows are left out (their
     /// echo is never unread, so the chat does not mark it, and an optimistic send is not an
-    /// arrival).
+    /// arrival). Nothing coalesces announcements across layouts, so a catch-up sync that saves in
+    /// many batches queues one announcement for each layout that marks mail read: the deliberate
+    /// trade for never leaving an arrival unannounced.
     static func arrivalAnnouncement(rows: [ChatMessageRowModel]) -> String? {
         let arrivals = rows.filter { !$0.isFromMe }
         guard !arrivals.isEmpty else { return nil }
@@ -56,19 +58,30 @@ enum ChatTranscriptAnnouncementPolicy {
     /// once would cut each other off. Nothing for a row that arrived already failed (a window
     /// load, a chat opened on a failed reply), and nothing for `.sending` ending with no status
     /// (the send was accepted and its echo replaced it).
+    ///
+    /// Where the replies had one outcome it is said of "your message" ("2 of your messages were
+    /// not sent"); where they had several, each outcome is counted ("1 message was not sent.
+    /// Delivery of 1 message is unknown"), because "Your message was not sent. Delivery of your
+    /// message is unknown" was heard as one reply with two outcomes.
     static func sendOutcomeAnnouncement(
         old: [ChatMessageDisplayIdentity: MessageSendStatusPresentation],
         new: [ChatMessageDisplayIdentity: MessageSendStatusPresentation]
     ) -> String? {
         let outcomes = new.filter { old[$0.key] == .sending }.map(\.value)
-        let texts = [MessageSendStatusPresentation.notSent, .deliveryUnknown, .sendFailed].compactMap { status -> String? in
+        let counts = [MessageSendStatusPresentation.notSent, .deliveryUnknown, .sendFailed].compactMap {
+            status -> (status: MessageSendStatusPresentation, count: Int)? in
             let count = outcomes.filter { $0 == status }.count
-            return count == 0 ? nil : sendOutcomeText(status, count: count)
+            return count == 0 ? nil : (status, count)
         }
-        return texts.isEmpty ? nil : texts.joined(separator: ". ")
+        guard let only = counts.first else { return nil }
+        if counts.count == 1 {
+            return yourSendOutcomeText(only.status, count: only.count)
+        }
+        return counts.compactMap { countedSendOutcomeText($0.status, count: $0.count) }.joined(separator: ". ")
     }
 
-    private static func sendOutcomeText(_ status: MessageSendStatusPresentation, count: Int) -> String? {
+    /// One outcome of all the replies, said of "your message".
+    private static func yourSendOutcomeText(_ status: MessageSendStatusPresentation, count: Int) -> String? {
         switch status {
         case .notSent:
             return count == 1 ? "Your message was not sent" : "\(count) of your messages were not sent"
@@ -76,6 +89,21 @@ enum ChatTranscriptAnnouncementPolicy {
             return count == 1 ? "Delivery of your message is unknown" : "Delivery of \(count) of your messages is unknown"
         case .sendFailed:
             return count == 1 ? "Your message failed to send" : "\(count) of your messages failed to send"
+        case .none, .sending:
+            return nil
+        }
+    }
+
+    /// One of several outcomes, counted.
+    private static func countedSendOutcomeText(_ status: MessageSendStatusPresentation, count: Int) -> String? {
+        let messages = count == 1 ? "1 message" : "\(count) messages"
+        switch status {
+        case .notSent:
+            return count == 1 ? "\(messages) was not sent" : "\(messages) were not sent"
+        case .deliveryUnknown:
+            return "Delivery of \(messages) is unknown"
+        case .sendFailed:
+            return "\(messages) failed to send"
         case .none, .sending:
             return nil
         }
