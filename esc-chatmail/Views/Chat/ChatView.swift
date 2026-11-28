@@ -157,6 +157,8 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("More")
+                .macHelp("More")
                 .disabled(!allowsNavigationExit)
             }
         }
