@@ -54,4 +54,34 @@ final class ConversationRowAccessibilityPolicyTests: XCTestCase {
             "A selection left over from an earlier Select is not this row's state"
         )
     }
+
+    /// The row's own actions are its swipes' commands, in their order on screen, named as the
+    /// swipes name them, and none where the row offers no swipes.
+    ///
+    /// Revert-checks, each run: deleting the `guard offersSwipes` in
+    /// `ConversationRowAccessibilityPolicy.rowActions` fails the last assertion; dropping its
+    /// `.reversed()` fails the first.
+    func testRowActions_areTheSwipesCommandsInScreenOrder_andNoneWithoutSwipes() {
+        XCTAssertEqual(
+            ConversationRowAccessibilityPolicy.rowActions(offersSwipes: true, isUnread: true),
+            [.readState(isUnread: true), .reportSpam, .archive]
+        )
+        XCTAssertEqual(
+            ConversationRowAccessibilityPolicy.rowActions(offersSwipes: true, isUnread: true).map(\.name),
+            ["Read", "Report Spam", "Archive"]
+        )
+        XCTAssertEqual(
+            ConversationRowAccessibilityPolicy.rowActions(offersSwipes: true, isUnread: false).map(\.name),
+            ["Unread", "Report Spam", "Archive"]
+        )
+        XCTAssertEqual(
+            ConversationRowAccessibilityPolicy.RowAction.archive.name,
+            ConversationRowSwipePolicy.TrailingAction.archive.title
+        )
+        XCTAssertEqual(
+            ConversationRowAccessibilityPolicy.RowAction.reportSpam.name,
+            ConversationRowSwipePolicy.TrailingAction.reportSpam.title
+        )
+        XCTAssertEqual(ConversationRowAccessibilityPolicy.rowActions(offersSwipes: false, isUnread: true), [])
+    }
 }
