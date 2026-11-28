@@ -193,9 +193,9 @@ extension ConversationListViewModel {
     /// First every changed row, materialized without its participants, which is
     /// enough for `ConversationListStore.admittance`: archived, sort key, and whether
     /// the window holds it. Then the participant prefetch for the admitted rows alone,
-    /// which the snapshot build needs. A row the window holds that the change takes
-    /// out goes to the store from the first read, which removes it without reading
-    /// anything more. Until 2026-11-28 every changed row was fetched with its
+    /// which the snapshot build needs. The other rows go to the store from the first
+    /// read, which removes a window row the change takes out and passes over one
+    /// outside the window, without reading anything more of either. Until 2026-11-28 every changed row was fetched with its
     /// participants and persons and snapshotted before the trim dropped the ones past
     /// the window: up to a page of 500 rows per save of a catch-up sync
     /// (architecture review 2026-11, conversation-list-ui#5).
@@ -226,10 +226,15 @@ extension ConversationListViewModel {
             switch listStore.admittance(of: row, isSourceConversation: isSourceConversation(_:)) {
             case .admitted:
                 admittedIDs.insert(row.objectID)
-            case .leaves:
+            case .leaves, .outside:
+                // The store removes a row that leaves, and passes over one outside,
+                // reading nothing more of either. An outside row still goes, so that a
+                // save of rows all past the window still runs the apply's trim and
+                // backfill: answered as nothing, the apply returned at once, and a
+                // backfill owed by a failed fetch (a blank window after a failed first or
+                // query-change fetch, which admits no row) was not asked again through a
+                // long sync's page saves (PR 537's review).
                 toApply.append(row)
-            case .outside:
-                continue
             }
         }
         guard !admittedIDs.isEmpty else { return toApply }

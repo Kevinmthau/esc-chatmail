@@ -27,9 +27,11 @@ struct ConversationListStore {
         /// The window holds every row that matches its query, so any change is admitted.
         case complete
         /// Rows may exist in the store past the window. Every matching row that sorts
-        /// at or before `after` is in the window; nil when the window holds no prefix
-        /// at all (emptied by an invalidate-all, or a first fetch that failed), where
-        /// nothing is admitted until a fetch says what the prefix is.
+        /// at or before `after` is in the window. The key need not be a window row's:
+        /// after a removal, or a row that left, it stays the old last row's. Nil when the
+        /// window holds no prefix at all (emptied by an invalidate-all, by a first fetch
+        /// that failed, or by a failed fetch after the query changed, which clears the
+        /// window), where nothing is admitted until a fetch says what the prefix is.
         case open(after: ConversationListItem.SortKey?)
     }
 
