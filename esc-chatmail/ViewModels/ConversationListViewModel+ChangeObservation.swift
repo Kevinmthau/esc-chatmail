@@ -195,10 +195,10 @@ extension ConversationListViewModel {
     /// the window holds it. Then the participant prefetch for the admitted rows alone,
     /// which the snapshot build needs. The other rows go to the store from the first
     /// read, which removes a window row the change takes out and passes over one
-    /// outside the window, without reading anything more of either. Until 2026-11-28 every changed row was fetched with its
-    /// participants and persons and snapshotted before the trim dropped the ones past
-    /// the window: up to a page of 500 rows per save of a catch-up sync
-    /// (architecture review 2026-11, conversation-list-ui#5).
+    /// outside the window, without reading anything more of either. Until 2026-11-28
+    /// every changed row was fetched with its participants and persons and snapshotted
+    /// before the trim dropped the ones past the window: up to a page of 500 rows per
+    /// save of a catch-up sync (architecture review 2026-11, conversation-list-ui#5).
     ///
     /// Both reads include pending changes, so an unsaved edit this context holds (an
     /// optimistic send's new `lastMessageDate`) still decides a row's place. Rows a
