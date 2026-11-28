@@ -212,9 +212,12 @@ final class ScaleHubFaultTests: XCTestCase {
 
     /// The run's rollup of the largest chat as a sync run makes it, inside
     /// `ConversationRollupMutationSerializer.performThrowingSyncMutation`, on a
-    /// chat whose every message carries a local change (`localModifiedAt`, set
-    /// by every mark-read and every archive or spam of the chat, and never
-    /// cleared). The serializer first restores newer local read state
+    /// chat whose every message carries a local change: an archive of the chat
+    /// whose action has not completed yet (`localModifiedAt`, set by every
+    /// mark-read and every archive or spam of the chat, and kept until the
+    /// action that set it completes, in
+    /// `PendingActionProcessor.clearLocalModifications`, and for good behind a
+    /// failed action). The serializer first restores newer local read state
     /// (`preserveNewerLocalReadState`), and that must read the chat's local
     /// changes as values, not load the messages into the sync context.
     ///
@@ -294,13 +297,20 @@ final class ScaleHubFaultTests: XCTestCase {
     /// `boundedCounts` branch). Walk every conversation and the drain
     /// registers 20,010 objects, 20,000 of them loaded messages; bounded, 26
     /// (iOS 27.0 simulator, 2026-11-28).
+    ///
+    /// HONEST SCOPE: this is the drain alone. The re-home that registers the
+    /// source (`performExistingMessageUpdate`) is not run here, and it counts
+    /// the source's messages to see whether it is left empty, which registers
+    /// every one of them as a fault before the drain (read from the code, not
+    /// measured).
     @MainActor
     func testRollingUpAReHomedSourceInline_largestChat_readsABoundedNumberOfRows() async throws {
         let conversationID = try largestChatWithAStaleSnippet()
         let context = makeContextUnderTest()
+        let coreDataStack = self.coreDataStack!
 
         let snippet = await context.perform {
-            let buffer = MessagePersisterReroutedSourceRollupBuffer(observing: context)
+            let buffer = MessagePersisterReroutedSourceRollupBuffer(observing: context, coreDataStack: coreDataStack)
             buffer.register(conversationID)
             buffer.drainAndApply(in: context)
             buffer.stopObserving()
@@ -346,10 +356,13 @@ final class ScaleHubFaultTests: XCTestCase {
     ///
     /// KNOWN GAP, which the wrapper names: the consumption deletes the
     /// optimistic row, and processing that deletion registers every message of
-    /// the chat as a fault (the inverse of `Message.conversation`), before any
-    /// rollup. Measured with a throwaway probe: 1 object registered before the
-    /// delete, 20,002 after `processPendingChanges()`. Faults hold no row, so
-    /// the bodies are not read, but the count is the chat's size.
+    /// the chat as a fault (inverse maintenance of `Conversation.messages`,
+    /// which `inverse-tomany-hub-fault-tax` lists among a deletion's costs),
+    /// before any rollup. Measured with a throwaway probe: 1 object registered
+    /// before the delete, 20,002 after `processPendingChanges()`. Faults hold
+    /// no row, so the bodies are not read, but the count is the chat's size.
+    /// Measured on the iOS 27.0 simulator only; the item's other wrappers held
+    /// on CI's iOS 26 runtime, and this one's first CI run is that check.
     @MainActor
     func testConsumingAnEcho_optimisticRowInTheLargestChat_loadsNoneOfItsOtherMessages() async throws {
         let conversationID = try largestChatWithAStaleSnippet()
@@ -382,7 +395,7 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTAssertNotNil(snippet)
         XCTAssertNotEqual(snippet, Self.staleSnippet, "The chat was not rolled up")
         XCTAssertLessThan(loadedMessages, Self.registeredObjectBound)
-        XCTExpectFailure("data-model#4: deleting the optimistic row registers the chat's 20,000 messages as faults (20,011 objects)") {
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: deleting the optimistic row registers the chat's 20,000 messages as faults (20,011 objects)") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
     }

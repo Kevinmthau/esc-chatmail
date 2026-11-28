@@ -16,8 +16,10 @@ final class MessagePersisterReroutedSourceRollupBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var conversationIDs = Set<NSManagedObjectID>()
     private var willSaveObserver: (any NSObjectProtocol)?
+    private let rollupUpdater: ConversationRollupUpdater
 
-    init(observing context: NSManagedObjectContext) {
+    init(observing context: NSManagedObjectContext, coreDataStack: CoreDataStack = .shared) {
+        rollupUpdater = ConversationRollupUpdater(coreDataStack: coreDataStack)
         willSaveObserver = NotificationCenter.default.addObserver(
             forName: NSManagedObjectContext.willSaveObjectsNotification,
             object: context,
@@ -44,7 +46,7 @@ final class MessagePersisterReroutedSourceRollupBuffer: @unchecked Sendable {
     func drainAndApply(in context: NSManagedObjectContext) {
         let pendingConversationIDs = takeConversationIDs()
         guard !pendingConversationIDs.isEmpty else { return }
-        ConversationRollupUpdater().applyRollupSnapshots(
+        rollupUpdater.applyRollupSnapshots(
             toConversationsWithIDs: pendingConversationIDs,
             in: context
         )
@@ -265,7 +267,8 @@ actor MessagePersister {
         }
 
         let reroutedSourceRollupBuffer = MessagePersisterReroutedSourceRollupBuffer(
-            observing: context
+            observing: context,
+            coreDataStack: coreDataStack
         )
         defer { reroutedSourceRollupBuffer.stopObserving() }
 

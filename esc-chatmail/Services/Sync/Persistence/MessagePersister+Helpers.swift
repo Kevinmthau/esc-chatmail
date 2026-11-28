@@ -414,7 +414,8 @@ extension MessagePersister {
                 rolledUpConversations.append(conversation)
             }
         }
-        ConversationRollupUpdater().applyRollupSnapshots(to: rolledUpConversations, in: context)
+        ConversationRollupUpdater(coreDataStack: coreDataStack)
+            .applyRollupSnapshots(to: rolledUpConversations, in: context)
 
         for recordObjectID in resolution.recordObjectIDs {
             guard let record = try? context.existingObject(

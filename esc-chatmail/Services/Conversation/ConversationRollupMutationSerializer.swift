@@ -226,7 +226,9 @@ actor ConversationRollupMutationSerializer {
     /// as full rows, bodies included, and resolved each in the sync context
     /// with `existingObject(with:)`, which registered and loaded every one.
     /// `localModifiedAt` is set by every mark-read, archive and Report Spam and
-    /// is never cleared, so a large chat the user had opened or archived was
+    /// kept until the action that set it completes
+    /// (`PendingActionProcessor.clearLocalModifications`), and for good behind
+    /// a failed action, so a large chat whose archive had not completed yet was
     /// pulled into every sync context that touched it (architecture review
     /// 2026-11, data-model#4). `ScaleHubFaultTests` measures it.
     private nonisolated static func preserveNewerLocalReadState(
