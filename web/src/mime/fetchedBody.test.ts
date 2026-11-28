@@ -38,8 +38,8 @@ function fetchedPart(headers: GmailHeader[]): GmailPart {
 }
 
 describe('decodeBodyCharset', () => {
-  // Revert-check: reading the bytes as UTF-8 in `fetchedBodyText` (dropping
-  // `decodeBodyCharset`) fails this test.
+  // Revert-check: removing the label's step (`strictDecode(bytes, label)`
+  // after strict UTF-8) from `decodeBodyCharset` fails this test.
   it('reads legacy charsets by their label', () => {
     expect(decodeBodyCharset(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), 'windows-1252')).toBe('café')
     // 日本語 in Shift_JIS.
@@ -79,6 +79,8 @@ describe('decodeBodyCharset', () => {
 })
 
 describe('parseGmailMessage: parts fetched by attachmentId', () => {
+  // Revert-check: reading the bytes as UTF-8 in `fetchedBodyText` (dropping
+  // `decodeBodyCharset`) fails this test.
   it('reads a fetched windows-1252 part by its label', async () => {
     const parsed = await parseGmailMessage(
       message(fetchedPart([{ name: 'Content-Type', value: 'text/plain; charset=windows-1252' }])),
