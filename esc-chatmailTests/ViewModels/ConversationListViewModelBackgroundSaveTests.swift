@@ -169,7 +169,7 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
     }
 
     // Revert-check: ConversationListViewModel.handleSiblingContextSave — with automerge off, only the didSaveObjectIDs pipeline can update the two live rows and drop the row a second save deleted before delivery.
-    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not the batch-fetch implementation — the per-ID existingObject(with:) loop the batch fetch replaced dropped deleted rows the same way, so a clean revert to that loop also passes. The batch fetch's crash hazard is pinned by testBackgroundSave_rowDeletedWhileFirstSaveDeliveryRuns_doesNotCrashSnapshotBuild below.
+    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not how it reads the rows: any read of the saved IDs that drops a row the store no longer has passes it (the reads are `conversationsToApply`'s, by key). The tombstone hazard of a read that returns faults is pinned by testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping below.
     func testBackgroundSave_rowDeletedBySecondSaveBeforeDelivery_updatesLiveRowsAndDropsDeleted() async throws {
         let viewModel = makeViewModel()
         var aliceID: NSManagedObjectID!
@@ -222,14 +222,36 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
         XCTAssertEqual(viewModel.filteredConversationItems.last?.snapshot.inboxUnreadCount, 1)
     }
 
-    // Revert-check: both `returnsObjectsAsFaults = false` in `ConversationListChangeFetch.materializedConversations` (the sibling save's "self IN %@" fetch) and the KVC guard of `ConversationListItem.listableID(of:)`. Returned-as-faults rows leave a window between the fetch and the snapshot build's fault fire; a sibling delete landing in it tombstones the row (shouldDeleteInaccessibleFaults defaults on), and the list item, which used to trap bridging the nil `id` UUID, now refuses it (architecture review 2026-11, conversation-list-ui#4). Either guard alone keeps this test alive; `ConversationListStoreTests`' tombstone tests pin the list item's deterministically.
-    // HONEST SCOPE: the tombstone window is a race between this delivery and the second save, so reverting both crashes this test's process on most runs, not provably all — the window cannot be held open deterministically from outside handleSiblingContextSave. A clean revert to the old per-ID existingObject(with:) loop (which also materialized immediately) passes.
-    func testBackgroundSave_rowDeletedWhileFirstSaveDeliveryRuns_doesNotCrashSnapshotBuild() async throws {
+    /// A sibling save updates three rows, and one of them is deleted from the store right
+    /// after the list's first read of that save (`DeletingAfterFetchContext`): the moment
+    /// that used to race, when a returned fault could become a tombstone before the
+    /// snapshot build fired it. The list must converge to the two live rows, with their
+    /// new snippets, and drop the deleted one.
+    // HONEST SCOPE: no one production line was found whose revert fails this test; it pins
+    // convergence at that moment. Tried (2026-11-28): applying none of the sibling save's
+    // `deletedIDs` (Carol still leaves, through `objectsDidChange`, which Core Data posts
+    // when it finds her fault gone), and, measured on the iOS 27.0 simulator, both
+    // tombstone guards reverted together (`returnsObjectsAsFaults = false` in
+    // `ConversationListChangeFetch.savedConversationsForAdmission` and the KVC read in
+    // `ConversationListItem.listableID(of:)`): it still passes. The fault the first
+    // read hands back for Carol is filled from the coordinator's row cache, which still
+    // holds her row, so no tombstone reaches `admittance`; later reads see her as deleted
+    // (`isDeleted`, which `listableID` asks first). The guards are pinned where a real
+    // tombstone is made: `ConversationListStoreTests`' tombstone tests (the list item's) and
+    // `ConversationWindowProviderTests.testWindow_aRowTombstonedDuringTheFetch_…` (the
+    // window fetch's).
+    func testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping() async throws {
+        let observed = DeletingAfterFetchContext(
+            entityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
         let viewModel = makeViewModel()
         var aliceID: NSManagedObjectID!
         var bobID: NSManagedObjectID!
         var carolID: NSManagedObjectID!
-
+        // The rows' objects are let go after the first window, so the save's first read
+        // hands back fresh rows (or faults, with its guard reverted), not objects the
+        // window fetch left materialized.
         try autoreleasepool {
             let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
             let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
@@ -238,33 +260,19 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
             aliceID = alice.objectID
             bobID = bob.objectID
             carolID = carol.objectID
-            viewModel.onAppear(in: viewContext)
+            viewModel.onAppear(in: observed)
         }
-
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [aliceID, bobID, carolID])
+        XCTAssertNil(observed.registeredObject(for: carolID), "Precondition: Carol's object was let go")
+        let changedIDs: [NSManagedObjectID] = [aliceID, bobID, carolID]
 
-        // `perform` (not performAndWait) leaves the main queue free, so the
-        // first save's delivery starts while the background queue races ahead
-        // to the delete — landing it in the fetch-to-snapshot window that
-        // used to tombstone Carol mid-build. Whichever side wins, the list
-        // must converge to the two live rows without crashing.
+        observed.deleteAfterNextFetch(carolID, through: stack.newBackgroundContext())
         let backgroundContext = stack.newBackgroundContext()
         try await backgroundContext.perform {
-            let alice = try XCTUnwrap(
-                backgroundContext.existingObject(with: aliceID) as? Conversation
-            )
-            let bob = try XCTUnwrap(
-                backgroundContext.existingObject(with: bobID) as? Conversation
-            )
-            let carol = try XCTUnwrap(
-                backgroundContext.existingObject(with: carolID) as? Conversation
-            )
-            alice.snippet = "alpha updated"
-            bob.snippet = "beta updated"
-            carol.snippet = "gamma updated"
-            try backgroundContext.save()
-
-            backgroundContext.delete(carol)
+            for objectID in changedIDs {
+                let row = try XCTUnwrap(backgroundContext.existingObject(with: objectID) as? Conversation)
+                row.snippet = (row.snippet ?? "") + " updated"
+            }
             try backgroundContext.save()
         }
 
