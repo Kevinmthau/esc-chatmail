@@ -206,6 +206,25 @@ final class FullEmailWebViewManagerMainThreadWorkTests: XCTestCase {
         XCTAssertEqual(InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting - scansBefore, 0)
     }
 
+    /// The reuse's comparison is on bytes, as the fingerprint is: canonically equivalent texts of
+    /// other bytes do not share a fingerprint, so they are not the same content.
+    ///
+    /// Revert-check: answering true for `lhs == rhs` first in `ReaderContentFingerprint.hasSameUTF8`
+    /// fails this.
+    func testSameUTF8_isByteEquality_notCanonicalEquivalence() {
+        let composed = "<p>caf\u{00E9}</p>"
+        let decomposed = "<p>cafe\u{0301}</p>"
+        XCTAssertEqual(composed, decomposed, "Precondition: Swift's == reads them as equal")
+        XCTAssertNotEqual(ReaderContentFingerprint.make(composed), ReaderContentFingerprint.make(decomposed))
+
+        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8(composed, decomposed))
+        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8(composed, composed))
+        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8(composed, String(decoding: Array(composed.utf8), as: UTF8.self)))
+        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8("<p>a</p>", "<p>b</p>"))
+        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8("<p>a</p>", "<p>ab</p>"))
+        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8("", ""))
+    }
+
     /// A stored message and its warm request, with a body in the suite's own directory.
     private func makeWarmableMessage() throws -> (OriginalEmailWarmRequest, Message) {
         let messageId = "main-thread-work-\(UUID().uuidString)"
