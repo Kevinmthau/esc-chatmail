@@ -9,7 +9,9 @@ import XCTest
 /// written on the helper reading an empty tree.
 @MainActor
 final class HostedAccessibilityRuntimeTests: XCTestCase {
-    /// Revert-check: deleting the `enableHostedAccessibility()` call fails this (no element).
+    /// Revert-check: deleting the `enableHostedAccessibility()` call fails this (no element)
+    /// when the suite runs alone: the runtime stays on for the rest of the process, so after
+    /// another hosted accessibility test in the same run the mutation passes.
     func testRuntimeOn_aMountedButton_isOneNamedButtonElementThatActivatesOnce() async throws {
         try enableHostedAccessibility()
         var presses = 0

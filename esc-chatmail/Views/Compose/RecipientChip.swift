@@ -17,6 +17,7 @@ struct RecipientChip: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Remove \(recipient.display)")
+            .macHelp("Remove \(recipient.display)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
