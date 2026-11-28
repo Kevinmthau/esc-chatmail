@@ -583,10 +583,10 @@ extension MessagePersister {
                     // The source remains durable, so repair its rollups in the
                     // same save as the relationship move. Modification tracking
                     // is still useful to observers but is not the durability
-                    // boundary for these sync-owned fields.
-                    ConversationRollupSnapshot.make(
-                        from: source.messages ?? []
-                    ).apply(to: source)
+                    // boundary for these sync-owned fields. A large source is
+                    // read with bounded queries, as the batch path's buffer
+                    // reads it.
+                    ConversationRollupUpdater().applyRollupSnapshots(to: [source], in: context)
                 }
                 // Never delete a drained source here. PendingAction and
                 // outbound-send creation can race this reroute; retain the now

@@ -37,34 +37,17 @@ final class MessagePersisterReroutedSourceRollupBuffer: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Must be called on `context`'s queue.
+    /// Must be called on `context`'s queue. A large source is read with
+    /// bounded queries (`ConversationRollupUpdater.applyRollupSnapshots`), not
+    /// walked: until 2026-11-28 a message re-homed out of a 20,000-message chat
+    /// loaded every row of it, with its labels.
     func drainAndApply(in context: NSManagedObjectContext) {
         let pendingConversationIDs = takeConversationIDs()
         guard !pendingConversationIDs.isEmpty else { return }
-
-        let request = Conversation.fetchRequest()
-        request.predicate = NSPredicate(format: "SELF IN %@", pendingConversationIDs)
-        request.relationshipKeyPathsForPrefetching = ["messages", "messages.labels"]
-
-        let conversations: [Conversation]
-        do {
-            conversations = try context.fetch(request)
-        } catch {
-            Log.error(
-                "Failed to prefetch rerouted source conversation rollups; falling back to registered objects",
-                category: .coreData,
-                error: error
-            )
-            conversations = pendingConversationIDs.compactMap {
-                try? context.existingObject(with: $0) as? Conversation
-            }
-        }
-
-        for conversation in conversations {
-            ConversationRollupSnapshot.make(
-                from: conversation.messages ?? []
-            ).apply(to: conversation)
-        }
+        ConversationRollupUpdater().applyRollupSnapshots(
+            toConversationsWithIDs: pendingConversationIDs,
+            in: context
+        )
     }
 
     func stopObserving() {
