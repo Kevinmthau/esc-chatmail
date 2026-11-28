@@ -10,20 +10,30 @@ import XCTest
 /// iOS 17 was not run.
 final class MessageRowAccessibilitySourceTests: XCTestCase {
     /// Below iOS 18 nothing is added and nothing is hidden: the parts the prefix says stay the
-    /// elements they were, because custom content is spoken only from the More Content rotor.
+    /// elements they were, because custom content is spoken only from the More Content rotor. Not
+    /// even `.accessibilityHidden(false)` is applied there, which would un-hide a child's own hide.
     ///
-    /// Revert-check: `.accessibilityHidden(true)` in place of
-    /// `.accessibilityHidden(hidesPrefixedParts)` after `senderNameView` in `MessageBubble`
-    /// fails the count; adding `accessibilityCustomContent` to `MessageRowAccessibilityLabel`'s
-    /// `else` fails the last.
+    /// Revert-check: `.accessibilityHidden(true)` in place of the
+    /// `MessageRowPrefixedPartHidden` modifier after `senderNameView` in `MessageBubble` fails the
+    /// count; `content.accessibilityHidden(isHidden)` in `MessageRowPrefixedPartHidden`'s `else`
+    /// fails the hiding pin; adding `accessibilityCustomContent` to
+    /// `MessageRowAccessibilityLabel`'s `else` fails the last.
     func testBelowIOS18_nothingIsHiddenAndNothingAdded() throws {
         let bubble = try repositorySource("esc-chatmail/Views/Chat/MessageBubble.swift")
         let label = try repositorySource("esc-chatmail/Views/Chat/MessageRowAccessibilityLabel.swift")
+        let hiding = try repositorySource("esc-chatmail/Views/Chat/MessageRowPrefixedPartHidden.swift")
 
-        XCTAssertTrue(bubble.contains("let hidesPrefixedParts = MessageRowAccessibilityPolicy.saysPrefix\n"))
-        XCTAssertEqual(bubble.components(separatedBy: ".accessibilityHidden(hidesPrefixedParts)").count - 1, 4,
-                       "The avatar, the sender's name, the subject and the metadata line")
-        XCTAssertFalse(bubble.contains(".accessibilityHidden(true)"))
+        XCTAssertTrue(bubble.contains(
+            "let hidesPrefixedParts = MessageRowAccessibilityPolicy.saysPrefix\n"
+                + "            && (attachmentsLead || content.drawsAnElement)\n"
+        ))
+        XCTAssertEqual(
+            bubble.components(separatedBy: ".modifier(MessageRowPrefixedPartHidden(isHidden: hidesPrefixedParts))").count - 1,
+            4,
+            "The avatar, the sender's name, the subject and the metadata line"
+        )
+        XCTAssertFalse(bubble.contains(".accessibilityHidden("))
+        XCTAssertTrue(hiding.contains("        } else {\n            content\n        }\n"))
         XCTAssertTrue(label.contains("        } else {\n            content\n        }\n"))
         XCTAssertFalse(label.contains("accessibilityCustomContent"))
     }

@@ -72,18 +72,34 @@ struct MessageContentView: View {
         }
     }
 
-    @ViewBuilder
-    private var textContent: some View {
-        if let forwardedDisplay = resolvedForwardedDisplayContent {
-            forwardedTextContent(for: forwardedDisplay)
-                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
-        } else if MessageDisplayPolicy.showsTextLoadingPlaceholder(
+    /// Whether this content draws an element at all: every branch of `body` but the last one,
+    /// where the row's attachments are its whole content. `MessageBubble` asks it to know whether
+    /// the row has a lead element (`MessageRowAccessibilityPolicy`).
+    var drawsAnElement: Bool {
+        showHTMLPreview
+            || resolvedForwardedDisplayContent != nil
+            || showsLoadingPlaceholder
+            || resolvedVisibleText.map { !$0.isEmpty } == true
+            || !sharedDocumentLinks.isEmpty
+            || !hasDisplayableAttachments
+    }
+
+    private var showsLoadingPlaceholder: Bool {
+        MessageDisplayPolicy.showsTextLoadingPlaceholder(
             hasLoadedContent: hasLoadedContent,
             routing: displayInput,
             richVerdictIsKnown: richVerdictIsKnown,
             chatPreviewText: message.chatPreviewText,
             hasDisplayableAttachments: hasDisplayableAttachments
-        ) {
+        )
+    }
+
+    @ViewBuilder
+    private var textContent: some View {
+        if let forwardedDisplay = resolvedForwardedDisplayContent {
+            forwardedTextContent(for: forwardedDisplay)
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+        } else if showsLoadingPlaceholder {
             // Avoid flashing raw/partial HTML-derived text while async content detection is still
             // running. Rows whose stored preview is their final text are exempt (see the policy):
             // the user's own rows, whose pill flickered on every reply's echo remount, and

@@ -101,6 +101,64 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         XCTAssertEqual(row.elements.map(\.label), ["Alice Contact, \(fixture.time(message)), Trip, Photo", "Photo"], row.dump)
     }
 
+    /// A row with no element to carry the prefix (its only attachment a collapsed inline image,
+    /// and no text) keeps its subject and its time as elements of their own, as on main: hidden,
+    /// they left the row with nothing to read.
+    ///
+    /// Revert-check: `let hidesPrefixedParts = MessageRowAccessibilityPolicy.saysPrefix` (with no
+    /// lead check) in `MessageBubble` fails this.
+    func testRowWithNoLeadElement_keepsItsSubjectAndTime() async throws {
+        fixture = try Fixture(test: self, downloaderSeesTheStore: false)
+        let message = fixture.message(id: "inline-only", subject: "Inline photo", body: "")
+        fixture.attachCollapsedInlineImage(to: message)
+        let time = fixture.time(message)
+        let row = try await mount(message, senderName: "Alice Contact", waitsForTheSpeaker: false, until: { elements in
+            elements.contains { $0.label == "Inline photo" } && elements.contains { $0.label.contains(time) }
+        })
+
+        XCTAssertTrue(row.elements.contains { $0.label == "Inline photo" }, row.dump)
+        XCTAssertTrue(row.elements.contains { $0.label.contains(time) }, row.dump)
+        XCTAssertFalse(row.elements.contains { $0.label.hasPrefix("Alice Contact") }, "Nothing carries a prefix: \(row.dump)")
+    }
+
+    /// A row whose only attachment is a collapsed inline image, with text, leads with its text:
+    /// the image draws no element, so the text carries the prefix and the parts it says are
+    /// hidden.
+    ///
+    /// Revert-check: deleting `|| resolvedVisibleText.map { !$0.isEmpty } == true` from
+    /// `MessageContentView.drawsAnElement` fails this (the subject is its own element again).
+    func testCollapsedInlineImageWithText_theTextLeads() async throws {
+        fixture = try Fixture(test: self, downloaderSeesTheStore: false)
+        let message = fixture.message(id: "inline-text", subject: "Inline note", body: "See below")
+        fixture.attachCollapsedInlineImage(to: message)
+        let row = try await mount(message, senderName: "Alice Contact", until: { elements in
+            elements.contains { $0.label.hasSuffix("See below") }
+        })
+
+        XCTAssertEqual(row.elements.map(\.label), ["Alice Contact, \(fixture.time(message)), Inline note, See below"],
+                       row.dump)
+    }
+
+    /// The attachment count a row shows where it draws no grid is one element, so a prefix put on
+    /// it is said once.
+    ///
+    /// Revert-check: deleting `.accessibilityElement(children: .combine)` from
+    /// `AttachmentIndicator` fails this.
+    func testAttachmentIndicator_isOneElement_thatSaysThePrefixOnce() async throws {
+        let host = try mountInTestWindow(
+            AttachmentIndicator(count: 2)
+                .modifier(MessageRowAccessibilityLabel(prefix: "Alice Contact, Trip"))
+                .frame(width: 402, height: 200)
+        )
+        addTeardownBlock { @MainActor in
+            host.view.window?.rootViewController = nil
+        }
+        let elements = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
+        let dump = elements.map(\.description).joined(separator: "\n")
+
+        XCTAssertEqual(elements.map(\.label), ["Alice Contact, Trip, 2 attachments"], dump)
+    }
+
     /// A failed image keeps its Retry as its own action, named.
     ///
     /// Revert-check: deleting `.accessibilityLabel("Retry")` from `AttachmentStatusIcon` fails
@@ -184,6 +242,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         content: MessageBubbleContentResult? = nil,
         style: MessageBubbleStyle = .standard,
         isNewest: Bool = false,
+        waitsForTheSpeaker: Bool = true,
         until extra: @escaping ([HostedAccessibilityElement]) -> Bool = { _ in true }
     ) async throws -> MountedRow {
         let events = Events()
@@ -225,7 +284,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         }
         let expectedName = message.isFromMe ? "You" : (senderName ?? "")
         let elements = await hostedAccessibilityElements(in: host.view, timeout: 5) { elements in
-            elements.contains { $0.label.hasPrefix(expectedName) } && extra(elements)
+            (!waitsForTheSpeaker || elements.contains { $0.label.hasPrefix(expectedName) }) && extra(elements)
         }
         return MountedRow(elements: elements, events: events)
     }
@@ -241,7 +300,9 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         private let idSuffix = UUID().uuidString
         private let start = Date(timeIntervalSince1970: 1_800_000_000)
 
-        init(test: XCTestCase) throws {
+        /// `downloaderSeesTheStore` false gives the attachments' downloader an empty store of its
+        /// own, which cannot find this suite's attachments, so a queued one stays queued.
+        init(test: XCTestCase, downloaderSeesTheStore: Bool = true) throws {
             stack = TestCoreDataStack()
             let messagesDirectory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("MessageRowAccessibilityHostedTests-\(UUID().uuidString)", isDirectory: true)
@@ -267,8 +328,31 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
                 gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
                 contactsResolver: NobodyContactsResolver(),
                 htmlContentHandler: htmlContentHandler,
-                attachmentDownloader: AttachmentDownloader(apiClient: MockGmailAPIClient(), coreDataStack: coreDataStack)
+                attachmentDownloader: AttachmentDownloader(
+                    apiClient: MockGmailAPIClient(),
+                    coreDataStack: downloaderSeesTheStore
+                        ? coreDataStack
+                        : CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)
+                )
             )
+        }
+
+        /// An inline (`cid:`) image still queued, of unknown size: collapsed until it downloads
+        /// (`InlineImagePresentationPolicy`), so the grid draws nothing for it.
+        func attachCollapsedInlineImage(to message: Message) {
+            _ = AttachmentBuilder()
+                .withId("row-a11y-inline-\(idSuffix)")
+                .withFilename("inline.png")
+                .withMimeType("image/png")
+                .withContentId("inline-\(idSuffix)")
+                // A photo's size: the builder's 1 KB default reads as a signature image, which
+                // the display filter drops before the grid is asked.
+                .withByteSize(400_000)
+                .queued()
+                .forMessage(message)
+                .build(in: context)
+            message.hasAttachments = true
+            try? context.save()
         }
 
         func message(id: String, subject: String, body: String, fromMe: Bool = false) -> Message {
