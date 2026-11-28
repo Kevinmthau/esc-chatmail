@@ -1463,10 +1463,14 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
         )
     }
 
+    /// Entity and whitespace differences normalize away (`PlainTextBodyNormalizer`). A stored
+    /// body's `=26` or `=3C` is no longer one of them: stored text is already transfer-decoded,
+    /// and the display-time quoted-printable pass that made `=3C` equal `<` is gone
+    /// (architecture review 2026-11, gap-mime-decoding-i18n#3).
     func testCanonicalEquivalentBodyTextChangesAreReusable() {
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryRequest: makeRequest(bodyText: "Hello&nbsp;=26&nbsp;team=3Cok=3E\n\n\nThanks"),
+                entryRequest: makeRequest(bodyText: "Hello&nbsp;&amp;&nbsp;team&lt;ok&gt;\n\n\nThanks"),
                 currentRequest: makeRequest(bodyText: "Hello & team<ok>\n\nThanks"),
                 payload: makePayload(),
                 currentSourceSignature: "sha256:source"
