@@ -70,6 +70,10 @@ final class ConversationListAccessibilityHostedTests: XCTestCase {
                 [readAction, "Report Spam", "Archive"].sorted(),
                 row.descriptionWithAncestry
             )
+            // And nowhere above the row: an OS that put the swipes' actions on the list's cell
+            // as well would have VoiceOver offer each one twice while the row's own still read
+            // right (none there on iOS 27.0).
+            XCTAssertEqual(row.ancestorCustomActionNames, [], row.descriptionWithAncestry)
         }
         // The row's parts have no element of their own.
         XCTAssertFalse(elements.contains { $0.label == "Swift Evolution" || $0.label == "SE" }, "\(elements.map(\.description))")

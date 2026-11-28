@@ -168,10 +168,17 @@ struct MacConversationSidebar: View {
                         Button {
                             viewModel.toggleConversationReadState(withID: item.id)
                         } label: {
+                            // Named as the iPhone row's accessibility action for it is.
                             if item.snapshot.inboxUnreadCount > 0 {
-                                SwiftUI.Label("Read", systemImage: "envelope.open")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: true).name,
+                                    systemImage: "envelope.open"
+                                )
                             } else {
-                                SwiftUI.Label("Unread", systemImage: "envelope.badge")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: false).name,
+                                    systemImage: "envelope.badge"
+                                )
                             }
                         }
                         .tint(.blue)
