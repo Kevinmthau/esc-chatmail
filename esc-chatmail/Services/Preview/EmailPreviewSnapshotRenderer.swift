@@ -700,12 +700,10 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        // Its own load only, and not a meta refresh to a private host (`EmailDocumentNavigationGuard`).
-        let isOwnLoad = navigationAction.navigationType == .other || navigationAction.navigationType == .reload
-        if isOwnLoad, !EmailDocumentNavigationGuard.refusesAutomaticNavigation(to: navigationAction.request.url) {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
+        let allows = EmailPreviewNavigationPolicy.allows(
+            navigationType: navigationAction.navigationType,
+            url: navigationAction.request.url
+        )
+        decisionHandler(allows ? .allow : .cancel)
     }
 }
