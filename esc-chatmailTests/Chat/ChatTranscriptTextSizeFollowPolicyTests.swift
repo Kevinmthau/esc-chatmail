@@ -31,19 +31,33 @@ final class ChatTranscriptTextSizeFollowPolicyTests: XCTestCase {
     /// size's growth runs before that `onChange` (`ChatTranscriptTextSizeFollowPolicy`).
     ///
     /// Revert-check: passing `textSize: .large` in place of `geometry.dynamicTypeSize` in
-    /// `ChatMessagesView.handleBottomAnchorGeometryUpdate` fails this.
+    /// `ChatMessagesView.handleBottomAnchorGeometryUpdate` fails this, and so does adding a
+    /// `.onChange(of: dynamicTypeSize, initial: false) { … }` to `ChatMessagesView`.
     ///
     /// HONEST SCOPE: this reads source text. Nothing here changes a text size; the order of the
     /// report and the `onChange` was measured once, in a throwaway hosted probe on the iOS 27.0
     /// simulator, and is not re-run.
     func testChatMessagesView_carriesTheTextSizeInEveryGeometryReport() throws {
         let source = try repositorySource("esc-chatmail/Views/Chat/ChatMessagesView.swift")
+        let chat = try repositorySource("esc-chatmail/Views/Chat/ChatView.swift")
 
-        XCTAssertTrue(source.contains("@Environment(\\.dynamicTypeSize) private var dynamicTypeSize"))
-        XCTAssertTrue(source.contains("                    dynamicTypeSize: dynamicTypeSize\n"))
-        XCTAssertTrue(source.contains("    let dynamicTypeSize: DynamicTypeSize\n"))
-        XCTAssertTrue(source.contains("            textSize: geometry.dynamicTypeSize\n"))
-        XCTAssertFalse(source.contains(".onChange(of: dynamicTypeSize)"))
+        XCTAssertTrue(matches(#"@Environment\(\\\.dynamicTypeSize\)\s+private\s+var\s+dynamicTypeSize"#, in: source))
+        XCTAssertTrue(matches(#"dynamicTypeSize:\s*dynamicTypeSize\s*\n"#, in: source))
+        XCTAssertTrue(matches(#"let\s+dynamicTypeSize:\s*DynamicTypeSize\s*\n"#, in: source))
+        XCTAssertTrue(matches(#"textSize:\s*geometry\.dynamicTypeSize\s*\n"#, in: source))
+        // No handler of the size's change, in either view, however it is spelled.
+        let onChange = #"onChange\(\s*of:\s*(self\.)?dynamicTypeSize"#
+        XCTAssertFalse(matches(onChange, in: source))
+        XCTAssertFalse(matches(onChange, in: chat))
+    }
+
+    /// `pattern` in `source`'s code, its comment lines left out (the views' comments name the
+    /// `onChange` this pins the absence of).
+    private func matches(_ pattern: String, in source: String) -> Bool {
+        let code = source.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        return code.range(of: pattern, options: .regularExpression) != nil
     }
 
     private func arms(

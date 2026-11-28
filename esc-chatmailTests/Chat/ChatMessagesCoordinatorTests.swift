@@ -1031,6 +1031,45 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         }
     }
 
+    /// A change refused (the reader was in history) is still the size the coordinator knows from
+    /// then on: coming back to the bottom later, under that same size, arms nothing, and later
+    /// growth there goes unanswered like any growth after the follow expired.
+    ///
+    /// Revert-check: remembering the size only on a successful arm (`trackedTextSize` set where
+    /// the follow is armed in `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate`, not on
+    /// every report) fails this: the report back at the bottom is then "first" again, and the
+    /// growth after it scrolls.
+    func testRefusedTextSizeChange_isRemembered_soReturningToTheBottomLaterArmsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300,
+            textSize: .large
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A reader in history must not be pulled to the bottom by a change of text size") }
+
+        clock.now += 1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -400,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("Returning to the bottom must not scroll") }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -400,
+            contentHeight: 560,
+            textSize: .accessibility2
+        ) { _ in XCTFail("Growth under a size already known must not be answered after the follow expired") }
+    }
+
     /// Revert-check: dropping `isUserScrollTakeoverActive` from
     /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this.
     func testTextSizeChange_duringAUserScrollTakeover_scrollsNothing() async throws {

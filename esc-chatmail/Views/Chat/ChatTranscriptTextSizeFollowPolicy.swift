@@ -15,6 +15,11 @@ import Foundation
 /// trait override, iOS 27.0 simulator, 2026-11-28) the visible bottom stayed 1,261 points above
 /// the content's end without the follow, and was at the end within half a second with it.
 ///
+/// "At the bottom" is the anchor on screen, so a VoiceOver user whose focus is on an older row
+/// that is also on screen is kept at the bottom by a larger size, the same rule as the scroll a
+/// new message makes there. A reader already a few points short of the bottom, left there by
+/// growth after the follow expired, has the anchor off screen and is not helped.
+///
 /// Decided at the first geometry report under the new size, from the reading before it, never in
 /// `onChange(of: dynamicTypeSize)`. On the iOS 27.0 simulator (2026-11-28, a throwaway hosted
 /// probe of the transcript's scroll and anchor structure, the size changed by a window trait
