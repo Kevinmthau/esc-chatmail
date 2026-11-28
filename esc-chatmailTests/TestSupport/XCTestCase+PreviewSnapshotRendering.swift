@@ -4,7 +4,7 @@ import XCTest
 
 extension XCTestCase {
     /// Renders a preview snapshot through the app's renderer and its scheduler, rendering again
-    /// after a `.timeout` until `timeout` has passed.
+    /// after a `.timeout` or a `.networkRulesPending` until `timeout` has passed.
     ///
     /// WebKit's content and GPU processes spawn lazily in the test host, and on a loaded CI runner
     /// that spawn is not bounded by any single render's 5 s production budget. PR #115 added a
@@ -17,9 +17,11 @@ extension XCTestCase {
     ///
     /// The tests that call this assert measured heights, painted pixels and completeness, not the
     /// timeout budget (the timeout → MiniEmailWebView fallback is covered with stub renderers), so
-    /// a `.timeout` is retried until a wall-clock deadline instead of failing the test. Any other
-    /// error fails at once, and a renderer that never succeeds still fails when the deadline
-    /// passes. The production timeout is unchanged.
+    /// a `.timeout` is retried until a wall-clock deadline instead of failing the test. So is a
+    /// `.networkRulesPending`: the renderer waits a bounded time for the private-network rule list
+    /// (`EmailWebContentNetworkRules`) and gives up with it, which on a loaded runner is the same
+    /// startup race. Any other error fails at once, and a renderer that never succeeds still fails
+    /// when the deadline passes. The production timeout is unchanged.
     @MainActor
     func renderRetryingWebKitStartupTimeouts(
         _ request: EmailPreviewSnapshotRequest,
@@ -30,6 +32,8 @@ extension XCTestCase {
             do {
                 return try await EmailPreviewSnapshotRenderer.shared.render(request: request)
             } catch EmailPreviewSnapshotRenderError.timeout where Date() < deadline {
+                continue
+            } catch EmailPreviewSnapshotRenderError.networkRulesPending where Date() < deadline {
                 continue
             }
         }

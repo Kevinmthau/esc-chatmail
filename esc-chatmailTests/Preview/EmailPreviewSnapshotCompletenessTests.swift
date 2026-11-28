@@ -159,11 +159,28 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
     // MARK: - Outcome
 
     func testImageOutcome_blockedOnPurpose_isTheDetectorsPrivateOrReservedHosts() {
-        for source in ["http://192.168.0.10/", "https://printer/", "http://[::1]/"] {
+        for source in ["http://192.168.0.10/", "https://printer/", "http://[::1]/", "http://router.home.arpa/"] {
             XCTAssertTrue(HTMLPreviewSnapshotImageOutcome.isBlockedOnPurpose(source), source)
         }
         for source in ["https://cdn.example.com/", "data:", "cid:", "http://", "blob:"] {
             XCTAssertFalse(HTMLPreviewSnapshotImageOutcome.isBlockedOnPurpose(source), source)
+        }
+    }
+
+    /// What the snapshot leaves out of its count and what gives a sender no base URL
+    /// (`EmailSenderBaseURLResolver`) are the same hosts: both ask `PrivateNetworkAddressDetector`,
+    /// and a host the one treated as private and the other as public would either keep a card
+    /// off disk for good or let a private host be an email's base.
+    func testImageOutcome_blockedOnPurpose_agreesWithTheSenderBaseURLResolver() {
+        let hosts = [
+            "127.0.0.1", "127.0.0.1.", "0x7f.1", "192.168.1.1", "10.0.0.8", "[::1]", "storage.local",
+            "foo.localhost", "router.home.arpa", "printer.internal", "example.com", "cdn.example.org",
+            "mail.google.com", "xn--bcher-kva.example"
+        ]
+        for host in hosts {
+            let blocked = HTMLPreviewSnapshotImageOutcome.isBlockedOnPurpose("https://\(host)/")
+            let hasNoBase = EmailSenderBaseURLResolver.baseURL(from: "sender@\(host)") == nil
+            XCTAssertEqual(blocked, hasNoBase, host)
         }
     }
 
