@@ -230,24 +230,6 @@ enum EmailReaderRenderingConfiguration {
     static var enablesOffscreenWebViewAdoption: Bool {
         FullEmailWebViewAdoptionPolicy.allowsPrerenderedWebViewAdoption
     }
-
-    static func visibleRowWarmWidthEstimate(readerWidthEstimate: CGFloat?) -> CGFloat? {
-        guard enablesOffscreenWebViewAdoption,
-              let readerWidthEstimate,
-              readerWidthEstimate > 1 else {
-            return nil
-        }
-        return readerWidthEstimate
-    }
-
-    /// The scene's screen width on iOS, the reader's last measured width on the Mac
-    /// (`FullEmailReaderWarmWidthSource`).
-    @MainActor
-    static func currentVisibleRowWarmWidthEstimate() -> CGFloat? {
-        visibleRowWarmWidthEstimate(
-            readerWidthEstimate: FullEmailReaderWarmWidthSource.currentWidth
-        )
-    }
 }
 
 // MARK: - Pre-render key
@@ -293,24 +275,6 @@ struct FullEmailWebViewPreRenderKey: Hashable, Sendable {
             htmlFingerprint: htmlFingerprint,
             cidAvailabilityFingerprint: cidAvailabilityFingerprint,
             widthBucket: Int(width.rounded())
-        )
-    }
-}
-
-struct FullEmailPreparedArtifactKey: Hashable, Sendable {
-    let messageId: String
-    let sourceSignature: String
-    let htmlFingerprint: String
-
-    static func make(
-        messageId: String,
-        sourceSignature: String,
-        wrappedHTML: String
-    ) -> FullEmailPreparedArtifactKey {
-        FullEmailPreparedArtifactKey(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            htmlFingerprint: ReaderContentFingerprint.make(wrappedHTML)
         )
     }
 }
@@ -397,9 +361,15 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         )
     }
 
+    /// `htmlFingerprint` and `referencedInlineContentIDs` are the artifact body's, when the caller
+    /// already has them (a prepared payload for the same content); without them they are worked
+    /// out here. `messageFileSignature` is the prepared payload's for the same content, or nil.
     init(
         artifact: EmailReaderArtifact,
-        checkoutAvailability: CheckoutAvailability
+        checkoutAvailability: CheckoutAvailability,
+        htmlFingerprint: String? = nil,
+        referencedInlineContentIDs: Set<String>? = nil,
+        messageFileSignature: String? = nil
     ) {
         self.messageId = artifact.messageID
         self.sourceSignature = artifact.sourceSignature
@@ -414,9 +384,10 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         self.sourceLocation = artifact.sourceLocation
         self.hasHTMLSource = artifact.hasHTMLSource
         self.checkoutAvailability = checkoutAvailability
-        self.htmlFingerprint = ReaderContentFingerprint.make(html)
-        self.referencedInlineContentIDs = InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
-        self.messageFileSignature = nil
+        self.htmlFingerprint = htmlFingerprint ?? ReaderContentFingerprint.make(html)
+        self.referencedInlineContentIDs = referencedInlineContentIDs
+            ?? InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
+        self.messageFileSignature = messageFileSignature
     }
 
     func artifact(
@@ -596,6 +567,22 @@ protocol FullEmailOpening: AnyObject {
     func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async
 
     func prewarmOnOpen(message: Message, width: CGFloat?)
+}
+
+extension FullEmailOpening {
+    /// The warm a chat row asks for while it is on screen: the prepared HTML only, never an
+    /// off-screen `WKWebView` (architecture review 2026-11, `security-privacy#3`). A web view
+    /// loads every remote resource the original names, its open pixels included, because the
+    /// original is prepared with `.preferHTML`, which skips the tracking-pixel pass the preview
+    /// runs, and the CSP has no `img-src`. Pre-rendered for every rich row that rested on screen
+    /// for 200 ms, it told senders that the user had read mail the user only scrolled past.
+    /// A web view is made only once the user opens the email (`prepaintAfterExplicitOpen`,
+    /// `prewarmOnOpen`), so the first open of an email renders live and a reopen is still adopted.
+    ///
+    /// Deliberately an extension method and not a requirement, so no conformer can give it a width.
+    func warmVisibleRow(request: OriginalEmailWarmRequest, message: Message?) async {
+        await warm(request: request, message: message, width: nil)
+    }
 }
 
 extension FullEmailOpening {
@@ -966,7 +953,6 @@ struct FullEmailRemoteImageFallbackBookkeeping: Equatable {
 
 struct FullEmailPreparedOpenPayloadBookkeeping: Equatable {
     struct Entry: Equatable {
-        let key: FullEmailPreparedArtifactKey
         var request: OriginalEmailWarmRequest
         var payload: FullEmailOpenPayload
     }
@@ -974,12 +960,10 @@ struct FullEmailPreparedOpenPayloadBookkeeping: Equatable {
     private var entries: [String: Entry] = [:]
 
     mutating func store(
-        key: FullEmailPreparedArtifactKey,
         request: OriginalEmailWarmRequest,
         payload: FullEmailOpenPayload
     ) {
         entries[request.messageId] = Entry(
-            key: key,
             request: request,
             payload: payload
         )
@@ -1007,12 +991,13 @@ struct FullEmailPreparedOpenPayloadBookkeeping: Equatable {
 /// Prepares full original-email HTML while chat bubbles are visible (and when a bubble is tapped),
 /// then hands that HTML to the reader so the open can skip cold sanitization/wrapping.
 ///
-/// Prepared HTML warming always runs. Active off-screen `WKWebView` adoption for scroll-time
-/// visible-row warming is on by default and governed by `FullEmailWebViewAdoptionPolicy`, whose only
-/// switch is the kill switch (`-ESCDisableFullEmailWebViewAdoption` /
-/// `ESC_DISABLE_FULL_EMAIL_WEBVIEW_ADOPTION=1`). A separate explicit-open path can start or promote a
-/// matching WebView after the user opens the full original email, making later opens eligible for
-/// checkout.
+/// Prepared HTML warming always runs. A visible row warms the HTML only (`warmVisibleRow`, which
+/// passes no width), so nothing loads the original's remote resources for mail the user has not
+/// opened. Off-screen `WKWebView` pre-rendering starts only after the user opens the full original
+/// email (`prepaintAfterExplicitOpen`, `prewarmOnOpen` with the reader's measured width), making
+/// later opens eligible for checkout. It is on by default and governed by
+/// `FullEmailWebViewAdoptionPolicy`, whose only switch is the kill switch
+/// (`-ESCDisableFullEmailWebViewAdoption` / `ESC_DISABLE_FULL_EMAIL_WEBVIEW_ADOPTION=1`).
 @MainActor
 final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting {
     static let shared = FullEmailWebViewManager()
@@ -1140,9 +1125,12 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     }
 
     /// Resolves the locally-available wrapped original HTML (no network recovery) and keeps a prepared
-    /// payload ready for the reader. Unless the adoption kill switch is set
+    /// payload ready for the reader. Given a width, and unless the adoption kill switch is set
     /// (`FullEmailWebViewAdoptionPolicy.isEnabled` is false), also pre-renders an off-screen WebView.
-    /// Cheap to call repeatedly: it no-ops when up-to-date state is already warm.
+    /// Only an open's own warm passes a width: a visible row calls `warmVisibleRow`, which passes
+    /// none, because a WebView fetches every remote resource of the original (its open pixels
+    /// included: the original is not run through the preview's tracking-pixel pass, and the CSP has
+    /// no `img-src`). Cheap to call repeatedly: it no-ops when up-to-date state is already warm.
     func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {
         guard acceptsAccountWork else { return }
         let warmOperationID = UUID()
@@ -1197,9 +1185,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             warmed: warmed,
             checkoutAvailability: .warming
         )
-        let preparedKey = makePreparedKey(payload: payload)
         preparedPayloads.store(
-            key: preparedKey,
             request: request,
             payload: payload
         )
@@ -1285,12 +1271,14 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             return
         }
 
-        let payload = FullEmailOpenPayload(
-            artifact: artifact,
-            checkoutAvailability: .warming
-        )
+        // The reader shows the message's view: there is nothing to prepaint, and nothing to work
+        // out for it. Before, the payload below was built first, hashing and scanning the whole
+        // HTML on the main actor at every open of an adopted view, and thrown away here.
+        if entries[request.messageId]?.isCheckedOut == true {
+            return
+        }
 
-        let preparedKey = makePreparedKey(payload: payload)
+        let payload = prepaintPayload(for: artifact, html: html)
         let key = makePreRenderKey(payload: payload, message: message, width: width)
         if let existing = entries[request.messageId] {
             guard !existing.isCheckedOut else {
@@ -1303,7 +1291,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
                     : .warming
                 let updatedPayload = payload.withCheckoutAvailability(availability)
                 preparedPayloads.store(
-                    key: preparedKey,
                     request: request,
                     payload: updatedPayload
                 )
@@ -1320,7 +1307,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
 
         let warmingPayload = payload.withCheckoutAvailability(.warming)
         preparedPayloads.store(
-            key: preparedKey,
             request: request,
             payload: warmingPayload
         )
@@ -1692,12 +1678,23 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// scanning the whole HTML ran on the main actor at each warm, open and checkout
     /// (architecture review 2026-11, `web-content-rendering#4`). Only the `cid:` availability is
     /// read here, from the view context's attachments, as before.
-    private func makePreparedKey(payload: FullEmailOpenPayload) -> FullEmailPreparedArtifactKey {
-        FullEmailPreparedArtifactKey(
-            messageId: payload.messageId,
-            sourceSignature: payload.sourceSignature,
-            htmlFingerprint: payload.htmlFingerprint
-        )
+    /// A prepaint's payload for `artifact`. Where the prepared payload is for the same content
+    /// (same source signature and the same HTML, which for an artifact the prepared payload made
+    /// is the same string, compared at once), it takes that payload's fingerprint and `cid:` set,
+    /// which the warm worked out off the main actor; otherwise they are worked out here, once.
+    private func prepaintPayload(for artifact: EmailReaderArtifact, html: String) -> FullEmailOpenPayload {
+        if let prepared = preparedPayloads.entry(for: artifact.messageID)?.payload,
+           prepared.presentation == .html,
+           prepared.sourceSignature == artifact.sourceSignature,
+           prepared.html == html {
+            return FullEmailOpenPayload(
+                artifact: artifact,
+                checkoutAvailability: .warming,
+                htmlFingerprint: prepared.htmlFingerprint,
+                referencedInlineContentIDs: prepared.referencedInlineContentIDs
+            )
+        }
+        return FullEmailOpenPayload(artifact: artifact, checkoutAvailability: .warming)
     }
 
     private func makePreRenderKey(
