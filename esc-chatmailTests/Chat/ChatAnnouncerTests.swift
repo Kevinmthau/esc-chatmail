@@ -1,10 +1,14 @@
 import CoreData
+import SwiftUI
 import XCTest
 @testable import esc_chatmail
 
-/// The open chat's announcer (architecture review 2026-11, gap-accessibility-architecture#2):
-/// it speaks what the policy says, spaces arrival announcements, and posts through the closure
-/// it is given, which here records.
+/// The open chat's announcer (architecture review 2026-11, gap-accessibility-architecture#2): it
+/// speaks what the policy says, every time, queued, and posts through the closure it is given,
+/// which here records.
+///
+/// HONEST SCOPE: that VoiceOver queues a `.low`-priority announcement behind its current speech,
+/// rather than dropping it, is Apple's documented behavior; nothing was heard here.
 @MainActor
 final class ChatAnnouncerTests: XCTestCase {
     private var stack: TestCoreDataStack!
@@ -22,57 +26,64 @@ final class ChatAnnouncerTests: XCTestCase {
         super.tearDown()
     }
 
-    /// A burst of arrivals within the minimum spacing is announced once; one after it is
-    /// announced again.
+    /// Every layout's arrivals are announced, however close together: each was marked read in
+    /// Gmail, and a dropped announcement was mail the user never learned of.
     ///
-    /// Revert-check: dropping the `allowsArrivalAnnouncement` guard in
-    /// `ChatAnnouncer.announceArrivals` speaks the second arrival too.
-    func testAnnounceArrivals_withinTheSpacing_speaksOnce() {
+    /// Revert-check: a spacing guard put back in `ChatAnnouncer.announceArrivals` (any arrival
+    /// within 3 s of the last dropped) fails this.
+    func testAnnounceArrivals_backToBack_speaksEachLayout() {
         var spoken: [String] = []
-        var now: TimeInterval = 1_000
-        let announcer = ChatAnnouncer(post: { spoken.append($0) }, now: { now })
-        let row = makeIncomingRow(sender: "Alice")
+        let announcer = ChatAnnouncer(post: { spoken.append($0) })
 
-        announcer.announceArrivals([row])
-        now += ChatTranscriptAnnouncementPolicy.minimumArrivalAnnouncementSpacing - 1
-        announcer.announceArrivals([row])
-        XCTAssertEqual(spoken, ["New message from Alice"])
+        announcer.announceArrivals([makeIncomingRow(sender: "Alice Smith")])
+        announcer.announceArrivals([makeIncomingRow(sender: "Bob Jones")])
 
-        now += 1
-        announcer.announceArrivals([row])
-        XCTAssertEqual(spoken, ["New message from Alice", "New message from Alice"])
+        XCTAssertEqual(spoken, ["New message from Alice Smith", "New message from Bob Jones"])
     }
 
-    /// Rows that make no announcement (the user's own, or none) do not use up the spacing.
-    ///
-    /// Revert-check: stamping `lastArrivalAnnouncementAt` before the policy's nil check in
-    /// `ChatAnnouncer.announceArrivals` silences the arrival after it.
-    func testAnnounceArrivals_nothingToSay_leavesTheSpacingUnused() {
+    /// Rows that make no announcement (the user's own, or none) post nothing.
+    func testAnnounceArrivals_nothingToSay_postsNothing() {
         var spoken: [String] = []
-        let announcer = ChatAnnouncer(post: { spoken.append($0) }, now: { 1_000 })
+        let announcer = ChatAnnouncer(post: { spoken.append($0) })
 
         announcer.announceArrivals([])
-        announcer.announceArrivals([makeIncomingRow(sender: "Bob")])
 
-        XCTAssertEqual(spoken, ["New message from Bob"])
+        XCTAssertEqual(spoken, [])
     }
 
-    /// Send outcomes are spoken as the policy words them, unspaced.
-    func testAnnounceSendOutcomes_speaksEachFailedReply() {
+    /// Several failed replies are one post.
+    ///
+    /// Revert-check: posting each reply's text on its own in `ChatAnnouncer.announceSendOutcomes`
+    /// fails this.
+    func testAnnounceSendOutcomes_severalFailedReplies_postOnce() {
         var spoken: [String] = []
-        let announcer = ChatAnnouncer(post: { spoken.append($0) }, now: { 1_000 })
-        let reply = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "reply-\(UUID().uuidString)")
+        let announcer = ChatAnnouncer(post: { spoken.append($0) })
+        let first = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "reply-\(UUID().uuidString)")
+        let second = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "reply-\(UUID().uuidString)")
 
-        announcer.announceSendOutcomes(old: [reply: .sending], new: [reply: .sendFailed])
+        announcer.announceSendOutcomes(old: [first: .sending, second: .sending], new: [first: .sendFailed, second: .notSent])
 
-        XCTAssertEqual(spoken, ["Your message failed to send"])
+        XCTAssertEqual(spoken, ["Your message was not sent. Your message failed to send"])
+    }
+
+    /// The app's post queues: the announcement waits behind VoiceOver's current speech instead
+    /// of interrupting it, so a second layout's arrivals are spoken after the first's.
+    ///
+    /// Revert-check: `.default` in place of `.low` in `ChatAnnouncer.queued` (which interrupts
+    /// VoiceOver's current speech) fails this.
+    func testQueued_isALowPriorityAnnouncementOfTheText() {
+        let announcement = ChatAnnouncer.queued("New message from Alice Smith")
+
+        XCTAssertEqual(String(announcement.characters), "New message from Alice Smith")
+        XCTAssertEqual(announcement.runs.count, 1)
+        XCTAssertEqual(announcement.runs.first?.accessibilitySpeechAnnouncementPriority, .low)
     }
 
     private func makeIncomingRow(sender: String) -> ChatMessageRowModel {
         ChatMessageRowModelMapper.map(
             MessageBuilder()
                 .withId("announcer-\(UUID().uuidString)")
-                .withSender(email: "\(sender.lowercased())@example.com", name: sender)
+                .withSender(email: "sender@example.com", name: sender)
                 .build(in: viewContext)
         )
     }

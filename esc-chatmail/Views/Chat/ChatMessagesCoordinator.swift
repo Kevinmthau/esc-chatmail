@@ -300,7 +300,7 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// (`ChatAnnouncer.announceArrivals`; architecture review 2026-11,
     /// gap-accessibility-architecture#2). Told the IDs in the turn they are marked.
     private let announceArrivals: ([NSManagedObjectID]) -> Void
-    /// Speaks the chat's announcements, and holds their spacing.
+    /// Speaks the chat's announcements (queued, so none cuts another off).
     private let announcer: ChatAnnouncer
     private let initializeReplyingTo: (Message?) -> Void
     private let updateReplyingToIfNewSubject: (Message?) -> Void
@@ -483,6 +483,10 @@ final class ChatMessagesCoordinator: ObservableObject {
         loadLatestWindowIfNeeded: @escaping LatestWindowLoader,
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void = { _ in },
+        // The IDs the mark marked, of those it was handed; nil for all of them. A test that
+        // needs the app's answer (only unread INBOX messages, never the echo of a reply) gives
+        // a subset here.
+        markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
         announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
         announcer: ChatAnnouncer? = nil,
         initializeReplyingTo: @escaping (Message?) -> Void,
@@ -503,10 +507,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.ensureVisibleMessage = ensureVisibleMessage
         self.isMessagePublished = isMessagePublished
         self.markConversationAsReadIfNeeded = markConversationAsReadIfNeeded
-        // A test's closure marks every ID it is handed.
         self.markUnreadInboxMessagesAsReadIfNeeded = { messageObjectIDs in
             markUnreadInboxMessagesAsReadIfNeeded(messageObjectIDs)
-            return messageObjectIDs
+            return markedUnreadInboxMessageIDs?(messageObjectIDs) ?? messageObjectIDs
         }
         self.announceArrivals = announceArrivals
         // Nil for one that speaks nothing.
@@ -704,10 +707,11 @@ final class ChatMessagesCoordinator: ObservableObject {
 
         var seenMessageIDs = Set<NSManagedObjectID>()
         let verifiedMessageIDs = pendingMessageIDs.filter { seenMessageIDs.insert($0).inserted }
-        // Exactly what was marked, in the turn it was marked: a VoiceOver user hears the mail
-        // that Gmail is about to be told they read (architecture review 2026-11,
-        // gap-accessibility-architecture#2). The user's own echo is never unread, so never
-        // marked, so never announced.
+        // What the mark marked, in the turn it was marked, as one announcement for this
+        // layout: a VoiceOver user hears of the mail Gmail is about to be told they read
+        // (architecture review 2026-11, gap-accessibility-architecture#2). The mark answers only
+        // unread INBOX messages, so the user's own echo, an arrival already read and one not in
+        // the INBOX are not announced.
         let markedMessageIDs = markUnreadInboxMessagesAsReadIfNeeded(verifiedMessageIDs)
         if !markedMessageIDs.isEmpty {
             announceArrivals(markedMessageIDs)

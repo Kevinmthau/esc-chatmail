@@ -1235,13 +1235,13 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
     }
 
-    /// An arrival marked read at the bottom of the open chat is announced, in the same turn,
-    /// as exactly the IDs that were marked (architecture review 2026-11,
-    /// gap-accessibility-architecture#2).
+    /// An arrival marked read at the bottom of the open chat is announced in the same turn
+    /// (architecture review 2026-11, gap-accessibility-architecture#2). Which of a layout's IDs
+    /// are announced is `testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked`'s.
     ///
     /// Revert-check: dropping the `announceArrivals(markedMessageIDs)` call in
     /// `ChatMessagesCoordinator.handleLatestWindowLayout` leaves the announcements empty.
-    func testArrivalAtLatestVisibleWindow_announcesExactlyTheIDsMarkedRead() {
+    func testArrivalAtLatestVisibleWindow_announcesTheArrivalInTheTurnItIsMarked() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         var announcedArrivalIDs: [[NSManagedObjectID]] = []
         let coordinator = makeUnreadCoordinator(
@@ -1263,6 +1263,37 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
         XCTAssertEqual(announcedArrivalIDs, markedArrivalIDs)
+    }
+
+    /// Only what the mark actually marked is announced: of a layout's arrivals, the mark answers
+    /// the unread INBOX ones alone (`ChatViewModel.markUnreadInboxMessagesAsReadIfNeeded`), so the
+    /// echo of the user's reply and a message already read are left out.
+    ///
+    /// Revert-check: `announceArrivals(verifiedMessageIDs)` in place of
+    /// `announceArrivals(markedMessageIDs)` in `ChatMessagesCoordinator.handleLatestWindowLayout`
+    /// fails this.
+    func testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked() {
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let arrivalID = makeMessageObjectID("marked-arrival")
+        let echoID = makeMessageObjectID("reply-echo")
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            markedUnreadInboxMessageIDs: { ids in ids.filter { $0 == arrivalID } },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID, echoID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(coordinator, event: event, messageIDsInLatestWindow: [arrivalID, echoID])
+
+        XCTAssertEqual(announcedArrivalIDs, [[arrivalID]])
     }
 
     /// An arrival the chat does not mark read (the chat covered, or in the background) is not
@@ -8274,6 +8305,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     private func makeUnreadCoordinator(
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void,
+        markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
         announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
         announcer: ChatAnnouncer? = nil,
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
@@ -8292,6 +8324,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: markConversationAsReadIfNeeded,
             markUnreadInboxMessagesAsReadIfNeeded: markUnreadInboxMessagesAsReadIfNeeded,
+            markedUnreadInboxMessageIDs: markedUnreadInboxMessageIDs,
             announceArrivals: announceArrivals,
             announcer: announcer,
             initializeReplyingTo: { _ in },
