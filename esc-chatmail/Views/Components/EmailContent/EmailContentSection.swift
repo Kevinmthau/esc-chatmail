@@ -1,12 +1,43 @@
 import SwiftUI
 import CoreData
-import CryptoKit
 
-protocol HTMLSourceSignaturing {
-    func htmlSourceSignature(messageId: String, bodyStorageURI: String?) -> String
+/// The identity of a card's preview load (`EmailContentSection`): the row's own load inputs
+/// (`ChatMessageRowModel.loadSignatureComponents`, worked out when the row was mapped), the rest
+/// of what the preview pipeline's request reads off the row (`loadHTML`), as that request reads it,
+/// the appearance, and the bubble's revision of the
+/// message's HTML source on disk (`MessageBubbleViewModel.sourceRevision`). Built from values
+/// the row and the bubble already hold, so the card's body reads no file and hashes nothing
+/// (architecture review 2026-11, `web-content-rendering#4` step 3, `chat-transcript-ui#4`): the
+/// key it replaced read the file's signature through the HTML boundary's lock and computed five
+/// SHA-256s at every body evaluation. The revision starts at 0 and moves only on a change, so the
+/// key never changes after the first load for a value that was only not known yet, which would
+/// load every card twice.
+struct EmailContentSectionLoadKey: Equatable {
+    let messageId: String
+    let loadSignatureComponents: MessageBubbleLoadSignatureComponents
+    let subject: String?
+    /// The header's address, which the request sends: the components carry the effective
+    /// sender's (`ChatMessageRowModelMapper`), which can be another one.
+    let senderEmail: String?
+    let isNewsletter: Bool
+    let isForwardedEmail: Bool
+    let isDarkMode: Bool
+    let cleanupMode: HTMLContentCleanupMode
+    /// Gates the reservation card in the pipeline request, so a row whose .ics metadata lands
+    /// after mount must reload into it.
+    let isLikelyCalendarInvite: Bool
+    let sourceRevision: Int
 }
 
-extension HTMLContentHandler: HTMLSourceSignaturing {}
+/// The identity of a card's background warm of the full original HTML: the message, where its
+/// body is stored, and the bubble's source revision, so a recovered or rewritten source warms the
+/// new content. The original's render is forced light, so no appearance is in it: one warm serves
+/// both.
+struct EmailContentSectionWarmKey: Equatable {
+    let messageId: String
+    let bodyStorageURI: String?
+    let sourceRevision: Int
+}
 
 /// Container view that routes chat previews by content type.
 /// Newsletter and strongly-structured transactional emails render as derived native cards.
@@ -26,7 +57,9 @@ struct EmailContentSection: View {
     @State private var isPreparingFullEmailOpen = false
     private let originalEmailSourceWarmer: any OriginalEmailSourceWarming
     private let fullEmailOpener: any FullEmailOpening
-    private let htmlSourceSignaturer: any HTMLSourceSignaturing
+    /// The bubble's count of changes to the message's HTML source on disk
+    /// (`MessageBubbleViewModel.sourceRevision`), which both task keys carry.
+    private let sourceRevision: Int
     private let previewPipeline = EmailPreviewPipeline.shared
 
     @MainActor
@@ -35,50 +68,48 @@ struct EmailContentSection: View {
         onOpenFullMessage: @escaping (EmailReaderOpenSource) -> Void,
         originalEmailSourceWarmer: any OriginalEmailSourceWarming,
         fullEmailOpener: any FullEmailOpening,
-        htmlSourceSignaturer: any HTMLSourceSignaturing
+        sourceRevision: Int
     ) {
         self.message = message
         self.onOpenFullMessage = onOpenFullMessage
         self.originalEmailSourceWarmer = originalEmailSourceWarmer
         self.fullEmailOpener = fullEmailOpener
-        self.htmlSourceSignaturer = htmlSourceSignaturer
+        self.sourceRevision = sourceRevision
     }
 
-    private var loadKey: String {
-        Self.makeLoadKey(
-            for: message,
-            isDarkMode: colorScheme == .dark,
-            htmlSourceSignature: htmlSourceSignaturer.htmlSourceSignature(
-                messageId: message.id,
-                bodyStorageURI: message.bodyStorageURI
-            )
-        )
+    private var loadKey: EmailContentSectionLoadKey {
+        Self.makeLoadKey(for: message, isDarkMode: colorScheme == .dark, sourceRevision: sourceRevision)
     }
 
-    /// Identity for the background full-view warm task. The original-email render is appearance
-    /// independent (forced light), so this deliberately omits dark mode: a single warm serves both.
-    /// Keyed on the source signature so a recovered/changed source re-warms the new content.
-    private var warmFullEmailKey: String {
-        let sourceSignature = htmlSourceSignaturer.htmlSourceSignature(
-            messageId: message.id,
-            bodyStorageURI: message.bodyStorageURI
-        )
-        return "\(message.id)|\(message.bodyStorageURI ?? "")|warm-original|source:\(sourceSignature)"
+    private var warmFullEmailKey: EmailContentSectionWarmKey {
+        Self.makeWarmKey(for: message, sourceRevision: sourceRevision)
     }
 
     static func makeLoadKey(
         for message: ChatMessageRowModel,
         isDarkMode: Bool,
-        htmlSourceSignature: String?
-    ) -> String {
-        let bodyTextFingerprint = contentFingerprint(for: message.bodyText)
-        let cleanedSnippetFingerprint = contentFingerprint(for: message.cleanedSnippet)
-        let subjectFingerprint = contentFingerprint(for: message.subject)
-        let senderEmailFingerprint = contentFingerprint(for: message.senderEmail)
-        let senderNameFingerprint = contentFingerprint(for: message.senderName)
-        // `isLikelyCalendarInvite` gates the reservation card in the pipeline request, so a
-        // row whose .ics metadata lands after mount must reload into it.
-        return "\(message.id)|\(message.bodyStorageURI ?? "")|\(bodyTextFingerprint)|\(cleanedSnippetFingerprint)|\(subjectFingerprint)|\(senderEmailFingerprint)|\(senderNameFingerprint)|\(isDarkMode)|\(message.htmlDisplayCleanupMode.rawValue)|calendar:\(message.isLikelyCalendarInvite)|source:\(htmlSourceSignature ?? "unknown")"
+        sourceRevision: Int
+    ) -> EmailContentSectionLoadKey {
+        EmailContentSectionLoadKey(
+            messageId: message.id,
+            loadSignatureComponents: message.loadSignatureComponents,
+            subject: message.subject,
+            senderEmail: message.senderEmail,
+            isNewsletter: message.isNewsletter,
+            isForwardedEmail: message.isForwardedEmail,
+            isDarkMode: isDarkMode,
+            cleanupMode: message.htmlDisplayCleanupMode,
+            isLikelyCalendarInvite: message.isLikelyCalendarInvite,
+            sourceRevision: sourceRevision
+        )
+    }
+
+    static func makeWarmKey(for message: ChatMessageRowModel, sourceRevision: Int) -> EmailContentSectionWarmKey {
+        EmailContentSectionWarmKey(
+            messageId: message.id,
+            bodyStorageURI: message.bodyStorageURI,
+            sourceRevision: sourceRevision
+        )
     }
 
     var body: some View {
@@ -341,7 +372,8 @@ struct EmailContentSection: View {
             isDarkMode: isDarkMode,
             senderEmail: message.senderEmail,
             message: messageForInlineAttachments,
-            messageId: message.id
+            messageId: message.id,
+            derivedValues: payload.derivedValues
         )
         .allowsHitTesting(false)
         .emailPreviewCardChrome()
@@ -367,17 +399,6 @@ struct EmailContentSection: View {
         }
 
         return resolved
-    }
-
-    private static func contentFingerprint(for text: String?) -> String {
-        guard let text else {
-            return "nil"
-        }
-
-        return SHA256.hash(data: Data(text.utf8))
-            .prefix(8)
-            .map { String(format: "%02x", $0) }
-            .joined()
     }
 
     static func originalEmailWarmRequest(for message: ChatMessageRowModel) -> OriginalEmailWarmRequest {
