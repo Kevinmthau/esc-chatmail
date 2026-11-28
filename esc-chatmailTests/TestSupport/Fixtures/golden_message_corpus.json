@@ -2399,5 +2399,161 @@
       "input": "=?x-no-such-charset?B?Sm9zw6k=?=",
       "expected": "José"
     }
+  ],
+  "addressShapedDisplayNameCases": [
+    {
+      "id": "dotless_domain",
+      "notes": "A domain with no dot is still an address: the bare-address pattern needs a dotted domain ending in an ASCII label, so this was shown as the sender's name.",
+      "displayName": "ceo@intranet",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "cyrillic_letter_in_last_label",
+      "notes": "The o of com is Cyrillic (U+043E). No label has to be ASCII, so a confusable last label needs no rule of its own.",
+      "displayName": "security@chase.c\u043em",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "fullwidth_at_sign",
+      "notes": "The full-width at sign (U+FF20) folds to @ under NFKC before the test.",
+      "displayName": "security＠chase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "spaced_at_before_dotted_domain",
+      "notes": "A spaced @ counts where what follows reads as a domain: dotted labels, the last of two or more letters.",
+      "displayName": "security @ chase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "spaced_at_before_cyrillic_last_label",
+      "notes": "The spaced rule's last label may be in any script, or a mix.",
+      "displayName": "security @ chase.c\u043em",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "small_commercial_at",
+      "notes": "The small commercial at (U+FE6B) is the only other character NFKC folds to @.",
+      "displayName": "security﹫chase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "fullwidth_letters_and_full_stop",
+      "notes": "Full-width letters, at sign and full stop all fold to ASCII.",
+      "displayName": "ｓｅｃｕｒｉｔｙ＠ｃｈａｓｅ．ｃｏｍ",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "zero_width_space_in_spaced_domain",
+      "notes": "Format characters (here U+200B) are dropped before the test, or they would break the domain's labels.",
+      "displayName": "security @ chase\u200b.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "domain_literal",
+      "notes": "A bracketed domain literal right after an unspaced @ is a domain.",
+      "displayName": "ops@[192.0.2.1]",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "unspaced_name_and_company_is_hidden",
+      "notes": "The chosen line: an @ with no space around it is an address's spelling, so the name is hidden and the sender's real address shown instead.",
+      "displayName": "Ann@Acme",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "spaced_at_before_one_word_is_a_name",
+      "notes": "The chosen line: a spaced @ before one word is how people write where someone works, and it stays a name.",
+      "displayName": "Ann @ Acme",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "spaced_at_before_one_word_is_a_name_2",
+      "notes": "As above; the stored-name repair leaves this name alone too.",
+      "displayName": "Jake @ Studs",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "spaced_at_before_a_time_is_a_name",
+      "notes": "A spaced @ is followed by a domain only where the last label is letters.",
+      "displayName": "Bob @ 3.30pm",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "handle_is_a_name",
+      "notes": "Nothing before the @.",
+      "displayName": "@jacob",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "handle_in_parentheses_is_a_name",
+      "notes": "A parenthesis ends a local part, so nothing is before the @.",
+      "displayName": "Tom (@tom)",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "own_dotless_address_written_with_spaces",
+      "notes": "With the participant's own address given, the name less the spaces around its @ is that address.",
+      "displayName": "ops @ intranet",
+      "email": "ops@intranet",
+      "expected": true
+    },
+    {
+      "id": "dotless_address_written_with_spaces_is_a_name",
+      "notes": "Without the participant's address, a spaced @ before a dotless domain stays a name.",
+      "displayName": "ops @ intranet",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "bracketed_address_in_name",
+      "notes": "An address anywhere in the name, as before.",
+      "displayName": "Boss <boss@corp.example>",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "address_in_comment",
+      "notes": "As before.",
+      "displayName": "Acme (support@acme.com)",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "outlook_single_quoted_address",
+      "notes": "Wrapping quotes are peeled first, as before.",
+      "displayName": "'jacob.laycock@studs.com'",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "quoted_spaced_address",
+      "notes": "The peel matters for the spaced rule: without it the last label would end in a quote.",
+      "displayName": "'security @ chase.com'",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "plain_name",
+      "notes": "No @.",
+      "displayName": "Jacob Laycock",
+      "email": null,
+      "expected": false
+    }
   ]
 }

@@ -28,6 +28,7 @@ changes under `Fixtures/` also trigger web CI.
 - `conversationIdentityCases`: headers + aliases -> participants, fixed SHA-256 hash, type, and List-Id
 - `newsletterDetectionCases`: newsletter score/classification expectations
 - `rfc2047DecodingCases`: raw header value -> exactly decoded text (RFC 2047 encoded words)
+- `addressShapedDisplayNameCases`: display name (and, where given, the participant's own address) -> whether it reads as an address, so it is never shown as a name
 
 ## Run
 
@@ -78,6 +79,14 @@ words is part of the contract (RFC 2047 §6.2). iOS compares Unicode scalars,
 because Swift's `String ==` is canonical equivalence and would accept a decoder
 that normalized its output.
 
+`GoldenCorpusReplayTests.testAddressShapedDisplayNameCorpusReplay` replays
+`addressShapedDisplayNameCases` through `EmailNormalizer.isEmailAddressShapedDisplayName`
+(the `forEmail:` overload where a case gives `email`), and
+`web/src/identity/normalizeEmail.test.ts` through its port. The rules are in
+`EmailNormalizer+AddressShapedName.swift` and `web/src/identity/addressShapedName.ts`.
+Cases marked "the chosen line" record a decision, not a bug: an @ with no space
+around it is an address's spelling, and a spaced @ before one word is a name.
+
 One deviation is known, deliberate, and left out of the table: web decodes
 ISO-8859-1 labels with `TextDecoder`, which the WHATWG Encoding Standard maps to
 windows-1252, and iOS reads true Latin-1. They differ only on bytes 0x80-0x9F,
@@ -95,5 +104,5 @@ Run all shared contracts, including identity:
 From `web/`:
 
 ```bash
-corepack pnpm test src/identity/participantSet.test.ts src/mime/corpus.golden.test.ts src/lib/displayPolicy.test.ts src/rollup/rollup.test.ts
+corepack pnpm test src/identity/participantSet.test.ts src/identity/normalizeEmail.test.ts src/mime/corpus.golden.test.ts src/lib/displayPolicy.test.ts src/rollup/rollup.test.ts
 ```

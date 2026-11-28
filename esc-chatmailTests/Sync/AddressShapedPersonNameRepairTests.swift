@@ -224,11 +224,77 @@ final class AddressShapedPersonNameRepairTests: XCTestCase {
 
         await runRepair()
 
-        // Revert-check: the `forEmail:` argument of the storedName guard in
-        // repairAddressShapedPersonDisplayNamesIfNeeded (the bare test skips
-        // the row and it keeps the address).
+        // Revert-check: removing both `foldedTextHasAddressShape` from
+        // `EmailNormalizer.embedsBareOrBracketedAddress` and the
+        // participant's-own term in `isEmailAddressShapedDisplayName(_:forEmail:)`
+        // fails this test (the row is not selected and keeps the address);
+        // either one alone keeps it passing. The `forEmail:` argument of the
+        // storedName guard is pinned by the spaced variant below.
         let name = try await storedDisplayName(forEmail: priya)
         XCTAssertEqual(name, "Priya Shah")
+    }
+
+    /// Her own dotless address written with spaces around the @ is the shape
+    /// the spaced rule leaves to names, so only the `forEmail:` form selects it.
+    func testRepair_storedNameIsOwnDotlessAddressWithSpaces_recoversName() async throws {
+        let alice = self.alice!
+        let priya = "priya.\(UUID().uuidString.prefix(8).lowercased())@intranet"
+        let spaced = priya.replacingOccurrences(of: "@", with: " @ ")
+        try await seed { context in
+            let person = PersonBuilder().withEmail(priya).withDisplayName(spaced).build(in: context)
+            let sender = PersonBuilder().withEmail(alice).withDisplayName("Alice Smith").build(in: context)
+            Self.addMessage(
+                id: "to-spaced-priya",
+                date: Date(timeIntervalSince1970: 1_000),
+                senderEmail: alice,
+                senderName: "Alice Smith",
+                rawTo: "Priya Shah <\(priya)>",
+                participants: [(sender, .from), (person, .to)],
+                in: context
+            )
+        }
+
+        await runRepair()
+
+        // Revert-check: the `forEmail:` argument of the storedName guard in
+        // repairAddressShapedPersonDisplayNamesIfNeeded (the one-argument test
+        // leaves the spaced dotless name to names, and the row keeps it).
+        let name = try await storedDisplayName(forEmail: priya)
+        XCTAssertEqual(name, "Priya Shah")
+    }
+
+    /// A store that latched the V2 pass before the shape test learned the
+    /// full-width ＠ must run this one, and its scan must find the ＠, which is
+    /// not "@".
+    ///
+    /// Revert-check: restoring `DataCleanupService.addressShapedPersonNameRepairKey`
+    /// to "hasRepairedAddressShapedPersonNamesV2" fails this test (the pass
+    /// returns at its flag guard), and so does dropping the U+FF20 term from
+    /// the pass's fetch predicate (the row is never read).
+    func testRepair_storeLatchedV2Pass_stillRepairsFullWidthAtSignName() async throws {
+        let jake = self.jake!
+        let alice = self.alice!
+        let fullWidth = jake.replacingOccurrences(of: "@", with: "\u{FF20}")
+        try await seed { context in
+            let person = PersonBuilder().withEmail(jake).withDisplayName(fullWidth).build(in: context)
+            let sender = PersonBuilder().withEmail(alice).withDisplayName("Alice Smith").build(in: context)
+            Self.addMessage(
+                id: "to-fullwidth-jake",
+                date: Date(timeIntervalSince1970: 1_000),
+                senderEmail: alice,
+                senderName: "Alice Smith",
+                rawTo: "Jake Laycock <\(jake)>",
+                participants: [(sender, .from), (person, .to)],
+                in: context
+            )
+        }
+        migrationFlags.set(true, forKey: "hasRepairedAddressShapedPersonNamesV2")
+
+        await runRepair()
+
+        let name = try await storedDisplayName(forEmail: jake)
+        XCTAssertEqual(name, "Jake Laycock")
+        XCTAssertTrue(migrationFlags.bool(forKey: DataCleanupService.addressShapedPersonNameRepairKey))
     }
 
     /// The only header naming her repeats her dotless address in other
@@ -267,9 +333,11 @@ final class AddressShapedPersonNameRepairTests: XCTestCase {
     /// quotes on, which the shape test used to miss, so the pass skipped the
     /// row. The quoted Cc name itself must not be the recovered name either.
     ///
-    /// Revert-check: removing the `strippingWrappingQuotes` call in
-    /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)` fails this
-    /// test (the row is not selected and keeps the quoted address).
+    /// HONEST SCOPE: removing the `strippingWrappingQuotes` call in
+    /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)` keeps this
+    /// passing, because any unspaced `local@domain` is caught with its quotes
+    /// on. `EmailNormalizerTests`' single-quoted own-address and ranking tests
+    /// pin that peel, with a spaced address.
     func testRepair_storedNameIsOutlookSingleQuotedAddress_recoversName() async throws {
         try await seedJakeWithOutlookQuotedStoredName()
 

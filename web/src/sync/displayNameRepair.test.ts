@@ -465,18 +465,41 @@ describe('repairAddressShapedPersonDisplayNamesIfNeeded', () => {
     expect((await db.people.get(JACOB))?.displayName).toBe(`'${JACOB}'`)
   })
 
-  // A header that repeats a dotless address (`"ops@intranet" <ops@intranet>`)
-  // stores a name the bare-address pattern does not match.
+  // The person's own dotless address written with spaces around the @ is the
+  // shape the spaced rule leaves to names, so only the `email` form selects it.
+  // (Written with no space it is selected by the one-argument test too.)
   // Revert-check: dropping the `person.email` argument from the selection's
   // `isEmailAddressShapedDisplayName` call fails this test.
   it("selects a row that holds the person's own dotless address", async () => {
-    await db.people.put({ email: 'ops@intranet', displayName: 'ops@intranet' })
+    await db.people.put({ email: 'ops@intranet', displayName: 'ops @ intranet' })
     await db.messages.add(msgRow({ id: 'ops', conversationId: 'c' }))
     await db.msgParticipants.add(participant('ops', 'ops@intranet', 'from', 'Ops Team'))
 
     await repairAddressShapedPersonDisplayNamesIfNeeded(db)
 
     expect((await db.people.get('ops@intranet'))?.displayName).toBe('Ops Team')
+  })
+
+  // A store that latched V1 before the shape test learned the full-width ＠
+  // must run this pass, and re-derive the title that spells the ＠, which is
+  // not "@".
+  // Revert-check: restoring `ADDRESS_SHAPED_PERSON_NAME_REPAIR_KEY` to
+  // 'repairedAddressShapedPersonNamesV1' fails this test (the pass returns at
+  // its flag), and so does dropping `addressShapeFolded` from the title filter
+  // passed to `refreshConversationTitles` (the title keeps the address).
+  it('repairs a full-width at sign name in a store that latched V1', async () => {
+    const fullWidth = JACOB.replace('@', '\uff20')
+    await db.syncState.put({ key: 'repairedAddressShapedPersonNamesV1', value: true })
+    await db.people.put({ email: JACOB, displayName: fullWidth })
+    await addConversation('solo', [JACOB], fullWidth)
+    await db.messages.add(msgRow({ id: 'named', conversationId: 'solo' }))
+    await db.msgParticipants.add(participant('named', JACOB, 'from', 'Jake'))
+
+    await repairAddressShapedPersonDisplayNamesIfNeeded(db)
+
+    expect((await db.people.get(JACOB))?.displayName).toBe('Jake')
+    expect(await title('solo')).toBe('Jake')
+    expect(await flag(ADDRESS_SHAPED_PERSON_NAME_REPAIR_KEY)).toBe(true)
   })
 
   // Revert-check: writing the flag only when every selected row recovered a

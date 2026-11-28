@@ -565,33 +565,98 @@ final class EmailNormalizerTests: XCTestCase {
         XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("Jacob @ Studs"))
     }
 
-    /// Header extraction takes any bracketed address, but the bare pattern
-    /// needs a dotted domain ending in an ASCII label, so these repeated
-    /// addresses are recognized only by matching the participant's own.
+    /// The bare pattern needs a dotted domain ending in an ASCII label, so a
+    /// dotless, internationalized or domain-literal address used to count only
+    /// where it was the participant's own. Any `local@domain` written with no
+    /// space counts now, another participant's included: `ceo@intranet` was
+    /// shown as a sender's name (architecture review 2026-11, found in the
+    /// accessibility review).
     ///
-    /// Revert-check: removing the `normalize(displayName) == normalize(email)`
+    /// Revert-check: dropping `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` fails this test.
+    func testIsEmailAddressShapedDisplayName_dotlessInternationalizedOrLiteralAddress_isRecognizedOnItsOwn() {
+        for address in ["ops@intranet", "jose@correo.españa", "ops@[192.0.2.1]", "security@chase.c\u{043E}m"] {
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(address), address)
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(address, forEmail: "admin@intranet"), address)
+        }
+        XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("Ops", forEmail: "ops@intranet"))
+    }
+
+    /// The full-width ＠ (U+FF20) and the small ﹫ (U+FE6B) fold to @, and so
+    /// do full-width letters to ASCII, before the test; a zero-width space is
+    /// dropped.
+    ///
+    /// Revert-check: dropping `precomposedStringWithCompatibilityMapping` from
+    /// `EmailNormalizer.addressShapeFolded` fails this test.
+    func testIsEmailAddressShapedDisplayName_compatibilityForms_areFoldedFirst() {
+        for name in [
+            "security\u{FF20}chase.com",
+            "security\u{FE6B}chase.com",
+            "\u{FF53}\u{FF45}\u{FF43}\u{FF20}\u{FF43}\u{FF48}\u{FF41}\u{FF53}\u{FF45}\u{FF0E}\u{FF43}\u{FF4F}\u{FF4D}"
+        ] {
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name), name)
+        }
+    }
+
+    /// Revert-check: removing the `generalCategory != .format` filter in
+    /// `EmailNormalizer.addressShapeFolded` fails this test (the zero-width
+    /// space breaks the spaced domain's first label).
+    func testIsEmailAddressShapedDisplayName_formatCharacters_areDroppedFirst() {
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("security @ chase\u{200B}.com"))
+    }
+
+    /// A spaced @ counts only before a dotted domain whose last label is two
+    /// or more letters, in any script: so `security @ chase.com` is an
+    /// address and `Jacob @ Studs` stays a name, by choice.
+    ///
+    /// Revert-check: making `EmailNormalizer.hasAddressShape` return false
+    /// for a spaced @ fails this test; dropping its `isHostShaped` check fails
+    /// it too (`Jacob @ Studs` is then hidden).
+    func testIsEmailAddressShapedDisplayName_spacedAt_countsOnlyBeforeADottedDomain() {
+        for name in ["security @ chase.com", "security@ chase.com", "security @chase.com", "security @ chase.c\u{043E}m", "Sales  @  mail.acme.co.uk"] {
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name), name)
+        }
+        for name in ["Jacob @ Studs", "Ann @ Acme", "Bob @ 3.30pm", "Ann @ .com", "Tom (@tom)"] {
+            XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName(name), name)
+        }
+    }
+
+    /// The participant's own dotless address written with spaces is the one
+    /// shape the spaced rule leaves to names that the `forEmail:` overload
+    /// still catches.
+    ///
+    /// Revert-check: removing the `normalize(foldedTextWithoutSpacesAroundAt(folded)) == normalize(email)`
     /// term in `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)`
     /// fails this test.
-    func testIsEmailAddressShapedDisplayName_forEmail_recognizesOwnAddressTheBarePatternMisses() {
-        for address in ["ops@intranet", "jose@correo.españa", "ops@[192.0.2.1]"] {
-            XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName(address), "Precondition: \(address)")
-            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(address, forEmail: address), address)
+    func testIsEmailAddressShapedDisplayName_forEmail_recognizesOwnDotlessAddressWrittenWithSpaces() {
+        for (name, address) in [("ops @ intranet", "ops@intranet"), ("OPS @ Intranet", "ops@intranet"), ("ops @ [192.0.2.1]", "ops@[192.0.2.1]")] {
+            XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName(name), "Precondition: \(name)")
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name, forEmail: address), name)
         }
-        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("OPS@Intranet", forEmail: "ops@intranet"))
-        XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("Ops", forEmail: "ops@intranet"))
         XCTAssertFalse(
-            EmailNormalizer.isEmailAddressShapedDisplayName("ops@intranet", forEmail: "admin@intranet"),
-            "Another dotless address is out of reach without the participant's own"
+            EmailNormalizer.isEmailAddressShapedDisplayName("ops @ intranet", forEmail: "admin@intranet"),
+            "Another participant's spaced dotless address stays a name"
         )
     }
 
-    /// Revert-check: removing the `normalize(displayName) == normalize(email)`
+    /// Revert-check: removing the `normalize(foldedTextWithoutSpacesAroundAt(folded)) == normalize(email)`
     /// term in `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)`
-    /// fails this test (each address outranked the one-word name by length).
-    func testIsBetterDisplayName_forEmail_ownAddressTheBarePatternMissesNeverReplacesName() {
+    /// fails this test (each spaced address outranked the one-word name by length).
+    func testIsBetterDisplayName_forEmail_ownSpacedDotlessAddressNeverReplacesName() {
+        for (spaced, address, name) in [("ops @ intranet", "ops@intranet", "Ops"), ("ops @ [192.0.2.1]", "ops@[192.0.2.1]", "Ops")] {
+            XCTAssertFalse(EmailNormalizer.isBetterDisplayName(spaced, than: name, forEmail: address), spaced)
+            XCTAssertTrue(EmailNormalizer.isBetterDisplayName(name, than: spaced, forEmail: address), spaced)
+        }
+    }
+
+    /// Revert-check: dropping `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` fails this test (another
+    /// participant's dotless address outranked the one-word name by length,
+    /// where only the participant's own was caught before).
+    func testIsBetterDisplayName_forEmail_anotherDotlessAddressNeverReplacesName() {
         for (address, name) in [("ops@intranet", "Ops"), ("jose@correo.españa", "José"), ("ops@[192.0.2.1]", "Ops")] {
-            XCTAssertFalse(EmailNormalizer.isBetterDisplayName(address, than: name, forEmail: address), address)
-            XCTAssertTrue(EmailNormalizer.isBetterDisplayName(name, than: address, forEmail: address), address)
+            XCTAssertFalse(EmailNormalizer.isBetterDisplayName(address, than: name, forEmail: "admin@intranet"), address)
+            XCTAssertTrue(EmailNormalizer.isBetterDisplayName(name, than: address, forEmail: "admin@intranet"), address)
         }
     }
 
@@ -602,9 +667,14 @@ final class EmailNormalizerTests: XCTestCase {
     ///
     /// Revert-check: removing the `strippingWrappingQuotes` call in
     /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:)` fails this test.
+    ///
+    /// An unspaced address is caught with its quotes on too, now that any
+    /// `local@domain` counts; the peel is what lets a quoted spaced address
+    /// end in its domain's letters rather than the quote.
     func testIsEmailAddressShapedDisplayName_outlookSingleQuotedAddress_isRecognized() {
         XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("'jacob.laycock@studs.com'"))
         XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(" 'jacob.laycock@studs.com' "))
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("'security @ chase.com'"))
         XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("'Jacob Laycock'"))
         XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("'Jacob @ Studs'"))
     }
@@ -621,16 +691,22 @@ final class EmailNormalizerTests: XCTestCase {
             XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(quoted), quoted)
             XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(quoted, forEmail: email), quoted)
         }
+        // An unspaced address is caught with its quotes on; the spaced form
+        // is what needs every pair and every layer peeled.
+        let spaced = "security @ chase.com"
+        for quoted in ["\u{2018}\(spaced)\u{2019}", "\u{201C}\(spaced)\u{201D}", "\u{00AB}\(spaced)\u{00BB}", "''\(spaced)''"] {
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(quoted), quoted)
+        }
         XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("\u{2018}Jacob Laycock\u{2019}"))
     }
 
     /// Revert-check: removing the `strippingWrappingQuotes` call in
     /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)` fails this
-    /// test (the bare pattern misses a dotless address, and the quotes broke the
-    /// match with the participant's own).
+    /// test (the spaced rule leaves a dotless domain to names, and the quotes
+    /// broke the match with the participant's own).
     func testIsEmailAddressShapedDisplayName_forEmail_recognizesSingleQuotedOwnDotlessAddress() {
-        XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("'ops@intranet'"), "Precondition")
-        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("'ops@intranet'", forEmail: "ops@intranet"))
+        XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("'ops @ intranet'"), "Precondition")
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("'ops @ intranet'", forEmail: "ops@intranet"))
     }
 
     /// A row stored before sanitizing peeled the quotes holds the quoted
@@ -641,15 +717,18 @@ final class EmailNormalizerTests: XCTestCase {
     /// `EmailNormalizer.isBetterDisplayName(_:than:forEmail:)` (ranking the
     /// names as stored) and the `strippingWrappingQuotes` call in
     /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)` fails this
-    /// test (the quoted address outranked "Jake" as the longer one-part name,
-    /// and the address-derived "Jacob Laycock" on comparison parts); either one
-    /// alone keeps it passing.
+    /// test (the quoted spaced address outranked "Jake" and the
+    /// address-derived "Jacob Laycock" on comparison parts); either one alone
+    /// keeps it passing. The unspaced quoted address is caught with its quotes
+    /// on, now that any `local@domain` counts, so only the spaced one needs a
+    /// peel.
     func testIsBetterDisplayName_forEmail_outlookSingleQuotedAddressNeverReplacesName() {
         let email = "jacob.laycock@studs.com"
-        let quoted = "'\(email)'"
-        for name in ["Jake", "Jacob Laycock"] {
-            XCTAssertFalse(EmailNormalizer.isBetterDisplayName(quoted, than: name, forEmail: email), name)
-            XCTAssertTrue(EmailNormalizer.isBetterDisplayName(name, than: quoted, forEmail: email), name)
+        for quoted in ["'\(email)'", "'jacob.laycock @ studs.com'"] {
+            for name in ["Jake", "Jacob Laycock"] {
+                XCTAssertFalse(EmailNormalizer.isBetterDisplayName(quoted, than: name, forEmail: email), "\(quoted) over \(name)")
+                XCTAssertTrue(EmailNormalizer.isBetterDisplayName(name, than: quoted, forEmail: email), "\(name) over \(quoted)")
+            }
         }
     }
 

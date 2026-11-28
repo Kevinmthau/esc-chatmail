@@ -1,5 +1,8 @@
 import Foundation
 
+/// Address and display-name reading for headers and names. Split across:
+/// - `EmailNormalizer.swift`: normalization, header mailboxes, display names
+/// - `EmailNormalizer+AddressShapedName.swift`: whether a display name reads as an address
 class EmailNormalizer {
     static func normalize(_ email: String) -> String {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -787,9 +790,12 @@ class EmailNormalizer {
     }
 
     /// True when a display name is, or embeds, an email address rather than a
-    /// name. `PersonDisplayNameResolver` never shows such a name. Only an
-    /// address the bare-address pattern matches counts: a dotted domain ending
-    /// in an ASCII label of two or more letters.
+    /// name. `PersonDisplayNameResolver` never shows such a name. The name is
+    /// folded first (NFKC, less format characters), and then any address the
+    /// bracketed or bare pattern finds anywhere counts, and so does any
+    /// `local@domain` with no space around its @, whatever the domain, and a
+    /// spaced @ followed by a dotted domain
+    /// (`EmailNormalizer+AddressShapedName.swift` has the rules and why).
     ///
     /// Outlook and Exchange write a recipient that has no name as
     /// `"'jacob.laycock@studs.com'" <jacob.laycock@studs.com>`. Header
@@ -800,26 +806,29 @@ class EmailNormalizer {
     /// rows stored before it still hold `'addr'`, so wrapping quotes
     /// (`strippingWrappingQuotes(_:)`) are still peeled before matching.
     static func isEmailAddressShapedDisplayName(_ displayName: String) -> Bool {
-        embedsBareOrBracketedAddress(strippingWrappingQuotes(displayName))
+        embedsBareOrBracketedAddress(addressShapeFolded(strippingWrappingQuotes(displayName)))
     }
 
     /// `isEmailAddressShapedDisplayName(_:)`, or the name, less its wrapping
-    /// quotes, is `email` itself. Header extraction takes any address inside
-    /// angle brackets, so a header that repeats a dotless, internationalized
-    /// or domain-literal address (`"ops@intranet" <ops@intranet>`) yields a
-    /// name the bare pattern does not match; comparing with the participant's
-    /// own address still catches it. `isBetterDisplayName(_:than:forEmail:)`
-    /// never lets such a name replace a name.
+    /// quotes and the spaces around its @, is `email` itself. A dotless,
+    /// internationalized or domain-literal address written with no space
+    /// (`"ops@intranet" <ops@intranet>`) is caught without it; what this adds
+    /// is the participant's own such address written with spaces
+    /// (`ops @ intranet`), which the spaced rule leaves to names because its
+    /// domain has no dot. `isBetterDisplayName(_:than:forEmail:)` never lets
+    /// such a name replace a name.
     static func isEmailAddressShapedDisplayName(_ displayName: String, forEmail email: String) -> Bool {
-        let candidate = strippingWrappingQuotes(displayName)
-        return embedsBareOrBracketedAddress(candidate)
-            || (candidate.contains("@") && normalize(candidate) == normalize(email))
+        let folded = addressShapeFolded(strippingWrappingQuotes(displayName))
+        return embedsBareOrBracketedAddress(folded)
+            || (folded.contains("@") && normalize(foldedTextWithoutSpacesAroundAt(folded)) == normalize(email))
     }
 
     /// The match both `isEmailAddressShapedDisplayName` overloads share, on a
-    /// value whose wrapping quotes are already peeled.
-    private static func embedsBareOrBracketedAddress(_ candidate: String) -> Bool {
-        candidate.contains("@") && firstAddressAnywhere(in: candidate) != nil
+    /// value whose wrapping quotes are already peeled and which is already
+    /// folded (`addressShapeFolded`).
+    private static func embedsBareOrBracketedAddress(_ folded: String) -> Bool {
+        folded.contains("@")
+            && (firstAddressAnywhere(in: folded) != nil || foldedTextHasAddressShape(folded))
     }
 
     private static let wrappingQuotePairs: [(open: Character, close: Character)] = [

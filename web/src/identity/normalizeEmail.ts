@@ -5,6 +5,11 @@
 // so normalizeEmail.test.ts ports EmailNormalizerTests' cases instead.
 
 import { containsEncodedWord, decodeRfc2047 } from '@/mime/rfc2047Decoder'
+import {
+  addressShapeFolded,
+  foldedTextHasAddressShape,
+  foldedTextWithoutSpacesAroundAt,
+} from '@/identity/addressShapedName'
 
 /**
  * Swift `CharacterSet.whitespacesAndNewlines`: Unicode category Z (Zs, Zl,
@@ -820,14 +825,15 @@ export function isBetterDisplayNameForEmail(
 
 /**
  * True when a display name is, or embeds, an email address rather than a
- * name. Only an address the bare-address pattern matches counts — a dotted
- * domain ending in an ASCII label of two or more letters — unless `email` is
- * given: then the name, less its wrapping quotes, being `email` itself also
- * counts. Header extraction takes any address inside angle brackets, so a
- * header that repeats a dotless, internationalized or domain-literal address
- * (`"ops@intranet" <ops@intranet>`) yields a name the bare pattern does not
- * match; comparing with the participant's own address still catches it.
- * `isBetterDisplayNameForEmail` never lets such a name replace a name.
+ * name. The name is folded first (NFKC, less format characters), and then any
+ * address the bracketed or bare pattern finds anywhere counts, and so does any
+ * `local@domain` with no space around its @, whatever the domain, and a spaced
+ * @ followed by a dotted domain (`addressShapedName.ts` has the rules and
+ * why). With `email` given, the name, less its wrapping quotes and the spaces
+ * around its @, being `email` itself also counts: that adds the participant's
+ * own dotless address written with spaces (`ops @ intranet`), which the spaced
+ * rule leaves to names. `isBetterDisplayNameForEmail` never lets such a name
+ * replace a name.
  *
  * Outlook and Exchange write a recipient that has no name as
  * `"'jacob.laycock@studs.com'" <jacob.laycock@studs.com>`, and the bare
@@ -836,10 +842,13 @@ export function isBetterDisplayNameForEmail(
  * peeled before matching.
  */
 export function isEmailAddressShapedDisplayName(displayName: string, email?: string): boolean {
-  const candidate = stripWrappingQuotes(displayName)
-  if (!candidate.includes('@')) return false
-  if (firstAddressAnywhere(candidate) !== null) return true
-  return email !== undefined && normalizeEmail(candidate) === normalizeEmail(email)
+  const folded = addressShapeFolded(stripWrappingQuotes(displayName))
+  if (!folded.includes('@')) return false
+  if (firstAddressAnywhere(folded) !== null || foldedTextHasAddressShape(folded)) return true
+  return (
+    email !== undefined &&
+    normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)
+  )
 }
 
 const WRAPPING_QUOTE_PAIRS: ReadonlyArray<readonly [open: string, close: string]> = [

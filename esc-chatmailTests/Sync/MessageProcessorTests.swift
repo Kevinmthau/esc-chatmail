@@ -1983,6 +1983,27 @@ final class GoldenCorpusReplayTests: XCTestCase {
         }
     }
 
+    /// A display name shaped like an address is never shown as the sender's
+    /// name. Replayed on web by `normalizeEmail.test.ts`, which reads the same
+    /// cases (`web/src/identity/addressShapedName.ts` ports the rules).
+    ///
+    /// Revert-check: dropping `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` fails `dotless_domain`
+    /// and `cyrillic_letter_in_last_label`; dropping the NFKC fold in
+    /// `EmailNormalizer.addressShapeFolded` fails `fullwidth_at_sign`; and
+    /// making `hasAddressShape` refuse a spaced @ fails
+    /// `spaced_at_before_dotted_domain`.
+    func testAddressShapedDisplayNameCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.addressShapedDisplayNameCases.isEmpty)
+        for scenario in corpus.addressShapedDisplayNameCases {
+            let shaped = scenario.email.map {
+                EmailNormalizer.isEmailAddressShapedDisplayName(scenario.displayName, forEmail: $0)
+            } ?? EmailNormalizer.isEmailAddressShapedDisplayName(scenario.displayName)
+            XCTAssertEqual(shaped, scenario.expected, "\(scenario.id): \(scenario.notes ?? "")")
+        }
+    }
+
     // MARK: - Corpus Loading
 
     private func loadCorpus() throws -> GoldenCorpus {
@@ -2017,6 +2038,7 @@ private struct GoldenCorpus: Decodable {
     let cleanedSnippetCases: [CleanedSnippetCase]
     let newsletterDetectionCases: [NewsletterDetectionCase]
     let rfc2047DecodingCases: [RFC2047DecodingCase]
+    let addressShapedDisplayNameCases: [AddressShapedDisplayNameCase]
 
     enum CodingKeys: String, CodingKey {
         case plainTextQuoteCleanupCases
@@ -2028,6 +2050,7 @@ private struct GoldenCorpus: Decodable {
         case cleanedSnippetCases
         case newsletterDetectionCases
         case rfc2047DecodingCases
+        case addressShapedDisplayNameCases
     }
 
     init(from decoder: Decoder) throws {
@@ -2041,6 +2064,10 @@ private struct GoldenCorpus: Decodable {
         cleanedSnippetCases = try container.decode([CleanedSnippetCase].self, forKey: .cleanedSnippetCases)
         newsletterDetectionCases = try container.decodeIfPresent([NewsletterDetectionCase].self, forKey: .newsletterDetectionCases) ?? []
         rfc2047DecodingCases = try container.decode([RFC2047DecodingCase].self, forKey: .rfc2047DecodingCases)
+        addressShapedDisplayNameCases = try container.decode(
+            [AddressShapedDisplayNameCase].self,
+            forKey: .addressShapedDisplayNameCases
+        )
     }
 }
 
@@ -2163,5 +2190,14 @@ private struct RFC2047DecodingCase: Decodable {
     let id: String
     let input: String
     let expected: String
+    let notes: String?
+}
+
+private struct AddressShapedDisplayNameCase: Decodable {
+    let id: String
+    let displayName: String
+    /// The participant's own address, for the `forEmail:` overload; nil for the one-argument form.
+    let email: String?
+    let expected: Bool
     let notes: String?
 }

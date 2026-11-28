@@ -2,11 +2,33 @@ import XCTest
 @testable import esc_chatmail
 
 final class PersonDisplayNameResolverTests: XCTestCase {
+    /// A name shaped like an address is shown and spoken as the sender's name
+    /// unless the shape test catches it. These four got past the bare-address
+    /// pattern (architecture review 2026-11, found in the accessibility review):
+    /// a dotless domain, a Cyrillic letter in the last label, the full-width ＠
+    /// and spaces around the @. The sender's real address is what shows instead.
+    /// A spaced @ before one word stays a name, by choice.
+    ///
+    /// Revert-check: dropping `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` fails this test.
+    func testSanitizedDisplayNames_namesShapedLikeAddresses_returnNil() {
+        let email = "attacker@example.net"
+        for name in ["ceo@intranet", "security@chase.c\u{043E}m", "security\u{FF20}chase.com", "security @ chase.com"] {
+            XCTAssertNil(PersonDisplayNameResolver.sanitizedExplicitDisplayName(name, forEmail: email), name)
+            XCTAssertNil(PersonDisplayNameResolver.sanitizedRealDisplayName(name, forEmail: email), name)
+        }
+        XCTAssertEqual(PersonDisplayNameResolver.sanitizedExplicitDisplayName("Ann @ Acme", forEmail: email), "Ann @ Acme")
+    }
+
     /// Outlook's `"'addr'" <addr>` leaves the address wrapped in single quotes,
     /// which the resolver used to show as the person's name.
     ///
-    /// Revert-check: removing the `strippingWrappingQuotes` call in
-    /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:)` fails this test.
+    /// HONEST SCOPE: the resolver peels the quotes itself
+    /// (`PersonDisplayNameResolver.normalizedCandidate(_:)`) before it asks
+    /// the shape test, and any unspaced `local@domain` is caught with its
+    /// quotes on, so removing the `strippingWrappingQuotes` call in
+    /// `EmailNormalizer.isEmailAddressShapedDisplayName(_:)` keeps this
+    /// passing. `EmailNormalizerTests` pins that call.
     func testSanitizedDisplayNames_outlookSingleQuotedAddress_returnNil() {
         let email = "jacob.laycock@studs.com"
         XCTAssertNil(PersonDisplayNameResolver.sanitizedExplicitDisplayName("'\(email)'", forEmail: email))
