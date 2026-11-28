@@ -86,6 +86,57 @@ final class EmailPreviewSnapshotDerivedValuesTests: XCTestCase {
         XCTAssertNotEqual(session.scaleForTesting, 0.5, "Precondition: the estimate changes the scale")
     }
 
+    /// The card's load hands the pipeline's values on: its cache key is built from them, hashing
+    /// nothing on the main thread, and its render request carries them, for the scale.
+    ///
+    /// Revert-check: dropping `derivedValues:` from the cache key in
+    /// `EmailPreviewSnapshotViewModel.loadSnapshot` fails the count; dropping it from the render
+    /// request there fails the recorded request (each run alone).
+    func testLoadSnapshot_handsTheDerivedValuesToTheKeyAndTheRender() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EmailPreviewSnapshotDerivedValuesTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let renderer = RecordingDerivedValuesRenderer()
+        let viewModel = EmailPreviewSnapshotViewModel(
+            cache: EmailPreviewSnapshotCache(cacheDirectory: directory),
+            renderer: renderer
+        )
+        let derived = HTMLPreviewDerivedValues(html: html)
+        let before = EmailPreviewSnapshotCacheKey.mainThreadComputationCountForTesting
+
+        await viewModel.loadSnapshot(
+            htmlContent: html,
+            previewCacheKey: "preview-key",
+            isDarkMode: false,
+            senderEmail: nil,
+            message: nil,
+            messageId: "derived-load",
+            derivedValues: derived,
+            containerWidth: 300
+        )
+
+        XCTAssertEqual(EmailPreviewSnapshotCacheKey.mainThreadComputationCountForTesting - before, 0)
+        XCTAssertEqual(renderer.requests.map(\.derivedValues), [derived])
+    }
+
+    /// The card's view hands its values to the load's task identity and to the load: built from
+    /// them, the identity hashes nothing at each body evaluation.
+    ///
+    /// Revert-check: dropping `derivedValues: derivedValues` from `loadIdentity(for:)`, or from
+    /// `snapshotLoadTask(width:)`'s `loadSnapshot` call, in `EmailPreviewSnapshotView` fails this
+    /// (each run alone).
+    /// HONEST SCOPE: pinned from source. The view's private functions run only inside SwiftUI,
+    /// and the key they build is byte-identical either way, so only the main-thread hash would
+    /// tell them apart, inside a body evaluation no test drives.
+    func testSnapshotView_handsItsDerivedValuesToTheIdentityAndTheLoad() throws {
+        let path = "esc-chatmail/Views/Components/EmailContent/EmailPreviewSnapshotView.swift"
+        let source = try repositorySource(path)
+        for marker in ["private func loadIdentity(for width: CGFloat) -> String {", "private func snapshotLoadTask(width: CGFloat) -> some View {"] {
+            let body = try sourceBlockRange(after: marker, open: "{", close: "}", in: source, path: path)
+            XCTAssertTrue(source[body].contains("derivedValues: derivedValues"), marker)
+        }
+    }
+
     /// The row hands the payload's values to its card.
     ///
     /// Revert-check: dropping `derivedValues: payload.derivedValues` from `EmailContentSection`
@@ -93,5 +144,21 @@ final class EmailPreviewSnapshotDerivedValuesTests: XCTestCase {
     func testEmailContentSection_passesThePayloadsDerivedValues() throws {
         let source = try repositorySource("esc-chatmail/Views/Components/EmailContent/EmailContentSection.swift")
         XCTAssertTrue(source.contains("derivedValues: payload.derivedValues"))
+    }
+}
+
+/// Records each render request and answers with a blank image.
+@MainActor
+private final class RecordingDerivedValuesRenderer: EmailPreviewSnapshotRendering {
+    private(set) var requests: [EmailPreviewSnapshotRequest] = []
+
+    func render(request: EmailPreviewSnapshotRequest) async throws -> EmailPreviewSnapshotResult {
+        requests.append(request)
+        return EmailPreviewSnapshotResult(
+            image: PlatformImage(),
+            displayHeight: 200,
+            pixelScale: 2,
+            cacheKey: request.cacheKey
+        )
     }
 }
