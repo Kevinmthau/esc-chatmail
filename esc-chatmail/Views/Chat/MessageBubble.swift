@@ -268,7 +268,7 @@ struct MessageBubble: View, Equatable {
                     forwardedDisplayContent: resolvedForwardedDisplayContent,
                     fullEmailOpener: fullEmailOpener,
                     originalEmailSourceWarmer: originalEmailSourceWarmer,
-                    htmlSourceSignaturer: htmlContentHandler,
+                    sourceRevision: viewModel.sourceRevision,
                     onOpenFullMessage: openFullMessage(source:),
                     sendRecoveryPrompt: recoveryPrompt,
                     onSendRecoveryTap: { isShowingSendRecovery = true },
