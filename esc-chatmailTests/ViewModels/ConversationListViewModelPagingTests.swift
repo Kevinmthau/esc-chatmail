@@ -169,6 +169,44 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [ids[0], ids[2]])
     }
 
+    /// The check runs after every incremental sync (a cleanup run's end), so it must never
+    /// take out an optimistic send's conversation: unsaved, in the window, and given a
+    /// permanent ID before the list saw it, which no store fetch finds.
+    // Revert-check: `isInserted != true` in `pruneWindowRowsGoneFromStore` (answering true
+    // asks the store about the unsaved row, and it leaves the list).
+    func testPrune_leavesAnUnsavedWindowRowWithAPermanentID() async throws {
+        let notificationCenter = NotificationCenter()
+        try makeConversations(count: 2)
+        let viewModel = makeViewModel(initialLimit: 3, pageSize: 2, notificationCenter: notificationCenter)
+        viewModel.onAppear(in: viewContext)
+        let optimistic = ConversationBuilder()
+            .withDisplayName("Sending")
+            .withSnippet("optimistic")
+            .visible()
+            .withLastMessageDate(Date(timeIntervalSince1970: 5_000))
+            .withCreatedAt(Date())
+            .build(in: viewContext)
+        try viewContext.obtainPermanentIDs(for: [optimistic])
+        viewContext.processPendingChanges()
+        XCTAssertFalse(optimistic.objectID.isTemporaryID, "Precondition: a permanent ID, as an optimistic send has")
+        XCTAssertEqual(viewModel.filteredConversationItems.first?.id, optimistic.objectID)
+
+        notificationCenter.post(name: .conversationCleanupFinished, object: nil)
+        await drainMainQueue()
+
+        XCTAssertEqual(viewModel.filteredConversationItems.count, 3)
+        XCTAssertEqual(viewModel.filteredConversationItems.first?.id, optimistic.objectID)
+    }
+
+    /// Waits for the main queue to run what is already enqueued on it: the view model's
+    /// notification sinks deliver through `receive(on: DispatchQueue.main)`, which enqueues
+    /// at the post, so a block enqueued after the post runs after them.
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     // MARK: - Helpers
 
     /// `count` saved conversations, newest first in the returned order (the window's).

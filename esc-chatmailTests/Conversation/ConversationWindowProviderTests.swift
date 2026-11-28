@@ -322,8 +322,9 @@ final class ConversationWindowProviderTests: XCTestCase {
     /// window a full fetch reads, in its order: on a SQLite store, where the keyset term is
     /// SQL for stored rows and is evaluated in memory for the context's pending ones, with
     /// pinned rows, rows sharing a date (ordered by UUID), rows with no date, an unsaved row
-    /// that ties with stored ones, and a stored row an unsaved change moved. Both filters
-    /// that page by keyset.
+    /// that ties with stored ones, and unsaved changes to stored rows: one moved earlier into
+    /// a tie, one moved later, a pinned row unpinned, and unread state flipped both ways.
+    /// Both filters that page by keyset.
     // Revert-check (one at a time, in `SortKey.storePredicateForRowsAfter`): dropping
     // `OR lastMessageDate == nil` loses the dateless rows; `id > %@` as `id >= %@` repeats
     // each page's last row; dropping the `pinned == NO` disjunct stops after the pinned rows.
@@ -339,13 +340,13 @@ final class ConversationWindowProviderTests: XCTestCase {
             return conversation
         }
         _ = row("Pinned new", date: 500, pinned: true, unread: 1)
-        _ = row("Pinned undated", date: nil, pinned: true)
-        _ = row("Newest", date: 400, unread: 2)
-        for index in 0..<5 {
-            _ = row("Tie \(index)", date: 300, unread: index.isMultiple(of: 2) ? 1 : 0)
+        let pinnedUndated = row("Pinned undated", date: nil, pinned: true)
+        let newest = row("Newest", date: 400, unread: 2)
+        let ties = (0..<5).map { index in
+            row("Tie \(index)", date: 300, unread: index.isMultiple(of: 2) ? 1 : 0)
         }
         let moved = row("Moved", date: 200, unread: 1)
-        _ = row("Older", date: 100)
+        let older = row("Older", date: 100)
         _ = row("Undated a", date: nil, unread: 1)
         _ = row("Undated b", date: nil)
         _ = row("Archived", date: 450)
@@ -356,6 +357,10 @@ final class ConversationWindowProviderTests: XCTestCase {
         try context.save()
         _ = row("Unsaved tie", date: 300, unread: 1)
         moved.lastMessageDate = Date(timeIntervalSince1970: 300)
+        newest.lastMessageDate = Date(timeIntervalSince1970: 150)
+        pinnedUndated.pinned = false
+        ties[0].inboxUnreadCount = 0
+        older.inboxUnreadCount = 1
         context.processPendingChanges()
 
         let provider = ConversationWindowProvider()
@@ -410,6 +415,8 @@ final class ConversationWindowProviderTests: XCTestCase {
         XCTAssertFalse(provider.pagesByKeyset(searchText: "bob", filter: .all))
         XCTAssertFalse(provider.pagesByKeyset(searchText: "", filter: .contacts))
         XCTAssertFalse(provider.pagesByKeyset(searchText: "", filter: .other))
+    }
+
     /// More unsaved visible rows than the limit, and no stored match: the window is cut to
     /// the limit, so it is not complete.
     // Revert-check: counting `pendingVisibleConversations` (already cut to `limit`) in

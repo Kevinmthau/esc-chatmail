@@ -143,8 +143,11 @@ final class ConversationListViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // The heal for rows a batch delete removed, which no change notification brings
-        // (`pruneWindowRowsGoneFromStore`): asked when a cleanup run ends, because the
-        // empty-conversation pass is a cleanup run's.
+        // (`pruneWindowRowsGoneFromStore`): asked whenever a cleanup run ends, which is
+        // every incremental sync (`runIncrementalCleanup` announces from a `defer`) as well
+        // as the 6-hour maintenance run whose empty-conversation pass makes the delete. The
+        // notification does not say which, so it is asked after every sync, at the cost of
+        // one ID-only fetch of the window's stored rows by key.
         resolvedDependencies.notificationCenter.publisher(for: .conversationCleanupFinished)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -445,8 +448,9 @@ final class ConversationListViewModel: ObservableObject {
     /// Prefetches display names and avatars for rows newly entering the
     /// window. Submits only the policy's delta — emails not yet handed to
     /// the prefetchers this window generation — and skips the detached task
-    /// entirely when the delta is empty, so reloads that add no rows
-    /// (pop-back, backfill re-appears) do nothing.
+    /// entirely when the delta is empty, so a reload that adds no rows (one
+    /// owed after a failed fetch, a query change back to rows already shown)
+    /// does nothing.
     private func prefetchPersonData(from newItems: [ConversationListItem]) {
         let personCache = storage.personCache
         let profilePhotoResolver = storage.profilePhotoResolver
@@ -727,6 +731,16 @@ final class ConversationListViewModel: ObservableObject {
         windowReloadOwed = true
     }
 
+    /// A live change could not be read, so the window may be missing it, and a reload is
+    /// owed: the next sync's end (`retryOwedWindowReload`) or appearance makes it. Pages
+    /// read only rows past the edge, so nothing else would bring back a row that moved
+    /// before it (a sync save that put an outside row at the top); until 2026-11-28 every
+    /// iOS appearance's full reload did (PR 545's review). Internal (not private) for the
+    /// `+ChangeObservation` facet.
+    func noteLiveChangeNotRead() {
+        windowReloadOwed = true
+    }
+
     /// Returns whether the backfill read and published the window (a keyset page of the
     /// missing rows where it can, `fillWindowFromStore`). A backfill whose fetch failed
     /// answers false, so the caller publishes the live changes it already
@@ -751,12 +765,16 @@ final class ConversationListViewModel: ObservableObject {
     /// context reaches only the rows it has registered, while the list holds snapshots of
     /// rows that may have been let go: such a row stayed on screen, and a tap opened a chat
     /// that was gone. Until 2026-11-28 the full reload of every iOS appearance healed it;
-    /// the Mac, which appears once, never did. Asked when a cleanup run ends: one fetch of
-    /// the window's stored rows by key, returning their IDs alone.
+    /// the Mac, which appears once, never did. Asked when any cleanup run ends, so after
+    /// every incremental sync too: one fetch of the window's stored rows by key, returning
+    /// their IDs alone.
     ///
     /// An unsaved row (an optimistic send's, which may hold a permanent ID) is not in the
     /// store and is not asked about. Nothing is asked while the context's coordinator has
-    /// no store, whose fetch answers `[]` with no error and would empty the window.
+    /// no store, whose fetch answers `[]` with no error and would empty the window. That
+    /// guard is defense in depth: removing a store invalidates the context's objects, and
+    /// the invalidate-all has emptied the window before this can run (measured 2026-11-28,
+    /// so no test reaches it with rows to lose).
     private func pruneWindowRowsGoneFromStore() {
         guard let context = observedConversationContext else { return }
         context.performAndWait {

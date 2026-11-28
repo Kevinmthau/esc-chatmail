@@ -49,9 +49,10 @@ struct ConversationListItem: Identifiable, Equatable {
     /// (pinned desc, lastMessageDate desc, conversation-UUID asc) order.
     /// Every Swift comparator on the list delegates to `<`; do not duplicate
     /// the comparison. The `NSSortDescriptor`s in
-    /// `ConversationWindowProvider.fetchWindow` are this key's SQL mirror
-    /// (SQLite cannot call a Swift comparator) and must stay in exact
-    /// agreement with it.
+    /// `ConversationWindowProvider.windowRequest` are this key's SQL mirror
+    /// (SQLite cannot call a Swift comparator), and
+    /// `storePredicateForRowsAfter` below is its keyset predicate; both must
+    /// stay in exact agreement with it.
     struct SortKey: Equatable, Comparable {
         let pinned: Bool
         let lastMessageDate: Date?

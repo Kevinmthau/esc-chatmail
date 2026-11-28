@@ -72,10 +72,14 @@ final class ConversationListViewModelTests: XCTestCase {
     // Before, `fetchWindow` answered `[]` for the error, the view model latched "all
     // loaded" on it and replaced the two rows with nothing, and only a search, a filter or
     // a Contacts change fetched again (architecture review 2026-11, conversation-list-ui#6).
-    // Revert-check: the failure branch of `reloadConversationWindowFromStore` and the
-    // `.syncCompleted` retry while `windowReloadOwed` (the rows go to none after the failed
-    // page and never come back), and the limit put back in `loadMoreIfNeeded` (the retry
-    // would show three rows at once instead of two with paging open).
+    // The page under `.all` is a keyset page, so the failed step is `fillWindowFromStore`'s
+    // catch; the full reload's failure branch is pinned by
+    // `testFailedOwedRetry_overAPopulatedWindow_keepsTheWindow` below.
+    // Revert-check: `fillWindowFromStore`'s catch setting `windowReloadOwed` and the
+    // `.syncCompleted` retry while it is set (the owed retry never runs, so the next page is
+    // asked of the same limit and only then reaches Carol), and the limit put back in
+    // `loadMoreIfNeeded` (the retry would show three rows at once instead of two with paging
+    // open).
     // HONEST SCOPE: a scripted fetch error, not real SQLite I/O.
     func testFailedPagingFetch_keepsTheWindow_andPagesAgainAfterTheNextSync() async throws {
         let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
@@ -134,7 +138,9 @@ final class ConversationListViewModelTests: XCTestCase {
     // fetch fails, the deletion already applied to the window is still published, so the
     // row leaves the screen, and the reload stays owed for the next sync. Codex's review of
     // the first version of this change found the branch returning before the publish.
-    // Revert-check: fails if `backfillConversationWindowIfNeeded` answers true for a reload
+    // The backfill under `.all` fetches by keyset (`fillWindowFromStore`), so the fetch that
+    // fails is the page's.
+    // Revert-check: fails if `backfillConversationWindowIfNeeded` answers true for a fill
     // that failed (`applyConversationChanges` then skips its publish and Bob stays visible
     // and selectable).
     func testFailedBackfillAfterALiveDeletion_stillPublishesTheDeletion() async throws {
@@ -180,6 +186,154 @@ final class ConversationListViewModelTests: XCTestCase {
         notificationCenter.post(name: .syncCompleted, object: nil)
 
         await waitForFilteredConversationIDs([alice.objectID, carol.objectID], in: viewModel)
+    }
+
+    /// A reload owed by a failed page is retried at a sync's end, and that full reload fails
+    /// too, over a window that is on screen: the window stays, paging stays open, and the
+    /// reload stays owed. This is the full reload's failure branch outside a query change,
+    /// which a page under `.all` no longer reaches (PR 545's review).
+    // Revert-check: `listStore.markOpen()` in `reloadConversationWindowFromStore`'s failure
+    // branch (answering with `replaceAll(with: [], isComplete: true)` and a publish, the
+    // conversation-list-ui#6 bug, blanks the list and latches it).
+    func testFailedOwedRetry_overAPopulatedWindow_keepsTheWindow() async throws {
+        let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
+        let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
+        let carol = makeConversation(name: "Carol", snippet: "gamma", date: 100)
+        try viewContext.save()
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+        failing.failsFetches = false
+        let notificationCenter = NotificationCenter()
+        let viewModel = ConversationListViewModel(
+            dependencies: .forTesting(stack: stack, viewContext: viewContext, notificationCenter: notificationCenter),
+            windowProvider: ConversationWindowProvider(
+                configuration: ConversationListWindowConfiguration(
+                    initialLimit: 2,
+                    pageSize: 1,
+                    preloadThreshold: 1,
+                    contactFilterCandidateMultiplier: 5
+                )
+            )
+        )
+        viewModel.onAppear(in: failing)
+        failing.failsFetches = true
+        viewModel.loadMoreIfNeeded(currentItem: viewModel.filteredConversationItems[1])
+        XCTAssertEqual(failing.failedFetches, 1, "Precondition: the page failed and owes a reload")
+
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await waitUntil { failing.failedFetches >= 2 }
+
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [alice.objectID, bob.objectID])
+        failing.failsFetches = false
+        let last = try XCTUnwrap(viewModel.filteredConversationItems.last, "The window is gone")
+        viewModel.loadMoreIfNeeded(currentItem: last)
+        XCTAssertEqual(
+            filteredConversationIDs(in: viewModel),
+            [alice.objectID, bob.objectID, carol.objectID],
+            "Paging is still open"
+        )
+    }
+
+    /// A sibling save moves a row from outside the window to the top, and the list's read
+    /// of that save fails. Pages read only past the edge, so nothing would bring the row in
+    /// before it changed again; the failed read owes a reload, which the sync's end makes
+    /// (PR 545's review).
+    // Revert-check: `noteLiveChangeNotRead()` in `conversationsToApply`'s first-read catch
+    // (the row stays missing after the sync's end).
+    func testFailedReadOfASiblingSave_owesAReload_thatBringsTheMovedRowIn() async throws {
+        let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
+        let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
+        let carol = makeConversation(name: "Carol", snippet: "gamma", date: 100)
+        try viewContext.save()
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+        failing.failsFetches = false
+        let notificationCenter = NotificationCenter()
+        let viewModel = ConversationListViewModel(
+            // Launch passes settled: the `.syncCompleted` posted below re-arms them, and
+            // their saves would refresh the row with no reload owed.
+            dependencies: .forTesting(
+                stack: stack,
+                viewContext: viewContext,
+                migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
+                notificationCenter: notificationCenter
+            ),
+            windowProvider: ConversationWindowProvider(
+                configuration: ConversationListWindowConfiguration(
+                    initialLimit: 2,
+                    pageSize: 1,
+                    preloadThreshold: 1,
+                    contactFilterCandidateMultiplier: 5
+                )
+            )
+        )
+        viewModel.onAppear(in: failing)
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [alice.objectID, bob.objectID])
+
+        failing.failsFetches = true
+        let carolID = carol.objectID
+        let background = stack.newBackgroundContext()
+        try await background.perform {
+            let row = try XCTUnwrap(background.existingObject(with: carolID) as? Conversation)
+            row.lastMessageDate = Date(timeIntervalSince1970: 400)
+            try background.save()
+        }
+        await waitUntil { failing.failedFetches >= 1 }
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [alice.objectID, bob.objectID])
+
+        failing.failsFetches = false
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await waitForFilteredConversationIDs([carol.objectID, alice.objectID], in: viewModel)
+    }
+
+    /// A window Person is renamed and the list's fetch of the rows that show the name fails:
+    /// the reload that failure owes shows the new name at the sync's end.
+    // Revert-check: `noteLiveChangeNotRead()` in `conversationsAffectedByPersonChanges`'
+    // catch (the row keeps the old name after the sync's end).
+    // HONEST SCOPE: the third catch, after `conversationsToApply`'s participant prefetch,
+    // has no test of its own: a failing context fails the first read before it.
+    func testFailedFetchForAPersonChange_owesAReload_thatShowsTheNewName() async throws {
+        let person = PersonBuilder().withEmail("pat@example.com").withDisplayName("Pat").build(in: viewContext)
+        let row = makeConversation(name: "Pat", snippet: "alpha", date: 300, participant: person)
+        try viewContext.save()
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+        failing.failsFetches = false
+        let notificationCenter = NotificationCenter()
+        let viewModel = ConversationListViewModel(
+            // Launch passes settled: the `.syncCompleted` posted below re-arms them, and
+            // their saves would refresh the row with no reload owed.
+            dependencies: .forTesting(
+                stack: stack,
+                viewContext: viewContext,
+                migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
+                notificationCenter: notificationCenter
+            )
+        )
+        viewModel.onAppear(in: failing)
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [row.objectID])
+
+        failing.failsFetches = true
+        let observedPerson = try XCTUnwrap(failing.existingObject(with: person.objectID) as? Person)
+        observedPerson.displayName = "Pat Smith"
+        failing.processPendingChanges()
+        XCTAssertEqual(failing.failedFetches, 1, "Precondition: the rows' fetch failed")
+        XCTAssertEqual(viewModel.filteredConversationItems.first?.snapshot.participantDisplayNames.map(\.displayName), ["Pat"])
+
+        failing.failsFetches = false
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await waitUntil {
+            viewModel.filteredConversationItems.first?.snapshot.participantDisplayNames.map(\.displayName) == ["Pat Smith"]
+        }
     }
 
     // The first fetch failing leaves the list empty but not final: no latch, and the next
@@ -425,11 +579,15 @@ final class ConversationListViewModelTests: XCTestCase {
             [firstSaved.objectID, secondSaved.objectID, lastSaved.objectID]
         )
 
+        // Appearing again keeps the window and reads nothing (conversation-list-ui#3); the
+        // read a re-appearance used to make is asked of the provider beside it, so the SQL
+        // order's tie-break is still checked against the window's.
         viewModel.onAppear(in: viewContext)
         XCTAssertEqual(
             filteredConversationIDs(in: viewModel),
             [firstSaved.objectID, secondSaved.objectID, lastSaved.objectID]
         )
+        XCTAssertEqual(try freshWindowIDs(limit: 3), [firstSaved.objectID, secondSaved.objectID, lastSaved.objectID])
 
         let pendingFirst = ConversationBuilder()
             .withId(earliestID)
@@ -448,6 +606,7 @@ final class ConversationListViewModelTests: XCTestCase {
             filteredConversationIDs(in: viewModel),
             [pendingFirst.objectID, firstSaved.objectID, secondSaved.objectID]
         )
+        XCTAssertEqual(try freshWindowIDs(limit: 3), [pendingFirst.objectID, firstSaved.objectID, secondSaved.objectID])
     }
 
     func testSearchFetchesMatchingConversationOutsideCurrentWindow() async throws {
@@ -533,12 +692,30 @@ final class ConversationListViewModelTests: XCTestCase {
             in: viewModel
         )
 
+        // Appearing again keeps the window and reads nothing (conversation-list-ui#3), so
+        // the bounded candidate paging is checked by the read a re-appearance used to make:
+        // the same search, fetched again.
         viewModel.onDisappear()
         viewModel.onAppear(in: viewContext)
         XCTAssertEqual(
             filteredConversationIDs(in: viewModel),
             [newestVariant.objectID, olderVariant.objectID]
         )
+        let freshRead = try ConversationWindowProvider(
+            configuration: ConversationListWindowConfiguration(
+                initialLimit: 2,
+                pageSize: 1,
+                preloadThreshold: 1,
+                contactFilterCandidateMultiplier: 5
+            )
+        ).fetchWindow(
+            in: viewContext,
+            limit: 2,
+            searchText: "Jose",
+            filter: .all,
+            matchesVisibility: { viewModel.filterService.matches($0, searchText: "Jose") }
+        )
+        XCTAssertEqual(freshRead.map(\.objectID), [newestVariant.objectID, olderVariant.objectID])
 
         let lastVisibleItem = try XCTUnwrap(viewModel.filteredConversationItems.last)
         viewModel.loadMoreIfNeeded(currentItem: lastVisibleItem)
@@ -880,11 +1057,12 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [alice.objectID, carol.objectID, dave.objectID])
     }
 
-    // Revert-check: request.includesPendingChanges = true on
-    // ConversationWindowProvider.fetchWindow's unfiltered path — this
-    // .all/no-search window read takes the plain fetchLimit fetch, and only
-    // that flag lets it see the unsaved optimistic row instead of reading
-    // persisted conversations only. Appearing again on the same context no
+    // Revert-check: `request.includesPendingChanges = true` in
+    // `ConversationWindowProvider.windowRequest`, set to false (it is the
+    // default, so deleting the line changes nothing) — this .all/no-search
+    // window read takes the plain fetchLimit fetch, and only that flag lets it
+    // see the unsaved optimistic row instead of reading persisted
+    // conversations only. Appearing again on the same context no
     // longer reads the window (it is current; conversation-list-ui#3), so the
     // read here is a new list's first one, which is what every re-appearance
     // made until then.
@@ -1179,6 +1357,18 @@ final class ConversationListViewModelTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+
+    /// What a full window read of `limit` rows returns on the suite's context, pending
+    /// changes included: the read a re-appearance made before it kept the window.
+    private func freshWindowIDs(limit: Int) throws -> [NSManagedObjectID] {
+        try ConversationWindowProvider().fetchWindow(
+            in: viewContext,
+            limit: limit,
+            searchText: "",
+            filter: .all,
+            matchesVisibility: { _ in true }
+        ).map(\.objectID)
     }
 
     private func filteredConversationIDs(in viewModel: ConversationListViewModel) -> [NSManagedObjectID] {

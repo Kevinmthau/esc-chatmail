@@ -217,6 +217,7 @@ extension ConversationListViewModel {
             )
         } catch {
             Log.error("Failed to fetch sibling-save conversations", category: .conversation, error: error)
+            noteLiveChangeNotRead()
             return []
         }
 
@@ -243,6 +244,7 @@ extension ConversationListViewModel {
             toApply += try context.fetch(ConversationListChangeFetch.savedConversations(withIDs: admittedIDs))
         } catch {
             Log.error("Failed to fetch sibling-save conversations", category: .conversation, error: error)
+            noteLiveChangeNotRead()
         }
         return toApply
     }
@@ -340,9 +342,9 @@ extension ConversationListViewModel {
                     ConversationListChangeFetch.storedWindowConversations(withIDs: storedIDs)
                 )
             } catch {
-                // Nothing to undo: the rows keep the snapshots they have, which is what a
-                // Person change that reached no row leaves too.
+                // The rows keep the snapshots they have, which a reload owed puts right.
                 Log.error("Failed to fetch the window rows a Person change names", category: .conversation, error: error)
+                noteLiveChangeNotRead()
             }
         }
         return affected
