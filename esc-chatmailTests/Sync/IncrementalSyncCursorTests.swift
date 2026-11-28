@@ -1173,6 +1173,149 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
     }
 
+    /// A name refresh at the flush that cannot read its conversations applies
+    /// nothing, and what the flush claimed is tracked again, so the final save
+    /// renames it. Here a refetch names Bob, whose stored Person had no name,
+    /// and the group he is in is a name refresh of its own.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateConversationDisplayNames` at the intermediate flush in
+    /// `IncrementalSyncOrchestrator.performSync`
+    /// (`trackDisplayNameOnlyConversations`). Without it the final save
+    /// skips the group and its title stays stale.
+    @MainActor
+    func testIntermediateFlush_nameRefreshReadFails_theFinalSaveRenamesTheConversation() async throws {
+        let groupID = try await seedGroupWithAnUnnamedMember()
+        let record = Self.flushRecord(adding: "m-from-bob")
+        XCTAssertTrue(IncrementalSyncOrchestrator.allowsIntermediateContextSaves(for: [record]))
+        apiClient.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [record], nextPageToken: nil, historyId: "2000"))
+        ])
+        apiClient.getMessageResponses["m-from-bob"] = GmailMessageBuilder()
+            .withId("m-from-bob")
+            .withThreadId("t-m-from-bob")
+            .withLabels(["INBOX"])
+            .withFrom("bob@example.com", name: "Bob Jones")
+            .withTo([Self.myEmail])
+            .withSubject("Subject m-from-bob")
+            .withSnippet("Snippet m-from-bob")
+            .build()
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstNameRefreshFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(context.failedNameRefreshFetchCount, 1, "The flush's name refresh did not fail")
+        XCTAssertEqual(context.nameRefreshFetchCount(naming: groupID), 1, "The final save did not rename it")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let readContext = coreDataStack.newBackgroundContext()
+        let title = try await readContext.perform {
+            try XCTUnwrap(readContext.existingObject(with: groupID) as? Conversation).displayName
+        }
+        XCTAssertNotEqual(title, Self.staleGroupTitle, "The group kept its stale title")
+        XCTAssertTrue(title?.contains("Bob") == true, "The group's title does not name Bob: \(title ?? "nil")")
+    }
+
+    private static let staleGroupTitle = "A stale group title"
+
+    /// A stored message from Bob in a chat of its own, Bob's Person with no
+    /// name, and a group of Bob and Carol with a stale stored title. A refetch
+    /// of the message that names Bob makes the group a name refresh of its
+    /// own. The message has no participant rows, so the refetch does not
+    /// re-home it. Returns the group's objectID.
+    private func seedGroupWithAnUnnamedMember() async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let groupID = try await context.perform {
+            let inbox = LabelBuilder.inboxLabel(in: context)
+            let bob = PersonBuilder().withEmail("bob@example.com").noDisplayName().build(in: context)
+            let carol = PersonBuilder().withEmail("carol@example.com").withDisplayName("Carol King").build(in: context)
+            let direct = ConversationBuilder()
+                .withParticipantHash("p|bob-direct")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId("m-from-bob")
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .withSender(email: "bob@example.com")
+                .inConversation(direct)
+                .build(in: context)
+            message.labels = [inbox]
+            let group = ConversationBuilder().withParticipantHash("p|bob-carol").visible().build(in: context)
+            for person in [bob, carol] {
+                let participant = context.insertTestObject(ConversationParticipant.self)
+                participant.id = UUID()
+                participant.participantRole = .normal
+                participant.person = person
+                participant.conversation = group
+            }
+            // A message keeps the group from the cleanup of empty
+            // conversations.
+            let groupMessage = MessageBuilder()
+                .withId("m-in-group")
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .withSender(email: "carol@example.com", name: "Carol King")
+                .inConversation(group)
+                .build(in: context)
+            groupMessage.labels = [inbox]
+            group.displayName = Self.staleGroupTitle
+            try context.obtainPermanentIDs(for: [group])
+            return group.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return groupID
+    }
+
+    /// A history recovery whose page rollup cannot read its conversations
+    /// applies nothing, and what the page claimed is tracked again, so the
+    /// recovery's final save rolls it up.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateRollupsForModifiedConversations` in the recovery's
+    /// `pageCompletion` (`IncrementalSyncOrchestrator.performHistoryRecoverySync`).
+    /// Without it the final save skips the conversation.
+    @MainActor
+    func testRecoveryPageRollupReadFails_theFinalSaveRollsTheConversationUp() async throws {
+        apiClient.listHistoryError = APIError.historyIdExpired
+        apiClient.listMessagesResponse = MessagesListResponse(
+            messages: [MessageListItem(id: "m-rec", threadId: "t-m-rec")],
+            nextPageToken: nil,
+            resultSizeEstimate: 1
+        )
+        apiClient.getMessageResponses["m-rec"] = makeFullMessage(id: "m-rec")
+        apiClient.profileResponse = GmailProfile(
+            emailAddress: Self.myEmail,
+            messagesTotal: 1,
+            threadsTotal: 1,
+            historyId: "7777"
+        )
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstRollupFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "7777")
+        let conversationID = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id("m-rec")
+            return try XCTUnwrap(try context.fetch(request).first?.conversation?.objectID)
+        }
+        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+    }
+
     /// A stored conversation in the inbox whose only message carries INBOX,
     /// dated well before any reconciliation window.
     private func seedInboxConversation(messageID: String) async throws -> NSManagedObjectID {
@@ -4078,70 +4221,5 @@ private final class SyncContextRecorder: @unchecked Sendable {
         }
         observer = nil
         lock.withLock { isRecording = false }
-    }
-}
-
-/// A sync context that records each rollup fetch (`Conversation`, `SELF IN`,
-/// with the conversations' messages and their labels prefetched:
-/// `ConversationRollupUpdater.updateRollupsForModified`) and the
-/// conversations it names.
-///
-/// `@unchecked Sendable`: `lock` guards `rollupFetches`; Core Data's own state
-/// stays on the context's private queue.
-private final class RollupFetchRecordingContext: NSManagedObjectContext, @unchecked Sendable {
-    private let lock = NSLock()
-    private var rollupFetches: [[NSManagedObjectID]] = []
-    private var failedRollupFetches = 0
-    private var saves = 0
-    /// Whether the first rollup fetch throws, as a store read that fails.
-    private let failsFirstRollupFetch: Bool
-
-    init(coordinator: NSPersistentStoreCoordinator, failsFirstRollupFetch: Bool = false) {
-        self.failsFirstRollupFetch = failsFirstRollupFetch
-        super.init(concurrencyType: .privateQueueConcurrencyType)
-        persistentStoreCoordinator = coordinator
-        mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("not supported in tests")
-    }
-
-    func rollupFetchCount(naming conversationID: NSManagedObjectID) -> Int {
-        lock.withLock { rollupFetches.filter { $0.contains(conversationID) }.count }
-    }
-
-    var failedRollupFetchCount: Int { lock.withLock { failedRollupFetches } }
-
-    /// How many saves went through: the fetch phase's batch saves, the
-    /// intermediate flush and the final save.
-    var saveCount: Int { lock.withLock { saves } }
-
-    override func save() throws {
-        try super.save()
-        lock.withLock { saves += 1 }
-    }
-
-    /// `executeFetchRequest:error:` is `NS_REFINED_FOR_SWIFT`; the generic
-    /// `fetch(_:)` overlay calls through to this underscored `__execute(_:)`.
-    override func __execute(_ request: NSFetchRequest<NSFetchRequestResult>) throws -> [Any] {
-        guard request.entityName == "Conversation",
-              request.relationshipKeyPathsForPrefetching?.contains("messages.labels") == true,
-              let predicate = request.predicate as? NSComparisonPredicate,
-              predicate.predicateOperatorType == .in,
-              let named = predicate.rightExpression.constantValue as? Set<NSManagedObjectID> else {
-            return try super.__execute(request)
-        }
-        let fails: Bool = lock.withLock {
-            guard failsFirstRollupFetch, failedRollupFetches == 0 else { return false }
-            failedRollupFetches += 1
-            return true
-        }
-        if fails {
-            throw NSError(domain: "RollupFetchRecordingContext", code: 1)
-        }
-        let result = try super.__execute(request)
-        lock.withLock { rollupFetches.append(Array(named)) }
-        return result
     }
 }
