@@ -404,6 +404,9 @@ final class CIDSchemeHandlerTests: XCTestCase {
     func testTaskStoppedDuringTheRead_receivesNoCallbacks() async throws {
         let readStarted = expectation(description: "read started")
         let release = DispatchSemaphore(value: 0)
+        // A backstop: were the read back on the main thread, its wait would block the thread this
+        // test waits on, and the test would hang instead of failing.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
         let handler = CIDSchemeHandler(
             message: nil,
             localResources: [.init(contentID: "slow@example.com", localURL: "slow/path.png", mimeType: "image/png")],
@@ -423,6 +426,55 @@ final class CIDSchemeHandlerTests: XCTestCase {
         release.signal()
         try await Task.sleep(nanoseconds: 300_000_000)
 
+        XCTAssertEqual(task.callbackCount, 0)
+    }
+
+    /// A task stopped while its stored file is read, where the read finds nothing, starts no
+    /// download either: the task's check comes right after the read, whatever it found.
+    ///
+    /// Revert-check: removing the `activeTasks.isActive` check right after `readOffMainActor` in
+    /// `handleRequest` (so a nil read falls through to the fetch) fails this.
+    func testTaskStoppedDuringAReadThatFindsNothing_startsNoDownload() async throws {
+        let message = MessageBuilder()
+            .withId("message-cid-stopped-empty-read")
+            .withAttachments()
+            .build(in: context)
+        let attachmentId = "att-cid-stopped-empty-read"
+        AttachmentBuilder()
+            .withId(attachmentId)
+            .withFilename("gone.png")
+            .withMimeType("image/png")
+            .withContentId("gone@example.com")
+            .downloaded()
+            .withLocalURL(AttachmentPaths.originalPath(messageId: message.id, attachmentId: attachmentId, ext: "png"))
+            .forMessage(message)
+            .build(in: context)
+        try saveViewContext()
+        let stack = testStack!
+        let readStarted = expectation(description: "read started")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
+        let apiClient = MockGmailAPIClient()
+        let handler = CIDSchemeHandler(
+            message: message,
+            apiClient: apiClient,
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            loadData: { _ in
+                readStarted.fulfill()
+                release.wait()
+                return nil
+            }
+        )
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:gone@example.com"))) {}
+        let webView = WKWebView()
+
+        handler.webView(webView, start: task)
+        await fulfillment(of: [readStarted], timeout: 2.0)
+        handler.webView(webView, stop: task)
+        release.signal()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(apiClient.getAttachmentCallCount, 0, "No download for a stopped task")
         XCTAssertEqual(task.callbackCount, 0)
     }
 
