@@ -323,6 +323,9 @@ struct ComposeView: View {
         HStack {
             Text("Subject:")
                 .foregroundColor(.secondary)
+                // Its own width at every text size: squeezed by the field beside it, it wrapped
+                // its colon onto a line of its own at the largest sizes.
+                .fixedSize()
                 .padding(.leading, 16)
 
             TextField("", text: $viewModel.subject)
@@ -333,7 +336,9 @@ struct ComposeView: View {
                     focusedField = .body
                 }
         }
-        .frame(height: 44)
+        // At least 44 points, taller where a larger text size needs it: at the largest sizes
+        // the `.body` field is about 64 points, and a fixed 44 cut the label to "Subje…".
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
         .onTapGesture {
             focusedField = .subject

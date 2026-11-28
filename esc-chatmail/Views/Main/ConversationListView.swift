@@ -287,7 +287,9 @@ struct ConversationListView: View {
 
     // MARK: - Bottom Bar
 
-    /// Search field and compose button share one height, as in Messages.
+    /// The compose button's height, and the search field's at the default text size, as in
+    /// Messages. The field grows past it with Dynamic Type (about 84 points at the largest
+    /// accessibility size) while the button stays this height.
     private static let bottomBarControlHeight: CGFloat = 48
     private static let bottomBarHorizontalPadding: CGFloat = 20
     private static let bottomBarBottomPadding: CGFloat = 8

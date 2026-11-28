@@ -32,7 +32,9 @@ final class DynamicTypeAndContrastSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("textFont: style == .iMessage ? .system(size: iMessageBodyTextSize) : .body,"))
     }
 
-    /// Revert-check: `.font(.system(size: 17, weight: .regular))` back on the search field in
+    /// The search field's own font is `.body`.
+    ///
+    /// Revert-check: `.font(.system(size: 17))` in place of the field's `.font(.body)` in
     /// `ConversationListView` fails this.
     func testSearchField_usesTheBodyStyle() throws {
         let source = try repositorySource("esc-chatmail/Views/Main/ConversationListView.swift")
@@ -40,8 +42,36 @@ final class DynamicTypeAndContrastSourceTests: XCTestCase {
         XCTAssertTrue(source.contains(
             "            TextField(\"Search\", text: $viewModel.searchText, prompt: Text(\"Search\").foregroundColor(.secondary))\n"
                 + "                .textFieldStyle(.plain)\n"
+                + "                // 17 points at the default text size, as it was, and with Dynamic Type beyond\n"
+                + "                // it (architecture review 2026-11, gap-accessibility-architecture#3).\n"
+                + "                .font(.body)\n"
+                + "                .focused($isSearchFieldFocused)\n"
         ))
-        XCTAssertFalse(source.contains(".font(.system(size: 17, weight: .regular))"))
+    }
+
+    /// New Email's Subject row grows with its `.body` field, and its label keeps its own width.
+    /// Drawn at the largest size: with a fixed 44 the label read "Subje…", and without the
+    /// `fixedSize` its colon wrapped onto a line of its own.
+    ///
+    /// Revert-check: `.frame(height: 44)` back on the Subject row in `ComposeView` fails the
+    /// first assertion; deleting the label's `.fixedSize()` fails the last.
+    func testSubjectRow_hasAMinimumHeight() throws {
+        let source = try repositorySource("esc-chatmail/Views/Compose/ComposeView.swift")
+
+        XCTAssertTrue(source.contains(
+            "        .frame(minHeight: 44)\n"
+                + "        .contentShape(Rectangle())\n"
+                + "        .onTapGesture {\n"
+                + "            focusedField = .subject\n"
+        ))
+        XCTAssertFalse(source.contains(".frame(height: 44)"))
+        XCTAssertTrue(source.contains(
+            "            Text(\"Subject:\")\n"
+                + "                .foregroundColor(.secondary)\n"
+                + "                // Its own width at every text size: squeezed by the field beside it, it wrapped\n"
+                + "                // its colon onto a line of its own at the largest sizes.\n"
+                + "                .fixedSize()\n"
+        ))
     }
 
     /// Revert-check: the card's colors as literals again (`isFromMe ? Color.white.opacity(0.82)`)
@@ -52,5 +82,8 @@ final class DynamicTypeAndContrastSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("@Environment(\\.colorSchemeContrast) private var colorSchemeContrast"))
         XCTAssertTrue(source.contains("ForwardedMessageCardPalette.palette(isFromMe: isFromMe, contrast: colorSchemeContrast)"))
         XCTAssertFalse(source.contains("Color.white.opacity(0.82)"))
+        XCTAssertTrue(source.contains(".foregroundStyle(palette.subjectText)"))
+        XCTAssertTrue(source.contains(".foregroundStyle(palette.previewText)"))
+        XCTAssertFalse(source.contains(".opacity(isFromMe ?"))
     }
 }

@@ -32,7 +32,7 @@ struct ForwardedMessageCard: View {
             if let subjectLine {
                 Text(subjectLine)
                     .font(metrics.font(\.detailSize, .medium))
-                    .foregroundStyle(primaryTextColor.opacity(isFromMe ? 0.92 : 0.95))
+                    .foregroundStyle(palette.subjectText)
                     .lineLimit(2)
             }
 
@@ -46,7 +46,7 @@ struct ForwardedMessageCard: View {
             if let previewLine = content.previewSnippet {
                 Text(previewLine)
                     .font(metrics.font(\.detailSize))
-                    .foregroundStyle(secondaryTextColor.opacity(isFromMe ? 1 : 0.92))
+                    .foregroundStyle(palette.previewText)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
