@@ -76,4 +76,34 @@ final class AccessibilityNameSourceTests: XCTestCase {
         XCTAssertTrue(source.contains(".onTapGesture { activateRow(item.id) }"))
         XCTAssertTrue(source.contains(".accessibilityAction { activateRow(item.id) }"))
     }
+
+    /// The iOS row's own accessibility actions are the policy's, offered only where the row
+    /// offers its swipes, and each makes the swipe's own call: the tree shows their names, not
+    /// what they call, and on iOS 27.0 SwiftUI's own copies of the swipes stand in for any that
+    /// is missing (`ConversationListAccessibilityHostedTests`).
+    ///
+    /// Revert-check: deleting `.reversed()`, or `viewModel.archiveConversation(withID: item.id)`
+    /// in place of `viewModel.toggleConversationReadState(withID: item.id)` in the
+    /// `.accessibilityActions` of `ConversationListView`, fails this.
+    func testConversationListRow_actionsAreThePolicysAndMakeTheSwipesCalls() throws {
+        let source = try repositorySource("esc-chatmail/Views/Main/ConversationListView.swift")
+        let start = try XCTUnwrap(source.range(of: ".accessibilityActions {"), "The row has no actions of its own")
+        let block = String(source[start.lowerBound...].prefix(1_600))
+        let end = try XCTUnwrap(block.range(of: "\n                }\n"), "No end to the row's actions:\n\(block)")
+        let actions = String(block[..<end.upperBound])
+        let collapsed = actions.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+
+        XCTAssertEqual(source.components(separatedBy: ".accessibilityActions {").count - 1, 1, "One set of row actions")
+        for expected in [
+            "ConversationRowAccessibilityPolicy.rowActions( offersSwipes: offersSwipes, isUnread: item.snapshot.inboxUnreadCount > 0 ).reversed(),",
+            "Button(action.name) {",
+            "case .readState: viewModel.toggleConversationReadState(withID: item.id)",
+            "case .reportSpam: spamReportAwaitingAnswer = .init( conversationID: item.id, shownName: ConversationRowView.displayedName( "
+                + "snapshot: item.snapshot, conversationObjectID: item.id, currentUserEmail: authSession.userEmail ?? \"\", "
+                + "participantLoader: deps.participantLoader ) )",
+            "case .archive: viewModel.archiveConversation(withID: item.id)",
+        ] {
+            XCTAssertTrue(collapsed.contains(expected), "The row's actions no longer have `\(expected)`:\n\(actions)")
+        }
+    }
 }

@@ -120,6 +120,40 @@ struct ConversationListView: View {
                     isSelected: viewModel.selectedConversationIDs.contains(item.id)
                 ))
                 .accessibilityAction { activateRow(item.id) }
+                // The swipes' commands as the row's own actions, through the swipes' own calls
+                // (`ConversationRowAccessibilityPolicy.rowActions`): SwiftUI does not give a
+                // combined row its swipe actions on every iOS. Where it does (iOS 27.0), an
+                // action of the same name is merged with the swipe's, so none is doubled.
+                // Reversed because SwiftUI hands these to VoiceOver last first (both measured
+                // in the test host, 2026-11-28): reversed, they come in the policy's order.
+                .accessibilityActions {
+                    ForEach(
+                        ConversationRowAccessibilityPolicy.rowActions(
+                            offersSwipes: offersSwipes,
+                            isUnread: item.snapshot.inboxUnreadCount > 0
+                        ).reversed(),
+                        id: \.self
+                    ) { action in
+                        Button(action.name) {
+                            switch action {
+                            case .readState:
+                                viewModel.toggleConversationReadState(withID: item.id)
+                            case .reportSpam:
+                                spamReportAwaitingAnswer = .init(
+                                    conversationID: item.id,
+                                    shownName: ConversationRowView.displayedName(
+                                        snapshot: item.snapshot,
+                                        conversationObjectID: item.id,
+                                        currentUserEmail: authSession.userEmail ?? "",
+                                        participantLoader: deps.participantLoader
+                                    )
+                                )
+                            case .archive:
+                                viewModel.archiveConversation(withID: item.id)
+                            }
+                        }
+                    }
+                }
                 // A row whose archive or report is running stays until its save lands; dimmed,
                 // it shows the action was taken (`conversationIDsLeavingList`).
                 .opacity(ConversationRowSwipePolicy.rowOpacity(isLeavingList: isLeavingList))
@@ -147,10 +181,17 @@ struct ConversationListView: View {
                         Button {
                             viewModel.toggleConversationReadState(withID: item.id)
                         } label: {
+                            // Named as the row's accessibility action for it is.
                             if item.snapshot.inboxUnreadCount > 0 {
-                                SwiftUI.Label("Read", systemImage: "envelope.open")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: true).name,
+                                    systemImage: "envelope.open"
+                                )
                             } else {
-                                SwiftUI.Label("Unread", systemImage: "envelope.badge")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: false).name,
+                                    systemImage: "envelope.badge"
+                                )
                             }
                         }
                         .tint(.blue)

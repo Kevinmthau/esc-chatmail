@@ -117,6 +117,40 @@ struct HostedAccessibilityElement {
     var description: String {
         "label=\"\(label)\" value=\"\(value)\" hint=\"\(hint)\" traits=\(traits.rawValue) actions=\(customActionNames) input=\(inputLabels)"
     }
+
+    /// The element's ancestors, nearest first, each with its custom actions: its
+    /// `accessibilityContainer` chain and, past a view, the view's superviews. For a failure
+    /// message, so that a run on an OS this suite was not written on says where an element's
+    /// missing actions went (CI's iOS 26 gave a conversation row none, PR 553).
+    var ancestry: String {
+        var lines: [String] = []
+        var node = Self.parent(of: object)
+        while let current = node, lines.count < 30 {
+            let actions = (current.accessibilityCustomActions ?? []).map(\.name)
+            lines.append(
+                "  \(lines.count): \(type(of: current)) element=\(current.isAccessibilityElement) "
+                    + "label=\"\(current.accessibilityLabel ?? "")\" actions=\(actions)"
+            )
+            node = Self.parent(of: current)
+        }
+        return lines.isEmpty ? "  (none)" : lines.joined(separator: "\n")
+    }
+
+    /// `description`, then `ancestry`.
+    var descriptionWithAncestry: String {
+        description + "\nancestors:\n" + ancestry
+    }
+
+    /// Asked by selector: SwiftUI's elements are not all `UIAccessibilityElement`s, and Swift
+    /// sees `accessibilityContainer` on that class alone.
+    private static func parent(of object: NSObject) -> NSObject? {
+        let selector = NSSelectorFromString("accessibilityContainer")
+        if object.responds(to: selector),
+           let container = object.perform(selector)?.takeUnretainedValue() as? NSObject {
+            return container
+        }
+        return (object as? UIView)?.superview
+    }
 }
 
 extension XCTestCase {

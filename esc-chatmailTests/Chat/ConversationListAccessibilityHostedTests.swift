@@ -26,9 +26,14 @@ final class ConversationListAccessibilityHostedTests: XCTestCase {
     /// Revert-checks, each run: moving the chevron's `.accessibilityHidden(true)` onto
     /// `Text(displayName)` in `ConversationRowView` fails the label; swapping the arguments of its
     /// `ConversationRowAccessibilityPolicy.value(isUnread:isPinned:)` call fails the values;
-    /// deleting its `.accessibilityInputLabels` fails the input labels.
+    /// deleting its `.accessibilityInputLabels` fails the input labels; `"Archive "` for
+    /// `.archive` in `ConversationRowAccessibilityPolicy.RowAction.name` fails the actions (a
+    /// fourth one: the row's own are on the element on iOS 27.0 too, merged by name).
     ///
-    /// HONEST SCOPE: the row is a button without the list's `.accessibilityAddTraits` (its
+    /// HONEST SCOPE: on iOS 27.0 deleting the list's `.accessibilityActions` changes nothing
+    /// read here, because SwiftUI gives the row the swipes' actions by itself there; on CI's
+    /// iOS 26 runtime it gave none (PR 553's first run), and that run is what this pins them
+    /// on. The row is a button without the list's `.accessibilityAddTraits` (its
     /// default action makes it one), so deleting that call fails only the selection test below;
     /// and deleting the list's own `.accessibilityElement(children: .combine)` changes nothing
     /// read here, since the row combines itself and the checkbox beside it is hidden. That
@@ -55,7 +60,16 @@ final class ConversationListAccessibilityHostedTests: XCTestCase {
             XCTAssertTrue(row.traits.contains(.button), row.description)
             XCTAssertFalse(row.traits.contains(.selected), row.description)
             XCTAssertEqual(row.inputLabels, [name], row.description)
-            XCTAssertEqual(row.customActionNames, [readAction, "Report Spam", "Archive"], row.description)
+            // Strict on every OS: these three, once each. On iOS 27.0 SwiftUI gives the row its
+            // swipe actions by itself as well, in this order, and merges the row's own of the same
+            // names into them; which order an OS gives is SwiftUI's, so the names are compared
+            // sorted. On failure the message says where the actions went, which is how CI's
+            // iOS 26 runtime is read.
+            XCTAssertEqual(
+                row.customActionNames.sorted(),
+                [readAction, "Report Spam", "Archive"].sorted(),
+                row.descriptionWithAncestry
+            )
         }
         // The row's parts have no element of their own.
         XCTAssertFalse(elements.contains { $0.label == "Swift Evolution" || $0.label == "SE" }, "\(elements.map(\.description))")
