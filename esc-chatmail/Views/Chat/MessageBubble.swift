@@ -56,7 +56,6 @@ struct MessageBubble: View, Equatable {
     var transcriptWidth: CGFloat { inputs.transcriptWidth }
     var isNewestInTranscript: Bool { inputs.isNewestInTranscript }
     var style: MessageBubbleStyle { inputs.style }
-    private let htmlContentHandler: HTMLContentHandler
     private let fullEmailOpener: any FullEmailOpening
     private let originalEmailSourceWarmer: any OriginalEmailSourceWarming
 
@@ -162,7 +161,6 @@ struct MessageBubble: View, Equatable {
     init(
         message: ChatMessageRowModel,
         messageBubbleLoader: any MessageBubbleLoading,
-        htmlContentHandler: HTMLContentHandler,
         fullEmailOpener: any FullEmailOpening,
         originalEmailSourceWarmer: any OriginalEmailSourceWarming,
         prefetchedSenderName: String? = nil,
@@ -185,7 +183,6 @@ struct MessageBubble: View, Equatable {
             isNewestInTranscript: isNewestInTranscript,
             style: style
         )
-        self.htmlContentHandler = htmlContentHandler
         self.fullEmailOpener = fullEmailOpener
         self.originalEmailSourceWarmer = originalEmailSourceWarmer
         self.onOpenFullMessage = onOpenFullMessage
@@ -268,7 +265,7 @@ struct MessageBubble: View, Equatable {
                     forwardedDisplayContent: resolvedForwardedDisplayContent,
                     fullEmailOpener: fullEmailOpener,
                     originalEmailSourceWarmer: originalEmailSourceWarmer,
-                    htmlSourceSignaturer: htmlContentHandler,
+                    sourceRevision: viewModel.sourceRevision,
                     onOpenFullMessage: openFullMessage(source:),
                     sendRecoveryPrompt: recoveryPrompt,
                     onSendRecoveryTap: { isShowingSendRecovery = true },

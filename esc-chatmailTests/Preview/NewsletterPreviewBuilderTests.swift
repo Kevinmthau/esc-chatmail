@@ -902,14 +902,14 @@ final class EmailContentSectionTests: XCTestCase {
         let initialKey = EmailContentSection.makeLoadKey(
             for: ChatMessageRowModelMapper.map(message),
             isDarkMode: false,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
 
         message.cleanedSnippet = "Updated cleaned snippet"
         let updatedKey = EmailContentSection.makeLoadKey(
             for: ChatMessageRowModelMapper.map(message),
             isDarkMode: false,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
 
         XCTAssertNotEqual(initialKey, updatedKey)
@@ -925,14 +925,14 @@ final class EmailContentSectionTests: XCTestCase {
         let initialKey = EmailContentSection.makeLoadKey(
             for: ChatMessageRowModelMapper.map(message),
             isDarkMode: false,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
 
         message.senderName = "Updated Sender"
         let updatedKey = EmailContentSection.makeLoadKey(
             for: ChatMessageRowModelMapper.map(message),
             isDarkMode: false,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
 
         XCTAssertNotEqual(initialKey, updatedKey)
@@ -949,15 +949,95 @@ final class EmailContentSectionTests: XCTestCase {
         let lightKey = EmailContentSection.makeLoadKey(
             for: row,
             isDarkMode: false,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
         let darkKey = EmailContentSection.makeLoadKey(
             for: row,
             isDarkMode: true,
-            htmlSourceSignature: "sha256:test-source"
+            sourceRevision: 0
         )
 
         XCTAssertNotEqual(lightKey, darkKey)
+    }
+
+    /// A change of the message's HTML source on disk reloads the card and re-warms its original:
+    /// both keys carry the bubble's revision, and the warm's carries no appearance.
+    ///
+    /// Revert-check: leaving `sourceRevision` out of `EmailContentSectionLoadKey` or
+    /// `EmailContentSectionWarmKey` (as `makeLoadKey`/`makeWarmKey` fill them) fails this.
+    func testKeys_changeWithTheSourceRevision_andTheWarmKeyNotWithAppearance() {
+        let message = MessageBuilder()
+            .withId("message-id")
+            .withSubject("Subject")
+            .withSender(email: "sender@example.com", name: "Sender")
+            .build(in: context)
+        let row = ChatMessageRowModelMapper.map(message)
+
+        XCTAssertNotEqual(
+            EmailContentSection.makeLoadKey(for: row, isDarkMode: false, sourceRevision: 0),
+            EmailContentSection.makeLoadKey(for: row, isDarkMode: false, sourceRevision: 1)
+        )
+        XCTAssertNotEqual(
+            EmailContentSection.makeWarmKey(for: row, sourceRevision: 0),
+            EmailContentSection.makeWarmKey(for: row, sourceRevision: 1)
+        )
+        XCTAssertEqual(
+            EmailContentSection.makeLoadKey(for: row, isDarkMode: false, sourceRevision: 3),
+            EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 3),
+            "The same row and revision are the same key"
+        )
+    }
+
+    /// The load key holds what the pipeline's request reads off the row as the request reads it:
+    /// the header's sender address (the row's load components carry the effective sender's) and
+    /// the newsletter and forwarded flags.
+    ///
+    /// Revert-check: dropping `senderEmail` or `isNewsletter` from `EmailContentSection.makeLoadKey`
+    /// fails this (each run alone).
+    /// HONEST SCOPE: `isForwardedEmail` is read off the subject, which the key holds as well, so no
+    /// row changes it alone; only that the key carries the row's value is pinned. The row is the
+    /// user's own here, so its cleanup mode stays `.none` whatever `isNewsletter` says and the
+    /// newsletter flag is the only thing that changes.
+    func testLoadKey_holdsWhatThePipelinesRequestReads() {
+        let message = MessageBuilder()
+            .withId("message-id")
+            .withSubject("Fwd: Subject")
+            .withSender(email: "sender@example.com", name: "Sender")
+            .build(in: context)
+        message.isFromMe = true
+        let base = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertTrue(base.isForwardedEmail)
+
+        message.senderEmail = "other@example.com"
+        let otherSender = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertEqual(otherSender.senderEmail, "other@example.com")
+        XCTAssertNotEqual(base, otherSender)
+
+        message.senderEmail = "sender@example.com"
+        message.isNewsletter = !message.isNewsletter
+        let otherNewsletter = EmailContentSection.makeLoadKey(for: ChatMessageRowModelMapper.map(message), isDarkMode: false, sourceRevision: 0)
+        XCTAssertEqual(otherNewsletter.cleanupMode, base.cleanupMode, "Precondition: only the flag changes")
+        XCTAssertNotEqual(base, otherNewsletter)
+    }
+
+    /// The card's keys read no file and hash nothing in its body, and the revision reaches it from
+    /// the bubble's view model through `MessageContentView`.
+    ///
+    /// Revert-check: passing a constant revision in place of `viewModel.sourceRevision` from
+    /// `MessageBubble`, or in place of `sourceRevision` from `MessageContentView`, or reading the
+    /// file's signature in `EmailContentSection` again, fails this.
+    func testSourceRevision_reachesTheCard_whichReadsNoSignature() throws {
+        let bubblePath = "esc-chatmail/Views/Chat/MessageBubble.swift"
+        let bubble = try repositorySource(bubblePath)
+        let contentCall = try sourceBlockRange(after: "MessageContentView(", open: "(", close: ")", in: bubble, path: bubblePath)
+        XCTAssertTrue(bubble[contentCall].contains("sourceRevision: viewModel.sourceRevision"))
+        let contentPath = "esc-chatmail/Views/Chat/MessageContentView.swift"
+        let content = try repositorySource(contentPath)
+        let sectionCall = try sourceBlockRange(after: "EmailContentSection(", open: "(", close: ")", in: content, path: contentPath)
+        XCTAssertTrue(content[sectionCall].contains("sourceRevision: sourceRevision"))
+        let section = try repositorySource("esc-chatmail/Views/Components/EmailContent/EmailContentSection.swift")
+        XCTAssertFalse(section.contains("htmlSourceSignature("))
+        XCTAssertFalse(section.contains("SHA256"))
     }
 
     func testRemoteImageFallbackNotificationBuildsOriginalWarmRequestForMatchingMessage() async throws {
