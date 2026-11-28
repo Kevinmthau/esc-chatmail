@@ -4,12 +4,15 @@ import XCTest
 
 /// The preview web views' one navigation policy (architecture review 2026-11,
 /// `web-content-rendering#6`): their own document loads and reloads, and nothing else, and no
-/// refused scheme loads whatever the navigation type.
+/// refused scheme loads whatever the navigation type, nor a private host on their own load's types.
 final class EmailPreviewNavigationPolicyTests: XCTestCase {
-    private let baseURL = URL(string: "https://sender.example/")!
+    /// A public host: `PrivateNetworkAddressDetector` reserves the `example` top-level domain, so a
+    /// `sender.example` base would read as private and its own document would be refused.
+    private let baseURL = URL(string: "https://example.com/")!
 
     /// Revert-check: dropping the scheme screen from `EmailPreviewNavigationPolicy.allows` fails
-    /// the refused-scheme rows.
+    /// the refused-scheme rows; dropping `EmailDocumentNavigationGuard` from it fails the private
+    /// host rows (each run alone).
     func testAllows_table() throws {
         let rows: [(WKNavigationType, String?, Bool)] = [
             (.other, baseURL.absoluteString, true),
@@ -20,6 +23,8 @@ final class EmailPreviewNavigationPolicyTests: XCTestCase {
             (.reload, "JavaScript:alert(1)", false),
             (.other, "vbscript:msgbox", false),
             (.other, "file:///etc/hosts", false),
+            (.other, "http://127.0.0.1/", false),
+            (.reload, "http://192.168.1.1:8080/admin", false),
             (.linkActivated, "https://example.com/", false),
             (.formSubmitted, baseURL.absoluteString, false),
             (.formResubmitted, baseURL.absoluteString, false),
@@ -35,7 +40,8 @@ final class EmailPreviewNavigationPolicyTests: XCTestCase {
         }
     }
 
-    /// The reader refuses the same schemes, through the same screen.
+    /// The reader refuses every scheme the screen refuses. This pins that the two agree, not that
+    /// the reader calls the screen.
     func testReaderPolicy_refusesTheScreensSchemes() throws {
         for scheme in EmailNavigationSchemeScreen.refusedSchemes.sorted() {
             let url = try XCTUnwrap(URL(string: "\(scheme):payload"))
