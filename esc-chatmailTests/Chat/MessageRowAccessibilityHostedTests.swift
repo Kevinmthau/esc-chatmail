@@ -154,7 +154,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             host.view.window?.rootViewController = nil
         }
         let elements = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
-        let dump = elements.map(\.description).joined(separator: "\n")
+        let dump = elements.map(\.descriptionWithAncestry).joined(separator: "\n")
 
         XCTAssertEqual(elements.map(\.label), ["Alice Contact, Trip, 2 attachments"], dump)
     }
@@ -228,7 +228,10 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
     private struct MountedRow {
         let elements: [HostedAccessibilityElement]
         let events: Events
-        var dump: String { elements.map(\.description).joined(separator: "\n") }
+        /// Each element with its ancestors and their actions, so a failure on an OS this suite
+        /// was not written on says where a label or an action went (CI's iOS 26 gave PR 553's
+        /// conversation rows no actions where iOS 27.0 did).
+        var dump: String { elements.map(\.descriptionWithAncestry).joined(separator: "\n") }
     }
 
     @MainActor

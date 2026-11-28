@@ -182,9 +182,11 @@ extension XCTestCase {
                 return elements
             }
             guard Date() < deadline else {
+                // With each element's ancestors: a tree that never matches on another OS should
+                // say where what was looked for went.
                 XCTFail(
                     "The accessibility tree never matched; it held:\n"
-                        + elements.map(\.description).joined(separator: "\n"),
+                        + elements.map(\.descriptionWithAncestry).joined(separator: "\n"),
                     file: file,
                     line: line
                 )
