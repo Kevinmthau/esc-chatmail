@@ -271,10 +271,14 @@ interface MemoizedLargeBodyFetch {
 }
 
 /**
- * How many parts the embedded-HTML probe may fetch for one message beyond what
- * the main walk fetched (port of MessageProcessor.embeddedHTMLProbeFetchBudget):
- * a message with no HTML and many unnamed text parts made one attachments.get
- * per part (architecture review 2026-11, gap-message-shape-extremes#6).
+ * How many network fetches the embedded-HTML probe may issue for one message
+ * (port of MessageProcessor.embeddedHTMLProbeFetchBudget): a part the memo
+ * holds costs nothing. This memo holds every fetch it started, a rejected one
+ * included, where iOS's keeps successes up to 2 MiB and deterministic
+ * failures, so a part iOS fetches again is free here; both count the fetches
+ * the probe itself issues. A message with no HTML and many unnamed text parts
+ * made one attachments.get per part (architecture review 2026-11,
+ * gap-message-shape-extremes#6).
  */
 export const EMBEDDED_HTML_PROBE_FETCH_BUDGET = 8
 
@@ -365,9 +369,9 @@ async function extractEmbeddedHtmlFromTextualBodies(
   fetchLargeBody: ParseGmailMessageOptions['fetchLargeBody'],
   probeBudget: ProbeFetchBudget,
 ): Promise<string | null> {
-  // A spent budget finds nothing, like a probe that found no HTML: the main walk
-  // already gave the message its body.
-  if (probeBudget.spent) return null
+  // A spent budget fetches nothing more, like a probe that found no HTML (the
+  // main walk already gave the message its body); candidates that cost no fetch,
+  // inline data and parts the memo holds, are still read.
   // An attachment part is never a body slot, so it can never hold the message's
   // embedded HTML — and decoding it would mean pulling the whole file
   // (HTMLContentRecoveryService.collectHTMLCandidates returns [] here too).

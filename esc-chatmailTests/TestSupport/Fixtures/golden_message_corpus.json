@@ -2283,7 +2283,7 @@
       "id": "q_combining_sequence_not_normalized",
       "notes": "Decoding must not normalize Unicode: a decomposed e + U+0301 stays decomposed. Both replays compare code for code (iOS by Unicode scalars, because Swift's String == is canonical equivalence).",
       "input": "=?utf-8?Q?Jose=CC=81?=",
-      "expected": "Jose\u0301"
+      "expected": "José"
     },
     {
       "id": "same_charset_words_whitespace_dropped",
@@ -2398,6 +2398,121 @@
       "notes": "A charset neither platform knows falls back to UTF-8.",
       "input": "=?x-no-such-charset?B?Sm9zw6k=?=",
       "expected": "José"
+    },
+    {
+      "id": "shift_jis_label_is_windows_31j",
+      "notes": "Both platforms read shift_jis as Windows-31J (WHATWG): ① is 87 40.",
+      "input": "=?shift_jis?B?h0A=?=",
+      "expected": "①"
+    },
+    {
+      "id": "gb2312_label_is_gb18030",
+      "notes": "Both platforms read gb2312 as GB18030 (WHATWG).",
+      "input": "=?gb2312?B?gUA=?=",
+      "expected": "丂"
+    },
+    {
+      "id": "iso_8859_1_label_is_windows_1252",
+      "notes": "Both platforms read iso-8859-1 as windows-1252 (WHATWG), so 0x92 is a right single quotation mark.",
+      "input": "=?iso-8859-1?Q?I=92m?=",
+      "expected": "I\u2019m"
+    },
+    {
+      "id": "windows_1252_undefined_byte_is_c1",
+      "notes": "windows-1252's undefined 0x81 is U+0081 on both platforms.",
+      "input": "=?windows-1252?Q?a=81b?=",
+      "expected": "a\u0081b"
+    },
+    {
+      "id": "cp932_label_is_windows_31j",
+      "notes": "cp932 is no WHATWG label; both platforms read it as Shift_JIS (Windows-31J), so 87 40 is \u2460.",
+      "input": "=?cp932?B?h0A=?=",
+      "expected": "\u2460"
+    },
+    {
+      "id": "iso_2022_jp_reads_nec_row_13",
+      "notes": "WHATWG's ISO-2022-JP reads the NEC row 13 characters: 2D21 is \u2460, which CoreFoundation's own iso-2022-jp read as U+3230.",
+      "input": "=?iso-2022-jp?B?GyRCLSEbKEI=?=",
+      "expected": "\u2460"
+    }
+  ],
+  "bodyCharsetCases": [
+    {
+      "id": "shift_jis_with_a_circled_digit",
+      "notes": "The shift_jis label is Windows-31J, as WHATWG reads it: ① (87 40) is not in strict Shift_JIS, which lost the whole body on iOS.",
+      "label": "shift_jis",
+      "bytesHex": "93fa967b8cea8740",
+      "expected": "日本語①"
+    },
+    {
+      "id": "gb2312_with_a_gbk_character",
+      "notes": "gb2312 is read as GB18030, which holds GBK's characters.",
+      "label": "gb2312",
+      "bytesHex": "8140",
+      "expected": "丂"
+    },
+    {
+      "id": "windows_1252_undefined_byte",
+      "notes": "windows-1252's undefined 0x81 is the C1 control of the same value; Foundation's windows-1252 refused it and lost the body.",
+      "label": "windows-1252",
+      "bytesHex": "61816280",
+      "expected": "a\u0081b\u20ac"
+    },
+    {
+      "id": "us_ascii_with_an_eight_bit_byte",
+      "notes": "An ASCII label is read as windows-1252 in a body.",
+      "label": "us-ascii",
+      "bytesHex": "636166e9",
+      "expected": "café"
+    },
+    {
+      "id": "iso_8859_1_with_0x92",
+      "notes": "iso-8859-1 is read as windows-1252, where 0x92 is a right single quotation mark, not an invisible C1 control.",
+      "label": "iso-8859-1",
+      "bytesHex": "49926d",
+      "expected": "I\u2019m"
+    },
+    {
+      "id": "utf8_bytes_labelled_windows_1252",
+      "notes": "Bytes that are valid UTF-8 are UTF-8 whatever the label.",
+      "label": "windows-1252",
+      "bytesHex": "636166c3a920e697a5e69cac",
+      "expected": "café 日本"
+    },
+    {
+      "id": "iso_2022_jp",
+      "notes": "ISO-2022-JP is 7-bit and valid UTF-8; its label and escape sequences say what it is.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b2442467c4b5c386c1b2842",
+      "expected": "日本語"
+    },
+    {
+      "id": "iso_2022_jp_nec_row_13",
+      "notes": "WHATWG's ISO-2022-JP reads the NEC row 13 characters: 2D21 is \u2460, which CoreFoundation's own iso-2022-jp read as U+3230.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b24422d211b2842",
+      "expected": "\u2460"
+    },
+    {
+      "id": "iso_2022_jp_halfwidth_katakana",
+      "notes": "ESC ( I switches ISO-2022-JP to halfwidth katakana: 0x31 is U+FF71.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b2849311b2842",
+      "expected": "\uff71"
+    },
+    {
+      "id": "cp932_label_is_windows_31j",
+      "notes": "cp932 is no WHATWG label; both platforms read it as Shift_JIS (Windows-31J), so 87 40 is \u2460.",
+      "label": "cp932",
+      "bytesHex": "8740",
+      "expected": "\u2460"
+    },
+    {
+      "id": "unknown_label_falls_back_to_lossy_utf8",
+      "notes": "A label nothing knows is UTF-8 with U+FFFD.",
+      "label": "x-no-such-charset",
+      "bytesHex": "61ff",
+      "expected": "a\ufffd"
     }
   ]
 }

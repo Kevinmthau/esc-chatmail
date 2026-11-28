@@ -11,11 +11,14 @@ class MessageProcessor: @unchecked Sendable {
     /// 12 MiB while still covering normal large Gmail body parts.
     private static let attachmentFetchMemoMaxSuccessBytes = 2 * 1024 * 1024
 
-    /// How many parts the embedded-HTML salvage probe may fetch for one message, beyond what
-    /// the main walk already fetched (`ProbeFetchBudget`). A message with no HTML and many
-    /// unnamed text parts made one `attachments.get` per part, serially, which could hold a
-    /// sync batch or a background refresh for minutes (architecture review 2026-11,
-    /// gap-message-shape-extremes#6). Unmeasured; the review's number.
+    /// How many network fetches the embedded-HTML salvage probe may issue for one message
+    /// (`ProbeFetchBudget`): a part the fetch memo answers costs nothing, so the main walk's
+    /// fetches are free where the memo kept them (successes up to its 2 MiB, and deterministic
+    /// failures), and a larger part the main walk fetched is fetched again and counts. A message
+    /// with no HTML and many unnamed text parts made one `attachments.get` per part, serially,
+    /// which could hold a sync batch or a background refresh for minutes (architecture review
+    /// 2026-11, gap-message-shape-extremes#6). Web's probe (`parse.ts`) counts the same thing.
+    /// Unmeasured; the review's number.
     static let embeddedHTMLProbeFetchBudget = 8
 
     private let emailTextProcessor = EmailTextProcessor.self
@@ -537,16 +540,21 @@ class MessageProcessor: @unchecked Sendable {
     /// the time this runs, so a failed probe fetch must NOT fail the message —
     /// non-account-scoped errors are swallowed and the probe simply yields
     /// nothing. Only account-scoped API failures and task cancellation
-    /// propagate. Once its fetch budget is spent it stops walking, which is the
-    /// same deterministic, non-throwing outcome as finding nothing: the main
-    /// walk already gave the message its body.
+    /// propagate. Once its fetch budget is spent it fetches nothing more, which
+    /// is the same deterministic, non-throwing outcome as finding nothing (the
+    /// main walk already gave the message its body); candidates that cost no
+    /// fetch, inline data and parts the memo holds, are still read.
+    ///
+    /// A file attachment is never a body, nor is anything inside it, so the
+    /// probe neither reads it nor walks into it, as web's probe and the HTML
+    /// recovery do not.
     private func extractEmbeddedHTMLFromTextualBodies(
         from part: MessagePart,
         messageId: String,
         fetchMemo: AttachmentFetchMemo,
         probeBudget: ProbeFetchBudget
     ) async throws -> String? {
-        guard !probeBudget.isSpent else { return nil }
+        guard !MIMEBodyExtractor.isAttachmentContentPart(part) else { return nil }
         var decodedText: String?
         do {
             decodedText = try await decodedTextualBody(
@@ -595,15 +603,21 @@ class MessageProcessor: @unchecked Sendable {
         fetchMemo: AttachmentFetchMemo,
         probeBudget: ProbeFetchBudget
     ) async throws -> String? {
+        // Only a text or message part, or one with no type, can hold raw source (the filter web's
+        // probe and the HTML recovery use).
+        guard MIMEBodyExtractor.canHoldEmbeddedRawSource(
+            mimeType: MIMEBodyExtractor.resolvedMimeType(for: part)
+        ) else { return nil }
         if let data = part.body?.data {
             return decodeBody(data, headers: part.headers)
         }
 
-        // Fetch only body-content parts. File attachments (PDFs, images,
-        // archives) are never message bodies — downloading them just to probe
-        // for embedded HTML wastes bandwidth and adds needless failure modes.
-        if let attachmentId = part.body?.attachmentId, !MIMEBodyExtractor.isAttachmentContentPart(part) {
-            // A part the memo holds costs nothing; any other spends one fetch of the budget.
+        // File attachments (PDFs, images, archives) never reach here: they are
+        // never message bodies, and downloading one to probe for embedded HTML
+        // wastes bandwidth and adds needless failure modes.
+        if let attachmentId = part.body?.attachmentId {
+            // A part the memo answers costs nothing; any other is a network fetch the probe
+            // issues and spends one of the budget.
             guard probeBudget.admitsFetch(of: attachmentId, memo: fetchMemo) else { return nil }
             return try await fetchLargeBodyContent(
                 attachmentId: attachmentId,

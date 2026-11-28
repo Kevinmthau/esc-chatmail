@@ -7,6 +7,7 @@
 // inside a quoted display name, which RFC 2047 does not allow and so is left
 // alone. Undecoded words render as garbage in sender names.
 
+import { whatwgLabel } from './charsetLabel'
 import { hexValue } from './decode'
 
 const utf8Encoder = new TextEncoder()
@@ -164,7 +165,7 @@ function decodeWithCharset(bytes: Uint8Array, charset: string): string | null {
     return bytes.every((byte) => byte < 0x80) ? latin1(bytes) : null
   }
   try {
-    return new TextDecoder(charset, { fatal: true }).decode(bytes)
+    return new TextDecoder(whatwgLabel(charset), { fatal: true }).decode(bytes)
   } catch {
     // RangeError: a charset label TextDecoder does not know. TypeError:
     // bytes that are invalid in that charset.

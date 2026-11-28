@@ -104,11 +104,24 @@ describe('decodeTransferEncoding', () => {
     )
   })
 
+  // Its `=3D`s decode cleanly (no control gained, still UTF-8), so only the
+  // proof (`="`) keeps it.
   // Revert-check: dropping the `isProvablyDecoded` check in
   // `decodeTransferEncoding` fails this test.
   it('keeps a QP-labelled part whose text proves it was decoded', () => {
-    const html = '<a href="https://example.com/reset?id=12345">Reset</a>'
+    const html = '<a href="https://example.com/reset?ref=3Dhome">Reset a=3Db</a>'
     expect(decodeTransferEncoding(html, qp)).toBe(html)
+  })
+
+  // A second decode of decoded text gains a control character or invalid
+  // UTF-8; such a decode is refused. Clean hex (`=20`) is still decoded: the
+  // case left open until a format=full capture settles Gmail's contract.
+  // Revert-check: dropping the `decodeDamages` check in
+  // `decodeTransferEncoding` fails this test.
+  it('keeps a QP-labelled part whose decode would damage it', () => {
+    expect(decodeTransferEncoding('reset?id=12345', qp)).toBe('reset?id=12345')
+    expect(decodeTransferEncoding('pwd=AbCd', qp)).toBe('pwd=AbCd')
+    expect(decodeTransferEncoding('Total =20 items', qp)).toBe('Total   items')
   })
 
   it('does not decode when the header names another encoding', () => {

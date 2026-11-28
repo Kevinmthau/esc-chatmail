@@ -176,17 +176,52 @@ export function contentTransferEncoding(
  * Quoted-printable is decoded only where the header names it: a part with no
  * such header is 7bit (RFC 2045 §6.1), and the guess this replaced turned a
  * reset link's `?id=12345` into `?id`, U+0012, `345`. Even then the text is
- * kept as it is where it proves it was decoded already. Whether Gmail's
- * `format=full` hands such a part over still encoded has not been measured;
- * this is the interim rule until a captured response settles it.
+ * kept as it is where it proves it was decoded already, or where its decode
+ * would gain a C0 control or invalid UTF-8 (`decodeDamages`), which is what a
+ * second decode makes. Still open until a `format=full` capture settles
+ * Gmail's contract: QP-labelled text whose every `=` is valid hex and decodes
+ * to clean UTF-8 (`=20`, `=3D`) is decoded a second time.
  */
 export function decodeTransferEncoding(
   text: string,
   headers: readonly GmailHeader[] | undefined,
 ): string {
   if (contentTransferEncoding(headers)?.includes('quoted-printable') !== true) return text
-  if (isProvablyDecoded(utf8Encoder.encode(text))) return text
-  return decodeQuotedPrintable(text)
+  const input = utf8Encoder.encode(text)
+  if (isProvablyDecoded(input)) return text
+  const output = decodeQuotedPrintableBytes(input)
+  if (decodeDamages(input, output, true)) return text
+  return utf8Decoder.decode(output)
+}
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true })
+
+function controlCount(bytes: Uint8Array): number {
+  let count = 0
+  for (const byte of bytes) {
+    if (byte < 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) count += 1
+  }
+  return count
+}
+
+/**
+ * Whether a decode of `input` to `output` gained a C0 control other than tab,
+ * line feed and carriage return, or, where `requiresUtf8`, left bytes that are
+ * not valid UTF-8 (port of `TransferEncodingDecoder.decodeDamages`).
+ */
+export function decodeDamages(
+  input: Uint8Array,
+  output: Uint8Array,
+  requiresUtf8: boolean,
+): boolean {
+  if (controlCount(output) > controlCount(input)) return true
+  if (!requiresUtf8) return false
+  try {
+    strictUtf8Decoder.decode(output)
+    return false
+  } catch {
+    return true
+  }
 }
 
 // MARK: - HTML entity decoding

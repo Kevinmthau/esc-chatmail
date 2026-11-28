@@ -31,6 +31,9 @@ final class PlainTextBodyNormalizerTests: XCTestCase {
     }
 
     /// `=3D` in stored text is the sender's: a stored body is already transfer-decoded.
+    ///
+    /// Revert-check: putting the `looksQuotedPrintable` decode back in
+    /// `PlainTextBodyNormalizer.normalizedPlainText` fails this test.
     func testNormalizers_leaveAnEncodedLookingSequenceAlone() throws {
         let text = "a=3Db and c=3Cd"
         XCTAssertEqual(CanonicalEmailContentLoader.normalizedMeaningfulPlainText(from: text), text)

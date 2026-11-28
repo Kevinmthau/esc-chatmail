@@ -59,15 +59,16 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
 
     // MARK: - QP-labelled parts
 
-    /// A part labelled quoted-printable whose text has an `=` that QP could not have written
-    /// (`="`, `=1` then a non-hex digit is still hex; `= ` is not) was decoded already: taken
-    /// as it is, its `?id=12345` survives.
+    /// A part labelled quoted-printable whose text has an `=` QP could not have written (here
+    /// `="`) was decoded already, and is taken as it is. Its `=3D`s decode cleanly, gaining no
+    /// control and staying UTF-8, so only that proof keeps it: the damage check would let it be
+    /// decoded a second time.
     ///
     /// Revert-check: removing the `isProvablyDecoded` guard from
     /// `TransferEncodingDecoder.decodingQuotedPrintableIfNamed` (decoding every QP-labelled
     /// part) fails this test.
     func testQuotedPrintableLabelledPart_whoseTextProvesItIsDecoded_staysVerbatim() async throws {
-        let html = #"<a href="https://example.com/reset?id=12345">Reset</a>"#
+        let html = #"<a href="https://example.com/reset?ref=3Dhome">Reset a=3Db</a>"#
         let message = makeMessage(payload: textPart(html, headers: [
             contentType("text/html"),
             MessageHeader(name: "Content-Transfer-Encoding", value: "quoted-printable")
@@ -76,6 +77,76 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
         let processed = try await MessageProcessor().processGmailMessage(message, myAliases: [])
 
         XCTAssertEqual(processed?.htmlBody, html)
+    }
+
+    /// A part labelled quoted-printable with no proof is still not decoded where the decode would
+    /// damage it: a gained C0 control (`?id=12345` into `?id`, U+0012, `345`) or invalid UTF-8
+    /// (`pwd=AbCd` into U+FFFD `Cd`), which is what a second decode of decoded text makes.
+    /// `Total =20 items` decodes cleanly, so it is still decoded a second time if Gmail decoded
+    /// it already: the case left open until a `format=full` capture settles Gmail's contract.
+    ///
+    /// Revert-check: removing the `decodeDamages` guard from
+    /// `TransferEncodingDecoder.decodingQuotedPrintableIfNamed(_:contentTransferEncoding:)` fails
+    /// this test.
+    func testQuotedPrintableLabelledText_whoseDecodeWouldDamageIt_isKeptAsReceived() {
+        let qp = "quoted-printable"
+        XCTAssertEqual(TransferEncodingDecoder.decodingQuotedPrintableIfNamed("reset?id=12345", contentTransferEncoding: qp), "reset?id=12345")
+        XCTAssertEqual(TransferEncodingDecoder.decodingQuotedPrintableIfNamed("pwd=AbCd", contentTransferEncoding: qp), "pwd=AbCd")
+        XCTAssertEqual(
+            TransferEncodingDecoder.decodingQuotedPrintableIfNamed("Total =20 items", contentTransferEncoding: qp),
+            "Total   items",
+            "Open: clean hex is decoded a second time"
+        )
+    }
+
+    /// The same check on a part fetched by attachmentId, whose bytes must be valid UTF-8 only
+    /// where the part is UTF-8: windows-1252's `caf=E9` still decodes.
+    ///
+    /// Revert-check: removing the `decodeDamages` guard from
+    /// `TransferEncodingDecoder.decodingQuotedPrintableIfNamed(_:contentTransferEncoding:requiresUTF8:)`
+    /// fails this test.
+    func testFetchedQuotedPrintablePart_whoseDecodeWouldDamageIt_isKeptAsReceived() async throws {
+        for text in ["reset?id=12345", "pwd=AbCd"] {
+            let processed = try await MessageProcessor(fetchAttachmentData: { _, _ in Data(text.utf8) })
+                .processGmailMessage(makeMessage(payload: fetchedPart(headers: [
+                    MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8"),
+                    MessageHeader(name: "Content-Transfer-Encoding", value: "quoted-printable")
+                ])), myAliases: [])
+            XCTAssertEqual(processed?.plainTextBody, text)
+        }
+    }
+
+    /// A fetched part labelled quoted-printable whose bytes prove they were decoded is taken as it
+    /// is. Its `=3D`s decode cleanly, so only the proof keeps it.
+    ///
+    /// Revert-check: removing the `isProvablyDecoded` guard from
+    /// `TransferEncodingDecoder.decodingQuotedPrintableIfNamed(_:contentTransferEncoding:requiresUTF8:)`
+    /// fails this test.
+    func testFetchedQuotedPrintablePart_whoseBytesProveTheyAreDecoded_staysVerbatim() async throws {
+        let html = #"<a href="https://example.com/reset?ref=3Dhome">Reset a=3Db</a>"#
+        let processed = try await MessageProcessor(fetchAttachmentData: { _, _ in Data(html.utf8) })
+            .processGmailMessage(makeMessage(payload: fetchedPart(headers: [
+                MessageHeader(name: "Content-Type", value: "text/html; charset=UTF-8"),
+                MessageHeader(name: "Content-Transfer-Encoding", value: "quoted-printable")
+            ], mimeType: "text/html")), myAliases: [])
+        XCTAssertEqual(processed?.htmlBody, html)
+    }
+
+    /// big5 and euc-kr are read as WHATWG reads them (Big5-HKSCS, cp949), here only: Node's ICU
+    /// and browsers differ on these bytes, so the shared corpus leaves them out. An HKSCS
+    /// character is read rather than losing the body to strict Big5, though which code point it
+    /// becomes is the platform's: 0x8840 is U+31C0 on macOS and in browsers, and the private-use
+    /// U+F303 on the iOS 27.0 simulator and in Node (measured), so only the read is pinned.
+    ///
+    /// Revert-check: dropping the big5 and euc-kr folds from `WHATWGCharset.encoding(forLabel:)`
+    /// fails this test.
+    func testBodyCharset_big5AndEUCKR_readTheirWHATWGSupersets() {
+        let big5 = BodyCharsetDecoder.decode(Data([0xA4, 0xA4, 0x88, 0x40]), charsetLabel: "big5")
+        XCTAssertEqual(big5.unicodeScalars.first, "中", big5.debugDescription)
+        XCTAssertEqual(big5.unicodeScalars.count, 2, big5.debugDescription)
+        XCTAssertFalse(big5.unicodeScalars.contains("\u{FFFD}"), big5.debugDescription)
+        XCTAssertEqual(BodyCharsetDecoder.decode(Data([0x8C, 0x63]), charsetLabel: "euc-kr"), "똠")
+        XCTAssertEqual(BodyCharsetDecoder.decode(Data([0x8C, 0x63]), charsetLabel: "ks_c_5601-1987"), "똠")
     }
 
     /// A part labelled quoted-printable that is still encoded is decoded, as before.
@@ -101,7 +172,9 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
     func testFetchedPart_inALegacyCharset_isReadByItsLabel() async throws {
         let cases: [(bytes: Data, charset: String, expected: String)] = [
             (Data([0x63, 0x61, 0x66, 0xE9]), "windows-1252", "café"),
-            ("日本語".data(using: .shiftJIS)!, "Shift_JIS", "日本語"),
+            // ① (87 40) is Windows-31J, which WHATWG reads `shift_jis` as; CoreFoundation's
+            // strict Shift_JIS refused it and the whole body was U+FFFD.
+            (Data([0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0x87, 0x40]), "Shift_JIS", "日本語①"),
             ("日本語".data(using: .iso2022JP)!, "iso-2022-jp", "日本語")
         ]
         for (bytes, charset, expected) in cases {
@@ -121,6 +194,26 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
         let bytes = "日本語".data(using: .iso2022JP)!
         XCTAssertNotNil(String(data: bytes, encoding: .utf8), "Precondition: the bytes are valid UTF-8")
         XCTAssertEqual(BodyCharsetDecoder.decode(bytes, charsetLabel: "ISO-2022-JP"), "日本語")
+    }
+
+    /// A comment after the label (RFC 2045's own example is `charset=us-ascii (Plain text)`) is
+    /// not part of it, so the label is folded as WHATWG folds it: `iso-8859-1 (Western)` is
+    /// windows-1252, where 0x92 is ’. Read with its comment the label was CoreFoundation's to
+    /// read or refuse, by rules that differ between macOS and the iOS simulator (measured), which
+    /// made 0x92 Latin-1's invisible C1 control or U+FFFD; web's `TextDecoder` refused it.
+    ///
+    /// Revert-check: dropping the cut at a space or `(` in `TransferEncodingDecoder.charset(in:)`
+    /// fails this test.
+    func testFetchedPart_whoseCharsetCarriesAComment_isReadByTheLabelBeforeIt() async throws {
+        XCTAssertEqual(TransferEncodingDecoder.charset(in: [
+            MessageHeader(name: "Content-Type", value: "text/plain; charset=\"windows-1252\" (Western)")
+        ]), "windows-1252")
+
+        let processed = try await MessageProcessor(fetchAttachmentData: { _, _ in Data([0x49, 0x92, 0x6D]) })
+            .processGmailMessage(makeMessage(payload: fetchedPart(headers: [
+                MessageHeader(name: "Content-Type", value: "text/plain; charset=iso-8859-1 (Western)")
+            ])), myAliases: [])
+        XCTAssertEqual(processed?.plainTextBody, "I\u{2019}m")
     }
 
     /// Bytes that are valid UTF-8 stay UTF-8 whatever the label: a mislabelled part, which a
@@ -158,10 +251,10 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func fetchedPart(headers: [MessageHeader]) -> MessagePart {
+    private func fetchedPart(headers: [MessageHeader], mimeType: String = "text/plain") -> MessagePart {
         MessagePart(
             partId: "",
-            mimeType: "text/plain",
+            mimeType: mimeType,
             filename: nil,
             headers: [
                 MessageHeader(name: "From", value: "Alice Smith <alice@example.com>"),

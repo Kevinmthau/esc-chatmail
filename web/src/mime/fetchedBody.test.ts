@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import corpusJson from '@fixtures/golden_message_corpus.json'
 import type { GmailHeader, GmailMessage, GmailPart } from '../gmail/types'
 import { charsetOf, decodeBodyCharset } from './fetchedBody'
 import { EMBEDDED_HTML_PROBE_FETCH_BUDGET, parseGmailMessage } from './parse'
@@ -42,10 +43,14 @@ describe('decodeBodyCharset', () => {
   // after strict UTF-8) from `decodeBodyCharset` fails this test.
   it('reads legacy charsets by their label', () => {
     expect(decodeBodyCharset(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), 'windows-1252')).toBe('café')
-    // 日本語 in Shift_JIS.
+    // 日本語① in Shift_JIS; ① (87 40) is Windows-31J, which WHATWG reads the
+    // label as.
     expect(
-      decodeBodyCharset(new Uint8Array([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]), 'shift_jis'),
-    ).toBe('日本語')
+      decodeBodyCharset(
+        new Uint8Array([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x87, 0x40]),
+        'shift_jis',
+      ),
+    ).toBe('日本語①')
   })
 
   // ISO-2022-JP is 7-bit, so its bytes are valid UTF-8.
@@ -75,6 +80,26 @@ describe('decodeBodyCharset', () => {
       'shift_jis',
     )
     expect(charsetOf([{ name: 'Content-Type', value: 'text/plain' }])).toBeUndefined()
+  })
+
+  // RFC 2045's own example carries a comment after the label; TextDecoder
+  // refused the label read with it, so 0x92 was U+FFFD where windows-1252
+  // (iso-8859-1 as WHATWG reads it) makes it ’.
+  // Revert-check: dropping the cut at a space or `(` in `charsetOf` fails this
+  // test.
+  it('ends the label at a comment', async () => {
+    expect(
+      charsetOf([{ name: 'Content-Type', value: 'text/plain; charset="windows-1252" (Western)' }]),
+    ).toBe('windows-1252')
+    const parsed = await parseGmailMessage(
+      message(
+        fetchedPart([{ name: 'Content-Type', value: 'text/plain; charset=iso-8859-1 (Western)' }]),
+      ),
+      {
+        fetchLargeBody: () => Promise.resolve(base64Url(new Uint8Array([0x49, 0x92, 0x6d]))),
+      },
+    )
+    expect(parsed?.plainText).toBe('I\u2019m')
   })
 })
 
@@ -110,7 +135,149 @@ describe('parseGmailMessage: parts fetched by attachmentId', () => {
   })
 })
 
+interface BodyCharsetCase {
+  id: string
+  label: string
+  bytesHex: string
+  expected: string
+  notes?: string
+}
+
+function bytesOfHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16)
+  }
+  return bytes
+}
+
+// Replays the golden corpus's `bodyCharsetCases`, which iOS replays in
+// `GoldenCorpusReplayTests.testBodyCharsetCorpusReplay`.
+describe('golden corpus: bodyCharsetCases', () => {
+  const cases = (corpusJson as unknown as { bodyCharsetCases: BodyCharsetCase[] }).bodyCharsetCases
+
+  it('has cases', () => {
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  it.each(cases.map((c) => [c.id, c] as const))('%s', (_id, scenario) => {
+    expect(decodeBodyCharset(bytesOfHex(scenario.bytesHex), scenario.label), scenario.notes).toBe(
+      scenario.expected,
+    )
+  })
+})
+
+describe('parseGmailMessage: QP-labelled parts fetched by attachmentId', () => {
+  const qpHeaders = (type: string): GmailHeader[] => [
+    { name: 'Content-Type', value: `${type}; charset=UTF-8` },
+    { name: 'Content-Transfer-Encoding', value: 'quoted-printable' },
+  ]
+
+  // Revert-check: dropping the `decodeDamages` check in `fetchedBodyText`
+  // fails this test.
+  it('keeps a part whose decode would damage it as received', async () => {
+    for (const text of ['reset?id=12345', 'pwd=AbCd']) {
+      const parsed = await parseGmailMessage(message(fetchedPart(qpHeaders('text/plain'))), {
+        fetchLargeBody: () => Promise.resolve(base64Url(new TextEncoder().encode(text))),
+      })
+      expect(parsed?.plainText, text).toBe(text)
+    }
+  })
+
+  // Its `=3D`s decode cleanly (no control gained, still UTF-8), so only the
+  // proof (`="`) keeps it.
+  // Revert-check: dropping the `isProvablyDecoded` check in `fetchedBodyText`
+  // fails this test.
+  it('keeps a part whose bytes prove they were decoded verbatim', async () => {
+    const html = '<a href="https://example.com/reset?ref=3Dhome">Reset a=3Db</a>'
+    const part = { ...fetchedPart(qpHeaders('text/html')), mimeType: 'text/html' }
+    const parsed = await parseGmailMessage(message(part), {
+      fetchLargeBody: () => Promise.resolve(base64Url(new TextEncoder().encode(html))),
+    })
+    expect(parsed?.html).toBe(html)
+  })
+})
+
 describe('parseGmailMessage: the embedded-HTML probe budget', () => {
+  // A spent budget fetches nothing more, but inline raw source after it is
+  // still read.
+  // Revert-check: putting back `if (probeBudget.spent) return null` at the top
+  // of `extractEmbeddedHtmlFromTextualBodies` fails this test.
+  it('still reads candidates that cost no fetch after its budget', async () => {
+    const rawSource = [
+      'Content-Type: multipart/alternative; boundary="memo-boundary-123"',
+      'MIME-Version: 1.0',
+      '',
+      '--memo-boundary-123',
+      'Content-Type: text/html; charset="utf-8"',
+      '',
+      '<html><body><h1>HTML_TOKEN_AFTER_THE_BUDGET</h1></body></html>',
+      '',
+      '--memo-boundary-123--',
+    ].join('\n')
+    const parts: GmailPart[] = Array.from({ length: 20 }, (_, index) => ({
+      partId: `${index}`,
+      mimeType: 'text/plain',
+      headers: [{ name: 'Content-Type', value: 'text/plain; charset=UTF-8' }],
+      body: { size: 30_000, attachmentId: `att-${index}` },
+    }))
+    parts.push({
+      partId: 'inline',
+      mimeType: 'text/plain',
+      headers: [{ name: 'Content-Type', value: 'text/plain; charset=UTF-8' }],
+      body: { data: base64Url(new TextEncoder().encode(rawSource)) },
+    })
+    const parsed = await parseGmailMessage(
+      message({ partId: '', mimeType: 'multipart/mixed', headers: addressHeaders, parts }),
+      {
+        fetchLargeBody: (_messageId, attachmentId) =>
+          Promise.resolve(base64Url(new TextEncoder().encode(`Body of ${attachmentId}`))),
+      },
+    )
+    expect(parsed?.html).toContain('HTML_TOKEN_AFTER_THE_BUDGET')
+  })
+
+  // An unnamed binary part, or one whose type only its header gives, can hold
+  // no raw source, so the probe never fetches it (iOS
+  // testSalvageProbe_fetchesNoPartThatCannotHoldRawSource).
+  // Revert-check: dropping the `canContainEmbeddedRawSourceHtml` guard in
+  // `decodedTextualBody` fails this test.
+  it('fetches no part that cannot hold raw source', async () => {
+    const parts: GmailPart[] = [
+      {
+        partId: '0',
+        mimeType: 'text/plain',
+        headers: [{ name: 'Content-Type', value: 'text/plain; charset=UTF-8' }],
+        body: { size: 30_000, attachmentId: 'att-body' },
+      },
+      {
+        partId: 'binary',
+        mimeType: 'application/octet-stream',
+        headers: [{ name: 'Content-Type', value: 'application/octet-stream' }],
+        body: { size: 30_000, attachmentId: 'att-binary' },
+      },
+      {
+        partId: 'header-typed',
+        mimeType: '',
+        headers: [{ name: 'Content-Type', value: 'application/pdf' }],
+        body: { size: 30_000, attachmentId: 'att-header-typed' },
+      },
+    ]
+    const fetched: string[] = []
+    const parsed = await parseGmailMessage(
+      message({ partId: '', mimeType: 'multipart/mixed', headers: addressHeaders, parts }),
+      {
+        fetchLargeBody: (_messageId, attachmentId) => {
+          fetched.push(attachmentId)
+          return Promise.resolve(base64Url(new TextEncoder().encode(`Body of ${attachmentId}`)))
+        },
+      },
+    )
+
+    expect(parsed?.plainText).toBe('Body of att-body')
+    expect(fetched).toEqual(['att-body'])
+  })
+
   // The main walk takes part one; the probe, which walked and fetched every
   // part, stops at its budget, and a spent budget finds nothing.
   // Revert-check: the `probeBudget.admitsFetch` guard in `decodedTextualBody`

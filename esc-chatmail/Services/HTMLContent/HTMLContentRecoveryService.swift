@@ -699,14 +699,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     }
 
     private func canContainEmbeddedRawSourceHTML(_ mimeType: String?) -> Bool {
-        guard let mimeType = mimeType?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !mimeType.isEmpty else {
-            return true
-        }
-
-        return mimeType.hasPrefix("text/") || mimeType.hasPrefix("message/")
+        MIMEBodyExtractor.canHoldEmbeddedRawSource(mimeType: mimeType)
     }
 
     private func bestMeaningfulHTMLCandidate(from candidates: [HTMLRecoveryCandidate]) -> String? {

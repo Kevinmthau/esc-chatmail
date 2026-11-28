@@ -9,7 +9,12 @@ enum ManyUnnamedTextPartsMessage {
         "att-\(messageId)-\(index)"
     }
 
-    static func make(id: String, partCount: Int, to recipient: String = "me@example.com") -> GmailMessage {
+    static func make(
+        id: String,
+        partCount: Int,
+        to recipient: String = "me@example.com",
+        trailingParts: [MessagePart] = []
+    ) -> GmailMessage {
         let parts = (0..<partCount).map { index in
             MessagePart(
                 partId: "\(index)",
@@ -37,7 +42,7 @@ enum ManyUnnamedTextPartsMessage {
                     MessageHeader(name: "Subject", value: "Many parts \(id)")
                 ],
                 body: nil,
-                parts: parts
+                parts: parts + trailingParts
             ),
             sizeEstimate: 30_000 * partCount
         )

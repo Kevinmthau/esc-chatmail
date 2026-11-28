@@ -11,13 +11,21 @@ import Foundation
 /// replaced decoded any text holding `=\n`, `=3d`, `=3c` or `=3e`, which turned a reset link's
 /// `?id=12345` into `?id`, U+0012, `345` and decoded embedded raw source a second time.
 ///
-/// Even a part that names quoted-printable is taken as it is where its text proves it was
-/// decoded already: an `=` followed by neither two hex digits nor a line break, which QP
-/// cannot write (it spells `=` as `=3D`). Whether Gmail's `format=full` hands such a part over
-/// still encoded has not been measured; this is the interim rule until a captured response
-/// settles it, and each such part logs a `mime-decoding` diagnostic. If Gmail turns out to
-/// decode, the header branch goes; if it does not, the check costs only the malformed QP a
-/// sender wrote, which is decoded as it was.
+/// Even a part that names quoted-printable is taken as it is where it shows it was decoded
+/// already, or where decoding it would damage it. Two checks, each logged as a `mime-decoding`
+/// diagnostic:
+/// - Proof: an `=` followed by neither two hex digits nor a line break, which QP cannot write
+///   (it spells `=` as `=3D`). Malformed QP a sender wrote is therefore kept as written, not
+///   decoded. A soft break padded by transport (`= \r\n`) counts as proof too; a capture would
+///   say whether Gmail ever sends one.
+/// - Damage: a decode whose output gains a C0 control other than tab, line feed and carriage
+///   return, or (where the part is UTF-8) is not valid UTF-8. That is what decoding text a
+///   second time makes: `?id=12345` into `?id`, U+0012, `345`; `pwd=AbCd` into U+FFFD `Cd`.
+/// What neither check catches stays open: QP-labelled text whose every `=` is valid hex and
+/// decodes to clean UTF-8 (`Total =20 items`, `a=3Db`) is decoded a second time if Gmail has
+/// already decoded it. The evidence points that way (an outside test got valid UTF-8 back for
+/// an iso-8859-2 QP message), but no `format=full` response has been captured here; one would
+/// settle it, and then the header branch goes or stays.
 ///
 /// Nothing here throws, and nothing fails a message: a decode that cannot be made yields the
 /// text or bytes it was given (`processGmailMessage`'s throw contract).
@@ -28,7 +36,9 @@ enum TransferEncodingDecoder {
         headers?.first { $0.name.lowercased() == "content-transfer-encoding" }?.value.lowercased()
     }
 
-    /// The charset parameter of the part's Content-Type, lowercased, or nil.
+    /// The charset parameter of the part's Content-Type, lowercased, or nil. The label ends at the
+    /// first space or `(`, so a comment after it (RFC 2045's `charset=us-ascii (Plain text)`) is
+    /// not part of it; web's `charsetOf` reads it the same way.
     static func charset(in headers: [MessageHeader]?) -> String? {
         guard let contentType = headers?.first(where: { $0.name.lowercased() == "content-type" })?.value else {
             return nil
@@ -37,7 +47,9 @@ enum TransferEncodingDecoder {
             let pair = parameter.split(separator: "=", maxSplits: 1)
             guard pair.count == 2,
                   pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "charset" else { continue }
-            let value = pair[1].trimmingCharacters(in: .whitespaces)
+            let trimmed = pair[1].trimmingCharacters(in: .whitespaces)
+            let label = trimmed.prefix { $0 != " " && $0 != "\t" && $0 != "(" }
+            let value = label
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 .lowercased()
             return value.isEmpty ? nil : value
@@ -80,40 +92,75 @@ enum TransferEncodingDecoder {
     /// (`BodyCharsetDecoder`). Read as UTF-8 before, a windows-1252 or Shift_JIS body lost every
     /// non-ASCII character to U+FFFD (gap-mime-decoding-i18n#1).
     static func fetchedBodyText(_ bytes: Data, headers: [MessageHeader]?) -> String {
-        let decoded = decodingQuotedPrintableIfNamed(bytes, contentTransferEncoding: contentTransferEncoding(in: headers))
-        return BodyCharsetDecoder.decode(decoded, charsetLabel: charset(in: headers))
+        let label = charset(in: headers)
+        let decoded = decodingQuotedPrintableIfNamed(
+            bytes,
+            contentTransferEncoding: contentTransferEncoding(in: headers),
+            requiresUTF8: label.map(WHATWGCharset.isUTF8) ?? true
+        )
+        return BodyCharsetDecoder.decode(decoded, charsetLabel: label)
     }
 
-    /// `text` with quoted-printable decoded where `contentTransferEncoding` names it and the
-    /// text does not prove it was decoded already.
+    /// `text` with quoted-printable decoded where `contentTransferEncoding` names it, unless the
+    /// text proves it was decoded already or decoding it would damage it (above). An inline part
+    /// is UTF-8, so its decode must be too.
     static func decodingQuotedPrintableIfNamed(_ text: String, contentTransferEncoding: String?) -> String {
         guard contentTransferEncoding?.contains("quoted-printable") == true else { return text }
-        guard !isProvablyDecoded(Array(text.utf8)) else {
-            Log.diagnostic(
-                .mimeDecoding,
-                "A part labelled quoted-printable was already decoded; kept as it is (\(text.utf8.count) bytes)",
-                category: .sync
-            )
+        let input = Array(text.utf8)
+        guard !isProvablyDecoded(input) else {
+            logKept("already decoded", byteCount: input.count)
             return text
         }
-        return QuotedPrintableDecoder.decode(text)
+        let output = QuotedPrintableDecoder.decodeToData(input)
+        guard !decodeDamages(input: input, output: output, requiresUTF8: true),
+              let decoded = String(data: output, encoding: .utf8) else {
+            logKept("its decode would gain a control character or invalid UTF-8", byteCount: input.count)
+            return text
+        }
+        return decoded
     }
 
-    /// `bytes` with quoted-printable decoded where `contentTransferEncoding` names it and the
-    /// bytes do not prove they were decoded already: the same rule on the bytes of a part
-    /// fetched by attachmentId, which are the sender's own and are read by their charset after.
-    static func decodingQuotedPrintableIfNamed(_ bytes: Data, contentTransferEncoding: String?) -> Data {
+    /// `bytes` with quoted-printable decoded where `contentTransferEncoding` names it, by the same
+    /// rule: the bytes of a part fetched by attachmentId, which are the sender's own and are read
+    /// by their charset after, so they must be valid UTF-8 only where the part is UTF-8.
+    static func decodingQuotedPrintableIfNamed(
+        _ bytes: Data,
+        contentTransferEncoding: String?,
+        requiresUTF8: Bool
+    ) -> Data {
         guard contentTransferEncoding?.contains("quoted-printable") == true else { return bytes }
-        let array = Array(bytes)
-        guard !isProvablyDecoded(array) else {
-            Log.diagnostic(
-                .mimeDecoding,
-                "A fetched part labelled quoted-printable was already decoded; kept as it is (\(array.count) bytes)",
-                category: .sync
-            )
+        let input = Array(bytes)
+        guard !isProvablyDecoded(input) else {
+            logKept("already decoded", byteCount: input.count)
             return bytes
         }
-        return QuotedPrintableDecoder.decodeToData(array)
+        let output = QuotedPrintableDecoder.decodeToData(input)
+        guard !decodeDamages(input: input, output: output, requiresUTF8: requiresUTF8) else {
+            logKept("its decode would gain a control character or invalid UTF-8", byteCount: input.count)
+            return bytes
+        }
+        return output
+    }
+
+    /// Whether a decode of `input` to `output` gained a C0 control other than tab, line feed and
+    /// carriage return, or, where `requiresUTF8`, left bytes that are not valid UTF-8.
+    static func decodeDamages(input: [UInt8], output: Data, requiresUTF8: Bool) -> Bool {
+        if controlCount(in: output) > controlCount(in: input) { return true }
+        return requiresUTF8 && String(data: output, encoding: .utf8) == nil
+    }
+
+    private static func controlCount<Bytes: Sequence>(in bytes: Bytes) -> Int where Bytes.Element == UInt8 {
+        bytes.reduce(0) { count, byte in
+            byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D ? count + 1 : count
+        }
+    }
+
+    private static func logKept(_ reason: String, byteCount: Int) {
+        Log.diagnostic(
+            .mimeDecoding,
+            "A part labelled quoted-printable was kept as received: \(reason) (\(byteCount) bytes)",
+            category: .sync
+        )
     }
 
     /// Quoted-printable decoded with no question asked, for a raw-source inner part whose own

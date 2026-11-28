@@ -630,6 +630,76 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
         XCTAssertGreaterThan(fetched.count, 1, "The probe still looks within its budget")
     }
 
+    /// A spent budget fetches nothing more, but a candidate that costs no fetch is still read:
+    /// here inline raw source after 20 fetched parts, whose HTML the probe still finds.
+    ///
+    /// Revert-check: putting back `guard !probeBudget.isSpent else { return nil }` at the top of
+    /// `MessageProcessor.extractEmbeddedHTMLFromTextualBodies` fails this test.
+    func testSalvageProbe_afterItsBudget_stillReadsInlineCandidates() async throws {
+        let rawSource = makeRawSourceWithEmbeddedHTML(token: "HTML_TOKEN_AFTER_THE_BUDGET")
+        let inline = MessagePart(
+            partId: "inline",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: rawSource.utf8.count, data: Data(rawSource.utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let message = ManyUnnamedTextPartsMessage.make(id: "m-after-budget", partCount: 20, trailingParts: [inline])
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertTrue(processed?.htmlBody?.contains("HTML_TOKEN_AFTER_THE_BUDGET") == true, processed?.htmlBody ?? "nil")
+    }
+
+    /// The probe reads only a part that can hold raw source, a text or message part or one with
+    /// no type, and reads the type as the HTML recovery and web's probe do (the Content-Type
+    /// header where `mimeType` is blank): an unnamed binary part, or one whose type only its
+    /// header gives, is never fetched for it.
+    ///
+    /// Revert-check: dropping the `canHoldEmbeddedRawSource` guard in
+    /// `MessageProcessor.decodedTextualBody` fails this test (three fetches), and so does passing
+    /// it `part.mimeType` in place of `resolvedMimeType(for:)` (two).
+    func testSalvageProbe_fetchesNoPartThatCannotHoldRawSource() async throws {
+        let unnamedBinary = MessagePart(
+            partId: "binary",
+            mimeType: "application/octet-stream",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "application/octet-stream")],
+            body: MessageBody(size: 30_000, data: nil, attachmentId: "att-binary"),
+            parts: nil
+        )
+        let typedByItsHeader = MessagePart(
+            partId: "header-typed",
+            mimeType: "",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "application/pdf")],
+            body: MessageBody(size: 30_000, data: nil, attachmentId: "att-header-typed"),
+            parts: nil
+        )
+        let message = ManyUnnamedTextPartsMessage.make(
+            id: "m-binary-parts",
+            partCount: 1,
+            trailingParts: [unnamedBinary, typedByItsHeader]
+        )
+        let fetched = FetchCounter()
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            fetched.record(attachmentId)
+            return Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(
+            processed?.plainTextBody,
+            "Body of \(ManyUnnamedTextPartsMessage.attachmentId(ofPart: 0, messageId: "m-binary-parts"))"
+        )
+        XCTAssertEqual(fetched.count, 1, "Only the body part is fetched")
+    }
+
     func testAttachmentFetchMemoCancelledHitThrowsWithoutFetching() async throws {
         let memo = MessageProcessor.AttachmentFetchMemo(maxSuccessBytes: 4)
         let script = FetchScript([.success(Data([1, 2, 3, 4]))])
