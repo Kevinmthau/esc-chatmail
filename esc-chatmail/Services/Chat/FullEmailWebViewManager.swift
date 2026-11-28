@@ -1681,7 +1681,10 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// A prepaint's payload for `artifact`. Where the prepared payload is for the same content
     /// (same source signature and the same HTML, which for an artifact the prepared payload made
     /// is the same string, compared at once), it takes that payload's fingerprint and `cid:` set,
-    /// which the warm worked out off the main actor; otherwise they are worked out here, once.
+    /// which the warm worked out off the main actor, and for a body read from the message file the
+    /// file signature the warm took before its read: the payload the prepaint stores replaces the
+    /// prepared one, and without it every re-open of the email ran the full content check again.
+    /// Otherwise they are worked out here, once, and the payload carries no file signature.
     private func prepaintPayload(for artifact: EmailReaderArtifact, html: String) -> FullEmailOpenPayload {
         if let prepared = preparedPayloads.entry(for: artifact.messageID)?.payload,
            prepared.presentation == .html,
@@ -1691,7 +1694,11 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
                 artifact: artifact,
                 checkoutAvailability: .warming,
                 htmlFingerprint: prepared.htmlFingerprint,
-                referencedInlineContentIDs: prepared.referencedInlineContentIDs
+                referencedInlineContentIDs: prepared.referencedInlineContentIDs,
+                messageFileSignature: prepared.sourceLocation == .messageFile
+                    && artifact.sourceLocation == .messageFile
+                    ? prepared.messageFileSignature
+                    : nil
             )
         }
         return FullEmailOpenPayload(artifact: artifact, checkoutAvailability: .warming)

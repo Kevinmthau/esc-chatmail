@@ -34,6 +34,13 @@ protocol CanonicalEmailContentLoading: Sendable {
 
     /// The message file's signature (`HTMLContentHandler.messageFileSignature`): a stat, not a read.
     func currentMessageFileSignature(messageId: String) -> String?
+
+    /// The same, within a caller's account generation: nil once that generation is retired. The
+    /// warm takes its token through this, under the generation it reads the body with.
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String?
 }
 
 extension CanonicalEmailContentLoading {
@@ -45,6 +52,13 @@ extension CanonicalEmailContentLoading {
     }
 
     func currentMessageFileSignature(messageId: String) -> String? {
+        nil
+    }
+
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String? {
         nil
     }
 }
@@ -372,6 +386,16 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
             return nil
         }
         return contentHandler.messageFileSignature(for: messageId, expectedGeneration: accountGeneration)
+    }
+
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String? {
+        guard let expectedAccountGeneration else {
+            return nil
+        }
+        return contentHandler.messageFileSignature(for: messageId, expectedGeneration: expectedAccountGeneration)
     }
 
     func currentHTMLSourceSignature(

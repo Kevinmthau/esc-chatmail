@@ -590,7 +590,10 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
             return nil
         }
         // Before the read (`WarmedOriginalEmailHTML.messageFileSignature` says why).
-        let messageFileSignature = canonicalContentLoader.currentMessageFileSignature(messageId: messageId)
+        let messageFileSignature = canonicalContentLoader.currentMessageFileSignature(
+            messageId: messageId,
+            expectedAccountGeneration: accountGeneration
+        )
         guard let canonicalContent = await canonicalContentLoader.loadCanonicalEmailContent(
             messageId: messageId,
             bodyStorageURI: bodyStorageURI,
