@@ -1701,13 +1701,10 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             entries.removeValue(forKey: messageId)
         }
 
-        let key = makePreRenderKey(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            wrappedHTML: wrappedHTML,
-            message: message,
-            width: width
-        )
+        // From the prepared payload the guard above matched (same source signature and HTML), so
+        // the key uses the fingerprint the warm worked out off the main actor and is the one the
+        // next open's checkout builds.
+        let key = makePreRenderKey(payload: prepared.payload, message: message, width: width)
         let delegate = WarmNavigationDelegate()
         let entry = Entry(
             key: key,
