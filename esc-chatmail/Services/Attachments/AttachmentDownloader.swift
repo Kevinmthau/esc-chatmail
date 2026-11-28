@@ -43,6 +43,9 @@ enum SynthesizedInlineAttachmentRecovery {
         let height: Int16?
         let pageCount: Int16?
         let savedOriginal: Bool
+        /// The original or its preview found no room on the disk; neither is kept
+        /// (`AttachmentWriteResult.outOfSpace`).
+        let outOfSpace: Bool
     }
 
     static func recover(
@@ -51,7 +54,14 @@ enum SynthesizedInlineAttachmentRecovery {
         requestedAttachmentId: String,
         apiClient: any GmailAPIClientProtocol,
         makeBackgroundContext: @escaping @Sendable () -> NSManagedObjectContext,
-        isActive: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+        isActive: @escaping @Sendable () -> Bool = { !Task.isCancelled },
+        writeData: @escaping @Sendable (Data, String) -> AttachmentWriteResult = { data, path in
+            AttachmentPaths.writeData(data, to: path)
+        },
+        storeClone: @escaping @Sendable (String, String) -> AttachmentWriteResult = { source, destination in
+            AttachmentPaths.storeClone(ofFileAt: source, at: destination)
+        },
+        requestedFoundNoRoom: @escaping @Sendable () -> Void = {}
     ) async -> Data? {
         guard requestedAttachmentId.hasPrefix("local_inline_"), isActive() else {
             return nil
@@ -137,12 +147,10 @@ enum SynthesizedInlineAttachmentRecovery {
                         return []
                     }
 
-                    let filenameExtension = (candidate.payload.filename as NSString)
-                        .pathExtension
-                        .lowercased()
-                    let ext = filenameExtension.isEmpty
-                        ? AttachmentPaths.fileExtension(for: candidate.payload.mimeType)
-                        : filenameExtension
+                    let ext = AttachmentPaths.storedFileExtension(
+                        filename: candidate.payload.filename,
+                        mimeType: candidate.payload.mimeType
+                    )
                     let originalPath = AttachmentPaths.originalPath(
                         messageId: messageId,
                         attachmentId: candidate.attachmentId,
@@ -152,10 +160,9 @@ enum SynthesizedInlineAttachmentRecovery {
                         messageId: messageId,
                         attachmentId: candidate.attachmentId
                     )
-                    let savedOriginal = AttachmentPaths.saveData(
-                        candidate.payload.data,
-                        to: originalPath
-                    )
+                    let originalWrite = writeData(candidate.payload.data, originalPath)
+                    var savedOriginal = originalWrite == .saved
+                    var outOfSpace = originalWrite == .outOfSpace
 
                     var width: Int16?
                     var height: Int16?
@@ -172,14 +179,20 @@ enum SynthesizedInlineAttachmentRecovery {
                                 width = persisted.width
                                 height = persisted.height
                             }
-                            if let thumbnail = ImageProcessor.generateThumbnail(
+                            if let preview = ImageProcessor.preview(
                                 from: candidate.payload.data,
                                 mimeType: candidate.payload.mimeType
                             ), isActive() {
-                                savedPreview = AttachmentPaths.saveData(
-                                    thumbnail,
-                                    to: potentialPreviewPath
-                                )
+                                let previewWrite: AttachmentWriteResult
+                                switch preview {
+                                case .original:
+                                    // The original's own bytes: a clone of its file.
+                                    previewWrite = storeClone(originalPath, potentialPreviewPath)
+                                case .encoded(let thumbnail):
+                                    previewWrite = writeData(thumbnail, potentialPreviewPath)
+                                }
+                                savedPreview = previewWrite == .saved
+                                outOfSpace = previewWrite == .outOfSpace
                             }
                         } else if candidate.payload.mimeType == "application/pdf" {
                             if let count = ImageProcessor.getPDFPageCount(
@@ -190,12 +203,18 @@ enum SynthesizedInlineAttachmentRecovery {
                             if let thumbnail = ImageProcessor.generatePDFThumbnail(
                                 from: candidate.payload.data
                             ), isActive() {
-                                savedPreview = AttachmentPaths.saveData(
-                                    thumbnail,
-                                    to: potentialPreviewPath
-                                )
+                                let previewWrite = writeData(thumbnail, potentialPreviewPath)
+                                savedPreview = previewWrite == .saved
+                                outOfSpace = previewWrite == .outOfSpace
                             }
                         }
+                    }
+                    // A preview that did not fit takes its original with it, as in an
+                    // ordinary download: the row stays as it was, to be recovered again
+                    // once there is room, never downloaded with no preview for good.
+                    if outOfSpace, savedOriginal {
+                        AttachmentPaths.deleteFile(at: originalPath)
+                        savedOriginal = false
                     }
 
                     results.append(
@@ -207,7 +226,8 @@ enum SynthesizedInlineAttachmentRecovery {
                             width: width,
                             height: height,
                             pageCount: pageCount,
-                            savedOriginal: savedOriginal
+                            savedOriginal: savedOriginal,
+                            outOfSpace: outOfSpace
                         )
                     )
                 }
@@ -252,9 +272,13 @@ enum SynthesizedInlineAttachmentRecovery {
                         if result.objectID == requestedAttachmentObjectID {
                             requestedPersisted = true
                         }
-                    } else if result.objectID == requestedAttachmentObjectID {
+                    } else if result.objectID == requestedAttachmentObjectID, !result.outOfSpace {
+                        // A full disk leaves the row as it was (`AttachmentWriteResult`).
                         attachment.state = .failed
                         attachment.lastDownloadFailedAt = Date()
+                    } else if result.objectID == requestedAttachmentObjectID {
+                        // Left as it was; the caller shows the refusal.
+                        requestedFoundNoRoom()
                     }
                 }
 
@@ -360,6 +384,12 @@ final class AttachmentDownloader: ObservableObject {
     // rendered change.
     private var downloadProgressByKey: [AttachmentDownloadKey: Double] = [:]
     @Published private var activeDownloadKeys: Set<AttachmentDownloadKey> = []
+    /// The attachments whose last download was refused, or stopped, for want of space
+    /// (`AttachmentDownloadSpacePolicy`, `AttachmentWriteResult.outOfSpace`). In memory only: the
+    /// row's stored state is left as it was, and the views show "Not enough storage" with a
+    /// Retry from this (`AttachmentDownloadIndicatorPolicy`). Cleared when a download of it is
+    /// admitted, and for every attachment at an account transition (`cleanupAll`).
+    @Published private var spaceRefusedKeys: Set<AttachmentDownloadKey> = []
 
     private let apiClient: any GmailAPIClientProtocol
     private let coreDataStack: CoreDataStack
@@ -392,6 +422,18 @@ final class AttachmentDownloader: ObservableObject {
     private let loadAttachmentData: @Sendable (String?) async -> Data?
     private let prepareDownloadDirectories: @Sendable () -> Void
     private let fetchAttachmentFileReferences: @Sendable (NSManagedObjectContext) throws -> [NSDictionary]
+    /// The volume's free space (`StoreVolumeFreeSpace`), read before each download and off
+    /// the main actor: the volume query was never timed. Nil when it could not be read.
+    private let availableStorageBytes: @Sendable () async -> Int64?
+    /// The writer of a download's encoded preview, and of the inline recovery's originals:
+    /// `AttachmentPaths.writeData`. A download's original is the downloaded file, renamed into
+    /// place (`storeDownloadedFile`).
+    private let writeAttachmentData: @Sendable (Data, String) -> AttachmentWriteResult
+    /// The writer of a preview that is its original's own bytes, as a clone of the original's
+    /// file (source path, destination path): `AttachmentPaths.storeClone`.
+    private let storeAttachmentClone: @Sendable (String, String) -> AttachmentWriteResult
+    /// What moves a downloaded file into the original's path: `AttachmentPaths.storeDownloadedFile`.
+    private let storeDownloadedFile: @Sendable (URL, String) -> AttachmentWriteResult
 
     /// Orphans younger than this survive the sweep and are judged by a later
     /// one. Every writer (a download, CID persistence, inline recovery) writes
@@ -416,6 +458,20 @@ final class AttachmentDownloader: ObservableObject {
             request.resultType = .dictionaryResultType
             request.propertiesToFetch = ["localURL", "previewURL"]
             return try context.fetch(request)
+        },
+        availableStorageBytes: @escaping @Sendable () async -> Int64? = {
+            await Task.detached(priority: .utility) {
+                StoreVolumeFreeSpace.availableBytes()
+            }.value
+        },
+        writeAttachmentData: @escaping @Sendable (Data, String) -> AttachmentWriteResult = { data, path in
+            AttachmentPaths.writeData(data, to: path)
+        },
+        storeAttachmentClone: @escaping @Sendable (String, String) -> AttachmentWriteResult = { source, destination in
+            AttachmentPaths.storeClone(ofFileAt: source, at: destination)
+        },
+        storeDownloadedFile: @escaping @Sendable (URL, String) -> AttachmentWriteResult = { file, path in
+            AttachmentPaths.storeDownloadedFile(at: file, as: path)
         }
     ) {
         self.apiClient = apiClient ?? GmailAPIClient.shared
@@ -423,6 +479,10 @@ final class AttachmentDownloader: ObservableObject {
         self.loadAttachmentData = loadAttachmentData
         self.prepareDownloadDirectories = prepareDownloadDirectories
         self.fetchAttachmentFileReferences = fetchAttachmentFileReferences
+        self.availableStorageBytes = availableStorageBytes
+        self.writeAttachmentData = writeAttachmentData
+        self.storeAttachmentClone = storeAttachmentClone
+        self.storeDownloadedFile = storeDownloadedFile
         prepareDownloadDirectories()
     }
 
@@ -443,6 +503,7 @@ final class AttachmentDownloader: ObservableObject {
     func cleanupAll() {
         downloadProgressByKey.removeAll()
         activeDownloadKeys.removeAll()
+        spaceRefusedKeys.removeAll()
         let waiters = activeDownloadWaiters.values.flatMap { $0.values }
         activeDownloadWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -456,6 +517,29 @@ final class AttachmentDownloader: ObservableObject {
                 attachmentId: attachmentId
             )
         )
+    }
+
+    /// Whether the attachment's last download was refused, or stopped, for want of space.
+    func isRefusedForSpace(messageId: String?, attachmentId: String?) -> Bool {
+        guard let messageId, let attachmentId else { return false }
+        return spaceRefusedKeys.contains(
+            AttachmentDownloadKey(messageId: messageId, attachmentId: attachmentId)
+        )
+    }
+
+    private func recordSpaceRefusal(messageId: String, attachmentId: String) {
+        let key = AttachmentDownloadKey(messageId: messageId, attachmentId: attachmentId)
+        if !spaceRefusedKeys.contains(key) {
+            spaceRefusedKeys.insert(key)
+        }
+    }
+
+    private func clearSpaceRefusal(messageId: String, attachmentId: String) {
+        let key = AttachmentDownloadKey(messageId: messageId, attachmentId: attachmentId)
+        // `Set.remove` of an absent key still publishes.
+        if spaceRefusedKeys.contains(key) {
+            spaceRefusedKeys.remove(key)
+        }
     }
 
     func downloadProgress(messageId: String?, attachmentId: String?) -> Double? {
@@ -539,6 +623,27 @@ final class AttachmentDownloader: ObservableObject {
 
     private func isActive(_ generation: AttachmentDownloadGenerationToken) -> Bool {
         !Task.isCancelled && !generation.isCancelled
+    }
+
+    /// Whether the volume has room for a download of `byteSize` bytes
+    /// (`AttachmentDownloadSpacePolicy`), asked before anything is fetched. A refusal writes
+    /// nothing to the row: a received attachment's `queued` is its resting state, and the next
+    /// showing asks again.
+    private func hasRoomToDownload(byteSize: Int64, messageId: String, attachmentId: String) async -> Bool {
+        let availableBytes = await availableStorageBytes()
+        guard AttachmentDownloadSpacePolicy.admitsDownload(
+            byteSize: byteSize,
+            availableBytes: availableBytes
+        ) else {
+            Log.warning(
+                "Not downloading attachment \(Log.hashIdentifier(attachmentId)): the disk is below its free-space floor",
+                category: .attachment
+            )
+            recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
+            return false
+        }
+        clearSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
+        return true
     }
     
     func downloadAttachment(attachmentObjectID: NSManagedObjectID, messageId: String, in context: NSManagedObjectContext) async {
@@ -686,12 +791,17 @@ final class AttachmentDownloader: ObservableObject {
         }
 
         if attachmentId.hasPrefix("local_inline_") {
-            let alreadyReadable = await context.perform {
+            let storage = await context.perform { () -> (alreadyReadable: Bool, byteSize: Int64) in
                 guard let attachment = try? context.existingObject(
                     with: attachmentObjectID
                 ) as? Attachment else {
-                    return false
+                    return (false, 0)
                 }
+                // The recovery writes every synthesized sibling of the message, so the floor is
+                // asked about all of them, not this row alone.
+                let siblingsBytes = attachment.message?.attachmentsArray
+                    .filter { $0.id?.hasPrefix("local_inline_") == true }
+                    .reduce(Int64(0)) { $0 + max(0, $1.byteSize) } ?? attachment.byteSize
                 context.refresh(attachment, mergeChanges: true)
                 guard let localURL = attachment.localURL,
                       AttachmentPaths.isReadableStoragePath(
@@ -701,17 +811,25 @@ final class AttachmentDownloader: ObservableObject {
                       ),
                       let fileURL = AttachmentPaths.fullURL(for: localURL),
                       FileManager.default.fileExists(atPath: fileURL.path) else {
-                    return false
+                    return (false, siblingsBytes)
                 }
                 attachment.state = .downloaded
                 attachment.lastDownloadFailedAt = nil
-                return context.saveOrLog(
-                    operation: "confirm synthesized inline attachment storage",
-                    category: .attachment
+                return (
+                    context.saveOrLog(
+                        operation: "confirm synthesized inline attachment storage",
+                        category: .attachment
+                    ),
+                    siblingsBytes
                 )
             }
             guard isActive(generation) else { return }
-            if alreadyReadable { return }
+            if storage.alreadyReadable { return }
+            // The recovery fetches the whole message and writes every synthesized sibling.
+            guard await hasRoomToDownload(byteSize: storage.byteSize, messageId: messageId, attachmentId: attachmentId),
+                  isActive(generation) else {
+                return
+            }
 
             await recoverSynthesizedInlineAttachments(
                 messageId: messageId,
@@ -724,15 +842,33 @@ final class AttachmentDownloader: ObservableObject {
         do {
             let attachmentInfo = await context.perform {
                 guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
-                    return (mimeType: "application/octet-stream", filename: "")
+                    return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0))
                 }
-                return (mimeType: attachmentInContext.mimeType, filename: attachmentInContext.filename)
+                return (
+                    mimeType: attachmentInContext.mimeType,
+                    filename: attachmentInContext.filename,
+                    byteSize: attachmentInContext.byteSize
+                )
             }
             guard isActive(generation) else { return }
+            guard await hasRoomToDownload(byteSize: attachmentInfo.byteSize, messageId: messageId, attachmentId: attachmentId),
+                  isActive(generation) else {
+                return
+            }
 
-            // Download attachment data from Gmail. The API client's retry
-            // loop is the single retry owner — no second loop here.
-            let data = try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
+            // Download the attachment to a file in `Attachments`, never into memory whole
+            // (`GmailAPIClient.downloadAttachmentFile`, on its transfer session). The API
+            // client's retry engine is the single retry owner: no second loop here.
+            guard let attachmentsDirectory = AttachmentPaths.fullURL(for: AttachmentPaths.attachmentsFolder) else {
+                return
+            }
+            let downloadedFile = try await apiClient.downloadAttachmentFile(
+                messageId: messageId,
+                attachmentId: attachmentId,
+                into: attachmentsDirectory
+            )
+            // Moved into place below; anything left of it, on any path out of here, is removed.
+            defer { try? FileManager.default.removeItem(at: downloadedFile) }
             guard isActive(generation) else {
                 await rollbackPartialDownload(
                     messageId: messageId,
@@ -746,13 +882,18 @@ final class AttachmentDownloader: ObservableObject {
             // Generate file extension and paths
             // Prefer extension from original filename, fall back to MIME type mapping
             let mimeType = attachmentInfo.mimeType
-            let filenameExt = (attachmentInfo.filename as NSString).pathExtension.lowercased()
-            let ext = filenameExt.isEmpty ? AttachmentPaths.fileExtension(for: mimeType) : filenameExt
+            let ext = AttachmentPaths.storedFileExtension(filename: attachmentInfo.filename, mimeType: mimeType)
             let originalPath = AttachmentPaths.originalPath(
                 messageId: messageId,
                 attachmentId: attachmentId,
                 ext: ext
             )
+            // A row whose original is already on disk here can be downloaded again (a legacy
+            // preview path makes it `needsRedownload`); a download that then finds no room leaves
+            // that original as it was.
+            let originalExistedBefore = AttachmentPaths.fullURL(for: originalPath).map {
+                FileManager.default.fileExists(atPath: $0.path)
+            } ?? false
             let previewPath = AttachmentPaths.previewPath(
                 messageId: messageId,
                 attachmentId: attachmentId
@@ -761,20 +902,44 @@ final class AttachmentDownloader: ObservableObject {
             // Process heavy work in background to avoid blocking main thread.
             // Detached work does not inherit parent cancellation, so explicitly
             // forward it and await unwinding before account cleanup continues.
-            let processingTask: Task<(savedOriginal: Bool, width: Int16?, height: Int16?, pageCount: Int16?, savedPreview: Bool), Never> = Task.detached {
+            let writeAttachmentData = self.writeAttachmentData
+            let storeAttachmentClone = self.storeAttachmentClone
+            let storeDownloadedFile = self.storeDownloadedFile
+            let processingTask: Task<(savedOriginal: Bool, width: Int16?, height: Int16?, pageCount: Int16?, savedPreview: Bool, outOfSpace: Bool), Never> = Task.detached {
                 guard !Task.isCancelled, !generation.isCancelled else {
-                    return (false, nil, nil, nil, false)
+                    return (false, nil, nil, nil, false, false)
                 }
-                // Save original file
-                let savedOriginal = AttachmentPaths.saveData(data, to: originalPath)
+                // The downloaded file becomes the original, by a rename: its bytes are not
+                // written again.
+                let originalWrite = storeDownloadedFile(downloadedFile, originalPath)
+                let savedOriginal = originalWrite == .saved
+                // Read through a mapping of the stored file, so a large original is paged in as
+                // the dimensions and the preview read it, never held whole on the heap.
+                var data = Data()
+                if savedOriginal {
+                    if let mapped = AttachmentPaths.fullURL(for: originalPath)
+                        .flatMap({ try? Data(contentsOf: $0, options: .alwaysMapped) }) {
+                        data = mapped
+                    } else {
+                        // The original is stored but could not be read back: the row is saved
+                        // downloaded with no preview, which its next showing does not repair.
+                        Log.warning(
+                            "Attachment \(Log.hashIdentifier(attachmentId)) was stored but could not be read for its preview",
+                            category: .attachment
+                        )
+                    }
+                }
 
                 var width: Int16?
                 var height: Int16?
                 var pageCount: Int16?
                 var savedPreview = false
 
+                guard originalWrite != .outOfSpace else {
+                    return (false, nil, nil, nil, false, true)
+                }
                 guard !Task.isCancelled, !generation.isCancelled else {
-                    return (savedOriginal, nil, nil, nil, false)
+                    return (savedOriginal, nil, nil, nil, false, false)
                 }
 
                 if mimeType.starts(with: "image/") {
@@ -788,9 +953,24 @@ final class AttachmentDownloader: ObservableObject {
                     }
 
                     if !generation.isCancelled,
-                       let thumbnailData = ImageProcessor.generateThumbnail(from: data, mimeType: mimeType),
+                       let preview = ImageProcessor.preview(from: data, mimeType: mimeType),
                        !generation.isCancelled {
-                        savedPreview = AttachmentPaths.saveData(thumbnailData, to: previewPath)
+                        let previewWrite: AttachmentWriteResult
+                        switch preview {
+                        case .original:
+                            // An image of 1,600 px or less is its own preview: a clone of the
+                            // original's file, which shares its blocks, never its bytes written
+                            // a second time (`AttachmentPaths.storeClone`).
+                            previewWrite = savedOriginal
+                                ? storeAttachmentClone(originalPath, previewPath)
+                                : .failed
+                        case .encoded(let thumbnailData):
+                            previewWrite = writeAttachmentData(thumbnailData, previewPath)
+                        }
+                        guard previewWrite != .outOfSpace else {
+                            return (false, nil, nil, nil, false, true)
+                        }
+                        savedPreview = previewWrite == .saved
                     }
                 } else if mimeType == "application/pdf" {
                     // Process PDF: get page count and create preview
@@ -801,11 +981,15 @@ final class AttachmentDownloader: ObservableObject {
                     if !generation.isCancelled,
                        let thumbnailData = ImageProcessor.generatePDFThumbnail(from: data),
                        !generation.isCancelled {
-                        savedPreview = AttachmentPaths.saveData(thumbnailData, to: previewPath)
+                        let previewWrite = writeAttachmentData(thumbnailData, previewPath)
+                        guard previewWrite != .outOfSpace else {
+                            return (false, nil, nil, nil, false, true)
+                        }
+                        savedPreview = previewWrite == .saved
                     }
                 }
 
-                return (savedOriginal, width, height, pageCount, savedPreview)
+                return (savedOriginal, width, height, pageCount, savedPreview, false)
             }
             let processedResult = await withTaskCancellationHandler {
                 await processingTask.value
@@ -819,6 +1003,37 @@ final class AttachmentDownloader: ObservableObject {
                     attachmentId: attachmentId,
                     exactOriginalPath: originalPath
                 )
+                return
+            }
+
+            // The disk filled while this download was written: the original or its preview
+            // found no room. Nothing of it is kept, and the row is left as it was, `queued`,
+            // never marked failed and never retried here; the next showing asks again, and
+            // the free-space floor answers it before anything is fetched. A preview that did
+            // not fit takes the original with it, or the image would end downloaded with no
+            // preview for good (`AttachmentThumbnailLoader.load` reads only the preview).
+            if processedResult.outOfSpace {
+                Log.warning(
+                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk; left as it was",
+                    category: .attachment
+                )
+                recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
+                if originalExistedBefore {
+                    // The original the row already had is kept; only a preview this download
+                    // wrote goes. An atomic write that found no room left the file it would have
+                    // replaced in place.
+                    AttachmentPaths.deleteFile(at: previewPath)
+                    await AttachmentCacheActor.shared.removeFromCache(
+                        messageId: messageId,
+                        attachmentId: attachmentId
+                    )
+                } else {
+                    await rollbackPartialDownload(
+                        messageId: messageId,
+                        attachmentId: attachmentId,
+                        exactOriginalPath: originalPath
+                    )
+                }
                 return
             }
 
@@ -891,6 +1106,21 @@ final class AttachmentDownloader: ObservableObject {
                 )
                 return
             }
+            // The disk filled while the response or the decoded file was written: as for a
+            // write that found no room (`AttachmentWriteResult.outOfSpace`), nothing is kept and
+            // the row is left as it was, never marked failed.
+            if StorageErrorClassifier.isOutOfSpace(error) {
+                Log.warning(
+                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk while it downloaded; left as it was",
+                    category: .attachment
+                )
+                recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
+                await rollbackPartialDownload(
+                    messageId: messageId,
+                    attachmentId: attachmentId
+                )
+                return
+            }
             Log.error("Failed to download attachment \(attachmentId)", category: .attachment, error: error)
 
             // Rollback any partial download artifacts to prevent orphaned files
@@ -944,7 +1174,10 @@ final class AttachmentDownloader: ObservableObject {
             let operationID = UUID()
             let apiClient = self.apiClient
             let coreDataStack = self.coreDataStack
+            let writeAttachmentData = self.writeAttachmentData
+            let storeAttachmentClone = self.storeAttachmentClone
             guard let task = startDownloadOperation({ [weak self] recoveryGeneration in
+                let foundNoRoom = RecoveryRoomFlag()
                 _ = await SynthesizedInlineAttachmentRecovery.recover(
                     messageId: messageId,
                     requestedAttachmentObjectID: requestedAttachmentObjectID,
@@ -955,8 +1188,16 @@ final class AttachmentDownloader: ObservableObject {
                     },
                     isActive: {
                         !recoveryGeneration.isCancelled && !Task.isCancelled
-                    }
+                    },
+                    writeData: writeAttachmentData,
+                    storeClone: storeAttachmentClone,
+                    requestedFoundNoRoom: { foundNoRoom.set() }
                 )
+                // A recovery the floor admitted whose write then found no room shows the refusal
+                // too, or the row would stay `queued` with nothing to tap.
+                if foundNoRoom.isSet, !recoveryGeneration.isCancelled {
+                    self?.recordSpaceRefusal(messageId: messageId, attachmentId: requestedAttachmentId)
+                }
                 self?.finishSynthesizedInlineRecovery(
                     messageId: messageId,
                     operationID: operationID
@@ -1028,8 +1269,14 @@ final class AttachmentDownloader: ObservableObject {
     ) async {
         guard isActive(generation) else { return }
         // A row with no id names no Gmail attachment to retry.
-        guard let message = attachment.message, attachment.id != nil else { return }
+        guard let message = attachment.message, let attachmentId = attachment.id else { return }
         let attachmentObjectID = attachment.objectID
+        // Asked before the row is touched: a Retry the floor refuses leaves a failed row failed,
+        // with its Retry, never `queued` with nothing to tap.
+        guard await admitsByFreeSpace(attachment, messageId: message.id, attachmentId: attachmentId),
+              isActive(generation) else {
+            return
+        }
 
         let context = coreDataStack.newBackgroundContext()
         let saveSucceeded = await context.perform {
@@ -1077,6 +1324,14 @@ final class AttachmentDownloader: ObservableObject {
                            attachment.needsRedownload
 
         guard needsDownload, let message = attachment.message else { return }
+        // Asked before the row is touched: the redownload path below writes `queued` over a
+        // `downloaded` row, which a refusal must not leave behind.
+        if let attachmentId = attachment.id {
+            guard await admitsByFreeSpace(attachment, messageId: message.id, attachmentId: attachmentId),
+                  isActive(generation) else {
+                return
+            }
+        }
 
         if attachment.needsRedownload {
             Log.info("Attachment \(attachment.id ?? "unknown") marked as downloaded but file missing - re-downloading", category: .attachment)
@@ -1115,6 +1370,23 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
     
+    /// Whether the floor admits downloading `attachment` (`hasRoomToDownload`). An attachment the
+    /// user added is never downloaded, so it is never asked about.
+    private func admitsByFreeSpace(
+        _ attachment: Attachment,
+        messageId: String,
+        attachmentId: String
+    ) async -> Bool {
+        if attachmentId.hasPrefix("local_"), !attachmentId.hasPrefix("local_inline_") {
+            return true
+        }
+        return await hasRoomToDownload(
+            byteSize: attachment.byteSize,
+            messageId: messageId,
+            attachmentId: attachmentId
+        )
+    }
+
     /// Cleans up any partial download artifacts to prevent orphaned files.
     /// Called when a download fails to ensure clean state for retry.
     private func rollbackPartialDownload(

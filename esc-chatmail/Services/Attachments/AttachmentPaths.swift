@@ -322,9 +322,17 @@ struct AttachmentPaths {
         return nil
     }
     
+    /// Whether `data` is now stored at `relativePath`. For a caller that answers a full disk
+    /// as it answers any other failure; one that must tell them apart calls `writeData`.
     static func saveData(_ data: Data, to relativePath: String) -> Bool {
-        guard let url = fullURL(for: relativePath) else { return false }
-        
+        writeData(data, to: relativePath) == .saved
+    }
+
+    /// Writes `data` to `relativePath`, atomically, and gives it its backup mark; the one
+    /// writer of attachment bytes, which `saveData` wraps.
+    static func writeData(_ data: Data, to relativePath: String) -> AttachmentWriteResult {
+        guard let url = fullURL(for: relativePath) else { return .failed }
+
         do {
             // Atomic: readers treat file presence as validity (`needsRedownload`,
             // the local_inline_ confirmation), so an in-place write killed midway
@@ -336,13 +344,94 @@ struct AttachmentPaths {
             if isRedownloadable(relativePath) {
                 BackupExclusion.exclude(url, category: .attachment)
             }
-            return true
+            return .saved
         } catch {
-            Log.error("Failed to save attachment data", category: .attachment, error: error)
-            return false
+            let result = AttachmentWriteResult(classifying: error)
+            Log.error(
+                result == .outOfSpace
+                    ? "Failed to save attachment data: the disk is full"
+                    : "Failed to save attachment data",
+                category: .attachment,
+                error: error
+            )
+            return result
         }
     }
     
+    /// Stores at `destinationPath` a file with the bytes of the one at `sourcePath`, as a clone
+    /// where the volume makes one (`clonefile`, APFS), which shares the source's blocks and costs
+    /// no second copy of them, and as a copy where it does not. For a preview that is its
+    /// original's own bytes (`ImageProcessor.Preview.original`): until 2026-11-28 such a preview
+    /// was written again from memory, every image of 1,600 px or less stored twice (architecture
+    /// review 2026-11, attachments-storage-disk#3). `FileManager.copyItem`, the fallback, makes a
+    /// clone on APFS too (measured on the iOS 27.0 simulator, through `EF_MAY_SHARE_BLOCKS`); the
+    /// explicit `clonefile` says what is wanted rather than leaning on that.
+    ///
+    /// Made under a staging name beside the destination and renamed over it, so the destination
+    /// is never a file cut short: readers take a file's presence as its validity. A staging file
+    /// a killed process left starts with `.clone-`, never `remote_` or `local_`, so it is no
+    /// attachment by its name, and the orphan sweep removes it. The result is classified as a
+    /// write's is. The clone carries the source's own backup mark, which `clonefile` and the
+    /// `copyItem` fallback both copy (measured on macOS 27.2), and `applyBackupPolicy` then sets
+    /// the mark a file in `Attachments` should have; a preview in `Previews` is left with the
+    /// copied mark, and its directory's mark keeps it out of backups either way. And the clone
+    /// keeps its source's dates, which the orphan sweep's grace period
+    /// (`AttachmentDownloader.isOldEnoughToSweep`) and the deleted-row check
+    /// (`DeletedRowFileReclamation.wasWrittenAfter`) read, so the staging file's modification
+    /// date is set to now before the rename: a preview cloned from an older original is a file
+    /// written now, never one the sweep could take before its row is saved.
+    static func storeClone(ofFileAt sourcePath: String, at destinationPath: String) -> AttachmentWriteResult {
+        guard let source = fullURL(for: sourcePath),
+              let destination = fullURL(for: destinationPath) else {
+            return .failed
+        }
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".clone-\(UUID().uuidString)", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: staging) }
+
+        if clonefile(source.path, staging.path, 0) != 0 {
+            let cloneError = errno
+            guard cloneError == ENOTSUP || cloneError == EXDEV else {
+                return storeCloneFailure(posixCode: cloneError)
+            }
+            // Not a volume that clones: an ordinary copy, still made under the staging name.
+            do {
+                try FileManager.default.copyItem(at: source, to: staging)
+            } catch {
+                let result = AttachmentWriteResult(classifying: error)
+                Log.error("Failed to store a copy of an attachment file", category: .attachment, error: error)
+                return result
+            }
+        }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: staging.path)
+        guard rename(staging.path, destination.path) == 0 else {
+            return storeCloneFailure(posixCode: errno)
+        }
+        applyBackupPolicy(toFileAt: destinationPath)
+        return .saved
+    }
+
+    private static func storeCloneFailure(posixCode: Int32) -> AttachmentWriteResult {
+        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(posixCode))
+        let result = AttachmentWriteResult(classifying: error)
+        Log.error("Failed to store a clone of an attachment file", category: .attachment, error: error)
+        return result
+    }
+
+    /// Moves a downloaded file (`GmailAPIClient.downloadAttachmentFile`, staged in `Attachments`)
+    /// to `relativePath`, replacing what is there, and gives it its backup mark. A rename on one
+    /// volume, so the bytes are not written again and the destination is never a file cut short.
+    static func storeDownloadedFile(at downloadedFile: URL, as relativePath: String) -> AttachmentWriteResult {
+        guard let destination = fullURL(for: relativePath) else { return .failed }
+        guard rename(downloadedFile.path, destination.path) == 0 else {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            Log.error("Failed to move a downloaded attachment into place", category: .attachment, error: error)
+            return AttachmentWriteResult(classifying: error)
+        }
+        applyBackupPolicy(toFileAt: relativePath)
+        return .saved
+    }
+
     static func loadData(from relativePath: String?) -> Data? {
         guard let url = fullURL(for: relativePath) else { return nil }
         return FileSystemErrorHandler.loadData(from: url, category: .attachment)
@@ -353,6 +442,21 @@ struct AttachmentPaths {
         FileSystemErrorHandler.removeItem(at: url, category: .attachment)
     }
     
+    /// The extension a received attachment is stored under: its filename's, where that is an
+    /// extension by the export's rules (`AttachmentExportPolicy.splitExtension`: a few characters,
+    /// no space, not all digits), lowercased; otherwise its type's. The filename is the sender's,
+    /// and its extension used whole could make the stored name longer than the file system
+    /// allows, so every write of the attachment failed and a kept inline row fetched its whole
+    /// message again at every showing.
+    static func storedFileExtension(filename: String, mimeType: String) -> String {
+        let name = (filename as NSString).lastPathComponent
+        let candidate = AttachmentExportPolicy.splitExtension(of: name).pathExtension.lowercased()
+        guard !candidate.isEmpty, !candidate.contains("/"), !candidate.contains(":") else {
+            return fileExtension(for: mimeType)
+        }
+        return candidate
+    }
+
     static func fileExtension(for mimeType: String) -> String {
         switch mimeType.lowercased() {
         // Images
