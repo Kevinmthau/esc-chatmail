@@ -703,7 +703,10 @@ class MessageProcessor: @unchecked Sendable {
                 try await self.fetchAttachmentData(messageId, attachmentId)
             }
             let text = String(decoding: attachmentData, as: UTF8.self)
-            return decodeTransferEncoding(text, headers: headers)
+            return TransferEncodingDecoder.decodingQuotedPrintableIfNamed(
+                text,
+                contentTransferEncoding: TransferEncodingDecoder.contentTransferEncoding(in: headers)
+            )
         } catch let error as APIError {
             switch error {
             case .notFound:
@@ -722,59 +725,14 @@ class MessageProcessor: @unchecked Sendable {
         }
     }
     
+    /// An inline `body.data` as text (`TransferEncodingDecoder`, which sync, recovery and raw
+    /// source share).
     private func decodeBody(_ data: String, headers: [MessageHeader]?) -> String? {
-        guard let decodedData = decodeBase64Data(data) else {
-            return nil
-        }
-        let text = String(decoding: decodedData, as: UTF8.self)
-        return decodeTransferEncoding(text, headers: headers)
-    }
-
-    private func decodeBase64Data(_ data: String) -> Data? {
-        // Gmail uses URL-safe base64 (RFC 4648) and may include incidental whitespace/newlines.
-        // Be permissive here; decode failures would drop the entire HTML/plain body.
-        let base64String = data
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\t", with: "")
-            .replacingOccurrences(of: " ", with: "")
-
-        var paddedBase64 = base64String
-        let remainder = base64String.count % 4
-        if remainder > 0 {
-            paddedBase64 = base64String + String(repeating: "=", count: 4 - remainder)
-        }
-
-        guard let decodedData = Data(base64Encoded: paddedBase64, options: [.ignoreUnknownCharacters]) else {
+        guard let text = TransferEncodingDecoder.inlineBodyText(data, headers: headers) else {
             Log.debug("Failed to decode Base64", category: .sync)
             return nil
         }
-
-        return decodedData
-    }
-
-    private func decodeTransferEncoding(_ text: String, headers: [MessageHeader]?) -> String {
-        let encoding = headers?.first { $0.name.lowercased() == "content-transfer-encoding" }?.value.lowercased()
-        if encoding?.contains("quoted-printable") == true {
-            return QuotedPrintableDecoder.decode(text)
-        }
-        if encoding == nil, looksQuotedPrintable(text) {
-            return QuotedPrintableDecoder.decode(text)
-        }
         return text
-    }
-
-    private func looksQuotedPrintable(_ text: String) -> Bool {
-        if text.contains("=\r\n") || text.contains("=\n") {
-            return true
-        }
-        let lower = text.lowercased()
-        if lower.contains("=3d") || lower.contains("=3c") || lower.contains("=3e") {
-            return true
-        }
-        return false
     }
     
     private func createCleanedSnippet(html: String?, plainText: String?, snippet: String?, isFromMe: Bool) -> String? {
@@ -1020,7 +978,7 @@ class MessageProcessor: @unchecked Sendable {
             } else if !(part.mimeType?.hasPrefix("multipart/") ?? false),
                       let encodedData = part.body?.data,
                       shouldTreatInlineDataPartAsAttachment(part, trimmedFilename: trimmedFilename, contentId: contentId),
-                      let decodedData = decodeBase64Data(encodedData) {
+                      let decodedData = TransferEncodingDecoder.gmailBodyBytes(encodedData) {
                 let size = part.body?.size ?? decodedData.count
                 let inlineFingerprint = "\(part.partId ?? "")|\(trimmedFilename)|\(mimeType)|\(contentId ?? "")|\(size)"
                 if !seenInlineFingerprints.contains(inlineFingerprint) {

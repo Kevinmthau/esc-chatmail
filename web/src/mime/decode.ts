@@ -1,7 +1,7 @@
-// Body/content decoding: Gmail base64url, quoted-printable (incl. the
-// header-absent heuristic), and HTML entity decoding.
-// Ports: MessageProcessor.decodeBase64Data / decodeTransferEncoding /
-// looksQuotedPrintable, QuotedPrintableDecoder, HTMLEntityDecoder.
+// Body/content decoding: Gmail base64url, quoted-printable (only where a
+// part's header names it), and HTML entity decoding.
+// Ports: TransferEncodingDecoder (gmailBodyBytes, decodingQuotedPrintableIfNamed,
+// isProvablyDecoded), QuotedPrintableDecoder, HTMLEntityDecoder.
 
 import type { GmailHeader } from '../gmail/types'
 
@@ -76,7 +76,11 @@ export function hexValue(byte: number): number | null {
 
 /** Minimal quoted-printable decoder: soft line breaks and =XX hex escapes. */
 export function decodeQuotedPrintableToBytes(text: string): Uint8Array {
-  const bytes = utf8Encoder.encode(text)
+  return decodeQuotedPrintableBytes(utf8Encoder.encode(text))
+}
+
+/** The same decode on bytes (port of `QuotedPrintableDecoder.decodeToData(_: [UInt8])`). */
+export function decodeQuotedPrintableBytes(bytes: Uint8Array): Uint8Array {
   const output: number[] = []
 
   let i = 0
@@ -126,34 +130,63 @@ export function decodeQuotedPrintable(text: string): string {
   return utf8Decoder.decode(decodeQuotedPrintableToBytes(text))
 }
 
-/** Header-absent quoted-printable heuristic from MessageProcessor. */
-export function looksQuotedPrintable(text: string): boolean {
-  if (text.includes('=\r\n') || text.includes('=\n')) {
-    return true
+/**
+ * Whether the bytes hold an `=` quoted-printable cannot have written: one
+ * followed by neither two hex digits (either case) nor a line break. An `=` at
+ * the very end is a soft break with its line break lost, not proof. Port of
+ * `TransferEncodingDecoder.isProvablyDecoded`.
+ */
+export function isProvablyDecoded(bytes: Uint8Array): boolean {
+  let index = 0
+  while (index < bytes.length) {
+    if (bytes[index] !== 61) {
+      index += 1
+      continue
+    }
+    const next = index + 1
+    if (next >= bytes.length) return false
+    if (bytes[next] === 10 || bytes[next] === 13) {
+      index += 2
+      continue
+    }
+    if (
+      next + 1 >= bytes.length ||
+      hexValue(bytes[next]!) === null ||
+      hexValue(bytes[next + 1]!) === null
+    ) {
+      return true
+    }
+    index += 3
   }
-  const lower = text.toLowerCase()
-  return lower.includes('=3d') || lower.includes('=3c') || lower.includes('=3e')
+  return false
+}
+
+/** The part's Content-Transfer-Encoding, lowercased, or undefined. */
+export function contentTransferEncoding(
+  headers: readonly GmailHeader[] | undefined,
+): string | undefined {
+  return headers
+    ?.find((h) => h.name.toLowerCase() === 'content-transfer-encoding')
+    ?.value.toLowerCase()
 }
 
 /**
- * Applies Content-Transfer-Encoding to an already base64-decoded body string.
- * Decodes quoted-printable when the header says so, or when the header is
- * absent and the body looks like QP.
+ * Applies Content-Transfer-Encoding to an already base64-decoded body string
+ * (port of `TransferEncodingDecoder.decodingQuotedPrintableIfNamed`).
+ * Quoted-printable is decoded only where the header names it: a part with no
+ * such header is 7bit (RFC 2045 §6.1), and the guess this replaced turned a
+ * reset link's `?id=12345` into `?id`, U+0012, `345`. Even then the text is
+ * kept as it is where it proves it was decoded already. Whether Gmail's
+ * `format=full` hands such a part over still encoded has not been measured;
+ * this is the interim rule until a captured response settles it.
  */
 export function decodeTransferEncoding(
   text: string,
   headers: readonly GmailHeader[] | undefined,
 ): string {
-  const encoding = headers
-    ?.find((h) => h.name.toLowerCase() === 'content-transfer-encoding')
-    ?.value.toLowerCase()
-  if (encoding !== undefined && encoding.includes('quoted-printable')) {
-    return decodeQuotedPrintable(text)
-  }
-  if (encoding === undefined && looksQuotedPrintable(text)) {
-    return decodeQuotedPrintable(text)
-  }
-  return text
+  if (contentTransferEncoding(headers)?.includes('quoted-printable') !== true) return text
+  if (isProvablyDecoded(utf8Encoder.encode(text))) return text
+  return decodeQuotedPrintable(text)
 }
 
 // MARK: - HTML entity decoding

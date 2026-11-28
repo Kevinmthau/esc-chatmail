@@ -5,7 +5,7 @@ import {
   decodeHtmlEntities,
   decodeQuotedPrintable,
   decodeTransferEncoding,
-  looksQuotedPrintable,
+  isProvablyDecoded,
 } from './decode'
 
 function b64url(text: string): string {
@@ -69,34 +69,46 @@ describe('decodeQuotedPrintable', () => {
   })
 })
 
-describe('looksQuotedPrintable heuristic', () => {
-  it('detects soft line breaks', () => {
-    expect(looksQuotedPrintable('abc=\ndef')).toBe(true)
-    expect(looksQuotedPrintable('abc=\r\ndef')).toBe(true)
+describe('isProvablyDecoded', () => {
+  const bytes = (text: string) => new TextEncoder().encode(text)
+
+  it('reads an = that QP cannot write as proof', () => {
+    expect(isProvablyDecoded(bytes('<a href="x">'))).toBe(true)
+    expect(isProvablyDecoded(bytes('price = 10'))).toBe(true)
+    expect(isProvablyDecoded(bytes('a=zb'))).toBe(true)
   })
 
-  it('detects common hex escapes case-insensitively', () => {
-    expect(looksQuotedPrintable('a=3Db')).toBe(true)
-    expect(looksQuotedPrintable('a=3db')).toBe(true)
-    expect(looksQuotedPrintable('a=3Cb')).toBe(true)
-    expect(looksQuotedPrintable('a=3Eb')).toBe(true)
-  })
-
-  it('rejects plain text', () => {
-    expect(looksQuotedPrintable('nothing here')).toBe(false)
-    expect(looksQuotedPrintable('price = 10')).toBe(false)
+  it('reads hex escapes, soft breaks and a trailing = as possible QP', () => {
+    expect(isProvablyDecoded(bytes('caf=C3=A9 and =3d'))).toBe(false)
+    expect(isProvablyDecoded(bytes('abc=\ndef=\r\nghi'))).toBe(false)
+    expect(isProvablyDecoded(bytes('trailing='))).toBe(false)
+    expect(isProvablyDecoded(bytes('?id=12345'))).toBe(false)
   })
 })
 
 describe('decodeTransferEncoding', () => {
+  const qp = [{ name: 'Content-Transfer-Encoding', value: 'quoted-printable' }]
+
   it('decodes QP when the header says quoted-printable', () => {
-    const headers = [{ name: 'Content-Transfer-Encoding', value: 'quoted-printable' }]
-    expect(decodeTransferEncoding('a=3Db', headers)).toBe('a=b')
+    expect(decodeTransferEncoding('a=3Db', qp)).toBe('a=b')
   })
 
-  it('applies the header-absent heuristic', () => {
-    expect(decodeTransferEncoding('a=3Db', undefined)).toBe('a=b')
-    expect(decodeTransferEncoding('plain text', undefined)).toBe('plain text')
+  // A part with no Content-Transfer-Encoding is 7bit; the guess that decoded
+  // it turned `?id=12345` into `?id`, U+0012, `345`.
+  // Revert-check: decoding a header-less part when it looks like QP, in
+  // `decodeTransferEncoding`, fails this test.
+  it('leaves a part with no header as it is', () => {
+    expect(decodeTransferEncoding('a=3Db', undefined)).toBe('a=3Db')
+    expect(decodeTransferEncoding('reset?id=12345\n=====\n', undefined)).toBe(
+      'reset?id=12345\n=====\n',
+    )
+  })
+
+  // Revert-check: dropping the `isProvablyDecoded` check in
+  // `decodeTransferEncoding` fails this test.
+  it('keeps a QP-labelled part whose text proves it was decoded', () => {
+    const html = '<a href="https://example.com/reset?id=12345">Reset</a>'
+    expect(decodeTransferEncoding(html, qp)).toBe(html)
   })
 
   it('does not decode when the header names another encoding', () => {
