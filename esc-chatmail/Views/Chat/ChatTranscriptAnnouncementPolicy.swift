@@ -62,7 +62,7 @@ enum ChatTranscriptAnnouncementPolicy {
     /// Where the replies had one outcome it is said of "your message" ("2 of your messages were
     /// not sent"); where they had several, each outcome is counted ("1 message was not sent.
     /// Delivery of 1 message is unknown"), because "Your message was not sent. Delivery of your
-    /// message is unknown" was heard as one reply with two outcomes.
+    /// message is unknown" reads as one reply with two outcomes.
     static func sendOutcomeAnnouncement(
         old: [ChatMessageDisplayIdentity: MessageSendStatusPresentation],
         new: [ChatMessageDisplayIdentity: MessageSendStatusPresentation]
@@ -73,9 +73,9 @@ enum ChatTranscriptAnnouncementPolicy {
             let count = outcomes.filter { $0 == status }.count
             return count == 0 ? nil : (status, count)
         }
-        guard let only = counts.first else { return nil }
+        guard let first = counts.first else { return nil }
         if counts.count == 1 {
-            return yourSendOutcomeText(only.status, count: only.count)
+            return yourSendOutcomeText(first.status, count: first.count)
         }
         return counts.compactMap { countedSendOutcomeText($0.status, count: $0.count) }.joined(separator: ". ")
     }
