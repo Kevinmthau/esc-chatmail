@@ -54,7 +54,6 @@
         "EmailWebContentNetworkRuleSourceTests",
         "EmailWebContentNetworkRulesTests",
         "ExternalURLOpenerTests",
-        "FullEmailReaderWarmWidthSourceTests",
         "HTMLContentAccountBoundaryTests",
         "IncrementalSyncCursorTests",
         "KeychainServiceTests",
