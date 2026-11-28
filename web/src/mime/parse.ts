@@ -14,7 +14,7 @@ import {
   mailboxAddress,
   normalizeEmail,
 } from './address'
-import { extractAttachments, isAttachmentPart, type ParsedAttachment } from './attachments'
+import { extractAttachments, type ParsedAttachment } from './attachments'
 import { analyzeCalendarInvite } from './calendarInvite'
 import { base64UrlDecodeToBytes, base64UrlDecodeToString, decodeTransferEncoding } from './decode'
 import { fetchedBodyText } from './fetchedBody'
@@ -372,10 +372,12 @@ async function extractEmbeddedHtmlFromTextualBodies(
   // A spent budget fetches nothing more, like a probe that found no HTML (the
   // main walk already gave the message its body); candidates that cost no fetch,
   // inline data and parts the memo holds, are still read.
-  // An attachment part is never a body slot, so it can never hold the message's
-  // embedded HTML — and decoding it would mean pulling the whole file
+  // A file is never a body slot, so it can never hold the message's embedded
+  // HTML, and decoding it would mean pulling the whole file
   // (HTMLContentRecoveryService.collectHTMLCandidates returns [] here too).
-  if (isAttachmentPart(part)) return null
+  // A container with a filename is a file too, as on iOS, so the probe does
+  // not walk into it.
+  if (isProbeFilePart(part)) return null
 
   // The main walk already decided the message's body, so a probe fetch that
   // fails must not fail the message (iOS extractEmbeddedHTMLFromTextualBodies):
@@ -409,6 +411,19 @@ async function extractEmbeddedHtmlFromTextualBodies(
   }
 
   return null
+}
+
+/**
+ * A file by MIME semantics, whatever its type, a container included: a
+ * filename or an `attachment` disposition (port of
+ * `MIMEBodyExtractor.isAttachmentContentPart`, which iOS's probe asks).
+ * `isAttachmentPart` leaves a container out and counts a Content-ID image,
+ * which suits attachment rows, not the probe.
+ */
+function isProbeFilePart(part: GmailPart): boolean {
+  if ((part.filename?.trim() ?? '') !== '') return true
+  const disposition = part.headers?.find((h) => h.name.toLowerCase() === 'content-disposition')
+  return disposition?.value.toLowerCase().includes('attachment') === true
 }
 
 async function decodedTextualBody(

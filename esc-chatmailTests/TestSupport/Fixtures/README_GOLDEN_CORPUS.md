@@ -79,14 +79,17 @@ words is part of the contract (RFC 2047 §6.2). iOS compares Unicode scalars,
 because Swift's `String ==` is canonical equivalence and would accept a decoder
 that normalized its output.
 
-Both platforms read a charset label as the WHATWG Encoding Standard reads it:
-web through `TextDecoder`, iOS through `WHATWGCharset`, so ISO-8859-1 is
+Both platforms read the label families iOS folds as the WHATWG Encoding
+Standard reads them: web through `TextDecoder`, iOS through `WHATWGCharset`,
+so ISO-8859-1 is
 windows-1252 on both (0x92 is ’, not an invisible C1 control), shift_jis is
 Windows-31J, gb2312 is GB18030 and iso-2022-jp reads ① (NEC row 13); those
 cases are pinned, with `cp932`, which WHATWG does not name and web maps to
 shift_jis (`web/src/mime/charsetLabel.ts`). An ASCII label is
 the one exception, read strictly in headers on both, so 8-bit bytes under it
-fall to UTF-8.
+fall to UTF-8. Other single-byte charsets (windows-1256, koi8-r, iso-8859-7
+and the like) are still CoreFoundation's on iOS and differ from WHATWG, so the
+corpus holds none of them.
 
 `GoldenCorpusReplayTests.testBodyCharsetCorpusReplay` replays `bodyCharsetCases`
 (a label, bytes as hex, the text expected) through `BodyCharsetDecoder.decode`,

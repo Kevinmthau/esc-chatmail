@@ -17,7 +17,9 @@ class MessageProcessor: @unchecked Sendable {
     /// failures), and a larger part the main walk fetched is fetched again and counts. A message
     /// with no HTML and many unnamed text parts made one `attachments.get` per part, serially,
     /// which could hold a sync batch or a background refresh for minutes (architecture review
-    /// 2026-11, gap-message-shape-extremes#6). Web's probe (`parse.ts`) counts the same thing.
+    /// 2026-11, gap-message-shape-extremes#6). Web's probe (`parse.ts`) counts the same thing; its
+    /// memo also holds a rejected fetch, so a failed part is never fetched twice there, where on
+    /// iOS a transient failure in the main walk fails the message before the probe runs.
     /// Unmeasured; the review's number.
     static let embeddedHTMLProbeFetchBudget = 8
 

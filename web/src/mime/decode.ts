@@ -130,25 +130,32 @@ export function decodeQuotedPrintable(text: string): string {
   return utf8Decoder.decode(decodeQuotedPrintableToBytes(text))
 }
 
+/** The longest line quoted-printable may write, not counting its line break (RFC 2045 §6.7). */
+export const MAXIMUM_ENCODED_LINE_LENGTH = 76
+
 /**
- * Whether the bytes hold an `=` quoted-printable cannot have written: one
- * followed by neither two hex digits (either case) nor a line break. An `=` at
- * the very end is a soft break with its line break lost, not proof. Port of
- * `TransferEncodingDecoder.isProvablyDecoded`.
+ * Whether the bytes hold something quoted-printable cannot have written (RFC
+ * 2045 §6.7): an `=` followed by neither two hex digits (either case) nor a
+ * line break; a byte above 0x7F; or a line longer than 76 characters, not
+ * counting its line break (a carriage return is never counted, and a line feed
+ * ends the line). An `=` at the very end is a soft break with its line break
+ * lost, not proof. Port of `TransferEncodingDecoder.isProvablyDecoded`.
  */
 export function isProvablyDecoded(bytes: Uint8Array): boolean {
-  let index = 0
-  while (index < bytes.length) {
-    if (bytes[index] !== 61) {
-      index += 1
+  let lineLength = 0
+  for (let index = 0; index < bytes.length; index += 1) {
+    const byte = bytes[index]!
+    if (byte >= 0x80) return true
+    if (byte === 10) {
+      lineLength = 0
       continue
     }
+    if (byte === 13) continue
+    lineLength += 1
+    if (lineLength > MAXIMUM_ENCODED_LINE_LENGTH) return true
+    if (byte !== 61) continue
     const next = index + 1
-    if (next >= bytes.length) return false
-    if (bytes[next] === 10 || bytes[next] === 13) {
-      index += 2
-      continue
-    }
+    if (next >= bytes.length || bytes[next] === 10 || bytes[next] === 13) continue
     if (
       next + 1 >= bytes.length ||
       hexValue(bytes[next]!) === null ||
@@ -156,9 +163,37 @@ export function isProvablyDecoded(bytes: Uint8Array): boolean {
     ) {
       return true
     }
-    index += 3
   }
   return false
+}
+
+/**
+ * The charset parameter of the part's Content-Type, lowercased, or undefined.
+ * The label ends at the first space or `(`, so a comment after it (RFC 2045's
+ * `charset=us-ascii (Plain text)`) is not part of it, as
+ * `TransferEncodingDecoder.charset` reads it. The first `charset=` wins even
+ * when it is empty.
+ */
+export function charsetOf(headers: readonly GmailHeader[] | undefined): string | undefined {
+  const contentType = headers?.find((h) => h.name.toLowerCase() === 'content-type')?.value
+  if (contentType === undefined) return undefined
+  for (const parameter of contentType.split(';').slice(1)) {
+    const equals = parameter.indexOf('=')
+    if (equals === -1) continue
+    if (parameter.slice(0, equals).trim().toLowerCase() !== 'charset') continue
+    const trimmed = parameter.slice(equals + 1).trim()
+    const cut = trimmed.search(/[ \t(]/)
+    const value = (cut === -1 ? trimmed : trimmed.slice(0, cut))
+      .replace(/^["']+|["']+$/g, '')
+      .toLowerCase()
+    return value.length === 0 ? undefined : value
+  }
+  return undefined
+}
+
+/** Whether `label` names an ISO-2022 encoding, whose text is written in ESC, SO and SI. */
+export function isIso2022Label(label: string | undefined): boolean {
+  return label?.toLowerCase().startsWith('iso-2022') === true
 }
 
 /** The part's Content-Transfer-Encoding, lowercased, or undefined. */
@@ -179,8 +214,10 @@ export function contentTransferEncoding(
  * kept as it is where it proves it was decoded already, or where its decode
  * would gain a C0 control or invalid UTF-8 (`decodeDamages`), which is what a
  * second decode makes. Still open until a `format=full` capture settles
- * Gmail's contract: QP-labelled text whose every `=` is valid hex and decodes
- * to clean UTF-8 (`=20`, `=3D`) is decoded a second time.
+ * Gmail's contract, and not small: QP-labelled text that is all ASCII, has
+ * every line within 76 characters and no `=` but valid hex, and whose `=XX`
+ * runs decode to printable ASCII, tab, LF or CR, is decoded a second time
+ * (`?id=23456` into `?id#456`).
  */
 export function decodeTransferEncoding(
   text: string,
@@ -190,16 +227,18 @@ export function decodeTransferEncoding(
   const input = utf8Encoder.encode(text)
   if (isProvablyDecoded(input)) return text
   const output = decodeQuotedPrintableBytes(input)
-  if (decodeDamages(input, output, true)) return text
+  if (decodeDamages(input, output, true, isIso2022Label(charsetOf(headers)))) return text
   return utf8Decoder.decode(output)
 }
 
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true })
 
-function controlCount(bytes: Uint8Array): number {
+function controlCount(bytes: Uint8Array, allowsIso2022Controls: boolean): number {
   let count = 0
   for (const byte of bytes) {
-    if (byte < 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) count += 1
+    if (byte >= 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue
+    if (allowsIso2022Controls && (byte === 0x1b || byte === 0x0e || byte === 0x0f)) continue
+    count += 1
   }
   return count
 }
@@ -207,14 +246,19 @@ function controlCount(bytes: Uint8Array): number {
 /**
  * Whether a decode of `input` to `output` gained a C0 control other than tab,
  * line feed and carriage return, or, where `requiresUtf8`, left bytes that are
- * not valid UTF-8 (port of `TransferEncodingDecoder.decodeDamages`).
+ * not valid UTF-8 (port of `TransferEncodingDecoder.decodeDamages`). Where
+ * `allowsIso2022Controls`, ESC, SO and SI are no damage: ISO-2022 text is
+ * written in them.
  */
 export function decodeDamages(
   input: Uint8Array,
   output: Uint8Array,
   requiresUtf8: boolean,
+  allowsIso2022Controls = false,
 ): boolean {
-  if (controlCount(output) > controlCount(input)) return true
+  if (controlCount(output, allowsIso2022Controls) > controlCount(input, allowsIso2022Controls)) {
+    return true
+  }
   if (!requiresUtf8) return false
   try {
     strictUtf8Decoder.decode(output)

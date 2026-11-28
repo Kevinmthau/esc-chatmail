@@ -22,36 +22,17 @@
 import type { GmailHeader } from '../gmail/types'
 import { whatwgLabel } from './charsetLabel'
 import {
+  charsetOf,
   contentTransferEncoding,
   decodeDamages,
   decodeQuotedPrintableBytes,
+  isIso2022Label,
   isProvablyDecoded,
 } from './decode'
 
-const lossyUtf8 = new TextDecoder('utf-8')
+export { charsetOf } from './decode'
 
-/**
- * The charset parameter of the part's Content-Type, lowercased, or undefined.
- * The label ends at the first space or `(`, so a comment after it (RFC 2045's
- * `charset=us-ascii (Plain text)`) is not part of it, as
- * `TransferEncodingDecoder.charset` reads it.
- */
-export function charsetOf(headers: readonly GmailHeader[] | undefined): string | undefined {
-  const contentType = headers?.find((h) => h.name.toLowerCase() === 'content-type')?.value
-  if (contentType === undefined) return undefined
-  for (const parameter of contentType.split(';').slice(1)) {
-    const equals = parameter.indexOf('=')
-    if (equals === -1) continue
-    if (parameter.slice(0, equals).trim().toLowerCase() !== 'charset') continue
-    const trimmed = parameter.slice(equals + 1).trim()
-    const cut = trimmed.search(/[ \t(]/)
-    const value = (cut === -1 ? trimmed : trimmed.slice(0, cut))
-      .replace(/^["']+|["']+$/g, '')
-      .toLowerCase()
-    return value.length === 0 ? undefined : value
-  }
-  return undefined
-}
+const lossyUtf8 = new TextDecoder('utf-8')
 
 function strictDecode(bytes: Uint8Array, label: string): string | null {
   try {
@@ -113,7 +94,7 @@ export function fetchedBodyText(
   ) {
     const output = decodeQuotedPrintableBytes(bytes)
     const requiresUtf8 = label === undefined || UTF8_LABELS.has(label)
-    if (!decodeDamages(bytes, output, requiresUtf8)) decoded = output
+    if (!decodeDamages(bytes, output, requiresUtf8, isIso2022Label(label))) decoded = output
   }
   return decodeBodyCharset(decoded, label)
 }

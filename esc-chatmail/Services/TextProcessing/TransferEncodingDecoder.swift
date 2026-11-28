@@ -14,18 +14,25 @@ import Foundation
 /// Even a part that names quoted-printable is taken as it is where it shows it was decoded
 /// already, or where decoding it would damage it. Two checks, each logged as a `mime-decoding`
 /// diagnostic:
-/// - Proof: an `=` followed by neither two hex digits nor a line break, which QP cannot write
-///   (it spells `=` as `=3D`). Malformed QP a sender wrote is therefore kept as written, not
-///   decoded. A soft break padded by transport (`= \r\n`) counts as proof too; a capture would
-///   say whether Gmail ever sends one.
+/// - Proof: something QP cannot write (RFC 2045 §6.7). Any of three: an `=` followed by neither
+///   two hex digits nor a line break (QP spells `=` as `=3D`); a byte above 0x7F (QP is 7-bit,
+///   so a literal non-ASCII character is decoded text); or a line longer than 76 characters, not
+///   counting its line break (QP breaks every line by then). Malformed QP a sender wrote, an
+///   encoder's line past 76 included, is therefore kept as written, not decoded. A soft break
+///   padded by transport (`= \r\n`) counts as proof too; a capture would say whether Gmail ever
+///   sends one.
 /// - Damage: a decode whose output gains a C0 control other than tab, line feed and carriage
-///   return, or (where the part is UTF-8) is not valid UTF-8. That is what decoding text a
-///   second time makes: `?id=12345` into `?id`, U+0012, `345`; `pwd=AbCd` into U+FFFD `Cd`.
-/// What neither check catches stays open: QP-labelled text whose every `=` is valid hex and
-/// decodes to clean UTF-8 (`Total =20 items`, `a=3Db`) is decoded a second time if Gmail has
-/// already decoded it. The evidence points that way (an outside test got valid UTF-8 back for
-/// an iso-8859-2 QP message), but no `format=full` response has been captured here; one would
-/// settle it, and then the header branch goes or stays.
+///   return (and, under an `iso-2022` label, ESC, SO and SI, which that encoding is written
+///   in), or (where the part is UTF-8) is not valid UTF-8. That is what decoding text a second
+///   time makes: `?id=12345` into `?id`, U+0012, `345`; `pwd=AbCd` into U+FFFD `Cd`.
+/// What neither check catches stays open, and it is not small: QP-labelled text that is all
+/// ASCII, has every line within 76 characters and no `=` but valid hex, and whose `=XX` runs
+/// decode to printable ASCII, tab, line feed or carriage return, is decoded a second time if
+/// Gmail has already decoded it. That is most numeric link parameters in short ASCII
+/// notification mail (`?id=23456` into `?id#456`, `?order=500123` into `?orderP0123`; about
+/// two thirds of 5-digit IDs). The evidence points to Gmail serving decoded text (an outside
+/// test got valid UTF-8 back for an iso-8859-2 QP message), but no `format=full` response has
+/// been captured here; one would settle it, and then the header branch goes or stays.
 ///
 /// Nothing here throws, and nothing fails a message: a decode that cannot be made yields the
 /// text or bytes it was given (`processGmailMessage`'s throw contract).
@@ -44,7 +51,10 @@ enum TransferEncodingDecoder {
             return nil
         }
         for parameter in contentType.split(separator: ";").dropFirst() {
-            let pair = parameter.split(separator: "=", maxSplits: 1)
+            // The empty value is kept (`charset=` is no label), so the first `charset=` wins even
+            // when it is empty, as web's `charsetOf` reads it: dropped, `charset=; charset=koi8-r`
+            // read koi8-r on iOS and nothing on web.
+            let pair = parameter.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2,
                   pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "charset" else { continue }
             let trimmed = pair[1].trimmingCharacters(in: .whitespaces)
@@ -83,7 +93,8 @@ enum TransferEncodingDecoder {
         guard let bytes = gmailBodyBytes(data) else { return nil }
         return decodingQuotedPrintableIfNamed(
             String(decoding: bytes, as: UTF8.self),
-            contentTransferEncoding: contentTransferEncoding(in: headers)
+            contentTransferEncoding: contentTransferEncoding(in: headers),
+            charsetLabel: charset(in: headers)
         )
     }
 
@@ -96,7 +107,8 @@ enum TransferEncodingDecoder {
         let decoded = decodingQuotedPrintableIfNamed(
             bytes,
             contentTransferEncoding: contentTransferEncoding(in: headers),
-            requiresUTF8: label.map(WHATWGCharset.isUTF8) ?? true
+            requiresUTF8: label.map(WHATWGCharset.isUTF8) ?? true,
+            allowsISO2022Controls: isISO2022(label)
         )
         return BodyCharsetDecoder.decode(decoded, charsetLabel: label)
     }
@@ -104,7 +116,11 @@ enum TransferEncodingDecoder {
     /// `text` with quoted-printable decoded where `contentTransferEncoding` names it, unless the
     /// text proves it was decoded already or decoding it would damage it (above). An inline part
     /// is UTF-8, so its decode must be too.
-    static func decodingQuotedPrintableIfNamed(_ text: String, contentTransferEncoding: String?) -> String {
+    static func decodingQuotedPrintableIfNamed(
+        _ text: String,
+        contentTransferEncoding: String?,
+        charsetLabel: String? = nil
+    ) -> String {
         guard contentTransferEncoding?.contains("quoted-printable") == true else { return text }
         let input = Array(text.utf8)
         guard !isProvablyDecoded(input) else {
@@ -112,8 +128,12 @@ enum TransferEncodingDecoder {
             return text
         }
         let output = QuotedPrintableDecoder.decodeToData(input)
-        guard !decodeDamages(input: input, output: output, requiresUTF8: true),
-              let decoded = String(data: output, encoding: .utf8) else {
+        guard !decodeDamages(
+            input: input,
+            output: output,
+            requiresUTF8: true,
+            allowsISO2022Controls: isISO2022(charsetLabel)
+        ), let decoded = String(data: output, encoding: .utf8) else {
             logKept("its decode would gain a control character or invalid UTF-8", byteCount: input.count)
             return text
         }
@@ -126,7 +146,8 @@ enum TransferEncodingDecoder {
     static func decodingQuotedPrintableIfNamed(
         _ bytes: Data,
         contentTransferEncoding: String?,
-        requiresUTF8: Bool
+        requiresUTF8: Bool,
+        allowsISO2022Controls: Bool = false
     ) -> Data {
         guard contentTransferEncoding?.contains("quoted-printable") == true else { return bytes }
         let input = Array(bytes)
@@ -135,7 +156,12 @@ enum TransferEncodingDecoder {
             return bytes
         }
         let output = QuotedPrintableDecoder.decodeToData(input)
-        guard !decodeDamages(input: input, output: output, requiresUTF8: requiresUTF8) else {
+        guard !decodeDamages(
+            input: input,
+            output: output,
+            requiresUTF8: requiresUTF8,
+            allowsISO2022Controls: allowsISO2022Controls
+        ) else {
             logKept("its decode would gain a control character or invalid UTF-8", byteCount: input.count)
             return bytes
         }
@@ -143,15 +169,31 @@ enum TransferEncodingDecoder {
     }
 
     /// Whether a decode of `input` to `output` gained a C0 control other than tab, line feed and
-    /// carriage return, or, where `requiresUTF8`, left bytes that are not valid UTF-8.
-    static func decodeDamages(input: [UInt8], output: Data, requiresUTF8: Bool) -> Bool {
-        if controlCount(in: output) > controlCount(in: input) { return true }
+    /// carriage return, or, where `requiresUTF8`, left bytes that are not valid UTF-8. Where
+    /// `allowsISO2022Controls`, ESC, SO and SI are no damage: ISO-2022 text is written in them,
+    /// so genuine QP of it (`=1B$B…=1B(B`) gains them, and refused it stayed undecoded.
+    static func decodeDamages(
+        input: [UInt8],
+        output: Data,
+        requiresUTF8: Bool,
+        allowsISO2022Controls: Bool = false
+    ) -> Bool {
+        let exempt: Set<UInt8> = allowsISO2022Controls ? [0x09, 0x0A, 0x0D, 0x1B, 0x0E, 0x0F] : [0x09, 0x0A, 0x0D]
+        if controlCount(in: output, exempting: exempt) > controlCount(in: input, exempting: exempt) { return true }
         return requiresUTF8 && String(data: output, encoding: .utf8) == nil
     }
 
-    private static func controlCount<Bytes: Sequence>(in bytes: Bytes) -> Int where Bytes.Element == UInt8 {
+    /// Whether `label` names an ISO-2022 encoding, whose text is written in ESC, SO and SI.
+    static func isISO2022(_ label: String?) -> Bool {
+        label?.lowercased().hasPrefix("iso-2022") == true
+    }
+
+    private static func controlCount<Bytes: Sequence>(
+        in bytes: Bytes,
+        exempting exempt: Set<UInt8>
+    ) -> Int where Bytes.Element == UInt8 {
         bytes.reduce(0) { count, byte in
-            byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D ? count + 1 : count
+            byte < 0x20 && !exempt.contains(byte) ? count + 1 : count
         }
     }
 
@@ -184,29 +226,36 @@ enum TransferEncodingDecoder {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Whether the bytes hold an `=` quoted-printable cannot have written: one followed by
-    /// neither two hex digits (either case) nor a line break. An `=` at the very end is a soft
-    /// break with its line break lost, not proof.
+    /// Whether the bytes hold something quoted-printable cannot have written (RFC 2045 §6.7):
+    /// an `=` followed by neither two hex digits (either case) nor a line break; a byte above
+    /// 0x7F; or a line longer than `maximumEncodedLineLength`, not counting its line break (a
+    /// carriage return is never counted, and a line feed ends the line). An `=` at the very end
+    /// is a soft break with its line break lost, not proof. One pass over the bytes.
     static func isProvablyDecoded(_ bytes: [UInt8]) -> Bool {
-        var index = 0
-        while index < bytes.count {
-            guard bytes[index] == 61 else { // '='
-                index += 1
+        var lineLength = 0
+        for index in bytes.indices {
+            let byte = bytes[index]
+            if byte >= 0x80 { return true }
+            if byte == 10 { // \n
+                lineLength = 0
                 continue
             }
+            if byte == 13 { continue } // \r
+            lineLength += 1
+            if lineLength > maximumEncodedLineLength { return true }
+            guard byte == 61 else { continue } // '='
             let next = index + 1
-            guard next < bytes.count else { return false }
-            if bytes[next] == 10 || bytes[next] == 13 { // \n, \r
-                index += 2
-                continue
-            }
+            guard next < bytes.count, bytes[next] != 10, bytes[next] != 13 else { continue }
             guard next + 1 < bytes.count,
                   QuotedPrintableDecoder.isHexDigit(bytes[next]),
                   QuotedPrintableDecoder.isHexDigit(bytes[next + 1]) else {
                 return true
             }
-            index += 3
         }
         return false
     }
+
+    /// The longest line quoted-printable may write, not counting its line break (RFC 2045 §6.7,
+    /// rule 5), a soft break's `=` included.
+    static let maximumEncodedLineLength = 76
 }

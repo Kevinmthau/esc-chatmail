@@ -99,6 +99,111 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
         )
     }
 
+    /// Two more proofs that a QP-labelled part was decoded already, both from RFC 2045 §6.7: a
+    /// line over 76 characters, and a character above U+007F (QP is 7-bit). A link's `?id=23456`
+    /// decodes to a clean `?id#456`, which the damage check lets through; either proof keeps it,
+    /// on the inline path and the fetched one (review round 3, P1 residual).
+    ///
+    /// Revert-check: dropping the line-length proof from `TransferEncodingDecoder.isProvablyDecoded`
+    /// fails this test's long line, and dropping the byte-above-0x7F proof fails its é.
+    func testQuotedPrintableLabelledPart_withALongLineOrANonASCIICharacter_isKeptAsReceived() {
+        let longLine = "Thanks for your order. You can follow it at https://shop.example.com/track?id=23456 at any time."
+        XCTAssertGreaterThan(longLine.utf8.count, TransferEncodingDecoder.maximumEncodedLineLength, "Precondition")
+        let accented = "Café: https://example.com/r?id=23456"
+        XCTAssertLessThanOrEqual(accented.utf8.count, TransferEncodingDecoder.maximumEncodedLineLength, "Precondition")
+        for text in [longLine, accented] {
+            XCTAssertEqual(
+                TransferEncodingDecoder.inlineBodyText(Data(text.utf8).base64UrlEncodedString(), headers: quotedPrintablePlainText),
+                text,
+                "Inline"
+            )
+            XCTAssertEqual(
+                TransferEncodingDecoder.fetchedBodyText(Data(text.utf8), headers: quotedPrintablePlainText),
+                text,
+                "Fetched"
+            )
+        }
+    }
+
+    /// A line is measured without its line break, and 76 characters is still QP's to write.
+    ///
+    /// Revert-check: counting a carriage return toward the line in
+    /// `TransferEncodingDecoder.isProvablyDecoded` fails this test.
+    func testIsProvablyDecoded_measuresALineWithoutItsLineBreak() {
+        let line = String(repeating: "a", count: TransferEncodingDecoder.maximumEncodedLineLength)
+        XCTAssertFalse(TransferEncodingDecoder.isProvablyDecoded(Array(line.utf8)))
+        XCTAssertFalse(TransferEncodingDecoder.isProvablyDecoded(Array((line + "\r\n" + line + "\n" + line).utf8)))
+        XCTAssertTrue(TransferEncodingDecoder.isProvablyDecoded(Array((line + "a").utf8)))
+    }
+
+    /// HONEST SCOPE: the case left open on purpose. A short line, all ASCII, whose `=XX` decode
+    /// to printable ASCII holds no proof and takes no damage, so `?id=23456` is still decoded a
+    /// second time if Gmail has decoded it already, until a `format=full` capture settles Gmail's
+    /// contract. Removing no production symbol fails this test; a rule that closes the case does,
+    /// and then this pin changes with it.
+    func testQuotedPrintableLabelledPart_shortASCIILineWithCleanHex_isStillDecodedTwice() {
+        let text = "Track it: https://example.com/r?id=23456"
+        let decodedTwice = "Track it: https://example.com/r?id#456"
+        XCTAssertEqual(
+            TransferEncodingDecoder.inlineBodyText(Data(text.utf8).base64UrlEncodedString(), headers: quotedPrintablePlainText),
+            decodedTwice
+        )
+        XCTAssertEqual(
+            String(decoding: TransferEncodingDecoder.decodingQuotedPrintableIfNamed(
+                Data(text.utf8), contentTransferEncoding: "quoted-printable", requiresUTF8: true
+            ), as: UTF8.self),
+            decodedTwice
+        )
+    }
+
+    /// Genuine QP as an encoder writes it, lines of at most 76 characters joined by soft breaks
+    /// and `=` spelled `=3D`, is still decoded on both paths: each line is measured from its own
+    /// line break, not from the start of the part.
+    ///
+    /// Revert-check: not resetting the line's length at a line feed in
+    /// `TransferEncodingDecoder.isProvablyDecoded` fails this test.
+    func testGenuineQuotedPrintable_withSoftBreaks_isStillDecoded() {
+        let encoded = "Click <a href=3D\"https://example.com/track?id=3D23456\">here</a> to see =\n"
+            + "your order status and the expected delivery date of every item in it."
+        let decoded = "Click <a href=\"https://example.com/track?id=23456\">here</a> to see "
+            + "your order status and the expected delivery date of every item in it."
+        XCTAssertGreaterThan(decoded.utf8.count, TransferEncodingDecoder.maximumEncodedLineLength, "Precondition")
+        XCTAssertEqual(
+            TransferEncodingDecoder.inlineBodyText(Data(encoded.utf8).base64UrlEncodedString(), headers: quotedPrintablePlainText),
+            decoded,
+            "Inline"
+        )
+        XCTAssertEqual(
+            TransferEncodingDecoder.fetchedBodyText(Data(encoded.utf8), headers: quotedPrintablePlainText),
+            decoded,
+            "Fetched"
+        )
+    }
+
+    /// Genuine QP of ISO-2022-JP is written with ESC (`=1B$B…=1B(B`), a C0 control the damage
+    /// check refuses elsewhere. Under an `iso-2022` label ESC, SO and SI are allowed, so the part
+    /// is decoded and read as its Japanese.
+    ///
+    /// Revert-check: passing `allowsISO2022Controls: false` in
+    /// `TransferEncodingDecoder.fetchedBodyText` fails this test.
+    func testFetchedQuotedPrintablePart_inISO2022JP_isDecodedThenReadByItsLabel() {
+        let headers = [
+            MessageHeader(name: "Content-Type", value: "text/plain; charset=ISO-2022-JP"),
+            MessageHeader(name: "Content-Transfer-Encoding", value: "quoted-printable")
+        ]
+        XCTAssertEqual(TransferEncodingDecoder.fetchedBodyText(Data("=1B$BF|K\\8l=1B(B".utf8), headers: headers), "日本語")
+    }
+
+    /// The first `charset=` is the part's label even when it is empty, as web's `charsetOf` reads it.
+    ///
+    /// Revert-check: dropping `omittingEmptySubsequences: false` from
+    /// `TransferEncodingDecoder.charset(in:)` fails this test.
+    func testCharset_anEmptyFirstCharsetParameter_isNoLabel() {
+        XCTAssertNil(TransferEncodingDecoder.charset(in: [
+            MessageHeader(name: "Content-Type", value: "text/plain; charset=; charset=koi8-r")
+        ]))
+    }
+
     /// The same check on a part fetched by attachmentId, whose bytes must be valid UTF-8 only
     /// where the part is UTF-8: windows-1252's `caf=E9` still decodes.
     ///
@@ -250,6 +355,11 @@ final class MessageProcessorTransferDecodingTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private let quotedPrintablePlainText = [
+        MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8"),
+        MessageHeader(name: "Content-Transfer-Encoding", value: "quoted-printable")
+    ]
 
     private func fetchedPart(headers: [MessageHeader], mimeType: String = "text/plain") -> MessagePart {
         MessagePart(

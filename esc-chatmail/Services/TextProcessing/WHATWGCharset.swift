@@ -14,7 +14,14 @@ import Foundation
 /// ASCII labels to windows-1252, whose five undefined bytes read as the C1 controls WHATWG
 /// gives them. Any other label is CoreFoundation's, as before. `RFC2047Decoder` (headers) and
 /// `BodyCharsetDecoder` (bodies) both read labels through this, so a header and a body with the
-/// same label agree, and both agree with web.
+/// same label agree, and for the families folded here both agree with web.
+///
+/// The other single-byte charsets still differ from WHATWG here, none worse than the lossy
+/// UTF-8 a fetched body was read as before: windows-1256 (ک at 0x98), tis-620, iso-8859-11 and
+/// windows-874, iso-8859-9's C1 range, iso-8859-8's LRM and RLM, iso-8859-7's €, the undefined
+/// bytes of every windows-125x, koi8-r and koi8-u, iso-8859-13, and the `latin-1` and `latin9`
+/// spellings. WHATWG's single-byte tables, generated from Node's `TextDecoder` and checked in,
+/// would close them (a follow-up).
 enum WHATWGCharset {
     /// `bytes` read as `label` (lowercased) is read by WHATWG, or nil where the label is unknown
     /// or the bytes are not valid in it.
@@ -35,7 +42,12 @@ enum WHATWGCharset {
         if big5Labels.contains(label) { return coreFoundation(.big5_HKSCS_1999) }
         if eucKRLabels.contains(label) { return coreFoundation(.dosKorean) }
         // WHATWG's ISO-2022-JP reads the NEC row 13 characters (① at 2D21); CoreFoundation's own
-        // `iso-2022-jp` reads 2D21 as U+3230, its ISO-2022-JP-1 as WHATWG does (measured).
+        // `iso-2022-jp` reads 2D21 as U+3230, its ISO-2022-JP-1 as WHATWG does (measured). It is no
+        // pure superset of CF's own: seven common symbols read in their Microsoft forms (213D
+        // U+2014 as U+2015, 2141 〜 as ～, 2142 ‖ as ∥, 215D − as －, and 2171, 2172 and 224C, ¢ £ ¬,
+        // as their full-width forms), 223 Apple-extension codes CF's own read are refused, and 422
+        // are newly read (NEC row 13, IBM rows 89 to 92). All of that is what Node's `TextDecoder`
+        // reads (the review compared every JIS X 0208 code, 8,836 of them), so it stays.
         if iso2022JPLabels.contains(label) { return coreFoundation(.ISO_2022_JP_1) }
         if windows1252Labels.contains(label) { return nil }
         let cfEncoding = CFStringConvertIANACharSetNameToEncoding(label as CFString)

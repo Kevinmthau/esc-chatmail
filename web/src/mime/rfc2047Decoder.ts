@@ -154,13 +154,13 @@ function decodeBytes(bytes: Uint8Array, charset: string): string {
 
 function decodeWithCharset(bytes: Uint8Array, charset: string): string | null {
   // The WHATWG Encoding Standard maps the ASCII labels to windows-1252, which
-  // accepts any byte. iOS decodes them as strict ASCII, so 8-bit bytes under a
-  // us-ascii label (usually UTF-8 the sender mislabeled) fall through to the
-  // UTF-8 fallback here too instead of becoming mojibake. The ISO-8859-1
-  // labels are left to TextDecoder's windows-1252, where iOS reads true
-  // Latin-1: the two differ only on 0x80-0x9F, which Latin-1 reads as
-  // invisible C1 controls and windows-1252 as the punctuation such senders
-  // almost always mean.
+  // accepts any byte. Headers read them as strict ASCII on both platforms
+  // (iOS's RFC2047Decoder too), so 8-bit bytes under a us-ascii label (usually
+  // UTF-8 the sender mislabeled) fall through to the UTF-8 fallback instead of
+  // becoming mojibake. Every other label is TextDecoder's, and iOS reads the
+  // families it folds the same way (WHATWGCharset): the ISO-8859-1 labels as
+  // windows-1252, where 0x92 is ’ and not an invisible C1 control, the
+  // Shift_JIS labels as Windows-31J, gb2312 as GB18030.
   if (charset === 'us-ascii' || charset === 'ascii') {
     return bytes.every((byte) => byte < 0x80) ? latin1(bytes) : null
   }

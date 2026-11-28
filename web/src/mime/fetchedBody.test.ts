@@ -184,6 +184,39 @@ describe('parseGmailMessage: QP-labelled parts fetched by attachmentId', () => {
     }
   })
 
+  // The long-line and non-ASCII proofs on the fetched path (review round 3).
+  // Revert-check: dropping the line-length proof from `isProvablyDecoded`
+  // fails this test's long line, and dropping the byte-above-0x7F proof fails
+  // its é.
+  it('keeps a part with a long line or a non-ASCII character as received', async () => {
+    const texts = [
+      'Thanks for your order. You can follow it at https://shop.example.com/track?id=23456 at any time.',
+      'Café: https://example.com/r?id=23456',
+    ]
+    for (const text of texts) {
+      const parsed = await parseGmailMessage(message(fetchedPart(qpHeaders('text/plain'))), {
+        fetchLargeBody: () => Promise.resolve(base64Url(new TextEncoder().encode(text))),
+      })
+      expect(parsed?.plainText, text).toBe(text)
+    }
+  })
+
+  // Genuine QP of ISO-2022-JP is written with ESC (`=1B$B…=1B(B`); under an
+  // `iso-2022` label ESC, SO and SI are no damage.
+  // Revert-check: passing `false` for `allowsIso2022Controls` in
+  // `fetchedBodyText` fails this test.
+  it('decodes QP of ISO-2022-JP and reads it by its label', async () => {
+    const part = fetchedPart([
+      { name: 'Content-Type', value: 'text/plain; charset=ISO-2022-JP' },
+      { name: 'Content-Transfer-Encoding', value: 'quoted-printable' },
+    ])
+    const parsed = await parseGmailMessage(message(part), {
+      fetchLargeBody: () =>
+        Promise.resolve(base64Url(new TextEncoder().encode('=1B$BF|K\\8l=1B(B'))),
+    })
+    expect(parsed?.plainText).toBe('日本語')
+  })
+
   // Its `=3D`s decode cleanly (no control gained, still UTF-8), so only the
   // proof (`="`) keeps it.
   // Revert-check: dropping the `isProvablyDecoded` check in `fetchedBodyText`
@@ -276,6 +309,53 @@ describe('parseGmailMessage: the embedded-HTML probe budget', () => {
 
     expect(parsed?.plainText).toBe('Body of att-body')
     expect(fetched).toEqual(['att-body'])
+  })
+
+  // A container with a filename is a file (a forwarded message, say), so the
+  // probe neither reads it nor walks into it, as iOS's does not
+  // (testSalvageProbe_doesNotWalkIntoANamedContainer).
+  // Revert-check: leaving containers out of the `isProbeFilePart` check in
+  // `extractEmbeddedHtmlFromTextualBodies`, as `isAttachmentPart` does, fails
+  // this test.
+  it('does not walk into a named container', async () => {
+    const rawSource = [
+      'Content-Type: multipart/alternative; boundary="memo-boundary-123"',
+      'MIME-Version: 1.0',
+      '',
+      '--memo-boundary-123',
+      'Content-Type: text/html; charset="utf-8"',
+      '',
+      '<html><body><h1>HTML_TOKEN_INSIDE_A_FILE</h1></body></html>',
+      '',
+      '--memo-boundary-123--',
+    ].join('\n')
+    const parts: GmailPart[] = [
+      {
+        partId: '0',
+        mimeType: 'text/plain',
+        headers: [{ name: 'Content-Type', value: 'text/plain; charset=UTF-8' }],
+        body: { data: base64Url(new TextEncoder().encode('Hi.')) },
+      },
+      {
+        partId: '1',
+        mimeType: 'multipart/mixed',
+        filename: 'forwarded.eml',
+        headers: [{ name: 'Content-Type', value: 'multipart/mixed; boundary=b' }],
+        parts: [
+          {
+            partId: '1.0',
+            mimeType: 'text/plain',
+            headers: [{ name: 'Content-Type', value: 'text/plain; charset=UTF-8' }],
+            body: { data: base64Url(new TextEncoder().encode(rawSource)) },
+          },
+        ],
+      },
+    ]
+    const parsed = await parseGmailMessage(
+      message({ partId: '', mimeType: 'multipart/mixed', headers: addressHeaders, parts }),
+      { fetchLargeBody: () => Promise.reject(new Error('no fetch expected')) },
+    )
+    expect(parsed?.html).toBeNull()
   })
 
   // The main walk takes part one; the probe, which walked and fetched every

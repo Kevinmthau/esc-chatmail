@@ -2283,7 +2283,7 @@
       "id": "q_combining_sequence_not_normalized",
       "notes": "Decoding must not normalize Unicode: a decomposed e + U+0301 stays decomposed. Both replays compare code for code (iOS by Unicode scalars, because Swift's String == is canonical equivalence).",
       "input": "=?utf-8?Q?Jose=CC=81?=",
-      "expected": "José"
+      "expected": "Jose\u0301"
     },
     {
       "id": "same_charset_words_whitespace_dropped",

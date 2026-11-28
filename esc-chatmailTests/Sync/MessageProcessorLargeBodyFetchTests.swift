@@ -700,6 +700,51 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
         XCTAssertEqual(fetched.count, 1, "Only the body part is fetched")
     }
 
+    /// A container with a filename is a file (a forwarded message, say), so the probe neither
+    /// reads it nor walks into it, as web's probe does not: the raw source inside it is not the
+    /// message's body.
+    ///
+    /// Revert-check: dropping the `isAttachmentContentPart` guard at the top of
+    /// `MessageProcessor.extractEmbeddedHTMLFromTextualBodies` fails this test.
+    func testSalvageProbe_doesNotWalkIntoANamedContainer() async throws {
+        let rawSource = makeRawSourceWithEmbeddedHTML(token: "HTML_TOKEN_INSIDE_A_FILE")
+        let body = MessagePart(
+            partId: "0",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: 4, data: Data("Hi.".utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let insideTheFile = MessagePart(
+            partId: "1.0",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: rawSource.utf8.count, data: Data(rawSource.utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let namedContainer = MessagePart(
+            partId: "1",
+            mimeType: "multipart/mixed",
+            filename: "forwarded.eml",
+            headers: [MessageHeader(name: "Content-Type", value: "multipart/mixed; boundary=b")],
+            body: nil,
+            parts: [insideTheFile]
+        )
+        let message = ManyUnnamedTextPartsMessage.make(
+            id: "m-named-container",
+            partCount: 0,
+            trailingParts: [body, namedContainer]
+        )
+
+        let processed = try await MessageProcessor(fetchAttachmentData: { _, _ in Data() })
+            .processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(processed?.plainTextBody, "Hi.")
+        XCTAssertNil(processed?.htmlBody)
+    }
+
     func testAttachmentFetchMemoCancelledHitThrowsWithoutFetching() async throws {
         let memo = MessageProcessor.AttachmentFetchMemo(maxSuccessBytes: 4)
         let script = FetchScript([.success(Data([1, 2, 3, 4]))])
