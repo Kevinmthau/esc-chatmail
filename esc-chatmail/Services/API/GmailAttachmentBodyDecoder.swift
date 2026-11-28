@@ -27,18 +27,24 @@ enum GmailAttachmentBodyDecoder {
         case invalidBase64
         /// The response ends before its object does.
         case truncated
-        /// The bytes decoded are not as many as the response's own `size` says.
-        case sizeMismatch
     }
 
     /// Decodes the `data` field of the JSON file at `source` into a new file at `destination`
     /// and returns the number of bytes written. Checks `isCancelled` before each chunk.
+    ///
+    /// Where the response states a `size` that is not the number of bytes decoded, the bytes are
+    /// kept and the difference is handed to `reportSizeMismatch` (stated, decoded), which logs
+    /// it. It is never an error: a refusal would be `invalidData`, which no retry or later
+    /// showing can mend, and no real `attachments.get` response has been compared with its
+    /// `size`, so a `size` Gmail counts some other way would make that attachment impossible to
+    /// download. A body cut short is already refused as `truncated`, by the object's own end.
     @discardableResult
     static func decodeDataField(
         ofJSONFileAt source: URL,
         into destination: URL,
         chunkSize: Int = 64 * 1024,
-        isCancelled: () -> Bool = { Task.isCancelled }
+        isCancelled: () -> Bool = { Task.isCancelled },
+        reportSizeMismatch: (_ stated: Int64, _ decoded: Int64) -> Void = GmailAttachmentBodyDecoder.logSizeMismatch
     ) throws -> Int64 {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
@@ -67,9 +73,19 @@ enum GmailAttachmentBodyDecoder {
             written += Int64(scanner.output.count)
         }
         if let statedSize = scanner.statedSize, statedSize != written {
-            throw DecodeError.sizeMismatch
+            reportSizeMismatch(statedSize, written)
         }
         return written
+    }
+
+    /// The default report of a `size` that differs from the bytes decoded: counts only, no
+    /// identifier, at warning level, so a disagreement Gmail's responses really have shows in a
+    /// diagnostics log without refusing anything.
+    static func logSizeMismatch(stated: Int64, decoded: Int64) {
+        Log.warning(
+            "Attachment response states \(stated) bytes but its data decoded to \(decoded); kept the decoded bytes",
+            category: .attachment
+        )
     }
 
     /// The JSON object's tokens, with the `data` string decoded as it is read.

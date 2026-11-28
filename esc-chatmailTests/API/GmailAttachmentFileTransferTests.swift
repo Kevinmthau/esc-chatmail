@@ -207,13 +207,43 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
         XCTAssertEqual(try decode(#"{"a\"data": "QQ", "data": "QUJD"}"#, chunkSize: 3), Data("ABC".utf8))
     }
 
-    // Revert-check: the `statedSize` comparison in `GmailAttachmentBodyDecoder.decodeDataField`.
-    // Without it a response whose bytes are not as many as its own `size` is taken as the file.
-    func testDecoder_bytesThatAreNotAsManyAsTheStatedSize_areRefused() {
-        XCTAssertThrowsError(try decode(#"{"size": 5, "data": "QUJD"}"#, chunkSize: 4)) { error in
-            XCTAssertEqual(error as? GmailAttachmentBodyDecoder.DecodeError, .sizeMismatch)
+    // Revert-check: the `reportSizeMismatch` call in `GmailAttachmentBodyDecoder.decodeDataField`.
+    // Without it a `size` that disagrees with the data goes unseen in the logs. Throwing there
+    // instead (the first version of this check) fails it too: the bytes would be refused as
+    // `invalidData`, and an attachment whose `size` Gmail counts another way could never
+    // download, though no real response has been compared with its `size`.
+    func testDecoder_bytesThatAreNotAsManyAsTheStatedSize_areKept_andReported() throws {
+        var reports: [[Int64]] = []
+
+        let decoded = try decode(#"{"size": 5, "data": "QUJD"}"#, chunkSize: 4) { stated, written in
+            reports.append([stated, written])
         }
-        XCTAssertEqual(try? decode(#"{"size" : 3 , "data": "QUJD"}"#, chunkSize: 2), Data("ABC".utf8))
+
+        XCTAssertEqual(decoded, Data("ABC".utf8))
+        XCTAssertEqual(reports, [[5, 3]])
+        reports.removeAll()
+        XCTAssertEqual(
+            try decode(#"{"size" : 3 , "data": "QUJD"}"#, chunkSize: 2) { stated, written in
+                reports.append([stated, written])
+            },
+            Data("ABC".utf8)
+        )
+        XCTAssertEqual(reports, [], "A size that agrees is no report")
+    }
+
+    // Revert-check: as above, a throw in place of `reportSizeMismatch`. Through the real client
+    // a refused body would be `invalidData` with nothing kept.
+    func testDownloadAttachmentFile_aStatedSizeThatDisagrees_stillDownloadsTheBytes() async throws {
+        let bytes = Data("the attachment".utf8)
+        StubURLProtocol.script = [
+            .data(200, Data(#"{"size": \#(bytes.count + 7), "data": "\#(bytes.base64UrlEncodedString())"}"#.utf8))
+        ]
+        let client = makeClient()
+
+        let file = try await client.downloadAttachmentFile(messageId: "m", attachmentId: "a", into: directory)
+
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
 
     // Revert-check: the `.truncated` case in `GmailAPIClient.downloadAttachmentFile`'s decode.
@@ -273,6 +303,12 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
 
+    // iOS only: this runs the real orphan sweep with an empty set of stored references, over
+    // the test host's own `Attachments` and `Previews`. On a Mac test host those are the
+    // installed MushMail's real container (`~/Library/Containers/com.esc.inboxchat`), where it
+    // would remove every file older than the grace period. The suite is not in `Mac.xctestplan`
+    // today; this keeps the test out of it if the suite is added.
+    #if os(iOS)
     // The kill case: a transfer's file left by an earlier process (`incoming_…` in
     // `Attachments`, where the stream writes it) is removed by the next orphan sweep once its
     // grace period has passed, as every account file is; a sign-out takes `Attachments` out of
@@ -301,35 +337,57 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
     }
+    #endif
 
+    // Revert-check: the `defer` that removes the response file in
+    // `GmailAPIClient.downloadAttachmentFile`. The drain cancels the transfer once 64 KB of its
+    // body are on disk in `incoming_….json`, so without that `defer` the partial response is
+    // left in `Attachments` after the sign-out's drain. (Cancelled before the response arrived,
+    // as this test first was, no file had been made and the `defer` was never needed.)
     @MainActor
     func testCancelAndAwaitAllDownloads_whileATransferRuns_leavesNoStagedFile() async throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()
         AttachmentPaths.setupDirectories()
         let attachments = try XCTUnwrap(AttachmentPaths.fullURL(for: AttachmentPaths.attachmentsFolder))
-        let stagedBefore = try Set(FileManager.default.contentsOfDirectory(atPath: attachments.path).filter { $0.hasPrefix("incoming_") })
+        let stagedBefore = try stagedFiles(in: attachments)
         let messageID = "transfer-cancel-\(UUID().uuidString)"
+        let attachmentID = "transfer-cancel-attachment"
         let message = MessageBuilder().withId(messageID).withAttachments().build(in: context)
         let attachment = AttachmentBuilder()
-            .withId("transfer-cancel-attachment")
+            .withId(attachmentID)
             .withFilename("large.pdf")
             .withMimeType("application/pdf")
-            .withByteSize(4_096)
+            .withByteSize(80_000)
             .queued()
             .forMessage(message)
             .build(in: context)
         try context.save()
-        let started = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        let body = Self.response(for: Data("bytes".utf8))
-        StubURLProtocol.responder = { _ in
-            started.signal()
-            _ = release.wait(timeout: .now() + 5)
-            return .data(200, body)
-        }
+
+        // The headers and the first 70,000 bytes of the response, then nothing more: the load
+        // stays open, as a slow link's does, until the drain cancels it.
+        let body = Self.response(for: Data((0..<80_000).map { UInt8($0 % 251) }))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StreamingStubURLProtocol.self]
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            retryStrategy: NetworkRetryStrategy(maxRetries: 3, initialDelay: 0.01, maxDelay: 0.02),
+            session: URLSession(configuration: configuration)
+        )
+        let url = try client.buildURL(
+            endpoint: APIEndpoints.attachment(messageId: messageID, attachmentId: attachmentID)
+        )
+        StreamingStubURLProtocol.setScript(
+            .init(
+                headers: ["Content-Type": "application/json; charset=UTF-8"],
+                chunks: [body.prefix(70_000)],
+                finishes: false
+            ),
+            for: url
+        )
+        defer { StreamingStubURLProtocol.removeScripts(for: [url]) }
         let downloader = AttachmentDownloader(
-            apiClient: makeClient(),
+            apiClient: client,
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
             availableStorageBytes: { nil }
         )
@@ -338,19 +396,22 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
         let download = Task {
             await downloader.downloadAttachment(attachmentObjectID: attachment.objectID, messageId: messageID, in: backgroundContext)
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global().async {
-                _ = started.wait(timeout: .now() + 5)
-                continuation.resume()
+        let midStream = await waitUntil(timeout: 10) {
+            let staged = (try? self.stagedFiles(in: attachments).subtracting(stagedBefore)) ?? []
+            return staged.contains { name in
+                let path = attachments.appendingPathComponent(name).path
+                let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+                return size >= 64 * 1024
             }
         }
+        XCTAssertTrue(midStream, "The response's first 64 KB are on disk before the drain")
+
         await downloader.cancelAndAwaitAllDownloads()
-        release.signal()
         await download.value
         XCTAssertTrue(downloader.reopenAdmission())
 
-        let stagedAfter = try Set(FileManager.default.contentsOfDirectory(atPath: attachments.path).filter { $0.hasPrefix("incoming_") })
-        XCTAssertEqual(stagedAfter, stagedBefore)
+        XCTAssertTrue(StreamingStubURLProtocol.didStopLoading(url), "The drain stopped the transfer")
+        XCTAssertEqual(try stagedFiles(in: attachments), stagedBefore)
     }
 
     // MARK: - The downloader
@@ -440,7 +501,29 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func decode(_ json: String, chunkSize: Int) throws -> Data {
+    private func stagedFiles(in directory: URL) throws -> Set<String> {
+        try Set(FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("incoming_") })
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: TimeInterval,
+        pollIntervalNanoseconds: UInt64 = 10_000_000,
+        condition: () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        return condition()
+    }
+
+    private func decode(
+        _ json: String,
+        chunkSize: Int,
+        reportSizeMismatch: (Int64, Int64) -> Void = GmailAttachmentBodyDecoder.logSizeMismatch
+    ) throws -> Data {
         let source = directory.appendingPathComponent("response-\(UUID().uuidString).json")
         let destination = directory.appendingPathComponent("decoded-\(UUID().uuidString)")
         defer {
@@ -452,7 +535,8 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
             ofJSONFileAt: source,
             into: destination,
             chunkSize: chunkSize,
-            isCancelled: { false }
+            isCancelled: { false },
+            reportSizeMismatch: reportSizeMismatch
         )
         return try Data(contentsOf: destination)
     }
