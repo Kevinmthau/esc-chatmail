@@ -96,6 +96,8 @@
         "MailboxCommandsMenuTests",
         "MailboxCommandsSourceTests",
         "MailboxMenuPolicyTests",
+        "MessageBubbleEquatableSourceTests",
+        "MessageBubbleInputsTests",
         "MessageBubbleRowPolicyTests",
         "MessageBubbleStyleTests",
         "MessageRowAccessibilityPolicyTests",
