@@ -383,7 +383,6 @@ struct ChatMessagesView: View {
                     MessageBubble(
                         message: message,
                         messageBubbleLoader: session.messageBubbleLoader,
-                        htmlContentHandler: chatDependencies.content.htmlContentHandler,
                         fullEmailOpener: chatDependencies.fullEmailOpener,
                         originalEmailSourceWarmer: chatDependencies.content.originalEmailSourceWarmer,
                         isEffectivelyOneToOneConversation: isEffectivelyOneToOneConversation,

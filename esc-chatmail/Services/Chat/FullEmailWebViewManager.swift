@@ -90,8 +90,6 @@ enum FullInteractiveEmailWebView {
         case blockedDestination
     }
 
-    private static let unsupportedNavigationSchemes = ["javascript", "vbscript", "file"]
-
     /// Pure navigation decision for the full-interactive WebView, shared by the live `Coordinator`
     /// (which performs the side effects — opening external URLs, logging blocked links) and the
     /// off-screen `WarmNavigationDelegate` (which has no side effects — it permits the `.allow` cases
@@ -178,8 +176,7 @@ enum FullInteractiveEmailWebView {
     }
 
     private static func isUnsupportedNavigationURL(_ url: URL) -> Bool {
-        let scheme = url.scheme?.lowercased() ?? ""
-        return unsupportedNavigationSchemes.contains(scheme)
+        EmailNavigationSchemeScreen.refuses(url)
     }
 
     private static func externalLinkResolution(for url: URL) -> ExternalLinkResolution {
@@ -315,6 +312,10 @@ struct FullEmailOpenPayload: Equatable, Sendable {
     /// once here, never again per key.
     let htmlFingerprint: String
     let referencedInlineContentIDs: Set<String>
+    /// The message file's signature the warm saw before reading the body
+    /// (`WarmedOriginalEmailHTML.messageFileSignature`); nil for any other source or a payload
+    /// built from an artifact.
+    let messageFileSignature: String?
 
     init(
         messageId: String,
@@ -326,7 +327,8 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         hasHTMLSource: Bool,
         checkoutAvailability: CheckoutAvailability,
         htmlFingerprint: String? = nil,
-        referencedInlineContentIDs: Set<String>? = nil
+        referencedInlineContentIDs: Set<String>? = nil,
+        messageFileSignature: String? = nil
     ) {
         self.messageId = messageId
         self.sourceSignature = sourceSignature
@@ -339,6 +341,7 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         self.htmlFingerprint = htmlFingerprint ?? ReaderContentFingerprint.make(html)
         self.referencedInlineContentIDs = referencedInlineContentIDs
             ?? InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
+        self.messageFileSignature = messageFileSignature
     }
 
     var originalEmailSource: OriginalEmailSource {
@@ -364,18 +367,20 @@ struct FullEmailOpenPayload: Equatable, Sendable {
             hasHTMLSource: hasHTMLSource,
             checkoutAvailability: checkoutAvailability,
             htmlFingerprint: htmlFingerprint,
-            referencedInlineContentIDs: referencedInlineContentIDs
+            referencedInlineContentIDs: referencedInlineContentIDs,
+            messageFileSignature: messageFileSignature
         )
     }
 
     /// `htmlFingerprint` and `referencedInlineContentIDs` are the artifact body's, when the caller
     /// already has them (a prepared payload for the same content); without them they are worked
-    /// out here.
+    /// out here. `messageFileSignature` is the prepared payload's for the same content, or nil.
     init(
         artifact: EmailReaderArtifact,
         checkoutAvailability: CheckoutAvailability,
         htmlFingerprint: String? = nil,
-        referencedInlineContentIDs: Set<String>? = nil
+        referencedInlineContentIDs: Set<String>? = nil,
+        messageFileSignature: String? = nil
     ) {
         self.messageId = artifact.messageID
         self.sourceSignature = artifact.sourceSignature
@@ -393,6 +398,7 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         self.htmlFingerprint = htmlFingerprint ?? ReaderContentFingerprint.make(html)
         self.referencedInlineContentIDs = referencedInlineContentIDs
             ?? InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
+        self.messageFileSignature = messageFileSignature
     }
 
     func artifact(
@@ -1446,10 +1452,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             return nil
         }
 
-        let currentSourceSignature = loader.currentHTMLSourceSignature(
-            messageId: request.messageId,
-            bodyStorageURI: request.bodyStorageURI
-        )
+        let currentSourceSignature = currentSourceSignature(for: preparedEntry.payload, request: request)
 
         switch FullEmailOpenPayloadReuseValidator.decision(
             entryRequest: preparedEntry.request,
@@ -1498,6 +1501,27 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             invalidate(messageId: request.messageId)
             return nil
         }
+    }
+
+    /// The body's source signature now, for the prepared payload's reuse check. Reading it reads
+    /// and hashes the whole body on the main actor (`currentHTMLSourceSignature`), so where the warm
+    /// read the message file and that file's signature (a stat) is still the one the warm saw, the
+    /// payload's own source signature is the answer (architecture review 2026-11,
+    /// `web-content-rendering#4`). Any other signature, or none, means today's content check, and
+    /// never reuse on its own: the content check decides.
+    private func currentSourceSignature(
+        for payload: FullEmailOpenPayload,
+        request: OriginalEmailWarmRequest
+    ) -> String? {
+        if let warmedFileSignature = payload.messageFileSignature,
+           payload.sourceLocation == .messageFile,
+           loader.currentMessageFileSignature(messageId: request.messageId) == warmedFileSignature {
+            return payload.sourceSignature
+        }
+        return loader.currentHTMLSourceSignature(
+            messageId: request.messageId,
+            bodyStorageURI: request.bodyStorageURI
+        )
     }
 
     /// Returns a fully-painted pre-rendered WebView for the reader to display instantly, or `nil` if
@@ -1754,19 +1778,27 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// (architecture review 2026-11, `web-content-rendering#4`). Only the `cid:` availability is
     /// read here, from the view context's attachments, as before.
     /// A prepaint's payload for `artifact`. Where the prepared payload is for the same content
-    /// (same source signature and the same HTML, which for an artifact the prepared payload made
-    /// is the same string, compared at once), it takes that payload's fingerprint and `cid:` set,
-    /// which the warm worked out off the main actor; otherwise they are worked out here, once.
+    /// (same source signature and the same HTML bytes, `ReaderContentFingerprint.hasSameUTF8`: for
+    /// an artifact the prepared payload made, the same storage, compared at once), it takes that
+    /// payload's fingerprint and `cid:` set,
+    /// which the warm worked out off the main actor, and for a body read from the message file the
+    /// file signature the warm took before its read: the payload the prepaint stores replaces the
+    /// prepared one, and without it every re-open of the email ran the full content check again.
+    /// Otherwise they are worked out here, once, and the payload carries no file signature.
     private func prepaintPayload(for artifact: EmailReaderArtifact, html: String) -> FullEmailOpenPayload {
         if let prepared = preparedPayloads.entry(for: artifact.messageID)?.payload,
            prepared.presentation == .html,
            prepared.sourceSignature == artifact.sourceSignature,
-           prepared.html == html {
+           ReaderContentFingerprint.hasSameUTF8(prepared.html, html) {
             return FullEmailOpenPayload(
                 artifact: artifact,
                 checkoutAvailability: .warming,
                 htmlFingerprint: prepared.htmlFingerprint,
-                referencedInlineContentIDs: prepared.referencedInlineContentIDs
+                referencedInlineContentIDs: prepared.referencedInlineContentIDs,
+                messageFileSignature: prepared.sourceLocation == .messageFile
+                    && artifact.sourceLocation == .messageFile
+                    ? prepared.messageFileSignature
+                    : nil
             )
         }
         return FullEmailOpenPayload(artifact: artifact, checkoutAvailability: .warming)
@@ -1807,7 +1839,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             hasHTMLSource: warmed.hasHTMLSource,
             checkoutAvailability: checkoutAvailability,
             htmlFingerprint: warmed.htmlFingerprint,
-            referencedInlineContentIDs: warmed.referencedInlineContentIDs
+            referencedInlineContentIDs: warmed.referencedInlineContentIDs,
+            messageFileSignature: warmed.messageFileSignature
         )
     }
 
