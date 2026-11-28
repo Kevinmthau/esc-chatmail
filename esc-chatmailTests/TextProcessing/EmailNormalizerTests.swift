@@ -699,6 +699,31 @@ final class EmailNormalizerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Brackets")
     }
 
+    /// Building the folded name and the spacing pass's result with
+    /// `String.UnicodeScalarView.append(contentsOf:)` cost the whole string so far on each call
+    /// (review round 3, P2-2: `"a＠"` repeated 200,000 times took 1.37 s with -O, 5.2 s in Debug).
+    /// One input each, sized so the old code fails its bound in Debug several times over
+    /// (measured on the iOS 27.0 simulator: 6.8 s and 4.1 s, against 0.43 s and 0.20 s now).
+    ///
+    /// Revert-check: appending `" @ ".unicodeScalars` to a `String.UnicodeScalarView` for each ＠
+    /// in `EmailNormalizer.addressShapeFolded` fails this test ("Full-width at signs").
+    func testIsEmailAddressShapedDisplayName_manyFullWidthAtSigns_isLinear() {
+        let name = String(repeating: "a\u{FF20}", count: 250_000)
+        let start = Date()
+        _ = EmailNormalizer.isEmailAddressShapedDisplayName(name)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "Full-width at signs")
+    }
+
+    /// Revert-check: appending each kept run with `kept.append(contentsOf:)` to a
+    /// `String.UnicodeScalarView` in `EmailNormalizer.foldedTextWithoutSpacesAroundAt` fails this
+    /// test.
+    func testIsEmailAddressShapedDisplayName_manyShortRunsOfSpaces_isLinear() {
+        let name = "@" + String(repeating: "a ", count: 256_000)
+        let start = Date()
+        _ = EmailNormalizer.isEmailAddressShapedDisplayName(name, forEmail: "a@b.com")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Short runs of spaces")
+    }
+
     /// A display name is stored and shown as it is written: the bidi embeddings, overrides and
     /// isolates are stripped when it is sanitized, so `security\u{202E}moc.esahc@\u{202C}`, drawn
     /// as `security@chase.com`, is stored as `securitymoc.esahc@` (review P1-2).

@@ -715,6 +715,19 @@ export function stripBidiControls(name: string): string {
 }
 
 /**
+ * A stored name or title as it is drawn: without the bidi controls
+ * `stripBidiControls` removes. `sanitizeDisplayName` strips them before a name
+ * is stored, but a name or title stored before it can still hold them, and
+ * `security\u202Emoc.esahc@\u202C` stored then is drawn as
+ * `security@chase.com`. Every view that draws a stored name or title reads it
+ * through this, as iOS's `PersonDisplayNameResolver` strips them when it
+ * resolves a name. The direction marks stay.
+ */
+export function displayedName(stored: string): string {
+  return stripBidiControls(stored)
+}
+
+/**
  * Converts an email local part to a formatted display name,
  * e.g. "firstname.lastname" -> "Firstname Lastname".
  */
@@ -888,7 +901,7 @@ export function isEmailAddressShapedDisplayName(displayName: string, email?: str
  * is drawn.
  */
 export function shownDisplayName(name: string | null | undefined, email: string): string | null {
-  const trimmed = name?.trim() ?? ''
+  const trimmed = displayedName(name ?? '').trim()
   if (trimmed === '' || isHideMyEmailDisplayName(trimmed)) return null
   if (isEmailAddressShapedDisplayName(trimmed, email)) return null
   return trimmed

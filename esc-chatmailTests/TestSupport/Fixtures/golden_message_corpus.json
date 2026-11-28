@@ -2645,6 +2645,27 @@
       "displayName": "ops＠intranet",
       "email": "ops@intranet",
       "expected": true
+    },
+    {
+      "id": "unspaced_domain_of_negative_squared_letters",
+      "notes": "Unspaced, any domain counts, symbols included: the negative squared letters (U+1F170 on) are symbols NFKC leaves as they are, and trimmed as the spaced rule trims its domain they left it empty and showed the address as a name.",
+      "displayName": "security@🅲🅷🅰🆂🅴.🅲🅾🅼",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "unspaced_domain_of_negative_circled_letters",
+      "notes": "As above with the negative circled letters (U+1F150 on).",
+      "displayName": "security@🅒🅗🅐🅢🅔.🅒🅞🅜",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "unspaced_emoji_domain",
+      "notes": "An emoji domain written with no space is still an address's spelling, and is hidden.",
+      "displayName": "ceo@🏢",
+      "email": null,
+      "expected": true
     }
   ],
   "sanitizedDisplayNameCases": [

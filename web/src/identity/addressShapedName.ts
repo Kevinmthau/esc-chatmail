@@ -88,7 +88,11 @@ export function foldedTextWithoutSpacesAroundAt(folded: string): string {
     const touchesAt =
       (index > 0 && scalars[index - 1] === '@') ||
       (runEnd < scalars.length && scalars[runEnd] === '@')
-    if (!touchesAt) kept.push(...scalars.slice(index, runEnd))
+    // Pushed one by one: spread, a long run passed V8's argument limit and threw
+    // a RangeError (125,000 spaces in Node 24), at ingest and in render.
+    if (!touchesAt) {
+      for (let at = index; at < runEnd; at += 1) kept.push(scalarAt(scalars, at))
+    }
     index = runEnd
   }
   return kept.join('')
@@ -121,12 +125,15 @@ function hasAddressShape(index: number, scalars: readonly string[]): boolean {
     while (domainEnd < scalars.length && isAddressRunScalar(scalarAt(scalars, domainEnd))) {
       domainEnd += 1
     }
-    // Punctuation and symbols stuck to the domain are not part of it.
-    while (domainStart < domainEnd && isPunctuationOrSymbol(scalarAt(scalars, domainStart))) {
-      domainStart += 1
-    }
-    while (domainEnd > domainStart && isPunctuationOrSymbol(scalarAt(scalars, domainEnd - 1))) {
-      domainEnd -= 1
+    // With a spaced @, punctuation and symbols stuck to the domain are not part
+    // of it. Unspaced, any domain counts, symbols included (`ceo@🏢`).
+    if (spaced) {
+      while (domainStart < domainEnd && isPunctuationOrSymbol(scalarAt(scalars, domainStart))) {
+        domainStart += 1
+      }
+      while (domainEnd > domainStart && isPunctuationOrSymbol(scalarAt(scalars, domainEnd - 1))) {
+        domainEnd -= 1
+      }
     }
   }
 

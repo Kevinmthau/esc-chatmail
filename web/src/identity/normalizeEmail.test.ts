@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import corpusJson from '@fixtures/golden_message_corpus.json'
 import {
+  displayedName,
   extractAllEmails,
   extractDisplayName,
   extractEmail,
@@ -11,6 +12,7 @@ import {
   isHideMyEmailDisplayName,
   normalizeEmail,
   sanitizeDisplayName,
+  shownDisplayName,
   stripWrappingQuotes,
 } from './normalizeEmail'
 
@@ -870,6 +872,17 @@ describe('isEmailAddressShapedDisplayName', () => {
     expect(performance.now() - start).toBeLessThan(1_000)
   })
 
+  // Review round 3 P2-1: a run of spaces that touches no @ was kept by
+  // spreading it into `push`, and 125,000 spaces passed V8's argument limit: a
+  // RangeError at ingest and in render, where Swift answers false.
+  // Revert-check: putting back `kept.push(...scalars.slice(index, runEnd))` in
+  // `foldedTextWithoutSpacesAroundAt` fails this test.
+  it('takes a long run of spaces that touches no @', () => {
+    const name = '@x' + ' '.repeat(200_000) + 'y'
+    expect(isEmailAddressShapedDisplayName(name, 'a@b.com')).toBe(false)
+    expect(isEmailAddressShapedDisplayName(name)).toBe(false)
+  })
+
   // Revert-check: dropping the `normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)`
   // term in `isEmailAddressShapedDisplayName` fails this test.
   it("recognizes the participant's own dotless address written with spaces", () => {
@@ -953,6 +966,20 @@ describe('sanitizeDisplayName: bidi controls', () => {
     expect(sanitizeDisplayName('\u200f\u05e9\u05dc\u05d5\u05dd')).toBe(
       '\u200f\u05e9\u05dc\u05d5\u05dd',
     )
+  })
+})
+
+// A name or title stored before `sanitizeDisplayName` stripped bidi controls
+// can still hold them, so the views draw stored names through
+// `displayedName`, and a derived title takes `shownDisplayName`'s, as iOS's
+// resolver strips them (review round 3 P3-4).
+// Revert-check: returning `stored` unchanged from `displayedName` fails this
+// test.
+describe('displayedName and shownDisplayName: stored bidi controls', () => {
+  it('draws a stored name without them and keeps direction marks', () => {
+    expect(displayedName('security\u202emoc.esahc@\u202c')).toBe('securitymoc.esahc@')
+    expect(displayedName('\u200f\u05e9\u05dc\u05d5\u05dd')).toBe('\u200f\u05e9\u05dc\u05d5\u05dd')
+    expect(shownDisplayName('Ann \u2067Lee\u2069', 'ann@example.com')).toBe('Ann Lee')
   })
 })
 

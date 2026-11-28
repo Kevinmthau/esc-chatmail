@@ -8,7 +8,7 @@ import type { ReactNode } from 'react'
 import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
+import { displayedName, isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
 import { useAccountLiveQuery } from '@/live/hooks'
 import { EmailFrame } from './EmailFrame'
 import { useEmailHtml } from './useEmailHtml'
@@ -37,6 +37,7 @@ export function ReaderDialog({ messageId }: ReaderDialogProps) {
 
 function ReaderContent({ messageId, onClose }: { messageId: string; onClose: () => void }) {
   const message = useAccountLiveQuery((db) => db.messages.get(messageId), [messageId])
+  const senderName = message === undefined ? '' : displayedName(message.senderName)
   const email = useEmailHtml(messageId, 'full')
 
   return (
@@ -51,9 +52,9 @@ function ReaderContent({ messageId, onClose }: { messageId: string; onClose: () 
                 {message.subject.trim().length > 0 ? message.subject : '(no subject)'}
               </h2>
               <p className="text-fg-muted truncate text-sm">
-                {message.senderName.trim().length > 0 &&
-                !isEmailAddressShapedDisplayName(message.senderName, message.senderEmail)
-                  ? `${message.senderName} <${message.senderEmail}>`
+                {senderName.trim().length > 0 &&
+                !isEmailAddressShapedDisplayName(senderName, message.senderEmail)
+                  ? `${senderName} <${message.senderEmail}>`
                   : message.senderEmail}
               </p>
               <p className="text-fg-muted text-xs">

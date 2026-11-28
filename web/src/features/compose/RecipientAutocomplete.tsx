@@ -1,7 +1,7 @@
 import { Avatar } from '@/components/ui/Avatar'
 import { cn } from '@/lib/cn'
 import type { PersonRow } from '@/db/types'
-import { isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
+import { displayedName, isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
 import { autocompleteOptionId } from './recipients'
 
 /**
@@ -9,10 +9,9 @@ import { autocompleteOptionId } from './recipients'
  * which a row stored before ingestion refused those names can still hold.
  */
 function shownName(person: PersonRow): string | null {
-  if (person.displayName === '') return null
-  return isEmailAddressShapedDisplayName(person.displayName, person.email)
-    ? null
-    : person.displayName
+  const name = displayedName(person.displayName)
+  if (name === '') return null
+  return isEmailAddressShapedDisplayName(name, person.email) ? null : name
 }
 
 /**

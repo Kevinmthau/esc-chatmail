@@ -357,6 +357,24 @@ describe('MessageBubble chrome', () => {
     expect(screen.queryByText('security\uff20chase.com')).toBeNull()
   })
 
+  // A name stored before bidi controls were stripped: drawn with them,
+  // `security\u202Emoc.esahc@\u202C` reads as `security@chase.com` (review P3-4).
+  // Revert-check: drawing `message.senderName` in place of `displayedName(...)`
+  // in `MessageBubble` fails this test.
+  it('draws a stored sender name without its bidi controls', () => {
+    renderBubble(
+      msgRow({
+        id: 'm1',
+        conversationId: 'c1',
+        chatPreviewText: 'Hi',
+        senderName: 'security\u202Emoc.esahc@\u202C',
+        senderEmail: 'attacker@evil.example',
+      }),
+      { isOneToOne: false, decoration: { showSenderName: true } },
+    )
+    expect(screen.getByText('securitymoc.esahc@')).toBeTruthy()
+  })
+
   it('shows the unread dot for unread incoming messages', () => {
     const { container } = renderBubble(
       msgRow({ id: 'm1', conversationId: 'c1', isUnread: 1, chatPreviewText: 'New' }),

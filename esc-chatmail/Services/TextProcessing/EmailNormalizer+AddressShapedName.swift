@@ -53,20 +53,21 @@ extension EmailNormalizer {
     /// `value` folded for the address-shape test: ＠ and ﹫ spaced into @, then NFKC, less
     /// format characters (`Cf`).
     static func addressShapeFolded(_ value: String) -> String {
-        var spacedAtSigns = String.UnicodeScalarView()
+        // Collected as an array and made into a string once: `UnicodeScalarView.append(contentsOf:)`
+        // costs the whole string so far on each call, which made `"a＠"` repeated 200,000 times
+        // take 1.37 s (review P2-2).
+        var spacedAtSigns: [Unicode.Scalar] = []
+        spacedAtSigns.reserveCapacity(value.unicodeScalars.count)
         for scalar in value.unicodeScalars {
             if compatibilityAtSigns.contains(scalar) {
-                spacedAtSigns.append(contentsOf: " @ ".unicodeScalars)
+                spacedAtSigns.append(contentsOf: [" ", "@", " "])
             } else {
                 spacedAtSigns.append(scalar)
             }
         }
-        var folded = String.UnicodeScalarView()
-        for scalar in String(spacedAtSigns).precomposedStringWithCompatibilityMapping.unicodeScalars
-        where scalar.properties.generalCategory != .format {
-            folded.append(scalar)
-        }
-        return String(folded)
+        let folded = string(from: spacedAtSigns).precomposedStringWithCompatibilityMapping.unicodeScalars
+            .filter { $0.properties.generalCategory != .format }
+        return string(from: folded)
     }
 
     /// Whether folded text holds an `@` with a local part before it and a domain after it, by the
@@ -84,7 +85,8 @@ extension EmailNormalizer {
     /// One pass over the runs: asked of every whitespace scalar, it read each run again per space.
     static func foldedTextWithoutSpacesAroundAt(_ folded: String) -> String {
         let scalars = Array(folded.unicodeScalars)
-        var kept = String.UnicodeScalarView()
+        var kept: [Unicode.Scalar] = []
+        kept.reserveCapacity(scalars.count)
         var index = 0
         while index < scalars.count {
             guard scalars[index].properties.isWhitespace else {
@@ -101,7 +103,15 @@ extension EmailNormalizer {
             }
             index = runEnd
         }
-        return String(kept)
+        return string(from: kept)
+    }
+
+    /// `scalars` as a string, made in one pass.
+    private static func string<Scalars: Sequence>(from scalars: Scalars) -> String
+    where Scalars.Element == Unicode.Scalar {
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars)
+        return String(view)
     }
 
     /// Whether the `@` at `index` has a local part before it and a domain after it.
@@ -127,10 +137,14 @@ extension EmailNormalizer {
             domainEnd = literalEnd
         } else {
             while domainEnd < scalars.count, isAddressRunScalar(scalars[domainEnd]) { domainEnd += 1 }
-            // Punctuation and symbols stuck to the domain are not part of it: a closing quote or
-            // bracket, `✅`, `。`, a sentence's full stop.
-            while domainStart < domainEnd, isPunctuationOrSymbol(scalars[domainStart]) { domainStart += 1 }
-            while domainEnd > domainStart, isPunctuationOrSymbol(scalars[domainEnd - 1]) { domainEnd -= 1 }
+            // With a spaced @, punctuation and symbols stuck to the domain are not part of it: a
+            // closing quote or bracket, `✅`, `。`, a sentence's full stop. Unspaced, any domain
+            // counts, symbols included (`ceo@🏢`, `security@🅲🅷🅰🆂🅴.🅲🅾🅼`): trimmed there, a
+            // domain of symbols was left empty and the address shown as the sender's name.
+            if spaced {
+                while domainStart < domainEnd, isPunctuationOrSymbol(scalars[domainStart]) { domainStart += 1 }
+                while domainEnd > domainStart, isPunctuationOrSymbol(scalars[domainEnd - 1]) { domainEnd -= 1 }
+            }
         }
 
         guard localStart < localEnd, domainStart < domainEnd else { return false }
