@@ -702,26 +702,61 @@ final class EmailNormalizerTests: XCTestCase {
     /// Building the folded name and the spacing pass's result with
     /// `String.UnicodeScalarView.append(contentsOf:)` cost the whole string so far on each call
     /// (review round 3, P2-2: `"a＠"` repeated 200,000 times took 1.37 s with -O, 5.2 s in Debug).
-    /// One input each, sized so the old code fails its bound in Debug several times over
-    /// (measured on the iOS 27.0 simulator: 6.8 s and 4.1 s, against 0.43 s and 0.20 s now).
+    /// Each test times one input at n and at 4n units and asks how much longer the larger took:
+    /// about 4 when the test is linear, about 16 when it is quadratic, and the bound is 8. A ratio
+    /// and not a time, so it holds on a slower or busier machine than this one. n is sized so the
+    /// small run takes well over the clock's noise in Debug (about 70 ms and 50 ms on the iOS 27.0
+    /// simulator on an Apple-silicon Mac).
     ///
     /// Revert-check: appending `" @ ".unicodeScalars` to a `String.UnicodeScalarView` for each ＠
-    /// in `EmailNormalizer.addressShapeFolded` fails this test ("Full-width at signs").
+    /// in `EmailNormalizer.addressShapeFolded` fails this test.
     func testIsEmailAddressShapedDisplayName_manyFullWidthAtSigns_isLinear() {
-        let name = String(repeating: "a\u{FF20}", count: 250_000)
-        let start = Date()
-        _ = EmailNormalizer.isEmailAddressShapedDisplayName(name)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "Full-width at signs")
+        let ratio = Self.growthRatio(n: 50_000) { count in
+            String(repeating: "a\u{FF20}", count: count)
+        } answer: { name in
+            _ = EmailNormalizer.isEmailAddressShapedDisplayName(name)
+        }
+        XCTAssertLessThan(ratio, 8, "4n full-width at signs took \(ratio) times as long as n")
     }
 
     /// Revert-check: appending each kept run with `kept.append(contentsOf:)` to a
     /// `String.UnicodeScalarView` in `EmailNormalizer.foldedTextWithoutSpacesAroundAt` fails this
     /// test.
     func testIsEmailAddressShapedDisplayName_manyShortRunsOfSpaces_isLinear() {
-        let name = "@" + String(repeating: "a ", count: 256_000)
-        let start = Date()
-        _ = EmailNormalizer.isEmailAddressShapedDisplayName(name, forEmail: "a@b.com")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Short runs of spaces")
+        let ratio = Self.growthRatio(n: 80_000) { count in
+            "@" + String(repeating: "a ", count: count)
+        } answer: { name in
+            _ = EmailNormalizer.isEmailAddressShapedDisplayName(name, forEmail: "a@b.com")
+        }
+        XCTAssertLessThan(ratio, 8, "4n short runs of spaces took \(ratio) times as long as n")
+    }
+
+    /// How much longer `answer` takes over `input(4 * n)` than over `input(n)`. Each is the
+    /// fastest of three runs, after one run of the small input to warm up, so a stall on a loaded
+    /// runner is counted at most once and is then outrun.
+    private static func growthRatio(
+        n: Int,
+        input: (Int) -> String,
+        answer: (String) -> Void
+    ) -> Double {
+        let small = input(n)
+        let large = input(4 * n)
+        answer(small)
+        let smallSeconds = fastestSeconds(ofRuns: 3) { answer(small) }
+        let largeSeconds = fastestSeconds(ofRuns: 3) { answer(large) }
+        print("growthRatio n=\(n): \(smallSeconds) s, 4n: \(largeSeconds) s")
+        return largeSeconds / smallSeconds
+    }
+
+    /// The fastest of `runs` timings of `body`, on the monotonic clock.
+    private static func fastestSeconds(ofRuns runs: Int, _ body: () -> Void) -> TimeInterval {
+        var fastest = TimeInterval.infinity
+        for _ in 0..<runs {
+            let start = ProcessInfo.processInfo.systemUptime
+            body()
+            fastest = min(fastest, ProcessInfo.processInfo.systemUptime - start)
+        }
+        return fastest
     }
 
     /// A display name is stored and shown as it is written: the bidi embeddings, overrides and
