@@ -1679,8 +1679,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// (architecture review 2026-11, `web-content-rendering#4`). Only the `cid:` availability is
     /// read here, from the view context's attachments, as before.
     /// A prepaint's payload for `artifact`. Where the prepared payload is for the same content
-    /// (same source signature and the same HTML, which for an artifact the prepared payload made
-    /// is the same string, compared at once), it takes that payload's fingerprint and `cid:` set,
+    /// (same source signature and the same HTML bytes, `ReaderContentFingerprint.hasSameUTF8`: for
+    /// an artifact the prepared payload made, the same storage, compared at once), it takes that
+    /// payload's fingerprint and `cid:` set,
     /// which the warm worked out off the main actor, and for a body read from the message file the
     /// file signature the warm took before its read: the payload the prepaint stores replaces the
     /// prepared one, and without it every re-open of the email ran the full content check again.
@@ -1689,7 +1690,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         if let prepared = preparedPayloads.entry(for: artifact.messageID)?.payload,
            prepared.presentation == .html,
            prepared.sourceSignature == artifact.sourceSignature,
-           prepared.html == html {
+           ReaderContentFingerprint.hasSameUTF8(prepared.html, html) {
             return FullEmailOpenPayload(
                 artifact: artifact,
                 checkoutAvailability: .warming,
