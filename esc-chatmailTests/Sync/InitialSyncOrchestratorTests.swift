@@ -117,7 +117,50 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
         XCTAssertEqual(historyId, "history-500")
     }
 
+    /// A page rollup that cannot read its conversations applies nothing, and
+    /// what the page claimed is tracked again, so the final save rolls it up.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateRollupsForModifiedConversations` in the page completion of
+    /// `InitialSyncOrchestrator.fetchAndProcessMessages`. Without it the final
+    /// save skips the page's conversations.
+    @MainActor
+    func testPageRollupReadFails_theFinalSaveRollsThePagesConversationsUp() async throws {
+        configureOnePageMailbox()
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstRollupFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync { _, _ in }
+
+        XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
+        let conversationIDs = try await fetchConversationObjectIDs()
+        XCTAssertEqual(conversationIDs.count, 2)
+        for conversationID in conversationIDs {
+            XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        }
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "history-500")
+    }
+
     // MARK: - Fixture
+
+    /// The two-page mailbox's first page alone, with no page after it.
+    private func configureOnePageMailbox() {
+        configureTwoPageMailboxFailingOnSecondPage()
+        apiClient.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: [
+                    MessageListItem(id: "m1", threadId: "t1"),
+                    MessageListItem(id: "m2", threadId: "t2")
+                ],
+                nextPageToken: nil,
+                resultSizeEstimate: 2
+            )
+        ]
+        apiClient.listMessagesErrorsByPageToken = [:]
+    }
 
     private func configureTwoPageMailboxFailingOnSecondPage() {
         apiClient.profileResponse = GmailProfile(
@@ -185,7 +228,9 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
     }
 
     @MainActor
-    private func makeOrchestrator() -> InitialSyncOrchestrator {
+    private func makeOrchestrator(
+        makeSyncContext: (() -> NSManagedObjectContext)? = nil
+    ) -> InitialSyncOrchestrator {
         let conversationManager = ConversationManager(
             currentUserEmail: { Self.myEmail }
         )
@@ -206,8 +251,19 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
             ),
             coreDataStack: coreDataStack,
             failureTracker: SyncFailureTracker(defaults: defaults, coreDataStack: coreDataStack),
-            performanceLogger: .shared
+            performanceLogger: .shared,
+            makeSyncContext: makeSyncContext
         )
+    }
+
+    private func fetchConversationObjectIDs() async throws -> [NSManagedObjectID] {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = NSFetchRequest<NSManagedObjectID>(entityName: "Conversation")
+            request.resultType = .managedObjectIDResultType
+            request.includesPendingChanges = false
+            return try context.fetch(request)
+        }
     }
 
     private struct ConversationRow: Sendable {
