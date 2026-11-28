@@ -237,6 +237,74 @@ final class ConversationListViewModelTests: XCTestCase {
         )
     }
 
+    /// A page under a search fails. A search re-checks its rows in memory, so it does not
+    /// page by keyset: its page is a full reload at a raised limit, and the failure is that
+    /// reload's, outside a query change. The search's rows stay on screen, the limit is put
+    /// back, and the next sync's end owes and makes the reload with paging open
+    /// (architecture review 2026-11, conversation-list-ui#6; PR 545's review).
+    // Revert-check: `listStore.markOpen()` in `reloadConversationWindowFromStore`'s failure
+    // branch (answering with `replaceAll(with: [], isComplete: true)` and a publish, the
+    // conversation-list-ui#6 bug, blanks the search's rows and latches the window).
+    // HONEST SCOPE: a scripted fetch error, not real SQLite I/O.
+    func testFailedPagingFetchUnderASearch_keepsTheSearchsRows_andPagesAgainAfterTheNextSync() async throws {
+        let first = makeConversation(name: "Alice", snippet: "project one", date: 400)
+        _ = makeConversation(name: "Bob", snippet: "lunch", date: 300)
+        let second = makeConversation(name: "Carol", snippet: "project two", date: 200)
+        let third = makeConversation(name: "Dave", snippet: "project three", date: 100)
+        try viewContext.save()
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+        failing.failsFetches = false
+        let notificationCenter = NotificationCenter()
+        let viewModel = ConversationListViewModel(
+            dependencies: .forTesting(
+                stack: stack,
+                viewContext: viewContext,
+                notificationCenter: notificationCenter,
+                searchService: ConversationSearchService(debounceInterval: 10_000_000)
+            ),
+            windowProvider: ConversationWindowProvider(
+                configuration: ConversationListWindowConfiguration(
+                    initialLimit: 2,
+                    pageSize: 1,
+                    preloadThreshold: 1,
+                    contactFilterCandidateMultiplier: 5
+                )
+            )
+        )
+        viewModel.onAppear(in: failing)
+        viewModel.searchText = "project"
+        await waitForFilteredConversationIDs([first.objectID, second.objectID], in: viewModel)
+
+        failing.failsFetches = true
+        let failuresBeforeThePage = failing.failedFetches
+        viewModel.loadMoreIfNeeded(currentItem: viewModel.filteredConversationItems[1])
+
+        XCTAssertEqual(failing.failedFetches, failuresBeforeThePage + 1, "Precondition: the page's fetch failed")
+        XCTAssertEqual(
+            filteredConversationIDs(in: viewModel),
+            [first.objectID, second.objectID],
+            "A failed page under a search keeps the search's rows on screen"
+        )
+
+        failing.failsFetches = false
+        let fetchesBeforeTheRetry = failing.succeededFetches
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await waitUntil { failing.succeededFetches > fetchesBeforeTheRetry }
+
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [first.objectID, second.objectID])
+        let last = try XCTUnwrap(viewModel.filteredConversationItems.last, "The search's rows are gone")
+        viewModel.loadMoreIfNeeded(currentItem: last)
+        XCTAssertEqual(
+            filteredConversationIDs(in: viewModel),
+            [first.objectID, second.objectID, third.objectID],
+            "Paging under the search is open again after the owed reload"
+        )
+    }
+
     /// A sibling save moves a row from outside the window to the top, and the list's read
     /// of that save fails. Pages read only past the edge, so nothing would bring the row in
     /// before it changed again; the failed read owes a reload, which the sync's end makes
