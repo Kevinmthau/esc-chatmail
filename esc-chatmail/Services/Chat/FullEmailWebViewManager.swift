@@ -1676,7 +1676,10 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// is replaced. The reader's coordinator asks only for a view whose current content has been
     /// confirmed painted and needs no reload (`FullEmailReaderWebView.Coordinator`). The view gets
     /// the pool's own delegate, so a WebContent termination off screen drops it as for any pooled
-    /// view, and it is torn down, released and scrubbed like one.
+    /// view, and it is torn down, released and scrubbed like one. A view the private-network rule
+    /// list is not on is refused once the list is ready, as the pool would never hand one out
+    /// (`isUsable`), and the entry records whether it is on (`Entry.hasNetworkRules`), as one the
+    /// pool made does.
     func adoptClosedReaderWebView(
         messageId: String,
         sourceSignature: String,
@@ -1693,6 +1696,10 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
               prepared.payload.presentation == .html,
               prepared.payload.sourceSignature == sourceSignature,
               prepared.payload.html == wrappedHTML else {
+            return false
+        }
+        let hasNetworkRules = networkRules.isAttached(to: webView.configuration.userContentController)
+        guard hasNetworkRules || networkRules.state != .ready else {
             return false
         }
         if let existing = entries[messageId] {
@@ -1719,6 +1726,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             delegate: delegate
         )
         entry.didFinishInitialLoad = true
+        entry.hasNetworkRules = hasNetworkRules
         delegate.onFinish = { [weak self, weak entry] in
             self?.finalizeWarm(entry)
         }

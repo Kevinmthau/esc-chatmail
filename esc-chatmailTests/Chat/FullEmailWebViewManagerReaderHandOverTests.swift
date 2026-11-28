@@ -55,6 +55,38 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         XCTAssertTrue(checkout?.webView === webView)
     }
 
+    /// A reader view the private-network rule list is not on is refused once the list is ready
+    /// (the test host's shared list is): kept, it would never be handed out and would hold a
+    /// WebContent process for nothing. A view with the list is kept and is the next checkout,
+    /// which also needs the entry to record that the list is on it.
+    ///
+    /// Revert-check: dropping the rule-list guard from `adoptClosedReaderWebView` fails the
+    /// refusal; dropping `entry.hasNetworkRules = hasNetworkRules` fails the checkout (each run
+    /// alone).
+    func testHandOver_followsThePrivateNetworkRuleList() async throws {
+        XCTAssertEqual(EmailWebContentNetworkRules.shared.state, .ready, "Precondition: the shared list compiled")
+        let fixture = try await makeFixture()
+        defer { fixture.manager.clear() }
+        let withoutTheList = LayoutAwareWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 600),
+            configuration: WKWebViewConfiguration()
+        )
+
+        XCTAssertFalse(fixture.handOver(withoutTheList))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
+
+        let withTheList = makeReaderWebView()
+        XCTAssertTrue(fixture.handOver(withTheList))
+        let checkout = fixture.manager.checkout(
+            messageId: fixture.messageId,
+            sourceSignature: fixture.sourceSignature,
+            wrappedHTML: fixture.html,
+            message: nil,
+            width: 390
+        )
+        XCTAssertTrue(checkout?.webView === withTheList)
+    }
+
     /// Refused where the next open could not adopt it: no prepared payload, a payload for other
     /// HTML or another source, no width, or the message's entry already checked out.
     ///
