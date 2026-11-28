@@ -1,0 +1,329 @@
+#if os(iOS)
+import CoreData
+import SwiftUI
+import UIKit
+import XCTest
+@testable import esc_chatmail
+
+/// What VoiceOver is given for transcript rows, read from real `MessageBubble`s mounted with the
+/// test host's accessibility runtime switched on (`HostedAccessibility`; architecture review
+/// 2026-11, gap-accessibility-architecture#1): every control of a row is its own element with its
+/// own activation, and the row's prefix (sender, send state, time, subject) is said once, on the
+/// row's first element. A column combined into one element, as this line first had it, took the
+/// first button's label and activation alone and turned the rest into custom actions.
+///
+/// Each bubble is mounted as the transcript mounts it, inside a row with a context menu, over
+/// this suite's own store: its sender and content loads are a mock loader, its attachments'
+/// downloader asks a `MockGmailAPIClient`, and Contacts are not read.
+///
+/// HONEST SCOPE: the tree an assistive client is handed, on the iOS 27.0 simulator; nothing is
+/// spoken. What a row's context menu offers is not in the tree (VoiceOver reaches it by its
+/// own long-press gesture), and the Mac's tree cannot be read in its test host.
+@MainActor
+final class MessageRowAccessibilityHostedTests: XCTestCase {
+    private var fixture: Fixture!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        fixture = try Fixture(test: self)
+        try enableHostedAccessibility()
+    }
+
+    override func tearDown() async throws {
+        fixture = nil
+        try await super.tearDown()
+    }
+
+    /// A text row is one element: the prefix, then its text; double-tap opens the reader; no
+    /// custom action repeats the text.
+    ///
+    /// Revert-check: deleting the `.modifier(MessageRowAccessibilityLabel(...))` after
+    /// `textBubble(text: text)` (the no-card branch) in `MessageContentView` fails the label.
+    func testTextRow_isOneElementWithThePrefixThenItsText() async throws {
+        let message = fixture.message(id: "text", subject: "Plans", body: "Lunch at noon?")
+        let row = try await mount(message, senderName: "Alice Contact")
+
+        XCTAssertEqual(row.elements.map(\.label), ["Alice Contact, \(fixture.time(message)), Plans, Lunch at noon?"],
+                       row.dump)
+        guard let bubble = row.elements.first, row.elements.count == 1 else { return }
+        XCTAssertTrue(bubble.traits.contains(.button), row.dump)
+        XCTAssertEqual(bubble.hint, "Opens the full original email")
+        XCTAssertEqual(bubble.customActionNames, [], row.dump)
+        XCTAssertTrue(bubble.activate())
+        XCTAssertEqual(row.events.opened, [.textBubble])
+    }
+
+    /// The user's own newest row says "You" and "Sent".
+    ///
+    /// Revert-check: dropping `statusLabel: statusLine?.label` from the prefix in `MessageBubble`
+    /// fails this.
+    func testOwnSentRow_saysYouAndSent() async throws {
+        let message = fixture.message(id: "own", subject: "Re: Plans", body: "Sounds good", fromMe: true)
+        let row = try await mount(message, isNewest: true)
+
+        XCTAssertEqual(row.elements.map(\.label), ["You, Sent, \(fixture.time(message)), Re: Plans, Sounds good"], row.dump)
+    }
+
+    /// An image with text: the image leads, with the prefix, and stays the image's own element;
+    /// the text is an element of its own whose double-tap opens the reader.
+    ///
+    /// Revert-checks, each run: `.accessibilityElement(children: .combine)` back on the bubble's
+    /// column in `MessageBubble` fails the element count; `prefix: accessibilityPrefix` in place of
+    /// `attachmentsLead ? nil : accessibilityPrefix` for the content fails the text's label.
+    func testImageWithTextRow_eachIsItsOwnElement_theImageLeads() async throws {
+        let message = fixture.message(id: "image", subject: "Photo", body: "Look at this")
+        fixture.attach(to: message, filename: "beach.jpg", failed: false)
+        let row = try await mount(message, senderName: "Alice Contact", until: { $0.contains { $0.label == "Look at this" } })
+
+        // The image's label may end with its download state ("In progress"): its file is not on
+        // disk here, so it is fetched again, from a mock.
+        XCTAssertEqual(row.elements.count, 2, row.dump)
+        guard row.elements.count == 2 else { return }
+        XCTAssertTrue(row.elements[0].label.hasPrefix("Alice Contact, \(fixture.time(message)), Photo, beach.jpg"), row.dump)
+        XCTAssertEqual(row.elements[1].label, "Look at this", row.dump)
+        XCTAssertTrue(row.elements[1].activate())
+        XCTAssertEqual(row.events.opened, [.textBubble])
+    }
+
+    /// Two images and no text: the prefix is said once, on the first image, and the second is
+    /// its own element with its own name.
+    ///
+    /// Revert-check: `prefix: leadAccessibilityPrefix` for every cell in `AttachmentGrid` (in
+    /// place of the first cell's alone) fails this. A label on the grid as a whole reached no
+    /// cell at all (measured), which is why the prefix goes into the grid.
+    func testTwoImagesNoText_onlyTheFirstImageLeads() async throws {
+        let message = fixture.message(id: "two-images", subject: "Trip", body: "")
+        fixture.attach(to: message, filename: "first.jpg", failed: false)
+        fixture.attach(to: message, filename: "second.jpg", failed: false)
+        let row = try await mount(message, senderName: "Alice Contact", until: { $0.count >= 2 })
+
+        // The grid names its cells "Photo", not by file (as before this change).
+        XCTAssertEqual(row.elements.map(\.label), ["Alice Contact, \(fixture.time(message)), Trip, Photo", "Photo"], row.dump)
+    }
+
+    /// A failed image keeps its Retry as its own action, named.
+    ///
+    /// Revert-check: deleting `.accessibilityLabel("Retry")` from `AttachmentStatusIcon` fails
+    /// this ("Exclamation Mark In A Filled Circle").
+    func testFailedImageWithTextRow_offersRetry() async throws {
+        let message = fixture.message(id: "failed", subject: "Failed photo", body: "Another one")
+        fixture.attach(to: message, filename: "cliff.jpg", failed: true)
+        let row = try await mount(message, senderName: "Alice Contact", until: { $0.contains { $0.label == "Another one" } })
+
+        XCTAssertTrue(
+            row.elements.first?.label.hasPrefix("Alice Contact, \(fixture.time(message)), Failed photo, cliff.jpg") == true,
+            row.dump
+        )
+        let retryNamed = row.elements.contains { $0.label == "Retry" || $0.customActionNames.contains("Retry") }
+        XCTAssertTrue(retryNamed, row.dump)
+        XCTAssertFalse(row.elements.contains { $0.customActionNames.contains { $0.contains("Exclamation") } }, row.dump)
+        XCTAssertEqual(row.elements.last?.label, "Another one", row.dump)
+    }
+
+    /// Text and a shared-document card: the text leads; the card stays a button of its own that
+    /// opens its link.
+    ///
+    /// Revert-check: deleting the `.modifier(MessageRowAccessibilityLabel(...))` after
+    /// `textBubble(text: text)` in the card branch of `MessageContentView` fails the label.
+    func testTextWithSharedDocumentCard_theCardIsItsOwnButton() async throws {
+        let body = "Folder https://drive.google.com/drive/folders/abc123XYZ and notes"
+        let message = fixture.message(id: "card", subject: "Files", body: body)
+        let links = SharedDocumentLinkExtractor.extract(from: ["https://drive.google.com/drive/folders/abc123XYZ"])
+        let row = try await mount(
+            message,
+            senderName: "Alice Contact",
+            content: MessageBubbleContentResult(
+                fullTextContent: body,
+                hasRichHTMLContent: false,
+                sharedDocumentLinks: links,
+                forwardedDisplayContent: nil,
+                htmlAnalysis: .placeholder(hasHTMLSource: false)
+            ),
+            until: { $0.count >= 2 }
+        )
+
+        XCTAssertEqual(row.elements.map(\.label), [
+            "Alice Contact, \(fixture.time(message)), Files, Folder and notes",
+            "Open Google Drive Folder"
+        ], row.dump)
+        guard row.elements.count == 2 else { return }
+        XCTAssertTrue(row.elements[0].activate())
+        XCTAssertEqual(row.events.opened, [.textBubble])
+        XCTAssertTrue(row.elements[1].traits.contains(.button), row.dump)
+    }
+
+    /// The Mac's style draws no time under the bubble, so the prefix says none: the Mac's time
+    /// is its time line and its tooltip, which is the bubble's hint.
+    ///
+    /// Revert-check: `TimestampFormatter.format(message.internalDate)` in place of the
+    /// `showsTimestampUnderBubble` choice in `MessageBubble` fails this.
+    func testMacStyleRow_saysNoTimeInItsPrefix() async throws {
+        let message = fixture.message(id: "mac", subject: "Team", body: "Standup moved")
+        let row = try await mount(message, senderName: "Bob Contact", style: .mac)
+
+        XCTAssertEqual(row.elements.first { $0.label.contains("Standup moved") }?.label, "Bob Contact, Team, Standup moved", row.dump)
+    }
+
+    // MARK: - Mounting
+
+    @MainActor
+    private struct MountedRow {
+        let elements: [HostedAccessibilityElement]
+        let events: Events
+        var dump: String { elements.map(\.description).joined(separator: "\n") }
+    }
+
+    @MainActor
+    final class Events {
+        var opened: [EmailReaderOpenSource] = []
+    }
+
+    private func mount(
+        _ message: Message,
+        senderName: String? = nil,
+        content: MessageBubbleContentResult? = nil,
+        style: MessageBubbleStyle = .standard,
+        isNewest: Bool = false,
+        until extra: @escaping ([HostedAccessibilityElement]) -> Bool = { _ in true }
+    ) async throws -> MountedRow {
+        let events = Events()
+        let row = ChatMessageRowModelMapper.map(message)
+        let loader = MockMessageBubbleLoader(
+            senderResults: senderName.map { [MessageBubbleSenderResult(name: $0, avatarURL: nil, imageData: nil)] } ?? [],
+            contentResults: content.map { [$0] } ?? []
+        )
+        let bubble = MessageBubble(
+            message: row,
+            messageBubbleLoader: loader,
+            htmlContentHandler: fixture.htmlContentHandler,
+            fullEmailOpener: InertRowFullEmailOpener(),
+            originalEmailSourceWarmer: InertRowSourceWarmer(),
+            isEffectivelyOneToOneConversation: true,
+            transcriptWidth: 370,
+            isNewestInTranscript: isNewest,
+            style: style,
+            onOpenFullMessage: { _, source in events.opened.append(source) },
+            onSendRecoveryAction: { _ in }
+        )
+        let host = try mountInTestWindow(
+            VStack(spacing: 0) {
+                bubble
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("Reply") {}
+                        Button("Copy") {}
+                    }
+                Spacer(minLength: 0)
+            }
+            .frame(width: 402, height: 700)
+            .environment(\.managedObjectContext, fixture.context)
+            .environmentObject(fixture.dependencies)
+            .environment(\.openURL, OpenURLAction { _ in .handled })
+        )
+        addTeardownBlock { @MainActor in
+            host.view.window?.rootViewController = nil
+        }
+        let expectedName = message.isFromMe ? "You" : (senderName ?? "")
+        let elements = await hostedAccessibilityElements(in: host.view, timeout: 5) { elements in
+            elements.contains { $0.label.hasPrefix(expectedName) } && extra(elements)
+        }
+        return MountedRow(elements: elements, events: events)
+    }
+
+    // MARK: - Fixture
+
+    @MainActor
+    private final class Fixture {
+        let stack: TestCoreDataStack
+        let dependencies: Dependencies
+        let htmlContentHandler: HTMLContentHandler
+        var context: NSManagedObjectContext { dependencies.viewContext }
+        private let idSuffix = UUID().uuidString
+        private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+        init(test: XCTestCase) throws {
+            stack = TestCoreDataStack()
+            let messagesDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MessageRowAccessibilityHostedTests-\(UUID().uuidString)", isDirectory: true)
+            test.addTeardownBlock {
+                try? FileManager.default.removeItem(at: messagesDirectory)
+            }
+            htmlContentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
+            let coreDataStack = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
+            let tokenManager = MockTokenManager()
+            dependencies = Dependencies(
+                coreDataStack: coreDataStack,
+                keychainService: MockKeychainService(),
+                authSession: AuthSession(
+                    tokenManagerProvider: { MockTokenManager() },
+                    keychainService: MockKeychainService(),
+                    userDefaults: UserDefaults(suiteName: "MessageRowAccessibilityHostedTests.\(UUID().uuidString)")!,
+                    clearConversationCaches: {},
+                    cleanupDownloads: {},
+                    resetCoreDataStore: {},
+                    clearAttachmentCache: {}
+                ),
+                tokenManager: tokenManager,
+                gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
+                contactsResolver: NobodyContactsResolver(),
+                htmlContentHandler: htmlContentHandler,
+                attachmentDownloader: AttachmentDownloader(apiClient: MockGmailAPIClient(), coreDataStack: coreDataStack)
+            )
+        }
+
+        func message(id: String, subject: String, body: String, fromMe: Bool = false) -> Message {
+            var builder = MessageBuilder()
+                .withId("row-a11y-\(id)-\(idSuffix)")
+                .withSubject(subject)
+                .withBody(body)
+                .withSnippet(body)
+                .withDate(start)
+                .withSender(email: fromMe ? "me@example.com" : "alice@example.com", name: fromMe ? "Me" : "Alice Header")
+                .read()
+            if fromMe {
+                builder = builder.fromMe()
+            }
+            let message = builder.build(in: context)
+            try? context.save()
+            return message
+        }
+
+        func attach(to message: Message, filename: String, failed: Bool) {
+            var builder = AttachmentBuilder()
+                .withId("row-a11y-att-\(filename)-\(idSuffix)")
+                .asImage()
+                .withFilename(filename)
+                .withByteSize(50_000)
+                .forMessage(message)
+            builder = failed ? builder.failed() : builder.downloaded()
+            _ = builder.build(in: context)
+            message.hasAttachments = true
+            try? context.save()
+        }
+
+        func time(_ message: Message) -> String {
+            TimestampFormatter.format(message.internalDate)
+        }
+    }
+}
+
+/// A reader opener that opens nothing: the rows record what their activation asked for.
+@MainActor
+private final class InertRowFullEmailOpener: FullEmailOpening {
+    func preparedOpenArtifact(
+        request: OriginalEmailWarmRequest,
+        message: Message?,
+        width: CGFloat?
+    ) -> EmailReaderPreparedArtifact? {
+        nil
+    }
+
+    func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {}
+
+    func prewarmOnOpen(message: Message, width: CGFloat?) {}
+}
+
+private struct InertRowSourceWarmer: OriginalEmailSourceWarming {
+    func warmOriginalEmailSource(request: OriginalEmailWarmRequest) async {}
+}
+#endif
