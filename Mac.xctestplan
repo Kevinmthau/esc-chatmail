@@ -53,6 +53,8 @@
         "ConversationRowTrailingSwipeActionsMacTests",
         "DraftFileDropPolicyTests",
         "EmailPreviewCardMetricsTests",
+        "EmailWebContentNetworkRuleSourceTests",
+        "EmailWebContentNetworkRulesTests",
         "ExternalURLOpenerTests",
         "HTMLContentAccountBoundaryTests",
         "IncrementalSyncCursorTests",
