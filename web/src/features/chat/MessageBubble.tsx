@@ -10,6 +10,7 @@ import { Avatar } from '@/components/ui/Avatar'
 import { ContextMenu, ContextMenuItem } from '@/components/ui/ContextMenu'
 import { UnreadDot } from '@/components/ui/UnreadDot'
 import { retrySend } from '@/data/actions'
+import { isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
 import type { MessageRow } from '@/db/types'
 import { AttachmentContent } from '@/features/attachments/AttachmentContent'
 import { CalendarInvitePreviewCard } from '@/features/reader/CalendarInvitePreviewCard'
@@ -59,8 +60,13 @@ export function MessageBubble({ message, decoration, isOneToOne, onReply }: Mess
   const showsCalendarCard =
     mode === 'previewCard' && message.isCalendarInvite === 1 && message.calendarEvent !== undefined
 
+  // A sender name shaped like an address is the sender's to choose, so the
+  // address it hides is drawn instead (isEmailAddressShapedDisplayName).
   const senderLabel =
-    message.senderName.trim().length > 0 ? message.senderName : message.senderEmail
+    message.senderName.trim().length > 0 &&
+    !isEmailAddressShapedDisplayName(message.senderName, message.senderEmail)
+      ? message.senderName
+      : message.senderEmail
   // Never the raw bodyText (resolveBubbleText); memoized because it runs per row.
   const text = useMemo(
     () => resolveBubbleText(message.chatPreviewText, message.bodyText),

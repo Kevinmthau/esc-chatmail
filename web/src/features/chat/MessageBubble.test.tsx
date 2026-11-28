@@ -340,6 +340,23 @@ describe('MessageBubble chrome', () => {
     expect(screen.getByText('Alice Baker')).toBeTruthy()
   })
 
+  // Revert-check: dropping the `isEmailAddressShapedDisplayName` check from
+  // `senderLabel` fails this test (review P2-6).
+  it('draws the address in place of a sender name shaped like one', () => {
+    renderBubble(
+      msgRow({
+        id: 'm1',
+        conversationId: 'c1',
+        chatPreviewText: 'Hi',
+        senderName: 'security\uff20chase.com',
+        senderEmail: 'attacker@evil.example',
+      }),
+      { isOneToOne: false, decoration: { showSenderName: true } },
+    )
+    expect(screen.getByText('attacker@evil.example')).toBeTruthy()
+    expect(screen.queryByText('security\uff20chase.com')).toBeNull()
+  })
+
   it('shows the unread dot for unread incoming messages', () => {
     const { container } = renderBubble(
       msgRow({ id: 'm1', conversationId: 'c1', isUnread: 1, chatPreviewText: 'New' }),

@@ -8,36 +8,55 @@
 // `security＠chase.com` (the full-width ＠, U+FF20) and `security @ chase.com`
 // (spaces around the @). So:
 //
-// - The name is folded first (`addressShapeFolded`): NFKC, which turns ＠ and
-//   the small ﹫ (U+FE6B, the only other character that folds to @) into @ and
-//   full-width letters and digits into ASCII, and format characters (zero-width
-//   spaces and joiners, bidi marks) are dropped. The fold is for this test
-//   alone; nothing shown or stored is folded.
+// - The name is folded first (`addressShapeFolded`): ＠ and ﹫ (U+FE6B, the
+//   only other characters NFKC folds to @) become a spaced @, then NFKC turns
+//   full-width letters and digits into ASCII, and format characters
+//   (zero-width spaces and joiners, bidi controls) are dropped. The fold is
+//   for this test alone; nothing shown or stored is folded.
 // - Any `local@domain` with something on both sides of the @ and no space
 //   between counts, whatever the domain is: dotless, internationalized, a
 //   domain literal, or a last label in another script or a mix of scripts.
 // - With a space on either side of the @, the name counts only where what
 //   follows reads as a domain: two or more dot-separated labels of letters,
-//   digits and hyphens, in any script, the last of two or more letters. So
-//   `security @ chase.com` is an address, and `Jake @ Studs` and `Ann @ Acme`
-//   stay names. Written with no space (`Ann@Acme`) it is hidden.
+//   marks, digits and hyphens, in any script, the last of two or more letters
+//   (or a punycode `xn--` label). Punctuation and symbols stuck to either end
+//   of the domain are not part of it. So `security @ chase.com` and
+//   `Chase “security @ chase.com”` are addresses, and `Jake @ Studs` and
+//   `Ann @ Acme` stay names. Written with no space (`Ann@Acme`) it is hidden.
+// - ＠ and ﹫ take the spaced rule's dotted domain: `田中＠営業部` stays a name,
+//   `security＠chase.com` is caught, and `ceo＠intranet` shows (accepted).
 //
-// Code points, never UTF-16 units, as Swift reads Unicode scalars.
+// Code points, never UTF-16 units, as Swift reads Unicode scalars. Every pass
+// is linear in the name: an earlier version took 8.9 s over `@`, 32,000
+// spaces and `x`.
 
 const FORMAT_CHARACTERS = /\p{Cf}/gu
 const WHITESPACE = /^\p{White_Space}$/u
 const LETTER_OR_MARK = /^[\p{L}\p{M}]$/u
 const DECIMAL_DIGIT = /^\p{Nd}$/u
+const PUNCTUATION_OR_SYMBOL = /^[\p{P}\p{S}]$/u
+const ASCII_LETTER_DIGIT_OR_HYPHEN = /^[A-Za-z0-9-]$/
+
+/** The two compatibility at signs, the only characters other than @ that NFKC folds to it. */
+const COMPATIBILITY_AT_SIGNS = /[＠﹫]/g
 
 /** What ends a local part or a domain besides whitespace. */
 const ADDRESS_RUN_DELIMITERS = new Set(['@', '<', '>', '(', ')', '[', ']', ',', ';', ':', '"'])
 
-/** Sentence punctuation left off the end of a domain (`write to ops@intranet.`). */
-const TRAILING_DOMAIN_PUNCTUATION = new Set(['.', '!', '?'])
+/**
+ * Whether `value` holds an @, ＠ or ﹫: what a name must hold before the
+ * address-shape test is worth folding it for.
+ */
+export function mayBeAddressShaped(value: string): boolean {
+  return /[@＠﹫]/.test(value)
+}
 
-/** `value` folded for the address-shape test: NFKC, less format characters (`Cf`). */
+/** `value` folded for the address-shape test: ＠ and ﹫ spaced into @, then NFKC, less `Cf`. */
 export function addressShapeFolded(value: string): string {
-  return value.normalize('NFKC').replace(FORMAT_CHARACTERS, '')
+  return value
+    .replace(COMPATIBILITY_AT_SIGNS, ' @ ')
+    .normalize('NFKC')
+    .replace(FORMAT_CHARACTERS, '')
 }
 
 /** Whether folded text holds an `@` with a local part before it and a domain after it. */
@@ -50,14 +69,29 @@ export function foldedTextHasAddressShape(folded: string): boolean {
 }
 
 /**
- * Folded text with the whitespace around each `@` removed, for comparing a
- * spaced name with the participant's own address.
+ * Folded text with each run of whitespace that touches an `@` removed, for
+ * comparing a spaced name with the participant's own address. One pass over
+ * the runs.
  */
 export function foldedTextWithoutSpacesAroundAt(folded: string): string {
   const scalars = Array.from(folded)
-  return scalars
-    .filter((scalar, index) => !(isWhitespace(scalar) && isWhitespaceRunTouchingAt(index, scalars)))
-    .join('')
+  const kept: string[] = []
+  let index = 0
+  while (index < scalars.length) {
+    if (!isWhitespace(scalarAt(scalars, index))) {
+      kept.push(scalarAt(scalars, index))
+      index += 1
+      continue
+    }
+    let runEnd = index
+    while (runEnd < scalars.length && isWhitespace(scalarAt(scalars, runEnd))) runEnd += 1
+    const touchesAt =
+      (index > 0 && scalars[index - 1] === '@') ||
+      (runEnd < scalars.length && scalars[runEnd] === '@')
+    if (!touchesAt) kept.push(...scalars.slice(index, runEnd))
+    index = runEnd
+  }
+  return kept.join('')
 }
 
 function hasAddressShape(index: number, scalars: readonly string[]): boolean {
@@ -74,21 +108,24 @@ function hasAddressShape(index: number, scalars: readonly string[]): boolean {
   let domainStart = index + 1
   if (domainStart < scalars.length && isWhitespace(scalarAt(scalars, domainStart))) {
     spaced = true
-    while (domainStart < scalars.length && isWhitespace(scalarAt(scalars, domainStart)))
+    while (domainStart < scalars.length && isWhitespace(scalarAt(scalars, domainStart))) {
       domainStart += 1
+    }
   }
   let domainEnd = domainStart
-  const close = scalars.indexOf(']', domainStart + 1)
-  if (!spaced && scalars[domainStart] === '[' && close > domainStart + 1) {
+  const literalEnd = spaced ? null : domainLiteralEnd(domainStart, scalars)
+  if (literalEnd !== null) {
     // A domain literal (`ops@[192.0.2.1]`), whose brackets end a run anywhere else.
-    domainEnd = close + 1
+    domainEnd = literalEnd
   } else {
-    while (domainEnd < scalars.length && isAddressRunScalar(scalarAt(scalars, domainEnd)))
+    while (domainEnd < scalars.length && isAddressRunScalar(scalarAt(scalars, domainEnd))) {
       domainEnd += 1
-    while (
-      domainEnd > domainStart &&
-      TRAILING_DOMAIN_PUNCTUATION.has(scalarAt(scalars, domainEnd - 1))
-    ) {
+    }
+    // Punctuation and symbols stuck to the domain are not part of it.
+    while (domainStart < domainEnd && isPunctuationOrSymbol(scalarAt(scalars, domainStart))) {
+      domainStart += 1
+    }
+    while (domainEnd > domainStart && isPunctuationOrSymbol(scalarAt(scalars, domainEnd - 1))) {
       domainEnd -= 1
     }
   }
@@ -98,8 +135,23 @@ function hasAddressShape(index: number, scalars: readonly string[]): boolean {
 }
 
 /**
+ * The end of a domain literal opened at `start`: the `]` that closes it before
+ * the run ends. The search stops where a run would (whitespace, `@`, another
+ * `[`), so it is bounded by the run.
+ */
+function domainLiteralEnd(start: number, scalars: readonly string[]): number | null {
+  if (scalars[start] !== '[') return null
+  for (let index = start + 1; index < scalars.length; index += 1) {
+    const scalar = scalarAt(scalars, index)
+    if (scalar === ']') return index > start + 1 ? index + 1 : null
+    if (isWhitespace(scalar) || scalar === '@' || scalar === '[') return null
+  }
+  return null
+}
+
+/**
  * Two or more dot-separated labels of letters, marks, digits and hyphens, the
- * last of two or more letters and marks.
+ * last of two or more letters and marks or a punycode label.
  */
 function isHostShaped(domain: readonly string[]): boolean {
   const labels: string[][] = [[]]
@@ -108,7 +160,7 @@ function isHostShaped(domain: readonly string[]): boolean {
     else labels[labels.length - 1]?.push(scalar)
   }
   const last = labels[labels.length - 1] ?? []
-  if (labels.length < 2 || last.length < 2 || !last.every(isLetterOrMark)) return false
+  if (labels.length < 2 || !isTopLevelLabel(last)) return false
   return labels.every(
     (label) =>
       label.length > 0 &&
@@ -118,15 +170,12 @@ function isHostShaped(domain: readonly string[]): boolean {
   )
 }
 
-function isWhitespaceRunTouchingAt(index: number, scalars: readonly string[]): boolean {
-  let before = index
-  while (before > 0 && isWhitespace(scalarAt(scalars, before - 1))) before -= 1
-  let after = index
-  while (after < scalars.length && isWhitespace(scalarAt(scalars, after))) after += 1
-  return (
-    (before > 0 && scalars[before - 1] === '@') ||
-    (after < scalars.length && scalars[after] === '@')
-  )
+/** Two or more letters and marks, or `xn--` in either case and one or more ASCII letters, digits or hyphens. */
+function isTopLevelLabel(label: readonly string[]): boolean {
+  if (label.length > 4 && label.slice(0, 4).join('').toLowerCase() === 'xn--') {
+    return label.slice(4).every((scalar) => ASCII_LETTER_DIGIT_OR_HYPHEN.test(scalar))
+  }
+  return label.length >= 2 && label.every(isLetterOrMark)
 }
 
 function scalarAt(scalars: readonly string[], index: number): string {
@@ -139,6 +188,10 @@ function isWhitespace(scalar: string): boolean {
 
 function isLetterOrMark(scalar: string): boolean {
   return LETTER_OR_MARK.test(scalar)
+}
+
+function isPunctuationOrSymbol(scalar: string): boolean {
+  return PUNCTUATION_OR_SYMBOL.test(scalar)
 }
 
 function isAddressRunScalar(scalar: string): boolean {

@@ -20,6 +20,17 @@ final class PersonDisplayNameResolverTests: XCTestCase {
         XCTAssertEqual(PersonDisplayNameResolver.sanitizedExplicitDisplayName("Ann @ Acme", forEmail: email), "Ann @ Acme")
     }
 
+    /// A name stored before sanitizing stripped the bidi controls is shown without them, in
+    /// the order it is written (review P1-2).
+    ///
+    /// Revert-check: dropping `strippingBidiControls` from
+    /// `PersonDisplayNameResolver.normalizedCandidate(_:)` fails this test.
+    func testSanitizedDisplayNames_storedNameWithBidiControls_isShownWithoutThem() {
+        let email = "jake@studs.com"
+        let stored = "\u{202B}Jake Laycock\u{202C}"
+        XCTAssertEqual(PersonDisplayNameResolver.sanitizedExplicitDisplayName(stored, forEmail: email), "Jake Laycock")
+    }
+
     /// Outlook's `"'addr'" <addr>` leaves the address wrapped in single quotes,
     /// which the resolver used to show as the person's name.
     ///

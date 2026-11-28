@@ -218,9 +218,9 @@ export async function decodeRfc2047DisplayNamesIfNeeded(
  * ＠ or ﹫, which the shape test folds to one) are re-derived: a title without
  * one cannot spell the address, and re-deriving
  * it would swap the names it took from its first message's headers for Person
- * names. iOS also refreshes the titles of unrecovered rows, because its titles
- * hide an address-shaped Person name; web titles spell it as stored, so a
- * refresh could not drop it.
+ * names. As on iOS, the titles of unrecovered rows that spell their stored
+ * name are re-derived too: the derivation shows the address in place of a
+ * name shaped like one (`shownDisplayName`).
  */
 export async function repairAddressShapedPersonDisplayNamesIfNeeded(
   db: ChatmailDB,
@@ -282,6 +282,23 @@ export async function repairAddressShapedPersonDisplayNamesIfNeeded(
           await conversationIdsOfPeople(db, repaired),
           people,
           (title) => addressShapeFolded(title).includes('@'),
+        )
+      }
+
+      // A row no stored header names keeps its name, but a title that spells
+      // it is re-derived: the derivation now shows the address in its place
+      // (`shownDisplayName`), as iOS's title does. Without this, a chat a
+      // spoofed first message titled (`security＠chase.com`) kept the title.
+      const unrecovered = addressShaped.filter((person) => !repaired.includes(person))
+      const unrecoveredNames = unrecovered
+        .map((person) => person.displayName.trim())
+        .filter((name) => name !== '')
+      if (unrecoveredNames.length > 0) {
+        refreshedConversationCount += await refreshConversationTitles(
+          db,
+          await conversationIdsOfPeople(db, unrecovered),
+          people,
+          (title) => unrecoveredNames.some((name) => title.includes(name)),
         )
       }
 

@@ -17,6 +17,7 @@ import type {
 import type { GmailHeader, GmailMessage, GmailPart } from '@/gmail/types'
 import {
   isBetterDisplayNameForEmail,
+  isEmailAddressShapedDisplayName,
   isHideMyEmailDisplayName,
   normalizeEmail,
 } from '@/identity/normalizeEmail'
@@ -172,8 +173,13 @@ function identityParticipants(
     ) {
       continue
     }
+    // A name shaped like an address is never a title's name: the first message
+    // from `"security＠chase.com" <attacker@evil.example>` titled the chat with
+    // the spoof, because a first name is "better" than none before any shape
+    // test. The title falls back to the address, as iOS shows it.
     if (
       entry.name !== null &&
+      !isEmailAddressShapedDisplayName(entry.name, entry.email) &&
       isBetterDisplayNameForEmail(entry.name, displayNames[entry.email], entry.email)
     ) {
       displayNames[entry.email] = entry.name
@@ -285,9 +291,12 @@ export async function preparePersistPlan(
     // explicit placeholder can upgrade an older weak Person name and trigger
     // the signature-gated historical repair, while the current message is
     // routed correctly immediately.
+    // A name shaped like an address is kept on the participant row (the
+    // stored-name repair reads those) but never becomes the Person's name.
     const existing = people.get(email)
-    if (existing === undefined || isBetterDisplayNameForEmail(name, existing, email)) {
-      people.set(email, name?.trim() ?? existing ?? '')
+    const personName = name !== null && isEmailAddressShapedDisplayName(name, email) ? null : name
+    if (existing === undefined || isBetterDisplayNameForEmail(personName, existing, email)) {
+      people.set(email, personName?.trim() ?? existing ?? '')
     }
   }
   for (const r of fromParticipants(headers)) addParticipant(r.email, r.name, 'from')

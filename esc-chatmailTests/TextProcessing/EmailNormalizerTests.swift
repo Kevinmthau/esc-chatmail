@@ -621,6 +621,96 @@ final class EmailNormalizerTests: XCTestCase {
         }
     }
 
+    /// An @ followed by a combining mark or a variation selector is one grapheme that is not
+    /// "@", and it is still drawn as an @ (review P1-1).
+    ///
+    /// Revert-check: asking `folded.contains("@")` (by `Character`) in place of
+    /// `folded.unicodeScalars.contains("@")` in `EmailNormalizer.embedsBareOrBracketedAddress`
+    /// fails this test.
+    func testIsEmailAddressShapedDisplayName_atFollowedByAMark_isAskedByScalar() {
+        for name in ["security@\u{034F}chase.com", "security@\u{FE0F}chase.com"] {
+            XCTAssertFalse(name.contains("@"), "Precondition: no @ grapheme in \(name.unicodeScalars.map { $0.value })")
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name))
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name, forEmail: "attacker@example.net"))
+        }
+        // Here the @ is its own grapheme until the fold drops the zero-width space, which leaves
+        // the mark right after it.
+        let afterAFormatCharacter = "security@\u{200B}\u{0301}chase.com"
+        XCTAssertFalse(
+            EmailNormalizer.addressShapeFolded(afterAFormatCharacter).contains("@"),
+            "Precondition: no @ grapheme once folded"
+        )
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(afterAFormatCharacter))
+    }
+
+    /// Punctuation and symbols stuck to either end of a spaced domain are not part of it
+    /// (review P2-4).
+    ///
+    /// Revert-check: removing the two `isPunctuationOrSymbol` trims in
+    /// `EmailNormalizer.hasAddressShape` fails this test.
+    func testIsEmailAddressShapedDisplayName_punctuationStuckToASpacedDomain_isNotPartOfIt() {
+        for name in [
+            "Chase \u{201C}security @ chase.com\u{201D}", "\u{2039}security @ chase.com\u{203A}",
+            "\u{300C}security @ chase.com\u{300D}", "security @ chase.com\u{2705}", "security @ chase.com\u{3002}"
+        ] {
+            XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName(name), name)
+        }
+    }
+
+    /// ＠ and ﹫ take the spaced rule's dotted domain, so a Japanese name written with its
+    /// affiliation stays a name and `security＠chase.com` is still caught (review P2-5).
+    ///
+    /// Revert-check: folding ＠ to an unspaced @ in `EmailNormalizer.addressShapeFolded` fails
+    /// this test.
+    func testIsEmailAddressShapedDisplayName_fullWidthAt_takesTheDottedDomain() {
+        for name in ["田中＠営業部", "イベント＠渋谷", "ceo＠intranet", "ceo\u{FE6B}intranet"] {
+            XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName(name), name)
+        }
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("security＠chase.com"))
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("ops＠intranet", forEmail: "ops@intranet"))
+    }
+
+    /// Revert-check: removing the punycode branch of `EmailNormalizer.isTopLevelLabel` fails
+    /// this test (review P3-11).
+    func testIsEmailAddressShapedDisplayName_spacedAtBeforeAPunycodeLastLabel_isAnAddress() {
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("security @ example.xn--p1ai"))
+        XCTAssertTrue(EmailNormalizer.isEmailAddressShapedDisplayName("security @ example.XN--P1AI"))
+        XCTAssertFalse(EmailNormalizer.isEmailAddressShapedDisplayName("security @ example.xn--\u{E9}1"))
+    }
+
+    /// The test runs at sync ingest and per conversation row on the main thread, and the
+    /// spacing pass read each whitespace run again for every space in it: `@`, 32,000 spaces
+    /// and `x` took 17 s (review P2-3). A bound in time, generous for a loaded runner: the
+    /// linear passes take milliseconds.
+    ///
+    /// Revert-check: asking whether each whitespace scalar's run touches an @ (the old
+    /// `isWhitespaceRunTouchingAt`) in `EmailNormalizer.foldedTextWithoutSpacesAroundAt` fails
+    /// this test, and so does searching to the end of the name for each `@[` in
+    /// `EmailNormalizer.domainLiteralEnd`.
+    func testIsEmailAddressShapedDisplayName_longRunsOfSpacesOrBrackets_areLinear() {
+        let spaces = "@" + String(repeating: " ", count: 32_000) + "x"
+        var start = Date()
+        _ = EmailNormalizer.isEmailAddressShapedDisplayName(spaces, forEmail: "a@b.com")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Spaces")
+
+        let brackets = String(repeating: "@[", count: 50_000)
+        start = Date()
+        _ = EmailNormalizer.isEmailAddressShapedDisplayName(brackets)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Brackets")
+    }
+
+    /// A display name is stored and shown as it is written: the bidi embeddings, overrides and
+    /// isolates are stripped when it is sanitized, so `security\u{202E}moc.esahc@\u{202C}`, drawn
+    /// as `security@chase.com`, is stored as `securitymoc.esahc@` (review P1-2).
+    ///
+    /// Revert-check: dropping `strippingBidiControls` from `EmailNormalizer.sanitizeDisplayName`
+    /// fails this test.
+    func testSanitizeDisplayName_stripsBidiControls_andKeepsDirectionMarks() {
+        XCTAssertEqual(EmailNormalizer.sanitizeDisplayName("security\u{202E}moc.esahc@\u{202C}"), "securitymoc.esahc@")
+        XCTAssertEqual(EmailNormalizer.sanitizeDisplayName("Chase \u{2067}moc.esahc@\u{2069}ytiruces"), "Chase moc.esahc@ytiruces")
+        XCTAssertEqual(EmailNormalizer.sanitizeDisplayName("\u{200F}שלום"), "\u{200F}שלום")
+    }
+
     /// The participant's own dotless address written with spaces is the one
     /// shape the spaced rule leaves to names that the `forEmail:` overload
     /// still catches.

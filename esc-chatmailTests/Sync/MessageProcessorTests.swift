@@ -2004,6 +2004,25 @@ final class GoldenCorpusReplayTests: XCTestCase {
         }
     }
 
+    /// A display name is stored and shown as it is written: the bidi embeddings, overrides
+    /// and isolates are stripped when it is sanitized. Replayed on web by
+    /// `normalizeEmail.test.ts`. Compared scalar for scalar.
+    ///
+    /// Revert-check: dropping `strippingBidiControls` from
+    /// `EmailNormalizer.sanitizeDisplayName` fails the `bidi_` cases.
+    func testSanitizedDisplayNameCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.sanitizedDisplayNameCases.isEmpty)
+        for scenario in corpus.sanitizedDisplayNameCases {
+            let sanitized = EmailNormalizer.sanitizeDisplayName(scenario.input)
+            XCTAssertEqual(
+                Array(sanitized.unicodeScalars),
+                Array(scenario.expected.unicodeScalars),
+                "\(scenario.id): \(scenario.notes ?? "")"
+            )
+        }
+    }
+
     // MARK: - Corpus Loading
 
     private func loadCorpus() throws -> GoldenCorpus {
@@ -2039,6 +2058,7 @@ private struct GoldenCorpus: Decodable {
     let newsletterDetectionCases: [NewsletterDetectionCase]
     let rfc2047DecodingCases: [RFC2047DecodingCase]
     let addressShapedDisplayNameCases: [AddressShapedDisplayNameCase]
+    let sanitizedDisplayNameCases: [SanitizedDisplayNameCase]
 
     enum CodingKeys: String, CodingKey {
         case plainTextQuoteCleanupCases
@@ -2051,6 +2071,7 @@ private struct GoldenCorpus: Decodable {
         case newsletterDetectionCases
         case rfc2047DecodingCases
         case addressShapedDisplayNameCases
+        case sanitizedDisplayNameCases
     }
 
     init(from decoder: Decoder) throws {
@@ -2067,6 +2088,10 @@ private struct GoldenCorpus: Decodable {
         addressShapedDisplayNameCases = try container.decode(
             [AddressShapedDisplayNameCase].self,
             forKey: .addressShapedDisplayNameCases
+        )
+        sanitizedDisplayNameCases = try container.decode(
+            [SanitizedDisplayNameCase].self,
+            forKey: .sanitizedDisplayNameCases
         )
     }
 }
@@ -2187,6 +2212,13 @@ private struct CleanedSnippetCase: Decodable {
 }
 
 private struct RFC2047DecodingCase: Decodable {
+    let id: String
+    let input: String
+    let expected: String
+    let notes: String?
+}
+
+private struct SanitizedDisplayNameCase: Decodable {
     let id: String
     let input: String
     let expected: String

@@ -9,6 +9,7 @@ import {
   addressShapeFolded,
   foldedTextHasAddressShape,
   foldedTextWithoutSpacesAroundAt,
+  mayBeAddressShaped,
 } from '@/identity/addressShapedName'
 
 /**
@@ -17,10 +18,20 @@ import {
  * different set — it includes U+FEFF (which Swift keeps) and lacks U+0085
  * (which Swift strips) — and the trimmed bytes feed the participant hash.
  */
-const SWIFT_WHITESPACE_AND_NEWLINES_EDGES = /^[\t\n\v\f\r\u0085\p{Z}]+|[\t\n\v\f\r\u0085\p{Z}]+$/gu
+const SWIFT_WHITESPACE_AND_NEWLINE = /^[\t\n\v\f\r\u0085\p{Z}]$/u
 
+/**
+ * A scan from both ends, never an edge regex: `[…]+$` is tried at every
+ * position of a long run of spaces, which made a name of 32,000 spaces take
+ * half a second in the address-shape test. Every character in the set is one
+ * UTF-16 unit, so a unit-by-unit scan reads it whole.
+ */
 function trimSwiftWhitespaceAndNewlines(value: string): string {
-  return value.replace(SWIFT_WHITESPACE_AND_NEWLINES_EDGES, '')
+  let start = 0
+  let end = value.length
+  while (start < end && SWIFT_WHITESPACE_AND_NEWLINE.test(value.charAt(start))) start += 1
+  while (end > start && SWIFT_WHITESPACE_AND_NEWLINE.test(value.charAt(end - 1))) end -= 1
+  return value.slice(start, end)
 }
 
 /**
@@ -687,7 +698,20 @@ function displayNameWithoutAngleAddress(value: string): string | null {
  * rewrites a name stored with raw encoded-words to what this now stores.
  */
 export function sanitizeDisplayName(name: string): string {
-  return stripWrappingQuotes(decodeRfc2047(name).replaceAll('"', ''))
+  return stripWrappingQuotes(stripBidiControls(decodeRfc2047(name)).replaceAll('"', ''))
+}
+
+/**
+ * `name` without the bidi embeddings, overrides and isolates (U+202A to
+ * U+202E, U+2066 to U+2069), which redraw a name in an order other than the
+ * one it is written in: `security\u202Emoc.esahc@\u202C` is drawn as
+ * `security@chase.com` and read, by every test of it, as `securitymoc.esahc@`.
+ * The direction marks (U+200E, U+200F) stay. Port of
+ * `EmailNormalizer.strippingBidiControls`; `sanitizeDisplayName` applies it,
+ * so what is stored and shown is the name in the order it is written.
+ */
+export function stripBidiControls(name: string): string {
+  return name.replace(/[\u202A-\u202E\u2066-\u2069]/g, '')
 }
 
 /**
@@ -842,13 +866,32 @@ export function isBetterDisplayNameForEmail(
  * peeled before matching.
  */
 export function isEmailAddressShapedDisplayName(displayName: string, email?: string): boolean {
-  const folded = addressShapeFolded(stripWrappingQuotes(displayName))
+  // Read for an at sign first: most names hold none, and the fold doubled the cost.
+  if (!mayBeAddressShaped(displayName)) return false
+  // Folded before the peel, so a full-width quote pair is peeled like any other.
+  const folded = stripWrappingQuotes(addressShapeFolded(displayName))
   if (!folded.includes('@')) return false
   if (firstAddressAnywhere(folded) !== null || foldedTextHasAddressShape(folded)) return true
   return (
     email !== undefined &&
     normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)
   )
+}
+
+/**
+ * The name to show for `email`, or null where there is none to show: blank, a
+ * Hide My Email label, or shaped like an address. A name shaped like an
+ * address is the sender's to choose (`"security＠chase.com"
+ * <attacker@evil.example>`), so the address it hides is shown instead. iOS
+ * asks the same of every name it shows (`PersonDisplayNameResolver`); web
+ * asks it where a stored name is chosen for a title and where a sender's name
+ * is drawn.
+ */
+export function shownDisplayName(name: string | null | undefined, email: string): string | null {
+  const trimmed = name?.trim() ?? ''
+  if (trimmed === '' || isHideMyEmailDisplayName(trimmed)) return null
+  if (isEmailAddressShapedDisplayName(trimmed, email)) return null
+  return trimmed
 }
 
 const WRAPPING_QUOTE_PAIRS: ReadonlyArray<readonly [open: string, close: string]> = [
@@ -876,13 +919,13 @@ export const WRAPPING_QUOTE_OPENERS: readonly string[] = WRAPPING_QUOTE_PAIRS.ma
  * counts as quoting.
  */
 export function stripWrappingQuotes(value: string): string {
-  let result = value.trim()
+  let result = trimSwiftWhitespaceAndNewlines(value)
   let didStrip = true
   while (didStrip && result.length >= 2) {
     didStrip = false
     for (const [open, close] of WRAPPING_QUOTE_PAIRS) {
       if (result.startsWith(open) && result.endsWith(close)) {
-        result = result.slice(1, -1).trim()
+        result = trimSwiftWhitespaceAndNewlines(result.slice(1, -1))
         didStrip = true
         break
       }

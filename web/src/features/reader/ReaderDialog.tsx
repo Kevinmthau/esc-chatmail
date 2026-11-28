@@ -8,6 +8,7 @@ import type { ReactNode } from 'react'
 import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
 import { Skeleton } from '@/components/ui/Skeleton'
+import { isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
 import { useAccountLiveQuery } from '@/live/hooks'
 import { EmailFrame } from './EmailFrame'
 import { useEmailHtml } from './useEmailHtml'
@@ -50,7 +51,8 @@ function ReaderContent({ messageId, onClose }: { messageId: string; onClose: () 
                 {message.subject.trim().length > 0 ? message.subject : '(no subject)'}
               </h2>
               <p className="text-fg-muted truncate text-sm">
-                {message.senderName.trim().length > 0
+                {message.senderName.trim().length > 0 &&
+                !isEmailAddressShapedDisplayName(message.senderName, message.senderEmail)
                   ? `${message.senderName} <${message.senderEmail}>`
                   : message.senderEmail}
               </p>

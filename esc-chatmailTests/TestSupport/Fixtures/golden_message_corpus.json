@@ -2554,6 +2554,141 @@
       "displayName": "Jacob Laycock",
       "email": null,
       "expected": false
+    },
+    {
+      "id": "at_followed_by_combining_grapheme_joiner",
+      "notes": "An @ followed by a mark (here U+034F) is one grapheme that is not \"@\", and is drawn as an @: the test asks by scalar.",
+      "displayName": "security@\u034fchase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "at_followed_by_variation_selector",
+      "notes": "As above, with a variation selector (U+FE0F).",
+      "displayName": "security@\ufe0fchase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "at_followed_by_a_mark_after_a_format_character",
+      "notes": "The zero-width space is dropped, which leaves a combining mark right after the @.",
+      "displayName": "security@\u200b\u0301chase.com",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "curly_quotes_stuck_to_a_spaced_domain",
+      "notes": "Punctuation and symbols stuck to the domain are not part of it.",
+      "displayName": "Chase “security @ chase.com”",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "angle_quotes_around_a_spaced_address",
+      "notes": "As above, with single angle quotation marks.",
+      "displayName": "‹security @ chase.com›",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "corner_brackets_around_a_spaced_address",
+      "notes": "As above, with CJK corner brackets.",
+      "displayName": "「security @ chase.com」",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "symbol_stuck_to_a_spaced_domain",
+      "notes": "A symbol (U+2705) after the domain is not part of it.",
+      "displayName": "security @ chase.com✅",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "ideographic_full_stop_after_a_spaced_domain",
+      "notes": "An ideographic full stop (U+3002) after the domain is not part of it.",
+      "displayName": "security @ chase.com。",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "punycode_last_label_after_a_spaced_at",
+      "notes": "A punycode last label counts as one of letters.",
+      "displayName": "security @ example.xn--p1ai",
+      "email": null,
+      "expected": true
+    },
+    {
+      "id": "full_width_at_before_an_affiliation_is_a_name",
+      "notes": "The chosen line: a full-width at sign takes the spaced rule's dotted domain, so a Japanese name written with its affiliation stays a name.",
+      "displayName": "田中＠営業部",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "full_width_at_before_a_place_is_a_name",
+      "notes": "As above.",
+      "displayName": "イベント＠渋谷",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "full_width_at_before_a_dotless_domain_is_a_name",
+      "notes": "The chosen line's accepted cost: with a full-width at sign, a dotless domain stays a name.",
+      "displayName": "ceo＠intranet",
+      "email": null,
+      "expected": false
+    },
+    {
+      "id": "full_width_at_before_own_dotless_address",
+      "notes": "With the participant's own address given, the name is that address.",
+      "displayName": "ops＠intranet",
+      "email": "ops@intranet",
+      "expected": true
+    }
+  ],
+  "sanitizedDisplayNameCases": [
+    {
+      "id": "bidi_override_reversing_an_unspaced_address",
+      "notes": "The right-to-left override drew this as security@chase.com; stripped, it is drawn as it is written.",
+      "input": "security\u202emoc.esahc@\u202c",
+      "expected": "securitymoc.esahc@"
+    },
+    {
+      "id": "bidi_override_reversing_a_spaced_address",
+      "notes": "As above, spaced.",
+      "input": "\u202emoc.esahc @ ytiruces",
+      "expected": "moc.esahc @ ytiruces"
+    },
+    {
+      "id": "bidi_isolate_reversing_an_address",
+      "notes": "The isolates (U+2066 to U+2069) are stripped too.",
+      "input": "Chase Security \u2067moc.esahc@\u2069ytiruces",
+      "expected": "Chase Security moc.esahc@ytiruces"
+    },
+    {
+      "id": "bidi_embedding_around_a_name",
+      "notes": "Embeddings (U+202A, U+202B) and the pop (U+202C) go.",
+      "input": "\u202bJacob Laycock\u202c",
+      "expected": "Jacob Laycock"
+    },
+    {
+      "id": "direction_mark_is_kept",
+      "notes": "A direction mark (U+200F) changes no letter's order and stays.",
+      "input": "\u200fשלום",
+      "expected": "\u200fשלום"
+    },
+    {
+      "id": "encoded_word_decoded_then_stripped",
+      "notes": "Decoded first (U+202E then 'ecilA'), then stripped.",
+      "input": "=?utf-8?B?4oCuZWNpbEE=?=",
+      "expected": "ecilA"
+    },
+    {
+      "id": "wrapping_quotes_peeled",
+      "notes": "Wrapping quotes are peeled, as before.",
+      "input": "'Jacob Laycock'",
+      "expected": "Jacob Laycock"
     }
   ]
 }

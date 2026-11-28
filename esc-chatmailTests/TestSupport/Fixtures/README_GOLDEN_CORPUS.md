@@ -29,6 +29,7 @@ changes under `Fixtures/` also trigger web CI.
 - `newsletterDetectionCases`: newsletter score/classification expectations
 - `rfc2047DecodingCases`: raw header value -> exactly decoded text (RFC 2047 encoded words)
 - `addressShapedDisplayNameCases`: display name (and, where given, the participant's own address) -> whether it reads as an address, so it is never shown as a name
+- `sanitizedDisplayNameCases`: raw header display name -> the name stored and shown (`sanitizeDisplayName`: RFC 2047 decoded, bidi controls stripped, wrapping quotes peeled)
 
 ## Run
 
@@ -85,7 +86,10 @@ that normalized its output.
 `web/src/identity/normalizeEmail.test.ts` through its port. The rules are in
 `EmailNormalizer+AddressShapedName.swift` and `web/src/identity/addressShapedName.ts`.
 Cases marked "the chosen line" record a decision, not a bug: an @ with no space
-around it is an address's spelling, and a spaced @ before one word is a name.
+around it is an address's spelling, and a spaced @ (or a full-width ＠ or ﹫) before
+a word with no dot is a name. `GoldenCorpusReplayTests.testSanitizedDisplayNameCorpusReplay`
+and the same web file replay `sanitizedDisplayNameCases` through each platform's
+`sanitizeDisplayName`, compared exactly.
 
 One deviation is known, deliberate, and left out of the table: web decodes
 ISO-8859-1 labels with `TextDecoder`, which the WHATWG Encoding Standard maps to

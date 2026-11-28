@@ -628,7 +628,9 @@ extension DataCleanupService {
             // the one `isBetterDisplayName` uses, so "Jake @ Studs" is left
             // alone. The full-width ＠ (U+FF20) and small ﹫ (U+FE6B) are the
             // only characters the shape test folds to "@", and a stored name
-            // can hold either.
+            // can hold either. An @ followed by a combining mark is found too:
+            // SQLite's CONTAINS compares characters, not graphemes (measured;
+            // an in-memory store, evaluating as NSString does, would miss it).
             request.predicate = NSPredicate(
                 format: "displayName CONTAINS %@ OR displayName CONTAINS %@ OR displayName CONTAINS %@",
                 "@", "\u{FF20}", "\u{FE6B}"

@@ -502,6 +502,25 @@ describe('repairAddressShapedPersonDisplayNamesIfNeeded', () => {
     expect(await flag(ADDRESS_SHAPED_PERSON_NAME_REPAIR_KEY)).toBe(true)
   })
 
+  // A chat a spoofed first message titled keeps no spoof: its Person row has
+  // no other header naming it, so it keeps its name, but the title that
+  // spells it is re-derived, with the address in its place (review P2-6).
+  // Revert-check: dropping the unrecovered rows' `refreshConversationTitles`
+  // call in `repairAddressShapedPersonDisplayNamesIfNeeded` fails this test,
+  // and so does dropping `shownDisplayName` from `displayNamesForIdentity`
+  // (the re-derived title spells the spoof again).
+  it('re-derives the title an unrecovered address-shaped name spelled', async () => {
+    const spoof = 'security\uff20chase.com'
+    await db.people.put({ email: 'attacker@evil.example', displayName: spoof })
+    await addConversation('spoofed', ['attacker@evil.example'], spoof)
+
+    const result = await repairAddressShapedPersonDisplayNamesIfNeeded(db)
+
+    expect(result).toMatchObject({ recoveredPersonCount: 0, unrecoveredPersonCount: 1 })
+    expect(result.refreshedConversationCount).toBe(1)
+    expect(await title('spoofed')).toBe('attacker@evil.example')
+  })
+
   // Revert-check: writing the flag only when every selected row recovered a
   // name fails this test.
   it('keeps an address no stored header names, and still runs only once', async () => {

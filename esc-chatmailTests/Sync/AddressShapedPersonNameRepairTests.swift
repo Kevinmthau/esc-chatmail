@@ -263,6 +263,86 @@ final class AddressShapedPersonNameRepairTests: XCTestCase {
         XCTAssertEqual(name, "Priya Shah")
     }
 
+    /// A Japanese name written with its affiliation after a full-width ＠
+    /// (`田中＠営業部`) is a name: ＠ takes the spaced rule's dotted domain. The
+    /// pass's scan reads the row (it holds a ＠), and must leave both the name
+    /// and the conversation title that spells it alone (review P2-5).
+    ///
+    /// Revert-check: folding ＠ to an unspaced @ in
+    /// `EmailNormalizer.addressShapeFolded` fails this test (the name is taken
+    /// for an address and replaced with the header's).
+    func testRepair_nameWithAFullWidthAtBeforeAnAffiliation_isLeftAlone_withItsTitle() async throws {
+        let tanaka = "tanaka.\(UUID().uuidString.prefix(8).lowercased())@example.co.jp"
+        let alice = self.alice!
+        let conversationID = UUID()
+        let name = "田中＠営業部"
+        try await seed { context in
+            let person = PersonBuilder().withEmail(tanaka).withDisplayName(name).build(in: context)
+            let sender = PersonBuilder().withEmail(alice).withDisplayName("Alice Smith").build(in: context)
+            let conversation = ConversationBuilder()
+                .withId(conversationID)
+                .withParticipantHash("p|tanaka-\(conversationID.uuidString)")
+                .withDisplayName(name)
+                .withParticipant(person)
+                .build(in: context)
+            Self.addMessage(
+                id: "to-tanaka-\(conversationID.uuidString)",
+                date: Date(timeIntervalSince1970: 1_000),
+                senderEmail: alice,
+                senderName: "Alice Smith",
+                rawTo: "Tanaka <\(tanaka)>",
+                participants: [(sender, .from), (person, .to)],
+                conversation: conversation,
+                in: context
+            )
+        }
+
+        await runRepair()
+
+        let storedName = try await storedDisplayName(forEmail: tanaka)
+        XCTAssertEqual(storedName, name)
+        let title = try await storedConversationTitle(conversationID)
+        XCTAssertEqual(title, name)
+    }
+
+    /// A stored name whose @ is followed by a combining mark is one grapheme
+    /// that is not "@", and is still drawn as an @: the pass's `CONTAINS "@"`
+    /// must select it. Measured on the iOS 27.0 simulator: SQLite's `CONTAINS`
+    /// finds the @, and an in-memory store, which evaluates the predicate as
+    /// `NSString` does, compares graphemes and misses it. The app's store is
+    /// always SQLite, so this runs there (review P1-1).
+    ///
+    /// Revert-check: dropping the `"@"` term from the pass's fetch predicate
+    /// fails this test.
+    func testRepair_storedNameWithAMarkAfterItsAt_isRepairedOnSQLite() async throws {
+        do {
+            stack = TestCoreDataStack(storeKind: .sqlite)
+            coreDataStack = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
+            migrationFlags = InMemoryMigrationFlagStore()
+            let jake = self.jake!
+            let alice = self.alice!
+            let marked = jake.replacingOccurrences(of: "@", with: "@\u{034F}")
+            try await seed { context in
+                let person = PersonBuilder().withEmail(jake).withDisplayName(marked).build(in: context)
+                let sender = PersonBuilder().withEmail(alice).withDisplayName("Alice Smith").build(in: context)
+                Self.addMessage(
+                    id: "to-marked-jake",
+                    date: Date(timeIntervalSince1970: 1_000),
+                    senderEmail: alice,
+                    senderName: "Alice Smith",
+                    rawTo: "Jake Laycock <\(jake)>",
+                    participants: [(sender, .from), (person, .to)],
+                    in: context
+                )
+            }
+
+            await runRepair()
+
+            let name = try await storedDisplayName(forEmail: jake)
+            XCTAssertEqual(name, "Jake Laycock")
+        }
+    }
+
     /// A store that latched the V2 pass before the shape test learned the
     /// full-width ＠ must run this one, and its scan must find the ＠, which is
     /// not "@".

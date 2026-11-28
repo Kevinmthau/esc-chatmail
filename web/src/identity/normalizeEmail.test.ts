@@ -10,6 +10,7 @@ import {
   isGmailAddress,
   isHideMyEmailDisplayName,
   normalizeEmail,
+  sanitizeDisplayName,
   stripWrappingQuotes,
 } from './normalizeEmail'
 
@@ -804,6 +805,71 @@ describe('isEmailAddressShapedDisplayName', () => {
     }
   })
 
+  // Review P1-1: an @ followed by a mark or a variation selector is still drawn
+  // as an @. JS compares code points, so the port needs no change; this pins
+  // the parity.
+  it('reads an @ followed by a mark as an @', () => {
+    for (const name of [
+      'security@\u034fchase.com',
+      'security@\ufe0fchase.com',
+      'security@\u200b\u0301chase.com',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+  })
+
+  // Review P2-4.
+  // Revert-check: removing the two `isPunctuationOrSymbol` trims in
+  // `hasAddressShape` fails this test.
+  it('keeps punctuation and symbols stuck to a spaced domain out of it', () => {
+    for (const name of [
+      'Chase \u201csecurity @ chase.com\u201d',
+      '\u2039security @ chase.com\u203a',
+      '\u300csecurity @ chase.com\u300d',
+      'security @ chase.com\u2705',
+      'security @ chase.com\u3002',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+  })
+
+  // Review P2-5.
+  // Revert-check: folding ＠ to an unspaced @ in `addressShapeFolded` fails
+  // this test.
+  it('gives a full-width @ the dotted domain', () => {
+    for (const name of ['田中＠営業部', 'イベント＠渋谷', 'ceo＠intranet', 'ceo\ufe6bintranet']) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(false)
+    }
+    expect(isEmailAddressShapedDisplayName('security＠chase.com')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('ops＠intranet', 'ops@intranet')).toBe(true)
+  })
+
+  // Review P3-11.
+  // Revert-check: removing the punycode branch of `isTopLevelLabel` fails
+  // this test.
+  it('accepts a punycode last label after a spaced @', () => {
+    expect(isEmailAddressShapedDisplayName('security @ example.xn--p1ai')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('security @ example.XN--P1AI')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('security @ example.xn--\u00e91')).toBe(false)
+  })
+
+  // Review P2-3: the spacing pass read each run again per space (8.9 s on web
+  // over 32,000 spaces), each `@[` searched to the end for its `]`, and the
+  // Swift-style trim's `[…]+$` was tried at every position of a run (0.46 s at
+  // 32,000). A bound in time, generous for a loaded runner: linear, these take
+  // milliseconds.
+  // Revert-check: asking per whitespace scalar whether its run touches an @,
+  // in `foldedTextWithoutSpacesAroundAt`, fails this test; so does an
+  // unbounded `]` search in `domainLiteralEnd`, and an edge regex in
+  // `trimSwiftWhitespaceAndNewlines`.
+  it('stays linear over long runs of spaces or brackets', () => {
+    const start = performance.now()
+    isEmailAddressShapedDisplayName('@' + ' '.repeat(100_000) + 'x', 'a@b.com')
+    isBetterDisplayNameForEmail('@' + ' '.repeat(100_000) + 'x', 'Jake', 'a@b.com')
+    isEmailAddressShapedDisplayName('@['.repeat(100_000))
+    expect(performance.now() - start).toBeLessThan(1_000)
+  })
+
   // Revert-check: dropping the `normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)`
   // term in `isEmailAddressShapedDisplayName` fails this test.
   it("recognizes the participant's own dotless address written with spaces", () => {
@@ -861,6 +927,45 @@ describe('isEmailAddressShapedDisplayName', () => {
   it("recognizes the participant's own single-quoted dotless address", () => {
     expect(isEmailAddressShapedDisplayName("'ops @ intranet'"), 'precondition').toBe(false)
     expect(isEmailAddressShapedDisplayName("'ops @ intranet'", 'ops@intranet')).toBe(true)
+  })
+})
+
+interface SanitizedDisplayNameCase {
+  id: string
+  input: string
+  expected: string
+  notes?: string
+}
+
+// Replays the golden corpus's `sanitizedDisplayNameCases`, which iOS replays
+// in `GoldenCorpusReplayTests.testSanitizedDisplayNameCorpusReplay`.
+// Revert-check: dropping `stripBidiControls` from `sanitizeDisplayName` fails
+// the `bidi_` cases.
+// Review P1-2.
+// Revert-check: dropping `stripBidiControls` from `sanitizeDisplayName` fails
+// this test.
+describe('sanitizeDisplayName: bidi controls', () => {
+  it('strips embeddings, overrides and isolates and keeps direction marks', () => {
+    expect(sanitizeDisplayName('security\u202emoc.esahc@\u202c')).toBe('securitymoc.esahc@')
+    expect(sanitizeDisplayName('Chase \u2067moc.esahc@\u2069ytiruces')).toBe(
+      'Chase moc.esahc@ytiruces',
+    )
+    expect(sanitizeDisplayName('\u200f\u05e9\u05dc\u05d5\u05dd')).toBe(
+      '\u200f\u05e9\u05dc\u05d5\u05dd',
+    )
+  })
+})
+
+describe('golden corpus: sanitizedDisplayNameCases', () => {
+  const cases = (corpusJson as unknown as { sanitizedDisplayNameCases: SanitizedDisplayNameCase[] })
+    .sanitizedDisplayNameCases
+
+  it('has cases', () => {
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  it.each(cases.map((c) => [c.id, c] as const))('%s', (_id, scenario) => {
+    expect(sanitizeDisplayName(scenario.input), scenario.notes).toBe(scenario.expected)
   })
 })
 
