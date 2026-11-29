@@ -110,7 +110,10 @@ private struct RenderedMessageInFlightWork: Sendable {
     /// `RenderedMessageCache.memoryPurgeGeneration` when the work began: work begun before a
     /// memory warning hands its value to its callers and stores nothing.
     let memoryPurgeGeneration: UInt64
-    /// The callers awaiting the work. The producer is cancelled once none is left.
+    /// Whether the producer is cancelled once none of its callers is left. A warm's is not: it
+    /// exists to have the original ready for a tap, so it finishes and stores without a caller.
+    let cancelsWithItsCallers: Bool
+    /// The callers awaiting the work.
     var waiterCount: Int
 }
 
@@ -147,6 +150,15 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// Callers that hold an invalidation snapshot across an await, from registering or joining a
     /// work to checking its snapshot. The generation maps are compacted only while there is none.
     private var snapshotHolderCount = 0
+    /// A memory warning found a snapshot held and left the compaction to the moment the last
+    /// one is released (`releaseSnapshotHold`); left for the next warning, the maps grew until a
+    /// warning found none.
+    private var isCompactionOwed = false
+    /// How long a producer whose callers have all left runs on before it is cancelled. A caller
+    /// for the same key that comes within it takes the producer back with its full value: a
+    /// card's load is restarted, not given up, at every change of its load key or appearance,
+    /// and its new task reaches this actor after the old one's cancellation.
+    private let producerCancellationGraceNanoseconds: UInt64
     private var globalInvalidationGeneration: UInt64 = 0
     private var messageInvalidationGenerations: [String: UInt64] = [:]
     private var sourceInvalidationGenerations: [RenderedMessageKey: UInt64] = [:]
@@ -158,10 +170,12 @@ actor RenderedMessageCache: MemoryWarningHandler {
     init(
         countLimit: Int = 500,
         memoryLimitBytes: Int = 20 * 1024 * 1024,
+        producerCancellationGraceNanoseconds: UInt64 = 100_000_000,
         startsMemoryWarningObserver: Bool = false
     ) {
         self.countLimit = countLimit
         self.memoryLimitBytes = memoryLimitBytes
+        self.producerCancellationGraceNanoseconds = producerCancellationGraceNanoseconds
 
         if startsMemoryWarningObserver {
             Task { @MainActor [weak self] in
@@ -412,6 +426,9 @@ actor RenderedMessageCache: MemoryWarningHandler {
             artifactType: .wrappedOriginalHTML,
             variantKey: variantKey,
             expectedAccountGeneration: expectedAccountGeneration,
+            // A warm (`OriginalEmailSourceLoader`) has the original ready for a tap, so it
+            // finishes and stores when the row that asked for it leaves the screen.
+            cancelsWithItsCallers: false,
             producer: producer
         ), let produced = result.box.value as? PreparedOriginalHTML else {
             return nil
@@ -566,19 +583,24 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// The generation maps grow with every per-message invalidation, and advancing the global
     /// generation is the only safe way to empty them (pruning one key can let an old snapshot
     /// read as current again), so a warning still compacts them, but only while no caller holds
-    /// a snapshot (`snapshotHolderCount`), when the advance invalidates nothing.
+    /// a snapshot (`snapshotHolderCount`), when the advance invalidates nothing; with one held,
+    /// it is owed and made when the last is released (`isCompactionOwed`).
     ///
-    /// No typed outcome and no retry: a nil now means the account was closed, the producer had
-    /// nothing, or the message's content was invalidated while it ran. That last one comes from
-    /// a change of the card's own inputs (an HTML save, the body text, the snippet), which reload
-    /// it through its load key, except a change of `chatPreviewText` alone, which changes nothing
-    /// a card shows; such a card answers nil once and loads again at its next mount.
+    /// No typed outcome and no retry: a nil now means the caller was cancelled (the commonest:
+    /// a row that left the screen, or whose load restarted), the account was closed, the
+    /// producer had nothing, or the message's content was invalidated while it ran. That last
+    /// one comes from a change of the card's own inputs (an HTML save, the body text, the
+    /// snippet), which reload it through its load key, except a change of `chatPreviewText`
+    /// alone, which changes nothing a card shows; such a card answers nil once and loads again
+    /// at its next mount.
     func handleMemoryWarning() async {
         let keys = Set(entries.keys)
         remove(keys, reason: .memoryWarning)
         memoryPurgeGeneration &+= 1
         if snapshotHolderCount == 0 {
             advanceGlobalInvalidationGeneration()
+        } else {
+            isCompactionOwed = true
         }
         Log.info("RenderedMessageCache cleared due to memory warning", category: .ui)
     }
@@ -629,6 +651,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
             artifactType: artifactType,
             variantKey: variantKey,
             expectedAccountGeneration: expectedAccountGeneration,
+            cancelsWithItsCallers: true,
             producer: producer
         ), let produced = result.box.value as? T else {
             return nil
@@ -802,15 +825,18 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// their own, so a caller's cancellation never reached them: a row flung past kept its card's
     /// producer, and the parses under it, running ahead of the rows on screen. Now each caller is
     /// counted, and the producer is cancelled once its last caller is cancelled
-    /// (`waiterLeft`); a cancelled producer's value is a degraded one (a placeholder analysis, a
-    /// source with no HTML), so it is never returned or stored. And a cancelled producer still
-    /// holds the account's content until it unwinds, so it stays in `retired`, which close
-    /// awaits, and a new request never joins it.
+    /// (`waiterLeft`), once `producerCancellationGraceNanoseconds` has passed with no caller for
+    /// its key, unless it is a warm (`cancelsWithItsCallers`). A cancelled producer's value is
+    /// never returned or stored: it may be degraded (a placeholder analysis, a source with no
+    /// HTML), though with producers that do not watch for cancellation it is usually the full
+    /// value, discarded. And a cancelled producer still holds the account's content until it
+    /// unwinds, so it stays in `retired`, which close awaits, and a new request never joins it.
     private func produceOrJoin<T: Sendable>(
         key: RenderedMessageKey,
         artifactType: RenderedMessageArtifactType,
         variantKey: RenderedMessageVariantKey?,
         expectedAccountGeneration: RenderedMessageCacheAccountGeneration?,
+        cancelsWithItsCallers: Bool,
         producer: @escaping @Sendable () async -> T?
     ) async -> RenderedMessageProducedArtifact? {
         let inFlightKey = RenderedMessageInFlightKey(
@@ -830,6 +856,10 @@ actor RenderedMessageCache: MemoryWarningHandler {
             work.waiterCount += 1
             inFlight[inFlightKey] = work
             let box = await awaitWork(work, inFlightKey: inFlightKey)
+            defer { releaseSnapshotHold() }
+            // Cancelled while this caller waited: its callers all left, this one too (a work a
+            // caller still waits for is never cancelled for leaving), or the work was retired,
+            // whose snapshot check fails as well.
             guard !work.task.isCancelled,
                   accepts(expectedAccountGeneration),
                   isCurrent(work.invalidationSnapshot, for: key) else {
@@ -838,6 +868,11 @@ actor RenderedMessageCache: MemoryWarningHandler {
             return RenderedMessageProducedArtifact(box: box, mayStore: false)
         }
 
+        // A registered work this caller did not join is a cancelled one, which nothing leaves
+        // registered today; were one left, it is retired rather than replaced unawaited.
+        if let stale = inFlight.removeValue(forKey: inFlightKey) {
+            retire(stale)
+        }
         let task = Task<AnyRenderedArtifactBox, Never> {
             AnyRenderedArtifactBox(value: await producer())
         }
@@ -846,18 +881,21 @@ actor RenderedMessageCache: MemoryWarningHandler {
             task: task,
             invalidationSnapshot: invalidationSnapshot(for: key),
             memoryPurgeGeneration: memoryPurgeGeneration,
+            cancelsWithItsCallers: cancelsWithItsCallers,
             waiterCount: 1
         )
         inFlight[inFlightKey] = work
 
         let box = await awaitWork(work, inFlightKey: inFlightKey)
+        defer { releaseSnapshotHold() }
         let isCurrentWork = inFlight[inFlightKey]?.id == work.id
         if isCurrentWork {
             inFlight.removeValue(forKey: inFlightKey)
         }
 
+        // A cancelled work is always one taken out of the registry (`retire`), so
+        // `isCurrentWork` already answers for its cancellation.
         guard isCurrentWork,
-              !task.isCancelled,
               accepts(expectedAccountGeneration),
               isCurrent(work.invalidationSnapshot, for: key) else {
             return nil
@@ -869,8 +907,8 @@ actor RenderedMessageCache: MemoryWarningHandler {
     }
 
     /// Awaits a registered work as one of its callers, counted as holding its snapshot until the
-    /// caller's check, which follows in the same turn. A caller whose task is cancelled stops
-    /// counting as a waiter.
+    /// caller has checked it and released it (`releaseSnapshotHold`), in the same turn. A caller
+    /// whose task is cancelled stops counting as a waiter.
     private func awaitWork(
         _ work: RenderedMessageInFlightWork,
         inFlightKey: RenderedMessageInFlightKey
@@ -884,19 +922,40 @@ actor RenderedMessageCache: MemoryWarningHandler {
             Task { await self.waiterLeft(workID: workID, inFlightKey: inFlightKey) }
         }
         retired.removeValue(forKey: workID)
-        snapshotHolderCount -= 1
         return box
     }
 
-    /// A caller of the work was cancelled. The last one to leave cancels the producer and moves
-    /// it to `retired`, so a new request starts afresh and close still awaits it.
+    /// Ends a caller's hold on its snapshot, after its check. The last one makes a compaction a
+    /// memory warning left owed.
+    private func releaseSnapshotHold() {
+        snapshotHolderCount -= 1
+        guard snapshotHolderCount == 0, isCompactionOwed else { return }
+        isCompactionOwed = false
+        advanceGlobalInvalidationGeneration()
+    }
+
+    /// A caller of the work was cancelled. Once none is left, and the work cancels with its
+    /// callers, its cancellation waits out the grace (`cancelIfStillWithoutCallers`), in which
+    /// a caller for the same key takes it back.
     private func waiterLeft(workID: UUID, inFlightKey: RenderedMessageInFlightKey) {
         guard var work = inFlight[inFlightKey], work.id == workID else { return }
         work.waiterCount -= 1
-        guard work.waiterCount <= 0 else {
-            inFlight[inFlightKey] = work
-            return
+        inFlight[inFlightKey] = work
+        guard work.waiterCount <= 0, work.cancelsWithItsCallers else { return }
+        let grace = producerCancellationGraceNanoseconds
+        // Isolated to this actor (it captures `self`), so its sleep holds no turn.
+        Task {
+            if grace > 0 {
+                try? await Task.sleep(nanoseconds: grace)
+            }
+            self.cancelIfStillWithoutCallers(workID: workID, inFlightKey: inFlightKey)
         }
+    }
+
+    /// Cancels the producer and moves it to `retired`, if it is still registered with no caller
+    /// after the grace, so a new request starts afresh and close still awaits it.
+    private func cancelIfStillWithoutCallers(workID: UUID, inFlightKey: RenderedMessageInFlightKey) {
+        guard let work = inFlight[inFlightKey], work.id == workID, work.waiterCount <= 0 else { return }
         inFlight.removeValue(forKey: inFlightKey)
         retire(work)
     }

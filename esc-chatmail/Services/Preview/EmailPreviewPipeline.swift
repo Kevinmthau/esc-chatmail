@@ -73,6 +73,8 @@ final class EmailPreviewPipeline: @unchecked Sendable {
     private let transactionalPreviewBuilder: TransactionalPreviewBuilder
     private let netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder
     private let renderedMessageCache: RenderedMessageCache
+    /// Told when a fallback preview is about to be loaded, for tests that count them.
+    private let fallbackWillLoad: @Sendable () -> Void
 
     private struct AccountGenerations: Sendable {
         let html: HTMLContentAccountGeneration
@@ -87,7 +89,8 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         newsletterPreviewBuilder: NewsletterPreviewBuilder = NewsletterPreviewBuilder(),
         transactionalPreviewBuilder: TransactionalPreviewBuilder = TransactionalPreviewBuilder(),
         netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder = NetlifyDeployPreviewBuilder(),
-        renderedMessageCache: RenderedMessageCache = .shared
+        renderedMessageCache: RenderedMessageCache = .shared,
+        fallbackWillLoad: @escaping @Sendable () -> Void = {}
     ) {
         self.previewSourceLoader = previewSourceLoader
         self.htmlContentLoader = htmlContentLoader
@@ -97,6 +100,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         self.transactionalPreviewBuilder = transactionalPreviewBuilder
         self.netlifyDeployPreviewBuilder = netlifyDeployPreviewBuilder
         self.renderedMessageCache = renderedMessageCache
+        self.fallbackWillLoad = fallbackWillLoad
     }
 
     func loadPreview(request: EmailPreviewPipelineRequest) async -> EmailPreviewRenderModel? {
@@ -115,6 +119,11 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         ),
               previewSource.canonicalHTML != nil,
               await accountGenerationsAreCurrent(accountGenerations) else {
+            // A cancelled load (its row left the screen, or its load key changed) is answered
+            // nil by the cache, which is no lack of a source: the fallback would be a whole
+            // preview prepare for a card nobody shows (architecture review 2026-11,
+            // chat-transcript-ui#5).
+            guard !Task.isCancelled else { return nil }
             if let fallbackPreview = await loadFallbackHTMLPreview(
                 request: request,
                 accountGenerations: accountGenerations
@@ -289,6 +298,9 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                 )
             )
         }) else {
+            // As in `loadPreview`: a cancelled render-model producer's nil is no lack of HTML, and
+            // the fallback would prepare the preview again for nobody.
+            guard !Task.isCancelled else { return nil }
             return await loadFallbackHTMLPreview(
                 request: request,
                 accountGenerations: accountGenerations
@@ -395,6 +407,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         request: EmailPreviewPipelineRequest,
         accountGenerations: AccountGenerations
     ) async -> EmailPreviewRenderModel? {
+        fallbackWillLoad()
         let fallback = await htmlContentLoader.loadContentWithTimeout(
             messageId: request.messageId,
             bodyStorageURI: request.bodyStorageURI,

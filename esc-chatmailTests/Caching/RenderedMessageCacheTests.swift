@@ -368,7 +368,8 @@ final class RenderedMessageCacheTests: XCTestCase {
     /// One of two callers cancelled leaves the producer running for the other.
     ///
     /// Revert-check: cancelling the producer whenever a caller leaves (dropping the
-    /// `waiterCount <= 0` guard in `waiterLeft`) fails this.
+    /// `waiterCount <= 0` checks in `waiterLeft` and `cancelIfStillWithoutCallers`) fails this;
+    /// the one in `waiterLeft` alone only spares scheduling a cancellation the other refuses.
     func testProducer_withOneOfTwoCallersCancelled_keepsRunningForTheOther() async {
         let cache = RenderedMessageCache()
         let gate = AsyncGate()
@@ -459,6 +460,158 @@ final class RenderedMessageCacheTests: XCTestCase {
         await close.value
         _ = await caller.value
         await cache.reopenAccountWork()
+    }
+
+    /// A warm (`wrappedOriginalHTML`) whose caller is cancelled finishes and stores: it exists to
+    /// have the original ready for a tap, whoever asked for it has left.
+    ///
+    /// Revert-check: `cancelsWithItsCallers: true` for `wrappedOriginalHTML` fails this.
+    func testWarm_whoseCallerIsCancelled_finishesAndStores() async {
+        let cache = RenderedMessageCache(producerCancellationGraceNanoseconds: 0)
+        let gate = AsyncGate()
+        let runs = Counter()
+        let caller = Task {
+            await cache.wrappedOriginalHTML(
+                messageId: "message-1",
+                sourceSignature: "source-1",
+                variantKey: "original"
+            ) {
+                await runs.increment()
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "<p>original</p>"
+            }
+        }
+        await gate.waitForStart()
+        caller.cancel()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        await gate.release()
+        _ = await caller.value
+
+        let again = await cache.wrappedOriginalHTML(
+            messageId: "message-1",
+            sourceSignature: "source-1",
+            variantKey: "original"
+        ) {
+            await runs.increment()
+            return "<p>again</p>"
+        }
+        XCTAssertEqual(again, "<p>original</p>", "The warm stored what it prepared")
+        let runCount = await runs.value()
+        XCTAssertEqual(runCount, 1)
+    }
+
+    /// A caller for the same key that comes within the grace takes the producer back: a card's
+    /// load restarts at a change of its load key, and the new task reaches the cache after the
+    /// old one's cancellation. It gets the producer's full value, which runs once.
+    ///
+    /// Revert-check: cancelling at once in `waiterLeft` (calling `cancelIfStillWithoutCallers`
+    /// without waiting out the grace) fails this.
+    func testProducer_takenBackWithinTheGrace_byANewCallerForItsKey() async {
+        let cache = RenderedMessageCache(producerCancellationGraceNanoseconds: 1_000_000_000)
+        let gate = AsyncGate()
+        let runs = Counter()
+        let producer: @Sendable () async -> String? = {
+            await runs.increment()
+            return await Self.valueUnlessCancelled(gate, value: "text")
+        }
+        let first = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1", producer: producer)
+        }
+        await gate.waitForStart()
+        first.cancel()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let second = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1", producer: producer)
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await gate.release()
+        let secondValue = await second.value
+        _ = await first.value
+
+        XCTAssertEqual(secondValue, "text")
+        let runCount = await runs.value()
+        XCTAssertEqual(runCount, 1, "The new caller took the running producer back")
+    }
+
+    /// A caller's hold on its snapshot ends once it has checked it, so a warning after a
+    /// producer has run still compacts the generation maps.
+    ///
+    /// Revert-check: dropping `snapshotHolderCount -= 1` from `releaseSnapshotHold` fails this
+    /// (compaction is then off for good).
+    func testSnapshotHold_endsWithItsCheck_soALaterWarningCompacts() async {
+        let cache = RenderedMessageCache()
+        _ = await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") { "text" }
+        await cache.invalidate(messageId: "message-2")
+        let before = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(before.messages, 1)
+
+        await cache.handleMemoryWarning()
+
+        let after = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(after.messages, 0)
+    }
+
+    /// A warning that finds a snapshot held owes its compaction, which is made when the last
+    /// hold is released, after that caller's check: the caller still gets its value.
+    ///
+    /// Revert-check: ignoring `isCompactionOwed` in `releaseSnapshotHold` fails this.
+    func testCompactionOwed_whileASnapshotIsHeld_isMadeWhenTheLastIsReleased() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let owner = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "text"
+            }
+        }
+        await gate.waitForStart()
+        await cache.invalidate(messageId: "message-2")
+
+        await cache.handleMemoryWarning()
+        let whileHeld = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(whileHeld.messages, 1, "Not compacted while a snapshot is held")
+
+        await gate.release()
+        let ownerValue = await owner.value
+        let afterRelease = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(ownerValue, "text")
+        XCTAssertEqual(afterRelease.messages, 0, "The owed compaction was made")
+    }
+
+    /// A joined caller whose producer was cancelled because all of its callers left, this one
+    /// too, gets nothing, even though the producer, which did not watch for cancellation, ran
+    /// to its full value.
+    ///
+    /// Revert-check: dropping the joiner's `!work.task.isCancelled` in `produceOrJoin` fails
+    /// this.
+    func testJoinedCaller_whoseProducersCallersAllLeft_getsNothing() async {
+        let cache = RenderedMessageCache(producerCancellationGraceNanoseconds: 0)
+        let gate = AsyncGate()
+        let owner = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "text"
+            }
+        }
+        await gate.waitForStart()
+        let joined = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") { "not run" }
+        }
+        await waitUntil { await cache.getStatistics().duplicateWorkAvoided == 1 }
+
+        owner.cancel()
+        joined.cancel()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        await gate.release()
+        let ownerValue = await owner.value
+        let joinedValue = await joined.value
+
+        XCTAssertNil(ownerValue)
+        XCTAssertNil(joinedValue)
     }
 
     /// Waits for the gate's release or for its task's cancellation; answers "degraded" for the
