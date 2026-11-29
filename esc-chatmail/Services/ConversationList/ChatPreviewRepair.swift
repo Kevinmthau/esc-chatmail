@@ -148,28 +148,14 @@ struct ChatPreviewRepair {
     /// after `retryCursor` (the caller's in-run retry cursor, never persisted,
     /// so every run re-checks the whole deferred list once).
     ///
-    /// Derives and applies on one context, for a caller that holds the gate
-    /// throughout. The launch pass derives with no gate held
-    /// (`deriveNextBatch`) and applies under it (`applyDerivation`).
-    func prepareNextBatch(
-        in context: NSManagedObjectContext,
-        checkpoint: Checkpoint,
-        retryAfter retryCursor: RetryCursor?,
-        limit: Int = 100
-    ) async throws -> Batch {
-        let derivation = try await deriveNextBatch(
-            in: context,
-            checkpoint: checkpoint,
-            retryAfter: retryCursor,
-            limit: limit
-        )
-        return try await applyDerivation(derivation, in: context)
-    }
-
-    /// The derive half of `prepareNextBatch`: reads the batch's rows and
-    /// derives their previews, and writes nothing. It takes no gate, so an
-    /// optimistic send or a draft save is never queued behind the HTML reads;
-    /// the caller holds an account-work lease, which a sign-out waits for.
+    /// The derive half: reads the batch's rows and derives their previews,
+    /// and writes nothing. It takes no gate, so an optimistic send or a draft
+    /// save is never queued behind the HTML reads; the caller holds an
+    /// account-work lease, which a sign-out waits for. `applyDerivation`, on
+    /// a context of its own and inside the gate, is the other half. There is
+    /// no one-step form: on one context the apply step's fetch by ID returns
+    /// the objects the derive step registered, so its compare-and-set would
+    /// compare a row with itself.
     func deriveNextBatch(
         in context: NSManagedObjectContext,
         checkpoint: Checkpoint,
@@ -228,21 +214,6 @@ struct ChatPreviewRepair {
     /// deferred only rows of a pending conversation, and with no conversation
     /// there is nothing a retry could find it by. It reads no HTML, so it runs
     /// whole in the apply step.
-    func prepareLegacyDeferredMigrationBatch(
-        in context: NSManagedObjectContext,
-        legacyDeferredMessageIDs: [String],
-        lookupChunkSize: Int = 500
-    ) async throws -> Batch {
-        try await applyLegacyDeferredMigration(
-            Derivation(
-                phase: .legacyDeferredMigration,
-                legacyDeferredMessageIDs: legacyDeferredMessageIDs,
-                legacyLookupChunkSize: lookupChunkSize
-            ),
-            in: context
-        )
-    }
-
     private func applyLegacyDeferredMigration(
         _ derivation: Derivation,
         in context: NSManagedObjectContext
@@ -309,22 +280,7 @@ struct ChatPreviewRepair {
     /// examines: a retained failed or delivery-unknown send can defer a
     /// conversation indefinitely, and every sync completion re-runs this
     /// sweep, so a sweep that finds nothing to derive is a single short hold.
-    func prepareDeferredRetryBatch(
-        in context: NSManagedObjectContext,
-        deferredConversations: [DeferredConversation],
-        after retryCursor: RetryCursor?,
-        limit: Int = 100
-    ) async throws -> Batch {
-        let derivation = try await deriveDeferredRetryBatch(
-            in: context,
-            deferredConversations: deferredConversations,
-            after: retryCursor,
-            limit: limit
-        )
-        return try await applyDeferredRetry(derivation, in: context)
-    }
-
-    private func deriveDeferredRetryBatch(
+    func deriveDeferredRetryBatch(
         in context: NSManagedObjectContext,
         deferredConversations: [DeferredConversation],
         after retryCursor: RetryCursor?,
@@ -437,14 +393,27 @@ struct ChatPreviewRepair {
                     }
                     batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
                 case .rows(let rows, let finished):
+                    var leftARowOfAPendingConversation = false
                     for row in rows {
                         guard let message = messages[row.messageID] else { continue }
+                        // As in the main scan: a row now in a conversation a
+                        // send anchors is not rewritten, and its entry stays
+                        // deferred. Today only re-homes by sync reach this,
+                        // which give the row a fresh preview of their own.
+                        if let conversation = message.conversation,
+                           pendingConversationIDs.contains(conversation.id) {
+                            leftARowOfAPendingConversation = true
+                            continue
+                        }
                         Self.write(row, to: message, recordingChangeIn: &batch)
 #if DEBUG
                         didApplyRow?(row.messageID)
 #endif
                     }
-                    if finished {
+                    if leftARowOfAPendingConversation {
+                        // Passed for this run, still deferred.
+                        batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                    } else if finished {
                         batch.retriedConversationIDs.append(entry.id)
                         batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
                     } else {
@@ -462,22 +431,8 @@ struct ChatPreviewRepair {
         }
     }
 
-    func prepareBatch(
-        in context: NSManagedObjectContext,
-        after messageID: String?,
-        startingAt firstMessageID: String? = nil,
-        limit: Int = 100
-    ) async throws -> Batch {
-        let derivation = try await deriveMainScanBatch(
-            in: context,
-            after: messageID,
-            startingAt: firstMessageID,
-            limit: limit
-        )
-        return try await applyMainScan(derivation, in: context)
-    }
-
-    private func deriveMainScanBatch(
+    /// One ID-ordered slice of the main scan, derived; see `deriveNextBatch`.
+    func deriveMainScanBatch(
         in context: NSManagedObjectContext,
         after messageID: String?,
         startingAt firstMessageID: String?,
@@ -706,7 +661,8 @@ struct ChatPreviewRepair {
                 senderEmail: message.senderEmail,
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyText,
-                handler: htmlContentHandler
+                handler: htmlContentHandler,
+                expectedAccountGeneration: generation
             )
         }
     }
@@ -721,7 +677,8 @@ struct ChatPreviewRepair {
         senderEmail: String?,
         bodyStorageURI: String?,
         bodyText: String?,
-        handler: HTMLContentHandler
+        handler: HTMLContentHandler,
+        expectedAccountGeneration: HTMLContentAccountGeneration? = nil
     ) -> String? {
         // A blank preview makes forwarded bubbles parse their lead-in from the
         // body; a stored preview would replace that lead-in.
@@ -729,7 +686,8 @@ struct ChatPreviewRepair {
         let stored = MessageBubbleContentSource.processMessage(
             messageId: messageId,
             bodyStorageURI: bodyStorageURI,
-            handler: handler
+            handler: handler,
+            expectedAccountGeneration: expectedAccountGeneration
         )
         let storedHTMLText = stored.plainText
         guard isFromMe else {

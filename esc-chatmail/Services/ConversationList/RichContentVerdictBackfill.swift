@@ -76,7 +76,8 @@ struct RichContentVerdictBackfill {
         case htmlStorageClosed
     }
 
-    /// How far back the pass stamps, by `Message.internalDate` (architecture review
+    /// How far back the pass stamps, by `Message.internalDate`, measured back from the
+    /// earlier of the device's clock and the newest received row's date (architecture review
     /// 2026-11, content-pipeline-cpu#3; 90 days decided 2026-11-29). After an epoch bump
     /// every stored verdict reads as unknown, and stamping only recent mail eagerly spares
     /// a walk of every received body in the mailbox. An older row stays unknown, which is
@@ -92,6 +93,18 @@ struct RichContentVerdictBackfill {
     var rowQuarantine: LaunchPassRowQuarantine?
     /// The clock the window is measured back from.
     var now: @Sendable () -> Date = { Date() }
+
+    /// The newest received row's `internalDate`: one row, newest first, which SQLite reads
+    /// off the index on it (`ScaleQueryPlanTests`). Call on `context`'s queue.
+    static func newestReceivedDate(in context: NSManagedObjectContext) throws -> Date? {
+        let request = NSFetchRequest<NSDictionary>(entityName: "Message")
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["internalDate"]
+        request.predicate = NSPredicate(format: "isFromMe == NO")
+        request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
+        request.fetchLimit = 1
+        return try context.fetch(request).first?["internalDate"] as? Date
+    }
 
     /// Stamps one slice of received rows after `cursor`, newest first by date and, among
     /// equal dates, by ID, so the chats people open are stamped first. Only rows inside
@@ -112,11 +125,18 @@ struct RichContentVerdictBackfill {
         // cancellation check after it discards the result. The batch size, not a per-row
         // check, is what bounds how long the caller's lease is held.
         try Task.checkCancellation()
-        let cutoff = now().addingTimeInterval(-Self.recencyWindow)
+        let now = self.now()
         return try await context.perform {
             guard let generation = htmlContentHandler.captureAccountGeneration() else {
                 throw BackfillError.htmlStorageClosed
             }
+            // Measured back from the earlier of the device's clock and the newest received
+            // row's date, which is Gmail's, so the server's clock. With the device's clock
+            // alone, one set 90 or more days ahead put the cutoff after every row: the first
+            // batch found nothing, drained, and latched a pass that had stamped nothing. A
+            // clock set back widens the window, which reads more rows and skips none.
+            let reference = try Self.newestReceivedDate(in: context).map { min($0, now) } ?? now
+            let cutoff = reference.addingTimeInterval(-Self.recencyWindow)
 
             let request = Message.fetchRequest()
             var predicates = [
@@ -124,9 +144,11 @@ struct RichContentVerdictBackfill {
                 NSPredicate(format: "internalDate >= %@", cutoff as NSDate)
             ]
             if let cursor {
-                // A keyset after the cursor in the sort's order. The first term bounds the
-                // date range from above, so SQLite searches the index between the two
-                // dates. The ID tie-break compares as the sort does: both are a plain
+                // A keyset after the cursor in the sort's order. The first term is part of
+                // it: the `OR` alone admits every row with a lower ID, newer dates included,
+                // which a batch would read again. It also bounds the date range from above,
+                // so SQLite searches the index between the two dates. The ID tie-break
+                // compares as the sort does: both are a plain
                 // comparison of the stored strings (BINARY on SQLite), never a localized
                 // one, or rows of one date would be skipped or read twice at a batch's
                 // edge (`RichContentVerdictBackfillTests`, on a SQLite store).
