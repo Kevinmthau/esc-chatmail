@@ -21,7 +21,7 @@ protocol ComposeSendServicing: AnyObject {
         references: [String],
         originalMessage: QuotedMessage?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult
     func sendNew(
@@ -31,7 +31,7 @@ protocol ComposeSendServicing: AnyObject {
         subject: String?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
         inlineAttachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult
     @MainActor func recordSendFailureReason(optimisticMessageID: String, reason: String)

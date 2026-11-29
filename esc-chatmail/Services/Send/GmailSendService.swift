@@ -45,6 +45,15 @@ final class GmailSendService: ObservableObject {
     // MARK: - Public API
 
     /// Sends a new email (not a reply).
+    ///
+    /// `messageId` and `beforeTransmission` have no defaults, here and on
+    /// `sendReply` (architecture review 2026-11, invariant-enforcement#4).
+    /// `messageId` is the deterministic RFC Message-ID
+    /// (`MimeBuilder.messageId(forOptimisticMessageID:)`) by which sync
+    /// matches the echo; defaulted to nil, a direct caller's send got a random
+    /// one, whose echo matched nothing. `beforeTransmission` is the
+    /// transmission barrier, which records the durable admission marker;
+    /// defaulted to `{}`, a direct caller's send had none.
     nonisolated func sendNew(
         to recipients: [String],
         body: String,
@@ -52,8 +61,8 @@ final class GmailSendService: ObservableObject {
         subject: String? = nil,
         attachmentInfos: [AttachmentInfo] = [],
         inlineAttachmentInfos: [AttachmentInfo] = [],
-        messageId: String? = nil,
-        beforeTransmission: @Sendable () async throws -> Void = {}
+        messageId: String,
+        beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> SendResult {
         let (fromEmail, fromName) = await MainActor.run { (authSession.userEmail, authSession.userName) }
         guard let fromEmail = fromEmail else {
@@ -93,8 +102,8 @@ final class GmailSendService: ObservableObject {
         references: [String],
         originalMessage: QuotedMessage? = nil,
         attachmentInfos: [AttachmentInfo] = [],
-        messageId: String? = nil,
-        beforeTransmission: @Sendable () async throws -> Void = {}
+        messageId: String,
+        beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> SendResult {
         let sessionFrom = await MainActor.run { (authSession.userEmail, authSession.userName) }
         let resolvedFromEmail = fromEmail ?? sessionFrom.0
@@ -151,31 +160,55 @@ final class GmailSendService: ObservableObject {
                 throw SendError.ambiguousDelivery(error.localizedDescription)
             }
         } catch let error as APIError {
-            throw mapSendError(error)
+            throw Self.mapSendError(error)
         } catch is CancellationError {
             // A custom API client may surface cancellation directly. Once the
             // call began, conservatively preserve it as an ambiguous send.
             throw SendError.ambiguousDelivery("Gmail may have accepted the message before cancellation")
         } catch {
-            throw SendError.apiError(error.localizedDescription)
+            throw Self.sendError(forUnclassifiedFailure: error)
         }
     }
 
-    private nonisolated func mapSendError(_ error: APIError) -> SendError {
-        switch error {
-        case .authenticationError:
-            return .authenticationFailed
-        case .invalidURL:
-            return .apiError("Invalid API URL")
-        case .serverError, .timeout, .decodingError:
+    /// An `APIError` the client let through as raw. The real client wraps
+    /// every ambiguous one, so this is asked only of a definite rejection or of
+    /// a custom client's error, and the classification is
+    /// `APIError.nonIdempotentSendProof`'s, never a list of its own: until
+    /// 2026-11-29 this switch listed the ambiguous cases and sent the rest to
+    /// `default:` as definite, beside a second such list in the client.
+    nonisolated static func mapSendError(_ error: APIError) -> SendError {
+        switch error.nonIdempotentSendProof {
+        case .mayHaveCommitted:
             return .ambiguousDelivery(error.localizedDescription)
-        case .networkError(let underlying):
-            if ConnectionErrorDetector.isPreTransmissionError(underlying) {
+        case .notCommitted:
+            // The words alone are chosen here; the classification is above.
+            switch error {
+            case .authenticationError:
+                return .authenticationFailed
+            case .invalidURL:
+                return .apiError("Invalid API URL")
+            default:
                 return .apiError(error.localizedDescription)
             }
-            return .ambiguousDelivery(error.localizedDescription)
-        default:
+        }
+    }
+
+    /// An error after the call began that is neither the client's
+    /// `GmailMessageSendError` nor an `APIError` nor a cancellation. Only what
+    /// proves the message never left the device is a definite failure: a
+    /// connection-establishment error, or the retry engine's cancellation
+    /// between attempts with no request in flight. Anything else is "Delivery
+    /// unknown" (architecture review 2026-11, invariant-enforcement#4). Until
+    /// 2026-11-29 every such error was definite, so an unknown error from a
+    /// custom client after the barrier was retained as "Not sent", whose Edit
+    /// and resend could deliver the message twice. The real client already
+    /// wraps every other error as `.ambiguousDelivery`
+    /// (`GmailAPIClient.isAmbiguousSendFailure`), so for it nothing changed.
+    nonisolated static func sendError(forUnclassifiedFailure error: Error) -> SendError {
+        if error is GmailAPIClient.RetryCancelledBeforeRetransmission
+            || ConnectionErrorDetector.isPreTransmissionError(error) {
             return .apiError(error.localizedDescription)
         }
+        return .ambiguousDelivery(error.localizedDescription)
     }
 }
