@@ -54,6 +54,14 @@ extension DataCleanupService {
     /// read live before; the first pass after that brings every conversation
     /// naming an address either rule took as the user's onto the new one.
     ///
+    /// The account's own addresses are the rest of the set every hash leaves
+    /// out, and the same pass brings the stored conversations onto them when
+    /// Gmail adds or removes a send-as address (`AccountAddressChange`, against
+    /// `AppliedAccountAddresses`). The router hashes with a new send-as list
+    /// from the run that fetched it, so without this an archived chat whose
+    /// rows name an address that became the user's kept its old hash, and new
+    /// mail from that person opened a chat beside it.
+    ///
     /// - Parameter knownAddresses: The account's addresses, when the caller
     ///   has them before the `Account` row is saved (the initial sync); nil
     ///   reads them from the row.
@@ -89,12 +97,22 @@ extension DataCleanupService {
             knownAddresses: known,
             legacyOfLastRead: contactLinkStore.legacySelfAddressesOfLastRead()
         )
+        let accountChange = known.isEmpty ? AccountAddressChange.none : AccountAddressChange(
+            applied: appliedAccountAddresses.addresses(forKnown: known),
+            current: known,
+            contactSelfSets: [
+                selfAddresses,
+                routedBefore,
+                contactLinkStore.appliedSelfAddresses(forKnown: known),
+            ].compactMap { $0 }
+        )
         // The steady state, and the whole pass without Contacts access: a few
         // comparisons, and no conversation read.
-        guard links != applied || selfChange.needsPass else { return false }
+        guard links != applied || selfChange.needsPass || accountChange.needsPass else { return false }
 
         let changedAddresses = links.addressesLinkedDifferently(from: applied)
             .union(selfChange.changedAddresses)
+            .union(accountChange.changedAddresses)
         let outcome = await fixAndMergeIncorrectParticipantHashes(
             in: context,
             scope: .conversationsNaming(changedAddresses)
@@ -105,6 +123,9 @@ extension DataCleanupService {
             contactLinkStore.markAppliedToConversations(links)
             if selfChange.isRecordable {
                 contactLinkStore.markSelfAddressesApplied(selfAddresses, knownAddresses: known)
+            }
+            if accountChange.needsPass {
+                appliedAccountAddresses.markApplied(known)
             }
             Log.info(
                 "Applied contact-linked addresses to conversations (\(changedAddresses.count) changed address(es))",
@@ -248,6 +269,71 @@ extension DataCleanupService {
             }
             changedAddresses = changed
             needsPass = forced || !changed.isEmpty
+        }
+
+        private static func noteToSelfKey(known: Set<String>, contactAddresses: Set<String>) -> String? {
+            known.union(contactAddresses).sorted().first
+        }
+    }
+
+    /// Which stored conversations a change in the account's own addresses
+    /// moves: an address Gmail lists as a send-as address now, or no longer.
+    ///
+    /// A conversation that names an address that came into the set is given
+    /// the hash the router now makes, archived ones included, and active ones
+    /// that come to share a hash are merged. One that names an address that
+    /// left it is given its new hash too, and moves no message: as with an
+    /// unlinked address, mail from it opens a chat of its own again. A
+    /// conversation stored while an address was the user's has no row for it,
+    /// so it is not reached when the address leaves the set.
+    struct AccountAddressChange: Equatable {
+        /// The addresses whose conversations are given their hash again: every
+        /// conversation with a participant row for one of them.
+        let changedAddresses: Set<String>
+
+        /// Whether the pass has anything to do for the account's addresses,
+        /// and so whether `current` is recorded once it completes.
+        var needsPass: Bool { !changedAddresses.isEmpty }
+
+        /// Nothing to do for the account's addresses.
+        static let none = AccountAddressChange(changedAddresses: [])
+
+        private init(changedAddresses: Set<String>) {
+            self.changedAddresses = changedAddresses
+        }
+
+        /// - Parameters:
+        ///   - applied: The account addresses this account's stored
+        ///     conversations were last brought in line with
+        ///     (`AppliedAccountAddresses`), or nil when none was recorded for
+        ///     it. Until one is, any of the current addresses may have been
+        ///     one the account did not have yet when a conversation naming it
+        ///     was stored (the record is new, and a sign-out removes it), so
+        ///     every one is in scope once: normally only the note-to-self
+        ///     chat has a row for one of them, and giving a conversation the
+        ///     hash it already has changes nothing.
+        ///   - current: The account's address and send-as addresses now.
+        ///   - contactSelfSets: The user's own addresses Contacts add: as
+        ///     adopted now, as routed before this pass, and as last applied.
+        ///     With the account's they make the note-to-self key.
+        init(applied: Set<String>?, current: Set<String>, contactSelfSets: [Set<String>]) {
+            let contactSets = contactSelfSets.isEmpty ? [[]] : contactSelfSets
+            let keysNow = contactSets.compactMap { Self.noteToSelfKey(known: current, contactAddresses: $0) }
+            guard let applied else {
+                changedAddresses = current.union(keysNow)
+                return
+            }
+            var changed = applied.symmetricDifference(current)
+            if !changed.isEmpty {
+                // A note-to-self chat is keyed on the first of the user's
+                // addresses in sorted order (`makeParticipantSetIdentity`), and
+                // its one row is that address, which need not be one that
+                // changed: a send-as address added that sorts first moves the
+                // key, and the chat holding the old key names only the old one.
+                changed.formUnion(keysNow)
+                changed.formUnion(contactSets.compactMap { Self.noteToSelfKey(known: applied, contactAddresses: $0) })
+            }
+            changedAddresses = changed
         }
 
         private static func noteToSelfKey(known: Set<String>, contactAddresses: Set<String>) -> String? {

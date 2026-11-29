@@ -989,6 +989,90 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertNil(failedSaveCheckpoint)
     }
 
+    /// The send-as list a run fetched is only staged in its context, so the refresh is
+    /// recorded only once the save carrying it has succeeded. A run whose final save
+    /// fails leaves the refresh due, and the next run fetches the list again and records
+    /// it. Until 2026-11-29 the time was recorded at the refresh: the failed run kept it
+    /// and lost the list, and for 24 hours every run read the stored list Gmail had
+    /// replaced (architecture review 2026-11, data-model#6).
+    ///
+    /// Revert-check: the `recordSuccessfulRefresh` in the run's `commit` closure of
+    /// `IncrementalSyncOrchestrator.performSync` moved back to `refreshSendAsAliases`
+    /// (the refresh is recorded though the save failed).
+    @MainActor
+    func testFailedFinalSave_leavesTheSendAsRefreshDue_andTheNextRunRecordsIt() async throws {
+        let alias = "alias.\(UUID().uuidString.prefix(8).lowercased())@example.com"
+        addTeardownBlock {
+            // The run hands its list to the process's alias managers.
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        // A deletion keeps the run whole: its final save is its only save.
+        let slice = HistoryResponse(
+            history: [
+                HistoryRecord(
+                    id: "5000",
+                    messages: nil,
+                    messagesAdded: nil,
+                    messagesDeleted: [
+                        HistoryMessageDeleted(message: MessageListItem(id: "m-unknown", threadId: "t-unknown"))
+                    ],
+                    labelsAdded: nil,
+                    labelsRemoved: nil
+                )
+            ],
+            nextPageToken: nil,
+            historyId: "2000"
+        )
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: slice)])
+        apiClient.sendAsResponse = [
+            SendAs(
+                sendAsEmail: alias,
+                displayName: nil,
+                replyToAddress: nil,
+                signature: nil,
+                isPrimary: false,
+                isDefault: false,
+                treatAsAlias: true,
+                verificationStatus: "accepted"
+            )
+        ]
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        let failingContext = makeFailingSaveContext()
+        let sawStagedListAtSaveTime = LockedFlag()
+        failingContext.onSaveAttempt = { [weak failingContext] _ in
+            guard let failingContext else { return }
+            if failingContext.updatedObjects.contains(where: { ($0 as? Account)?.aliasesArray.contains(alias) == true }) {
+                sawStagedListAtSaveTime.set()
+            }
+        }
+
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { failingContext }).performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed final save must abort the run")
+        } catch {
+            // Expected: the scripted save failure surfaces as a thrown error.
+        }
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 1, "Positive control: the run fetched the list")
+        XCTAssertTrue(sawStagedListAtSaveTime.value, "Positive control: the failed save is the one carrying the list")
+        XCTAssertNil(defaults.object(forKey: refreshKey), "A list the save did not carry is no refresh")
+        XCTAssertTrue(SendAsAliasRefreshPolicy(userDefaults: defaults).shouldRefresh(accountEmail: Self.myEmail))
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 2, "The next run fetches the list again")
+        XCTAssertGreaterThan(defaults.double(forKey: refreshKey), 0)
+        let storedAliases = try await fetchAccountAliases()
+        XCTAssertTrue(storedAliases.contains(alias))
+    }
+
     /// The failure-side mirror of testFailingRunCommitsDeferredLedgerRowsWithFrozenCursor:
     /// when the final save fails, the staged deferred rows die with the
     /// context (nothing reaches the store), including its checkpointed strike.
@@ -3811,6 +3895,15 @@ final class IncrementalSyncCursorTests: XCTestCase {
             account.historyId = historyId
         }
         try await coreDataStack.saveAsync(context: context)
+    }
+
+    private func fetchAccountAliases() async throws -> [String] {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Account.fetchRequest()
+            request.fetchLimit = 1
+            return try context.fetch(request).first?.aliasesArray ?? []
+        }
     }
 
     @MainActor

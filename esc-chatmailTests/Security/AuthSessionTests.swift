@@ -3211,6 +3211,26 @@ final class AuthSessionTests: XCTestCase {
         )
     }
 
+    // Revert-check: fails if `clearAccountScopedSyncDefaults()` stops calling
+    // `AppliedAccountAddresses.forget(in:)`. The record holds the account's
+    // address and its send-as addresses.
+    func testSignOut_appliedAccountAddresses_areRemoved() async {
+        let defaults = makeDefaults()
+        AppliedAccountAddresses(defaults: defaults).markApplied(["person@example.com", "alias@example.com"])
+        XCTAssertNotNil(
+            defaults.object(forKey: AppliedAccountAddresses.defaultsKey),
+            "Precondition: the record is in the injected defaults"
+        )
+        let session = makeAuthSession(userDefaults: defaults)
+
+        await session.signOut()
+
+        XCTAssertNil(
+            defaults.object(forKey: AppliedAccountAddresses.defaultsKey),
+            "A sign-out must not leave the account's addresses in the preferences"
+        )
+    }
+
     func testAccountPreparationReplacesStoreWhenMatchingAndForeignAccountRowsCoexist() async throws {
         let resetScript = AuthSessionStoreResetScript()
         let session = makeAuthSession(
