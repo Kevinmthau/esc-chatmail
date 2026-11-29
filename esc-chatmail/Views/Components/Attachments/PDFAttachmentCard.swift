@@ -97,7 +97,7 @@ struct PDFAttachmentCard: View {
                 decodeSize: thumbnailDecodeSize
             )
             // Download if queued, failed, or file is missing from disk
-            if attachment.state == .queued || attachment.state == .failed || attachment.needsRedownload {
+            if attachment.state == .queued || attachment.state == .failed || attachment.needsRedownloadToDraw {
                 Task {
                     await downloader.downloadAttachmentIfNeeded(for: attachment)
                 }

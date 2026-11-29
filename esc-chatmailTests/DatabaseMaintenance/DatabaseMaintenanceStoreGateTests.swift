@@ -241,7 +241,8 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
             handedRecords.defaults.allSatisfy { $0 === defaults },
             "The cleanup's DataCleanupService records into the service's own record"
         )
-        for job in StoreHygieneRecord.Job.allCases {
+        // Content eviction is a step of the 6-hour run alone: the daily tasks run no step.
+        for job in StoreHygieneRecord.Job.allCases where job != .contentEviction {
             XCTAssertNotNil(record.lastSuccess(of: job, by: .dailyTask), "\(job)")
             XCTAssertNil(record.lastSuccess(of: job, by: .storeMaintenance), "\(job)")
         }

@@ -1537,6 +1537,50 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(forwardContext.forwardedRegularAttachments.compactMap(\.localURL), [downloadedPath])
     }
 
+    /// A body the content eviction pass removed is fetched again before the forward's draft
+    /// opens, so the forward quotes its HTML and not its plain text.
+    ///
+    /// Revert-check: the `evictedBodyMessageID` branch of `ChatViewModel.setMessageToForward`
+    /// (the draft opens at once and no body is asked for).
+    func testSetMessageToForward_evictedBody_isRecoveredBeforeTheDraftOpens() async throws {
+        let stack = TestCoreDataStack()
+        let context: NSManagedObjectContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder()
+            .withDisplayName("Test Chat")
+            .visible()
+            .recentlyActive()
+            .build(in: context)
+        let message = MessageBuilder()
+            .withId("message-forward-evicted-\(UUID().uuidString)")
+            .withSubject("Forward Me")
+            .inConversation(conversation)
+            .build(in: context)
+        message.bodyEvicted = true
+        message.bodyStorageURI = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(message.id).html").absoluteString
+        try context.save()
+
+        let recovered = ForwardDownloadRequests()
+        let chatDependencies = makeChatDependencies(
+            viewContext: context,
+            stack: stack,
+            downloadAttachmentForForwarding: { _ in },
+            recoverBodyForForwarding: { recovered.ids.append($0) }
+        )
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: chatDependencies)
+
+        viewModel.isModalShownOverApp = { false } // Whatever the test host shows.
+        viewModel.setMessageToForward(message)
+        XCTAssertNil(viewModel.destination, "The draft waits for the body")
+        let preparation = try XCTUnwrap(viewModel.forwardPreparationTask)
+        await preparation.value
+
+        XCTAssertEqual(recovered.ids, [message.id])
+        guard case .forwardCompose = viewModel.destination else {
+            return XCTFail("Expected forward compose destination")
+        }
+    }
+
     /// The draft opens late, so it must not open over what the user opened meanwhile.
     ///
     /// Revert-check: dropping `!self.hasOpenScreenOverChat` from the forward's last guard makes
@@ -1684,15 +1728,20 @@ final class ChatViewModelTests: XCTestCase {
     private func makeChatDependencies(
         viewContext: NSManagedObjectContext,
         stack: TestCoreDataStack,
-        downloadAttachmentForForwarding: @escaping @MainActor (Attachment) async -> Void
+        downloadAttachmentForForwarding: @escaping @MainActor (Attachment) async -> Void,
+        recoverBodyForForwarding: (@MainActor (String) async -> Void)? = nil
     ) -> ChatDependencies {
         let base = makeDependencies(
             authSession: makeTestAuthSession(userEmail: "me@example.com")
         ).makeChatDependencies(downloadAttachmentForForwarding: downloadAttachmentForForwarding)
+        var messaging = base.messaging
+        if let recoverBodyForForwarding {
+            messaging.recoverBodyForForwarding = recoverBodyForForwarding
+        }
         return ChatDependencies(
             session: base.session,
             content: base.content,
-            messaging: base.messaging,
+            messaging: messaging,
             contacts: base.contacts,
             storage: ChatStorageDependencies(
                 viewContext: viewContext,
@@ -2069,6 +2118,50 @@ final class ChatViewModelTests: XCTestCase {
             )
         }
         return (coordinator, context, conversation, replyTarget, viewModel, reopenChat, composerDirectory)
+    }
+
+    /// The chats a composer uses, which the content eviction pass leaves alone
+    /// (`ContentEvictionExclusions.OnScreen.current`): one with a composer on screen (the open
+    /// chat, on the Mac the one in the chat column), one whose composer left the screen and still
+    /// owns its draft, and one with a reply send that has no durable owner yet, until it ends.
+    ///
+    /// Revert-check: `ChatReplyComposerDirectory.conversationsInUse` answering an empty set, or
+    /// `ContentEvictionExclusions.OnScreen.current` leaving out its directory (the pass then
+    /// removes the open chat's bodies and originals).
+    ///
+    /// HONEST SCOPE: a composer that is released stops holding its chat because the directory
+    /// holds it weakly; that is not exercised, since nothing here proves a view model is freed.
+    /// The app's `.shared` sources are `current`'s default arguments, not run here.
+    func testConversationsInUse_composerOnScreenOwnerOffScreenOrUnpersistedSend_holdTheirChats() throws {
+        let fixture = makeComposerSendFixture()
+        let directory = fixture.composerDirectory
+        let context = fixture.context
+        let onScreenChat = ConversationBuilder().build(in: context).objectID
+        let offScreenChat = ConversationBuilder().build(in: context).objectID
+        let sendingChat = ConversationBuilder().build(in: context).objectID
+        let idleChat = ConversationBuilder().build(in: context).objectID
+        // The fixture's own chat, whose composer it presents.
+        let alreadyInUse = directory.conversationsInUse()
+
+        _ = directory.present(fixture.viewModel, for: onScreenChat)
+        let offScreen = fixture.reopenChat()
+        directory.withdraw(generation: directory.present(offScreen, for: offScreenChat), for: offScreenChat)
+        let send = directory.beginUnpersistedSend(for: sendingChat)
+
+        XCTAssertEqual(directory.conversationsInUse(), alreadyInUse.union([onScreenChat, offScreenChat, sendingChat]))
+        XCTAssertFalse(directory.conversationsInUse().contains(idleChat))
+        let onScreen = ContentEvictionExclusions.OnScreen.current(
+            composers: directory,
+            downloader: AttachmentDownloader(apiClient: MockGmailAPIClient()),
+            quickLookPaths: { ["Previews/shown.jpg"] }
+        )
+        XCTAssertEqual(onScreen.conversationObjectIDs, alreadyInUse.union([onScreenChat, offScreenChat, sendingChat]))
+        XCTAssertEqual(onScreen.downloadingMessageIDs, [])
+        XCTAssertEqual(onScreen.quickLookPaths, ["Previews/shown.jpg"])
+
+        send.end()
+        XCTAssertEqual(directory.conversationsInUse(), alreadyInUse.union([onScreenChat, offScreenChat]))
+        withExtendedLifetime(offScreen) {}
     }
 
     private func makeDraftAttachment(in context: NSManagedObjectContext) -> Attachment {

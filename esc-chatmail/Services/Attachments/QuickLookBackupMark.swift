@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The backup mark of the files Quick Look is shown.
 ///
@@ -23,9 +24,20 @@ import Foundation
 /// This makes the question moot for a share made while Quick Look is open, which is the only
 /// way Quick Look shares.
 enum QuickLookBackupMark {
+    /// How many shown Quick Looks hold each file, by its relative path: between `handOver`
+    /// and `takeBack`. Read by the content eviction pass, which leaves those files alone
+    /// (`ContentEvictionExclusions`), from the maintenance run's task, so behind a lock.
+    private static let shownCounts = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+
     /// Takes the mark off each of `urls`, the files a Quick Look about to be shown pages
     /// through.
     static func handOver(_ urls: [URL]) {
+        let relativePaths = urls.compactMap(AttachmentPaths.relativePath(from:))
+        shownCounts.withLock { counts in
+            for relativePath in relativePaths {
+                counts[relativePath, default: 0] += 1
+            }
+        }
         for url in urls {
             BackupExclusion.include(url, category: .attachment)
         }
@@ -37,6 +49,15 @@ enum QuickLookBackupMark {
         for url in urls {
             guard let relativePath = AttachmentPaths.relativePath(from: url) else { continue }
             AttachmentPaths.applyBackupPolicy(toFileAt: relativePath)
+            shownCounts.withLock { counts in
+                let remaining = (counts[relativePath] ?? 0) - 1
+                counts[relativePath] = remaining > 0 ? remaining : nil
+            }
         }
+    }
+
+    /// The relative paths of the files a Quick Look shows now.
+    static func shownRelativePaths() -> Set<String> {
+        shownCounts.withLock { Set($0.keys) }
     }
 }

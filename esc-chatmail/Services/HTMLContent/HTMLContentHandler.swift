@@ -504,6 +504,74 @@ final class HTMLContentHandler: @unchecked Sendable {
         }
     }
 
+    /// Removes the body files of messages the content eviction pass chose, which keep their
+    /// rows (`ContentEvictionPass`). One turn under the boundary's lock, so it waits for a body
+    /// read or write in progress and none starts until it has finished. A file written after
+    /// `decidedAt` (a reader's recovery saving the body again since the pass decided) is left,
+    /// and so is one written at or after `writtenBefore`, the pass's age cutoff: a message
+    /// stored again lately (taken out of Trash, say) has an old date and a new file, and its
+    /// age was read from the date. So is one whose date cannot be read, or that could not be
+    /// removed.
+    ///
+    /// Not `deleteHTML(forDeleted:…)`: that asks whether a stored row still names a file,
+    /// which every evicted body's row does.
+    ///
+    /// - Returns: The IDs among `bodies` whose files are gone now, removed here or missing
+    ///   already: the rows whose `bodyEvicted` the pass may set. Nil when the boundary is closed
+    ///   or belongs to another generation: nothing was removed.
+    func evictBodies(
+        _ bodies: [DeletedMessageBody],
+        decidedAt: Date,
+        writtenBefore: Date,
+        expectedGeneration: HTMLContentAccountGeneration
+    ) -> Set<String>? {
+        accountBoundary.perform(
+            directoryKey: directoryKey,
+            expectedGeneration: expectedGeneration
+        ) {
+            var gone = Set<String>()
+            for body in bodies {
+                var fileURLs = [messagesDirectory.appendingPathComponent("\(body.messageId).html")]
+                if let bodyStorageURI = body.bodyStorageURI,
+                   let resolvedURL = StorageURIResolver.resolve(bodyStorageURI),
+                   resolvedURL.standardizedFileURL.path != fileURLs[0].standardizedFileURL.path {
+                    fileURLs.append(resolvedURL)
+                }
+                if fileURLs.allSatisfy({ removeEvictedBodyFile(at: $0, decidedAt: decidedAt, writtenBefore: writtenBefore) }) {
+                    gone.insert(body.messageId)
+                }
+            }
+            return gone
+        }
+    }
+
+    /// Whether the file at `fileURL` is gone: removed here, or not there. False where it was
+    /// written after `decidedAt` or at or after `writtenBefore`, where its date cannot be read,
+    /// or where the removal failed.
+    private func removeEvictedBodyFile(at fileURL: URL, decidedAt: Date, writtenBefore: Date) -> Bool {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            invalidateCaches(for: fileURL)
+            return true
+        }
+        guard let modified = try? fileURL.resourceValues(
+            forKeys: [.contentModificationDateKey]
+        ).contentModificationDate,
+              modified <= decidedAt,
+              modified < writtenBefore else {
+            return false
+        }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // Gone between the two calls: what the removal wanted.
+        } catch {
+            Log.error("Evicting a message body failed", category: .general, error: error)
+            return false
+        }
+        invalidateCaches(for: fileURL)
+        return true
+    }
+
     private func removeDeletedBodyFile(at fileURL: URL, deletedAt: Date) {
         guard !DeletedRowFileReclamation.wasWrittenAfter(deletedAt, fileAt: fileURL) else {
             return

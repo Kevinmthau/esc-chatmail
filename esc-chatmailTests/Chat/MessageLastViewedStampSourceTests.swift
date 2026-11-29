@@ -15,6 +15,8 @@ final class MessageLastViewedStampSourceTests: XCTestCase {
         let allowed: Set<String> = [
             "esc-chatmail/Services/Models/Message+Extensions.swift",
             "esc-chatmail/Services/Chat/MessageLastViewedStampWrite.swift",
+            // Step 12's eviction pass: in its fetch predicates only (`agePredicate`).
+            "esc-chatmail/Services/DatabaseMaintenance/ContentEvictionPolicy.swift",
         ]
 
         let naming = try appFiles { $0.contains("lastViewedAt") }

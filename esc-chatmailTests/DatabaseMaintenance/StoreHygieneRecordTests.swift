@@ -93,6 +93,26 @@ final class StoreHygieneRecordTests: XCTestCase {
         XCTAssertTrue(summary.text.contains("Overdue: maintenancePasses, orphanFileSweeps, analyze"), summary.text)
     }
 
+    /// Content eviction is never judged overdue, though no path has recorded it in months:
+    /// only the 6-hour run runs it, and a backlog's runs each end with more to do. Its age is
+    /// still in the line.
+    ///
+    /// Revert-check: the `isJudgedOverdue` guard in `StoreHygieneRecord.launchSummary`
+    /// (content eviction is overdue and the launch line is a warning).
+    func testLaunchSummary_contentEvictionNeverRecorded_isNotOverdue() {
+        _ = record.launchSummary(now: Self.now)
+        let later = Self.now.addingTimeInterval(90 * 24 * 60 * 60)
+        for job in StoreHygieneRecord.Job.allCases where job != .contentEviction {
+            record.recordSuccess(job, by: .dailyTask, at: later.addingTimeInterval(-3_600))
+        }
+
+        let summary = record.launchSummary(now: later)
+
+        XCTAssertEqual(summary.overdueJobs, [])
+        XCTAssertFalse(summary.text.contains("Overdue"), summary.text)
+        XCTAssertTrue(summary.text.contains("contentEviction: storeMaintenance never, dailyTask never"), summary.text)
+    }
+
     /// The report carries the record under `storeHygiene`, whatever `health` holds.
     ///
     /// Revert-check: `report["storeHygiene"] = storeHygiene` in `DiagnosticsReport.makeData`.

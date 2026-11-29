@@ -190,6 +190,10 @@ struct DataCleanupService: Sendable {
     /// Injected so a test can reach a step limit or a cancellation between steps through the
     /// steps' runner.
     let purgeHistoryInSteps: @Sendable (_ cutoff: Date, _ context: NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome
+    /// The content eviction step (`ContentEvictionPass`), last of the store-hygiene steps. Nil
+    /// leaves the step out: the default is the app's pass, which is nil under unit tests, so
+    /// only a test that builds its own pass runs one.
+    let contentEviction: ContentEvictionPass?
 
     // MARK: - Initialization
 
@@ -218,7 +222,8 @@ struct DataCleanupService: Sendable {
         storeHygieneRecord: StoreHygieneRecord = .shared,
         purgeHistoryInSteps: @escaping @Sendable (Date, NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome = { cutoff, context in
             await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context)
-        }
+        },
+        contentEviction: ContentEvictionPass? = ContentEvictionPass.app
     ) {
         self.coreDataStack = coreDataStack
         self.conversationManager = conversationManager
@@ -234,6 +239,7 @@ struct DataCleanupService: Sendable {
         self.storeHygieneNow = storeHygieneNow
         self.storeHygieneRecord = storeHygieneRecord
         self.purgeHistoryInSteps = purgeHistoryInSteps
+        self.contentEviction = contentEviction
     }
 
     // MARK: - Orchestration

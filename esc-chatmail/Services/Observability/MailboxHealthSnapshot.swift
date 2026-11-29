@@ -10,8 +10,7 @@ import Foundation
 /// mailbox. While no session is published, or an account transition refuses the lease, nothing
 /// is read and only `availability` is given.
 ///
-/// When eviction lands it adds its own counts here (rows with `bodyEvicted`, attachments with
-/// `originalEvicted`), and to the field list in `DiagnosticsReport`'s doc.
+/// The content eviction pass's two counts are here too (`evictedBodies`, `evictedOriginals`).
 struct MailboxHealthSnapshot: Equatable, Sendable {
     /// Why the snapshot holds what it holds.
     enum Availability: String, Equatable, Sendable {
@@ -32,6 +31,11 @@ struct MailboxHealthSnapshot: Equatable, Sendable {
     var availability: Availability
     var messages: Reading = .unreadable
     var conversations: Reading = .unreadable
+    /// Messages whose body the content eviction pass removed (`Message.bodyEvicted`).
+    var evictedBodies: Reading = .unreadable
+    /// Attachments whose original the content eviction pass removed
+    /// (`Attachment.originalEvicted`).
+    var evictedOriginals: Reading = .unreadable
     /// Attachment rows by `Attachment.State`, keyed by its raw value, and `other` for a state no
     /// case names: they sum to the attachment rows.
     var attachmentsByState: [String: Reading] = [:]
@@ -94,6 +98,8 @@ extension MailboxHealthSnapshot {
             "availability": availability.rawValue,
             "messages": messages.jsonValue,
             "conversations": conversations.jsonValue,
+            "evictedBodies": evictedBodies.jsonValue,
+            "evictedOriginals": evictedOriginals.jsonValue,
             "attachmentsByState": values(attachmentsByState),
             "syncLedger": values(syncLedger),
             "pendingActionsByStatus": values(pendingActionsByStatus),

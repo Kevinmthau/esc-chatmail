@@ -70,6 +70,10 @@ struct MailboxHealthSnapshotReader {
             }
             snapshot.messages = Self.count("Message", nil, in: context)
             snapshot.conversations = Self.count("Conversation", nil, in: context)
+            snapshot.evictedBodies = Self.count("Message", NSPredicate(format: "bodyEvicted == YES"), in: context)
+            snapshot.evictedOriginals = Self.count(
+                "Attachment", NSPredicate(format: "originalEvicted == YES"), in: context
+            )
             snapshot.attachmentsByState = Self.attachmentCounts(in: context)
             snapshot.syncLedger = Self.syncLedgerCounts(now: now, in: context)
             for status in Self.pendingActionStatuses {
