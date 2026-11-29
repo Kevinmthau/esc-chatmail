@@ -266,10 +266,11 @@ final class VirtualScrollState: ObservableObject {
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []
-    /// Rows the latest local-send tail append published
-    /// (`publishLocalSendTailAppend`): the only rows the transcript gives an
+    /// The user's own optimistic rows the latest tail append published
+    /// (`publishTailAppend`): the only rows the transcript gives an
     /// entrance animation (`ChatRowEntranceEffect`), so initial loads,
-    /// pagination, and sync inserts appear without one. Read when a row's view
+    /// pagination, and sync inserts (appended in place or reloaded) appear
+    /// without one. Read when a row's view
     /// is first created; `setMessageWindow` clears it on the next window
     /// publication, so a row the lazy stack re-creates after scrolling away
     /// and back does not animate in again.

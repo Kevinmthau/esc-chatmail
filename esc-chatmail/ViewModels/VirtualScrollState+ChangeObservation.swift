@@ -90,12 +90,12 @@ extension VirtualScrollState {
         let knownTotalCount = estimatedTotalCountAfterLocalMessageMutation(in: notification)
         // Classified against the pre-change count and pending-event queue, so
         // it must run before the bookkeeping below mutates either.
-        let localSendTailAppend = hasVisibleInsertion &&
+        let tailAppend = hasVisibleInsertion &&
             !hasCurrentConversationDeletion &&
             !hasDeletedWindowMessage &&
             !hasOrderedDatasetUpdate &&
             !uncachedRefreshAssessment.orderedDatasetDidChange
-            ? localSendTailAppendMessages(
+            ? tailAppendMessages(
                 in: notification,
                 window: window,
                 knownTotalCount: knownTotalCount
@@ -152,12 +152,12 @@ extension VirtualScrollState {
         )
         invalidateCachedRows(for: affectedMessageIDs)
 
-        if let localSendTailAppend {
+        if let tailAppend {
             // The dataset generation was bumped above (a visible insertion),
             // so an edge preload still in flight — preloads run outside the
             // window-load lifecycle the fast path requires to be idle — drops
             // its page instead of splicing it onto the pre-append window.
-            publishLocalSendTailAppend(localSendTailAppend, to: window)
+            publishTailAppend(tailAppend, to: window)
             scheduleUnclassifiedRefreshCountReconciliationIfNeeded()
             return
         }
