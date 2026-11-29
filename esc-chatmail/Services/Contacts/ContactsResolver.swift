@@ -11,18 +11,37 @@ import CoreData
 /// - `Contacts/ContactMatch.swift`: ContactMatch class, protocol, errors
 /// - `Contacts/ContactSearchService.swift`: CNContact search and matching
 /// - `Contacts/ContactPersistenceService.swift`: Person Core Data updates
+///
+/// A match is cached (`cache`, cleared by `invalidateAllCache`), and so is a search
+/// that found no card (`missCache`), stamped with the Contacts generation read before
+/// the search and taken only while that generation is current. The generation is bumped
+/// by the resolver's own `CNContactStoreDidChange` observer, at once on the posting
+/// thread, by an authorization change and by both invalidations. Until 2026-11-28 no miss
+/// was cached, and a Gmail address on no card (the predicate cannot match it once dots
+/// and +tags are stripped) walked the whole address book with thumbnails on every bubble
+/// load, rollup rebuild and prewarm (architecture review 2026-11, contacts-person#2,
+/// scalability step 13). A search that failed is no miss and is never cached, and a miss
+/// is cached only with full access: under limited access a card the user did not share
+/// can still list the address.
 actor ContactsResolver: ContactsResolving {
     static let shared = ContactsResolver()
 
     // MARK: - Dependencies (internal for extensions)
 
-    let contactStore: CNContactStore
+    let contactReader: ContactStoreReading
     let coreDataStack: CoreDataStack
     let saveAvatar: @Sendable (String, Data) async -> String?
 
     // MARK: - State
 
     private let cache = NSCache<NSString, ContactMatch>()
+    /// Addresses a search found on no card, each with the Contacts generation read
+    /// before its search (`ContactsReadGeneration`); an entry from an earlier
+    /// generation is no answer.
+    private let missCache = NSCache<NSString, NSNumber>()
+    private let contactsGeneration: ContactsReadGeneration
+    private let notificationCenter: NotificationCenter
+    private let storeChangeObserver: NSObjectProtocol
     private var authorizationStatus: CNAuthorizationStatus
     private let authorizationStatusProvider: () -> CNAuthorizationStatus
     private let accessRequester: () async throws -> Bool
@@ -39,8 +58,9 @@ actor ContactsResolver: ContactsResolving {
 
     // MARK: - Initialization
 
-    /// The status-provider and access-requester parameters are testing seams;
-    /// production code uses `shared`.
+    /// The status-provider, access-requester, contact-reader and notification-center
+    /// parameters are testing seams; production code uses `shared`, which reads the
+    /// device's Contacts and observes `.default`.
     init(
         authorizationStatusProvider: @escaping () -> CNAuthorizationStatus = {
             CNContactStore.authorizationStatus(for: .contacts)
@@ -50,17 +70,36 @@ actor ContactsResolver: ContactsResolving {
         contactLookup: ((String) -> ContactMatch?)? = nil,
         saveAvatar: @escaping @Sendable (String, Data) async -> String? = { email, data in
             AvatarStorage.shared.saveAvatar(for: email, imageData: data)
-        }
+        },
+        contactReader: ContactStoreReading? = nil,
+        notificationCenter: NotificationCenter = .default
     ) {
         let store = CNContactStore()
-        self.contactStore = store
+        self.contactReader = contactReader ?? SystemContactStore(store: store)
         self.coreDataStack = coreDataStack
         self.contactLookup = contactLookup
         self.saveAvatar = saveAvatar
         self.cache.countLimit = 500
+        self.missCache.countLimit = 2_000
+        self.notificationCenter = notificationCenter
+        let generation = ContactsReadGeneration()
+        self.contactsGeneration = generation
+        // On the posting thread, not the actor's: a search running when Contacts change
+        // must find its generation already gone when it would stamp a miss.
+        self.storeChangeObserver = notificationCenter.addObserver(
+            forName: .CNContactStoreDidChange,
+            object: nil,
+            queue: nil
+        ) { _ in
+            generation.bump()
+        }
         self.authorizationStatusProvider = authorizationStatusProvider
         self.accessRequester = accessRequester ?? { try await store.requestAccess(for: .contacts) }
         self.authorizationStatus = authorizationStatusProvider()
+    }
+
+    deinit {
+        notificationCenter.removeObserver(storeChangeObserver)
     }
 
     // MARK: - ContactsResolving Protocol
@@ -71,6 +110,10 @@ actor ContactsResolver: ContactsResolving {
     /// lives in `requestAccessIfNeeded()`.
     public func ensureAuthorization() async throws {
         let status = authorizationStatusProvider()
+        if status != authorizationStatus {
+            // A grant, a withdrawal or limited access changes what a search can see.
+            contactsGeneration.bump()
+        }
         authorizationStatus = status
 
         if status == .authorized {
@@ -121,6 +164,9 @@ actor ContactsResolver: ContactsResolving {
         accessRequestTask = requestTask
         let updatedStatus = await requestTask.value
         accessRequestTask = nil
+        if updatedStatus != authorizationStatus {
+            contactsGeneration.bump()
+        }
         authorizationStatus = updatedStatus
 
         if isUsableAuthorizationStatus(updatedStatus) {
@@ -159,13 +205,17 @@ actor ContactsResolver: ContactsResolving {
             return nil
         }
         guard isCurrentAccountGeneration(generation) else { return nil }
+        if isKnownMiss(normalizedEmail) {
+            return nil
+        }
 
-        // Search contacts (uses extension method)
+        // Search contacts (uses extension method). The `contactLookup` seam replaces the
+        // whole search, so what it answers is never taken for a miss.
         let match: ContactMatch?
         if let contactLookup {
             match = contactLookup(normalizedEmail)
         } else {
-            match = searchContact(for: normalizedEmail)
+            match = searchAndRecordMiss(for: normalizedEmail)
         }
 
         // Cache the result
@@ -201,15 +251,39 @@ actor ContactsResolver: ContactsResolving {
 
         // Populate cache for all unique emails
         for email in uniqueEmails {
-            // Skip if already cached
-            if cache.object(forKey: email as NSString) != nil {
+            // Skip if already cached, as a match or as a miss
+            if cache.object(forKey: email as NSString) != nil || isKnownMiss(email) {
                 continue
             }
             // Search and cache
-            if let match = searchContact(for: email) {
+            if let match = searchAndRecordMiss(for: email) {
                 cache.setObject(match, forKey: email as NSString)
             }
         }
+    }
+
+    /// The search, recording a miss for an address it found on no card, under the
+    /// generation read before it, and only with full access.
+    private func searchAndRecordMiss(for normalizedEmail: String) -> ContactMatch? {
+        let readGeneration = contactsGeneration.current
+        switch searchContactResult(for: normalizedEmail) {
+        case .found(let match):
+            return match
+        case .notFound:
+            if authorizationStatus == .authorized {
+                missCache.setObject(NSNumber(value: readGeneration), forKey: normalizedEmail as NSString)
+            }
+            return nil
+        case .failed:
+            return nil
+        }
+    }
+
+    /// Whether a search under the current Contacts generation found no card for the
+    /// address.
+    private func isKnownMiss(_ normalizedEmail: String) -> Bool {
+        guard let stamp = missCache.object(forKey: normalizedEmail as NSString) else { return false }
+        return stamp.uint64Value == contactsGeneration.current
     }
 
     // MARK: - Cache Management
@@ -219,6 +293,8 @@ actor ContactsResolver: ContactsResolving {
     public func invalidateCache(for email: String) {
         let normalizedEmail = EmailNormalizer.normalize(email)
         cache.removeObject(forKey: normalizedEmail as NSString)
+        missCache.removeObject(forKey: normalizedEmail as NSString)
+        contactsGeneration.bump()
         ParticipantRollupDependencyTracker.shared.invalidate(email: normalizedEmail)
     }
 
@@ -226,6 +302,8 @@ actor ContactsResolver: ContactsResolving {
     /// Call this if a contact was modified and we don't know which emails changed.
     public func invalidateAllCache() {
         cache.removeAllObjects()
+        missCache.removeAllObjects()
+        contactsGeneration.bump()
         ParticipantRollupDependencyTracker.shared.invalidateAll()
     }
 
@@ -338,7 +416,10 @@ extension ContactsResolver {
         }
         guard isCurrentAccountGeneration(generation) else { return [:] }
 
+        // An address a search found on no card under this generation has no photo.
         let normalizedEmails = Set(emails.map { EmailNormalizer.normalize($0) })
+            .filter { !isKnownMiss($0) }
+        guard !normalizedEmails.isEmpty else { return [:] }
 
         // Uses extension method
         let results = performBatchLookup(for: normalizedEmails)
