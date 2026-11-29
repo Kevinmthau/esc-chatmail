@@ -21,6 +21,21 @@ final class ParticipantsListViewSourceTests: XCTestCase {
     /// assigning `sendersSoFar.map { Self.senderItem($0) }` there with no
     /// `ParticipantsListPolicy.sendersToDraw`, which cuts a list being resolved again back
     /// to its first batch.
+    /// The sheet hears a change of names on the main queue, where its `@State` changes: the
+    /// post can come from a background executor. And it resolves again only where
+    /// `ParticipantsListPolicy.refreshes` says so, not for every name a sync writes
+    /// (architecture review 2026-11, contacts-person#4).
+    // Revert-check: the `.receive(on: DispatchQueue.main)` on the sheet's
+    // `.personDisplayInfoDidChange` publisher, and its `ParticipantsListPolicy.refreshes`
+    // guard.
+    func testSheet_hearsANameChangeOnMain_andOnlyForItsAddresses() throws {
+        let view = try repositorySource("esc-chatmail/Views/Chat/ParticipantsListView.swift")
+        let observer = try XCTUnwrap(view.range(of: "NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)"))
+        let tail = view[observer.upperBound...].prefix(400)
+        XCTAssertTrue(tail.contains(".receive(on: DispatchQueue.main)"), String(tail))
+        XCTAssertTrue(tail.contains("guard ParticipantsListPolicy.refreshes("), String(tail))
+    }
+
     func testSendersSheet_sendersResolvedSoFar_areDrawnAsThePolicySays() throws {
         let load = try sendersLoad()
         let progress = try XCTUnwrap(

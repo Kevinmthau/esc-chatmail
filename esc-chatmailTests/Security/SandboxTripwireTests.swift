@@ -32,7 +32,9 @@ final class SandboxTripwireTests: XCTestCase {
         .orphanedAttachmentFileSweep:
             "guard SandboxTripwire.permitsDestructiveCleanup(.orphanedAttachmentFileSweep) else {",
         .retiredAccountDirectorySweep:
-            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredAccountDirectorySweep) else {"
+            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredAccountDirectorySweep) else {",
+        .retiredContactAvatarFiles:
+            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredContactAvatarFiles) else {"
     ]
 
     // Revert-check: fails if SandboxTripwire.ensureDestructiveCleanupPermitted(_:environment:)
@@ -85,7 +87,19 @@ final class SandboxTripwireTests: XCTestCase {
     }
 
     #if os(macOS)
-    /// The tripwire's only signal is `APP_SANDBOX_CONTAINER_ID`, which macOS
+    /// The signed entitlement as the running test host reads it: what the tripwire now asks
+    /// first (mac-platform#6). Run with `codex-test.sh --ci-mac-host`, an ad-hoc-signed host
+    /// whose signature keeps the App Sandbox entitlement.
+    ///
+    /// HONEST SCOPE: this checks the signal in one host, not a code path.
+    func testRealEntitlement_inSandboxedMacTestHost_readsPresent() {
+        let evidence = SandboxEvidence.current
+        print("SANDBOX-EVIDENCE entitlement=\(evidence.entitlement) containerVariable=\(evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? "absent" : "set")")
+        XCTAssertEqual(evidence.entitlement, .present)
+        XCTAssertEqual(SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: evidence), .permitted)
+    }
+
+    /// The tripwire's fallback signal is `APP_SANDBOX_CONTAINER_ID`, which macOS
     /// sets in a sandboxed process. `Scripts/run-tests.sh` runs the Mac plan
     /// only in a test host signed with the App Sandbox entitlement, so this is
     /// where the signal is first seen in a real sandboxed launch of the app.
@@ -115,8 +129,9 @@ final class SandboxTripwireTests: XCTestCase {
     // AuthSession.clearMailDerivedCaches,
     // HTMLContentHandler.deleteAllHTMLFromClosedAccount,
     // HTMLContentHandler.cleanupOrphanedFiles,
-    // AttachmentDownloader.cleanupOrphanedFiles or
-    // RetiredAccountDirectory.sweepLeftovers, moved below the function's
+    // AttachmentDownloader.cleanupOrphanedFiles,
+    // RetiredAccountDirectory.sweepLeftovers or
+    // RetiredContactAvatarFiles.removeIfNeeded, moved below the function's
     // first statement, taken out of its `#if os(macOS)` branch, or switched to
     // the non-throwing form in a throwing cleanup.
     // HONEST SCOPE: this reads source text. It proves each guard is present,

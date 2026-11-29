@@ -677,6 +677,36 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(try freshWindowIDs(limit: 3), [pendingFirst.objectID, firstSaved.objectID, secondSaved.objectID])
     }
 
+    /// A row whose sender is known to the list only by their Contacts card's name is found
+    /// by that name: the stored title is the sender's header name, here the bare address,
+    /// and a Contacts lookup writes no card name into it (architecture review 2026-11,
+    /// contacts-person#4). The search asks Contacts for the cards whose name contains the
+    /// text and matches their conversations too.
+    // Revert-check: the `ANY participants.person.email IN %@` term in
+    // `ConversationWindowProvider`'s search predicate (the row never reaches the
+    // candidates), the `hasParticipant(of:in:)` term in `ConversationFilterService.matchesSearch`
+    // (the candidate is refused in memory), and `onCardAddressesChange` in `bindFiltering`
+    // (the list is not read again once the card lookup answers).
+    func testSearch_findsARowByItsContactCardName() async throws {
+        let bob = PersonBuilder().withEmail("bob@x.example").build(in: viewContext)
+        let bobChat = makeConversation(name: "bob@x.example", snippet: "lunch?", date: 300, participant: bob)
+        _ = makeConversation(name: "Alice", snippet: "hello", date: 200)
+        try viewContext.save()
+        let viewModel = makeViewModel(
+            searchService: ConversationSearchService(
+                debounceInterval: 10_000_000,
+                cardAddressLookup: { query in
+                    query.localizedCaseInsensitiveContains("smith") ? ["bob@x.example"] : []
+                }
+            )
+        )
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.searchText = "Smith"
+
+        await waitForFilteredConversationIDs([bobChat.objectID], in: viewModel)
+    }
+
     func testSearchFetchesMatchingConversationOutsideCurrentWindow() async throws {
         let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
         let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
@@ -805,6 +835,32 @@ final class ConversationListViewModelTests: XCTestCase {
             filteredConversationIDs(in: viewModel),
             [newestVariant.objectID, olderVariant.objectID, exactMatch.objectID]
         )
+    }
+
+    /// Under All the contact set is read by nothing, so a list that appears (on iPhone,
+    /// each pop back from a chat) walks no address book; the switch to the Contacts
+    /// filter reads it then (architecture review 2026-11, contacts-person#5).
+    // Revert-check: `guard self.filterService.currentFilter.requiresContactCache` in
+    // `onAppear`'s deferred setup (the first appearance reads the set: one read in total,
+    // as the second finds it loaded).
+    func testOnAppear_underAll_readsNoContactSet() async throws {
+        _ = makeConversation(name: "Alice", snippet: "hello", date: 300)
+        try viewContext.save()
+        let reads = ContactSetReadCounter()
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in
+            reads.increment()
+            return []
+        })
+        let viewModel = makeViewModel(filterService: filterService)
+
+        viewModel.onAppear(in: viewContext)
+        // The deferred setup runs 0.5 s after the appearance; wait past it.
+        try await Task.sleep(nanoseconds: 900_000_000)
+        viewModel.onAppear(in: viewContext)
+        try await Task.sleep(nanoseconds: 900_000_000)
+
+        XCTAssertEqual(viewModel.currentFilter, .all)
+        XCTAssertEqual(reads.count, 0)
     }
 
     // Revert-check: ConversationWindowProvider.fetchFilteredWindow's
@@ -1485,5 +1541,17 @@ final class ConversationListViewModelTests: XCTestCase {
     func testRelevanceGuard_emptyOrNilUserInfo_isIrrelevant() {
         XCTAssertFalse(ConversationListViewModel.isRelevantConversationListChange(nil))
         XCTAssertFalse(ConversationListViewModel.isRelevantConversationListChange([:]))
+    }
+}
+
+/// Counts the contact set's reads; `lock` guards the count.
+private final class ContactSetReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedCount = 0
+
+    var count: Int { lock.withLock { storedCount } }
+
+    func increment() {
+        lock.withLock { storedCount += 1 }
     }
 }

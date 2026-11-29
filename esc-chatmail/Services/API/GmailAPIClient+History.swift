@@ -72,7 +72,7 @@ extension GmailAPIClient {
                 // rate-limit aborts this run as `.rateLimited` (recovery
                 // classifies it retryable at run level) instead of spinning
                 // same-request retries mid-history.
-                throw self.classify403(from: data)
+                throw self.classifyAndLog403(from: data)
 
             case 400...499:
                 // Remaining client errors (400 bad request …) are
@@ -81,6 +81,7 @@ extension GmailAPIClient {
                 if self.isInvalidHistoryPageTokenResponse(request: request, data: data) {
                     throw APIError.invalidHistoryPageToken
                 }
+                self.logClientErrorStatus(statusCode)
                 let errorMessage = self.gmailErrorMessage(from: data)
                     ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
                 throw APIError.invalidData("Gmail API \(statusCode): \(errorMessage)")

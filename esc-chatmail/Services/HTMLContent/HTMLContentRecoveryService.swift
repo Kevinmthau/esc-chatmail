@@ -83,7 +83,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
 
     init(
         gmailAPIClientProvider: @escaping @Sendable () async -> any GmailAPIClientProtocol = {
-            await MainActor.run { GmailAPIClient.shared }
+            await SharedGmailAPIClient.client()
         },
         contentHandler: HTMLContentHandler = .shared,
         noHTMLMissCacheTTL: TimeInterval = 300,

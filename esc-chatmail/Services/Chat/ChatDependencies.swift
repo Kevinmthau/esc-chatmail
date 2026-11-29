@@ -42,8 +42,6 @@ struct ChatContactDependencies {
     let participantLoader: ParticipantLoader
     let contactsResolver: any ContactsResolving
     let makeChatContactManager: @MainActor () -> ChatContactManager
-    let invalidateContactsCache: () async -> Void
-    let clearPersonCache: () async -> Void
 }
 
 struct ChatStorageDependencies {

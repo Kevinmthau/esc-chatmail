@@ -33,11 +33,14 @@ struct HistoryCollectionPhase: SyncPhase {
         input request: HistoryCollectionRequest,
         context: SyncPhaseContext
     ) async throws -> HistoryCollectionResult {
-        context.reportProgress(0, status: "Fetching history...", phase: self)
+        await context.reportProgress(0, status: "Fetching history...", phase: self)
 
         var pageToken = request.pageToken
         var latestHistoryId = request.startHistoryId
-        var allNewMessageIds: Set<String> = []
+        // In history order, each ID once, across pages too: a `Set` handed the fetch phase its
+        // 50-ID chunks in hash order (sync-persist-path#5; `HistoryProcessor.extractNewMessageIds`).
+        var allNewMessageIds: [String] = []
+        var seenNewMessageIds: Set<String> = []
         var allHistoryRecords: [HistoryRecord] = []
         var pageCount = 0
 
@@ -61,7 +64,9 @@ struct HistoryCollectionPhase: SyncPhase {
                     from: history,
                     includingExcludedMessageIDs: excludedSendEchoIDs
                 )
-                allNewMessageIds.formUnion(newIds)
+                for id in newIds where seenNewMessageIds.insert(id).inserted {
+                    allNewMessageIds.append(id)
+                }
                 // Preserve the original history records for downstream lightweight processing.
                 // Deletions and any future lightweight operations rely on the full record payload.
                 allHistoryRecords.append(contentsOf: history)
@@ -78,9 +83,9 @@ struct HistoryCollectionPhase: SyncPhase {
             // stages it with this slice's effects in the final Core Data save.
             if pageCount >= maxHistoryPages && pageToken != nil {
                 log.warning("History collection reached page limit (\(maxHistoryPages)); returning a resumable continuation")
-                context.reportProgress(1.0, status: "History slice collected", phase: self)
+                await context.reportProgress(1.0, status: "History slice collected", phase: self)
                 return HistoryCollectionResult(
-                    newMessageIds: Array(allNewMessageIds),
+                    newMessageIds: allNewMessageIds,
                     records: allHistoryRecords,
                     latestHistoryId: latestHistoryId,
                     nextPageToken: pageToken
@@ -90,10 +95,10 @@ struct HistoryCollectionPhase: SyncPhase {
 
         log.info("History collection: \(allNewMessageIds.count) unique messages, \(allHistoryRecords.count) records")
 
-        context.reportProgress(1.0, status: "History collected", phase: self)
+        await context.reportProgress(1.0, status: "History collected", phase: self)
 
         return HistoryCollectionResult(
-            newMessageIds: Array(allNewMessageIds),
+            newMessageIds: allNewMessageIds,
             records: allHistoryRecords,
             latestHistoryId: latestHistoryId,
             nextPageToken: nil
