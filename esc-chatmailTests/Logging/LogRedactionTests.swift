@@ -223,6 +223,35 @@ final class LogRedactionTests: XCTestCase {
         XCTAssertTrue(mismatch.isEmpty, mismatch.joined(separator: "\n\n"))
     }
 
+    /// The file operations' warnings name a file only through `Log.hashIdentifier`, and
+    /// say why through `Log.redact(error:)` (architecture review 2026-11,
+    /// security-privacy#4): an avatar's file name is base64 of an address, and an
+    /// attachment's is its Gmail ID. The scan above flags `url.lastPathComponent`, but not
+    /// a raw `\(path)`, which two of these warnings logged whole.
+    ///
+    /// Revert-check: put `FileSystemErrorHandler.createDirectory(atPath:)`'s warning back
+    /// on `\(path)` and this fails.
+    func testFileOperationWarnings_nameFilesOnlyByHash() throws {
+        let files = [
+            "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift",
+            "esc-chatmail/Services/Utilities/BackupExclusion.swift"
+        ]
+        var warnings = 0
+        for path in files {
+            let source = try repositorySource(path)
+            for statement in Self.logStatements(in: source) where statement.hasPrefix("Log.warning(") {
+                warnings += 1
+                for value in Self.interpolationContents(in: statement) {
+                    let allowed = value.contains("Log.hashIdentifier(")
+                        || value.contains("Log.redact(error: error)")
+                        || value.hasPrefix("excluded ?")
+                    XCTAssertTrue(allowed, "\(path): \\(\(value)) in \(statement)")
+                }
+            }
+        }
+        XCTAssertEqual(warnings, 9, "Every warning of the two files was read")
+    }
+
     /// Revert-check: fails if `logStatements` reads one line at a time again (the value on
     /// the second line is never seen), if `opensLogCall` goes back to `Log.` alone (the
     /// `ScopedLogger` call is never seen), if the `id` / `message.id` rule is dropped, or if
@@ -393,11 +422,11 @@ final class LogRedactionTests: XCTestCase {
     /// The raw interpolations that predate the scan, one fingerprint per call as
     /// `logStatements` renders it (a call that spans lines is joined with single spaces).
     /// Fixing one removes its entry; a stale entry fails the test, so the list cannot
-    /// drift. The warning- and error-level entries left here log local file names
-    /// (`FileSystemErrorHandler`, `BackupExclusion`; an avatar's file name is base64 of an
-    /// address, `AvatarStorage`, which security-privacy#4's stage 1 still asks to drop from
-    /// those warnings), a blocked redirect's host and the app's own `local_` optimistic
-    /// message IDs; none is a Gmail ID.
+    /// drift. The warning- and error-level entries left here log a blocked redirect's host
+    /// and the app's own `local_` optimistic message IDs; none is a Gmail ID. The local file
+    /// names `FileSystemErrorHandler` and `BackupExclusion` logged at warning (an avatar's
+    /// is base64 of an address, `AvatarStorage`) are hashed since 2026-11-29; their two
+    /// debug lines, which a Release build drops, still name the file.
     private static let legacyRawSensitiveLogFingerprints: Set<String> = [
         "esc-chatmail/App/FreshInstallHandler.swift|Log.warning(\"Failed to clear Core Data: \\(error)\", category: .coreData)",
         "esc-chatmail/App/FreshInstallHandler.swift|Log.warning(\"Failed to clear keychain: \\(error)\", category: .auth)",
@@ -443,12 +472,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/EmailDOM/ParsedEmail.swift|Log.diagnostic( .htmlPreview, level: .debug, \"ParsedEmailProvider event=parse-failure message=\\(key.messageId) sourceSignature=\\(key.sourceSignature) duration=\\(String(format: \"%.3f\", duration))s failures=\\(parseFailureCount)\", category: .ui )",
         "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to get file size for \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to list contents of \\(url.lastPathComponent)\", category: category)",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to copy \\(sourceURL.lastPathComponent) to \\(destinationURL.lastPathComponent)\", category: category )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to create directory at \\(url.lastPathComponent)\", category: category )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to load data from \\(url.lastPathComponent)\", category: category )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to move \\(sourceURL.lastPathComponent) to \\(destinationURL.lastPathComponent)\", category: category )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to remove item at \\(url.lastPathComponent)\", category: category )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.warning( \"Failed to write data to \\(url.lastPathComponent)\", category: category )",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): no canonical content\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): sourceKind=\\(content.sourceKind.rawValue) sourceLocation=\\(content.sourceLocation.rawValue) hasHTML=\\(content.hasHTMLSource)\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/HTMLContentHandler.swift|Log.debug(\"Failed to read creation date for \\(fileURL.lastPathComponent)\", category: .general)",
@@ -521,7 +544,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Sync/SyncReconciliation.swift|log.debug(\"Label reconciliation: no mismatches (checked \\(recentMessageIds.count - stats.notInLocalDB) local messages)\")",
         "esc-chatmail/Services/Sync/SyncReconciliation.swift|log.debug(\"Message \\(messageId) was deleted from Gmail, skipping reconciliation\")",
         "esc-chatmail/Services/TextProcessing/EmailTextProcessor.swift|Log.debug(\"Failed to create attributed string from HTML: \\(error)\", category: .message)",
-        "esc-chatmail/Services/Utilities/BackupExclusion.swift|Log.warning( \"Could not \\(excluded ? \"exclude\" : \"include\") \\(url.lastPathComponent) \\(excluded ? \"from\" : \"in\") backups\", category: category )",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView navigation failed: \\(error)\", category: .ui)",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView preview height measurement failed: \\(error)\", category: .ui)",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView provisional navigation failed: \\(error)\", category: .ui)",
