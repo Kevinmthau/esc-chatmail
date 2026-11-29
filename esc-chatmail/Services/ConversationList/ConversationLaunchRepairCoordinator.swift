@@ -152,15 +152,16 @@ final class ConversationLaunchRepairCoordinator {
         blankChatPreviewBackfillCheckpointKey
     ]
     private static let chatPreviewRepairTaskKey = "repairPersistedChatPreviews"
-    /// Rows per cleanup-sensitive hold. Each re-derivation row reads an HTML
-    /// file and runs the preview derivation while the gate is held, and an
-    /// optimistic send queued behind that hold waits for the whole batch at
-    /// this pass's background priority (the gate's continuation does not
-    /// escalate it). 100-row batches could hold it for seconds on a large,
-    /// throttled store; the per-batch lease, sync-idle check, and save are
-    /// cheap next to the derivation. Unmeasured: tune with a trace if needed.
-    /// A cancelled run does not finish its batch: `ChatPreviewRepair` stops at
-    /// the next row and the hold ends there.
+    /// Rows per lease. Each re-derivation row reads an HTML file and runs the
+    /// preview derivation under the lease, which a sign-out waits for without
+    /// being able to cancel it. The cleanup-sensitive gate is held only for the
+    /// apply step (a fetch of the batch's rows by ID, their writes and the
+    /// save), not for the derivation: until 2026-11-29 the gate was held for
+    /// all of it, and an optimistic send queued behind it waited for the whole
+    /// batch at this pass's background priority (architecture review 2026-11,
+    /// content-pipeline-cpu#3). Unmeasured: tune with a trace if needed. A
+    /// cancelled run does not finish its batch: `ChatPreviewRepair` stops at
+    /// the next row.
     static let chatPreviewRepairBatchSize = 25
 
     /// One entry per persisted-preview pass, run in order under a single
@@ -304,28 +305,40 @@ final class ConversationLaunchRepairCoordinator {
                 return .stopped
             }
             let batchCheckpoint = checkpoint
-            let batchRetryCursor = retryCursor
-            // The throwing variant on purpose: it runs the batch in this
-            // task, so `cancel()` reaches it (the cancellation handler in
-            // `ChatPreviewRepair.performBatch` and the `Task.isCancelled`
-            // guards in `prepareAndSaveChatPreviewBatch`). The non-throwing
-            // `performCleanupSensitiveMutation` runs its operation in an
-            // unstructured task this task's cancellation never reaches, so a
-            // cancelled batch derived every remaining row, saved, and
-            // checkpointed under the lease and the gate.
+            // Derived under the lease alone, in this task, so `cancel()` stops
+            // it at its next row (`ChatPreviewRepair.performBatch`) and no
+            // send or draft save waits for its HTML reads.
+            let derivation = await deriveChatPreviewBatch(
+                pass: pass,
+                lease: lease,
+                checkpoint: batchCheckpoint,
+                retryAfter: retryCursor
+            )
+            // Applied in the throwing variant on purpose: it runs the apply
+            // step in this task, so `cancel()` reaches it (the cancellation
+            // handler in `ChatPreviewRepair.performBatch` and the
+            // `Task.isCancelled` guards in `applyAndSaveChatPreviewBatch`).
+            // The non-throwing `performCleanupSensitiveMutation` runs its
+            // operation in an unstructured task this task's cancellation never
+            // reaches, so a cancelled batch saved and checkpointed under the
+            // lease and the gate.
             let batch: ChatPreviewRepair.Batch?
-            do {
-                batch = try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
-                    await self.prepareAndSaveChatPreviewBatch(
-                        pass: pass,
-                        lease: lease,
-                        checkpoint: batchCheckpoint,
-                        retryAfter: batchRetryCursor
-                    )
+            if let derivation {
+                do {
+                    batch = try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
+                        await self.applyAndSaveChatPreviewBatch(
+                            derivation,
+                            pass: pass,
+                            lease: lease,
+                            checkpoint: batchCheckpoint
+                        )
+                    }
+                } catch {
+                    // Cancelled while queued on the gate (the only error the
+                    // serializer throws here): the batch was never applied.
+                    batch = nil
                 }
-            } catch {
-                // Cancelled while queued on the gate (the only error the
-                // serializer throws here): the batch never started.
+            } else {
                 batch = nil
             }
             var isComplete = false
@@ -356,31 +369,61 @@ final class ConversationLaunchRepairCoordinator {
         return .stopped
     }
 
-    /// Runs inside the cleanup-sensitive hold, and persists the advanced
-    /// checkpoint there too, as soon as the save returns: the participant-set
-    /// split and the hash-correcting merge take the same gate and read the
-    /// deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`) to leave
-    /// deferred conversations' rows in place. Persisting after the hold would
-    /// let a split queued on the gate run between a batch that deferred a
-    /// conversation and the write that records it, and move rows the retry
-    /// then never finds. The save runs off the main actor (`saveOffMainActor`),
-    /// so the function suspends for it with the hold still held.
-    private func prepareAndSaveChatPreviewBatch(
+    /// The derive step: under the lease, with no gate held, on a context that
+    /// writes nothing. Nil when the batch could not be derived (cancelled, the
+    /// lease refused, a failed read, the HTML boundary closed), which advances
+    /// nothing.
+    private func deriveChatPreviewBatch(
         pass: ChatPreviewPass,
         lease: SyncRun,
         checkpoint: ChatPreviewRepair.Checkpoint,
         retryAfter retryCursor: ChatPreviewRepair.RetryCursor?
-    ) async -> ChatPreviewRepair.Batch? {
+    ) async -> ChatPreviewRepair.Derivation? {
         guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
         let context = storage.makeBackgroundContext()
-        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
         do {
-            let batch = try await pass.repair.prepareNextBatch(
+            return try await pass.repair.deriveNextBatch(
                 in: context,
                 checkpoint: checkpoint,
                 retryAfter: retryCursor,
                 limit: Self.chatPreviewRepairBatchSize
             )
+        } catch is CancellationError {
+            // `cancel()` landed mid-batch and the repair stopped at its next
+            // row. Nothing was written, so a later run redoes the batch: not a
+            // failure to log.
+            return nil
+        } catch {
+            Log.error("Chat preview repair will retry after an incomplete batch", category: .conversation, error: error)
+            return nil
+        }
+    }
+
+    /// The apply step. Runs inside the cleanup-sensitive hold, and persists
+    /// the advanced checkpoint there too, as soon as the save returns: the
+    /// participant-set split and the hash-correcting merge take the same gate
+    /// and read the deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`)
+    /// to leave deferred conversations' rows in place. Persisting after the
+    /// hold would let a split queued on the gate run between a batch that
+    /// deferred a conversation and the write that records it, and move rows
+    /// the retry then never finds. The pending sends are read again here, for
+    /// the same reason: a send that landed while the batch was derived defers
+    /// its conversation in this hold. The save runs off the main actor
+    /// (`saveOffMainActor`), so the function suspends for it with the hold
+    /// still held.
+    private func applyAndSaveChatPreviewBatch(
+        _ derivation: ChatPreviewRepair.Derivation,
+        pass: ChatPreviewPass,
+        lease: SyncRun,
+        checkpoint: ChatPreviewRepair.Checkpoint
+    ) async -> ChatPreviewRepair.Batch? {
+        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+        // A context of its own, so the compare-and-set reads each row as the
+        // store has it now, not as the derive step read it.
+        let context = storage.makeBackgroundContext()
+        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
+        do {
+            let batch = try await pass.repair.applyDerivation(derivation, in: context)
             guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease),
                   await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
                 await context.perform { context.rollback() }
@@ -397,10 +440,8 @@ final class ConversationLaunchRepairCoordinator {
             }
             return batch
         } catch is CancellationError {
-            // `cancel()` landed mid-batch and the repair stopped at its next
-            // row. Nothing was saved or checkpointed, so a later run redoes
-            // the batch: the same outcome as the cancellation guard above,
-            // not a failure to log.
+            // `cancel()` landed while the batch was applied. Nothing was saved
+            // or checkpointed, so a later run redoes the batch.
             await context.perform { context.rollback() }
             return nil
         } catch {

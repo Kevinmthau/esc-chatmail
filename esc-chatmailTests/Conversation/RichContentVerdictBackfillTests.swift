@@ -570,6 +570,27 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: dropping the `internalDate >= %@` term from `RichContentVerdictBackfill.prepareBatch` stamps the row older than the window.
+    func testCoordinatorBackfill_stampsOnlyTheRecencyWindow_andLatchesWhenItDrains() async throws {
+        let old = try row("001", html: richHTML)
+        old.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow + 86_400))
+        let recent = try row("002", html: richHTML)
+        recent.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow - 86_400))
+        try viewContext.save()
+        latchEarlierLaunchPasses()
+        let repair = makeCoordinator()
+
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+
+        XCTAssertTrue(flags.bool(forKey: migrationKey))
+        let stored = try await storedVerdicts()
+        // The old row stays unknown, never guessed, until a bubble load stamps it.
+        let expected: [String: RichContentVerdict] = ["001": .unknown, "002": .rich]
+        XCTAssertEqual(stored, expected)
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: the account work request made once per run in
     // `ConversationLaunchRepairCoordinator.backfillRichContentVerdicts` and checked by
     // `acquireAccountWorkLease(kind:for:)` before every batch. A request re-made after the

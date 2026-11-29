@@ -23,7 +23,7 @@ struct RichContentVerdictBackfill {
         /// The scan cursor after this batch: the lowest message ID examined so far.
         var lastMessageID: String?
         var stampedCount = 0
-        /// No received rows remain below the cursor.
+        /// No received rows inside the window remain below the cursor.
         var didDrain = false
     }
 
@@ -33,14 +33,26 @@ struct RichContentVerdictBackfill {
         case htmlStorageClosed
     }
 
+    /// How far back the pass stamps, by `Message.internalDate` (architecture review
+    /// 2026-11, content-pipeline-cpu#3; 90 days decided 2026-11-29). After an epoch bump
+    /// every stored verdict reads as unknown, and stamping only recent mail eagerly spares
+    /// a walk of every received body in the mailbox. An older row stays unknown, which is
+    /// never a guess, until a bubble load stamps it (`MessageBubbleLoader`). The attribute
+    /// is required; a NULL one would compare false in SQLite and count as older. The pass
+    /// latches its flag when the window drains. The preview pass has no window: a bubble
+    /// shows a stored preview as it is, so an old row would keep a stale one.
+    static let recencyWindow: TimeInterval = 90 * 24 * 60 * 60
+
     let htmlContentHandler: HTMLContentHandler
     /// The launch pass's poison-row guard. A quarantined row keeps its unknown
     /// verdict and the cursor moves past it; nil classifies every row.
     var rowQuarantine: LaunchPassRowQuarantine?
+    /// The clock the window is measured back from.
+    var now: @Sendable () -> Date = { Date() }
 
     /// Stamps one slice of received rows below `messageID`, newest first: descending by ID,
     /// which for Gmail's IDs is newest mail first, so the chats people open are stamped
-    /// before years-old mail.
+    /// first. Only rows inside `recencyWindow` are read.
     ///
     /// Rows already stamped under the current epoch are skipped without a read. A row whose
     /// HTML file exists but cannot be read stays unknown and is passed; a bubble load
@@ -57,13 +69,17 @@ struct RichContentVerdictBackfill {
         // cancellation check after it discards the result. The batch size, not a per-row
         // check, is what bounds how long the caller's lease is held.
         try Task.checkCancellation()
+        let cutoff = now().addingTimeInterval(-Self.recencyWindow)
         return try await context.perform {
             guard let generation = htmlContentHandler.captureAccountGeneration() else {
                 throw BackfillError.htmlStorageClosed
             }
 
             let request = Message.fetchRequest()
-            var predicates = [NSPredicate(format: "isFromMe == NO")]
+            var predicates = [
+                NSPredicate(format: "isFromMe == NO"),
+                NSPredicate(format: "internalDate >= %@", cutoff as NSDate)
+            ]
             if let messageID {
                 predicates.append(NSPredicate(format: "id < %@", messageID))
             }

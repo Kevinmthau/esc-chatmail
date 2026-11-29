@@ -4,7 +4,10 @@ import os
 
 /// Rewrites persisted `Message.chatPreviewText` in ID-ordered batches. The
 /// caller owns the account lease, pending-send serialization, save, and durable
-/// cursor checkpoint. Messages in conversations with a pending
+/// cursor checkpoint. A batch is derived with no gate held (`deriveNextBatch`)
+/// and applied inside the cleanup-sensitive gate (`applyDerivation`), which
+/// reads the pending sends again and writes a preview only where the row still
+/// holds the one the derivation saw. Messages in conversations with a pending
 /// `OutboundSendMutationRecord` are deferred, never rewritten; once the main
 /// scan drains, only those deferred conversations are retried.
 ///
@@ -18,6 +21,8 @@ import os
 ///   deferred-conversation list, including legacy checkpoint decoding
 /// - `ChatPreviewRepair+RetryAnchors.swift` - the deferred conversations
 ///   that hash-changing conversation maintenance must leave in place
+/// - `ChatPreviewRepair+Derivation.swift` - the derive step's values and the
+///   repair's error
 struct ChatPreviewRepair {
     enum Pass: Sendable {
         /// Re-derives received previews from local HTML after a derivation
@@ -138,32 +143,74 @@ struct ChatPreviewRepair {
     /// slice until the scan completes, then a slice of the deferred sweep
     /// after `retryCursor` (the caller's in-run retry cursor, never persisted,
     /// so every run re-checks the whole deferred list once).
+    ///
+    /// Derives and applies on one context, for a caller that holds the gate
+    /// throughout. The launch pass derives with no gate held
+    /// (`deriveNextBatch`) and applies under it (`applyDerivation`).
     func prepareNextBatch(
         in context: NSManagedObjectContext,
         checkpoint: Checkpoint,
         retryAfter retryCursor: RetryCursor?,
         limit: Int = 100
     ) async throws -> Batch {
+        let derivation = try await deriveNextBatch(
+            in: context,
+            checkpoint: checkpoint,
+            retryAfter: retryCursor,
+            limit: limit
+        )
+        return try await applyDerivation(derivation, in: context)
+    }
+
+    /// The derive half of `prepareNextBatch`: reads the batch's rows and
+    /// derives their previews, and writes nothing. It takes no gate, so an
+    /// optimistic send or a draft save is never queued behind the HTML reads;
+    /// the caller holds an account-work lease, which a sign-out waits for.
+    func deriveNextBatch(
+        in context: NSManagedObjectContext,
+        checkpoint: Checkpoint,
+        retryAfter retryCursor: RetryCursor?,
+        limit: Int = 100
+    ) async throws -> Derivation {
         if !checkpoint.legacyDeferredMessageIDs.isEmpty {
-            return try await prepareLegacyDeferredMigrationBatch(
-                in: context,
+            return Derivation(
+                phase: .legacyDeferredMigration,
                 legacyDeferredMessageIDs: checkpoint.legacyDeferredMessageIDs
             )
         }
         if checkpoint.isMainScanComplete {
-            return try await prepareDeferredRetryBatch(
+            return try await deriveDeferredRetryBatch(
                 in: context,
                 deferredConversations: checkpoint.deferredConversations,
                 after: retryCursor,
                 limit: limit
             )
         }
-        return try await prepareBatch(
+        return try await deriveMainScanBatch(
             in: context,
             after: checkpoint.afterMessageID,
             startingAt: checkpoint.resumeAtMessageID,
             limit: limit
         )
+    }
+
+    /// The apply half: run inside the cleanup-sensitive gate. It reads the
+    /// pending sends again, defers their conversations, and writes a derived
+    /// preview only where the row still holds the preview the derive step saw,
+    /// so a fresher one ingest wrote meanwhile is kept. The caller saves
+    /// `context` and persists the advanced checkpoint in the same hold.
+    func applyDerivation(
+        _ derivation: Derivation,
+        in context: NSManagedObjectContext
+    ) async throws -> Batch {
+        switch derivation.phase {
+        case .legacyDeferredMigration:
+            return try await applyLegacyDeferredMigration(derivation, in: context)
+        case .deferredRetry:
+            return try await applyDeferredRetry(derivation, in: context)
+        case .mainScan:
+            return try await applyMainScan(derivation, in: context)
+        }
     }
 
     /// Converts the per-message deferred list an earlier build persisted into
@@ -175,14 +222,29 @@ struct ChatPreviewRepair {
     /// match the pass leave the list, exactly as the old per-row retry dropped
     /// them. A row with no conversation is dropped too: the legacy scan
     /// deferred only rows of a pending conversation, and with no conversation
-    /// there is nothing a retry could find it by.
+    /// there is nothing a retry could find it by. It reads no HTML, so it runs
+    /// whole in the apply step.
     func prepareLegacyDeferredMigrationBatch(
         in context: NSManagedObjectContext,
         legacyDeferredMessageIDs: [String],
         lookupChunkSize: Int = 500
     ) async throws -> Batch {
-        let ids = Array(Set(legacyDeferredMessageIDs)).sorted()
-        let chunkSize = max(1, lookupChunkSize)
+        try await applyLegacyDeferredMigration(
+            Derivation(
+                phase: .legacyDeferredMigration,
+                legacyDeferredMessageIDs: legacyDeferredMessageIDs,
+                legacyLookupChunkSize: lookupChunkSize
+            ),
+            in: context
+        )
+    }
+
+    private func applyLegacyDeferredMigration(
+        _ derivation: Derivation,
+        in context: NSManagedObjectContext
+    ) async throws -> Batch {
+        let ids = Array(Set(derivation.legacyDeferredMessageIDs)).sorted()
+        let chunkSize = max(1, derivation.legacyLookupChunkSize)
         return try await Self.performBatch(in: context) { cancellation in
             var batch = Batch(phase: .legacyDeferredMigration)
             var seen = Set<UUID>()
@@ -210,9 +272,10 @@ struct ChatPreviewRepair {
     /// Re-derives the rows of deferred conversations that no longer have a
     /// pending `OutboundSendMutationRecord`. A still-pending conversation
     /// stays deferred without a fetch, let alone a disk read. The pending set
-    /// is read inside this `perform`, which the caller runs under the
-    /// cleanup-sensitive gate, so a send that lands first is seen and one that
-    /// lands after waits for this batch to save.
+    /// is read again in the apply step, which the caller runs under the
+    /// cleanup-sensitive gate, so a send that lands before it is seen there
+    /// (its conversation stays deferred and its derived rows are dropped) and
+    /// one that lands after waits for the batch to save.
     ///
     /// Deferral is per conversation, not per row, so the persisted list is
     /// bounded by the conversations that had a retained send when the scan
@@ -248,6 +311,21 @@ struct ChatPreviewRepair {
         after retryCursor: RetryCursor?,
         limit: Int = 100
     ) async throws -> Batch {
+        let derivation = try await deriveDeferredRetryBatch(
+            in: context,
+            deferredConversations: deferredConversations,
+            after: retryCursor,
+            limit: limit
+        )
+        return try await applyDeferredRetry(derivation, in: context)
+    }
+
+    private func deriveDeferredRetryBatch(
+        in context: NSManagedObjectContext,
+        deferredConversations: [DeferredConversation],
+        after retryCursor: RetryCursor?,
+        limit: Int
+    ) async throws -> Derivation {
         let remaining = deferredConversations
             .sorted { $0.sortKey < $1.sortKey }
             .filter { entry in
@@ -256,31 +334,31 @@ struct ChatPreviewRepair {
                     (entry.sortKey == retryCursor.conversationKey && retryCursor.afterMessageID != nil)
             }
         guard let lastKey = remaining.last?.sortKey else {
-            return Batch(phase: .deferredRetry, didDrain: true, retryCursor: retryCursor)
+            return Derivation(phase: .deferredRetry, didDrain: true, retryCursor: retryCursor)
         }
         let derivationLimit = max(1, limit)
         return try await Self.performBatch(in: context) { cancellation in
+            let generation = try captureHTMLGeneration()
+            // Read again by the apply step under the gate; read here so a
+            // pending conversation's rows are not derived for nothing.
             let pendingConversationIDs = try Self.pendingConversationIDs(in: context)
-            var batch = Batch(phase: .deferredRetry, retryCursor: retryCursor)
+            var derivation = Derivation(phase: .deferredRetry, retryCursor: retryCursor, lastRetryKey: lastKey)
             var derivedCount = 0
             for entry in remaining {
                 guard derivedCount < derivationLimit else { break }
                 try cancellation.check()
                 let resumeAfter = retryCursor?.conversationKey == entry.sortKey ? retryCursor?.afterMessageID : nil
-                let scope = try Self.retryScope(
+                let rowScope: NSPredicate
+                switch try Self.retryScope(
                     for: entry,
                     pendingConversationIDs: pendingConversationIDs,
                     in: context
-                )
-                let rowScope: NSPredicate
-                switch scope {
+                ) {
                 case .pending:
-                    // Stays deferred; later conversations are still examined.
-                    batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                    derivation.retryEntries.append(Derivation.RetryEntry(entry: entry, outcome: .pending))
                     continue
                 case .gone:
-                    batch.retriedConversationIDs.append(entry.id)
-                    batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                    derivation.retryEntries.append(Derivation.RetryEntry(entry: entry, outcome: .gone))
                     continue
                 case .rows(let predicate):
                     rowScope = predicate
@@ -296,21 +374,80 @@ struct ChatPreviewRepair {
                 request.fetchLimit = budget
                 request.fetchBatchSize = budget
                 let messages = try context.fetch(request)
+                var rows: [Derivation.Row] = []
                 for message in messages {
                     try cancellation.check()
-                    applyDerivedPreview(to: message, recordingChangeIn: &batch)
+                    rows.append(try derivedRow(for: message, generation: generation))
                 }
                 derivedCount += messages.count
-                if messages.count < budget {
-                    batch.retriedConversationIDs.append(entry.id)
+                derivation.retryEntries.append(Derivation.RetryEntry(
+                    entry: entry,
+                    outcome: .rows(rows, finished: messages.count < budget)
+                ))
+            }
+            return derivation
+        }
+    }
+
+    private func applyDeferredRetry(
+        _ derivation: Derivation,
+        in context: NSManagedObjectContext
+    ) async throws -> Batch {
+        guard let lastKey = derivation.lastRetryKey else {
+            return Batch(phase: .deferredRetry, didDrain: true, retryCursor: derivation.retryCursor)
+        }
+        return try await Self.performBatch(in: context) { cancellation in
+            let pendingConversationIDs = try Self.pendingConversationIDs(in: context)
+            let messages = try Self.messagesByID(
+                derivation.retryEntries.flatMap { examined -> [String] in
+                    guard case .rows(let rows, _) = examined.outcome else { return [] }
+                    return rows.map(\.messageID)
+                },
+                in: context
+            )
+            var batch = Batch(phase: .deferredRetry, retryCursor: derivation.retryCursor)
+            for examined in derivation.retryEntries {
+                try cancellation.check()
+                let entry = examined.entry
+                // Asked again under the gate: a send that landed after the
+                // derive step read the pending sends defers the entry again,
+                // and the rows derived for it are dropped.
+                let scopeNow = try Self.retryScope(
+                    for: entry,
+                    pendingConversationIDs: pendingConversationIDs,
+                    in: context
+                )
+                if case .pending = scopeNow {
                     batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
-                } else {
-                    // The budget ran out inside this conversation; the next
-                    // batch resumes after the last row derived here.
-                    batch.retryCursor = RetryCursor(
-                        conversationKey: entry.sortKey,
-                        afterMessageID: messages.last?.id
-                    )
+                    continue
+                }
+                switch examined.outcome {
+                case .pending:
+                    // Stays deferred; later conversations are still examined.
+                    batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                case .gone:
+                    // A conversation with rows again since the derive step read
+                    // none stays deferred, for the next run to derive.
+                    if case .gone = scopeNow {
+                        batch.retriedConversationIDs.append(entry.id)
+                    }
+                    batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                case .rows(let rows, let finished):
+                    for row in rows {
+                        guard let message = messages[row.messageID] else { continue }
+                        Self.write(row, to: message, recordingChangeIn: &batch)
+                    }
+                    if finished {
+                        batch.retriedConversationIDs.append(entry.id)
+                        batch.retryCursor = RetryCursor(conversationKey: entry.sortKey)
+                    } else {
+                        // The budget ran out inside this conversation; the next
+                        // batch resumes after the last row derived here.
+                        batch.retryCursor = RetryCursor(
+                            conversationKey: entry.sortKey,
+                            afterMessageID: rows.last?.messageID
+                        )
+                    }
                 }
             }
             batch.didDrain = batch.retryCursor == RetryCursor(conversationKey: lastKey)
@@ -324,7 +461,25 @@ struct ChatPreviewRepair {
         startingAt firstMessageID: String? = nil,
         limit: Int = 100
     ) async throws -> Batch {
+        let derivation = try await deriveMainScanBatch(
+            in: context,
+            after: messageID,
+            startingAt: firstMessageID,
+            limit: limit
+        )
+        return try await applyMainScan(derivation, in: context)
+    }
+
+    private func deriveMainScanBatch(
+        in context: NSManagedObjectContext,
+        after messageID: String?,
+        startingAt firstMessageID: String?,
+        limit: Int
+    ) async throws -> Derivation {
         try await Self.performBatch(in: context) { cancellation in
+            let generation = try captureHTMLGeneration()
+            // Read again by the apply step under the gate; read here so a row
+            // of a conversation already pending is not derived for nothing.
             let pendingConversationIDs = try Self.pendingConversationIDs(in: context)
             let request = Message.fetchRequest()
             var predicates = [Self.basePredicate(for: pass)]
@@ -340,23 +495,52 @@ struct ChatPreviewRepair {
             request.fetchBatchSize = max(1, limit)
             request.relationshipKeyPathsForPrefetching = ["conversation"]
             let messages = try context.fetch(request)
-            var batch = Batch(lastMessageID: messageID, didDrain: messages.isEmpty)
-            var deferredIDs = Set<UUID>()
+            var derivation = Derivation(phase: .mainScan, afterMessageID: messageID, didDrain: messages.isEmpty)
             for message in messages {
                 try cancellation.check()
                 if let conversation = message.conversation,
                    pendingConversationIDs.contains(conversation.id) {
+                    derivation.rows.append(Derivation.Row(
+                        messageID: message.id,
+                        seenPreview: message.chatPreviewText,
+                        derivedPreview: nil,
+                        wasDeferred: true
+                    ))
+                    continue
+                }
+                derivation.rows.append(try derivedRow(for: message, generation: generation))
+            }
+            return derivation
+        }
+    }
+
+    private func applyMainScan(
+        _ derivation: Derivation,
+        in context: NSManagedObjectContext
+    ) async throws -> Batch {
+        try await Self.performBatch(in: context) { cancellation in
+            let pendingConversationIDs = try Self.pendingConversationIDs(in: context)
+            let messages = try Self.messagesByID(derivation.rows.map(\.messageID), in: context)
+            var batch = Batch(lastMessageID: derivation.afterMessageID, didDrain: derivation.didDrain)
+            var deferredIDs = Set<UUID>()
+            for row in derivation.rows {
+                try cancellation.check()
+                batch.lastMessageID = row.messageID
+                // Deleted since the derive step read it: nothing to write.
+                guard let message = messages[row.messageID] else { continue }
+                if let conversation = message.conversation,
+                   row.wasDeferred || pendingConversationIDs.contains(conversation.id) {
                     // Retained failed sends can live indefinitely. Remember the
                     // conversation for a targeted retry without starving later
-                    // unrelated messages or rescanning past it.
+                    // unrelated messages or rescanning past it. A row the derive
+                    // step deferred stays deferred even if its send has cleared
+                    // since: it was not derived.
                     if deferredIDs.insert(conversation.id).inserted {
                         batch.deferredConversations.append(DeferredConversation(conversation))
                     }
-                    batch.lastMessageID = message.id
                     continue
                 }
-                applyDerivedPreview(to: message, recordingChangeIn: &batch)
-                batch.lastMessageID = message.id
+                Self.write(row, to: message, recordingChangeIn: &batch)
             }
             return batch
         }
@@ -409,25 +593,76 @@ struct ChatPreviewRepair {
         )
     }
 
-    private func applyDerivedPreview(to message: Message, recordingChangeIn batch: inout Batch) {
-        if rowQuarantine?.isQuarantined(message.id) == true {
-            return
+    /// The HTML boundary's generation for one batch. A closed boundary refuses
+    /// the batch: every read would answer nil, which is not a row with no
+    /// local HTML.
+    private func captureHTMLGeneration() throws -> HTMLContentAccountGeneration {
+        guard let generation = htmlContentHandler.captureAccountGeneration() else {
+            throw RepairError.htmlStorageClosed
+        }
+        return generation
+    }
+
+    /// Derives `message`'s preview, reading its HTML under `generation`. Throws
+    /// once the boundary has closed or moved on since the batch began, so the
+    /// batch advances nothing (architecture review 2026-11,
+    /// startup-lifecycle#5): until 2026-11-29 a closed boundary answered every
+    /// read with nil, the rows kept their old previews, and the checkpoint
+    /// advanced past them as derived, so the pass could latch complete having
+    /// derived nothing. The verdict backfill has the same fence.
+    private func derivedRow(
+        for message: Message,
+        generation: HTMLContentAccountGeneration
+    ) throws -> Derivation.Row {
+        let seenPreview = message.chatPreviewText
+        guard rowQuarantine?.isQuarantined(message.id) != true else {
+            return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: nil, wasDeferred: false)
         }
         rowQuarantine?.beginRow(message.id)
-        let derived = derivedPreview(for: message)
+        let derived = derivedPreview(for: message, generation: generation)
         rowQuarantine?.endRow()
-        if let preview = derived,
-           !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           preview != message.chatPreviewText {
-            message.chatPreviewText = preview
-            batch.changedMessageIDs.insert(message.id)
+        guard htmlContentHandler.isAccountGenerationCurrent(generation) else {
+            throw RepairError.htmlStorageClosed
         }
-        // Missing files and empty derivations preserve the existing
-        // preview; a later source recovery re-enters the ingest path.
-
 #if DEBUG
         didDeriveRow?(message.id)
 #endif
+        // Missing files and empty derivations preserve the existing
+        // preview; a later source recovery re-enters the ingest path.
+        guard let preview = derived,
+              !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              preview != seenPreview else {
+            return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: nil, wasDeferred: false)
+        }
+        return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: preview, wasDeferred: false)
+    }
+
+    /// Compare-and-set: writes `row`'s derived preview only where the row still
+    /// holds the preview the derive step saw.
+    private static func write(
+        _ row: Derivation.Row,
+        to message: Message,
+        recordingChangeIn batch: inout Batch
+    ) {
+        guard let preview = row.derivedPreview, message.chatPreviewText == row.seenPreview else { return }
+        message.chatPreviewText = preview
+        batch.changedMessageIDs.insert(message.id)
+    }
+
+    /// The rows `messageIDs` name, by ID, with their conversations. A row
+    /// deleted since the derive step read it is absent.
+    private static func messagesByID(
+        _ messageIDs: [String],
+        in context: NSManagedObjectContext
+    ) throws -> [String: Message] {
+        guard !messageIDs.isEmpty else { return [:] }
+        let request = Message.fetchRequest()
+        request.predicate = NSPredicate(format: "id IN %@", messageIDs as NSArray)
+        request.relationshipKeyPathsForPrefetching = ["conversation"]
+        return Dictionary(
+            try context.fetch(request).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
     }
 
     private static func basePredicate(for pass: Pass) -> NSPredicate {
@@ -443,12 +678,15 @@ struct ChatPreviewRepair {
         }
     }
 
-    private func derivedPreview(for message: Message) -> String? {
+    private func derivedPreview(
+        for message: Message,
+        generation: HTMLContentAccountGeneration
+    ) -> String? {
         switch pass {
         case .receivedHTMLRederivation:
-            let html = htmlContentHandler.loadHTML(for: message.id) ??
+            let html = htmlContentHandler.loadHTML(for: message.id, expectedGeneration: generation) ??
                 message.bodyStorageURI.flatMap(StorageURIResolver.resolve)
-                    .flatMap { htmlContentHandler.loadHTML(from: $0) }
+                    .flatMap { htmlContentHandler.loadHTML(from: $0, expectedGeneration: generation) }
             return MessageProcessor.deriveHTMLChatPreview(from: html)
         case .blankPreviewBackfill:
             return Self.backfilledPreview(
