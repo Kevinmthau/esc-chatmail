@@ -10,8 +10,9 @@ import Foundation
 ///   cleanup and keeps its durable reset marker instead of claiming the files
 ///   are gone, so an unsandboxed build can't sign in again rather than
 ///   deleting the user's folders.
-/// - Non-throwing callers use `permitsDestructiveCleanup(_:environment:)` and
-///   return before deleting or recreating anything.
+/// - Non-throwing callers use `permitsDestructiveCleanup(_:evidence:)` and
+///   return before deleting or recreating anything. The `environment:` forms are for
+///   tests alone.
 ///
 /// `SandboxTripwireTests` checks that every `Operation` is wired into exactly
 /// the function its raw value names, because the iOS test target can't run
