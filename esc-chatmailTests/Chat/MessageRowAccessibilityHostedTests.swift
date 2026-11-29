@@ -88,6 +88,11 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
     /// Two images and no text: the prefix is said once, on the first image, and the second is
     /// its own element with its own name.
     ///
+    /// The images' files are not on disk here, so each cell downloads its image again, from a
+    /// mock, and while it does a cell's name is its spinner's ("In progress"): read then, on
+    /// CI's iOS 26, the first cell said "Trip, In progress". So the labels are read once no cell
+    /// is downloading.
+    ///
     /// Revert-check: `prefix: leadAccessibilityPrefix` for every cell in `AttachmentGrid` (in
     /// place of the first cell's alone) fails this. A label on the grid as a whole reached no
     /// cell at all (measured), which is why the prefix goes into the grid.
@@ -95,7 +100,9 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let message = fixture.message(id: "two-images", subject: "Trip", body: "")
         fixture.attach(to: message, filename: "first.jpg", failed: false)
         fixture.attach(to: message, filename: "second.jpg", failed: false)
-        let row = try await mount(message, senderName: "Alice Contact", until: { $0.count >= 2 })
+        let row = try await mount(message, senderName: "Alice Contact", until: { elements in
+            elements.count >= 2 && !elements.contains { $0.label.contains(Self.downloadingLabel) }
+        })
 
         // The grid names its cells "Photo", not by file (as before this change).
         XCTAssertEqual(row.elements.map(\.label), ["Alice Contact, \(fixture.time(message)), Trip, Photo", "Photo"], row.dump)
@@ -221,6 +228,10 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
 
         XCTAssertEqual(row.elements.first { $0.label.contains("Standup moved") }?.label, "Bob Contact, Team, Standup moved", row.dump)
     }
+
+    /// What a cell's spinner says while its image downloads: the system's label for an
+    /// indeterminate `ProgressView`.
+    private static let downloadingLabel = "In progress"
 
     // MARK: - Mounting
 
