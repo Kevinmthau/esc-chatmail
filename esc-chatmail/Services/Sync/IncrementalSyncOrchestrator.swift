@@ -944,12 +944,12 @@ final class IncrementalSyncOrchestrator {
                     startPageToken: prior?.nextPageToken
                 ) { checkpoint in
                     let progress = 0.1 + Self.streamingRecoveryProgressFraction(for: checkpoint) * 0.7
-                    await MainActor.run {
-                        progressHandler(
-                            progress,
-                            "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
-                        )
-                    }
+                    // The orchestrator is main-actor, and so is this closure, which is not
+                    // `@Sendable`: the handler is called directly, with no hop.
+                    progressHandler(
+                        progress,
+                        "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
+                    )
                 } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
                     // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
                     try await messagePersister.saveMessages(

@@ -73,6 +73,12 @@ touched for other reasons.
   `NonSendableExitingActor` and 8 others.
   Xcode 26 (Swift 6.2, which CI builds with) was not measured, and may still
   report the July three as errors.
+- **With the project's `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`, `targeted`
+  fails** (`./Scripts/codex-build.sh SWIFT_STRICT_CONCURRENCY=targeted`):
+  every warning above is an error, and the build stops once its first files
+  have failed. Which file fails first follows the parallel compile: one run's
+  first error was at `DocumentAttachmentImporter.swift:64`, another's at
+  `ChatContactManager.swift:100`.
 - Moving the ratchet to `targeted` means making the build-setting change
   with `SWIFT_TREAT_WARNINGS_AS_ERRORS` on, so each of these warnings becomes
   an error: make `ContactMatch` Sendable, replace the `[String: Any]` action

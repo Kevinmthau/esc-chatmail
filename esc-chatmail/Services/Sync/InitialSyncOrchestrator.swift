@@ -413,12 +413,12 @@ final class InitialSyncOrchestrator {
             startPageToken: startPageToken
         ) { checkpoint in
             let progress = Self.streamingProgressFraction(for: checkpoint)
-            await MainActor.run {
-                progressHandler(
-                    progress,
-                    "Processing messages... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
-                )
-            }
+            // The orchestrator is main-actor, and so is this closure, which is not `@Sendable`:
+            // the handler is called directly, with no hop.
+            progressHandler(
+                progress,
+                "Processing messages... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
+            )
         } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
             // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
             try await messagePersister.saveMessages(

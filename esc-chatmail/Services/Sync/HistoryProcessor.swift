@@ -46,7 +46,7 @@ actor HistoryProcessor {
 
     /// Extracts message IDs that need to be fetched from history records
     /// - Parameter records: Array of history records
-    /// - Returns: Set of unique message IDs (excluding spam), deduplicated across records
+    /// - Returns: The IDs (excluding spam) in history order, each once, across records too
     /// The new messages' IDs in history order, each once (the first time it is added). An order, not
     /// a set: the fetch phase chunks these by 50, and a chunk decides, among other things, which
     /// conversation epoch a participant set's new mail joins, so hash order made that choice

@@ -77,6 +77,10 @@ struct HistoryCollectionRequest {
 
 /// Result of one bounded history collection slice.
 struct HistoryCollectionResult {
+    /// The new messages' IDs in history order, across pages, each once (the first time it is
+    /// added): the fetch phase's 50-ID chunks follow this order, and a chunk decides which
+    /// conversation epoch a participant set's new mail joins (sync-persist-path#5). Never a
+    /// `Set`'s order.
     let newMessageIds: [String]
     let records: [HistoryRecord]
     let latestHistoryId: String
