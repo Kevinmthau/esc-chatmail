@@ -5,11 +5,18 @@
 
 import { describe, expect, it } from 'vitest'
 import corpusJson from '@fixtures/golden_message_corpus.json'
-import { processChatBubbleText } from './bubble'
+import { containsHtmlTags, processChatBubbleText } from './bubble'
 import { calculateNewsletterScore } from './newsletter'
 import { extractHtmlFromRawSource } from './rawSource'
 import { createCleanedSnippet } from './preview'
 import { decodeRfc2047 } from './rfc2047Decoder'
+
+interface HtmlTagDetectionCase {
+  id: string
+  input: string
+  expectedContainsHTMLTags: boolean
+  notes?: string
+}
 
 interface PlainTextQuoteCleanupCase {
   id: string
@@ -186,5 +193,18 @@ describe('golden corpus: rfc2047DecodingCases', () => {
     // Revert-check: dropping the ASCII branch in `decodeWithCharset` fails
     // `us_ascii_eight_bit_falls_back_to_utf8`.
     expect(decodeRfc2047(scenario.input), scenario.notes).toBe(scenario.expected)
+  })
+})
+
+describe('golden corpus: htmlTagDetectionCases', () => {
+  const cases = (corpusJson as unknown as { htmlTagDetectionCases: HtmlTagDetectionCase[] })
+    .htmlTagDetectionCases
+
+  it('has cases', () => {
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  it.each(cases.map((c) => [c.id, c] as const))('%s', (_id, scenario) => {
+    expect(containsHtmlTags(scenario.input), scenario.notes).toBe(scenario.expectedContainsHTMLTags)
   })
 })
