@@ -620,16 +620,16 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
-    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `runRichContentVerdictBackfill` runs the second batch while the device is constrained, drains and latches.
-    func testCoordinatorBackfill_deviceBecomesConstrainedBetweenBatches_stopsWithItsCursorKept_andResumes() async throws {
+    // Revert-check: dropping `!stopsForDeviceState(.mailboxWalk)` from the guard in `runRichContentVerdictBackfill` runs the second batch under Low Power Mode, drains and latches.
+    func testCoordinatorBackfill_lowPowerModeBetweenBatches_stopsWithItsCursorKept_andResumes() async throws {
         let count = batchSize + 2
         for number in 1...count {
             try row(messageID(number))
         }
         try viewContext.save()
         latchEarlierLaunchPasses()
-        // The first batch's ask passes; the second batch's does not.
-        deviceState.becomeConstrained(afterUnconstrainedAnswers: 1)
+        // The first batch's ask passes; by the second batch's Low Power Mode is on.
+        deviceState.change(afterAnswers: 1, lowPowerMode: true)
         let repair = makeCoordinator()
 
         repair.backfillRichContentVerdicts()
@@ -644,7 +644,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         let afterStop = try await storedVerdicts()
         XCTAssertEqual(afterStop.values.filter { $0 == .unknown }.count, 2)
 
-        deviceState.setConstrained(false)
+        deviceState.setLowPowerMode(false)
         repair.backfillRichContentVerdicts()
         await joinBackfill(repair)
         XCTAssertTrue(flags.bool(forKey: migrationKey))
@@ -1042,7 +1042,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained() }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
         )
     }
 

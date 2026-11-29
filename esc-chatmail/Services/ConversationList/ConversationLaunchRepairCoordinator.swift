@@ -44,7 +44,7 @@ final class ConversationLaunchRepairCoordinator {
     private let htmlContentHandler: HTMLContentHandler
     private let repairTaskPriority: TaskPriority?
     /// Asked before each lease of every pass (`LaunchPassPowerPolicy`).
-    private let deviceIsConstrained: @MainActor () -> Bool
+    private let deviceIsConstrained: @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool
     private var isChatPreviewRepairRunning = false
     private var isRichContentVerdictBackfillRunning = false
     private let taskManager = ViewModelTaskManager()
@@ -83,7 +83,7 @@ final class ConversationLaunchRepairCoordinator {
     ///     `.background` jobs sat unscheduled for over a minute, and neither
     ///     polling nor joining the worker task reliably lifts jobs it has
     ///     already queued, so suites that assert on repair results timed out.
-    ///   - deviceIsConstrained: Whether the leased passes stop for now
+    ///   - deviceIsConstrained: Whether a leased pass of a kind stops for now
     ///     (`LaunchPassPowerPolicy`). Production reads `ProcessInfo`; tests pass
     ///     a value of their own, so a hot or low-power test machine changes nothing.
     init(
@@ -95,7 +95,9 @@ final class ConversationLaunchRepairCoordinator {
         accountWorkCoordinator: SyncRunCoordinator = .shared,
         htmlContentHandler: HTMLContentHandler = .shared,
         repairTaskPriority: TaskPriority? = .utility,
-        deviceIsConstrained: @escaping @MainActor () -> Bool = LaunchPassPowerPolicy.currentDeviceShouldStop
+        deviceIsConstrained: @escaping @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool = {
+            LaunchPassPowerPolicy.currentDeviceShouldStop($0)
+        }
     ) {
         self.storage = storage
         self.conversationManager = conversationManager
@@ -314,7 +316,7 @@ final class ConversationLaunchRepairCoordinator {
             await syncWaiter.waitForCurrentSyncToComplete()
             // Stopped for now, before the lease: a later pass of this run
             // would read as many bodies, so none runs either.
-            guard !stopsForDeviceState(),
+            guard !stopsForDeviceState(.mailboxWalk),
                   !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return .stopped
@@ -583,7 +585,7 @@ final class ConversationLaunchRepairCoordinator {
             // batch context's store-trump policy and from the persister
             // stamping every row it writes.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !stopsForDeviceState(),
+            guard !stopsForDeviceState(.mailboxWalk),
                   !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(
                       kind: .maintenance,
@@ -648,12 +650,13 @@ final class ConversationLaunchRepairCoordinator {
         }
     }
 
-    /// Whether a pass stops before its next lease, under Low Power Mode or heat
+    /// Whether a pass of `kind` stops before its next lease: a mailbox walk under
+    /// Low Power Mode or heat, a per-launch repair under heat alone
     /// (`LaunchPassPowerPolicy`). Every leased pass asks it. The stop latches
     /// nothing: the pass resumes at its checkpoint or cursor, or from its start,
     /// the next time it is started.
-    private func stopsForDeviceState() -> Bool {
-        guard deviceIsConstrained() else { return false }
+    private func stopsForDeviceState(_ kind: LaunchPassPowerPolicy.PassKind) -> Bool {
+        guard deviceIsConstrained(kind) else { return false }
         Log.debug("Launch repair pass stopped for now: Low Power Mode or thermal state", category: .conversation)
         return true
     }
@@ -736,7 +739,7 @@ final class ConversationLaunchRepairCoordinator {
             // Never wait for sync while holding a lease: account teardown
             // waits for leases to drain before replacing the store.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !stopsForDeviceState(),
+            guard !stopsForDeviceState(.mailboxWalk),
                   !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return
@@ -847,7 +850,7 @@ final class ConversationLaunchRepairCoordinator {
             // these rows; let it finish before rewriting titles. Never while
             // holding a lease: account teardown waits for leases to drain.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !stopsForDeviceState(),
+            guard !stopsForDeviceState(.perLaunchRepair),
                   !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return
@@ -940,7 +943,7 @@ final class ConversationLaunchRepairCoordinator {
             // batches take theirs, and the gate is the throwing variant, which
             // runs the sweep in this task, so `cancel()` reaches a sweep still
             // queued on it.
-            guard !stopsForDeviceState(),
+            guard !stopsForDeviceState(.perLaunchRepair),
                   let sweepLease = await accountWorkCoordinator.acquireAccountWorkLease(
                 kind: .maintenance,
                 for: request
@@ -968,7 +971,7 @@ final class ConversationLaunchRepairCoordinator {
             var offset = 0
             while !Task.isCancelled {
                 await syncWaiter.waitForCurrentSyncToComplete()
-                guard !stopsForDeviceState(),
+                guard !stopsForDeviceState(.perLaunchRepair),
                       !Task.isCancelled,
                       let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                     return

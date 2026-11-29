@@ -1161,11 +1161,11 @@ final class ChatPreviewRepairTests: XCTestCase {
 
     // MARK: - Stopped under Low Power Mode or heat (startup-lifecycle#5)
 
-    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `runChatPreviewPass` runs both passes while the device is constrained.
-    func testCoordinatorRepair_deviceConstrained_stopsBeforeAnyLease_latchesNothing_andResumesOnceItIsNot() async throws {
+    // Revert-check: dropping `!stopsForDeviceState(.mailboxWalk)` from the guard in `runChatPreviewPass` runs both passes under Low Power Mode.
+    func testCoordinatorRepair_lowPowerMode_stopsBeforeAnyLease_latchesNothing_andResumesOnceItIsOff() async throws {
         let row = try message("001")
         try viewContext.save()
-        deviceState.setConstrained(true)
+        deviceState.setLowPowerMode(true)
         let repair = coordinator()
 
         repair.repairPersistedChatPreviews()
@@ -1178,7 +1178,7 @@ final class ChatPreviewRepairTests: XCTestCase {
         XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
         XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.blankChatPreviewBackfillMigrationKey))
 
-        deviceState.setConstrained(false)
+        deviceState.setLowPowerMode(false)
         repair.repairPersistedChatPreviews()
         await repair.waitForChatPreviewRepairCompletion()
         viewContext.refreshAllObjects()
@@ -1781,7 +1781,7 @@ final class ChatPreviewRepairTests: XCTestCase {
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained() }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
         )
     }
 

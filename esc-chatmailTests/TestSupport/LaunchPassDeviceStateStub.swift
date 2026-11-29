@@ -1,14 +1,24 @@
 import Foundation
+@testable import esc_chatmail
 
-/// The device state a test hands `ConversationLaunchRepairCoordinator` (`deviceIsConstrained`)
-/// in place of `ProcessInfo`'s, so a test machine in Low Power Mode or running hot changes no
-/// result. Unconstrained until a test says otherwise.
+/// The device a test hands `ConversationLaunchRepairCoordinator` (`deviceIsConstrained`) in
+/// place of `ProcessInfo`'s, so a test machine in Low Power Mode or running hot changes no
+/// result. It answers through the real `LaunchPassPowerPolicy`, so a test sets the device's
+/// state and the policy decides which passes stop. Not in Low Power Mode and at a nominal
+/// thermal state until a test says otherwise.
 ///
 /// `@unchecked Sendable`: every access to the mutable state takes `lock`.
 final class LaunchPassDeviceStateStub: @unchecked Sendable {
+    private struct PendingChange {
+        var answersLeft: Int
+        var isLowPowerModeEnabled: Bool?
+        var thermalState: ProcessInfo.ThermalState?
+    }
+
     private let lock = NSLock()
-    private var constrained = false
-    private var unconstrainedAnswersLeft: Int?
+    private var isLowPowerModeEnabled = false
+    private var thermalState: ProcessInfo.ThermalState = .nominal
+    private var pendingChange: PendingChange?
     private var asks = 0
 
     /// How many times a pass has asked.
@@ -18,34 +28,49 @@ final class LaunchPassDeviceStateStub: @unchecked Sendable {
         return asks
     }
 
-    func setConstrained(_ isConstrained: Bool) {
+    func setLowPowerMode(_ enabled: Bool) {
         lock.lock()
-        constrained = isConstrained
-        unconstrainedAnswersLeft = nil
+        isLowPowerModeEnabled = enabled
+        pendingChange = nil
         lock.unlock()
     }
 
-    /// Answers unconstrained `count` more times, then constrained.
-    func becomeConstrained(afterUnconstrainedAnswers count: Int) {
+    func setThermalState(_ state: ProcessInfo.ThermalState) {
         lock.lock()
-        constrained = false
-        unconstrainedAnswersLeft = count
+        thermalState = state
+        pendingChange = nil
         lock.unlock()
     }
 
-    func isConstrained() -> Bool {
+    /// Answers `count` more times as the device is now, then as changed.
+    func change(
+        afterAnswers count: Int,
+        lowPowerMode: Bool? = nil,
+        thermalState: ProcessInfo.ThermalState? = nil
+    ) {
+        lock.lock()
+        pendingChange = PendingChange(answersLeft: count, isLowPowerModeEnabled: lowPowerMode, thermalState: thermalState)
+        lock.unlock()
+    }
+
+    func isConstrained(_ kind: LaunchPassPowerPolicy.PassKind) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         asks += 1
-        if let left = unconstrainedAnswersLeft {
-            guard left > 0 else {
-                constrained = true
-                unconstrainedAnswersLeft = nil
-                return true
+        if var change = pendingChange {
+            if change.answersLeft > 0 {
+                change.answersLeft -= 1
+                pendingChange = change
+            } else {
+                isLowPowerModeEnabled = change.isLowPowerModeEnabled ?? isLowPowerModeEnabled
+                thermalState = change.thermalState ?? thermalState
+                pendingChange = nil
             }
-            unconstrainedAnswersLeft = left - 1
-            return false
         }
-        return constrained
+        return LaunchPassPowerPolicy.shouldStop(
+            kind,
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            thermalState: thermalState
+        )
     }
 }
