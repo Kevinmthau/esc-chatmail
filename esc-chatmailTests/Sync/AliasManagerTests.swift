@@ -275,6 +275,10 @@ private final class StubRollupDependencyTracker: ParticipantRollupDependencyTrac
         )
     }
 
+    func fingerprint(for emails: ParticipantRollupDependencyEmails) -> ParticipantRollupDependencyFingerprint {
+        fingerprint(for: emails.values)
+    }
+
     func mark() -> ParticipantRollupDependencyMark {
         lock.lock()
         defer { lock.unlock() }
@@ -283,7 +287,7 @@ private final class StubRollupDependencyTracker: ParticipantRollupDependencyTrac
     }
 
     func fingerprint(
-        for emails: [String],
+        for emails: ParticipantRollupDependencyEmails,
         ifUnchangedSince mark: ParticipantRollupDependencyMark
     ) -> ParticipantRollupDependencyFingerprint? {
         lock.lock()

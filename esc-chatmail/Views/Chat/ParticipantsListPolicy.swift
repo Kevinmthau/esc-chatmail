@@ -58,6 +58,10 @@ enum ParticipantsListPolicy {
     ///
     /// What the last batch leaves is not this function's: the sheet then draws the result,
     /// which is everyone.
+    ///
+    /// A group's participants are drawn by the same rule: they are resolved in the same way,
+    /// a batch at a time, in ascending order of normalized address
+    /// (`ConversationParticipantExtractor.participantsInDisplayOrder`).
     static func sendersToDraw<Row>(
         resolvedSoFar: [Row],
         shown: [Row],

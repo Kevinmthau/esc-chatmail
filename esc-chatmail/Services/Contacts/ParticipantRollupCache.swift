@@ -47,7 +47,10 @@ final class ParticipantRollupCache {
 
     private struct CachedParticipantRollup {
         let token: ParticipantRollupCacheToken
-        let sourceEmails: [String]
+        /// Every address the entry was built from, the ones a capped walk did not resolve
+        /// included (a change to any of them evicts it), in the tracker's form, worked out
+        /// once at the store for the fingerprint each lookup takes.
+        let dependencyEmails: ParticipantRollupDependencyEmails
         let dependencyFingerprint: ParticipantRollupDependencyFingerprint
         let baseInfo: ParticipantLoader.ParticipantInfo
         var photoInfo: ParticipantLoader.ParticipantInfo?
@@ -164,7 +167,7 @@ final class ParticipantRollupCache {
         // invalidation during the upgrade then evicts it at the next lookup.
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: cachedRollup.token,
-            sourceEmails: cachedRollup.sourceEmails,
+            dependencyEmails: cachedRollup.dependencyEmails,
             dependencyFingerprint: cachedRollup.dependencyFingerprint,
             baseInfo: cachedRollup.baseInfo,
             photoInfo: cacheablePhotoInfo(from: upgradedInfo),
@@ -193,8 +196,10 @@ final class ParticipantRollupCache {
         // The check and the fingerprint the entry records, in one call: taken apart, an
         // invalidation from another thread between them was not refused, and the entry
         // recorded the fingerprint after it over a read from before it.
+        // Normalized once, for the check and for every lookup's fingerprint.
+        let dependencyEmails = ParticipantRollupDependencyEmails(sourceEmails)
         guard let dependencyFingerprint = rollupDependencyTracker.fingerprint(
-            for: sourceEmails,
+            for: dependencyEmails,
             ifUnchangedSince: dependencyMark
         ) else {
             return
@@ -219,7 +224,7 @@ final class ParticipantRollupCache {
 
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: token,
-            sourceEmails: sourceEmails,
+            dependencyEmails: dependencyEmails,
             dependencyFingerprint: dependencyFingerprint,
             baseInfo: baseInfo,
             photoInfo: cacheablePhotoInfo(from: fullInfo),
@@ -265,7 +270,7 @@ final class ParticipantRollupCache {
             return nil
         }
 
-        let currentFingerprint = rollupDependencyTracker.fingerprint(for: entry.sourceEmails)
+        let currentFingerprint = rollupDependencyTracker.fingerprint(for: entry.dependencyEmails)
         guard currentFingerprint == entry.dependencyFingerprint else {
             participantRollupCache.removeValue(forKey: cacheKey)
             return nil
