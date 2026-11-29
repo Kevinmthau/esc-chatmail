@@ -165,13 +165,16 @@ extension Message {
     @NSManaged public var richContentVerdict: Int16
     @NSManaged public var localModifiedAt: Date?
     /// When the message was last shown to the user (model 9), for the
-    /// attachments-disk line's eviction pass. Nothing writes it yet, so it is
-    /// nil on every row: its writer (a message shown in an open chat or in
-    /// the reader, stamped at most once a day) is still to be built, and until
-    /// it has run an eviction pass that reads nil as never viewed would evict
-    /// mail the user has opened. Nothing in the UI reads it, and it stays out
-    /// of every load signature. Its counterpart for attachments, also for
-    /// eviction and also unwritten, is `Attachment.originalEvicted`.
+    /// attachments-disk line's eviction pass: shown in an open chat or in the
+    /// reader, stamped at most once a day. Written only by a batch update
+    /// against the store (`MessageLastViewedStampWrite`), which reaches no
+    /// context, so a context's copy of a message keeps whatever value it read
+    /// and nothing may read this through a context expecting a stamp; the
+    /// eviction pass reads it in its fetch's predicate. Nil on a message not
+    /// shown since this build's writer first ran.
+    /// Nothing in the UI reads it, and it stays out of every load signature.
+    /// Its counterpart for attachments, for eviction too and not yet written,
+    /// is `Attachment.originalEvicted`.
     @NSManaged public var lastViewedAt: Date?
     @NSManaged public var conversation: Conversation?
     @NSManaged public var labels: Set<Label>?

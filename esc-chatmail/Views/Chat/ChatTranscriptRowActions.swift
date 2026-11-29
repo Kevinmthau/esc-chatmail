@@ -1,8 +1,8 @@
 import SwiftUI
 import CoreData
 
-/// What a transcript row asks its chat to do: open a message in the reader, or run a failed
-/// send's recovery. One for the chat's life: `ChatMessagesView` holds it as a `StateObject`, made
+/// What a transcript row asks its chat to do: open a message in the reader, run a failed
+/// send's recovery, or record that its message was shown. One for the chat's life: `ChatMessagesView` holds it as a `StateObject`, made
 /// once, as its session is. It publishes nothing; `ObservableObject` is only what lets the view
 /// keep it.
 ///
@@ -18,15 +18,24 @@ final class ChatTranscriptRowActions: ObservableObject {
     private let viewModel: ChatViewModel
     private let focus: ChatComposerFocus
     private let openFullMessageInReader: (NSManagedObjectID, EmailReaderOpenSource) -> Void
+    private let lastViewedStamper: MessageLastViewedStamper
 
     init(
         viewModel: ChatViewModel,
         focus: ChatComposerFocus,
-        openFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void
+        openFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void,
+        lastViewedStamper: MessageLastViewedStamper? = nil
     ) {
         self.viewModel = viewModel
         self.focus = focus
         self.openFullMessageInReader = openFullMessage
+        self.lastViewedStamper = lastViewedStamper ?? .shared
+    }
+
+    /// A row's view entered the transcript: its message counts as shown
+    /// (`Message.lastViewedAt`). Called from the row's `onAppear`.
+    func noteRowShown(_ messageObjectID: NSManagedObjectID) {
+        lastViewedStamper.noteShown(messageObjectID)
     }
 
     func openFullMessage(_ messageObjectID: NSManagedObjectID, source: EmailReaderOpenSource) {

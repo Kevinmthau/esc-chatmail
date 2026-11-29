@@ -10,27 +10,32 @@ final class EmailReaderViewModel: ObservableObject {
 
     private let viewContext: NSManagedObjectContext
     private let fullEmailReaderCoordinator: FullEmailReaderCoordinator
+    private let lastViewedStamper: MessageLastViewedStamper
 
     init(
         route: EmailReaderRoute,
-        chatDependencies: ChatDependencies
+        chatDependencies: ChatDependencies,
+        lastViewedStamper: MessageLastViewedStamper? = nil
     ) {
         self.route = route
         self.viewContext = chatDependencies.storage.viewContext
         self.fullEmailReaderCoordinator = FullEmailReaderCoordinator(
             fullEmailOpener: chatDependencies.fullEmailOpener
         )
+        self.lastViewedStamper = lastViewedStamper ?? .shared
         resolveRoute()
     }
 
     init(
         route: EmailReaderRoute,
         viewContext: NSManagedObjectContext,
-        fullEmailReaderCoordinator: FullEmailReaderCoordinator
+        fullEmailReaderCoordinator: FullEmailReaderCoordinator,
+        lastViewedStamper: MessageLastViewedStamper? = nil
     ) {
         self.route = route
         self.viewContext = viewContext
         self.fullEmailReaderCoordinator = fullEmailReaderCoordinator
+        self.lastViewedStamper = lastViewedStamper ?? .shared
         resolveRoute()
     }
 
@@ -48,6 +53,8 @@ final class EmailReaderViewModel: ObservableObject {
 
         errorMessage = nil
         session = fullEmailReaderCoordinator.openSession(for: message)
+        // The reader shows the message (`Message.lastViewedAt`).
+        lastViewedStamper.noteShown(message.objectID)
     }
 
     private func resolveMessage(with objectID: NSManagedObjectID) -> Message? {

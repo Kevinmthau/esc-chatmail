@@ -441,6 +441,10 @@ struct ChatMessagesView: View {
                         // does not remount for. Not gated by the anchor hold,
                         // which only parks window moves.
                         scrollState.markRowRealized(row.id)
+                        // Stamped later in one batch update, which no
+                        // context hears of, so it re-maps no row
+                        // (`MessageLastViewedStampWrite`).
+                        rowActions.noteRowShown(message.messageObjectID)
                         if index == displayedMessages.count - 1 {
                             coordinator.handleNewestRowRealized()
                         }
