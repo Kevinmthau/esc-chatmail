@@ -249,6 +249,235 @@ final class CIDSchemeHandlerTests: XCTestCase {
         XCTAssertGreaterThan(failedAt, staleFailureDate)
     }
 
+    /// An image the handler could not supply now is answered with the transparent stand-in and
+    /// recorded, so a snapshot render knows its capture is missing it; one no later render will
+    /// have is answered the same way and not recorded, because counting it kept its card off disk
+    /// for good, with a Gmail request at each render (architecture review 2026-11,
+    /// `web-content-rendering#3`): a Content-ID no attachment names, a `local_` attachment whose
+    /// file is gone, and an attachment Gmail answered 404 for.
+    ///
+    /// Revert-check: removing `recordUnavailableForNow` from the `.unavailableForNow` branch, or
+    /// answering `.unavailableForNow` for `APIError.notFound` or for a `local_` attachment ID,
+    /// fails this (each run alone).
+    /// HONEST SCOPE: the 404 is told apart only on the injected-client path this test takes. In
+    /// production the fetch goes through `AttachmentDownloader`, which answers data or nothing,
+    /// so a 404 there is recorded as for now.
+    func testUnavailableContentIDs_recordTransientFailuresOnly() async throws {
+        let message = MessageBuilder()
+            .withId("message-cid-unavailable")
+            .withAttachments()
+            .build(in: context)
+        for (id, contentID) in [
+            ("att-cid-transient", "transient@example.com"),
+            ("att-cid-gone", "gone@example.com"),
+            ("local_\(UUID().uuidString)", "added@example.com")
+        ] {
+            _ = AttachmentBuilder()
+                .withId(id)
+                .withFilename("image.png")
+                .withMimeType("image/png")
+                .withContentId(contentID)
+                .forMessage(message)
+                .build(in: context)
+        }
+        try saveViewContext()
+        let stack = testStack!
+        let apiClient = MockGmailAPIClient()
+        let handler = CIDSchemeHandler(
+            message: message,
+            apiClient: apiClient,
+            makeBackgroundContext: { stack.newBackgroundContext() }
+        )
+
+        apiClient.getAttachmentError = APIError.serverError(503)
+        let transient = try await start("cid:transient@example.com", on: handler)
+        let gone = try await start("cid:gone@example.com", on: handler)
+        let added = try await start("cid:added@example.com", on: handler)
+        let unmatched = try await start("cid:nobody@example.com", on: handler)
+
+        for task in [transient, gone, added, unmatched] {
+            XCTAssertEqual(task.response?.mimeType, "image/gif", "Every one is answered with the stand-in")
+        }
+        XCTAssertEqual(apiClient.getAttachmentCallCount, 2, "Only the two Gmail attachments are asked for")
+        XCTAssertEqual(handler.unavailableContentIDs, ["transient@example.com"])
+    }
+
+    /// A read of the message that fails or cannot be made is not an absent attachment: it is
+    /// recorded, so the snapshot is not stored for seven days with a stand-in where an image of
+    /// the message belongs.
+    ///
+    /// Revert-check: removing `recordUnavailableForNow` from the `.failed` branch fails this.
+    func testUnavailableContentIDs_recordAFailedLookup() async throws {
+        let unsaved = MessageBuilder()
+            .withId("message-cid-unsaved")
+            .withAttachments()
+            .build(in: context)
+        XCTAssertTrue(unsaved.objectID.isTemporaryID, "Precondition: the message has no stored row")
+        let stack = testStack!
+        let withTemporaryID = CIDSchemeHandler(
+            message: unsaved,
+            apiClient: MockGmailAPIClient(),
+            makeBackgroundContext: { stack.newBackgroundContext() }
+        )
+        let withNoMessage = CIDSchemeHandler(
+            message: nil,
+            apiClient: MockGmailAPIClient(),
+            makeBackgroundContext: { stack.newBackgroundContext() }
+        )
+
+        _ = try await start("cid:logo@example.com", on: withTemporaryID)
+        _ = try await start("cid:logo@example.com", on: withNoMessage)
+
+        XCTAssertEqual(withTemporaryID.unavailableContentIDs, ["logo@example.com"])
+        XCTAssertEqual(withNoMessage.unavailableContentIDs, ["logo@example.com"])
+    }
+
+    /// Starts a request for `source` on `handler` and waits for its answer.
+    private func start(_ source: String, on handler: CIDSchemeHandler) async throws -> MockURLSchemeTask {
+        let finished = expectation(description: "\(source) answered")
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: source))) {
+            finished.fulfill()
+        }
+        handler.webView(WKWebView(), start: task)
+        await fulfillment(of: [finished], timeout: 2.0)
+        return task
+    }
+
+    /// An inline image's bytes are read off the main thread and answered on it
+    /// (architecture review 2026-11, `web-content-rendering#4`, step 4), for a draft's own
+    /// resource and for a message attachment's stored file.
+    ///
+    /// Revert-check: reading through `loadData` in place of `await readOffMainActor(…)` in
+    /// `handleRequest` fails this.
+    func testInlineImageBytes_areReadOffTheMainThread_andAnsweredOnIt() async throws {
+        let reads = ThreadRecord()
+        let answers = ThreadRecord()
+        let message = MessageBuilder()
+            .withId("message-cid-read-off-main")
+            .withAttachments()
+            .build(in: context)
+        let attachmentId = "att-cid-read-off-main"
+        let localPath = AttachmentPaths.originalPath(messageId: message.id, attachmentId: attachmentId, ext: "png")
+        AttachmentBuilder()
+            .withId(attachmentId)
+            .withFilename("stored.png")
+            .withMimeType("image/png")
+            .withContentId("stored@example.com")
+            .downloaded()
+            .withLocalURL(localPath)
+            .forMessage(message)
+            .build(in: context)
+        try saveViewContext()
+        let stack = testStack!
+        let handler = CIDSchemeHandler(
+            message: message,
+            localResources: [.init(contentID: "draft@example.com", localURL: "draft/path.png", mimeType: "image/png")],
+            apiClient: MockGmailAPIClient(),
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            loadData: { _ in
+                reads.record(Thread.isMainThread)
+                return Data([0x89, 0x50, 0x4E, 0x47])
+            }
+        )
+
+        for contentID in ["draft@example.com", "stored@example.com"] {
+            let finished = expectation(description: "\(contentID) answered")
+            let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:\(contentID)"))) {
+                answers.record(Thread.isMainThread)
+                finished.fulfill()
+            }
+            handler.webView(WKWebView(), start: task)
+            await fulfillment(of: [finished], timeout: 2.0)
+            XCTAssertEqual(task.response?.mimeType, "image/png")
+        }
+
+        XCTAssertEqual(reads.values, [false, false], "Both reads ran off the main thread")
+        XCTAssertEqual(answers.values, [true, true], "Both answers came on the main thread")
+    }
+
+    /// A task WebKit stops while its bytes are read is never answered: the check of the task and
+    /// the answer stay together on the main actor, after the read.
+    ///
+    /// HONEST SCOPE: this pins the stop as a whole. No single line's removal fails it: without the
+    /// `activeTasks.isActive` check after the read, `respond` checks the task again. The absence of
+    /// callbacks is read over a bounded window.
+    func testTaskStoppedDuringTheRead_receivesNoCallbacks() async throws {
+        let readStarted = expectation(description: "read started")
+        let release = DispatchSemaphore(value: 0)
+        // A backstop: were the read back on the main thread, its wait would block the thread this
+        // test waits on, and the test would hang instead of failing.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
+        let handler = CIDSchemeHandler(
+            message: nil,
+            localResources: [.init(contentID: "slow@example.com", localURL: "slow/path.png", mimeType: "image/png")],
+            apiClient: MockGmailAPIClient(),
+            loadData: { _ in
+                readStarted.fulfill()
+                release.wait()
+                return Data([1, 2, 3])
+            }
+        )
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:slow@example.com"))) {}
+        let webView = WKWebView()
+
+        handler.webView(webView, start: task)
+        await fulfillment(of: [readStarted], timeout: 2.0)
+        handler.webView(webView, stop: task)
+        release.signal()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(task.callbackCount, 0)
+    }
+
+    /// A task stopped while its stored file is read, where the read finds nothing, starts no
+    /// download either: the task's check comes right after the read, whatever it found.
+    ///
+    /// Revert-check: removing the `activeTasks.isActive` check right after `readOffMainActor` in
+    /// `handleRequest` (so a nil read falls through to the fetch) fails this.
+    func testTaskStoppedDuringAReadThatFindsNothing_startsNoDownload() async throws {
+        let message = MessageBuilder()
+            .withId("message-cid-stopped-empty-read")
+            .withAttachments()
+            .build(in: context)
+        let attachmentId = "att-cid-stopped-empty-read"
+        AttachmentBuilder()
+            .withId(attachmentId)
+            .withFilename("gone.png")
+            .withMimeType("image/png")
+            .withContentId("gone@example.com")
+            .downloaded()
+            .withLocalURL(AttachmentPaths.originalPath(messageId: message.id, attachmentId: attachmentId, ext: "png"))
+            .forMessage(message)
+            .build(in: context)
+        try saveViewContext()
+        let stack = testStack!
+        let readStarted = expectation(description: "read started")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
+        let apiClient = MockGmailAPIClient()
+        let handler = CIDSchemeHandler(
+            message: message,
+            apiClient: apiClient,
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            loadData: { _ in
+                readStarted.fulfill()
+                release.wait()
+                return nil
+            }
+        )
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:gone@example.com"))) {}
+        let webView = WKWebView()
+
+        handler.webView(webView, start: task)
+        await fulfillment(of: [readStarted], timeout: 2.0)
+        handler.webView(webView, stop: task)
+        release.signal()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(apiClient.getAttachmentCallCount, 0, "No download for a stopped task")
+        XCTAssertEqual(task.callbackCount, 0)
+    }
+
     func testStoppedTaskReceivesNoCallbacksAfterDelayedFallbackCompletes() async throws {
         let message = MessageBuilder()
             .withId("message-cid-cancel")
@@ -691,6 +920,20 @@ final class CIDSchemeHandlerTests: XCTestCase {
                 sizeEstimate: data.count
             )
         )
+    }
+}
+
+/// Which threads a callback ran on, in order. `@unchecked Sendable`: `lock` guards `recorded`.
+private final class ThreadRecord: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+
+    func record(_ isMainThread: Bool) {
+        lock.withLock { recorded.append(isMainThread) }
+    }
+
+    var values: [Bool] {
+        lock.withLock { recorded }
     }
 }
 

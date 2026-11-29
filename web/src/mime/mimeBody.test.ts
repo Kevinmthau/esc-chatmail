@@ -293,6 +293,48 @@ describe('split bodies', () => {
   })
 })
 
+describe('files', () => {
+  // A container with a filename, or with an `attachment` disposition, is a
+  // file: its text is the attachment's own content, never the message's body.
+  // Such a multipart/* part is rare (no mainstream client is known to write
+  // one, and a forwarded message comes as message/rfc822, which both
+  // platforms already skip), but this walk read its text as the body, because
+  // `isAttachmentPart` leaves a `multipart/*` container out (iOS
+  // testTextInsideANamedContainer_isNotTheBody).
+  // Revert-check: leaving `multipart/*` containers out of the
+  // `isFileContentPart` check at the top of `walk`, as `isAttachmentPart`
+  // does, fails this test.
+  it('does not read text inside a named container as the body', async () => {
+    const inside = [
+      textPart('0.0.0', 'text/plain', 'INSIDE_THE_FILE'),
+      textPart('0.0.1', 'text/html', '<p>INSIDE_THE_FILE</p>'),
+    ]
+    const named: GmailPart = {
+      partId: '0.0',
+      mimeType: 'multipart/appledouble',
+      filename: 'notes.txt',
+      headers: [{ name: 'Content-Type', value: 'multipart/appledouble; boundary=b' }],
+      parts: inside,
+    }
+    const attached: GmailPart = {
+      partId: '0.0',
+      mimeType: 'multipart/mixed',
+      headers: [
+        { name: 'Content-Type', value: 'multipart/mixed; boundary=b' },
+        { name: 'Content-Disposition', value: 'attachment' },
+      ],
+      parts: inside,
+    }
+    for (const container of [named, attached]) {
+      const parsed = await parseGmailMessage(
+        message([container, textPart('0.1', 'text/plain', 'REAL_BODY')]),
+      )
+      expect(parsed?.plainText, container.mimeType).toBe('REAL_BODY')
+      expect(parsed?.html, container.mimeType).toBeNull()
+    }
+  })
+})
+
 describe('continuation bounds and kinds', () => {
   // Revert-check: counting only joined continuations (readCount after the join).
   it('counts a refused continuation toward the bound', async () => {

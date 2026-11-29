@@ -1,7 +1,8 @@
 import Foundation
 
 /// Minimal quoted-printable decoder for email bodies.
-/// Handles soft line breaks and =XX hex escapes.
+/// Handles soft line breaks and =XX hex escapes. Whether a part is decoded at all is
+/// `TransferEncodingDecoder`'s question, never this decoder's.
 struct QuotedPrintableDecoder {
     static func decode(_ text: String) -> String {
         let data = decodeToData(text)
@@ -9,7 +10,12 @@ struct QuotedPrintableDecoder {
     }
 
     static func decodeToData(_ text: String) -> Data {
-        let bytes = Array(text.utf8)
+        decodeToData(Array(text.utf8))
+    }
+
+    /// The decode on bytes, for a part fetched by attachmentId, whose bytes are read by their
+    /// charset only after it (`TransferEncodingDecoder`).
+    static func decodeToData(_ bytes: [UInt8]) -> Data {
         var output: [UInt8] = []
         output.reserveCapacity(bytes.count)
 
@@ -51,6 +57,10 @@ struct QuotedPrintableDecoder {
         }
 
         return Data(output)
+    }
+
+    static func isHexDigit(_ byte: UInt8) -> Bool {
+        hexValue(byte) != nil
     }
 
     private static func hexValue(_ byte: UInt8) -> UInt8? {

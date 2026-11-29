@@ -84,6 +84,7 @@
         "MailboxWindowSheetTests",
         "SheetBehindFocusedWindowTests",
         "FocusedWindowSheetTests",
+        "ForwardedMessageCardPaletteTests",
         "MacSidebarFilterBadgePolicyTests",
         "MacSidebarListSelectionGuardViewTests",
         "MacSidebarRowIDTests",
@@ -112,6 +113,7 @@
         "ReplyFieldKeyPolicyTests",
         "SandboxTripwirePolicyTests",
         "SandboxTripwireTests",
+        "StoreBackupExclusionTests",
         "WKWebViewPlatformTests",
         "WebViewRepresentableTests"
       ],

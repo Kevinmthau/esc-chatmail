@@ -157,8 +157,7 @@ enum RFC2047Decoder {
     }
 
     private static func decodeBytes(_ bytes: Data, charset: String) -> String {
-        if let encoding = stringEncoding(forCharset: charset),
-           let decoded = String(data: bytes, encoding: encoding) {
+        if let decoded = decodeWithCharset(bytes, charset: charset) {
             return decoded
         }
         // Fallback chain: most mislabeled headers are really UTF-8, and
@@ -169,18 +168,14 @@ enum RFC2047Decoder {
         return String(data: bytes, encoding: .isoLatin1) ?? ""
     }
 
-    private static func stringEncoding(forCharset charset: String) -> String.Encoding? {
-        // Common cases first so the CF round-trip is rarely needed.
-        switch charset {
-        case "utf-8", "utf8": return .utf8
-        case "us-ascii", "ascii": return .ascii
-        case "iso-8859-1", "latin1", "latin-1": return .isoLatin1
-        case "windows-1252", "cp1252": return .windowsCP1252
-        default:
-            break
+    /// The bytes read by their label, as WHATWG reads it (`WHATWGCharset`, which bodies use
+    /// too), except the ASCII labels: a header's 8-bit bytes under a us-ascii label are usually
+    /// UTF-8 the sender mislabeled, so they are refused here and fall to UTF-8, as web's
+    /// `decodeWithCharset` does, where windows-1252 would make them mojibake.
+    private static func decodeWithCharset(_ bytes: Data, charset: String) -> String? {
+        if charset == "us-ascii" || charset == "ascii" {
+            return bytes.allSatisfy { $0 < 0x80 } ? String(data: bytes, encoding: .ascii) : nil
         }
-        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
-        guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
-        return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+        return WHATWGCharset.decode(bytes, label: charset)
     }
 }
