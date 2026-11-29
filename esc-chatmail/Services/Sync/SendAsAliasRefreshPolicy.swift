@@ -15,9 +15,11 @@ struct SendAsAliasRefreshPolicy {
     var now: () -> Date = Date.init
 
     func shouldRefresh(accountEmail: String) -> Bool {
-        let lastRefresh = userDefaults.double(forKey: Self.key(for: accountEmail))
-        guard lastRefresh > 0 else { return true }
-        return now().timeIntervalSince1970 - lastRefresh >= Self.ttl
+        WallClockCadence.isDue(
+            lastRun: userDefaults.double(forKey: Self.key(for: accountEmail)),
+            interval: Self.ttl,
+            now: now().timeIntervalSince1970
+        )
     }
 
     func recordSuccessfulRefresh(accountEmail: String) {

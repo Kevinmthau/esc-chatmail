@@ -80,12 +80,7 @@ extension PendingActionsManager {
 
         return await context.perform {
             let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
-            let statusPredicate = NSPredicate(format: "status == %@", "processing")
-            let stalePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
-                NSPredicate(format: "lastAttempt == nil"),
-                NSPredicate(format: "lastAttempt < %@", cutoffDate as NSDate)
-            ])
-            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [statusPredicate, stalePredicate])
+            request.predicate = Self.stuckProcessingPredicate(staleProcessingCutoff: cutoffDate)
 
             do {
                 let stuckActions = try context.fetch(request)
@@ -154,13 +149,22 @@ extension PendingActionsManager {
         ])
     }
 
-    private nonisolated static func stuckProcessingPredicate(
-        staleProcessingCutoff: Date
+    /// A `processing` row whose attempt is older than the cutoff, or has none, or is dated more
+    /// than `WallClockCadence.futureTolerance` ahead of `now`: an attempt stamped before the clock
+    /// was set back read as fresh, and the row waited that long and ten minutes more to be
+    /// recovered (gap-wall-clock-time#3). Safe because recovery runs inside the exclusive
+    /// pending-actions run and every action is an idempotent label change, never a send. The
+    /// disjunct only adds rows: the `lastAttempt == nil` one stays.
+    nonisolated static func stuckProcessingPredicate(
+        staleProcessingCutoff: Date,
+        now: Date = Date()
     ) -> NSPredicate {
+        let futureCutoff = now.addingTimeInterval(WallClockCadence.futureTolerance)
         let statusPredicate = NSPredicate(format: "status == %@", "processing")
         let stalePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
             NSPredicate(format: "lastAttempt == nil"),
-            NSPredicate(format: "lastAttempt < %@", staleProcessingCutoff as NSDate)
+            NSPredicate(format: "lastAttempt < %@", staleProcessingCutoff as NSDate),
+            NSPredicate(format: "lastAttempt > %@", futureCutoff as NSDate)
         ])
         return NSCompoundPredicate(andPredicateWithSubpredicates: [statusPredicate, stalePredicate])
     }
