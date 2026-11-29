@@ -88,6 +88,43 @@ final class EmailReaderViewModelTests: XCTestCase {
         XCTAssertNil(opener.prewarmedMessages.first?.width)
     }
 
+    /// The reader shows the message it opens, so it notes it for `Message.lastViewedAt`. On a
+    /// SQLite stack of its own (a stamp is a batch update) with a stamper of its own (the
+    /// shared one is inert under unit tests).
+    ///
+    /// Revert-check: `lastViewedStamper.noteShown(message.objectID)` in
+    /// `EmailReaderViewModel.resolveRoute`.
+    func testResolveRoute_openedMessage_isStampedAsShown() async throws {
+        let stack = TestCoreDataStack(storeKind: .sqlite)
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().build(in: context)
+        let message = MessageBuilder().withId("message-shown").inConversation(conversation).build(in: context)
+        try context.save()
+        let stamper = MessageLastViewedStamper(
+            accountWorkCoordinator: SyncRunCoordinator(),
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            batchDelay: .zero
+        )
+
+        let viewModel = EmailReaderViewModel(
+            route: EmailReaderRoute(
+                messageObjectID: message.objectID,
+                conversationObjectID: conversation.objectID,
+                source: .previewCard,
+                initialMode: .original
+            ),
+            viewContext: context,
+            fullEmailReaderCoordinator: FullEmailReaderCoordinator(
+                fullEmailOpener: MockEmailReaderViewModelFullEmailOpener(preparedArtifact: nil)
+            ),
+            lastViewedStamper: stamper
+        )
+        let outcome = await stamper.waitForPendingBatch()
+
+        XCTAssertNotNil(viewModel.session)
+        XCTAssertEqual(outcome, .stamped(count: 1))
+    }
+
     private func makeViewModel(
         message: Message,
         conversation: Conversation,

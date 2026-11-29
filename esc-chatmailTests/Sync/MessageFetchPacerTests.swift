@@ -233,6 +233,9 @@ final class MessageFetchPacerTests: XCTestCase {
         }
 
         XCTAssertEqual(outcome.fetchFailedIds, ["limited"])
+        // The run waits before its next one (`SyncRateLimitBackoff`). Revert-check: the
+        // `rateLimitedFailures.append` beside the early `break` in `MessageFetcher.fetchBatch`.
+        XCTAssertEqual(outcome.rateLimitedFetchFailedIds, ["limited"])
         XCTAssertEqual(outcome.persistence.persistedIds, ["ok"])
         XCTAssertTrue(clock.sleeps.isEmpty, "Nothing is waited out")
         XCTAssertEqual(mockAPI.getMessageCalledIds.filter { $0 == "limited" }.count, 1)

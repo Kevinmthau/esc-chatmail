@@ -1023,6 +1023,90 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    // MARK: - Viewed-message stamp
+
+    /// A day of reading, 300 messages shown in chats and the reader, stamped as
+    /// `MessageLastViewedStampWrite` stamps them: one UPDATE of the message table, which
+    /// finds each row by its primary key and walks no table or index from one end, and which
+    /// registers nothing in its context. Core Data spells the statement
+    /// `UPDATE OR FAIL ZMESSAGE AS t0 SET ZLASTVIEWEDAT = ?, Z_OPT = (Z_OPT + 1) WHERE
+    /// (Z_PK IN carray(?) AND …)` (iOS 27.0 simulator, 2026-11-29), which is also where the
+    /// row's version is bumped, and the alias is read from it.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the update's
+    /// predicate stops leading with the ID list (an `OR` around it, say), or if the write
+    /// becomes a fetch and a save, which registers every row it stamps.
+    func testStampingADayOfViewedMessages_isOneUpdateByPrimaryKey_andRegistersNothing() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let reader = stack.newBackgroundContext()
+            let objectIDs: [NSManagedObjectID] = try await reader.perform {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                request.resultType = .managedObjectIDResultType
+                request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
+                request.fetchLimit = 300
+                return try reader.fetch(request)
+            }
+            XCTAssertEqual(objectIDs.count, 300, "\(statistics)")
+            let coordinator = SyncRunCoordinator()
+            let accountWorkRequest = await coordinator.makeAccountWorkRequest()
+            let context = stack.newBackgroundContext()
+
+            var outcome: MessageLastViewedStampWrite.Outcome?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                outcome = await MessageLastViewedStampWrite.stamp(
+                    objectIDs,
+                    viewedAt: Date(),
+                    request: accountWorkRequest,
+                    accountWorkCoordinator: coordinator,
+                    context: context
+                )
+            }
+            let registered = await context.perform { context.registeredObjects.count }
+
+            XCTAssertEqual(outcome, .stamped(count: 300), "\(statistics)")
+            XCTAssertEqual(registered, 0, "\(statistics)")
+            // Measured on the iOS 27.0 simulator only; CI runs this on iOS 26. The two ways it
+            // can fail there are told apart, because each needs a different fix.
+            let updateStatements = plans.filter { $0.sql.hasPrefix("UPDATE") }
+            guard !updateStatements.isEmpty else {
+                XCTFail("\(statistics): no plan of an UPDATE was recorded on this runtime (SQLiteQueryPlanRecorder keeps only statements Core Data printed a plan for). Recorded:\n\(plans)")
+                continue
+            }
+            let updates = updateStatements.filter { Self.updatedTableAlias(in: $0.sql, table: "ZMESSAGE") != nil }
+            XCTAssertEqual(
+                updates.count,
+                1,
+                "\(statistics): an UPDATE's plan was recorded, but not one spelled `UPDATE [OR …] ZMESSAGE AS tN` (`updatedTableAlias`). The UPDATEs recorded:\n\(updateStatements)"
+            )
+            let update = try XCTUnwrap(updates.first, "\(statistics):\n\(updateStatements)")
+            XCTAssertTrue(update.bindsAnIDList, "\(statistics): \(update)")
+            let alias = try XCTUnwrap(Self.updatedTableAlias(in: update.sql, table: "ZMESSAGE"))
+            XCTAssertEqual(
+                update.steps.filter { $0 == "SCAN \(alias)" || $0.hasPrefix("SCAN \(alias) ") },
+                [],
+                "\(statistics): \(update)"
+            )
+            XCTAssertTrue(
+                update.steps.contains { $0.hasPrefix("SEARCH \(alias) USING INTEGER PRIMARY KEY") },
+                "\(statistics): \(update)"
+            )
+        }
+    }
+
+    /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
+    /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
+    /// runtime's spelling of the same statement is still found.
+    private static func updatedTableAlias(in sql: String, table: String) -> String? {
+        let pattern = "^UPDATE (?:OR [A-Z]+ )?\(NSRegularExpression.escapedPattern(for: table)) AS (t[0-9]+)\\b"
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)),
+              let range = Range(match.range(at: 1), in: sql) else {
+            return nil
+        }
+        return String(sql[range])
+    }
+
     // MARK: - Rich-content verdict backfill
 
     /// The verdict backfill stamps only mail of its 90-day window

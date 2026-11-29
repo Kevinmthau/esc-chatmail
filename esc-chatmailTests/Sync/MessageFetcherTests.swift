@@ -34,6 +34,36 @@ final class MessageFetcherTests: XCTestCase {
         XCTAssertEqual(clock.sleeps.count, 3, "One backoff sleep per retry attempt")
     }
 
+    /// A run learns that Gmail was still limiting it from the IDs whose last GET was refused
+    /// for a rate limit (`MessageBatchOutcome.rateLimitedFetchFailedIds`, which
+    /// `SyncRateLimitBackoff` waits on). An ID that timed out last is not one, even if a 429
+    /// refused it earlier: the limit had lifted for it.
+    ///
+    /// Revert-check: the `.filter(retryResult.rateLimitedIds.contains)` after each retry pass in
+    /// `MessageFetcher.fetchBatch` (every exhausted ID is then reported).
+    func testFetchBatch_reportsTheFailuresWhoseLastGETWasRateLimited() async throws {
+        let mockAPI = MockGmailAPIClient()
+        let attempts = AttemptCounter()
+        mockAPI.getMessageOperation = { id, _ in
+            let attempt = await attempts.next(for: id)
+            switch id {
+            case "limited":
+                throw APIError.rateLimited(retryAfter: nil)
+            case "slow":
+                throw APIError.timeout
+            default:
+                // Refused for a rate limit once, then timing out.
+                throw attempt == 1 ? APIError.rateLimited(retryAfter: nil) : APIError.timeout
+            }
+        }
+        let fetcher = MessageFetcher(apiClient: mockAPI, clock: FakeSyncClock())
+
+        let outcome = try await fetcher.fetchBatch(["limited", "slow", "lifted"]) { _ in .empty }
+
+        XCTAssertEqual(Set(outcome.fetchFailedIds), ["limited", "slow", "lifted"])
+        XCTAssertEqual(outcome.rateLimitedFetchFailedIds, ["limited"])
+    }
+
     // MARK: - History listing
 
     func testListHistoryPassesMaxResultsThroughToTheClient() async throws {
@@ -295,6 +325,15 @@ final class MessageFetcherTests: XCTestCase {
         }
     }
 
+}
+
+private actor AttemptCounter {
+    private var counts: [String: Int] = [:]
+
+    func next(for id: String) -> Int {
+        counts[id, default: 0] += 1
+        return counts[id, default: 0]
+    }
 }
 
 private actor SuccessCollector {
