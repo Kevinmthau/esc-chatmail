@@ -23,6 +23,27 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         set { resourceLock.withLock { resources = newValue } }
     }
 
+    private var unavailableIDs: Set<String> = []
+    /// The normalized Content-IDs this handler answered with its transparent stand-in because their
+    /// bytes could not be had now and a later render may have them: an attachment with no file
+    /// whose on-demand fetch failed (offline, a 5xx), and a read of the message or its attachments
+    /// that failed or could not be made (no message, a temporary object ID), because a failed read
+    /// is never an absent attachment. Left out, because no later render will have them: a
+    /// Content-ID that no attachment of the message names, a local file that is gone (a local
+    /// resource's, or a `local_` attachment's, which cannot be downloaded again), an attachment
+    /// with no ID to fetch it by, and one Gmail answered 404 for. The page reports the stand-in as
+    /// a loaded image, so a snapshot render reads this, for the `cid:` images its capture shows,
+    /// to know its capture is incomplete (architecture review 2026-11, `web-content-rendering#3`;
+    /// `HTMLPreviewSnapshotImageOutcome`). A failed fetch through `AttachmentDownloader`, the
+    /// production path, cannot be told apart from a 404 and is counted.
+    var unavailableContentIDs: Set<String> {
+        resourceLock.withLock { unavailableIDs }
+    }
+
+    private func recordUnavailableForNow(_ contentID: String) {
+        resourceLock.withLock { _ = unavailableIDs.insert(contentID) }
+    }
+
     /// The message containing the attachments to resolve
     weak var message: Message? {
         didSet {
@@ -36,13 +57,17 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     private let messageReference: MessageReference
     private let activeTasks = ActiveSchemeTaskRegistry()
     private let fetchCoalescer = CIDAttachmentFetchCoalescer()
+    /// Reads an attachment's bytes, given its stored relative path. Called off the main actor
+    /// (`readOffMainActor`); a seam so a test can see where it runs.
+    private let loadData: @Sendable (String) -> Data?
 
     init(
         message: Message?,
         localResources: [LocalResource] = [],
         coreDataStack: CoreDataStack = .shared,
         apiClient: (any GmailAPIClientProtocol)? = nil,
-        makeBackgroundContext: (@Sendable () -> NSManagedObjectContext)? = nil
+        makeBackgroundContext: (@Sendable () -> NSManagedObjectContext)? = nil,
+        loadData: @escaping @Sendable (String) -> Data? = { AttachmentPaths.loadData(from: $0) }
     ) {
         self.messageReference = MessageReference(message: message)
         self.message = message
@@ -51,6 +76,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             coreDataStack.newBackgroundContext()
         }
         self.apiClientOverride = apiClient
+        self.loadData = loadData
         super.init()
     }
 
@@ -106,7 +132,9 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         if let resource = localResources.first(where: {
             EmailDocument.normalizedContentID($0.contentID) == contentId
         }) {
-            if let data = AttachmentPaths.loadData(from: resource.localURL) {
+            let data = await readOffMainActor(resource.localURL)
+            guard activeTasks.isActive(taskID) else { return }
+            if let data {
                 respond(urlSchemeTask, taskID: taskID, with: data, mimeType: resource.mimeType)
             } else {
                 respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
@@ -114,10 +142,20 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        guard let attachment = await attachmentSnapshot(withContentId: contentId) else {
+        let attachment: AttachmentSnapshot
+        switch await attachmentLookup(withContentId: contentId) {
+        case .found(let found):
+            attachment = found
+        case .notNamed:
             guard activeTasks.isActive(taskID) else { return }
             Log.debug("CIDSchemeHandler: No attachment found for Content-ID: \(contentId)", category: .ui)
             // Return a transparent pixel instead of failing, to avoid broken image icons
+            respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
+            return
+        case .failed:
+            guard activeTasks.isActive(taskID) else { return }
+            Log.debug("CIDSchemeHandler: Attachment lookup failed for Content-ID: \(contentId)", category: .ui)
+            recordUnavailableForNow(contentId)
             respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
             return
         }
@@ -126,33 +164,57 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        // Load attachment data from disk first.
+        // Load attachment data from disk first, off the main actor. The readable-path check stays
+        // in front of the read, as `readableLocalURLValue` requires.
         if let attachmentId = attachment.attachmentId,
            let localPath = attachment.localURL,
            AttachmentPaths.isReadableStoragePath(
                localPath,
                messageId: attachment.messageId,
                attachmentId: attachmentId
-           ),
-           let data = AttachmentPaths.loadData(from: localPath) {
+           ) {
+            let data = await readOffMainActor(localPath)
+            // A task WebKit stopped while the read ran gets nothing more: no answer, and no
+            // download of a file the read did not find.
             guard activeTasks.isActive(taskID) else { return }
-            Log.debug("CIDSchemeHandler: local hit for Content-ID: \(contentId)", category: .ui)
-            respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType)
-            return
+            if let data {
+                Log.debug("CIDSchemeHandler: local hit for Content-ID: \(contentId)", category: .ui)
+                respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType)
+                return
+            }
         }
 
         Log.debug("CIDSchemeHandler: on-demand fallback fetch for Content-ID: \(contentId)", category: .ui)
-        if let data = await fetchAndPersistMissingAttachmentData(
+        let outcome = await fetchAndPersistMissingAttachmentData(
             attachment: attachment,
             requestedContentId: contentId
-        ) {
-            guard activeTasks.isActive(taskID) else { return }
+        )
+        guard activeTasks.isActive(taskID) else { return }
+        switch outcome {
+        case .data(let data):
             respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType)
-        } else {
-            guard activeTasks.isActive(taskID) else { return }
+        case .unavailableForNow:
             Log.debug("CIDSchemeHandler: Attachment not downloaded for Content-ID: \(contentId)", category: .ui)
+            recordUnavailableForNow(contentId)
+            respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
+        case .unavailableForGood:
+            Log.debug("CIDSchemeHandler: Attachment cannot be downloaded for Content-ID: \(contentId)", category: .ui)
             respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
         }
+    }
+
+    /// Reads a file's bytes on a detached task, so a large inline image is not read on the main
+    /// actor (architecture review 2026-11, `web-content-rendering#4`, step 4): the scheme handler's
+    /// work inherits the main actor from WebKit's call. Only the read moves: the caller checks
+    /// `activeTasks.isActive` as soon as it returns, whatever it found, and does nothing more for
+    /// a task stopped meanwhile (no answer, and no download where it found nothing); for a live
+    /// task it answers on the main actor with no suspension between the check and the answer,
+    /// because WebKit raises if a task is answered after it was stopped.
+    private func readOffMainActor(_ relativePath: String) async -> Data? {
+        let loadData = loadData
+        return await Task.detached(priority: .userInitiated) {
+            loadData(relativePath)
+        }.value
     }
 
     /// Extracts the Content-ID from a cid: URL
@@ -163,7 +225,13 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         // - cid:///image001@domain.com
         // We need to handle all variants
 
-        var contentId = url.absoluteString
+        normalizedContentID(fromSource: url.absoluteString)
+    }
+
+    /// The Content-ID of a `cid:` source as a page states it (an image's `src`), normalized as a
+    /// request for that source is (`normalizedContentID(from:)`), so the two can be compared.
+    static func normalizedContentID(fromSource source: String) -> String? {
+        var contentId = source
 
         // Remove cid: prefix
         if contentId.lowercased().hasPrefix("cid:") {
@@ -173,18 +241,30 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         return EmailDocument.normalizedContentID(contentId)
     }
 
-    private func attachmentSnapshot(withContentId contentId: String) async -> AttachmentSnapshot? {
-        guard let messageObjectID = messageReference.currentObjectID() else {
-            return nil
+    private enum AttachmentLookup {
+        case found(AttachmentSnapshot)
+        /// The message was read and no attachment of it has the Content-ID.
+        case notNamed
+        /// The message could not be read: no message, a temporary object ID, or a read that threw.
+        case failed
+    }
+
+    private func attachmentLookup(withContentId contentId: String) async -> AttachmentLookup {
+        guard let messageObjectID = messageReference.currentObjectID(),
+              !messageObjectID.isTemporaryID else {
+            return .failed
         }
 
         let context = makeBackgroundContext()
         return await context.perform {
             guard let message = try? context.existingObject(with: messageObjectID) as? Message else {
-                return nil
+                return .failed
             }
 
-            return Self.findAttachmentSnapshot(withContentId: contentId, in: message)
+            guard let snapshot = Self.findAttachmentSnapshot(withContentId: contentId, in: message) else {
+                return .notNamed
+            }
+            return .found(snapshot)
         }
     }
 
@@ -216,12 +296,12 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     private func fetchAndPersistMissingAttachmentData(
         attachment: AttachmentSnapshot,
         requestedContentId: String
-    ) async -> Data? {
+    ) async -> CIDFetchOutcome {
         guard let attachmentId = attachment.attachmentId,
               !attachmentId.isEmpty,
               !attachmentId.hasPrefix("local_") ||
                 attachmentId.hasPrefix("local_inline_") else {
-            return nil
+            return .unavailableForGood
         }
 
         let key = CIDAttachmentFetchKey(
@@ -232,22 +312,22 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
 
         return await fetchCoalescer.data(for: key) { [apiClientOverride, makeBackgroundContext] in
             if apiClientOverride == nil {
-                return await Self.fetchUsingTrackedDownloader(
+                return CIDFetchOutcome(await Self.fetchUsingTrackedDownloader(
                     messageId: attachment.messageId,
                     attachmentObjectID: attachment.objectID,
                     makeBackgroundContext: makeBackgroundContext
-                )
+                ))
             }
 
             if attachmentId.hasPrefix("local_inline_"),
                let apiClientOverride {
-                return await SynthesizedInlineAttachmentRecovery.recover(
+                return CIDFetchOutcome(await SynthesizedInlineAttachmentRecovery.recover(
                     messageId: attachment.messageId,
                     requestedAttachmentObjectID: attachment.objectID,
                     requestedAttachmentId: attachmentId,
                     apiClient: apiClientOverride,
                     makeBackgroundContext: makeBackgroundContext
-                )
+                ))
             }
 
             return await Self.fetchAndPersistMissingAttachmentData(
@@ -287,7 +367,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         attachmentObjectID: NSManagedObjectID,
         apiClientOverride: (any GmailAPIClientProtocol)?,
         makeBackgroundContext: @Sendable () -> NSManagedObjectContext
-    ) async -> Data? {
+    ) async -> CIDFetchOutcome {
         do {
             let apiClient: any GmailAPIClientProtocol
             if let apiClientOverride {
@@ -308,7 +388,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             )
 
             guard AttachmentPaths.saveData(data, to: originalPath) else {
-                return data
+                return .data(data)
             }
 
             let backgroundContext = makeBackgroundContext()
@@ -324,14 +404,17 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
                 backgroundContext.saveOrLog(operation: "persist inline cid attachment")
             }
 
-            return data
+            return .data(data)
         } catch {
             await markAttachmentDownloadFailed(
                 attachmentObjectID: attachmentObjectID,
                 makeBackgroundContext: makeBackgroundContext
             )
             Log.debug("CIDSchemeHandler: On-demand fetch failed for attachment \(attachmentId): \(error.localizedDescription)", category: .ui)
-            return nil
+            if let apiError = error as? APIError, case .notFound = apiError {
+                return .unavailableForGood
+            }
+            return .unavailableForNow
         }
     }
 
@@ -436,6 +519,25 @@ private struct AttachmentSnapshot: @unchecked Sendable {
     }
 }
 
+/// What an on-demand fetch of a `cid:` attachment came to, for `unavailableContentIDs`.
+private enum CIDFetchOutcome: Sendable {
+    case data(Data)
+    /// Not had now; a later render may have it (offline, a 5xx, a failure whose kind is not known).
+    case unavailableForNow
+    /// No later render will have it: nothing to fetch it by, or Gmail answered 404.
+    case unavailableForGood
+
+    /// A fetch that answers only data or nothing: nothing is read as for now, because its cause is
+    /// not known.
+    init(_ data: Data?) {
+        if let data {
+            self = .data(data)
+        } else {
+            self = .unavailableForNow
+        }
+    }
+}
+
 private struct CIDAttachmentFetchKey: Hashable, Sendable {
     let messageId: String
     let attachmentId: String
@@ -443,12 +545,12 @@ private struct CIDAttachmentFetchKey: Hashable, Sendable {
 }
 
 private actor CIDAttachmentFetchCoalescer {
-    private var inFlight: [CIDAttachmentFetchKey: Task<Data?, Never>] = [:]
+    private var inFlight: [CIDAttachmentFetchKey: Task<CIDFetchOutcome, Never>] = [:]
 
     func data(
         for key: CIDAttachmentFetchKey,
-        operation: @escaping @Sendable () async -> Data?
-    ) async -> Data? {
+        operation: @escaping @Sendable () async -> CIDFetchOutcome
+    ) async -> CIDFetchOutcome {
         if let task = inFlight[key] {
             return await task.value
         }

@@ -1187,6 +1187,44 @@
       "notes": "Once the Front wrapper is removed the surviving reply has no table, logo, or social links, so it must not route to the HTML preview card. Revert-check: EmailDOMQuoteRemover.signatureWrapperSelectors \"div.front-signature\" / web SIGNATURE_WRAPPER_SELECTORS 'div.front-signature'.",
       "inputHTML": "<!--[if (gte mso 9)|(IE)]><style type=\"text/css\">.main-style-0123456789abcdef0123 { font-family: sans-serif; font-size: 11pt; /* inherit */ }</style><![endif]--><div style=\"/* inherit */\" class=\"main-style-0123456789abcdef0123\"><div>Hi Jordan,</div><div><br /></div><div>Just so I'm clear, would you like me to go ahead and pay the balance?</div><div><br /></div><div>Thanks so much,</div><br><div class=\"front-signature\"><div><br /></div><div><span class=\"fa-example1 fa-example2\"></span></div><table style=\"font-size: 13px; padding: 10px 0px; margin-bottom: 5px; border: none; border-collapse: collapse;\"><tbody><tr><td style=\"vertical-align: middle; padding: 0px 7px 0px 0px;\"><div><a href=\"https://signatures.example/customer/acmeadvisory.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"https://cdn.example/customer/acmeadvisory/logo.png\" height=\"70\" alt=\"Company logo\" /></a></div><div><br /></div></td><td style=\"border-left: 2px solid rgb(247, 148, 29); padding: 7px 0px 0px 10px;\"><div style=\"font-family: tahoma, sans-serif; line-height: 15px; font-weight: bold; color: rgb(51, 51, 51);\">Avery Fenwick</div><div style=\"font-family: tahoma, sans-serif; font-size: 11px; line-height: 14px; color: rgb(51, 51, 51); margin-bottom: 10px;\">Associate Relationship Manager</div><div style=\"font-family: tahoma, sans-serif; font-size: 11px; line-height: 14px; margin-bottom: 10px;\"><a style=\"text-decoration: none; color: rgb(19, 72, 101);\" href=\"mailto:avery.fenwick@acmeadvisory.com\" target=\"_blank\" rel=\"noopener noreferrer\">avery.fenwick@acmeadvisory.com</a><span style=\"color: rgb(51, 51, 51); font-family: &quot;open sans&quot;, sans-serif; line-height: 13px;\"><br />Direct:&nbsp;206-555-0142</span><br /><span style=\"line-height: 14px;\"></span></div><div style=\"font-family: tahoma, sans-serif; font-size: 10px;\"><a style=\"text-decoration: none; color: rgb(19, 72, 101);\" href=\"https://signatures.example/customer/acmeadvisory.com\" target=\"_blank\" rel=\"noopener noreferrer\">acmeadvisory.com</a></div><div style=\"font-family: tahoma, sans-serif; font-size: 10px; line-height: 13px; margin-bottom: 10px;\">4100 Avenue of the Pines, Suite 2400<br />Springfield, IL 62701</div><div style=\"line-height: 13px; margin-bottom: 10px;\"><div style=\"line-height: 13px; margin-bottom: 10px;\"><div style=\"line-height: 13px; margin-bottom: 10px;\"><strong><br />&nbsp;<a href=\"https://twitter.com/acmeadvisory\" target=\"_blank\" rel=\"noopener noreferrer\"><img width=\"20\" src=\"https://cdn.example/icons/twitter-orange.jpg\" height=\"20\" alt=\"-\" /></a>&nbsp;<a href=\"https://www.linkedin.com/company/acmeadvisory\" target=\"_blank\" rel=\"noopener noreferrer\"><img width=\"20\" src=\"https://cdn.example/icons/linkedin-orange.jpg\" height=\"20\" alt=\"-\" /></a>&nbsp;<a href=\"https://www.instagram.com/acmeadvisory_llc/\" target=\"_blank\" rel=\"noopener noreferrer\"><img width=\"20\" src=\"https://cdn.example/icons/Gram.jpg\" height=\"20\" alt=\"-\" /></a>&nbsp;&nbsp;</strong></div></div></div></td></tr></tbody></table><div><br /></div><div><span style=\"background-color: rgb(255, 246, 39);\"><strong></strong></span></div></div></div><img src=\"https://app.example/seen/msg_0000example/00000000.gif\" alt=\"Sent from Front\" aria-hidden=\"true\" style=\"width: 1px; height: 1px\"><br><blockquote type=\"cite\" class=\"front-blockquote\" style=\"margin: 0px 0px 0px 0.8ex; padding-left: 1ex;\">On March 3, 2026 at 9:10 AM PST <a href=\"mailto:jordan@example.com\" target=\"_blank\" rel=\"noopener noreferrer\">jordan@example.com</a> wrote:<br /><br /><div id=\"fae_0000example0000\"><div dir=\"ltr\"><div dir=\"ltr\">Hi, can you please help with this?&nbsp;</div></div></div></blockquote>",
       "expectedHasRichHTMLContent": false
+    },
+    {
+      "id": "rich_link_marker_in_plain_text_keeps_the_email",
+      "notes": "The words apple-rich-link in plain text inside a wrapper, after a run of closed div blocks, are in no rich-link block: the nearest <div before them closed before them, so nothing is stripped and the video in the wrapper still makes the email rich. The old strip removed every div before such a marker, then the wrapper with the video in it. (A marker whose nearest <div is the open wrapper still takes the wrapper, on the old strip and the new.) Both platforms run the one-pass strip (RichContentClassifier.stripAppleRichLinkPreviews, web/src/mime/richContent.ts).",
+      "inputHTML": "<html><body><div class=\"wrapper\"><div>Intro</div><div>More</div><p>Our guide to apple-rich-link previews.</p><video src=\"https://example.com/clip.mp4\"></video></div></body></html>",
+      "expectedHasRichHTMLContent": true
+    },
+    {
+      "id": "rich_link_marker_after_crafted_run_of_divs_keeps_the_email",
+      "notes": "Two hundred plain div blocks before a marker in text, all in one wrapper with a video: the old strip removed them one by one, rescanning at each, then the wrapper. The one-pass strip passes the marker over, so the email stays rich.",
+      "inputHTML": "<html><body><div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div><div>x</div>apple-rich-link<video src=\"https://example.com/clip.mp4\"></video></div></body></html>",
+      "expectedHasRichHTMLContent": true
+    }
+  ],
+  "htmlTagDetectionCases": [
+    {
+      "id": "html_tag_detection_unclosed_start_before_final_line_feed",
+      "notes": "A tag start whose line runs to a line feed that ends the text: ICU's $ matches before a final line terminator, JavaScript's (without the m flag) only at the end.",
+      "input": "<a x\n",
+      "expectedContainsHTMLTags": true
+    },
+    {
+      "id": "html_tag_detection_unclosed_start_before_final_crlf",
+      "notes": "As before, with \\r\\n as the final line terminator, which ICU counts as one.",
+      "input": "<a x\r\n",
+      "expectedContainsHTMLTags": true
+    },
+    {
+      "id": "html_tag_detection_next_line_is_white_space",
+      "notes": "U+0085 is in ICU's \\s and not in JavaScript's.",
+      "input": "<a\u0085x>",
+      "expectedContainsHTMLTags": true
+    },
+    {
+      "id": "html_tag_detection_byte_order_mark_is_not_white_space",
+      "notes": "U+FEFF is in JavaScript's \\s and not in ICU's.",
+      "input": "<a\ufeffx>",
+      "expectedContainsHTMLTags": false
     }
   ],
   "displayPolicyCases": [
@@ -2398,6 +2436,121 @@
       "notes": "A charset neither platform knows falls back to UTF-8.",
       "input": "=?x-no-such-charset?B?Sm9zw6k=?=",
       "expected": "José"
+    },
+    {
+      "id": "shift_jis_label_is_windows_31j",
+      "notes": "Both platforms read shift_jis as Windows-31J (WHATWG): ① is 87 40.",
+      "input": "=?shift_jis?B?h0A=?=",
+      "expected": "①"
+    },
+    {
+      "id": "gb2312_label_is_gb18030",
+      "notes": "Both platforms read gb2312 as GB18030 (WHATWG).",
+      "input": "=?gb2312?B?gUA=?=",
+      "expected": "丂"
+    },
+    {
+      "id": "iso_8859_1_label_is_windows_1252",
+      "notes": "Both platforms read iso-8859-1 as windows-1252 (WHATWG), so 0x92 is a right single quotation mark.",
+      "input": "=?iso-8859-1?Q?I=92m?=",
+      "expected": "I\u2019m"
+    },
+    {
+      "id": "windows_1252_undefined_byte_is_c1",
+      "notes": "windows-1252's undefined 0x81 is U+0081 on both platforms.",
+      "input": "=?windows-1252?Q?a=81b?=",
+      "expected": "a\u0081b"
+    },
+    {
+      "id": "cp932_label_is_windows_31j",
+      "notes": "cp932 is no WHATWG label; both platforms read it as Shift_JIS (Windows-31J), so 87 40 is \u2460.",
+      "input": "=?cp932?B?h0A=?=",
+      "expected": "\u2460"
+    },
+    {
+      "id": "iso_2022_jp_reads_nec_row_13",
+      "notes": "WHATWG's ISO-2022-JP reads the NEC row 13 characters: 2D21 is \u2460, which CoreFoundation's own iso-2022-jp read as U+3230.",
+      "input": "=?iso-2022-jp?B?GyRCLSEbKEI=?=",
+      "expected": "\u2460"
+    }
+  ],
+  "bodyCharsetCases": [
+    {
+      "id": "shift_jis_with_a_circled_digit",
+      "notes": "The shift_jis label is Windows-31J, as WHATWG reads it: ① (87 40) is not in strict Shift_JIS, which lost the whole body on iOS.",
+      "label": "shift_jis",
+      "bytesHex": "93fa967b8cea8740",
+      "expected": "日本語①"
+    },
+    {
+      "id": "gb2312_with_a_gbk_character",
+      "notes": "gb2312 is read as GB18030, which holds GBK's characters.",
+      "label": "gb2312",
+      "bytesHex": "8140",
+      "expected": "丂"
+    },
+    {
+      "id": "windows_1252_undefined_byte",
+      "notes": "windows-1252's undefined 0x81 is the C1 control of the same value; Foundation's windows-1252 refused it and lost the body.",
+      "label": "windows-1252",
+      "bytesHex": "61816280",
+      "expected": "a\u0081b\u20ac"
+    },
+    {
+      "id": "us_ascii_with_an_eight_bit_byte",
+      "notes": "An ASCII label is read as windows-1252 in a body.",
+      "label": "us-ascii",
+      "bytesHex": "636166e9",
+      "expected": "café"
+    },
+    {
+      "id": "iso_8859_1_with_0x92",
+      "notes": "iso-8859-1 is read as windows-1252, where 0x92 is a right single quotation mark, not an invisible C1 control.",
+      "label": "iso-8859-1",
+      "bytesHex": "49926d",
+      "expected": "I\u2019m"
+    },
+    {
+      "id": "utf8_bytes_labelled_windows_1252",
+      "notes": "Bytes that are valid UTF-8 are UTF-8 whatever the label.",
+      "label": "windows-1252",
+      "bytesHex": "636166c3a920e697a5e69cac",
+      "expected": "café 日本"
+    },
+    {
+      "id": "iso_2022_jp",
+      "notes": "ISO-2022-JP is 7-bit and valid UTF-8; its label and escape sequences say what it is.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b2442467c4b5c386c1b2842",
+      "expected": "日本語"
+    },
+    {
+      "id": "iso_2022_jp_nec_row_13",
+      "notes": "WHATWG's ISO-2022-JP reads the NEC row 13 characters: 2D21 is \u2460, which CoreFoundation's own iso-2022-jp read as U+3230.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b24422d211b2842",
+      "expected": "\u2460"
+    },
+    {
+      "id": "iso_2022_jp_halfwidth_katakana",
+      "notes": "ESC ( I switches ISO-2022-JP to halfwidth katakana: 0x31 is U+FF71.",
+      "label": "iso-2022-jp",
+      "bytesHex": "1b2849311b2842",
+      "expected": "\uff71"
+    },
+    {
+      "id": "cp932_label_is_windows_31j",
+      "notes": "cp932 is no WHATWG label; both platforms read it as Shift_JIS (Windows-31J), so 87 40 is \u2460.",
+      "label": "cp932",
+      "bytesHex": "8740",
+      "expected": "\u2460"
+    },
+    {
+      "id": "unknown_label_falls_back_to_lossy_utf8",
+      "notes": "A label nothing knows is UTF-8 with U+FFFD.",
+      "label": "x-no-such-charset",
+      "bytesHex": "61ff",
+      "expected": "a\ufffd"
     }
   ]
 }

@@ -169,7 +169,7 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
     }
 
     // Revert-check: ConversationListViewModel.handleSiblingContextSave — with automerge off, only the didSaveObjectIDs pipeline can update the two live rows and drop the row a second save deleted before delivery.
-    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not the batch-fetch implementation — the per-ID existingObject(with:) loop the batch fetch replaced dropped deleted rows the same way, so a clean revert to that loop also passes. The batch fetch's crash hazard is pinned by testBackgroundSave_rowDeletedWhileFirstSaveDeliveryRuns_doesNotCrashSnapshotBuild below.
+    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not how it reads the rows: any read of the saved IDs that drops a row the store no longer has passes it (the reads are `conversationsToApply`'s, by key). The tombstone hazard of a read that returns faults is pinned by ConversationListStoreTests' tombstone tests (testListItem_tombstone_isNil, testReplaceAll_tombstone_isSkipped, testApplyChanges_rowBecameATombstone_isRemoved) and ConversationWindowProviderTests.testWindow_aRowTombstonedDuringTheFetch_isNotTheEndOfTheStore; testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping below exercises it through this pipeline, and no revert fails it.
     func testBackgroundSave_rowDeletedBySecondSaveBeforeDelivery_updatesLiveRowsAndDropsDeleted() async throws {
         let viewModel = makeViewModel()
         var aliceID: NSManagedObjectID!
@@ -222,14 +222,36 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
         XCTAssertEqual(viewModel.filteredConversationItems.last?.snapshot.inboxUnreadCount, 1)
     }
 
-    // Revert-check: both `returnsObjectsAsFaults = false` in `ConversationListChangeFetch.materializedConversations` (the sibling save's "self IN %@" fetch) and the KVC guard of `ConversationListItem.listableID(of:)`. Returned-as-faults rows leave a window between the fetch and the snapshot build's fault fire; a sibling delete landing in it tombstones the row (shouldDeleteInaccessibleFaults defaults on), and the list item, which used to trap bridging the nil `id` UUID, now refuses it (architecture review 2026-11, conversation-list-ui#4). Either guard alone keeps this test alive; `ConversationListStoreTests`' tombstone tests pin the list item's deterministically.
-    // HONEST SCOPE: the tombstone window is a race between this delivery and the second save, so reverting both crashes this test's process on most runs, not provably all — the window cannot be held open deterministically from outside handleSiblingContextSave. A clean revert to the old per-ID existingObject(with:) loop (which also materialized immediately) passes.
-    func testBackgroundSave_rowDeletedWhileFirstSaveDeliveryRuns_doesNotCrashSnapshotBuild() async throws {
+    /// A sibling save updates three rows, and one of them is deleted from the store right
+    /// after the list's first read of that save (`DeletingAfterFetchContext`): the moment
+    /// that used to race, when a returned fault could become a tombstone before the
+    /// snapshot build fired it. The list must converge to the two live rows, with their
+    /// new snippets, and drop the deleted one.
+    // HONEST SCOPE: no one production line was found whose revert fails this test; it pins
+    // convergence at that moment. Tried (2026-11-28): applying none of the sibling save's
+    // `deletedIDs` (Carol still leaves, through `objectsDidChange`, which Core Data posts
+    // when it finds her fault gone), and, measured on the iOS 27.0 simulator, both
+    // tombstone guards reverted together (`returnsObjectsAsFaults = false` in
+    // `ConversationListChangeFetch.savedConversationsForAdmission` and the KVC read in
+    // `ConversationListItem.listableID(of:)`): it still passes. The fault the first
+    // read hands back for Carol is filled from the coordinator's row cache, which still
+    // holds her row, so no tombstone reaches `admittance`; later reads see her as deleted
+    // (`isDeleted`, which `listableID` asks first). The guards are pinned where a real
+    // tombstone is made: `ConversationListStoreTests`' tombstone tests (the list item's) and
+    // `ConversationWindowProviderTests.testWindow_aRowTombstonedDuringTheFetch_…` (the
+    // window fetch's).
+    func testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping() async throws {
+        let observed = DeletingAfterFetchContext(
+            entityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
         let viewModel = makeViewModel()
         var aliceID: NSManagedObjectID!
         var bobID: NSManagedObjectID!
         var carolID: NSManagedObjectID!
-
+        // The rows' objects are let go after the first window, so the save's first read
+        // hands back fresh rows (or faults, with its guard reverted), not objects the
+        // window fetch left materialized.
         try autoreleasepool {
             let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
             let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
@@ -238,39 +260,121 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
             aliceID = alice.objectID
             bobID = bob.objectID
             carolID = carol.objectID
-            viewModel.onAppear(in: viewContext)
+            viewModel.onAppear(in: observed)
         }
-
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [aliceID, bobID, carolID])
+        XCTAssertNil(observed.registeredObject(for: carolID), "Precondition: Carol's object was let go")
+        let changedIDs: [NSManagedObjectID] = [aliceID, bobID, carolID]
 
-        // `perform` (not performAndWait) leaves the main queue free, so the
-        // first save's delivery starts while the background queue races ahead
-        // to the delete — landing it in the fetch-to-snapshot window that
-        // used to tombstone Carol mid-build. Whichever side wins, the list
-        // must converge to the two live rows without crashing.
+        observed.deleteAfterNextFetch(carolID, through: stack.newBackgroundContext())
         let backgroundContext = stack.newBackgroundContext()
         try await backgroundContext.perform {
-            let alice = try XCTUnwrap(
-                backgroundContext.existingObject(with: aliceID) as? Conversation
-            )
-            let bob = try XCTUnwrap(
-                backgroundContext.existingObject(with: bobID) as? Conversation
-            )
-            let carol = try XCTUnwrap(
-                backgroundContext.existingObject(with: carolID) as? Conversation
-            )
-            alice.snippet = "alpha updated"
-            bob.snippet = "beta updated"
-            carol.snippet = "gamma updated"
-            try backgroundContext.save()
-
-            backgroundContext.delete(carol)
+            for objectID in changedIDs {
+                let row = try XCTUnwrap(backgroundContext.existingObject(with: objectID) as? Conversation)
+                row.snippet = (row.snippet ?? "") + " updated"
+            }
             try backgroundContext.save()
         }
 
         await waitForFilteredConversationIDs([aliceID, bobID], in: viewModel)
         XCTAssertEqual(viewModel.filteredConversationItems.first?.snapshot.snippet, "alpha updated")
         XCTAssertEqual(viewModel.filteredConversationItems.last?.snapshot.snippet, "beta updated")
+    }
+
+    /// A catch-up save touches 50 conversations far past a full window of 3, and one that
+    /// now sorts first: only that one enters, the 50 have none of their participants read
+    /// into the view context, and paging still reaches them with their new snippets. A
+    /// prefetch leaves no trace in the context (it registers no participant, and the
+    /// relationship still reads as a fault), so the witness is the requests themselves
+    /// (`FetchRecordingContext`): no request carrying the participant prefetch names a row
+    /// past the window.
+    /// Before, every changed row was fetched with its participants and persons and
+    /// snapshotted on the main thread before the trim dropped it (architecture review
+    /// 2026-11, conversation-list-ui#5).
+    // Revert-check: `conversationsToApply`'s first read (fetching every saved ID with
+    // `ConversationListChangeFetch.savedConversations`, the prefetching request, names the
+    // 50 rows).
+    func testCatchUpSave_rowsPastTheWindow_haveNoParticipantsRead_andPagingStillReachesThem() async throws {
+        var windowIDs: [NSManagedObjectID] = []
+        var farIDs: [NSManagedObjectID] = []
+        var risingID: NSManagedObjectID!
+        try autoreleasepool {
+            let window = (0..<3).map { index in
+                makeConversation(name: "Window \(index)", snippet: "window", date: TimeInterval(1_000 - index))
+            }
+            let far = (0..<50).map { index -> Conversation in
+                let person = PersonBuilder().withEmail("far\(index)@example.com").withDisplayName("Far \(index)").build(in: viewContext)
+                return ConversationBuilder()
+                    .withDisplayName("Far \(index)")
+                    .withSnippet("old")
+                    .visible()
+                    .withLastMessageDate(Date(timeIntervalSince1970: TimeInterval(500 - index)))
+                    .withCreatedAt(Date())
+                    .withParticipant(person)
+                    .build(in: viewContext)
+            }
+            let rising = makeConversation(name: "Rising", snippet: "old", date: 100)
+            try viewContext.save()
+            windowIDs = window.map(\.objectID)
+            farIDs = far.map(\.objectID)
+            risingID = rising.objectID
+            viewContext.reset()
+        }
+        let observed = FetchRecordingContext(
+            recordedEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
+
+        let viewModel = ConversationListViewModel(
+            dependencies: .forTesting(
+                stack: stack,
+                viewContext: viewContext,
+                migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
+                contactEmailLoader: { _ in [] }
+            ),
+            windowProvider: ConversationWindowProvider(
+                configuration: ConversationListWindowConfiguration(
+                    initialLimit: 3,
+                    pageSize: 20,
+                    preloadThreshold: 1,
+                    contactFilterCandidateMultiplier: 5
+                )
+            )
+        )
+        viewModel.onAppear(in: observed)
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), windowIDs)
+
+        let changedFarIDs = farIDs
+        let changedRisingID: NSManagedObjectID = risingID
+        let backgroundContext = stack.newBackgroundContext()
+        try await backgroundContext.perform {
+            for objectID in changedFarIDs {
+                let conversation = try XCTUnwrap(backgroundContext.existingObject(with: objectID) as? Conversation)
+                conversation.snippet = "updated"
+            }
+            let rising = try XCTUnwrap(backgroundContext.existingObject(with: changedRisingID) as? Conversation)
+            rising.lastMessageDate = Date(timeIntervalSince1970: 2_000)
+            try backgroundContext.save()
+        }
+
+        await waitForFilteredConversationIDs([risingID, windowIDs[0], windowIDs[1]], in: viewModel)
+        let namedForParticipants = observed.objectIDsNamed(byRequestsPrefetching: "participants")
+        XCTAssertTrue(
+            namedForParticipants.contains(risingID),
+            "Precondition: the recording sees the admitted row's prefetching read"
+        )
+        XCTAssertTrue(
+            namedForParticipants.isDisjoint(with: farIDs),
+            "No participant of a row past the window is read"
+        )
+
+        for _ in 0..<5 {
+            guard let last = viewModel.filteredConversationItems.last else { break }
+            viewModel.loadMoreIfNeeded(currentItem: last)
+        }
+        let shownFar = viewModel.filteredConversationItems.filter { farIDs.contains($0.id) }
+        XCTAssertEqual(shownFar.map(\.id), farIDs, "Paging reaches every skipped row, in order")
+        XCTAssertEqual(Set(shownFar.map(\.snapshot.snippet)), ["updated"])
     }
 
     // MARK: - didSaveObjectIDs relevance guard

@@ -33,11 +33,13 @@ enum CacheVersioning {
     /// A missed bump is not permanent either: a bubble load that disagrees with
     /// the stored verdict has it recomputed (`MessageBubbleLoader.loadContent`).
     /// Valid range 1...16383: the stored value is an Int16 holding `epoch * 2 + bit`.
-    static let richContentVerdictEpoch: Int16 = 4
+    static let richContentVerdictEpoch: Int16 = 5
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
-    /// renderer's visual output changes. v5: the renderer refuses loopback and
-    /// LAN subresources (`EmailWebContentNetworkRuleSource`), and a snapshot
-    /// stored before could show one.
-    static let previewSnapshotRendererVersion = "snapshot-v5"
+    /// renderer's visual output changes, or what it keeps on disk does. v5: the
+    /// renderer refuses loopback and LAN subresources (`EmailWebContentNetworkRuleSource`),
+    /// and a snapshot stored before could show one. v6: snapshots earlier builds stored
+    /// with an image missing, which they kept for seven days, are dropped
+    /// (`EmailPreviewSnapshotResult.isComplete`).
+    static let previewSnapshotRendererVersion = "snapshot-v6"
 }

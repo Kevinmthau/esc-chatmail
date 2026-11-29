@@ -1841,6 +1841,15 @@ final class GoldenCorpusReplayTests: XCTestCase {
             }
         }
 
+        XCTAssertFalse(corpus.htmlTagDetectionCases.isEmpty, "htmlTagDetectionCases is empty")
+        for scenario in corpus.htmlTagDetectionCases {
+            XCTAssertEqual(
+                ChatBubbleTextProcessor.containsHTMLTags(scenario.input),
+                scenario.expectedContainsHTMLTags,
+                scenario.notes ?? "HTML tag detection mismatch for scenario \(scenario.id)"
+            )
+        }
+
         for scenario in corpus.displayPolicyCases {
             XCTContext.runActivity(named: "displayPolicy:\(scenario.id)") { _ in
                 let shouldShowPreview = MessageDisplayPolicy.shouldShowHTMLPreview(.init(
@@ -1983,6 +1992,26 @@ final class GoldenCorpusReplayTests: XCTestCase {
         }
     }
 
+    /// A body part fetched by attachmentId is read by its label as WHATWG reads it, on both
+    /// platforms. Replayed on web by `fetchedBody.test.ts`; big5 and euc-kr are left to
+    /// `MessageProcessorTransferDecodingTests`, because Node's ICU and browsers differ there.
+    ///
+    /// Revert-check: reading a label through CoreFoundation's IANA table alone (dropping the
+    /// family folds in `WHATWGCharset.encoding(forLabel:)`) fails `shift_jis_with_a_circled_digit`.
+    func testBodyCharsetCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.bodyCharsetCases.isEmpty)
+        for scenario in corpus.bodyCharsetCases {
+            let bytes = try XCTUnwrap(Data(hexString: scenario.bytesHex), scenario.id)
+            let decoded = BodyCharsetDecoder.decode(bytes, charsetLabel: scenario.label)
+            XCTAssertEqual(
+                Array(decoded.unicodeScalars),
+                Array(scenario.expected.unicodeScalars),
+                "\(scenario.id): decoded \(decoded.debugDescription). \(scenario.notes ?? "")"
+            )
+        }
+    }
+
     // MARK: - Corpus Loading
 
     private func loadCorpus() throws -> GoldenCorpus {
@@ -2012,22 +2041,26 @@ private struct GoldenCorpus: Decodable {
     let htmlToBubbleTextCases: [HTMLToBubbleTextCase]
     let rawSourceHTMLRecoveryCases: [RawSourceHTMLRecoveryCase]
     let richHTMLDetectionCases: [RichHTMLDetectionCase]
+    let htmlTagDetectionCases: [HTMLTagDetectionCase]
     let displayPolicyCases: [DisplayPolicyCase]
     let conversationListSnippetCases: [ConversationListSnippetCase]
     let cleanedSnippetCases: [CleanedSnippetCase]
     let newsletterDetectionCases: [NewsletterDetectionCase]
     let rfc2047DecodingCases: [RFC2047DecodingCase]
+    let bodyCharsetCases: [BodyCharsetCase]
 
     enum CodingKeys: String, CodingKey {
         case plainTextQuoteCleanupCases
         case htmlToBubbleTextCases
         case rawSourceHTMLRecoveryCases
         case richHTMLDetectionCases
+        case htmlTagDetectionCases
         case displayPolicyCases
         case conversationListSnippetCases
         case cleanedSnippetCases
         case newsletterDetectionCases
         case rfc2047DecodingCases
+        case bodyCharsetCases
     }
 
     init(from decoder: Decoder) throws {
@@ -2036,11 +2069,13 @@ private struct GoldenCorpus: Decodable {
         htmlToBubbleTextCases = try container.decodeIfPresent([HTMLToBubbleTextCase].self, forKey: .htmlToBubbleTextCases) ?? []
         rawSourceHTMLRecoveryCases = try container.decodeIfPresent([RawSourceHTMLRecoveryCase].self, forKey: .rawSourceHTMLRecoveryCases) ?? []
         richHTMLDetectionCases = try container.decodeIfPresent([RichHTMLDetectionCase].self, forKey: .richHTMLDetectionCases) ?? []
+        htmlTagDetectionCases = try container.decodeIfPresent([HTMLTagDetectionCase].self, forKey: .htmlTagDetectionCases) ?? []
         displayPolicyCases = try container.decodeIfPresent([DisplayPolicyCase].self, forKey: .displayPolicyCases) ?? []
         conversationListSnippetCases = try container.decodeIfPresent([ConversationListSnippetCase].self, forKey: .conversationListSnippetCases) ?? []
         cleanedSnippetCases = try container.decode([CleanedSnippetCase].self, forKey: .cleanedSnippetCases)
         newsletterDetectionCases = try container.decodeIfPresent([NewsletterDetectionCase].self, forKey: .newsletterDetectionCases) ?? []
         rfc2047DecodingCases = try container.decode([RFC2047DecodingCase].self, forKey: .rfc2047DecodingCases)
+        bodyCharsetCases = try container.decode([BodyCharsetCase].self, forKey: .bodyCharsetCases)
     }
 }
 
@@ -2071,6 +2106,15 @@ private struct RichHTMLDetectionCase: Decodable {
     let id: String
     let inputHTML: String
     let expectedHasRichHTMLContent: Bool
+    let notes: String?
+}
+
+/// `ChatBubbleTextProcessor.containsHTMLTags`, and web's port of it, on inputs where the web
+/// app's old JavaScript regex answered other than ICU's.
+private struct HTMLTagDetectionCase: Decodable {
+    let id: String
+    let input: String
+    let expectedContainsHTMLTags: Bool
     let notes: String?
 }
 
@@ -2164,4 +2208,29 @@ private struct RFC2047DecodingCase: Decodable {
     let input: String
     let expected: String
     let notes: String?
+}
+
+private struct BodyCharsetCase: Decodable {
+    let id: String
+    let label: String
+    let bytesHex: String
+    let expected: String
+    let notes: String?
+}
+
+private extension Data {
+    /// Bytes from an even-length string of hex digits, or nil.
+    init?(hexString: String) {
+        let digits = Array(hexString.utf8)
+        guard digits.count.isMultiple(of: 2) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(digits.count / 2)
+        for index in stride(from: 0, to: digits.count, by: 2) {
+            guard let byte = UInt8(String(decoding: digits[index...index + 1], as: UTF8.self), radix: 16) else {
+                return nil
+            }
+            bytes.append(byte)
+        }
+        self.init(bytes)
+    }
 }

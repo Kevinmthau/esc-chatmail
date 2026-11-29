@@ -1,7 +1,7 @@
-// Body/content decoding: Gmail base64url, quoted-printable (incl. the
-// header-absent heuristic), and HTML entity decoding.
-// Ports: MessageProcessor.decodeBase64Data / decodeTransferEncoding /
-// looksQuotedPrintable, QuotedPrintableDecoder, HTMLEntityDecoder.
+// Body/content decoding: Gmail base64url, quoted-printable (only where a
+// part's header names it), and HTML entity decoding.
+// Ports: TransferEncodingDecoder (gmailBodyBytes, decodingQuotedPrintableIfNamed,
+// isProvablyDecoded), QuotedPrintableDecoder, HTMLEntityDecoder.
 
 import type { GmailHeader } from '../gmail/types'
 
@@ -76,7 +76,11 @@ export function hexValue(byte: number): number | null {
 
 /** Minimal quoted-printable decoder: soft line breaks and =XX hex escapes. */
 export function decodeQuotedPrintableToBytes(text: string): Uint8Array {
-  const bytes = utf8Encoder.encode(text)
+  return decodeQuotedPrintableBytes(utf8Encoder.encode(text))
+}
+
+/** The same decode on bytes (port of `QuotedPrintableDecoder.decodeToData(_: [UInt8])`). */
+export function decodeQuotedPrintableBytes(bytes: Uint8Array): Uint8Array {
   const output: number[] = []
 
   let i = 0
@@ -126,34 +130,142 @@ export function decodeQuotedPrintable(text: string): string {
   return utf8Decoder.decode(decodeQuotedPrintableToBytes(text))
 }
 
-/** Header-absent quoted-printable heuristic from MessageProcessor. */
-export function looksQuotedPrintable(text: string): boolean {
-  if (text.includes('=\r\n') || text.includes('=\n')) {
-    return true
+/** The longest line quoted-printable may write, not counting its line break (RFC 2045 §6.7). */
+export const MAXIMUM_ENCODED_LINE_LENGTH = 76
+
+/**
+ * Whether the bytes hold something quoted-printable cannot have written (RFC
+ * 2045 §6.7): an `=` followed by neither two hex digits (either case) nor a
+ * line break; a byte above 0x7F; or a line longer than 76 characters, not
+ * counting its line break (a carriage return is never counted, and a line feed
+ * ends the line). An `=` at the very end is a soft break with its line break
+ * lost, not proof. Port of `TransferEncodingDecoder.isProvablyDecoded`.
+ */
+export function isProvablyDecoded(bytes: Uint8Array): boolean {
+  let lineLength = 0
+  for (let index = 0; index < bytes.length; index += 1) {
+    const byte = bytes[index]!
+    if (byte >= 0x80) return true
+    if (byte === 10) {
+      lineLength = 0
+      continue
+    }
+    if (byte === 13) continue
+    lineLength += 1
+    if (lineLength > MAXIMUM_ENCODED_LINE_LENGTH) return true
+    if (byte !== 61) continue
+    const next = index + 1
+    if (next >= bytes.length || bytes[next] === 10 || bytes[next] === 13) continue
+    if (
+      next + 1 >= bytes.length ||
+      hexValue(bytes[next]!) === null ||
+      hexValue(bytes[next + 1]!) === null
+    ) {
+      return true
+    }
   }
-  const lower = text.toLowerCase()
-  return lower.includes('=3d') || lower.includes('=3c') || lower.includes('=3e')
+  return false
 }
 
 /**
- * Applies Content-Transfer-Encoding to an already base64-decoded body string.
- * Decodes quoted-printable when the header says so, or when the header is
- * absent and the body looks like QP.
+ * The charset parameter of the part's Content-Type, lowercased, or undefined.
+ * The label ends at the first space or `(`, so a comment after it (RFC 2045's
+ * `charset=us-ascii (Plain text)`) is not part of it, as
+ * `TransferEncodingDecoder.charset` reads it. The first `charset=` wins even
+ * when it is empty.
+ */
+export function charsetOf(headers: readonly GmailHeader[] | undefined): string | undefined {
+  const contentType = headers?.find((h) => h.name.toLowerCase() === 'content-type')?.value
+  if (contentType === undefined) return undefined
+  for (const parameter of contentType.split(';').slice(1)) {
+    const equals = parameter.indexOf('=')
+    if (equals === -1) continue
+    if (parameter.slice(0, equals).trim().toLowerCase() !== 'charset') continue
+    const trimmed = parameter.slice(equals + 1).trim()
+    const cut = trimmed.search(/[ \t(]/)
+    const value = (cut === -1 ? trimmed : trimmed.slice(0, cut))
+      .replace(/^["']+|["']+$/g, '')
+      .toLowerCase()
+    return value.length === 0 ? undefined : value
+  }
+  return undefined
+}
+
+/** Whether `label` names an ISO-2022 encoding, whose text is written in ESC, SO and SI. */
+export function isIso2022Label(label: string | undefined): boolean {
+  return label?.toLowerCase().startsWith('iso-2022') === true
+}
+
+/** The part's Content-Transfer-Encoding, lowercased, or undefined. */
+export function contentTransferEncoding(
+  headers: readonly GmailHeader[] | undefined,
+): string | undefined {
+  return headers
+    ?.find((h) => h.name.toLowerCase() === 'content-transfer-encoding')
+    ?.value.toLowerCase()
+}
+
+/**
+ * Applies Content-Transfer-Encoding to an already base64-decoded body string
+ * (port of `TransferEncodingDecoder.decodingQuotedPrintableIfNamed`).
+ * Quoted-printable is decoded only where the header names it: a part with no
+ * such header is 7bit (RFC 2045 §6.1), and the guess this replaced turned a
+ * reset link's `?id=12345` into `?id`, U+0012, `345`. Even then the text is
+ * kept as it is where it proves it was decoded already, or where its decode
+ * would gain a C0 control or invalid UTF-8 (`decodeDamages`), which is what a
+ * second decode makes. Still open until a `format=full` capture settles
+ * Gmail's contract, and not small: QP-labelled text that is all ASCII, has
+ * every line within 76 characters and no `=` but valid hex, and whose `=XX`
+ * runs decode to printable ASCII, tab, LF or CR, is decoded a second time
+ * (`?id=23456` into `?id#456`).
  */
 export function decodeTransferEncoding(
   text: string,
   headers: readonly GmailHeader[] | undefined,
 ): string {
-  const encoding = headers
-    ?.find((h) => h.name.toLowerCase() === 'content-transfer-encoding')
-    ?.value.toLowerCase()
-  if (encoding !== undefined && encoding.includes('quoted-printable')) {
-    return decodeQuotedPrintable(text)
+  if (contentTransferEncoding(headers)?.includes('quoted-printable') !== true) return text
+  const input = utf8Encoder.encode(text)
+  if (isProvablyDecoded(input)) return text
+  const output = decodeQuotedPrintableBytes(input)
+  if (decodeDamages(input, output, true, isIso2022Label(charsetOf(headers)))) return text
+  return utf8Decoder.decode(output)
+}
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true })
+
+function controlCount(bytes: Uint8Array, allowsIso2022Controls: boolean): number {
+  let count = 0
+  for (const byte of bytes) {
+    if (byte >= 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue
+    if (allowsIso2022Controls && (byte === 0x1b || byte === 0x0e || byte === 0x0f)) continue
+    count += 1
   }
-  if (encoding === undefined && looksQuotedPrintable(text)) {
-    return decodeQuotedPrintable(text)
+  return count
+}
+
+/**
+ * Whether a decode of `input` to `output` gained a C0 control other than tab,
+ * line feed and carriage return, or, where `requiresUtf8`, left bytes that are
+ * not valid UTF-8 (port of `TransferEncodingDecoder.decodeDamages`). Where
+ * `allowsIso2022Controls`, ESC, SO and SI are no damage: ISO-2022 text is
+ * written in them.
+ */
+export function decodeDamages(
+  input: Uint8Array,
+  output: Uint8Array,
+  requiresUtf8: boolean,
+  allowsIso2022Controls = false,
+): boolean {
+  if (controlCount(output, allowsIso2022Controls) > controlCount(input, allowsIso2022Controls)) {
+    return true
   }
-  return text
+  if (!requiresUtf8) return false
+  try {
+    strictUtf8Decoder.decode(output)
+    return false
+  } catch {
+    return true
+  }
 }
 
 // MARK: - HTML entity decoding

@@ -173,7 +173,7 @@ struct ConversationRowView: View {
 
                     HStack(spacing: metrics.timestampToChevronSpacing) {
                         if let date = snapshot.lastMessageDate {
-                            Text(formatDate(date))
+                            ConversationRowTimestamp(date: date)
                                 .font(metrics.secondaryTextFont)
                                 .foregroundColor(palette.secondaryText)
                                 // One line, so the timestamp never makes its row
@@ -416,9 +416,5 @@ struct ConversationRowView: View {
 
         uncachedLoad = nil
         participantRefreshToken &+= 1
-    }
-
-    private func formatDate(_ date: Date) -> String {
-        return TimestampFormatter.format(date)
     }
 }
