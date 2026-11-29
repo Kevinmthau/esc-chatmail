@@ -81,7 +81,12 @@ extension DatabaseMaintenanceService {
             return false
         }
 
-        guard coreDataStack.saveIfNeeded(context: context) else {
+        // On the context's own queue, awaited: `saveIfNeeded` is a
+        // `performAndWait`, which from this main-actor service held the main
+        // thread for the commit and for SQLite's writer lock (architecture
+        // review 2026-11, mac-platform#4). It usually finds nothing to commit:
+        // each maintenance pass saves its own work.
+        guard await context.performSaveIfNeeded(caller: "database cleanup") else {
             Log.error("Database cleanup failed while saving maintenance changes", category: .coreData)
             return false
         }
