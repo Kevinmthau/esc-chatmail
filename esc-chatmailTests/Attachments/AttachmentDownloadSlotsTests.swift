@@ -48,8 +48,10 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         await slots.promote(promotedTicket)
 
         for _ in 0..<3 {
-            await slots.release()
+            // Counted before the release: a waiter resumed by it can append before a count read
+            // after it.
             let served = await order.count
+            await slots.release()
             try await waitUntil { await order.count == served + 1 }
         }
         _ = try await (promoted.value, shown.value, asked.value)
@@ -83,16 +85,20 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
 
     // MARK: - Deadline
 
-    /// A minute plus the response's time at 16 KB/s, and never more than the session's cap,
-    /// which a size that was not reported gets.
+    /// A minute plus the response's time at a slot's share of a 16 KB/s link, 8 KB/s with the
+    /// two slots, and never more than the session's cap, which a size that was not reported gets.
+    /// A 5 MB attachment, which two transfers sharing a 200 kbit/s link need about 575 s for,
+    /// gets more than that.
     ///
-    /// Revert-check: `AttachmentTransferDeadline.seconds(forByteSize:)` answering the cap for
-    /// every size (the one-megabyte case).
-    func testDeadline_scalesWithSize_underTheSessionsCap() {
+    /// Revert-check, one at a time: `AttachmentTransferDeadline.seconds(forByteSize:)` answering
+    /// the cap for every size (the one-megabyte case), and its share not divided by the transfers
+    /// (the one-megabyte and five-megabyte cases).
+    func testDeadline_scalesWithSize_atASlotsShareOfTheLink_underTheSessionsCap() {
         let cap = NetworkConfig.attachmentTransferResourceTimeout
         XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 0), cap)
         XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: -1), cap)
-        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 1_048_576), 60 + 1.4 * 64, accuracy: 0.001)
+        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 1_048_576), 60 + 1.4 * 128, accuracy: 0.001)
+        XCTAssertGreaterThan(AttachmentTransferDeadline.seconds(forByteSize: 5_000_000), 575)
         XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 100_000_000), cap)
     }
 
@@ -125,6 +131,47 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         }
         XCTAssertLessThan(elapsed, .seconds(2))
         XCTAssertFalse(FileManager.default.fileExists(atPath: late.path))
+    }
+
+    /// A caller cancelled while the transfer finishes its last write, which no cancellation
+    /// stops (the decode checks for none), ends with `CancellationError`, and the file that write
+    /// handed back is removed.
+    ///
+    /// Revert-check: draining the other child and removing its file on the failure path of
+    /// `AttachmentTransferDeadline.run` (the file stays).
+    func testRun_callerCancelledDuringTheLastWrite_removesTheFileItHandsBack() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("tail-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let started = AsyncFlag()
+        let run = Task {
+            try await AttachmentTransferDeadline.run(seconds: 60) {
+                await started.set()
+                // Ignores cancellation, as the decode at the end of a transfer does.
+                usleep(300_000)
+                try Data("decoded".utf8).write(to: file)
+                return file
+            }
+        }
+        try await waitUntil { await started.isSet }
+        run.cancel()
+
+        let outcome = await withDeadline(seconds: 5) { await run.result }
+
+        let result = try XCTUnwrap(outcome, "the cancelled run did not end")
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// A deadline that is not finite is none, and never traps converting to nanoseconds.
+    ///
+    /// HONEST SCOPE: the revert of the `isFinite` guard in `AttachmentTransferDeadline.run` was
+    /// not run: it traps the test host, which takes the rest of the run with it.
+    func testRun_infiniteDeadline_runsTheTransfer() async throws {
+        let file = URL(fileURLWithPath: "/dev/null")
+
+        let returned = try await AttachmentTransferDeadline.run(seconds: .infinity) { file }
+
+        XCTAssertEqual(returned, file)
     }
 
     /// A caller cancelled during the transfer (a sign-out's drain) ends it at once: the transfer

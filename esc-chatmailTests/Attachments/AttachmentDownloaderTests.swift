@@ -1247,13 +1247,13 @@ final class AttachmentDownloaderTests: XCTestCase {
 
     // MARK: - Slots and deadline
 
-    /// Three attachments asked for at once transfer two at a time: the third request is sent
-    /// only once one of the first two has ended.
+    /// Three attachments shown at once transfer two at a time: the third request is sent only
+    /// once one of the first two has ended.
     ///
     /// Revert-check: the `downloadSlots.acquire` around the transfer in
     /// `AttachmentDownloader.performAttachmentDownload` (three run at once).
     @MainActor
-    func testDownloads_threeAskedAtOnce_transferTwoAtATime() async throws {
+    func testDownloads_threeShownAtOnce_transferTwoAtATime() async throws {
         let attachments = try makeQueuedTextAttachments(count: 3)
         let gate = TransferGate()
         let apiClient = MockGmailAPIClient()
@@ -1330,10 +1330,15 @@ final class AttachmentDownloaderTests: XCTestCase {
     }
 
     /// A sign-out's drain ends a download waiting for a slot as well as the one transferring,
-    /// and leaves no wait behind.
+    /// and leaves no slot held and no wait behind.
     ///
-    /// Revert-check: `AttachmentDownloadSlots.acquire`'s cancellation handler (the waiting
-    /// download never ends and the drain fails its bound).
+    /// Revert-check: the `downloadSlots.release()` after the transfer in
+    /// `AttachmentDownloader.performAttachmentDownload` (the drained transfer keeps its slot).
+    ///
+    /// HONEST SCOPE: the waiting download's own cancellation handler is not what this tests: the
+    /// drained holder's release hands the slot to it, cancelled, and it ends anyway.
+    /// `AttachmentDownloadSlotsTests.testAcquire_cancelledWhileWaiting_throwsAndHoldsNoSlot` tests
+    /// that handler alone.
     @MainActor
     func testCancelAndAwaitAllDownloads_endsADownloadWaitingForASlot() async throws {
         let attachments = try makeQueuedTextAttachments(count: 2)
@@ -1367,6 +1372,95 @@ final class AttachmentDownloaderTests: XCTestCase {
         let occupancy = await slots.occupancy()
         XCTAssertEqual(occupancy.inUse, 0)
         XCTAssertEqual(occupancy.waiting, 0)
+    }
+
+    /// A person asking for an attachment whose download, started by a view, ends just as they
+    /// ask (its wait for a slot cancelled) is not left waiting: the join registers its wait in
+    /// the same turn as it found the download, and the promote runs beside it.
+    ///
+    /// Revert-check: awaiting `downloadSlots.promote` before `waitForActiveDownload` in
+    /// `AttachmentDownloader.performAttachmentDownload`, as the first version did (the owner ends
+    /// during the promote, before the join waits, and the join waits for good).
+    @MainActor
+    func testAskedJoin_ofAQueuedDownloadThatEndsMeanwhile_isNotLeftWaiting() async throws {
+        let attachments = try makeQueuedTextAttachments(count: 2)
+        let holderAttachment = attachments[0]
+        let joinedAttachment = attachments[1]
+        defer { attachments.forEach { removeDownloadedFiles(of: $0) } }
+        let gate = TransferGate()
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { _, _ in
+            await gate.pass()
+            return Data("bytes".utf8)
+        }
+        let promoting = SetOnceFlag()
+        let slots = AttachmentDownloadSlots(capacity: 1, beforePromote: {
+            await promoting.set()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        })
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            downloadSlots: slots
+        )
+        let holder = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: holderAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 0) }
+        let owner = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: joinedAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+
+        let joiner = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: joinedAttachment) }
+        await waitUntilAsync { await promoting.isSet }
+        owner.cancel()
+        let joined = await withDeadline(seconds: 5) { @MainActor in
+            await joiner.value
+            return true
+        }
+
+        await gate.open()
+        await holder.value
+        XCTAssertEqual(joined, true, "the join waited for a download that had ended")
+    }
+
+    /// A person asking for an attachment a view queued moves that download ahead of one a view
+    /// queued earlier.
+    ///
+    /// Revert-check: the promote in the join branch of
+    /// `AttachmentDownloader.performAttachmentDownload` (the earlier view's download goes first).
+    @MainActor
+    func testAskedJoin_movesAQueuedDownloadAheadOfAnEarlierShownOne() async throws {
+        let attachments = try makeQueuedTextAttachments(count: 3)
+        let holderAttachment = attachments[0]
+        let earlierAttachment = attachments[1]
+        let askedAttachment = attachments[2]
+        defer { attachments.forEach { removeDownloadedFiles(of: $0) } }
+        let gate = TransferGate()
+        let order = TransferOrder()
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { messageId, _ in
+            await order.append(messageId)
+            await gate.pass()
+            return Data("bytes".utf8)
+        }
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            downloadSlots: slots
+        )
+        let holder = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: holderAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 0) }
+        let earlier = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: earlierAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+        let shown = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: askedAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 2) }
+
+        let asked = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: askedAttachment) }
+        await waitUntilAsync { await slots.askedWaiting() == 1 }
+        await gate.open()
+        for download in [holder, earlier, shown, asked] { await download.value }
+
+        let served = await order.messageIDs
+        XCTAssertEqual(served, [holderAttachment, askedAttachment, earlierAttachment].map { $0.message?.id ?? "" })
     }
 
     /// Queued text attachments, one message each, saved.
@@ -2839,4 +2933,14 @@ private actor TransferGate {
 private actor CancellationFlag {
     private(set) var isSet = false
     func set() { isSet = true }
+}
+
+private actor SetOnceFlag {
+    private(set) var isSet = false
+    func set() { isSet = true }
+}
+
+private actor TransferOrder {
+    private(set) var messageIDs: [String] = []
+    func append(_ messageID: String) { messageIDs.append(messageID) }
 }

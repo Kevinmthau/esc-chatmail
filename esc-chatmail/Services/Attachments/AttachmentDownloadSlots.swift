@@ -31,17 +31,27 @@ actor AttachmentDownloadSlots {
         let continuation: CheckedContinuation<Void, Error>
     }
 
+    /// How many transfers run at once in the app.
+    static let defaultCapacity = 2
+
     private let capacity: Int
     private var inUse = 0
     private var waiters: [Waiter] = []
+    /// Tickets asked to move forward before their wait reached this actor: the wait, when it
+    /// comes, is served as `asked`.
+    private var promotedTickets: Set<UUID> = []
+    /// Runs at the start of `promote`; a test widens the window there with it.
+    private let beforePromote: @Sendable () async -> Void
 
-    init(capacity: Int = 2) {
+    init(capacity: Int = defaultCapacity, beforePromote: @escaping @Sendable () async -> Void = {}) {
         self.capacity = max(1, capacity)
+        self.beforePromote = beforePromote
     }
 
     /// Returns holding a slot, which the caller gives back with `release()`, or throws
     /// `CancellationError` holding none.
     func acquire(_ priority: Priority, ticket: UUID = UUID()) async throws {
+        let priority: Priority = promotedTickets.remove(ticket) == nil ? priority : .asked
         try Task.checkCancellation()
         if inUse < capacity, waiters.isEmpty {
             inUse += 1
@@ -75,9 +85,19 @@ actor AttachmentDownloadSlots {
 
     /// Moves a queued `shown` wait up to `asked`: a person asked for an attachment a view had
     /// already queued.
-    func promote(_ ticket: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.ticket == ticket }) else { return }
+    func promote(_ ticket: UUID) async {
+        await beforePromote()
+        guard let index = waiters.firstIndex(where: { $0.ticket == ticket }) else {
+            // Not queued yet: its wait, when it comes, is served as `asked`.
+            promotedTickets.insert(ticket)
+            return
+        }
         waiters[index].priority = .asked
+    }
+
+    /// How many waits are queued as `asked`, for tests.
+    func askedWaiting() -> Int {
+        waiters.filter { $0.priority == .asked }.count
     }
 
     /// How many transfers hold a slot and how many wait, for tests.

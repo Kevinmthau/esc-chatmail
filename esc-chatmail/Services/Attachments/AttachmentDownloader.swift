@@ -448,6 +448,9 @@ final class AttachmentDownloader: ObservableObject {
     /// The slot ticket of each download still waiting for a slot, so a person asking for the
     /// same attachment moves its wait forward.
     private var queuedSlotTickets: [AttachmentDownloadKey: UUID] = [:]
+    /// The downloads a person asked for while a view's download of them was under way, which
+    /// that download waits for its slot as (`asked`) if it has not queued yet.
+    private var askedDownloadKeys: Set<AttachmentDownloadKey> = []
 
     /// Orphans younger than this survive the sweep and are judged by a later
     /// one. Every writer (a download, CID persistence, inline recovery) writes
@@ -801,9 +804,17 @@ final class AttachmentDownloader: ObservableObject {
         )
         if activeDownloadKeys.contains(downloadKey) {
             Log.debug("Download already in progress for attachment: \(attachmentId)", category: .attachment)
-            // A person asking for an attachment a view had queued moves that wait forward.
-            if priority == .asked, let ticket = queuedSlotTickets[downloadKey] {
-                await downloadSlots.promote(ticket)
+            // A person asking for an attachment a view had queued moves that wait forward: the
+            // key is marked for the owner's wait if it has not queued yet, and a queued wait is
+            // promoted. Nothing is awaited before the wait below: an owner that ended during an
+            // await here would resume its waiters before this one had registered, and this one
+            // would wait for good.
+            if priority == .asked {
+                askedDownloadKeys.insert(downloadKey)
+                if let ticket = queuedSlotTickets[downloadKey] {
+                    let downloadSlots = self.downloadSlots
+                    Task { await downloadSlots.promote(ticket) }
+                }
             }
             await waitForActiveDownload(downloadKey)
             return
@@ -812,6 +823,7 @@ final class AttachmentDownloader: ObservableObject {
         activeDownloadKeys.insert(downloadKey)
         downloadProgressByKey[downloadKey] = 0.0
         defer {
+            askedDownloadKeys.remove(downloadKey)
             // `Set.remove` of an absent key still publishes; a cancel may
             // already have removed it.
             if activeDownloadKeys.contains(downloadKey) {
@@ -925,8 +937,10 @@ final class AttachmentDownloader: ObservableObject {
             // then have to outlast.
             let ticket = UUID()
             queuedSlotTickets[downloadKey] = ticket
+            let slotPriority: AttachmentDownloadSlots.Priority =
+                askedDownloadKeys.contains(downloadKey) ? .asked : priority
             do {
-                try await downloadSlots.acquire(priority, ticket: ticket)
+                try await downloadSlots.acquire(slotPriority, ticket: ticket)
             } catch {
                 queuedSlotTickets.removeValue(forKey: downloadKey)
                 throw error
