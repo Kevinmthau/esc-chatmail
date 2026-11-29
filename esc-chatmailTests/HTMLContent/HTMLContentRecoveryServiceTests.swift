@@ -44,6 +44,43 @@ final class HTMLContentRecoveryServiceTests: XCTestCase {
         XCTAssertTrue(contentHandler.loadHTML(for: messageId)?.contains("AMNH_HTML_TOKEN") == true)
     }
 
+    /// The recovered part is fetched by attachmentId, so its bytes are the sender's own and are
+    /// read by its charset: a windows-1252 `café` was U+FFFD in the recovered HTML before
+    /// (architecture review 2026-11, gap-mime-decoding-i18n#1).
+    ///
+    /// Revert-check: reading the bytes as UTF-8 in recovery's `fetchLargeBodyContent` (in place
+    /// of `TransferEncodingDecoder.fetchedBodyText`) fails this test.
+    func testRecoverHTMLContent_fetchedPartInWindows1252_isReadByItsLabel() async throws {
+        let messageId = "html-recovery-charset-\(UUID().uuidString)"
+        let attachmentId = "html-body-\(UUID().uuidString)"
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <body>
+          <h1>Le caf\u{E9} du coin</h1>
+          <p>Recovered newsletter body, with a caf\u{E9} in it.</p>
+        </body>
+        </html>
+        """
+        let mockAPIClient = MockGmailAPIClient()
+        mockAPIClient.getMessageResponses[messageId] = makeHTMLAttachmentMessage(
+            id: messageId,
+            attachmentId: attachmentId,
+            htmlPartHeaders: [MessageHeader(name: "Content-Type", value: "text/html; charset=windows-1252")]
+        )
+        mockAPIClient.attachmentResponses["\(messageId):\(attachmentId)"] = try XCTUnwrap(html.data(using: .windowsCP1252))
+        let contentHandler = HTMLContentHandler()
+        defer { contentHandler.deleteHTML(for: messageId) }
+        let service = HTMLContentRecoveryService(
+            gmailAPIClientProvider: { mockAPIClient },
+            contentHandler: contentHandler
+        )
+
+        let recovered = await service.recoverHTMLContent(messageId: messageId)
+
+        XCTAssertEqual(recovered, html)
+    }
+
     func testRecoverHTMLContent_postsContentSourceDidChangeNotification() async {
         let messageId = "html-recovery-source-change-\(UUID().uuidString)"
         let attachmentId = "html-body-\(UUID().uuidString)"
@@ -965,7 +1002,11 @@ final class HTMLContentRecoveryServiceTests: XCTestCase {
         )
     }
 
-    private func makeHTMLAttachmentMessage(id: String, attachmentId: String) -> GmailMessage {
+    private func makeHTMLAttachmentMessage(
+        id: String,
+        attachmentId: String,
+        htmlPartHeaders: [MessageHeader]? = nil
+    ) -> GmailMessage {
         let plainText = "Fallback plain text body"
 
         return GmailMessage(
@@ -1002,7 +1043,7 @@ final class HTMLContentRecoveryServiceTests: XCTestCase {
                         partId: "0.1",
                         mimeType: "text/html",
                         filename: nil,
-                        headers: nil,
+                        headers: htmlPartHeaders,
                         body: MessageBody(
                             size: 0,
                             data: nil,

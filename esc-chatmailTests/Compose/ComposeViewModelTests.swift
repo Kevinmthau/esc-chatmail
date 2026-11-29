@@ -108,7 +108,7 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.skippedForwardAttachmentCount, 1)
     }
 
-    func testUpdateForwardedPreviewHTML_cachesWrappedPreviewAndRefreshesForColorScheme() throws {
+    func testUpdateForwardedPreviewHTML_cachesWrappedPreviewAndRefreshesForColorScheme() async throws {
         let deps = makeDependencies(authSession: makeTestAuthSession(userEmail: "me@example.com"))
         let forwardModeContext = ComposeForwardModeContext(
             id: "forward-source-message",
@@ -129,25 +129,38 @@ final class ComposeViewModelTests: XCTestCase {
         )
 
         viewModel.setupForMode()
-        XCTAssertNil(viewModel.forwardedPreviewHTML)
+        XCTAssertEqual(viewModel.forwardedPreview, .preparing)
 
-        viewModel.updateForwardedPreviewHTML(isDarkMode: false)
-        let lightPreview = try XCTUnwrap(viewModel.forwardedPreviewHTML)
+        await viewModel.updateForwardedPreviewHTML(isDarkMode: false)?.value
+        guard case .html(let lightPreview, isDarkMode: false) = viewModel.forwardedPreview else {
+            return XCTFail("Expected the light preview, got \(viewModel.forwardedPreview)")
+        }
 
         XCTAssertTrue(lightPreview.contains("Forwarded HTML body"))
         XCTAssertTrue(lightPreview.contains("background-color: #f2f2f7;"))
 
         viewModel.body = "Typing should not change the cached forwarded preview"
-        viewModel.updateForwardedPreviewHTML(isDarkMode: false)
+        XCTAssertNil(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
 
-        XCTAssertEqual(viewModel.forwardedPreviewHTML, lightPreview)
+        XCTAssertEqual(viewModel.forwardedPreview, .html(lightPreview, isDarkMode: false))
 
-        viewModel.updateForwardedPreviewHTML(isDarkMode: true)
-        let darkPreview = try XCTUnwrap(viewModel.forwardedPreviewHTML)
+        await viewModel.updateForwardedPreviewHTML(isDarkMode: true)?.value
+        guard case .html(let darkPreview, isDarkMode: true) = viewModel.forwardedPreview else {
+            return XCTFail("Expected the dark preview, got \(viewModel.forwardedPreview)")
+        }
 
         XCTAssertTrue(darkPreview.contains("Forwarded HTML body"))
         XCTAssertTrue(darkPreview.contains("background-color: #1c1c1e;"))
         XCTAssertNotEqual(darkPreview, lightPreview)
+        // The default builder is the call the view model made on the main actor before.
+        XCTAssertEqual(
+            darkPreview,
+            HTMLSanitizerService.shared.wrapHTMLForDisplay(
+                forwardModeContext.forwardedHTMLBody ?? "",
+                isDarkMode: true,
+                displayPurpose: .preview
+            )
+        )
     }
 
     func testForwardSetupCopiesInlineResourcesAndDiscardDeletesOnlyDraftCopies() throws {

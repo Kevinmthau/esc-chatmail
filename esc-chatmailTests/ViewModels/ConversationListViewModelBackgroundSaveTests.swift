@@ -169,7 +169,7 @@ final class ConversationListViewModelBackgroundSaveTests: XCTestCase {
     }
 
     // Revert-check: ConversationListViewModel.handleSiblingContextSave — with automerge off, only the didSaveObjectIDs pipeline can update the two live rows and drop the row a second save deleted before delivery.
-    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not how it reads the rows: any read of the saved IDs that drops a row the store no longer has passes it (the reads are `conversationsToApply`'s, by key). The tombstone hazard of a read that returns faults is pinned by testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping below.
+    // HONEST SCOPE: this test pins the deleted-row/live-row contract of the delivery, not how it reads the rows: any read of the saved IDs that drops a row the store no longer has passes it (the reads are `conversationsToApply`'s, by key). The tombstone hazard of a read that returns faults is pinned by ConversationListStoreTests' tombstone tests (testListItem_tombstone_isNil, testReplaceAll_tombstone_isSkipped, testApplyChanges_rowBecameATombstone_isRemoved) and ConversationWindowProviderTests.testWindow_aRowTombstonedDuringTheFetch_isNotTheEndOfTheStore; testBackgroundSave_rowDeletedRightAfterTheSavesFirstRead_convergesWithoutTrapping below exercises it through this pipeline, and no revert fails it.
     func testBackgroundSave_rowDeletedBySecondSaveBeforeDelivery_updatesLiveRowsAndDropsDeleted() async throws {
         let viewModel = makeViewModel()
         var aliceID: NSManagedObjectID!
