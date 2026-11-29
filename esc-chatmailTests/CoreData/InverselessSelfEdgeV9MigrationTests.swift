@@ -7,11 +7,14 @@ import XCTest
 /// review 2026-11, data-model#3, sync-persist-path#1, coredata-stack#4 and the
 /// model-9 half of gap-message-shape-extremes#5): for the user's own Person it
 /// was every message of the mailbox, and setting a participant's person read
-/// all of it into the writing context. It also adds `Message.lastViewedAt` for
-/// the attachments-disk line's eviction pass. A v8 store must migrate to it
-/// lightweight and keep every row: each participant still names its person,
-/// several participants still name one person, and every migrated message
-/// reads `lastViewedAt` nil, with the store's indexes unchanged.
+/// all of it into the writing context. It also adds two attributes for the
+/// attachments-disk line's eviction pass, which nothing writes yet:
+/// `Message.lastViewedAt` and `Attachment.originalEvicted`. A v8 store must
+/// migrate to it lightweight and keep every row: each participant still names
+/// its person, several participants still name one person, every migrated
+/// message reads `lastViewedAt` nil, and every migrated attachment reads
+/// `originalEvicted` NO in the store itself, with the store's indexes
+/// unchanged.
 ///
 /// `Label.messages` keeps its inverse, on purpose: Core Data stores a to-many
 /// relationship with no inverse as a one-to-many (the model compiler says so:
@@ -24,8 +27,10 @@ import XCTest
 /// this model does not carry.
 ///
 /// Model 9's migration from 8, measured on the S2 scale store: an
-/// `ALTER TABLE ZMESSAGE ADD COLUMN` and a copy of `ZPERSON` alone, about
-/// 0.23 s; `ZMESSAGEPARTICIPANT` is not rebuilt. So the store's Person rows
+/// `ADD COLUMN` on `ZMESSAGE` and on `ZATTACHMENT`, an `UPDATE` that writes
+/// `originalEvicted`'s default into every attachment row, and a copy of
+/// `ZPERSON` alone, about 0.23 s (0.29 s with 60,000 attachment rows added);
+/// `ZMESSAGEPARTICIPANT` is not rebuilt. So the store's Person rows
 /// are checked whole: their names and avatars, and the conversation
 /// participant that names one, as well as the message participants.
 ///
@@ -35,7 +40,9 @@ import XCTest
 /// Person reads nil for both. HONEST SCOPE: nothing in a model change breaks
 /// what the participant assertions guard (that the copy of `ZPERSON` keeps
 /// every primary key the participant tables name); they are asserted because
-/// a table copy is where that would go wrong.
+/// a table copy is where that would go wrong. And with `Attachment.originalEvicted`
+/// optional with no default in model 9, the migrated attachment holds NULL and
+/// matches no `originalEvicted == NO`.
 @MainActor
 final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
     func testCurrentModel_dropsOnlyThePersonInverse_andDeclaresLastViewedAt() throws {
@@ -54,6 +61,16 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
         XCTAssertNil(lastViewedAt.defaultValue)
     }
 
+    /// As `Message.bodyEvicted` in model 8: not optional, default NO, so a
+    /// `originalEvicted == NO` filter needs no `== nil` disjunct.
+    func testCurrentModel_declaresAttachmentOriginalEvicted_notOptionalDefaultNo() throws {
+        let model = CoreDataStack.shared.persistentContainer.managedObjectModel
+        let attribute = try XCTUnwrap(model.entitiesByName["Attachment"]?.attributesByName["originalEvicted"])
+        XCTAssertEqual(attribute.attributeType, .booleanAttributeType)
+        XCTAssertFalse(attribute.isOptional)
+        XCTAssertEqual(attribute.defaultValue as? Bool, false)
+    }
+
     func testV8SQLiteStore_lightweightMigratesToV9_keepsEveryParticipantsPersonAndEveryLabel() throws {
         let currentModel = CoreDataStack.shared.persistentContainer.managedObjectModel
         let directory = FileManager.default.temporaryDirectory
@@ -68,6 +85,7 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
         try autoreleasepool {
             let previousModel = try loadModel(named: "ESCChatmail 8")
             XCTAssertNotNil(previousModel.entitiesByName["Person"]?.relationshipsByName["messageParticipations"])
+            XCTAssertNil(previousModel.entitiesByName["Attachment"]?.attributesByName["originalEvicted"])
             let container = try open(model: previousModel, at: storeURL, migratesAutomatically: false)
             try writeV8Store(in: container.viewContext)
             try removeStores(from: container)
@@ -116,9 +134,28 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             inbox.predicate = NSPredicate(format: "id == %@", "INBOX")
             XCTAssertEqual(try XCTUnwrap(try context.fetch(inbox).first).messages?.count, 2)
 
+            // Evaluated by SQLite, not in memory: a column added with no
+            // default would hold NULL in the migrated row, which reads as
+            // false here but matches no `== NO`.
+            let attachments = try context.fetch(NSFetchRequest<Attachment>(entityName: "Attachment"))
+            XCTAssertEqual(attachments.map(\.filename), ["v8-photo.jpg"])
+            XCTAssertEqual(attachments.first?.originalEvicted, false)
+            let notEvicted = NSFetchRequest<Attachment>(entityName: "Attachment")
+            notEvicted.predicate = NSPredicate(format: "originalEvicted == NO")
+            XCTAssertEqual(try context.count(for: notEvicted), 1)
+
             let viewed = try XCTUnwrap(messages.first { $0.id == "v8-first" })
             viewed.lastViewedAt = Date(timeIntervalSince1970: 1_800_000_000)
+            // A row made under model 9 takes the default too.
+            let added = try XCTUnwrap(
+                NSEntityDescription.insertNewObject(forEntityName: "Attachment", into: context) as? Attachment
+            )
+            added.filename = "v9-photo.jpg"
+            added.mimeType = "image/jpeg"
+            added.message = viewed
+            XCTAssertFalse(added.originalEvicted)
             try context.save()
+            XCTAssertEqual(try context.count(for: notEvicted), 2)
             try removeStores(from: container)
         }
 
@@ -135,7 +172,8 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
 
     /// Two messages of one conversation, from Alice to the user, each labeled
     /// INBOX and UNREAD: one Person and one Label on two messages each. Alice
-    /// has a name and an avatar and is the conversation's participant.
+    /// has a name and an avatar and is the conversation's participant, and the
+    /// first message has a photo attached.
     private func writeV8Store(in context: NSManagedObjectContext) throws {
         let date = Date(timeIntervalSince1970: 1_790_000_000)
         let conversation = NSEntityDescription.insertNewObject(forEntityName: "Conversation", into: context)
@@ -182,6 +220,13 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
                 participant.setValue(kind, forKey: "kind")
                 participant.setValue(persons[email], forKey: "person")
                 participant.setValue(message, forKey: "message")
+            }
+            if id == "v8-first" {
+                let attachment = NSEntityDescription.insertNewObject(forEntityName: "Attachment", into: context)
+                attachment.setValue("v8-attachment", forKey: "id")
+                attachment.setValue("v8-photo.jpg", forKey: "filename")
+                attachment.setValue("image/jpeg", forKey: "mimeType")
+                attachment.setValue(message, forKey: "message")
             }
         }
         try context.save()

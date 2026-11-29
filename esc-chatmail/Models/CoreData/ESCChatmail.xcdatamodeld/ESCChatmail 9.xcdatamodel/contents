@@ -15,6 +15,7 @@
         <attribute name="id" optional="YES" attributeType="String"/>
         <attribute name="localURL" optional="YES" attributeType="String"/>
         <attribute name="mimeType" attributeType="String"/>
+        <attribute name="originalEvicted" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="pageCount" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
         <attribute name="previewURL" optional="YES" attributeType="String"/>
         <attribute name="stateRaw" attributeType="String" defaultValueString="queued"/>

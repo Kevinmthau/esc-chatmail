@@ -170,7 +170,8 @@ extension Message {
     /// the reader, stamped at most once a day) is still to be built, and until
     /// it has run an eviction pass that reads nil as never viewed would evict
     /// mail the user has opened. Nothing in the UI reads it, and it stays out
-    /// of every load signature.
+    /// of every load signature. Its counterpart for attachments, also for
+    /// eviction and also unwritten, is `Attachment.originalEvicted`.
     @NSManaged public var lastViewedAt: Date?
     @NSManaged public var conversation: Conversation?
     @NSManaged public var labels: Set<Label>?
