@@ -6,7 +6,7 @@ extension DatabaseMaintenanceService {
 
     func performAnalyze() async -> Bool {
         let coreDataStack = self.coreDataStack
-        return await storeMaintenanceCoordinator.runWhenStoreIsIdle(operationName: "database analyze") {
+        let succeeded = await storeMaintenanceCoordinator.runWhenStoreIsIdle(operationName: "database analyze") {
             // Read inside the run, where no reset can begin, and before
             // `persistentContainer`, whose first touch would start the store
             // load here, inside no bootstrap.
@@ -17,6 +17,10 @@ extension DatabaseMaintenanceService {
             }
             return await Self.performSQLiteCommand("ANALYZE", storeURL: storeURL, successMessage: "Database analyze completed successfully", failureMessage: "Database analyze failed")
         }
+        if succeeded {
+            storeHygieneRecord.recordSuccess(.analyze, by: .dailyTask)
+        }
+        return succeeded
     }
 
     /// Runs one statement on a connection of its own, and stops it when the

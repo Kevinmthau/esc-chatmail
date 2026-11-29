@@ -38,9 +38,7 @@ struct MessageFetchPhase: SyncPhase {
             messageFetcher: messageFetcher
         ) { processed, total in
             let progress = Double(processed) / Double(total)
-            await MainActor.run {
-                context.reportProgress(progress, status: "Processing messages... \(processed)/\(total)", phase: self)
-            }
+            await context.reportProgress(progress, status: "Processing messages... \(processed)/\(total)", phase: self)
         } messageHandler: { [messagePersister] messages in
             try await messagePersister.saveMessages(
                 messages,

@@ -118,59 +118,6 @@ extension PendingActionsManager {
         }
     }
 
-    /// Cancels a pending action for a specific message and type.
-    public func cancelPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            return
-        }
-        await cancelPendingAction(
-            forMessageId: messageId,
-            type: type,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    func cancelPendingAction(
-        forMessageId messageId: String,
-        type: PendingAction.ActionType,
-        accountWorkRequest: AccountWorkRequest
-    ) async {
-        _ = await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            await self.cancelPendingAction(
-                forMessageId: messageId,
-                type: type,
-                within: syncRun
-            )
-        }
-    }
-
-    private func cancelPendingAction(
-        forMessageId messageId: String,
-        type: PendingAction.ActionType,
-        within syncRun: SyncRun
-    ) async {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return }
-
-        await MainActor.run {
-            let context = coreDataStack.viewContext
-            let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
-            request.predicate = NSPredicate(
-                format: "messageId == %@ AND actionType == %@ AND status == %@",
-                messageId, type.rawValue, "pending"
-            )
-
-            do {
-                let actions = try context.fetch(request)
-                for action in actions {
-                    context.delete(action)
-                }
-                coreDataStack.saveIfNeeded(context: context)
-            } catch {
-                Log.error("Failed to cancel pending action for message \(messageId)", category: .sync, error: error)
-            }
-        }
-    }
-
     // MARK: - Abandoned Action Queries
 
     /// Returns the count of permanently failed (abandoned) actions.

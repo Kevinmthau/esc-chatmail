@@ -451,7 +451,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         XCTAssertNil(archived.snippet)
     }
 
-    func testUpdateAllConversationDisplayNames_onlyTouchesDisplayNameFields() async throws {
+    func testUpdateConversationDisplayNames_onlyTouchesDisplayNameFields() async throws {
         let lastMessageDate = Date(timeIntervalSince1970: 123)
         let latestInboxDate = Date(timeIntervalSince1970: 120)
 
@@ -470,7 +470,12 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         let manager = makeConversationManager()
         let backgroundContext = stack.newBackgroundContext()
 
-        await manager.updateAllConversationDisplayNames(in: backgroundContext)
+        // The launch refresh's call, made for each chunk.
+        let didRead = await manager.updateConversationDisplayNames(
+            conversationIDs: [conversation.objectID],
+            in: backgroundContext
+        )
+        XCTAssertTrue(didRead)
         XCTAssertTrue(stack.saveIfNeeded(context: backgroundContext))
 
         await waitUntil {

@@ -386,6 +386,7 @@ extension MessagePersister {
             }
         }
 
+        var rolledUpConversations: [Conversation] = []
         for (_, (conversation, wasNewlyInserted)) in affectedConversations
             where !conversation.isDeleted {
             // The persisted message's own conversation is rolled up by the run:
@@ -401,13 +402,20 @@ extension MessagePersister {
             if conversation.objectID == persistedMessageConversationID {
                 continue
             }
-            let remainingMessages = conversation.messages?.filter { !$0.isDeleted } ?? []
-            if wasNewlyInserted && remainingMessages.isEmpty && !draftConversationIDs.contains(conversation.id) {
+            // Only a conversation the send created can be left empty, so only
+            // its messages are looked at here; the rest are rolled up together
+            // below, a large one from bounded queries, not walked (until
+            // 2026-11-28 every one was walked in full, PR 538 review).
+            if wasNewlyInserted,
+               !draftConversationIDs.contains(conversation.id),
+               conversation.messages?.allSatisfy(\.isDeleted) ?? true {
                 context.delete(conversation)
             } else {
-                ConversationRollupSnapshot.make(from: Set(remainingMessages)).apply(to: conversation)
+                rolledUpConversations.append(conversation)
             }
         }
+        ConversationRollupUpdater(coreDataStack: coreDataStack)
+            .applyRollupSnapshots(to: rolledUpConversations, in: context)
 
         for recordObjectID in resolution.recordObjectIDs {
             guard let record = try? context.existingObject(

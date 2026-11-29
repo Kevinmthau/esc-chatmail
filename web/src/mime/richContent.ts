@@ -276,21 +276,45 @@ function isLikelyTransactionalOrMarketingContent(
   return transactionalHitCount >= 1 && textContent.length > 700
 }
 
-function findMatchingClosingDiv(html: string, start: number): number | null {
-  const lower = html.toLowerCase()
+/**
+ * Lowercases ASCII and U+212A KELVIN SIGN only, which keeps every index: `toLowerCase` can change a
+ * string's length (`İ` becomes two code units), and the strip reads positions in the lowered copy
+ * and slices the original at them. The needles it looks for are ASCII, and Foundation's
+ * case-insensitive search, which iOS's strip uses, also matches the Kelvin sign as `k`.
+ */
+function asciiLowercase(text: string): string {
+  return text.replace(/[A-Z\u212A]+/g, (run) => run.toLowerCase())
+}
+
+/**
+ * The end (exclusive) of the `</div>` that matches the `<div` at `start`, with a depth counter so
+ * nested divs are handled; `lower` is `html` lowered once by the caller. Each search's hit is kept
+ * while it is still ahead of the walk, as iOS's `RichContentClassifier.findMatchingClosingDiv`
+ * keeps it: searching for the next `</div` again from every `<div` before it (thousands of `<div`
+ * in one attribute value ahead of one `</div`) was quadratic.
+ */
+function findMatchingClosingDiv(html: string, lower: string, start: number): number | null {
   let depth = 0
   let searchIndex = start
+  // undefined: not searched yet; -1: searched, none from there on.
+  let knownOpen: number | undefined
+  let knownClose: number | undefined
+
+  const next = (needle: string, known: number | undefined): number => {
+    if (known !== undefined && (known === -1 || known >= searchIndex)) return known
+    return lower.indexOf(needle, searchIndex)
+  }
 
   while (searchIndex < html.length) {
-    const nextOpen = lower.indexOf('<div', searchIndex)
-    const nextClose = lower.indexOf('</div', searchIndex)
+    knownOpen = next('<div', knownOpen)
+    knownClose = next('</div', knownClose)
 
-    if (nextOpen !== -1 && (nextClose === -1 || nextOpen < nextClose)) {
+    if (knownOpen !== -1 && (knownClose === -1 || knownOpen < knownClose)) {
       depth += 1
-      searchIndex = nextOpen + 4
-    } else if (nextClose !== -1) {
+      searchIndex = knownOpen + 4
+    } else if (knownClose !== -1) {
       depth -= 1
-      const closeTagEnd = html.indexOf('>', nextClose)
+      const closeTagEnd = html.indexOf('>', knownClose)
       if (closeTagEnd === -1) return null
       const afterClose = closeTagEnd + 1
       searchIndex = afterClose
@@ -305,25 +329,67 @@ function findMatchingClosingDiv(html: string, start: number): number | null {
   return null
 }
 
-function stripAppleRichLinkPreviews(html: string): string {
-  let result = html
+const RICH_LINK_MARKER = 'apple-rich-link'
+
+/**
+ * Strips Apple Mail "rich link" preview blocks (`<div class="apple-rich-link" ...>`) so a
+ * personal message with a link is not read as a newsletter. A port of iOS's
+ * `RichContentClassifier.stripAppleRichLinkPreviews`, rule for rule, and one pass over the
+ * original text: for each marker, the nearest `<div` before it since the last removed block opens
+ * the block, which runs to its matching `</div>`; the kept text is joined once at the end.
+ *
+ * It used to remove each block in place, lowering the whole string again for every one, and
+ * search again in what was left, which was quadratic twice over, and after a removal a marker's
+ * backward search ran on into the text before it, so a marker in plain text after a run of
+ * `<div>` blocks removed every one of them, a wrapper of the whole email included. Its answer is
+ * the old one on every block Apple Mail writes, and where no `<div` comes before the first marker
+ * it stops, as before. A marker whose nearest `<div` closed before it is in no block and is passed
+ * over, as is a marker after a removal with no `<div` of its own since.
+ */
+export function stripAppleRichLinkPreviews(html: string): string {
+  const lower = asciiLowercase(html)
+  const kept: string[] = []
+  let keptStart = 0
+  // No later marker's block can open before here.
+  let floor = 0
   let searchStart = 0
+  // A `<div` was found before `floor`, so a marker with no `<div` since is in no block.
+  let passedADiv = false
 
-  while (searchStart < result.length) {
-    const lower = result.toLowerCase()
-    const markerIndex = lower.indexOf('apple-rich-link', searchStart)
-    if (markerIndex === -1) break
+  while (searchStart < html.length) {
+    const marker = lower.indexOf(RICH_LINK_MARKER, searchStart)
+    if (marker === -1) break
 
-    const divStart = lower.lastIndexOf('<div', markerIndex)
-    if (divStart === -1) break
-    const endIndex = findMatchingClosingDiv(result, divStart)
-    if (endIndex === null) break
+    // The nearest `<div` wholly between `floor` and the marker, searched in that range only.
+    const before = lower.slice(floor, marker).lastIndexOf('<div')
+    if (before === -1) {
+      // No `<div` anywhere before the first marker ends the pass, as it always did.
+      if (!passedADiv) break
+      floor = marker
+      searchStart = marker + RICH_LINK_MARKER.length
+      continue
+    }
+    const divStart = floor + before
+    const blockEnd = findMatchingClosingDiv(html, lower, divStart)
+    if (blockEnd === null) break
+    passedADiv = true
 
-    result = result.slice(0, divStart) + result.slice(endIndex)
-    searchStart = divStart
+    if (blockEnd > marker) {
+      kept.push(html.slice(keptStart, divStart))
+      keptStart = blockEnd
+      floor = blockEnd
+      searchStart = blockEnd
+    } else {
+      // The nearest `<div` closed before the marker, so the marker is not in a block's opening
+      // tag, where Apple Mail writes it. It is passed over; the next marker's search starts here.
+      floor = marker
+      searchStart = marker + RICH_LINK_MARKER.length
+    }
   }
 
-  return result
+  if (kept.length === 0) return html
+  kept.push(html.slice(keptStart))
+  return kept.join('')
 }
 
 /**

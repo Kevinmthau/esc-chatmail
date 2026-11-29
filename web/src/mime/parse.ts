@@ -19,7 +19,7 @@ import { analyzeCalendarInvite } from './calendarInvite'
 import { base64UrlDecodeToBytes, base64UrlDecodeToString, decodeTransferEncoding } from './decode'
 import { fetchedBodyText } from './fetchedBody'
 import { extractPlainTextFromHtml } from './htmlText'
-import { extractMimeBody, resolvedMimeType } from './mimeBody'
+import { extractMimeBody, isFileContentPart, resolvedMimeType } from './mimeBody'
 import { extractDisplayText, extractHtmlFromRawSource } from './rawSource'
 import { decodeRfc2047 } from './rfc2047Decoder'
 
@@ -377,7 +377,7 @@ async function extractEmbeddedHtmlFromTextualBodies(
   // (HTMLContentRecoveryService.collectHTMLCandidates returns [] here too).
   // A container with a filename is a file too, as on iOS, so the probe does
   // not walk into it.
-  if (isProbeFilePart(part)) return null
+  if (isFileContentPart(part)) return null
 
   // The main walk already decided the message's body, so a probe fetch that
   // fails must not fail the message (iOS extractEmbeddedHTMLFromTextualBodies):
@@ -411,19 +411,6 @@ async function extractEmbeddedHtmlFromTextualBodies(
   }
 
   return null
-}
-
-/**
- * A file by MIME semantics, whatever its type, a container included: a
- * filename or an `attachment` disposition (port of
- * `MIMEBodyExtractor.isAttachmentContentPart`, which iOS's probe asks).
- * `isAttachmentPart` leaves a container out and counts a Content-ID image,
- * which suits attachment rows, not the probe.
- */
-function isProbeFilePart(part: GmailPart): boolean {
-  if ((part.filename?.trim() ?? '') !== '') return true
-  const disposition = part.headers?.find((h) => h.name.toLowerCase() === 'content-disposition')
-  return disposition?.value.toLowerCase().includes('attachment') === true
 }
 
 async function decodedTextualBody(

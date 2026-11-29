@@ -13,6 +13,9 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
 
     private struct RequestKey: Hashable, Sendable {
         let accountGeneration: UInt64
+        /// The cache's generation when the request started: a request made after a
+        /// clear never joins one made before it.
+        let cacheGeneration: UInt64
         let email: String
     }
 
@@ -29,6 +32,14 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     private let migrateAvatar: @Sendable (String, String) async -> String?
     private let memoryObserver = MemoryWarningObserver()
     private var inFlightRequests: [RequestKey: InFlightRequest] = [:]
+    /// Moves at every `clearCache()`. An answer read before a clear is never stored
+    /// after it: a request in flight when a change in Contacts cleared the cache would
+    /// otherwise keep the old photo, or the old miss, for the TTL (24 hours), and a
+    /// re-ask would join it. It fences the memory tier only: the avatar file and
+    /// `Person.avatarURL` a request writes before its guard (`savePhotoToCache`, the
+    /// prefetch's `saveAvatar`) are not fenced; contacts-person#4's branch removes those
+    /// writes.
+    private var cacheGeneration: UInt64 = 0
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
     private var accountGenerationToken = ParticipantCacheAccountGenerationToken(value: 0)
@@ -83,6 +94,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
         defer { finishAccountOperation(generation) }
 
         let normalizedEmail = EmailNormalizer.normalize(email)
+        let cacheGenerationAtStart = cacheGeneration
 
         // Check memory cache first
         if let cached = unexpiredCachedPhoto(forNormalizedEmail: normalizedEmail) {
@@ -94,6 +106,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
         // old account's email-keyed request.
         let requestKey = RequestKey(
             accountGeneration: generation.value,
+            cacheGeneration: cacheGenerationAtStart,
             email: normalizedEmail
         )
         let request: InFlightRequest
@@ -117,6 +130,8 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
             inFlightRequests[requestKey] = nil
         }
         guard isCurrentAccountGeneration(generation) else { return nil }
+        // Read before a clear: this caller gets it, the cache does not.
+        guard cacheGeneration == cacheGenerationAtStart else { return photo }
 
         // Cache the result (even if nil, to avoid repeated lookups).
         // Cost is the compressed data size; nil negative-cache entries cost ~0.
@@ -154,6 +169,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// Clears the memory cache
     func clearCache() {
         cache.removeAllObjects()
+        cacheGeneration &+= 1
     }
 
     /// Prefetch photos for multiple emails without blocking.
@@ -165,6 +181,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
         guard !emails.isEmpty else { return }
         guard let generation = beginAccountOperation() else { return }
         defer { finishAccountOperation(generation) }
+        let cacheGenerationAtStart = cacheGeneration
 
         // The same gate resolvePhoto(for:) applies: an unexpired memory-cache
         // entry — photo or negative — answers without any lookup, so
@@ -196,6 +213,8 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
                 )
             }
             guard isCurrentAccountGeneration(generation) else { return }
+            // Read before a clear: not stored after it.
+            guard cacheGeneration == cacheGenerationAtStart else { return }
             // Add to memory cache
             let photo = ProfilePhoto(source: .contacts, imageData: imageData, url: nil)
             let cached = CachedPhoto(photo: photo, timestamp: Date())

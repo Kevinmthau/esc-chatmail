@@ -3,8 +3,10 @@ import Foundation
 /// Gmail's time as this process last heard it, carried forward on a monotonic clock.
 ///
 /// `GmailAPIClient.performRetryingRequest` records the HTTP `Date` header of every 2xx
-/// response to a request that may be retransmitted (never messages.send: nothing on the
-/// send path may read, throw on or reclassify anything for this). The estimate is that
+/// response to a request that may be retransmitted. Never messages.send's response: nothing
+/// about that request may read, throw on or reclassify anything for this. Reading the estimate
+/// is another matter: an optimistic send reads it once at creation, before the transmission
+/// barrier, for its stamp (`OptimisticSendClock`), which changes nothing about the request. The estimate is that
 /// date plus the time since, measured on `ContinuousClock`, which a change of the wall
 /// clock does not move and which keeps counting while the device sleeps.
 ///

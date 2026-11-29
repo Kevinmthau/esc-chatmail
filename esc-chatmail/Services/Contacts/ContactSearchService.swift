@@ -7,11 +7,18 @@ import Contacts
 /// All methods run synchronously within the actor's isolation.
 extension ContactsResolver {
 
+    /// What one search of the address book answered. A failed read is not a miss: only
+    /// `.notFound` may be cached as one.
+    enum ContactSearchResult {
+        case found(ContactMatch)
+        case notFound
+        case failed
+    }
+
     /// Searches for a contact by email address.
     /// Runs synchronously within actor isolation.
     /// - Parameter email: The normalized email to search for
-    /// - Returns: A ContactMatch if found
-    func searchContact(for email: String) -> ContactMatch? {
+    func searchContactResult(for email: String) -> ContactSearchResult {
         let keysToFetch: [CNKeyDescriptor] = [
             CNContactGivenNameKey as CNKeyDescriptor,
             CNContactFamilyNameKey as CNKeyDescriptor,
@@ -26,54 +33,56 @@ extension ContactsResolver {
 
         do {
             // Try predicate search first (fast path)
-            let predicate = CNContact.predicateForContacts(matchingEmailAddress: email)
-            let contacts = try contactStore.unifiedContacts(matching: predicate, keysToFetch: keysToFetch)
+            let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: keysToFetch)
 
             if let contact = findBestContact(from: contacts, for: email) {
-                return createMatch(from: contact, email: email)
+                return .found(createMatch(from: contact, email: email))
             }
 
-            // For Gmail addresses, fall back to enumeration with normalized comparison
-            // This handles cases where contact is stored with different dot placement
-            // (e.g., contact has firstname.lastname@gmail.com but we're searching for firstnamelastname@gmail.com)
+            // A Gmail address is normalized without its dots and +tags, which the
+            // predicate cannot match (a card has firstname.lastname@gmail.com, the search
+            // is for firstnamelastname@gmail.com), so it is looked up in the email index.
             if EmailNormalizer.isGmailAddress(email) {
-                return searchContactByEnumeration(for: email, keysToFetch: keysToFetch)
+                return searchContactByIndex(for: email, keysToFetch: keysToFetch)
             }
         } catch {
             Log.error("Error fetching contacts", category: .general, error: error)
+            return .failed
         }
 
-        return nil
+        return .notFound
     }
 
-    /// Searches contacts by enumerating all and comparing normalized emails.
-    /// Used as fallback for Gmail addresses when predicate search fails due to dot-insensitivity.
-    private func searchContactByEnumeration(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactMatch? {
+    /// Looks the address up in the email index (`ContactEmailIndex`), one walk of the
+    /// address book per Contacts generation, and reads the cards by their identifiers: the
+    /// first card in the store's order that lists the address, which the walk this
+    /// replaced took, or the next one where that card has left the address book since the
+    /// walk. Used for Gmail addresses, which the predicate cannot match once their dots
+    /// are stripped.
+    private func searchContactByIndex(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
         let normalizedTarget = EmailNormalizer.normalize(email)
-
-        let request = CNContactFetchRequest(keysToFetch: keysToFetch)
-        var matchedContact: CNContact?
-
         do {
-            try contactStore.enumerateContacts(with: request) { contact, stop in
-                for emailAddress in contact.emailAddresses {
-                    let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
-                    if contactEmail == normalizedTarget {
-                        matchedContact = contact
-                        stop.pointee = true
-                        return
-                    }
-                }
+            let identifiers = try currentEmailIndex().identifiers(listing: normalizedTarget)
+            guard !identifiers.isEmpty else {
+                return .notFound
             }
+            // One read for every card that lists it; the store answers in no set order,
+            // so the index's order decides.
+            let cardsByIdentifier = Dictionary(
+                try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: keysToFetch)
+                    .map { ($0.identifier, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            guard let contact = identifiers.lazy.compactMap({ cardsByIdentifier[$0] }).first else {
+                // Every card left after the index was walked: no answer, and no miss
+                // either.
+                return .failed
+            }
+            return .found(createMatch(from: contact, email: email))
         } catch {
-            Log.error("Contact enumeration failed", category: .general, error: error)
-            return nil
+            Log.error("Contact index read failed", category: .general, error: error)
+            return .failed
         }
-
-        if let contact = matchedContact {
-            return createMatch(from: contact, email: email)
-        }
-        return nil
     }
 
     /// Finds the best matching contact from a list.
@@ -135,51 +144,75 @@ extension ContactsResolver {
     /// Performs batch contact lookup for avatar data.
     /// Uses different strategies for small vs large batches.
     func performBatchLookup(for normalizedEmails: Set<String>) -> [String: Data] {
-        var results: [String: Data] = [:]
-
-        let keysToFetch: [CNKeyDescriptor] = [
-            CNContactEmailAddressesKey as CNKeyDescriptor,
-            CNContactImageDataAvailableKey as CNKeyDescriptor,
-            CNContactThumbnailImageDataKey as CNKeyDescriptor
-        ]
-
-        // For large batches, enumerate all contacts once (more efficient than N predicates)
-        // For small batches, use individual predicates
-        if normalizedEmails.count > 10 {
-            let request = CNContactFetchRequest(keysToFetch: keysToFetch)
-            do {
-                try contactStore.enumerateContacts(with: request) { contact, _ in
-                    guard contact.imageDataAvailable,
-                          let imageData = contact.thumbnailImageData else { return }
-
-                    for emailAddress in contact.emailAddresses {
-                        let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
-                        if normalizedEmails.contains(contactEmail) {
-                            results[contactEmail] = imageData
-                        }
-                    }
-                }
-            } catch {
-                Log.error("Batch contact enumeration failed", category: .general, error: error)
-            }
-        } else {
-            // For smaller batches, use individual predicates (avoids full scan)
-            for email in normalizedEmails {
-                do {
-                    let predicate = CNContact.predicateForContacts(matchingEmailAddress: email)
-                    let contacts = try contactStore.unifiedContacts(matching: predicate, keysToFetch: keysToFetch)
-                    if let contact = contacts.first,
-                       contact.imageDataAvailable,
-                       let imageData = contact.thumbnailImageData {
-                        results[email] = imageData
-                    }
-                } catch {
-                    // Individual lookup failed, continue with others
-                    continue
-                }
-            }
+        // For large batches, find the cards in the email index and read only their
+        // photos, by identifier. For small batches, use individual predicates, and the
+        // email index only for the Gmail addresses no predicate matched, which a dotted
+        // card lists as the predicate cannot match (as a lookup does).
+        guard normalizedEmails.count <= 10 else {
+            return photosFromEmailIndex(for: normalizedEmails)
         }
 
+        var results: [String: Data] = [:]
+        var unmatchedGmailAddresses = Set<String>()
+        for email in normalizedEmails {
+            do {
+                let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: Self.batchPhotoKeys)
+                if let contact = contacts.first {
+                    if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
+                        results[email] = imageData
+                    }
+                } else if EmailNormalizer.isGmailAddress(email) {
+                    unmatchedGmailAddresses.insert(email)
+                }
+            } catch {
+                // Individual lookup failed, continue with others
+                continue
+            }
+        }
+        if !unmatchedGmailAddresses.isEmpty {
+            results.merge(photosFromEmailIndex(for: unmatchedGmailAddresses)) { predicate, _ in predicate }
+        }
+        return results
+    }
+
+    /// What a photo batch reads of a card.
+    private static let batchPhotoKeys: [CNKeyDescriptor] = [
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+        CNContactImageDataAvailableKey as CNKeyDescriptor,
+        CNContactThumbnailImageDataKey as CNKeyDescriptor
+    ]
+
+    /// The photos of the cards the email index names for the addresses, read by
+    /// identifier: each address takes the last of its cards, in the store's order, that
+    /// has a photo, as the walk of the whole address book with thumbnails that this
+    /// replaced did. Empty when the index or the photos cannot be read.
+    private func photosFromEmailIndex(for normalizedEmails: Set<String>) -> [String: Data] {
+        var results: [String: Data] = [:]
+        do {
+            let index = try currentEmailIndex()
+            var cardsByEmail: [String: [String]] = [:]
+            for email in normalizedEmails {
+                let identifiers = index.identifiers(listing: email)
+                if !identifiers.isEmpty {
+                    cardsByEmail[email] = identifiers
+                }
+            }
+            let identifiers = Array(Set(cardsByEmail.values.joined()))
+            guard !identifiers.isEmpty else { return results }
+            var photosByIdentifier: [String: Data] = [:]
+            for contact in try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: Self.batchPhotoKeys) {
+                if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
+                    photosByIdentifier[contact.identifier] = imageData
+                }
+            }
+            for (email, cards) in cardsByEmail {
+                if let card = cards.last(where: { photosByIdentifier[$0] != nil }) {
+                    results[email] = photosByIdentifier[card]
+                }
+            }
+        } catch {
+            Log.error("Batch contact photo read failed", category: .general, error: error)
+        }
         return results
     }
 }

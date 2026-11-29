@@ -109,7 +109,8 @@ final class ConversationListViewModel: ObservableObject {
             conversationManager: resolvedDependencies.conversationManager,
             syncWaiter: resolvedDependencies.syncWaiter,
             notificationCenter: resolvedDependencies.notificationCenter,
-            repairTaskPriority: resolvedDependencies.launchRepairTaskPriority
+            repairTaskPriority: resolvedDependencies.launchRepairTaskPriority,
+            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained
         )
         self.windowProvider = windowProvider
         self.loadedConversationLimit = windowProvider.initialLimit
@@ -534,6 +535,12 @@ final class ConversationListViewModel: ObservableObject {
             guard await Task.sleepUnlessCancelled(nanoseconds: 500_000_000) else { return } // 0.5s
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
+                // Only for a filter that reads the contact set: the switch to one reads
+                // it then. Until 2026-11-28 every appearance (each pop back from a chat on
+                // iPhone) walked the address book again after a change in Contacts, and a
+                // set that changed reset the window to its first page under All
+                // (architecture review 2026-11, contacts-person#5).
+                guard self.filterService.currentFilter.requiresContactCache else { return }
                 self.loadContactsCache(requestAccessIfNeeded: false)
             }
         }
@@ -561,6 +568,11 @@ final class ConversationListViewModel: ObservableObject {
 
     private func bindFiltering() {
         searchService.onDebouncedSearchTextChange = { [weak self] in
+            self?.recomputeFilteredConversations()
+        }
+        // The same query, now also matching the conversations of the Contacts cards whose
+        // name contains it (contacts-person#4).
+        searchService.onCardAddressesChange = { [weak self] in
             self?.recomputeFilteredConversations()
         }
 
@@ -685,6 +697,7 @@ final class ConversationListViewModel: ObservableObject {
                 in: conversationContext,
                 limit: loadedConversationLimit,
                 searchText: searchService.debouncedSearchText,
+                searchCardAddresses: searchService.cardAddresses,
                 filter: filterService.currentFilter,
                 canMatchCurrentFilter: canCurrentFilterMatchConversations,
                 matchesVisibility: matchesVisibleConversation(_:)
@@ -820,6 +833,10 @@ final class ConversationListViewModel: ObservableObject {
     }
 
     private func matchesVisibleConversation(_ conversation: Conversation) -> Bool {
-        filterService.matches(conversation, searchText: searchService.debouncedSearchText)
+        filterService.matches(
+            conversation,
+            searchText: searchService.debouncedSearchText,
+            searchCardAddresses: searchService.cardAddresses
+        )
     }
 }

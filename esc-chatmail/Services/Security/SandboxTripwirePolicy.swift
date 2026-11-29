@@ -31,9 +31,27 @@ enum SandboxTripwirePolicy {
         case refusedOutsideAppSandbox
     }
 
+    /// The signed `com.apple.security.app-sandbox` entitlement decides where it was read: present
+    /// permits, absent refuses even with the container's variable set, which a scheme can set in
+    /// an unsigned process. Only where the read failed does the variable decide, as it alone did
+    /// before (architecture review 2026-11, mac-platform#6). A sandboxed process that lacked the
+    /// variable used to refuse every cleanup, and a sign-out then kept its reset marker and no
+    /// later sign-in could publish a session.
+    static func destructiveCleanupVerdict(evidence: SandboxEvidence) -> Verdict {
+        switch evidence.entitlement {
+        case .present:
+            return .permitted
+        case .absent:
+            return .refusedOutsideAppSandbox
+        case .unreadable:
+            return destructiveCleanupVerdict(environment: evidence.environment)
+        }
+    }
+
     /// Permits destructive cleanup only when `environment` names an App Sandbox
     /// container. A missing or blank identifier refuses: when the evidence is
-    /// unclear, keeping files is always safe and deleting them is not.
+    /// unclear, keeping files is always safe and deleting them is not. The rule for an
+    /// entitlement that could not be read (`destructiveCleanupVerdict(evidence:)`).
     static func destructiveCleanupVerdict(environment: [String: String]) -> Verdict {
         guard let containerIdentifier = environment[containerIdentifierEnvironmentKey],
               !containerIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
