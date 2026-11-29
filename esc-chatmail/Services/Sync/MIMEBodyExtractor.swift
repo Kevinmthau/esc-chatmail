@@ -392,6 +392,17 @@ enum MIMEBodyExtractor {
         return nil
     }
 
+    /// Whether a part of `mimeType` can hold raw message source with HTML inside it: a text or
+    /// message type, or none. The embedded-HTML probe (`MessageProcessor`, and web's `parse.ts`)
+    /// and the HTML recovery read only such parts.
+    static func canHoldEmbeddedRawSource(mimeType: String?) -> Bool {
+        guard let mimeType = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !mimeType.isEmpty else {
+            return true
+        }
+        return mimeType.hasPrefix("text/") || mimeType.hasPrefix("message/")
+    }
+
     /// A file by MIME semantics: a filename, or an `attachment` disposition.
     /// Such a part is never a body, whatever its type.
     static func isAttachmentContentPart(_ part: MessagePart) -> Bool {

@@ -604,6 +604,148 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
 
     // MARK: - Attachment fetch memo
 
+    /// A message with no HTML and 200 unnamed text/plain parts: the main walk takes part one
+    /// and fetches nothing more (MIMEBodyExtractor wants no second plain part), and the
+    /// embedded-HTML probe, which walked every part and fetched each one, stops at its budget.
+    /// It does not throw: a spent budget finds nothing, like a probe that found no HTML.
+    ///
+    /// Revert-check: the `probeBudget.admitsFetch` guard in `MessageProcessor.decodedTextualBody`
+    /// fails this test (200 fetches).
+    func testSalvageProbe_ofManyUnnamedTextParts_stopsAtItsFetchBudget() async throws {
+        let message = ManyUnnamedTextPartsMessage.make(id: "m-many", partCount: 200)
+        let fetched = FetchCounter()
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            fetched.record(attachmentId)
+            return Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(
+            processed?.plainTextBody,
+            "Body of \(ManyUnnamedTextPartsMessage.attachmentId(ofPart: 0, messageId: "m-many"))"
+        )
+        XCTAssertNil(processed?.htmlBody)
+        XCTAssertLessThanOrEqual(fetched.count, 1 + MessageProcessor.embeddedHTMLProbeFetchBudget)
+        XCTAssertGreaterThan(fetched.count, 1, "The probe still looks within its budget")
+    }
+
+    /// A spent budget fetches nothing more, but a candidate that costs no fetch is still read:
+    /// here inline raw source after 20 fetched parts, whose HTML the probe still finds.
+    ///
+    /// Revert-check: putting back `guard !probeBudget.isSpent else { return nil }` at the top of
+    /// `MessageProcessor.extractEmbeddedHTMLFromTextualBodies` fails this test.
+    func testSalvageProbe_afterItsBudget_stillReadsInlineCandidates() async throws {
+        let rawSource = makeRawSourceWithEmbeddedHTML(token: "HTML_TOKEN_AFTER_THE_BUDGET")
+        let inline = MessagePart(
+            partId: "inline",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: rawSource.utf8.count, data: Data(rawSource.utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let message = ManyUnnamedTextPartsMessage.make(id: "m-after-budget", partCount: 20, trailingParts: [inline])
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertTrue(processed?.htmlBody?.contains("HTML_TOKEN_AFTER_THE_BUDGET") == true, processed?.htmlBody ?? "nil")
+    }
+
+    /// The probe reads only a part that can hold raw source, a text or message part or one with
+    /// no type, and reads the type as the HTML recovery and web's probe do (the Content-Type
+    /// header where `mimeType` is blank): an unnamed binary part, or one whose type only its
+    /// header gives, is never fetched for it.
+    ///
+    /// Revert-check: dropping the `canHoldEmbeddedRawSource` guard in
+    /// `MessageProcessor.decodedTextualBody` fails this test (three fetches), and so does passing
+    /// it `part.mimeType` in place of `resolvedMimeType(for:)` (two).
+    func testSalvageProbe_fetchesNoPartThatCannotHoldRawSource() async throws {
+        let unnamedBinary = MessagePart(
+            partId: "binary",
+            mimeType: "application/octet-stream",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "application/octet-stream")],
+            body: MessageBody(size: 30_000, data: nil, attachmentId: "att-binary"),
+            parts: nil
+        )
+        let typedByItsHeader = MessagePart(
+            partId: "header-typed",
+            mimeType: "",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "application/pdf")],
+            body: MessageBody(size: 30_000, data: nil, attachmentId: "att-header-typed"),
+            parts: nil
+        )
+        let message = ManyUnnamedTextPartsMessage.make(
+            id: "m-binary-parts",
+            partCount: 1,
+            trailingParts: [unnamedBinary, typedByItsHeader]
+        )
+        let fetched = FetchCounter()
+        let processor = MessageProcessor(fetchAttachmentData: { _, attachmentId in
+            fetched.record(attachmentId)
+            return Data("Body of \(attachmentId)".utf8)
+        })
+
+        let processed = try await processor.processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(
+            processed?.plainTextBody,
+            "Body of \(ManyUnnamedTextPartsMessage.attachmentId(ofPart: 0, messageId: "m-binary-parts"))"
+        )
+        XCTAssertEqual(fetched.count, 1, "Only the body part is fetched")
+    }
+
+    /// A container with a filename is a file, so the probe neither reads it nor walks into it, as
+    /// web's probe does not: the raw source inside it is not the message's body. The fixture is a
+    /// named `multipart/mixed`, which no mainstream client is known to write; a forwarded message
+    /// comes as `message/rfc822`, which both platforms already skip as a file.
+    ///
+    /// Revert-check: dropping the `isAttachmentContentPart` guard at the top of
+    /// `MessageProcessor.extractEmbeddedHTMLFromTextualBodies` fails this test.
+    func testSalvageProbe_doesNotWalkIntoANamedContainer() async throws {
+        let rawSource = makeRawSourceWithEmbeddedHTML(token: "HTML_TOKEN_INSIDE_A_FILE")
+        let body = MessagePart(
+            partId: "0",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: 4, data: Data("Hi.".utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let insideTheFile = MessagePart(
+            partId: "1.0",
+            mimeType: "text/plain",
+            filename: nil,
+            headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+            body: MessageBody(size: rawSource.utf8.count, data: Data(rawSource.utf8).base64UrlEncodedString(), attachmentId: nil),
+            parts: nil
+        )
+        let namedContainer = MessagePart(
+            partId: "1",
+            mimeType: "multipart/mixed",
+            filename: "forwarded.eml",
+            headers: [MessageHeader(name: "Content-Type", value: "multipart/mixed; boundary=b")],
+            body: nil,
+            parts: [insideTheFile]
+        )
+        let message = ManyUnnamedTextPartsMessage.make(
+            id: "m-named-container",
+            partCount: 0,
+            trailingParts: [body, namedContainer]
+        )
+
+        let processed = try await MessageProcessor(fetchAttachmentData: { _, _ in Data() })
+            .processGmailMessage(message, myAliases: [])
+
+        XCTAssertEqual(processed?.plainTextBody, "Hi.")
+        XCTAssertNil(processed?.htmlBody)
+    }
+
     func testAttachmentFetchMemoCancelledHitThrowsWithoutFetching() async throws {
         let memo = MessageProcessor.AttachmentFetchMemo(maxSuccessBytes: 4)
         let script = FetchScript([.success(Data([1, 2, 3, 4]))])
@@ -706,6 +848,25 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
         }
 
         XCTAssertEqual(script.recordedCallCount, 1)
+    }
+}
+
+/// Counts attachment fetches, from any thread.
+private final class FetchCounter: @unchecked Sendable {
+    /// Guards `ids`.
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    func record(_ attachmentId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        ids.append(attachmentId)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.count
     }
 }
 
