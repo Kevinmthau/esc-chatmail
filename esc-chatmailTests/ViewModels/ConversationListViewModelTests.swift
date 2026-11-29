@@ -677,6 +677,36 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(try freshWindowIDs(limit: 3), [pendingFirst.objectID, firstSaved.objectID, secondSaved.objectID])
     }
 
+    /// A row whose sender is known to the list only by their Contacts card's name is found
+    /// by that name: the stored title is the sender's header name, here the bare address,
+    /// and a Contacts lookup writes no card name into it (architecture review 2026-11,
+    /// contacts-person#4). The search asks Contacts for the cards whose name contains the
+    /// text and matches their conversations too.
+    // Revert-check: the `ANY participants.person.email IN %@` term in
+    // `ConversationWindowProvider`'s search predicate (the row never reaches the
+    // candidates), the `hasParticipant(of:in:)` term in `ConversationFilterService.matchesSearch`
+    // (the candidate is refused in memory), and `onCardAddressesChange` in `bindFiltering`
+    // (the list is not read again once the card lookup answers).
+    func testSearch_findsARowByItsContactCardName() async throws {
+        let bob = PersonBuilder().withEmail("bob@x.example").build(in: viewContext)
+        let bobChat = makeConversation(name: "bob@x.example", snippet: "lunch?", date: 300, participant: bob)
+        _ = makeConversation(name: "Alice", snippet: "hello", date: 200)
+        try viewContext.save()
+        let viewModel = makeViewModel(
+            searchService: ConversationSearchService(
+                debounceInterval: 10_000_000,
+                cardAddressLookup: { query in
+                    query.localizedCaseInsensitiveContains("smith") ? ["bob@x.example"] : []
+                }
+            )
+        )
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.searchText = "Smith"
+
+        await waitForFilteredConversationIDs([bobChat.objectID], in: viewModel)
+    }
+
     func testSearchFetchesMatchingConversationOutsideCurrentWindow() async throws {
         let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
         let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
