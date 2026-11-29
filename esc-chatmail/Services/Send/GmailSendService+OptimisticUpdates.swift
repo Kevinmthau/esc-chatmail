@@ -208,7 +208,10 @@ extension GmailSendService {
         let gmThreadId = threadId ?? ""
         let hasAttachments = !attachments.isEmpty
         // Read once, in the gate and the anchored turns, with no await before it is used.
-        let now = serverTime.conservativeNow()
+        let now = OptimisticSendStampPolicy.startingNow(
+            device: stampClock.deviceNow(),
+            estimatedServer: stampClock.estimatedServerNow()
+        )
 
         let conversation: Conversation
         switch anchor.target {

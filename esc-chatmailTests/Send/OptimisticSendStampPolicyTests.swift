@@ -44,4 +44,27 @@ final class OptimisticSendStampPolicyTests: XCTestCase {
         // Revert-check: dropping the `maximumClampAhead` term follows this one too.
         XCTAssertEqual(OptimisticSendStampPolicy.stamp(now: now, lastMessageDate: pastTheBound), now)
     }
+
+    func testStartingNow_noEstimate_isTheDevicesTime() {
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: nil), now)
+    }
+
+    func testStartingNow_anEstimateWithinTheBound_isGmailsTime() {
+        let ahead = now.addingTimeInterval(300)
+        let behind = now.addingTimeInterval(-300)
+        let atTheBound = now.addingTimeInterval(-OptimisticSendStampPolicy.maximumServerSkew)
+
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: ahead), ahead)
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: behind), behind)
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: atTheBound), atTheBound)
+    }
+
+    /// Revert-check: dropping the `maximumServerSkew` bound from `startingNow` fails this.
+    func testStartingNow_anEstimateBeyondTheBound_isTheDevicesTime() {
+        let threeDaysSlow = now.addingTimeInterval(-3 * 86_400)
+        let justPast = now.addingTimeInterval(OptimisticSendStampPolicy.maximumServerSkew + 1)
+
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: threeDaysSlow), now)
+        XCTAssertEqual(OptimisticSendStampPolicy.startingNow(device: now, estimatedServer: justPast), now)
+    }
 }

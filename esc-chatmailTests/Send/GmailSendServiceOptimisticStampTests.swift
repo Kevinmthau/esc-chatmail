@@ -4,8 +4,9 @@ import XCTest
 
 /// An optimistic send's stamp (`OptimisticSendStampPolicy`) on the send path: the message's
 /// `internalDate`, the conversation's `lastMessageDate` and the record's `createdAt` are one
-/// date, Gmail's time where the device's clock is ahead and after the chat's last message where
-/// it is behind (architecture review 2026-11, gap-wall-clock-time#6).
+/// date: Gmail's estimated time where it is within 15 minutes of the device's, the device's
+/// otherwise, and after the chat's last message where that is later (architecture review
+/// 2026-11, gap-wall-clock-time#6). Both readings are the test's (`OptimisticSendClock`).
 ///
 /// The suite's context is a main-queue one (`makeMainQueueViewContext()`), as in
 /// `GmailSendServiceOptimisticFailureTests`: `GmailSendService` touches it directly.
@@ -13,20 +14,27 @@ import XCTest
 final class GmailSendServiceOptimisticStampTests: XCTestCase {
     private var coreDataStack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
-    private var serverTime: FakeServerTimeSource!
+    private var clock: ClockReadings!
     private var sendService: GmailSendService!
 
     override func setUp() {
         super.setUp()
         coreDataStack = TestCoreDataStack()
         viewContext = coreDataStack.makeMainQueueViewContext()
-        serverTime = FakeServerTimeSource(serverOffsetFromDevice: 0)
-        sendService = GmailSendService(viewContext: viewContext, serverTime: serverTime)
+        clock = ClockReadings(device: Date(timeIntervalSinceReferenceDate: 816_000_000))
+        let clock = self.clock!
+        sendService = GmailSendService(
+            viewContext: viewContext,
+            stampClock: OptimisticSendClock(
+                deviceNow: { clock.device },
+                estimatedServerNow: { clock.server }
+            )
+        )
     }
 
     override func tearDown() {
         sendService = nil
-        serverTime = nil
+        clock = nil
         viewContext = nil
         coreDataStack = nil
         super.tearDown()
@@ -86,29 +94,48 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
         XCTAssertTrue(fixture.conversation.hidden)
     }
 
-    /// The device's clock ten minutes fast: the send is stamped with Gmail's time.
+    /// The device's clock five minutes fast: the send is stamped with Gmail's time.
+    ///
+    /// Revert-check: stamping from `stampClock.deviceNow()` alone, in place of
+    /// `startingNow(device:estimatedServer:)`, puts this five minutes later.
     func testSendFromAFastClock_isStampedWithGmailsTime() async throws {
-        serverTime.serverOffsetFromDevice = -600
-        let recipient = "fast-clock@example.com"
-        let before = Date()
+        clock.server = clock.device.addingTimeInterval(-300)
 
-        let handle = try await sendService.createOptimisticMessage(
-            to: [recipient],
-            body: "Send from a fast clock",
-            optimisticConversation: .participantHash(
-                calculateParticipantHash(from: [normalizedEmail(recipient)])
-            )
-        )
-        let after = Date()
-        let message = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
-        let record = try XCTUnwrap(mutationRecord(id: handle.optimisticMessageID))
+        let message = try await sendToANewChat("fast-clock@example.com")
 
-        // Revert-check: stamping from `Date()` in place of `serverTime.conservativeNow()` puts
-        // this ten minutes later.
-        XCTAssertGreaterThanOrEqual(message.internalDate, before.addingTimeInterval(-600))
-        XCTAssertLessThanOrEqual(message.internalDate, after.addingTimeInterval(-600))
-        XCTAssertEqual(record.createdAt, message.internalDate)
+        XCTAssertEqual(message.internalDate, clock.device.addingTimeInterval(-300))
+        XCTAssertEqual(try mutationRecord(id: message.id)?.createdAt, message.internalDate)
         XCTAssertEqual(message.conversation?.lastMessageDate, message.internalDate)
+    }
+
+    /// The device's clock five minutes slow: Gmail's time corrects it too, which the earlier of
+    /// the two clocks (`conservativeNow()`) never did.
+    func testSendFromASlowClock_isStampedWithGmailsTime() async throws {
+        clock.server = clock.device.addingTimeInterval(300)
+
+        let message = try await sendToANewChat("slow-clock-new@example.com")
+
+        XCTAssertEqual(message.internalDate, clock.device.addingTimeInterval(300))
+    }
+
+    /// A `Date` header three days slow (a TLS-intercepting proxy with a wrong clock) is believed
+    /// by the estimate, which accepts 30 days, and would have stamped every reply three days back.
+    ///
+    /// Revert-check: dropping the `maximumServerSkew` bound from `startingNow` stamps this three
+    /// days back.
+    func testSendBehindAProxyThreeDaysSlow_isStampedWithTheDevicesTime() async throws {
+        clock.server = clock.device.addingTimeInterval(-3 * 86_400)
+
+        let message = try await sendToANewChat("slow-proxy@example.com")
+
+        XCTAssertEqual(message.internalDate, clock.device)
+    }
+
+    /// No response has been heard from Gmail in this process yet.
+    func testSendWithNoEstimate_isStampedWithTheDevicesTime() async throws {
+        let message = try await sendToANewChat("no-estimate@example.com")
+
+        XCTAssertEqual(message.internalDate, clock.device)
     }
 
     /// The clock set back a minute between two replies to one chat: the second still sorts
@@ -122,7 +149,7 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
             body: "First",
             optimisticConversation: .participantHash(participantHash)
         )
-        serverTime.serverOffsetFromDevice = -60
+        clock.device = clock.device.addingTimeInterval(-60)
         let second = try await sendService.createOptimisticMessage(
             to: [recipient],
             body: "Second",
@@ -152,8 +179,8 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
     /// after the device's now.
     private func makeArchivedChatWithAMessageAheadOfTheDevice(recipient: String) throws -> ArchivedChatFixture {
         let participantHash = calculateParticipantHash(from: [normalizedEmail(recipient)])
-        let archivedAt = Date().addingTimeInterval(-3600)
-        let lastMessageDate = Date().addingTimeInterval(120)
+        let archivedAt = clock.device.addingTimeInterval(-3600)
+        let lastMessageDate = clock.device.addingTimeInterval(120)
         let conversation = ConversationBuilder()
             .withParticipantHash(participantHash)
             .withLastMessageDate(lastMessageDate)
@@ -181,11 +208,45 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
         )
     }
 
+    private func sendToANewChat(_ recipient: String) async throws -> Message {
+        let handle = try await sendService.createOptimisticMessage(
+            to: [recipient],
+            body: "A send",
+            optimisticConversation: .participantHash(
+                calculateParticipantHash(from: [normalizedEmail(recipient)])
+            )
+        )
+        return try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
+    }
+
     private func mutationRecord(id: String) throws -> OutboundSendMutationRecord? {
         let request = OutboundSendMutationRecord.fetchRequest()
         request.predicate = NSPredicate(format: "id == %@", id)
         request.fetchLimit = 1
         request.includesPendingChanges = true
         return try viewContext.fetch(request).first
+    }
+}
+
+/// The device's time and Gmail's estimated time as a test sets them.
+///
+/// `@unchecked Sendable`: read and written only under `lock`.
+private final class ClockReadings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _device: Date
+    private var _server: Date?
+
+    init(device: Date) {
+        _device = device
+    }
+
+    var device: Date {
+        get { lock.withLock { _device } }
+        set { lock.withLock { _device = newValue } }
+    }
+
+    var server: Date? {
+        get { lock.withLock { _server } }
+        set { lock.withLock { _server = newValue } }
     }
 }
