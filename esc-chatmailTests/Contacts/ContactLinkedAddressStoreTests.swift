@@ -47,7 +47,7 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
     }
 
     // Revert-check: the `defaults?.set(encoded, …)` write in
-    // `ContactLinkedAddressStore.refreshIfNeeded` and the read of it in
+    // `ContactLinkedAddressStore.adopt` and the read of it in
     // `init`. Without either, a launch hashes with nothing linked until its
     // first sync ends, and that sync's mail from a second address opens a
     // second chat.
@@ -61,7 +61,7 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
         XCTAssertEqual(nextLaunchAddressBook.readCount, 0)
     }
 
-    // Revert-check: the `guard !isCurrent` return in `refreshIfNeeded`. This
+    // Revert-check: the `guard !isCurrent` return in `readIfNeeded`. This
     // runs at the end of every sync; without the guard each one walks the
     // whole address book.
     func testRefreshIfNeeded_contactsUnchanged_doesNotReadAgain() {
@@ -71,6 +71,37 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
         store.refreshIfNeeded()
 
         XCTAssertEqual(addressBook.readCount, 1)
+    }
+
+    /// A read older than the one adopted last is refused, so a read made before a change
+    /// can never put back the map a later read replaced (architecture review 2026-11,
+    /// contacts-person#3: the read is made before the cleanup-sensitive gate is taken, the
+    /// adoption inside it).
+    // Revert-check: `read.generation >= generationOfLastAdoptedRead` in `adopt` (the
+    // older read is adopted over the newer one).
+    func testAdopt_aReadOlderThanTheOneAdopted_isRefused() throws {
+        let store = makeStore()
+        let older = try XCTUnwrap(store.readIfNeeded())
+        addressBook.cards = [[Self.work, "third@x.example"]]
+        notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
+        let newer = try XCTUnwrap(store.readIfNeeded())
+
+        store.adopt(newer)
+        store.adopt(older)
+
+        XCTAssertEqual(store.snapshot(), ContactLinkedAddresses(contactAddressLists: [[Self.work, "third@x.example"]]))
+    }
+
+    /// A read adopts nothing: it is made before the cleanup-sensitive gate is taken, and
+    /// only the adoption, inside it, changes what every hash is made with.
+    func testReadIfNeeded_adoptsNothing() throws {
+        let store = makeStore()
+
+        let read = try XCTUnwrap(store.readIfNeeded())
+        XCTAssertEqual(store.snapshot(), .none)
+        store.adopt(read)
+
+        XCTAssertEqual(store.snapshot(), ContactLinkedAddresses(contactAddressLists: [[Self.work, Self.home]]))
     }
 
     // Revert-check: the `CNContactStoreDidChange` observer in
@@ -89,8 +120,8 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
         XCTAssertEqual(makeStore(addressBook: AddressBookStub(cards: nil)).snapshot(), adopted)
     }
 
-    // Revert-check: the `guard let contactAddressLists … else { return current }`
-    // in `refreshIfNeeded`. Reading "cannot read" as "nothing is linked"
+    // Revert-check: the `guard let contactAddressLists … else { return nil }`
+    // in `readIfNeeded`. Reading "cannot read" as "nothing is linked"
     // would unlink every chat for as long as Contacts are unreadable.
     func testRefreshIfNeeded_contactsUnreadable_keepsTheAdoptedLinksAndTriesAgain() {
         let store = makeStore()
@@ -163,11 +194,12 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
     // MARK: - Contacts access
 
     // Revert-check: the `access == .withdrawn` branch at the top of
-    // `ContactLinkedAddressStore.refreshIfNeeded`, in either of two ways.
+    // `ContactLinkedAddressStore.adopt`, in either of two ways.
     // Taken out, access the user turned off reads as "unreadable": the links
     // stay in use and the cards' addresses stay in defaults for good. Moved
-    // below the `isCurrent` guard, it is asked only once Contacts report a
-    // change, and turning access off reports none.
+    // below the `guard … let read` in `adopt`, it is asked only when something
+    // was read, which needs a change Contacts report, and turning access off
+    // reports none.
     func testRefreshIfNeeded_contactsAccessWithdrawn_dropsTheLinksAndTheirStoredCopy() {
         for status in [CNAuthorizationStatus.denied, .restricted] {
             addressBook.authorization = .authorized
@@ -211,7 +243,7 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
 
     // Revert-check: `ContactsAccess.undecided` standing apart from
     // `.withdrawn` (`ContactsAccess.init`), and the `access == .readable`
-    // guard before the read in `refreshIfNeeded`. A question nobody has
+    // guard before the read in `readIfNeeded`. A question nobody has
     // answered is not a refusal: read as one, a privacy reset would unlink
     // every chat before the user is asked again.
     func testRefreshIfNeeded_accessNotYetDecided_keepsTheAdoptedLinksAndReadsNothing() {
@@ -288,7 +320,7 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
     /// with no change in Contacts to report it (a send-as address added).
     ///
     /// Revert-check: the `adoptedSelf?.knownAddresses == known` term of
-    /// `ContactLinkedAddressStore.refreshIfNeeded`.
+    /// `ContactLinkedAddressStore.readIfNeeded`.
     func testSelfAddresses_accountAddressesChange_readsAgain() {
         let sendAs = "me@corp.example"
         addressBook.cards = [[sendAs, Self.icloud]]

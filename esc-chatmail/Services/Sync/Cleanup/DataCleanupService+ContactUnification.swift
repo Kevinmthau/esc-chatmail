@@ -54,30 +54,35 @@ extension DataCleanupService {
     /// read live before; the first pass after that brings every conversation
     /// naming an address either rule took as the user's onto the new one.
     ///
-    /// - Parameter knownAddresses: The account's addresses, when the caller
-    ///   has them before the `Account` row is saved (the initial sync); nil
-    ///   reads them from the row.
+    /// What Contacts say is read before the cleanup-sensitive gate is taken
+    /// (`readContactsForUnification`), and only adopted here, first in the hold:
+    /// the walk of the address book (on a process's first run and after a
+    /// change in Contacts) held up every send and draft save waiting on the gate
+    /// until 2026-11-28 (architecture review 2026-11, contacts-person#3). Every
+    /// run adopts and repairs, an app refresh's included: skipping the pass there
+    /// would store mail from an address just added to the user's own card as
+    /// someone else's for good, since nothing repairs a stored `isFromMe`; with
+    /// no change in Contacts the read is one authorization check and no card.
+    ///
+    /// - Parameter prepared: What `readContactsForUnification` read before the
+    ///   hold; nil when the account's addresses could not be read.
     /// - Returns: Whether it ran a repair; false when nothing had changed or
     ///   the account's addresses could not be read.
     @discardableResult
     func unifyConversationsByContactIfNeeded(
         in context: NSManagedObjectContext,
-        knownAddresses: Set<String>? = nil
+        prepared: ContactUnificationRead?
     ) async -> Bool {
-        let known: Set<String>
-        if let knownAddresses {
-            known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
-        } else if let stored = await accountAddresses(in: context) {
-            known = stored
-        } else {
+        guard let prepared else {
             // A failed read is not "no account addresses": deciding, or
             // recording, a self set for none would drop this account's record.
             return false
         }
+        let known = prepared.knownAddresses
         // What the router has hashed with until now, read before the adoption:
         // after a switch of accounts it is not the applied set.
         let routedBefore = contactLinkStore.selfAddressesSnapshot(forKnown: known)
-        let links = contactLinkStore.refreshIfNeeded(knownAddresses: known)
+        let links = contactLinkStore.adopt(prepared.contacts, knownAddresses: known)
         let applied = contactLinkStore.appliedToConversations()
         let selfAddresses = contactLinkStore.selfAddressesSnapshot(forKnown: known)
         // With no account addresses (no Account row yet) there is no self set
@@ -124,6 +129,55 @@ extension DataCleanupService {
         return true
     }
 
+    /// The read and the adoption at once, for a caller that holds the
+    /// cleanup-sensitive gate already: tests. A run reads before it takes the
+    /// gate (`readContactsForUnification`).
+    ///
+    /// - Parameter knownAddresses: The account's addresses, when the caller
+    ///   has them before the `Account` row is saved (the initial sync); nil
+    ///   reads them from the row.
+    @discardableResult
+    func unifyConversationsByContactIfNeeded(
+        in context: NSManagedObjectContext,
+        knownAddresses: Set<String>? = nil
+    ) async -> Bool {
+        let prepared = await readContactsForUnification(in: context, knownAddresses: knownAddresses)
+        return await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
+    }
+
+    /// What the pass adopts, read before the cleanup-sensitive gate is taken: the
+    /// account's addresses and what Contacts say (`ContactLinkedAddressStore.readIfNeeded`,
+    /// which adopts nothing).
+    struct ContactUnificationRead: Sendable {
+        let knownAddresses: Set<String>
+        let contacts: ContactLinkedAddressStore.ContactsRead?
+    }
+
+    /// Reads what `unifyConversationsByContactIfNeeded(in:prepared:)` adopts, before
+    /// the caller takes the cleanup-sensitive gate. Nil when the account's addresses
+    /// could not be read.
+    ///
+    /// - Parameter knownAddresses: The account's addresses, when the caller
+    ///   has them before the `Account` row is saved (the initial sync); nil
+    ///   reads them from the row.
+    func readContactsForUnification(
+        in context: NSManagedObjectContext,
+        knownAddresses: Set<String>? = nil
+    ) async -> ContactUnificationRead? {
+        let known: Set<String>
+        if let knownAddresses {
+            known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
+        } else if let stored = await accountAddresses(in: context) {
+            known = stored
+        } else {
+            return nil
+        }
+        return ContactUnificationRead(
+            knownAddresses: known,
+            contacts: contactLinkStore.readIfNeeded(knownAddresses: known)
+        )
+    }
+
     /// Runs the adoption pass (`unifyConversationsByContactIfNeeded`) before a
     /// sync run routes its mail, so the mail is stored with what Contacts say
     /// now. Without it the first run after the self set was first adopted
@@ -143,8 +197,10 @@ extension DataCleanupService {
     /// announces at its end beside `.syncCompleted`.
     func adoptContactsBeforeRouting(knownAddresses: Set<String>? = nil) async {
         let context = coreDataStack.newBackgroundContext()
+        // Before the gate: the walk of the address book holds up no send.
+        let prepared = await readContactsForUnification(in: context, knownAddresses: knownAddresses)
         let repaired = await conversationMutationSerializer.performCleanupSensitiveMutation { [self] () async -> Bool in
-            let repaired = await unifyConversationsByContactIfNeeded(in: context, knownAddresses: knownAddresses)
+            let repaired = await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
             _ = await context.performSaveIfNeeded(caller: "DataCleanupService.adoptContactsBeforeRouting")
             return repaired
         }
