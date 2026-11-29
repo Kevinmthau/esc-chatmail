@@ -6,6 +6,14 @@ import UIKit
 
 /// Reusable thumbnail loader for attachment views
 /// Eliminates duplicate loading logic across ImageAttachmentBubble, AttachmentGridItem, PDFAttachmentCard, etc.
+///
+/// A view's disappearance (`cancel()`) keeps the decoded image, so a scroll-back draws at once.
+/// A memory warning takes it from every loader no view shows: the attachment caches' clear posts
+/// `AttachmentCacheActor.memoryWarningPurgeNotification`, and a loader whose view has gone lets
+/// its image go and loads it again at the view's next appearance (`dropImageIfNotShown`). Until
+/// 2026-11-29 the row loaders of the transcript's window, up to 300 rows, kept their bitmaps
+/// through a warning, which emptied only the caches under them (architecture review 2026-11,
+/// caching-memory#1, phase 2).
 @MainActor
 final class AttachmentThumbnailLoader: ObservableObject {
     @Published var image: PlatformImage?
@@ -14,7 +22,12 @@ final class AttachmentThumbnailLoader: ObservableObject {
     @Published private(set) var imageBackdrop: ImageBackdropPolicy = .none
     @Published var isLoading = false
 
-    private let cache = AttachmentCacheActor.shared
+    private let cache: AttachmentCacheActor
+    /// Whether a view shows this loader: set by each load, which every attachment view asks for
+    /// when it appears, and cleared by `cancel()` and `reset()`, which each asks for when it
+    /// disappears. Only a loader no view shows gives its image up to a memory warning.
+    private var isShown = false
+    private var memoryWarningPurgeSubscription: AnyCancellable?
     /// Readable so a test can await a retired load's end instead of sleeping past it.
     private(set) var loadTask: Task<Void, Never>?
     private var currentRequest: LoadRequest?
@@ -53,6 +66,8 @@ final class AttachmentThumbnailLoader: ObservableObject {
     }
 
     init(
+        cache: AttachmentCacheActor = .shared,
+        memoryWarningPurgeCenter: NotificationCenter = .default,
         loadVideoThumbnailOperation: (@Sendable (
             String, String?, String?, CGSize
         ) async -> PlatformImage?)? = nil,
@@ -60,15 +75,24 @@ final class AttachmentThumbnailLoader: ObservableObject {
             await ImageBackdropPolicy.resolve(for: image)
         }
     ) {
+        self.cache = cache
         self.resolveBackdropOperation = resolveBackdropOperation
         self.loadVideoThumbnailOperation = loadVideoThumbnailOperation
             ?? { attachmentId, messageId, localPath, targetSize in
-                await AttachmentCacheActor.shared.loadVideoThumbnail(
+                await cache.loadVideoThumbnail(
                     for: attachmentId,
                     messageId: messageId,
                     from: localPath,
                     targetSize: targetSize
                 )
+            }
+        memoryWarningPurgeSubscription = memoryWarningPurgeCenter
+            .publisher(for: AttachmentCacheActor.memoryWarningPurgeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.dropImageIfNotShown()
+                }
             }
     }
 
@@ -88,6 +112,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
             reset()
             return
         }
+        isShown = true
         let request = LoadRequest.thumbnail(
             attachmentId: attachmentId,
             messageId: messageId,
@@ -119,7 +144,13 @@ final class AttachmentThumbnailLoader: ObservableObject {
         }
     }
 
-    /// Load with downsampling for grid views (tries downsampled first, falls back to preview)
+    /// Load with downsampling for grid views (tries downsampled first, falls back to preview).
+    ///
+    /// The preview it falls back to is decoded to cover `targetSize` on this display
+    /// (`ThumbnailDecodeSize`), as the downsample is: until 2026-11-29 it was decoded whole, a
+    /// 1,600 px bitmap of 7.7 MB for a 200-point grid cell, or for the bubble of an image whose
+    /// thumbnail flattened its transparency while its original was missing (architecture review
+    /// 2026-11, caching-memory#1).
     func loadDownsampled(
         attachmentId: String?,
         messageId: String? = nil,
@@ -132,6 +163,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
             reset()
             return
         }
+        isShown = true
         let request = LoadRequest.downsampled(
             attachmentId: attachmentId,
             messageId: messageId,
@@ -166,6 +198,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
         loadTask?.cancel()
 
         isLoading = true
+        let fallbackDecodeSize = ThumbnailDecodeSize(points: targetSize, displayScale: PlatformScreen.scale)
         loadTask = Task {
             var loadedImage: PlatformImage?
 
@@ -184,7 +217,8 @@ final class AttachmentThumbnailLoader: ObservableObject {
                 loadedImage = await cache.loadThumbnail(
                     for: attachmentId,
                     messageId: messageId,
-                    from: readablePreviewPath
+                    from: readablePreviewPath,
+                    decodeSize: fallbackDecodeSize
                 )
             }
 
@@ -204,6 +238,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
             reset()
             return
         }
+        isShown = true
         let request = LoadRequest.videoThumbnail(
             attachmentId: attachmentId,
             messageId: messageId,
@@ -232,7 +267,10 @@ final class AttachmentThumbnailLoader: ObservableObject {
         }
     }
 
+    /// Ends the load in flight and keeps the image, for the view's next appearance; a memory
+    /// warning takes it from here on (`dropImageIfNotShown`).
     func cancel() {
+        isShown = false
         loadTask?.cancel()
         loadTask = nil
         isLoading = false
@@ -243,6 +281,15 @@ final class AttachmentThumbnailLoader: ObservableObject {
         image = nil
         imageBackdrop = .none
         currentRequest = nil
+    }
+
+    /// A memory warning, for a loader no view shows: the image goes, and the request stays, so the
+    /// view's next appearance loads it again (a load asks only that there be no image and no load
+    /// in flight). The loader a view shows keeps its image, which is on screen.
+    private func dropImageIfNotShown() {
+        guard !isShown else { return }
+        image = nil
+        imageBackdrop = .none
     }
 
     private func prepare(for request: LoadRequest) {
