@@ -129,9 +129,10 @@ extension DataCleanupService {
         return true
     }
 
-    /// The read and the adoption at once, for a caller that holds the
-    /// cleanup-sensitive gate already: tests. A run reads before it takes the
-    /// gate (`readContactsForUnification`).
+    /// The read and the adoption at once, for tests only: it reads under whatever the
+    /// caller holds. Every run reads before it takes the gate
+    /// (`readContactsForUnification`) and adopts in it; no production code calls this
+    /// (`testNoProductionCode_readsContactsUnderTheGate`).
     ///
     /// - Parameter knownAddresses: The account's addresses, when the caller
     ///   has them before the `Account` row is saved (the initial sync); nil

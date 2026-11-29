@@ -94,6 +94,8 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
 
     /// A read adopts nothing: it is made before the cleanup-sensitive gate is taken, and
     /// only the adoption, inside it, changes what every hash is made with.
+    // HONEST SCOPE: no line of `readIfNeeded` adopts today, so no revert fails this; it
+    // pins that none is added (an adoption there would run outside the gate).
     func testReadIfNeeded_adoptsNothing() throws {
         let store = makeStore()
 
@@ -102,6 +104,25 @@ final class ContactLinkedAddressStoreTests: XCTestCase {
         store.adopt(read)
 
         XCTAssertEqual(store.snapshot(), ContactLinkedAddresses(contactAddressLists: [[Self.work, Self.home]]))
+    }
+
+    /// Access withdrawn between the read (before the gate) and the adoption (in it): the
+    /// adoption asks the authorization itself and drops the map, whatever was read.
+    // Revert-check: the `access == .withdrawn` branch at the top of `adopt` (the read is
+    // refused as not readable and the old map stays; a drop only where nothing was read
+    // passes every other withdrawal test, whose read is nil).
+    func testAdopt_accessWithdrawnSinceTheRead_dropsTheMap() throws {
+        let store = makeStore()
+        XCTAssertFalse(store.refreshIfNeeded().isEmpty, "Precondition: a map is adopted")
+        addressBook.cards = [[Self.work, "third@x.example"]]
+        notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
+        let read = try XCTUnwrap(store.readIfNeeded(), "Precondition: a read made while readable")
+
+        addressBook.authorization = .denied
+        let adopted = store.adopt(read)
+
+        XCTAssertTrue(adopted.isEmpty)
+        XCTAssertTrue(store.snapshot().isEmpty)
     }
 
     // Revert-check: the `CNContactStoreDidChange` observer in

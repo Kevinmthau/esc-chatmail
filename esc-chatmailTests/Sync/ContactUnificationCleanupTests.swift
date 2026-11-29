@@ -27,6 +27,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     private var inbox: Label!
 
     private nonisolated static let me = "me@example.com"
+    private nonisolated static let sendAs = "me.work@corp.example"
     /// One person's two addresses. `home` sorts first, so it is the address
     /// that stands for the person in a hash once a card links the two.
     private nonisolated static let work = "morgan@corp.example"
@@ -955,7 +956,15 @@ final class ContactUnificationCleanupTests: XCTestCase {
     // Revert-check: `generationOfAdoptedRead == contactsGeneration` in
     // `ContactLinkedAddressStore.readIfNeeded` (taken as never current, every run walks
     // the address book: three reads).
+    //
+    // The Account row is the account's address and a send-as address, as production
+    // stores it, and the run before routing passes the same set (the profile's): the
+    // incremental cleanup reads the row, and a set that differed from the one the
+    // adoption was decided for would make the next read walk again (Revert-check:
+    // `+ account.aliasesArray` in `accountAddresses(in:)`: three reads).
     func testRunsWithNoChangeInContacts_readNoCard() async throws {
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.sendAs]).build(in: context)
+        try context.save()
         let book = AddressBookStub(cards: [[Self.work, Self.home]])
         let statusChecks = CallCounter()
         let contacts = ContactLinkedAddressStore(
@@ -970,12 +979,30 @@ final class ContactUnificationCleanupTests: XCTestCase {
         )
         let service = makeService(contacts: contacts)
 
-        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me])
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
         await service.runIncrementalCleanup()
-        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me])
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
 
         XCTAssertEqual(book.readCount, 1, "Only the process's first run reads the cards")
         XCTAssertGreaterThanOrEqual(statusChecks.count, 3, "Each run asks the authorization")
+    }
+
+    /// No production code reads Contacts under the cleanup-sensitive gate: every run
+    /// reads before it takes the gate (`readContactsForUnification`) and adopts in it.
+    /// The read-and-adopt forms are for tests.
+    // Revert-check: a production call of `unifyConversationsByContactIfNeeded(in:)` or
+    // `(in:knownAddresses:)` (the form that reads), or of `refreshIfNeeded(`.
+    func testNoProductionCode_readsContactsUnderTheGate() throws {
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
+            let code = try repositorySource(path)
+                .components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            XCTAssertFalse(code.contains(".refreshIfNeeded("), path)
+            for call in ["unifyConversationsByContactIfNeeded(in: context)", "unifyConversationsByContactIfNeeded(in: context, knownAddresses:"] {
+                XCTAssertFalse(code.contains(call), "\(path): \(call)")
+            }
+        }
     }
 
     // MARK: - Fixture Helpers
