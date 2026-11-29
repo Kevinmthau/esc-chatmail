@@ -305,13 +305,14 @@ extension Message {
     /// True wherever `isLikelyCalendarInvite` is, and possibly elsewhere: its signals less the
     /// date-and-time pattern (`CalendarInviteSignals.dateTimePattern`) and the reservation
     /// parse, each of which only ever adds to signals this answers true for already (a calendar
-    /// attachment, an invite subject with the invite's structure). That pattern is quadratic in
-    /// the text it searches, the sender's: on the iOS 27.0 simulator 25,000 characters of "may "
-    /// took 13.7 s, 50,000 took 55 s and 100,000 took 224 s, the same for
-    /// `isLikelyCalendarInvite`. For a caller that asks it of rows nobody is looking at, must
-    /// keep its cost bounded, and for which "maybe" is the safe answer: the content eviction
-    /// pass, which keeps such a body (`ContentEvictionPolicy.bubbleReadsTheBody`). Not
-    /// memoized: that caller asks once for each candidate.
+    /// attachment, an invite subject with the invite's structure). That pattern was quadratic
+    /// in the sender's text when this was written (25,000 characters of "may " took 13.7 s,
+    /// 100,000 took 224 s on the iOS 27.0 simulator); it is searched for in parts now, in
+    /// linear time (`CalendarInviteSignals.containsDateTimeSignal`), and this still skips it,
+    /// for a caller that asks it of rows nobody is looking at and for which "maybe" is the safe
+    /// answer: the content eviction pass, which keeps such a body
+    /// (`ContentEvictionPolicy.bubbleReadsTheBody`). Not memoized: that caller asks once for
+    /// each candidate.
     var mayBeLikelyCalendarInvite: Bool {
         let inputs = calendarInviteSignalInputs()
         if inputs.hasCalendarAttachment || CalendarInviteSignals.containsGoogleCalendarMarker(inputs.combinedText) {
