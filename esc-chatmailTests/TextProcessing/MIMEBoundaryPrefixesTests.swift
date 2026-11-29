@@ -16,10 +16,14 @@ final class MIMEBoundaryPrefixesTests: XCTestCase {
     /// Over 40,000 generated lines and boundary sets, combining marks, joiners and dashes among
     /// them, the trie answers as the loop does, and enough lines match for that to mean something.
     ///
-    /// Revert-check, one at a time, in `MIMEBoundaryPrefixes`: the patterns built from the
-    /// boundary alone instead of `"--\(boundary)"` (a boundary that starts with a combining mark
-    /// reads differently), and the `endsAPattern` check inside the walk moved after it (a
-    /// boundary that is another's prefix is missed).
+    /// Revert-check, one at a time, in `MIMEBoundaryPrefixes.matches`: the `line.hasPrefix("--")`
+    /// guard (a boundary that starts with a combining mark joins the second dash, and the loop
+    /// refused that line), and the `endsAPattern` check inside the walk moved after it (a line
+    /// that runs on past a boundary is missed).
+    ///
+    /// HONEST SCOPE: building the patterns from the boundary alone and walking the line from its
+    /// third `Character` is an equivalent mutant: wherever the two spellings differ, the guard
+    /// has refused the line already.
     func testMatches_answersAsTheLoop_overGeneratedLinesAndBoundaries() {
         var generator = BoundaryTextGenerator(seed: 0xB0DA)
         var matched = 0
