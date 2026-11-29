@@ -1476,26 +1476,44 @@ final class AttachmentDownloader: ObservableObject {
 
     /// Cleans up orphaned attachment files that no longer have corresponding Core Data entities.
     /// Runs all operations in background to avoid blocking the main thread.
-    func cleanupOrphanedFiles() async {
+    ///
+    /// - Returns: How the sweep ended; only `.completed` walked both directories to the end
+    ///   (`OrphanedAttachmentSweepOutcome`).
+    @discardableResult
+    func cleanupOrphanedFiles() async -> OrphanedAttachmentSweepOutcome {
         #if os(macOS)
         // Outside the App Sandbox this sweep would delete files in the shared
         // ~/Library/Application Support/{Attachments,Previews}
         // (docs/mac-app-plan.md, PR C).
         guard SandboxTripwire.permitsDestructiveCleanup(.orphanedAttachmentFileSweep) else {
-            return
+            return .refused
         }
         #endif
+        // What the operation's body answers; it stays `.accountChanged` where the body never
+        // ran to the end (the downloader gone, or its task cancelled before it started).
+        let outcome = SweepOutcomeBox()
         guard let task = startDownloadOperation({ [weak self] generation in
-            await self?.performCleanupOrphanedFiles(generation: generation)
-        }) else { return }
+            guard let self else { return }
+            outcome.value = await self.performCleanupOrphanedFiles(generation: generation)
+        }) else {
+            return Task.isCancelled ? .cancelled : .accountChanged
+        }
         await awaitDownloadOperation(task)
+        return outcome.value
+    }
+
+    /// Why a sweep that is no longer active (`isActive`) stopped.
+    private func stoppedSweepOutcome() -> OrphanedAttachmentSweepOutcome {
+        Task.isCancelled ? .cancelled : .accountChanged
     }
 
     private func performCleanupOrphanedFiles(
         generation: AttachmentDownloadGenerationToken
-    ) async {
-        guard isActive(generation) else { return }
-        guard let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+    ) async -> OrphanedAttachmentSweepOutcome {
+        guard isActive(generation) else { return stoppedSweepOutcome() }
+        guard let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return .directoryUnavailable
+        }
         // Keep leases observed during this sweep alive through its stale
         // database snapshot, including files handed to a message after it.
         let cleanupLease = ComposeAttachmentLeaseRegistry.shared.beginFileCleanup()
@@ -1527,43 +1545,49 @@ final class AttachmentDownloader: ObservableObject {
             }
         }
 
-        guard let validFiles else { return }
-        guard isActive(generation) else { return }
+        guard let validFiles else { return .storeUnreadable }
+        guard isActive(generation) else { return stoppedSweepOutcome() }
 
         // This account-scoped deleter participates in the same teardown drain
         // as downloads and CID persistence.
-        let cleanupTask = Task.detached {
-            guard !Task.isCancelled, !generation.isCancelled else { return }
+        let cleanupTask = Task.detached { () -> OrphanedAttachmentSweepOutcome in
+            // Cancellation first: an expiration that also closed the generation is the
+            // caller's cancellation.
+            func stopped() -> OrphanedAttachmentSweepOutcome {
+                Task.isCancelled ? .cancelled : .accountChanged
+            }
+            guard !Task.isCancelled, !generation.isCancelled else { return stopped() }
             // Clean attachments folder
             let attachmentsURL = appSupportURL.appendingPathComponent("Attachments")
             let attachmentContents = FileSystemErrorHandler.contentsOfDirectory(at: attachmentsURL, category: .attachment)
             for fileURL in attachmentContents {
-                guard !Task.isCancelled, !generation.isCancelled else { return }
+                guard !Task.isCancelled, !generation.isCancelled else { return stopped() }
                 let relativePath = AttachmentPaths.relativePath(from: fileURL)
                 if let path = relativePath, !validFiles.contains(path),
                    Self.isOldEnoughToSweep(fileURL, cutoff: recentFileCutoff) {
-                    guard !generation.isCancelled else { return }
+                    guard !generation.isCancelled else { return stopped() }
                     Self.removeOrphanedFile(at: fileURL, relativePath: path)
                 } else if let path = relativePath {
                     Self.leaveOutOfBackupsIfDownloaded(fileURL, relativePath: path)
                 }
             }
 
-            guard !Task.isCancelled, !generation.isCancelled else { return }
+            guard !Task.isCancelled, !generation.isCancelled else { return stopped() }
             // Clean previews folder
             let previewsURL = appSupportURL.appendingPathComponent("Previews")
             let previewContents = FileSystemErrorHandler.contentsOfDirectory(at: previewsURL, category: .attachment)
             for fileURL in previewContents {
-                guard !Task.isCancelled, !generation.isCancelled else { return }
+                guard !Task.isCancelled, !generation.isCancelled else { return stopped() }
                 let relativePath = AttachmentPaths.relativePath(from: fileURL)
                 if let path = relativePath, !validFiles.contains(path),
                    Self.isOldEnoughToSweep(fileURL, cutoff: recentFileCutoff) {
-                    guard !generation.isCancelled else { return }
+                    guard !generation.isCancelled else { return stopped() }
                     Self.removeOrphanedFile(at: fileURL, relativePath: path)
                 }
             }
+            return .completed
         }
-        await withTaskCancellationHandler {
+        return await withTaskCancellationHandler {
             await cleanupTask.value
         } onCancel: {
             cleanupTask.cancel()
@@ -1607,5 +1631,15 @@ final class AttachmentDownloader: ObservableObject {
             guard !resources.filePaths.contains(relativePath) else { return }
             FileSystemErrorHandler.removeItem(at: url, category: .attachment)
         }
+    }
+}
+
+extension AttachmentDownloader {
+    /// Carries `cleanupOrphanedFiles`'s answer out of the download operation that runs it,
+    /// whose body returns nothing (`startDownloadOperation`). Main-actor isolated, as the
+    /// downloader is, so the body and the caller read and write it on one actor.
+    @MainActor
+    fileprivate final class SweepOutcomeBox {
+        var value: OrphanedAttachmentSweepOutcome = .accountChanged
     }
 }

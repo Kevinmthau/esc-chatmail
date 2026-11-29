@@ -113,6 +113,8 @@ struct DocumentAttachmentCard: View {
                     .font(.system(size: 22))
                     .foregroundColor(.red)
             }
+            // The symbol's name said nothing of what the button does.
+            .accessibilityLabel("Retry")
         case .refusedForSpace:
             AttachmentSpaceRefusalButton {
                 Task {

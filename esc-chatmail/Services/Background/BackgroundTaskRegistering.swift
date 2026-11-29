@@ -14,10 +14,11 @@ import Foundation
 @MainActor
 protocol BackgroundTaskRegistering: AnyObject {
     /// Records the job's configuration and handler. Schedules nothing: the
-    /// first submit is `scheduleIfNotPending(_:)`'s.
+    /// first submit is `scheduleIfNotPending(_:)`'s. The system is told the
+    /// outcome's `reportsSuccess`.
     func register(
         config: BackgroundTaskConfiguration,
-        handler: @escaping () async -> Bool
+        handler: @escaping () async -> BackgroundTaskHandlerOutcome
     )
 
     /// Schedules each registered identifier that is not already waiting to

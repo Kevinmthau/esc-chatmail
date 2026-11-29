@@ -62,7 +62,7 @@ struct ReconciliationPhase: SyncPhase {
         var diagnostics = SyncReconciliationDiagnostics()
         let labelOutcome: LabelReconciliationOutcome
 
-        context.reportProgress(0, status: "Checking for missed messages...", phase: self)
+        await context.reportProgress(0, status: "Checking for missed messages...", phase: self)
 
         let installTimestamp = defaults.double(forKey: SyncConfig.mailboxStartTimestampKey)
 
@@ -105,7 +105,7 @@ struct ReconciliationPhase: SyncPhase {
         if !missedIds.isEmpty {
             log.info("Reconciliation found \(missedIds.count) missed messages")
 
-            context.reportProgress(0.5, status: "Recovering \(missedIds.count) missed messages...", phase: self)
+            await context.reportProgress(0.5, status: "Recovering \(missedIds.count) missed messages...", phase: self)
 
             let recoveryOutcome = try await BatchProcessor.retryFailedMessages(
                 failedIds: missedIds,
@@ -168,7 +168,7 @@ struct ReconciliationPhase: SyncPhase {
             log.debug("Skipping label reconciliation (no history changes)")
             labelOutcome = .notRequested
         } else {
-            context.reportProgress(0.8, status: "Reconciling labels...", phase: self)
+            await context.reportProgress(0.8, status: "Reconciling labels...", phase: self)
             let labelResult = await reconciliation.reconcileLabelStatesWithDiagnostics(
                 in: context.coreDataContext,
                 labelIds: context.labelIds,
@@ -180,7 +180,7 @@ struct ReconciliationPhase: SyncPhase {
 
         try Task.checkCancellation()
         logDiagnostics(diagnostics)
-        context.reportProgress(1.0, status: "Reconciliation complete", phase: self)
+        await context.reportProgress(1.0, status: "Reconciliation complete", phase: self)
         return ReconciliationPhaseResult(
             diagnostics: diagnostics,
             labelOutcome: labelOutcome,

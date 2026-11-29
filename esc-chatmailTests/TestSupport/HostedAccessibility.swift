@@ -136,6 +136,21 @@ struct HostedAccessibilityElement {
         return lines.isEmpty ? "  (none)" : lines.joined(separator: "\n")
     }
 
+    /// The custom actions of the element's ancestors (as `ancestry` walks them), nearest
+    /// first. An action there may reach VoiceOver beside the element's own, so a test that pins
+    /// an element's actions asks for this to be empty too.
+    var ancestorCustomActionNames: [String] {
+        var names: [String] = []
+        var node = Self.parent(of: object)
+        var depth = 0
+        while let current = node, depth < 30 {
+            names += (current.accessibilityCustomActions ?? []).map(\.name)
+            node = Self.parent(of: current)
+            depth += 1
+        }
+        return names
+    }
+
     /// `description`, then `ancestry`.
     var descriptionWithAncestry: String {
         description + "\nancestors:\n" + ancestry
@@ -182,9 +197,11 @@ extension XCTestCase {
                 return elements
             }
             guard Date() < deadline else {
+                // With each element's ancestors: a tree that never matches on another OS should
+                // say where what was looked for went.
                 XCTFail(
                     "The accessibility tree never matched; it held:\n"
-                        + elements.map(\.description).joined(separator: "\n"),
+                        + elements.map(\.descriptionWithAncestry).joined(separator: "\n"),
                     file: file,
                     line: line
                 )

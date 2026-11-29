@@ -171,7 +171,14 @@ final class Dependencies: ObservableObject {
     }
 
     func makeConversationSearchService() -> ConversationSearchService {
-        ConversationSearchService()
+        ConversationSearchService(cardAddressLookup: { query in
+            // The user's own addresses are in every conversation, and no list title shows
+            // them: the user's own card matching the text would match every chat.
+            let ownAddresses = await AliasManager.shared.getAliases(
+                from: CoreDataStack.shared.newBackgroundContext()
+            )
+            return await ContactsResolver.shared.addressesOfCards(matching: query, excluding: ownAddresses)
+        })
     }
 
     func makeConversationSelectionService() -> ConversationSelectionService {

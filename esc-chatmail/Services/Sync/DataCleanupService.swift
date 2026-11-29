@@ -169,6 +169,14 @@ struct DataCleanupService: Sendable {
     /// The store-hygiene steps' clock: their cadences and the history purge's cutoff. Injected
     /// so a test can make the history it just wrote older than the retention.
     let storeHygieneNow: @Sendable () -> Date
+    /// Where the 6-hour path records each job's success: `.shared` in the app, the record the
+    /// daily path writes too (`DatabaseMaintenanceService` hands its own to the cleanup it
+    /// builds), so the two paths' successes are one record.
+    let storeHygieneRecord: StoreHygieneRecord
+    /// The history purge step's purge (`PersistentHistoryPurger.purgeInSteps` with its bounds).
+    /// Injected so a test can reach a step limit or a cancellation between steps through the
+    /// steps' runner.
+    let purgeHistoryInSteps: @Sendable (_ cutoff: Date, _ context: NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome
     /// The content eviction step (`ContentEvictionPass`), last of the store-hygiene steps. Nil
     /// leaves the step out: the default is the app's pass, which is nil under unit tests, so
     /// only a test that builds its own pass runs one.
@@ -197,6 +205,10 @@ struct DataCleanupService: Sendable {
         },
         remoteConfig: any RemoteConfigProvider = StaticRemoteConfigProvider.shared,
         storeHygieneNow: @escaping @Sendable () -> Date = { Date() },
+        storeHygieneRecord: StoreHygieneRecord = .shared,
+        purgeHistoryInSteps: @escaping @Sendable (Date, NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome = { cutoff, context in
+            await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context)
+        },
         contentEviction: ContentEvictionPass? = ContentEvictionPass.app
     ) {
         self.coreDataStack = coreDataStack
@@ -210,6 +222,8 @@ struct DataCleanupService: Sendable {
         self.announceCleanupFinished = announceCleanupFinished
         self.remoteConfig = remoteConfig
         self.storeHygieneNow = storeHygieneNow
+        self.storeHygieneRecord = storeHygieneRecord
+        self.purgeHistoryInSteps = purgeHistoryInSteps
         self.contentEviction = contentEviction
     }
 
