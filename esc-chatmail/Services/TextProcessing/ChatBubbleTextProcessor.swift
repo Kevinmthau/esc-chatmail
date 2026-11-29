@@ -54,14 +54,6 @@ struct ChatBubbleTextProcessingResult: Sendable {
 /// stored message body and its cache source signature lives in
 /// `MessageBubbleContentSource`.
 enum ChatBubbleTextProcessor {
-    // Detects genuine HTML tags while avoiding false positives on expressions like `5 < 10 > 3`.
-    private static let htmlTagPattern: NSRegularExpression? = {
-        try? NSRegularExpression(
-            pattern: "<[a-zA-Z][a-zA-Z0-9]*(?:\\s[^>]*)?>|</[a-zA-Z][a-zA-Z0-9]*>|<[a-zA-Z][a-zA-Z0-9]*(?:\\s[^>\\n]*)?$",
-            options: []
-        )
-    }()
-
     /// The most text, in UTF-16 units, the bubble derivation reads from one
     /// body (`cappedExtractedText`).
     static let extractedTextUTF16Limit = 65_536
@@ -275,11 +267,121 @@ enum ChatBubbleTextProcessor {
         )
     }
 
+    /// Whether `text` holds what reads as an HTML tag, while `5 < 10 > 3` does not: a
+    /// `<name>`, a `<name` and white space with a `>` anywhere after them, a `</name>`, or a
+    /// `<name`, optionally white space and then no `>` or line feed, ending the text. A name
+    /// is an ASCII letter, then ASCII letters and digits.
+    ///
+    /// It is the answer of the regex it replaced, which `ChatBubbleTextProcessorHTMLTagScanTests`
+    /// keeps and compares it with over generated text:
+    /// `<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>]*)?>|</[a-zA-Z][a-zA-Z0-9]*>|<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>\n]*)?$`.
+    /// From every `<name` and white space with no `>` after it that regex read to the end of
+    /// the text, so a plain-text body of `<a` lines took 6.4 s at 60 KB on the persist path
+    /// (`RichContentVerdictResolver`; architecture review 2026-11, content-pipeline-cpu#1).
+    /// This reads the text a fixed number of times. Two of ICU's rules are written out, and were
+    /// measured on macOS 27.2: its `\s` is `isRegexWhiteSpace`, and its `$`, without
+    /// multiline, matches at the end of the text and before one line terminator that ends it.
+    /// No answer changes, so it needs no verdict epoch of its own.
     static func containsHTMLTags(_ text: String) -> Bool {
-        guard let regex = htmlTagPattern else {
-            return text.contains("<") && text.contains(">")
+        let units = Array(text.utf16)
+        let count = units.count
+        // ICU's `$` also matches before a final `\r\n`, which is not written out: from before
+        // its `\n` the answers are the same, because `\r` is white space and stops nothing.
+        var endAnchors = [count]
+        if count >= 1, isRegexLineTerminator(units[count - 1]) {
+            endAnchors.append(count - 1)
         }
-        let range = NSRange(location: 0, length: text.utf16.count)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
+        let lastGreaterThan = units.lastIndex(of: UTF16Unit.greaterThan) ?? -1
+        // For each end anchor, the last `>` or line feed before it: a tag start's line
+        // reaches that anchor only from after it.
+        let lastStopBeforeAnchor = endAnchors.map { anchor in
+            units[..<anchor].lastIndex { $0 == UTF16Unit.greaterThan || $0 == UTF16Unit.lineFeed } ?? -1
+        }
+
+        var index = 0
+        while index < count {
+            guard units[index] == UTF16Unit.lessThan else {
+                index += 1
+                continue
+            }
+            let next = index + 1
+            guard next < count else { return false }
+            if isASCIILetter(units[next]) {
+                var nameEnd = next + 1
+                while nameEnd < count, isASCIILetterOrDigit(units[nameEnd]) {
+                    nameEnd += 1
+                }
+                if endAnchors.contains(nameEnd) {
+                    return true
+                }
+                if nameEnd < count {
+                    let following = units[nameEnd]
+                    if following == UTF16Unit.greaterThan {
+                        return true
+                    }
+                    if isRegexWhiteSpace(following) {
+                        if lastGreaterThan > nameEnd {
+                            return true
+                        }
+                        for (slot, anchor) in endAnchors.enumerated()
+                        where anchor > nameEnd && lastStopBeforeAnchor[slot] <= nameEnd {
+                            return true
+                        }
+                    }
+                }
+                // Nothing from here to `nameEnd` is a `<`.
+                index = nameEnd
+            } else if units[next] == UTF16Unit.slash, next + 1 < count, isASCIILetter(units[next + 1]) {
+                var nameEnd = next + 2
+                while nameEnd < count, isASCIILetterOrDigit(units[nameEnd]) {
+                    nameEnd += 1
+                }
+                if nameEnd < count, units[nameEnd] == UTF16Unit.greaterThan {
+                    return true
+                }
+                index = nameEnd
+            } else {
+                index = next
+            }
+        }
+        return false
+    }
+
+    private enum UTF16Unit {
+        static let lineFeed: UInt16 = 0x0A
+        static let slash: UInt16 = 0x2F
+        static let lessThan: UInt16 = 0x3C
+        static let greaterThan: UInt16 = 0x3E
+    }
+
+    private static func isASCIILetter(_ unit: UInt16) -> Bool {
+        (0x41...0x5A).contains(unit) || (0x61...0x7A).contains(unit)
+    }
+
+    private static func isASCIILetterOrDigit(_ unit: UInt16) -> Bool {
+        isASCIILetter(unit) || (0x30...0x39).contains(unit)
+    }
+
+    /// What ICU's `\s` matches, all of it in the Basic Multilingual Plane (measured over
+    /// every code point there): tab through carriage return, space, U+0085, U+00A0, U+1680,
+    /// U+2000 through U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+    private static func isRegexWhiteSpace(_ unit: UInt16) -> Bool {
+        switch unit {
+        case 0x09...0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// What ICU's `$` takes as a line terminator: line feed through carriage return, U+0085,
+    /// U+2028 and U+2029.
+    private static func isRegexLineTerminator(_ unit: UInt16) -> Bool {
+        switch unit {
+        case 0x0A...0x0D, 0x85, 0x2028, 0x2029:
+            return true
+        default:
+            return false
+        }
     }
 }
