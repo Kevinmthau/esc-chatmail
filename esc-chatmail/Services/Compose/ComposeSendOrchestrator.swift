@@ -468,74 +468,60 @@ struct ComposeSendOrchestrator {
                 } catch {
                     Log.warning("Post-send sync failed - sent message will appear on next sync: \(error.localizedDescription)", category: .sync)
                 }
-            } catch let error as GmailSendService.SendError where error.isAmbiguousDelivery {
-                if await transmissionBarrierState.isPersisted {
-                    await handleAmbiguousOutcome(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks
-                    )
-                    await admission.succeed()
-                    Log.info("Background send outcome was ambiguous for optimistic message \(optimisticMessageID)", category: .message)
-                } else {
-                    await handleDefiniteFailure(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks,
-                        admission: admission,
-                        error: error
-                    )
-                }
-            } catch is CancellationError {
-                if await transmissionBarrierState.isPersisted {
-                    // Cancellation after the durable barrier is ambiguous: Gmail
-                    // may have committed the non-idempotent send. Keep the marker
-                    // and optimistic state; never offer a duplicate retry.
-                    await handleAmbiguousOutcome(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks
-                    )
-                    await admission.succeed()
-                    Log.info("Background send outcome was ambiguous for optimistic message \(optimisticMessageID)", category: .message)
-                } else if preTransmissionFailureDisposition == .retainAsNotSent,
-                          cancellationRelay.backgroundTimeExpiredWithoutTeardown {
-                    // Background time ran out before the barrier — typically a
-                    // reply parked offline in the connectivity wait when the
-                    // phone was locked. Nothing reached Gmail, so retaining is
-                    // duplicate-safe, and the chat composer may already hold
-                    // the next reply (see `teardownRequested`). Teardown and
-                    // a cancellation with no recorded cause still roll back.
-                    Log.info(
-                        "Retaining reply whose background time expired before transmission as not sent",
-                        category: .message
-                    )
-                    await handleRetainedDefiniteFailure(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks,
-                        error: CancellationError()
-                    )
-                    await admission.succeed()
-                } else {
-                    await handleDefiniteFailure(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks,
-                        admission: admission,
-                        error: CancellationError()
-                    )
-                }
             } catch {
-                if await transmissionBarrierState.isPersisted {
-                    // Gmail returned a definite rejection after request admission.
-                    // The source composer has already handed off its contents, so
-                    // retain the durable optimistic graph as an explicit failure.
+                // One catch, one decision (`OutboundSendFailurePolicy`): the
+                // barrier's state is read first, as each of the three arms
+                // that were here read it, then the relay's flags.
+                let outcome = OutboundSendFailurePolicy.outcome(
+                    for: OutboundSendFailurePolicy.ErrorClass(error),
+                    transmissionAdmitted: await transmissionBarrierState.isPersisted,
+                    disposition: preTransmissionFailureDisposition,
+                    teardownRequested: cancellationRelay.teardownRequested,
+                    backgroundTimeExpiredWithoutTeardown: cancellationRelay.backgroundTimeExpiredWithoutTeardown
+                )
+                switch outcome {
+                case .recordDeliveryUnknown:
+                    // Gmail may have committed the non-idempotent send (an
+                    // ambiguous error, or a cancellation after the durable
+                    // barrier). Keep the marker and optimistic state; never
+                    // offer a duplicate retry.
+                    await handleAmbiguousOutcome(
+                        sendService: sendService,
+                        attachmentReferences: attachmentReferences,
+                        optimisticMessageID: optimisticMessageID,
+                        reconciliationHooks: reconciliationHooks
+                    )
+                    await admission.succeed()
+                    Log.info("Background send outcome was ambiguous for optimistic message \(optimisticMessageID)", category: .message)
+                case .retainAsNotSent(let reason):
+                    switch reason {
+                    case .rejectedAfterAdmission:
+                        // Gmail returned a definite rejection after request
+                        // admission. The source composer has already handed
+                        // off its contents, so retain the durable optimistic
+                        // graph as an explicit failure.
+                        break
+                    case .backgroundTimeExpiredBeforeTransmission:
+                        // Nothing reached Gmail, so retaining is
+                        // duplicate-safe, and the chat composer may already
+                        // hold the next reply (see `teardownRequested`).
+                        // Teardown and a cancellation with no recorded cause
+                        // still roll back.
+                        Log.info(
+                            "Retaining reply whose background time expired before transmission as not sent",
+                            category: .message
+                        )
+                    case .failedBeforeTransmission:
+                        // The chat reply composer released this content at
+                        // optimistic persistence and may hold the next reply.
+                        // Nothing reached Gmail, so keeping the row as
+                        // definitely unsent is duplicate-safe; resend is only
+                        // the explicit Edit and resend.
+                        Log.info(
+                            "Retaining reply that failed before transmission as not sent",
+                            category: .message
+                        )
+                    }
                     await handleRetainedDefiniteFailure(
                         sendService: sendService,
                         attachmentReferences: attachmentReferences,
@@ -544,25 +530,7 @@ struct ComposeSendOrchestrator {
                         error: error
                     )
                     await admission.succeed()
-                } else if preTransmissionFailureDisposition == .retainAsNotSent,
-                          !cancellationRelay.teardownRequested {
-                    // The chat reply composer released this content at optimistic
-                    // persistence and may hold the next reply. Nothing reached
-                    // Gmail, so keeping the row as definitely unsent is
-                    // duplicate-safe; resend is only the explicit Edit and resend.
-                    Log.info(
-                        "Retaining reply that failed before transmission as not sent",
-                        category: .message
-                    )
-                    await handleRetainedDefiniteFailure(
-                        sendService: sendService,
-                        attachmentReferences: attachmentReferences,
-                        optimisticMessageID: optimisticMessageID,
-                        reconciliationHooks: reconciliationHooks,
-                        error: error
-                    )
-                    await admission.succeed()
-                } else {
+                case .rollBack:
                     await handleDefiniteFailure(
                         sendService: sendService,
                         attachmentReferences: attachmentReferences,
@@ -684,12 +652,5 @@ struct ComposeSendOrchestrator {
             )
         }
         Log.error("Background send was definitely rejected", category: .message, error: error)
-    }
-}
-
-private extension GmailSendService.SendError {
-    var isAmbiguousDelivery: Bool {
-        if case .ambiguousDelivery = self { return true }
-        return false
     }
 }

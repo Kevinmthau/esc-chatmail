@@ -1,39 +1,14 @@
 import Foundation
 import CoreData
 
+/// The three local markers' stored strings. Earlier builds wrote them, so they
+/// never change. Only `OutboundSendRecordState.Marker` reads them in the app:
+/// every reader asks `OutboundSendRecordState` (architecture review 2026-11,
+/// outbound-and-actions#6). Tests write them into fixtures directly.
 enum OutboundSendRemoteState {
     static let inFlightMessageID = "__esc_in_flight_remote_send_v1__"
     static let ambiguousMessageID = "__esc_ambiguous_remote_send_v1__"
     static let notSentMessageID = "__esc_definite_remote_send_failure_v1__"
-
-    static func deliveryState(
-        messageID: String?,
-        threadID: String?
-    ) -> OutboundSendDeliveryState {
-        guard threadID == nil else { return .none }
-
-        switch messageID {
-        case nil:
-            // Optimistic creation durably saves the record before MIME/attachment
-            // preflight. While this process is alive that definite pre-admission
-            // state is still active work; cold recovery converts it to Not sent.
-            return .sending
-        case inFlightMessageID:
-            return .sending
-        case ambiguousMessageID:
-            return .deliveryUnknown
-        case notSentMessageID:
-            return .notSent
-        default:
-            return .none
-        }
-    }
-
-    static func isLocalMarker(_ messageID: String?) -> Bool {
-        messageID == inFlightMessageID ||
-            messageID == ambiguousMessageID ||
-            messageID == notSentMessageID
-    }
 }
 
 enum OutboundSendDeliveryState: Equatable, Sendable {
@@ -69,10 +44,7 @@ enum OutboundSendDeliveryState: Equatable, Sendable {
         guard let record = try? context.fetch(request).first else {
             return .none
         }
-        return OutboundSendRemoteState.deliveryState(
-            messageID: record.remoteCommittedMessageId,
-            threadID: record.remoteCommittedThreadId
-        )
+        return record.recordState.deliveryState
     }
 }
 
@@ -95,7 +67,7 @@ enum GmailMessageSendError: LocalizedError {
 extension GmailSendService {
 
     /// Result of a successful message send operation.
-    struct SendResult: Sendable {
+    struct SendResult: Equatable, Sendable {
         let messageId: String
         let threadId: String
     }

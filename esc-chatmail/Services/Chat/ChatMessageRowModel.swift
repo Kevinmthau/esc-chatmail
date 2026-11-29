@@ -636,10 +636,7 @@ enum ChatMessageRowModelMapper {
             }
             for message in group.messages {
                 guard let record = recordsByID[message.id] else { continue }
-                let state = OutboundSendRemoteState.deliveryState(
-                    messageID: record.remoteCommittedMessageId,
-                    threadID: record.remoteCommittedThreadId
-                )
+                let state = record.recordState.deliveryState
                 statesByMessageObjectID[message.objectID] = state
                 // For a record that exists, `.none` is reached only through
                 // Gmail's committed IDs (a thread ID, or a non-marker message
