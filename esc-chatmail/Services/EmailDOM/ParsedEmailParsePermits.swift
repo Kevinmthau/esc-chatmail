@@ -2,8 +2,10 @@ import Foundation
 
 /// How many `ParsedEmailProvider` parses run at once, and which waits next: the newest
 /// (architecture review 2026-11, caching-memory#4, chat-transcript-ui#5). Newest first because
-/// the parses waiting longest are mostly for rows a reader has already scrolled past, and a
-/// visible card asks last. Each parse is a whole SwiftSoup document of a sender's HTML, so the
+/// the parses waiting longest are mostly for rows a reader has already scrolled past. It is no
+/// strict order of what is on screen: as a chat opens, rows the list realizes after the first
+/// visible ones are served before them, which delays those by the parses queued after them, at
+/// most a screen's worth. Each parse is a whole SwiftSoup document of a sender's HTML, so the
 /// limit also bounds how many such trees are in memory at once, which the provider's actor
 /// bounded at one before.
 ///

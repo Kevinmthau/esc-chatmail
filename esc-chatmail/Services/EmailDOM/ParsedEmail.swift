@@ -310,18 +310,25 @@ extension ParsedEmailProviding {
 ///   store the old account's parse in the new account's cache.
 /// - At most `parsePermitCount` parses run at once, newest first (`ParsedEmailParsePermits`),
 ///   and a parse still waiting for a permit is cancelled once none of its callers is waiting
-///   for it (`waiterCancelled`), so the rows flung past stop delaying the ones on screen. A
-///   SwiftSoup parse that has started cannot be stopped.
+///   for it (`waiterCancelled`), registered or abandoned. A SwiftSoup parse that has started
+///   cannot be stopped. Both production callers ask from inside `RenderedMessageCache`
+///   producers, which a row leaving the screen cancels only once that cache cancels a producer
+///   with its last caller (its `produceOrJoin`); until then nothing cancels a caller here in
+///   production, and the permits bound the parses at once without dropping any.
 /// - A memory warning clears the stored entries only (`clearAll`) and never the generation:
 ///   the same asymmetry as `AttachmentCacheActor`. Parses in flight still store.
 ///
 /// The cache is bounded by count and by the UTF-8 bytes of what each entry holds
-/// (`ParsedEmail.estimatedByteCost`), least recently used first.
+/// (`ParsedEmail.estimatedByteCost`), least recently used first, and keeps no entry above a
+/// quarter of the byte budget (`maximumEntryShareOfByteLimit`): kept, one would evict every
+/// other entry, and be evicted by the next store.
 actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
     static let shared = ParsedEmailProvider(startsMemoryWarningObserver: true)
 
     static let defaultParsePermitCount = 2
     static let defaultByteLimit = 16 * 1024 * 1024
+    /// The largest share of the byte budget one entry may take and still be kept.
+    static let maximumEntryShareOfByteLimit = 4
 
     /// What one parse was asked for: a parse that covers a request is joined by it.
     private struct RequestedFacts: Equatable, Sendable {
@@ -341,6 +348,9 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
         let id: UUID
         let facts: RequestedFacts
         let task: Task<ParsedEmail?, Never>
+        let startedAt: Date
+        /// A cached parse of the key existed when this one began, so this one upgrades it.
+        let isUpgrade: Bool
         var waiterCount: Int
     }
 
@@ -360,8 +370,9 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
     private var accessCounter: UInt64 = 0
     private var inFlight: [ParsedEmailKey: ParseWork] = [:]
     /// Parses taken out of `inFlight` (by `invalidate`, a newer signature of the message, or a
-    /// cancellation), kept until they return so that close can await them.
-    private var abandoned: [UUID: Task<ParsedEmail?, Never>] = [:]
+    /// cancellation), kept with their callers' count until they return, so that close can await
+    /// them and a queued one is still cancelled once its callers leave.
+    private var abandoned: [UUID: ParseWork] = [:]
     private var parseAttemptCount = 0
     private var parseFailureCount = 0
     private var acceptsAccountWork = true
@@ -420,9 +431,12 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
             previewImages: includePreviewImages
         )
 
-        // Twice at most: a parse in flight that does not cover the request is awaited, and the
-        // request then upgrades what that parse stored.
-        for _ in 0..<2 {
+        // Three passes at most: a parse in flight that does not cover the request is awaited, and
+        // the request then upgrades what that parse stored, or what a second one stored.
+        for _ in 0..<3 {
+            // A caller already cancelled starts and joins nothing: its cancellation handler,
+            // which would leave the parse, runs only once a parse is awaited.
+            guard !Task.isCancelled else { return nil }
             guard isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
                 return nil
             }
@@ -432,14 +446,28 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
                 return entry.parsed
             }
             if let work = inFlight[key], work.task.isCancelled {
-                // Its callers all left while it waited for a permit: it answers nothing.
+                // Its callers all left. Cancelled before it took a permit it parses nothing;
+                // cancelled after, it parses to the end and stores nothing, since it is taken out
+                // of the map here, and this request parses the key again: a duplicate parse,
+                // accepted, for a row back on screen as its parse was given up.
                 inFlight.removeValue(forKey: key)
-                abandoned[work.id] = work.task
+                abandoned[work.id] = work
             }
             if var work = inFlight[key] {
                 work.waiterCount += 1
                 inFlight[key] = work
                 let parsed = await awaitParse(work, key: key)
+                // Whichever caller resumes first completes the parse, a joiner too: until
+                // 2026-11-28 only the caller that started it did, and a joiner that resumed first
+                // found it still registered, joined it again (a finished task's value does not
+                // suspend) and answered nil once its passes ran out.
+                complete(
+                    work,
+                    key: key,
+                    parsed: parsed,
+                    expectedAccountGeneration: expectedAccountGeneration,
+                    entryGeneration: entryGeneration
+                )
                 guard work.facts.covers(requested) else { continue }
                 guard isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
                     return nil
@@ -483,13 +511,15 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
 
     /// Closes the account's work: refuses new requests, cancels every parse running or waiting
     /// for a permit, the abandoned ones included, takes them out of the registry and awaits
-    /// each, then clears. Its caller (`HTMLContentLoader.closeAccountWorkAndClearCaches`) awaits
-    /// it before the account's storage goes. A request that came in before the close stores
+    /// each, then clears. Its caller (`HTMLContentLoader.closeAccountWorkAndClearCaches`, part
+    /// of the account transition's fan-out) awaits it, so no parse of the old account is left
+    /// when the transition reopens account work; the account's HTML files were already moved out
+    /// of use before that fan-out (`AuthSession`). A request that came in before the close stores
     /// nothing after it: its captured generation is behind.
     func closeAccountWorkAndClear() async {
         acceptsAccountWork = false
         accountGeneration &+= 1
-        let tasks = inFlight.values.map(\.task) + Array(abandoned.values)
+        let tasks = inFlight.values.map(\.task) + abandoned.values.map(\.task)
         inFlight.removeAll()
         abandoned.removeAll()
         for task in tasks {
@@ -594,31 +624,26 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
             }
         }
 
-        let work = ParseWork(id: UUID(), facts: facts, task: task, waiterCount: 1)
+        let work = ParseWork(
+            id: UUID(),
+            facts: facts,
+            task: task,
+            startedAt: Date(),
+            isUpgrade: cached != nil,
+            waiterCount: 1
+        )
         inFlight[key] = work
-        let start = Date()
         let parsed = await awaitParse(work, key: key)
-        let wasCurrentWork = finish(work, key: key)
-
-        guard let parsed else {
-            if wasCurrentWork, !task.isCancelled {
-                parseFailureCount += 1
-                logFailure(key: key, duration: Date().timeIntervalSince(start))
-            }
+        complete(
+            work,
+            key: key,
+            parsed: parsed,
+            expectedAccountGeneration: expectedAccountGeneration,
+            entryGeneration: entryGeneration
+        )
+        guard let parsed,
+              isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
             return nil
-        }
-        guard isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
-            return nil
-        }
-        if wasCurrentWork {
-            // Another signature of this message may have been stored while this one parsed.
-            pruneStaleEntries(for: key.messageId, keeping: key)
-            store(parsed, for: key)
-            logCacheEvent(
-                cached == nil ? "cache-miss" : "cache-upgrade",
-                key: key,
-                duration: Date().timeIntervalSince(start)
-            )
         }
         return parsed
     }
@@ -635,39 +660,79 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
         }
     }
 
+    /// A caller of the work was cancelled. Once none is left the work is cancelled, whether it
+    /// is still registered or was abandoned: an abandoned parse still waiting for a permit would
+    /// otherwise take one for nobody.
     private func waiterCancelled(workID: UUID, key: ParsedEmailKey) {
-        guard var work = inFlight[key], work.id == workID else { return }
-        work.waiterCount -= 1
-        inFlight[key] = work
-        if work.waiterCount <= 0 {
-            work.task.cancel()
+        if var work = inFlight[key], work.id == workID {
+            work.waiterCount -= 1
+            inFlight[key] = work
+            if work.waiterCount <= 0 {
+                work.task.cancel()
+            }
+        } else if var work = abandoned[workID] {
+            work.waiterCount -= 1
+            abandoned[workID] = work
+            if work.waiterCount <= 0 {
+                work.task.cancel()
+            }
         }
     }
 
-    /// Takes a finished parse out of the registry. Returns whether it was still the key's work,
-    /// which alone may store.
-    private func finish(_ work: ParseWork, key: ParsedEmailKey) -> Bool {
+    /// Completes a finished parse, once, by whichever of its callers resumes first: takes it out
+    /// of the registry and, if it was still the key's work and parsed something, stores it under
+    /// that caller's account checks, pruning any other signature of the message stored while it
+    /// ran. The other callers find it gone and change nothing.
+    private func complete(
+        _ work: ParseWork,
+        key: ParsedEmailKey,
+        parsed: ParsedEmail?,
+        expectedAccountGeneration: ParsedEmailAccountGeneration?,
+        entryGeneration: UInt64
+    ) {
         abandoned.removeValue(forKey: work.id)
-        guard inFlight[key]?.id == work.id else { return false }
+        guard inFlight[key]?.id == work.id else { return }
         inFlight.removeValue(forKey: key)
-        return true
+
+        guard let parsed else {
+            if !work.task.isCancelled {
+                parseFailureCount += 1
+                logFailure(key: key, duration: Date().timeIntervalSince(work.startedAt))
+            }
+            return
+        }
+        guard isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
+            return
+        }
+        pruneStaleEntries(for: key.messageId, keeping: key)
+        store(parsed, for: key)
+        logCacheEvent(
+            work.isUpgrade ? "cache-upgrade" : "cache-miss",
+            key: key,
+            duration: Date().timeIntervalSince(work.startedAt)
+        )
     }
 
     private func abandonInFlight(where shouldAbandon: (ParsedEmailKey) -> Bool) {
         for (key, work) in inFlight where shouldAbandon(key) {
             inFlight.removeValue(forKey: key)
-            abandoned[work.id] = work.task
+            abandoned[work.id] = work
         }
     }
 
     // MARK: - Storage
 
     private func store(_ parsed: ParsedEmail, for key: ParsedEmailKey) {
+        let byteCost = parsed.estimatedByteCost
+        guard byteCost <= byteLimit / Self.maximumEntryShareOfByteLimit else {
+            // Kept, it would evict every other entry and be evicted by the next store.
+            return
+        }
         if let replaced = cache[key] {
             totalByteCost -= replaced.byteCost
         }
         accessCounter &+= 1
-        let entry = Entry(parsed: parsed, byteCost: parsed.estimatedByteCost, lastAccess: accessCounter)
+        let entry = Entry(parsed: parsed, byteCost: byteCost, lastAccess: accessCounter)
         cache[key] = entry
         totalByteCost += entry.byteCost
         enforceLimits(sparing: key)
@@ -681,8 +746,7 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
     }
 
     /// Least recently used first, until both the count and the byte budget are met, sparing the
-    /// entry just stored: one body larger than the budget is kept alone rather than parsed again
-    /// at once.
+    /// entry just stored (which `store` keeps below a quarter of the budget).
     private func enforceLimits(sparing spared: ParsedEmailKey) {
         guard countLimit > 0 else {
             clearAll()

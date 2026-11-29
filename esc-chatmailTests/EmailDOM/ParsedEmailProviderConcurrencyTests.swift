@@ -309,24 +309,212 @@ final class ParsedEmailProviderConcurrencyTests: XCTestCase {
         let probeTask = parse(probe, "a")
         let probeParsed = await probeTask.value
         let oneEntry = try XCTUnwrap(probeParsed).estimatedByteCost
-        // Room for two of these entries, not three.
-        let provider = ParsedEmailProvider(byteLimit: oneEntry * 2 + oneEntry / 2, parser: parser.parse)
+        // Room for four of these entries, not five, each under a quarter of the budget.
+        let budget = oneEntry * 4 + oneEntry / 2
+        let provider = ParsedEmailProvider(byteLimit: budget, parser: parser.parse)
 
-        _ = await parse(provider, "a").value
-        _ = await parse(provider, "b").value
-        _ = await parse(provider, "a").value
-        _ = await parse(provider, "c").value
+        for name in ["a", "b", "c", "d", "a", "e"] {
+            _ = await parse(provider, name).value
+        }
 
         let a = await provider.debugCachedSourceSignatures(messageId: "message-a")
         let b = await provider.debugCachedSourceSignatures(messageId: "message-b")
-        let c = await provider.debugCachedSourceSignatures(messageId: "message-c")
+        let e = await provider.debugCachedSourceSignatures(messageId: "message-e")
         let count = await provider.debugCachedCount()
         let bytes = await provider.debugCachedByteCost()
-        XCTAssertEqual(a, ["sha256:a"], "Used most recently but one, it stays")
+        XCTAssertEqual(a, ["sha256:a"], "Used again after b, it stays")
         XCTAssertTrue(b.isEmpty, "The least recently used goes")
-        XCTAssertEqual(c, ["sha256:c"])
-        XCTAssertEqual(count, 2)
-        XCTAssertLessThanOrEqual(bytes, oneEntry * 2 + oneEntry / 2)
+        XCTAssertEqual(e, ["sha256:e"])
+        XCTAssertEqual(count, 4)
+        XCTAssertLessThanOrEqual(bytes, budget)
+    }
+
+    /// An entry above a quarter of the byte budget is not kept: kept, it would evict every other
+    /// entry and be evicted by the next store.
+    ///
+    /// Revert-check: dropping the quarter guard from `ParsedEmailProvider.store` fails this.
+    func testEntryAboveAQuarterOfTheBudget_isNotKept() async throws {
+        let parser = GatedParser(gatesNothing: true)
+        let probe = ParsedEmailProvider(parser: parser.parse)
+        let probeParsed = await parse(probe, "small").value
+        let oneEntry = try XCTUnwrap(probeParsed).estimatedByteCost
+        let provider = ParsedEmailProvider(byteLimit: oneEntry * 8, parser: parser.parse)
+        _ = await parse(provider, "small").value
+        let large = "<html><body><p>" + String(repeating: "large ", count: oneEntry * 2) + "</p></body></html>"
+
+        let parsedLarge = await provider.parsedEmail(
+            messageId: "message-large",
+            sourceSignature: "sha256:large",
+            canonicalHTML: large
+        )
+
+        XCTAssertNotNil(parsedLarge, "It is still answered")
+        let largeKept = await provider.debugCachedSourceSignatures(messageId: "message-large")
+        let smallKept = await provider.debugCachedSourceSignatures(messageId: "message-small")
+        XCTAssertTrue(largeKept.isEmpty)
+        XCTAssertEqual(smallKept, ["sha256:small"], "Nothing was evicted for it")
+    }
+
+    // MARK: - Joins that do not cover the request
+
+    private static let imageHTML = """
+    <html><body><p>Hero story</p><img src="https://cdn.example.com/hero.jpg" width="640" height="320" alt="Hero"><p>After.</p></body></html>
+    """
+
+    private func parse(
+        _ provider: ParsedEmailProvider,
+        html: String,
+        renderQuality: Bool = false,
+        images: Bool = false
+    ) -> Task<ParsedEmail?, Never> {
+        Task {
+            await provider.parsedEmail(
+                messageId: "message-joined",
+                sourceSignature: "sha256:joined",
+                canonicalHTML: html,
+                includeRenderQuality: renderQuality,
+                includePreviewImages: images
+            )
+        }
+    }
+
+    /// A request for images that joins a plain parse of the key gets its images. It resumes
+    /// first, completes the plain parse, and upgrades what that stored; it found the finished
+    /// parse still registered before, joined it again and answered nil (30 of 30 in review).
+    ///
+    /// Revert-check: dropping the `complete` call after a join in
+    /// `ParsedEmailProvider.parsedEmail` fails this.
+    func testNonCoveringJoin_getsItsFacts_andTheUpgradeIsStored() async throws {
+        let parser = GatedParser()
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        let plain = parse(provider, html: Self.imageHTML)
+        let didEnter = await waitUntil { parser.enteredHTML.count == 1 }
+        XCTAssertTrue(didEnter)
+        let withImages = parse(provider, html: Self.imageHTML, images: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        parser.release(Self.imageHTML)
+        let plainParsed = await plain.value
+        let upgraded = await withImages.value
+
+        XCTAssertNotNil(plainParsed)
+        let images = try XCTUnwrap(upgraded?.previewImages)
+        XCTAssertEqual(images.first?.sourceURL, "https://cdn.example.com/hero.jpg")
+        let attempts = await provider.debugParseAttemptCount()
+        XCTAssertEqual(attempts, 1, "The upgrade parsed no document")
+        let again = await parse(provider, html: Self.imageHTML, images: true).value
+        XCTAssertEqual(again, upgraded, "The upgrade was stored")
+    }
+
+    /// An images request and then a render-quality request join one plain parse, and both are
+    /// answered: the second needs a third pass (the plain parse, the images upgrade, its own).
+    ///
+    /// Revert-check: dropping the `complete` call after a join fails this.
+    func testTwoNonCoveringJoins_areBothAnswered() async throws {
+        let parser = GatedParser()
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        let plain = parse(provider, html: Self.imageHTML)
+        let didEnter = await waitUntil { parser.enteredHTML.count == 1 }
+        XCTAssertTrue(didEnter)
+        let withImages = parse(provider, html: Self.imageHTML, images: true)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        let withQuality = parse(provider, html: Self.imageHTML, renderQuality: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // The render-quality pass parses the document again; its gate is the same HTML's.
+        parser.release(Self.imageHTML)
+        parser.release(Self.imageHTML)
+        _ = await plain.value
+        let imagesParsed = await withImages.value
+        let qualityParsed = await withQuality.value
+
+        XCTAssertNotNil(imagesParsed?.previewImages)
+        XCTAssertNotNil(qualityParsed?.renderQuality)
+    }
+
+    // MARK: - Cancellation
+
+    /// A caller already cancelled when it asks starts no parse: its cancellation handler, which
+    /// would leave the parse, runs only once a parse is awaited.
+    ///
+    /// Revert-check: dropping the `Task.isCancelled` guard at the top of
+    /// `ParsedEmailProvider.parsedEmail`'s passes fails this.
+    func testAlreadyCancelledCaller_startsNoParse() async {
+        let parser = GatedParser(gatesNothing: true)
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        let request = Task { () -> ParsedEmail? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await provider.parsedEmail(
+                messageId: "message-cancelled",
+                sourceSignature: "sha256:cancelled",
+                canonicalHTML: Self.html("cancelled")
+            )
+        }
+
+        let result = await request.value
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertNil(result)
+        let attempts = await provider.debugParseAttemptCount()
+        XCTAssertEqual(attempts, 0)
+    }
+
+    /// A queued parse that `invalidate` abandoned is still cancelled once its callers leave, so
+    /// it takes no permit for nobody.
+    ///
+    /// Revert-check: `waiterCancelled` looking in `inFlight` alone (not `abandoned`) fails this.
+    func testAbandonedQueuedParse_whoseCallersLeave_takesNoPermit() async {
+        let parser = GatedParser()
+        let provider = ParsedEmailProvider(parsePermitCount: 1, parser: parser.parse)
+        let holder = parse(provider, "holder")
+        let holding = await waitUntil { parser.enteredHTML.count == 1 }
+        XCTAssertTrue(holding)
+        let queued = parse(provider, "queued")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await provider.invalidate(messageId: "message-queued")
+
+        queued.cancel()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        parser.release(Self.html("holder"))
+        parser.release(Self.html("queued"))
+        _ = await holder.value
+        _ = await queued.value
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(parser.enteredHTML, [Self.html("holder")])
+    }
+
+    // MARK: - Entry generation
+
+    /// A joined caller with no expected generation, whose request the parse it joined does not
+    /// cover, waits across a close and a reopen (made while the close waits for the parse). Its
+    /// second pass must store nothing: the account it asked for is gone.
+    ///
+    /// Revert-check: dropping `accountGeneration == entryGeneration` from `isStillAccepting`
+    /// fails this (the old account's caller stores in the reopened cache).
+    func testJoinedCaller_acrossACloseAndReopen_storesNothing() async {
+        let parser = GatedParser()
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        let plain = parse(provider, html: Self.imageHTML)
+        let didEnter = await waitUntil { parser.enteredHTML.count == 1 }
+        XCTAssertTrue(didEnter)
+        let joined = parse(provider, html: Self.imageHTML, images: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let close = Task { await provider.closeAccountWorkAndClear() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await provider.reopenAccountWork()
+        // Twice: a second pass that wrongly parsed again would otherwise wait out the gate.
+        parser.release(Self.imageHTML)
+        parser.release(Self.imageHTML)
+        await close.value
+        _ = await plain.value
+        let joinedResult = await joined.value
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertNil(joinedResult)
+        let cachedCount = await provider.debugCachedCount()
+        XCTAssertEqual(cachedCount, 0, "The old account's caller stored after the reopen")
     }
 }
 
