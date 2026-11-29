@@ -261,33 +261,23 @@ enum RawEmailSourceSanitizer {
             lower.contains("\n--")
     }
 
+    /// An inner part decoded by its own headers, through the decoder sync and recovery share
+    /// (`TransferEncodingDecoder`). Raw source is the sender's text as written, so a part whose
+    /// header names quoted-printable is decoded with no already-decoded check, as it always was;
+    /// its charset is still not read (gap-mime-decoding-i18n#1's second step, which needs a
+    /// `richContentVerdictEpoch` bump and `web/src/mime/rawSource.ts` with it).
     private static func decodePartBodyIfNeeded(_ body: String, headers: [String]) -> String {
         let lowerHeaders = headers.joined(separator: "\n").lowercased()
 
         if lowerHeaders.contains("quoted-printable") {
-            return QuotedPrintableDecoder.decode(body)
+            return TransferEncodingDecoder.quotedPrintableText(body)
         }
 
-        if lowerHeaders.contains("base64"), let decoded = decodeBase64Text(body) {
+        if lowerHeaders.contains("base64"), let decoded = TransferEncodingDecoder.base64Text(body) {
             return decoded
         }
 
         return body
-    }
-
-    private static func decodeBase64Text(_ text: String) -> String? {
-        let compact = text
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\t", with: "")
-            .replacingOccurrences(of: " ", with: "")
-
-        guard !compact.isEmpty else { return nil }
-
-        let remainder = compact.count % 4
-        let padded = remainder == 0 ? compact : compact + String(repeating: "=", count: 4 - remainder)
-
-        guard let data = Data(base64Encoded: padded) else { return nil }
-        return String(decoding: data, as: UTF8.self)
     }
 
     private static func stripMimeScaffolding(from text: String) -> String {

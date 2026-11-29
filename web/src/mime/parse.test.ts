@@ -400,7 +400,12 @@ describe('parseGmailMessage content extraction', () => {
     expect(parsed!.html).toContain('RESCUED_TOKEN')
   })
 
-  it('decodes quoted-printable bodies (header and heuristic)', async () => {
+  // A part with no Content-Transfer-Encoding is 7bit (RFC 2045) and is kept as
+  // it is: the =3D/=3C guess this test used to pin turned `?id=12345` into
+  // `?id`, U+0012, `345` (architecture review 2026-11, gap-mime-decoding-i18n#3).
+  // Revert-check: decoding a header-less part when it looks like QP, in
+  // `decodeTransferEncoding`, fails this test.
+  it('decodes quoted-printable only where the header names it', async () => {
     const parsed = await parseGmailMessage(
       message({
         partId: '',
@@ -416,15 +421,15 @@ describe('parseGmailMessage content extraction', () => {
           {
             partId: '1',
             mimeType: 'text/html',
-            // No transfer-encoding header: the =3D/=3C heuristic must kick in.
-            body: { data: b64url('=3Cdiv=3Ea=3Db=3C/div=3E') },
+            // No transfer-encoding header: 7bit, taken as it is.
+            body: { data: b64url('<div>a=3Db and ?id=12345</div>') },
           },
         ],
       }),
     )
 
     expect(parsed!.plainText).toBe("you'll see softwrap")
-    expect(parsed!.html).toBe('<div>a=b</div>')
+    expect(parsed!.html).toBe('<div>a=3Db and ?id=12345</div>')
   })
 
   it('rescues embedded HTML from raw-source textual bodies when no html part exists', async () => {
