@@ -370,7 +370,6 @@ final class ConversationWindowProviderTests: XCTestCase {
                 in: context, limit: 100, searchText: "", filter: filter, matchesVisibility: visible
             )
             XCTAssertTrue(full.isComplete, "\(filter)")
-            XCTAssertTrue(provider.pagesByKeyset(searchText: "", filter: filter))
 
             // Several page sizes, so that a page boundary falls on a pinned row, inside a
             // run of equal dates, and between dated and dateless rows.
@@ -403,18 +402,91 @@ final class ConversationWindowProviderTests: XCTestCase {
         }
     }
 
-    /// A search and the contact filters re-check rows in memory, so the store's next rows
-    /// are not their next rows: they keep the full reload.
-    // Revert-check: `pagesByKeyset` answering true for a search (the search's pages would
-    // then be read without its predicate).
-    func testPagesByKeyset_onlyForExactStorePredicates() {
-        let provider = ConversationWindowProvider()
+    /// A search and the contact filters re-check rows in memory, and their page is that scan
+    /// begun after the edge (architecture review 2026-11, conversation-list-ui#2): pages of any
+    /// size add up to one fetch of the whole window, with candidates the check rejects, a run
+    /// of equal dates, a pinned row, and unsaved rows on both sides of an edge (an insert
+    /// ahead, an insert in the tie, a stored row edited to match).
+    // Revert-check (one at a time): dropping `edge.storePredicateForRowsAfter` from
+    // `fetchPage`'s request (each page scans from the first row again and repeats it); and
+    // the edge test on the pending rows in `fetchFilteredWindow` (an unsaved row before the
+    // edge is in every page).
+    func testScanPages_searchAndContactFilter_addUpToAFullFetch() throws {
+        let sqliteStack = TestCoreDataStack(storeKind: .sqlite)
+        let context = sqliteStack.makeMainQueueViewContext()
+        func row(_ name: String, date: TimeInterval, snippet: String = "nothing", pinned: Bool = false) -> Conversation {
+            let builder = ConversationBuilder()
+                .withDisplayName(name)
+                .withSnippet(snippet)
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: date))
+            if pinned { _ = builder.setPinned() }
+            return builder.build(in: context)
+        }
+        _ = row("Bob Pinned", date: 100, pinned: true)
+        _ = row("Alice", date: 900, snippet: "lunch with bob?")
+        _ = row("Carol", date: 800)
+        _ = row("Bobby", date: 700)
+        _ = row("Dave", date: 600)
+        for index in 0..<4 {
+            _ = row("Bob tie \(index)", date: 500)
+        }
+        _ = row("Erin", date: 400)
+        let edited = row("Frank", date: 300)
+        _ = row("Bob old", date: 200)
+        try context.save()
+        _ = row("Bob unsaved new", date: 850)
+        _ = row("Bob unsaved tie", date: 500)
+        edited.displayName = "Frank (bob)"
+        context.processPendingChanges()
 
-        XCTAssertTrue(provider.pagesByKeyset(searchText: "", filter: .all))
-        XCTAssertTrue(provider.pagesByKeyset(searchText: "  ", filter: .unread))
-        XCTAssertFalse(provider.pagesByKeyset(searchText: "bob", filter: .all))
-        XCTAssertFalse(provider.pagesByKeyset(searchText: "", filter: .contacts))
-        XCTAssertFalse(provider.pagesByKeyset(searchText: "", filter: .other))
+        let provider = ConversationWindowProvider()
+        let searchMatches: (Conversation) -> Bool = { conversation in
+            [conversation.displayName, conversation.snippet].contains { text in
+                text?.range(of: "bob", options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+        let cases: [(name: String, searchText: String, filter: ConversationFilter, visible: (Conversation) -> Bool)] = [
+            ("search", "bob", .all, searchMatches),
+            ("contacts", "", .contacts, { ($0.displayName ?? "").contains("o") })
+        ]
+        for testCase in cases {
+            let full = try provider.fetchWindowReportingCompleteness(
+                in: context, limit: 100, searchText: testCase.searchText, filter: testCase.filter,
+                matchesVisibility: testCase.visible
+            )
+            XCTAssertTrue(full.isComplete, testCase.name)
+            XCTAssertGreaterThan(full.rows.count, 6, "\(testCase.name): precondition, several pages")
+
+            for pageSize in 1...3 {
+                var paged = try provider.fetchWindowReportingCompleteness(
+                    in: context, limit: pageSize, searchText: testCase.searchText, filter: testCase.filter,
+                    matchesVisibility: testCase.visible
+                ).rows
+                var isComplete = false
+                var pages = 0
+                while !isComplete, let last = paged.last, pages < 30 {
+                    let page = try provider.fetchPage(
+                        in: context,
+                        after: ConversationListItem.SortKey(conversation: last),
+                        limit: pageSize,
+                        searchText: testCase.searchText,
+                        filter: testCase.filter,
+                        matchesVisibility: testCase.visible
+                    )
+                    paged += page.rows
+                    isComplete = page.isComplete
+                    pages += 1
+                }
+
+                XCTAssertTrue(isComplete, "\(testCase.name), pages of \(pageSize): the pages reached the end")
+                XCTAssertEqual(
+                    paged.map { $0.displayName ?? "" },
+                    full.rows.map { $0.displayName ?? "" },
+                    "\(testCase.name), pages of \(pageSize)"
+                )
+            }
+        }
     }
 
     /// More unsaved visible rows than the limit, and no stored match: the window is cut to

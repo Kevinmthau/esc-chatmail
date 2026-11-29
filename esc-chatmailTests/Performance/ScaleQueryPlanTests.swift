@@ -715,6 +715,72 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// A page of a search (`ConversationWindowProvider.fetchPage` under search text), the
+    /// in-memory scan begun after the window's last row (architecture review 2026-11,
+    /// conversation-list-ui#2): its every request holds the keyset term, so it reads only the
+    /// rows after the edge, and it finds them as the window does, the unarchived conversations
+    /// through an index and never ZCONVERSATION from one end. Its rows are the ones a fetch
+    /// of the longer window puts after the first. The text terms still read every unarchived
+    /// conversation past the edge, as the search always has; that is not asserted here.
+    ///
+    /// HONEST SCOPE: the plan has no one line that reverts it; a keyset term the archive
+    /// index cannot serve beside, or a model version that drops that index, is what it would
+    /// catch. That the page reads past the edge at all is pinned by
+    /// `ConversationListViewModelPagingTests.testLoadMoreUnderASearch_asksOnlyForRowsPastTheEdge`.
+    @MainActor
+    func testConversationListSearchPage_readsOnlyRowsPastTheEdge() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let provider = ConversationWindowProvider()
+            let searchText = "e"
+            let matches: (Conversation) -> Bool = { conversation in
+                [conversation.displayName, conversation.snippet].contains { text in
+                    text?.range(of: searchText, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                }
+            }
+            let longer = try provider.fetchWindow(
+                in: context,
+                limit: provider.initialLimit + provider.pageSize,
+                searchText: searchText,
+                filter: .all,
+                matchesVisibility: matches
+            )
+            XCTAssertEqual(
+                longer.count,
+                provider.initialLimit + provider.pageSize,
+                "\(statistics): precondition, the search fills two windows"
+            )
+            let edge = ConversationListItem.SortKey(conversation: longer[provider.initialLimit - 1])
+
+            var page: ConversationWindowProvider.Window?
+            let plans = try SQLiteQueryPlanRecorder.record {
+                page = try provider.fetchPage(
+                    in: context,
+                    after: edge,
+                    limit: provider.pageSize,
+                    searchText: searchText,
+                    filter: .all,
+                    matchesVisibility: matches
+                )
+            }
+
+            let fetched = try XCTUnwrap(page, "\(statistics)")
+            XCTAssertEqual(
+                fetched.rows.map(\.objectID),
+                longer.dropFirst(provider.initialLimit).map(\.objectID),
+                "\(statistics)"
+            )
+            let pagePlans = plans.filter { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") }
+            XCTAssertFalse(pagePlans.isEmpty, "\(statistics):\n\(plans)")
+            for pagePlan in pagePlans {
+                XCTAssertTrue(pagePlan.sql.contains("ZID >"), "\(statistics): the keyset term: \(pagePlan.sql)")
+                XCTAssertEqual(pagePlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(pagePlan)")
+                XCTAssertFalse(pagePlan.indexes(on: "ZCONVERSATION").isEmpty, "\(statistics): \(pagePlan)")
+            }
+        }
+    }
+
     /// A search that also matches the conversations of the Contacts cards whose name
     /// contains the text (architecture review 2026-11, contacts-person#4) finds them by key:
     /// one read of the participant rows through the person's email index and the

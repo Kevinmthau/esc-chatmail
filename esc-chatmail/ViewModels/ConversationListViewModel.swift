@@ -622,12 +622,12 @@ final class ConversationListViewModel: ObservableObject {
 
     /// Fills the window up to the limit with the rows past its edge, and returns whether it
     /// was read: one keyset page of the missing rows (`ConversationWindowProvider.fetchPage`)
-    /// where the query's store predicate is exact (`pagesByKeyset`) and the window ends at a
-    /// known row (`ConversationListStore.pageStartKey`), else the full reload. Until
-    /// 2026-11-28 a page, and the backfill after a removal, reloaded and re-snapshotted the
-    /// whole window from its first row on the main thread (architecture review 2026-11,
-    /// conversation-list-ui#3). A search and the contact filters keep the full reload: their
-    /// rows are re-checked in memory, so the store's next rows are not the window's.
+    /// where the window ends at a known row (`ConversationListStore.pageStartKey`), else the
+    /// full reload. Until 2026-11-28 a page, and the backfill after a removal, reloaded and
+    /// re-snapshotted the whole window from its first row on the main thread (architecture
+    /// review 2026-11, conversation-list-ui#3), and under a search or a contact filter until
+    /// 2026-11-29, whose page is the in-memory scan begun after the edge
+    /// (conversation-list-ui#2).
     ///
     /// A failed page keeps the window as it is, open, and owes the reload a failed full
     /// fetch owes (`windowReloadOwed`).
@@ -636,11 +636,7 @@ final class ConversationListViewModel: ObservableObject {
         guard observedConversationContext != nil else { return false }
         let missingCount = loadedConversationLimit - listStore.visibleItems.count
         guard missingCount > 0 else { return true }
-        guard windowProvider.pagesByKeyset(
-            searchText: searchService.debouncedSearchText,
-            filter: filterService.currentFilter
-        ),
-        let pageStart = listStore.pageStartKey else {
+        guard let pageStart = listStore.pageStartKey else {
             return reloadConversationWindowFromStore()
         }
 
@@ -650,7 +646,10 @@ final class ConversationListViewModel: ObservableObject {
                 in: conversationContext,
                 after: pageStart,
                 limit: missingCount,
+                searchText: searchService.debouncedSearchText,
+                searchCardAddresses: searchService.cardAddresses,
                 filter: filterService.currentFilter,
+                canMatchCurrentFilter: canCurrentFilterMatchConversations,
                 matchesVisibility: matchesVisibleConversation(_:)
             )
         } catch {

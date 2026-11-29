@@ -87,6 +87,7 @@ struct ConversationWindowProvider {
         if shouldFetchPastInvisibleCandidates {
             return try fetchFilteredWindow(
                 request: request,
+                after: nil,
                 in: context,
                 limit: limit,
                 matchesVisibility: matchesVisibility
@@ -101,20 +102,19 @@ struct ConversationWindowProvider {
         )
     }
 
-    /// Whether the query can be paged by keyset (`fetchPage`): its store predicate is
-    /// exact, so the store's next rows in the window's order are the window's next rows. A
-    /// search or the contact filters re-check rows in memory
-    /// (`ConversationFilter.needsInMemoryCandidateScan`) and keep the full reload.
-    func pagesByKeyset(searchText: String, filter: ConversationFilter) -> Bool {
-        let hasSearchText = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return !filter.needsInMemoryCandidateScan(hasSearchText: hasSearchText)
-    }
-
     /// The next `limit` rows of the window after `edge` (the sort key of the window's last
     /// row, `ConversationListStore.pageStartKey`), in the window's order: one fetch of
     /// `limit` rows, where a page or a backfill used to reload the whole window from its
     /// first row on the main thread (architecture review 2026-11, conversation-list-ui#3).
-    /// Only for a query `pagesByKeyset` allows.
+    ///
+    /// A search and the contact filters re-check rows in memory
+    /// (`ConversationFilter.needsInMemoryCandidateScan`), so their page is that scan begun
+    /// after the edge: the rows after it are read in candidate batches until `limit` pass
+    /// the check, as the window's first rows are. Until 2026-11-29 each of their pages, and
+    /// the backfill after a removal, reloaded the whole window and scanned it again from its
+    /// first row on the main thread, a longer scan each page (architecture review 2026-11,
+    /// conversation-list-ui#2). The window ends at its edge whatever the query, because every
+    /// row at or before the edge that the query matches is in it (`ConversationListStore`).
     ///
     /// `isComplete` is read from what the store returned, before a row the list cannot
     /// show is dropped (as for `fetchWindowReportingCompleteness`): a short page is the end
@@ -126,18 +126,38 @@ struct ConversationWindowProvider {
         in context: NSManagedObjectContext,
         after edge: ConversationListItem.SortKey,
         limit: Int,
+        searchText: String = "",
+        searchCardAddresses: Set<String> = [],
         filter: ConversationFilter,
+        canMatchCurrentFilter: Bool = true,
         matchesVisibility: (Conversation) -> Bool
     ) throws -> Window {
         guard limit > 0 else { return Window(rows: [], isComplete: false) }
+        guard canMatchCurrentFilter else { return Window(rows: [], isComplete: true) }
 
         let request = windowRequest(
             predicate: NSCompoundPredicate(andPredicateWithSubpredicates: [
-                predicate(searchText: "", filter: filter),
+                predicate(
+                    searchText: searchText,
+                    conversationsOfCards: try conversationIDs(withParticipantAddresses: searchCardAddresses, in: context),
+                    filter: filter
+                ),
                 edge.storePredicateForRowsAfter
             ]),
             limit: limit
         )
+
+        let hasSearchText = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if filter.needsInMemoryCandidateScan(hasSearchText: hasSearchText) {
+            return try fetchFilteredWindow(
+                request: request,
+                after: edge,
+                in: context,
+                limit: limit,
+                matchesVisibility: matchesVisibility
+            )
+        }
+
         request.fetchLimit = limit
         // Every row of a page is snapshotted at once, so batching it only adds Core Data's
         // own `SELF IN $batch` fetch after the page's (measured 2026-11-28).
@@ -174,8 +194,16 @@ struct ConversationWindowProvider {
     /// visible ones (the loop below leaves early only on reaching `limit`) and the
     /// context's pending visible rows, all of them, still fit beside them: a dropped
     /// tombstone is not counted, so it keeps the scan going instead of ending it.
+    ///
+    /// With an `edge`, a page's scan: `request` already holds the edge's keyset term, which
+    /// the stored rows are read through, and a pending row is in the page only where it
+    /// sorts after the edge, as that term would have it. The batches inside one scan still
+    /// go by offset past the edge: a cursor read off the context's objects can be older than
+    /// the store's order (a registered row another context changed and no merge has reached),
+    /// and a scan after a stale key passes over the rows between.
     private func fetchFilteredWindow(
         request: NSFetchRequest<Conversation>,
+        after edge: ConversationListItem.SortKey?,
         in context: NSManagedObjectContext,
         limit: Int,
         matchesVisibility: (Conversation) -> Bool
@@ -189,6 +217,7 @@ struct ConversationWindowProvider {
             .filter { conversation in
                 Self.isListable(conversation) &&
                     conversation.archivedAt == nil &&
+                    (edge.map { $0 < ConversationListItem.SortKey(conversation: conversation) } ?? true) &&
                     matchesVisibility(conversation)
             }
             .sorted(by: sortsBefore(_:_:))

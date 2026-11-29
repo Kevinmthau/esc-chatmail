@@ -237,14 +237,13 @@ final class ConversationListViewModelTests: XCTestCase {
         )
     }
 
-    /// A page under a search fails. A search re-checks its rows in memory, so it does not
-    /// page by keyset: its page is a full reload at a raised limit, and the failure is that
-    /// reload's, outside a query change. The search's rows stay on screen, the limit is put
-    /// back, and the next sync's end owes and makes the reload with paging open
-    /// (architecture review 2026-11, conversation-list-ui#6; PR 545's review).
-    // Revert-check: `listStore.markOpen()` in `reloadConversationWindowFromStore`'s failure
-    // branch (answering with `replaceAll(with: [], isComplete: true)` and a publish, the
-    // conversation-list-ui#6 bug, blanks the search's rows and latches the window).
+    /// A page under a search fails. The page is the search's in-memory scan begun after the
+    /// edge (conversation-list-ui#2), and its failure is the page's, outside a query change.
+    /// The search's rows stay on screen, the limit is put back, and the next sync's end owes
+    /// and makes the reload with paging open (architecture review 2026-11,
+    /// conversation-list-ui#6; PR 545's review).
+    // Revert-check: `windowReloadOwed = true` in `fillWindowFromStore`'s failure branch (no
+    // reload is owed, and the sync's end reads nothing).
     // HONEST SCOPE: a scripted fetch error, not real SQLite I/O.
     func testFailedPagingFetchUnderASearch_keepsTheSearchsRows_andPagesAgainAfterTheNextSync() async throws {
         let first = makeConversation(name: "Alice", snippet: "project one", date: 400)

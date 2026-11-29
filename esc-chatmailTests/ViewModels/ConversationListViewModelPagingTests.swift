@@ -64,6 +64,65 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         )
     }
 
+    /// Under a search, whose rows are re-checked in memory, a page asks only for the rows past
+    /// the window's last one (its request holds the keyset term) and the window stays what a
+    /// fresh fetch of the search would read. Before, each page raised the limit and reloaded
+    /// and scanned the whole window from its first row (architecture review 2026-11,
+    /// conversation-list-ui#2).
+    // Revert-check: `fillWindowFromStore` taking the full reload for a query that re-checks
+    // its rows in memory (the guard on `needsInMemoryCandidateScan` it had as `pagesByKeyset`).
+    func testLoadMoreUnderASearch_asksOnlyForRowsPastTheEdge() async throws {
+        try makeConversations(count: 10)
+        // Rows the search leaves out, between the ones it finds.
+        for index in 0..<10 {
+            _ = ConversationBuilder()
+                .withDisplayName("Other \(index)")
+                .withSnippet("unrelated")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: TimeInterval(1_000 - index) - 0.5))
+                .withCreatedAt(Date())
+                .build(in: viewContext)
+        }
+        try viewContext.save()
+        let viewModel = makeViewModel(
+            initialLimit: 3,
+            pageSize: 2,
+            searchService: ConversationSearchService(debounceInterval: 10_000_000)
+        )
+        viewModel.onAppear(in: observed)
+        let searchWindow = try freshWindow(limit: 3, searchText: "row")
+        XCTAssertNotEqual(
+            viewModel.filteredConversationItems.map(\.id),
+            searchWindow,
+            "Precondition: the search's window is not the list's"
+        )
+        viewModel.searchText = "row"
+        await waitUntil { viewModel.filteredConversationItems.map(\.id) == searchWindow }
+
+        for expectedCount in [5, 7] {
+            let requestsBefore = observed.executedRequests.count
+            let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+            viewModel.loadMoreIfNeeded(currentItem: last)
+
+            // Core Data's own `SELF IN $batch` fills a batched fetch's rows; it reads no row
+            // of its own choosing.
+            let scanRequests = observed.executedRequests.dropFirst(requestsBefore).filter {
+                $0.predicate?.predicateFormat != "SELF IN $batch"
+            }
+            XCTAssertFalse(scanRequests.isEmpty)
+            XCTAssertTrue(
+                scanRequests.allSatisfy { $0.predicate?.predicateFormat.contains("id > ") == true },
+                "Every request of the page reads past the edge: \(scanRequests.map { $0.predicate?.predicateFormat ?? "" })"
+            )
+            XCTAssertEqual(viewModel.filteredConversationItems.count, expectedCount)
+        }
+        XCTAssertEqual(
+            viewModel.filteredConversationItems.map(\.id),
+            try freshWindow(limit: 7, searchText: "row"),
+            "The paged window is a fresh fetch's prefix"
+        )
+    }
+
     /// A page that reaches the store's end completes the window, so paging stops.
     func testLoadMore_lastPage_completesTheWindow() throws {
         try makeConversations(count: 4)
@@ -226,21 +285,30 @@ final class ConversationListViewModelPagingTests: XCTestCase {
     }
 
     /// What a full window fetch reads, on a new context unless one is given.
-    private func freshWindow(limit: Int, in context: NSManagedObjectContext? = nil) throws -> [NSManagedObjectID] {
+    private func freshWindow(
+        limit: Int,
+        searchText: String = "",
+        in context: NSManagedObjectContext? = nil
+    ) throws -> [NSManagedObjectID] {
         let fetchContext = context ?? stack.makeMainQueueViewContext()
         return try ConversationWindowProvider().fetchWindow(
             in: fetchContext,
             limit: limit,
-            searchText: "",
+            searchText: searchText,
             filter: .all,
-            matchesVisibility: { _ in true }
+            matchesVisibility: { conversation in
+                searchText.isEmpty || [conversation.displayName, conversation.snippet].contains { text in
+                    text?.range(of: searchText, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                }
+            }
         ).map(\.objectID)
     }
 
     private func makeViewModel(
         initialLimit: Int,
         pageSize: Int,
-        notificationCenter: NotificationCenter = NotificationCenter()
+        notificationCenter: NotificationCenter = NotificationCenter(),
+        searchService: ConversationSearchService? = nil
     ) -> ConversationListViewModel {
         ConversationListViewModel(
             dependencies: .forTesting(
@@ -248,7 +316,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                 viewContext: viewContext,
                 migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
                 contactEmailLoader: { _ in [] },
-                notificationCenter: notificationCenter
+                notificationCenter: notificationCenter,
+                searchService: searchService
             ),
             windowProvider: ConversationWindowProvider(
                 configuration: ConversationListWindowConfiguration(
