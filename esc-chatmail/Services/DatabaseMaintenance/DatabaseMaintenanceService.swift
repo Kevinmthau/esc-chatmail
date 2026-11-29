@@ -50,6 +50,9 @@ final class DatabaseMaintenanceService: ObservableObject {
     let sweepOrphanedAttachmentFiles: @Sendable () async -> Void
     /// Builds the cleanup's store-wide passes over this service's stack.
     let makeDataCleanupService: @Sendable (CoreDataStack) -> DataCleanupService
+    /// Where the daily path records each job's success (`StoreHygieneRecord`), beside what
+    /// the 6-hour store maintenance records, and whose ages are logged at each launch.
+    let storeHygieneRecord: StoreHygieneRecord
 
     /// Internal (not private) only so tests can inject a seamed registry.
     /// Never construct a second instance against the default `.shared`
@@ -84,7 +87,8 @@ final class DatabaseMaintenanceService: ObservableObject {
         },
         makeDataCleanupService: @escaping @Sendable (CoreDataStack) -> DataCleanupService = { coreDataStack in
             DataCleanupService(coreDataStack: coreDataStack)
-        }
+        },
+        storeHygieneRecord: StoreHygieneRecord = .shared
     ) {
         self.taskRegistry = taskRegistry ?? PlatformBackgroundTaskRegistry.shared
         self.coreDataStack = coreDataStack
@@ -93,6 +97,7 @@ final class DatabaseMaintenanceService: ObservableObject {
         self.htmlContentHandler = htmlContentHandler
         self.sweepOrphanedAttachmentFiles = sweepOrphanedAttachmentFiles
         self.makeDataCleanupService = makeDataCleanupService
+        self.storeHygieneRecord = storeHygieneRecord
         registerBackgroundTasks()
     }
 
@@ -139,6 +144,9 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// registry instead resumes each job's persisted due date
     /// (`BackgroundActivitySchedulePolicy`).
     func scheduleMaintenanceTasks() async {
+        // Once a launch: how long ago each hygiene job last succeeded, by each path, so a
+        // device whose daily tasks never run shows in its log as well as in diagnostics.
+        Log.info(storeHygieneRecord.launchSummary(), category: .coreData)
         await taskRegistry.scheduleIfNotPending([
             Self.analyzeTaskIdentifier,
             Self.cleanupTaskIdentifier

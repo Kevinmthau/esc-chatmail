@@ -131,13 +131,47 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         withExtendedLifetime(service) {}
     }
 
+    /// Each job the daily tasks run to the end is recorded by the daily path, and none by
+    /// the 6-hour one (architecture review 2026-11, coredata-stack#5).
+    ///
+    /// Revert-check: each `storeHygieneRecord.recordSuccess(_:by: .dailyTask)` call in
+    /// `DatabaseMaintenanceService.performAnalyze` and `performCleanupWhileStoreIsIdle`, one
+    /// at a time.
+    func testHandlers_loadedStore_recordEachJobsSuccessByTheDailyPath() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let registry = CapturingTaskRegistry()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
+        let service = makeService(
+            registry: registry,
+            stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            readiness: { true },
+            sweep: SweepRecorder(),
+            storeHygieneRecord: record
+        )
+
+        let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertTrue(analyzed)
+        XCTAssertTrue(cleaned)
+        for job in StoreHygieneRecord.Job.allCases {
+            XCTAssertNotNil(record.lastSuccess(of: job, by: .dailyTask), "\(job)")
+            XCTAssertNil(record.lastSuccess(of: job, by: .storeMaintenance), "\(job)")
+        }
+        withExtendedLifetime(service) {}
+    }
+
     // MARK: - Helpers
 
     private func makeService(
         registry: CapturingTaskRegistry? = nil,
         stack: CoreDataStack,
         readiness: @escaping @Sendable () async -> Bool,
-        sweep: SweepRecorder
+        sweep: SweepRecorder,
+        storeHygieneRecord: StoreHygieneRecord = .shared
     ) -> DatabaseMaintenanceService {
         let messagesDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("DatabaseMaintenanceStoreGateTests-\(UUID().uuidString)", isDirectory: true)
@@ -167,7 +201,8 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
                     identityAliasProvider: { _ in ["me@example.com"] },
                     announceCleanupFinished: {}
                 )
-            }
+            },
+            storeHygieneRecord: storeHygieneRecord
         )
     }
 
