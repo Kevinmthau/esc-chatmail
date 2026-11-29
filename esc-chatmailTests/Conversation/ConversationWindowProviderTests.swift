@@ -316,6 +316,30 @@ final class ConversationWindowProviderTests: XCTestCase {
         XCTAssertFalse(full.isComplete)
     }
 
+    /// More unsaved visible rows than the limit, and no stored match: the window is cut to
+    /// the limit, so it is not complete.
+    // Revert-check: counting `pendingVisibleConversations` (already cut to `limit`) in
+    // place of `allPendingVisibleConversations` in `fetchFilteredWindow`'s completeness.
+    func testFilteredWindow_moreUnsavedMatchesThanTheLimit_isNotComplete() throws {
+        _ = makeConversation(name: "Stored", snippet: "other", date: 50)
+        try saveViewContext()
+        for index in 0..<3 {
+            _ = makeConversation(name: "Unsaved \(index)", snippet: "match", date: TimeInterval(100 + index))
+        }
+        viewContext.processPendingChanges()
+
+        let window = try makeProvider().fetchWindowReportingCompleteness(
+            in: viewContext,
+            limit: 2,
+            searchText: "match",
+            filter: .all,
+            matchesVisibility: { $0.snippet == "match" }
+        )
+
+        XCTAssertEqual(window.rows.count, 2)
+        XCTAssertFalse(window.isComplete)
+    }
+
     // MARK: - Helpers
 
     /// Small window: `limit * contactFilterCandidateMultiplier` yields a
