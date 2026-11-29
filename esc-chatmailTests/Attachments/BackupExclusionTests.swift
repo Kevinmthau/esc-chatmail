@@ -65,7 +65,7 @@ final class BackupExclusionTests: XCTestCase {
     // What runs here is the iOS answer.
     func testNothingIsMarkedOutsideTheAppSandboxOnTheMac() throws {
         #if os(iOS)
-        XCTAssertTrue(BackupExclusion.marksFiles(environment: [:]), "Every iOS app is sandboxed")
+        XCTAssertTrue(BackupExclusion.marksFiles(evidence: .environmentOnly([:])), "Every iOS app is sandboxed")
         #endif
 
         let code = try repositorySource("esc-chatmail/Services/Utilities/BackupExclusion.swift")
@@ -90,7 +90,7 @@ final class BackupExclusionTests: XCTestCase {
             Array(code[(question + 3)...(question + 5)]),
             [
                 "#if os(macOS)",
-                "return SandboxTripwirePolicy.destructiveCleanupVerdict(environment: environment) == .permitted",
+                "return SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: evidence) == .permitted",
                 "#else"
             ]
         )
