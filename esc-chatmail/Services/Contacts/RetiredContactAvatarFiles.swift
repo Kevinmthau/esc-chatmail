@@ -7,8 +7,10 @@ import Foundation
 /// files are dead weight that a long-lived sign-in would never shed: a sign-out removes
 /// the folder (`AuthSession.clearMailDerivedCaches`), and nothing else would.
 ///
-/// It removes the folder through the sign-out's own path (`AvatarStorage.deleteAllAvatars`)
-/// behind the Mac tripwire: outside the App Sandbox, `Documents/Avatars` is the user's
+/// It removes the folder through the sign-out's own removal (`AvatarStorage`'s
+/// `removeAvatarsDirectory`, which does not make the folder again) behind the Mac tripwire,
+/// and records that it is done only once the folder is gone, so a removal that failed is
+/// tried again at the next launch: outside the App Sandbox, `Documents/Avatars` is the user's
 /// own folder. The `Person.avatarURL` values stay: a write over every Person row would be
 /// a store-wide save for nothing, since nothing reads the field. Removing the attribute
 /// belongs in a later model version.
@@ -19,9 +21,11 @@ enum RetiredContactAvatarFiles {
 
     /// Removes the folder unless an earlier launch did. Run off the main actor, waited for
     /// by nothing.
+    ///
+    /// - Parameter removeAvatarFiles: Removes the folder and answers whether it is gone.
     static func removeIfNeeded(
         defaults: UserDefaults = .standard,
-        removeAvatarFiles: () async -> Void = RetiredContactAvatarFiles.removeStoredAvatarFiles
+        removeAvatarFiles: () async -> Bool = RetiredContactAvatarFiles.removeStoredAvatarFiles
     ) async {
         #if os(macOS)
         // Outside the App Sandbox `Documents/Avatars` is the user's own (docs/mac-app-plan.md, PR C).
@@ -30,12 +34,15 @@ enum RetiredContactAvatarFiles {
         }
         #endif
         guard !defaults.bool(forKey: removedKey) else { return }
-        await removeAvatarFiles()
+        guard await removeAvatarFiles() else {
+            Log.warning("Could not remove the retired contact avatar files; trying again at the next launch", category: .general)
+            return
+        }
         defaults.set(true, forKey: removedKey)
     }
 
-    /// The sign-out's removal of `Documents/Avatars`.
-    static func removeStoredAvatarFiles() async {
-        await AvatarStorage.shared.deleteAllAvatars()
+    /// Removes `Documents/Avatars` and answers whether it is gone.
+    static func removeStoredAvatarFiles() async -> Bool {
+        await AvatarStorage.shared.removeAvatarsDirectory()
     }
 }

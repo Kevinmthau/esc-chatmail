@@ -492,7 +492,9 @@ extension DataCleanupService {
 
     /// Picks the row that keeps the richest identity. The objectID tiebreak
     /// keeps the choice deterministic, so a rerun converges instead of
-    /// ping-ponging the surviving row.
+    /// ping-ponging the surviving row. `avatarURL` has no part in it: nothing
+    /// reads the field since a photo became the live Contacts match
+    /// (architecture review 2026-11, contacts-person#4).
     private static func survivingPerson(among rows: [Person], email: String) -> Person? {
         rows.reduce(nil) { best, candidate in
             guard let best else { return candidate }
@@ -501,9 +503,6 @@ extension DataCleanupService {
             }
             if EmailNormalizer.isBetterDisplayName(best.displayName, than: candidate.displayName, forEmail: email) {
                 return best
-            }
-            if (candidate.avatarURL != nil) != (best.avatarURL != nil) {
-                return candidate.avatarURL != nil ? candidate : best
             }
             let candidateKey = candidate.objectID.uriRepresentation().absoluteString
             let bestKey = best.objectID.uriRepresentation().absoluteString
@@ -515,9 +514,6 @@ extension DataCleanupService {
     private static func adoptMissingIdentityFields(from loser: Person, to survivor: Person, email: String) {
         if EmailNormalizer.isBetterDisplayName(loser.displayName, than: survivor.displayName, forEmail: email) {
             survivor.displayName = loser.displayName
-        }
-        if survivor.avatarURL == nil, let avatarURL = loser.avatarURL {
-            survivor.avatarURL = avatarURL
         }
     }
 

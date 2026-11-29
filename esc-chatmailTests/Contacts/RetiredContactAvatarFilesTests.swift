@@ -29,26 +29,54 @@ final class RetiredContactAvatarFilesTests: XCTestCase {
     func testRemoveIfNeeded_removesOnce() async {
         let removals = RemovalCounter()
 
-        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) { await removals.increment() }
-        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) { await removals.increment() }
+        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
+            await removals.increment()
+            return true
+        }
+        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
+            await removals.increment()
+            return true
+        }
 
         let count = await removals.count
         XCTAssertEqual(count, 1)
         XCTAssertTrue(defaults.bool(forKey: RetiredContactAvatarFiles.removedKey))
     }
 
-    /// Through the sign-out's own removal, the files are gone.
-    func testRemoveIfNeeded_throughTheSignOutsRemoval_removesTheFiles() async {
+    /// Through the removal the app runs, the folder and its files are gone, and it is
+    /// recorded as done.
+    func testRemoveIfNeeded_throughItsRemoval_removesTheFolder() async {
         let storage = AvatarStorage(avatarsDirectory: avatarsDirectory)
         let saved = await storage.saveAvatar(for: "friend@example.com", imageData: Data([0x01]))
         XCTAssertNotNil(saved, "Precondition: an avatar file from an earlier build")
 
         await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
-            await storage.deleteAllAvatars()
+            await storage.removeAvatarsDirectory()
         }
 
-        let stillStored = await storage.avatarExists(for: "friend@example.com")
-        XCTAssertFalse(stillStored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: avatarsDirectory.path))
+        XCTAssertTrue(defaults.bool(forKey: RetiredContactAvatarFiles.removedKey))
+    }
+
+    /// A removal that failed is not recorded as done, so the next launch tries again.
+    // Revert-check: `guard await removeAvatarFiles() else { … return }` in `removeIfNeeded`
+    // (the flag is set after the failure and no launch tries again).
+    func testRemoveIfNeeded_aFailedRemoval_isTriedAgainAtTheNextLaunch() async {
+        let removals = RemovalCounter()
+
+        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
+            await removals.increment()
+            return false
+        }
+        XCTAssertFalse(defaults.bool(forKey: RetiredContactAvatarFiles.removedKey))
+        await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
+            await removals.increment()
+            return true
+        }
+
+        let count = await removals.count
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(defaults.bool(forKey: RetiredContactAvatarFiles.removedKey))
     }
 
     /// The launch asks for it from the process services, after their unit-test guard, so

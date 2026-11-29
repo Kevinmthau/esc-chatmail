@@ -265,7 +265,6 @@ final class Dependencies: ObservableObject {
     ) -> ChatDependencies {
         let attachmentDownloader = self.attachmentDownloader
         let contactsResolver = self.contactsResolver
-        let personCache = self.personCache
         let htmlContentHandler = self.htmlContentHandler
         let htmlContentRecoveryService = self.htmlContentRecoveryService
         let makeMessageBubbleLoader = {
@@ -299,15 +298,7 @@ final class Dependencies: ObservableObject {
             contacts: ChatContactDependencies(
                 participantLoader: participantLoader,
                 contactsResolver: contactsResolver,
-                makeChatContactManager: { ChatContactManager() },
-                invalidateContactsCache: {
-                    if let contactsResolver = contactsResolver as? ContactsResolver {
-                        await contactsResolver.invalidateAllCache()
-                    }
-                },
-                clearPersonCache: {
-                    await personCache.clearCache()
-                }
+                makeChatContactManager: { ChatContactManager() }
             ),
             storage: ChatStorageDependencies(
                 viewContext: viewContext,

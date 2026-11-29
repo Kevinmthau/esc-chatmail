@@ -313,9 +313,6 @@ struct ChatMessagesView: View {
                     isInitialWindowLoaded: scrollState.isInitialLoadComplete
                 ) { performBottomAnchor($0, proxy: proxy) }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
-                coordinator.handleContactStoreDidChange(senderGroupingMessages: senderGroupingMessages(for: scrollState.visibleMessages))
-            }
             .onReceive(NotificationCenter.default.publisher(for: .personDisplayInfoDidChange).receive(on: DispatchQueue.main)) { notification in
                 let groupingMessages = senderGroupingMessages(for: scrollState.visibleMessages)
                 guard shouldRefreshForPersonDisplayInfoChange(notification, messages: groupingMessages) else { return }

@@ -313,17 +313,17 @@ final class DuplicatePersonMergeTests: XCTestCase {
     }
 
     /// The survivor keeps identity the loser held: a name-less winner would
-    /// regress display back to a raw address.
+    /// regress display back to a raw address. `avatarURL` is not carried: nothing
+    /// reads it (contacts-person#4).
     func testSurvivorAdoptsIdentityFieldsFromTheLoser() async throws {
-        PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").withAvatarURL(nil).build(in: context)
-        PersonBuilder().withEmail(Self.alice).noDisplayName().withAvatarURL("https://example.com/a.png").build(in: context)
+        PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
         try context.save()
 
         await makeService().mergeDuplicatePersons(in: context)
 
         let merged = try XCTUnwrap(try personRows(forEmail: Self.alice).first)
         XCTAssertEqual(merged.displayName, "Alice Smith")
-        XCTAssertEqual(merged.avatarURL, "https://example.com/a.png", "An avatar only the loser had must carry across")
     }
 
     /// Of a named row and a duplicate holding the address as its name, the
