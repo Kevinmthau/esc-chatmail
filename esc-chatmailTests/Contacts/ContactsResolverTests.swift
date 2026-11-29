@@ -290,8 +290,9 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.enumerationCount, 1)
     }
 
-    /// The walk fetches identifiers and addresses alone: no thumbnail, name or formatter
-    /// keys, which the walks it replaced fetched for every card.
+    /// The walk fetches no photo: identifiers, addresses and what a card's name needs
+    /// (the name search reads it), where the walks it replaced fetched every card's
+    /// thumbnail.
     // Revert-check: `ContactEmailIndex.keysToFetch` (with `CNContactThumbnailImageDataKey`
     // added, the walk fetches every card's thumbnail).
     func testEmailIndex_walkFetchesOnlyIdentifiersAndAddresses() async throws {
@@ -300,7 +301,7 @@ final class ContactsResolverTests: XCTestCase {
 
         _ = await resolver.lookup(email: "first.miss@gmail.com")
 
-        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey]])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
     }
 
     /// A batch of more than ten photos reads the cards the email index names, by
@@ -321,8 +322,47 @@ final class ContactsResolverTests: XCTestCase {
         )
 
         XCTAssertEqual(photos, [shared: Data([0x02])])
-        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey]])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
         XCTAssertEqual(store.identifierReadCount, 1)
+    }
+
+    /// The conversation list's search asks for the cards whose name contains the text,
+    /// and gets their addresses from the email index: by full name or organization,
+    /// ignoring case and diacritics, one walk for every query until Contacts change.
+    // Revert-check: the name match in `ContactEmailIndex.addresses(ofCardsNamedLike:)`
+    // (an empty answer: no card is found by name).
+    func testAddressesOfCards_matchingTheirNameOrOrganization() async throws {
+        let bob = Self.card("Bob", "bob@x.example", familyName: "Smith")
+        let acme = CNMutableContact()
+        acme.organizationName = "Acmé Supplies"
+        acme.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "Sales@Acme.example" as NSString)]
+        let store = CountingContactStore(contacts: [bob, acme.copy() as! CNContact, Self.card("Carol", "carol@x.example")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let bySurname = await resolver.addressesOfCards(matching: "smith")
+        let byOrganization = await resolver.addressesOfCards(matching: "acme")
+        let byNoOne = await resolver.addressesOfCards(matching: "zed")
+
+        XCTAssertEqual(bySurname, ["bob@x.example"])
+        XCTAssertEqual(byOrganization, ["sales@acme.example"])
+        XCTAssertEqual(byNoOne, [])
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// The user's own addresses are never answered: every conversation has the user,
+    /// and no list title shows them, so the user's own card matching the text would match
+    /// every chat.
+    // Revert-check: `.subtracting(excluding…)` in `addressesOfCards(matching:excluding:)`
+    // (the user's own address is answered).
+    func testAddressesOfCards_leaveOutTheUsersOwnAddresses() async throws {
+        let ownCard = Self.card("Kim", "kim@home.example", familyName: "Vale")
+        let partner = Self.card("Sam", "sam@home.example", familyName: "Vale")
+        let store = CountingContactStore(contacts: [ownCard, partner])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let addresses = await resolver.addressesOfCards(matching: "vale", excluding: ["Kim@Home.example"])
+
+        XCTAssertEqual(addresses, ["sam@home.example"])
     }
 
     // MARK: - Fixture
@@ -354,9 +394,10 @@ final class ContactsResolverTests: XCTestCase {
         return contact
     }
 
-    private static func card(_ givenName: String, _ email: String) -> CNContact {
+    private static func card(_ givenName: String, _ email: String, familyName: String = "") -> CNContact {
         let contact = CNMutableContact()
         contact.givenName = givenName
+        contact.familyName = familyName
         contact.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: email as NSString)]
         return contact.copy() as! CNContact
     }

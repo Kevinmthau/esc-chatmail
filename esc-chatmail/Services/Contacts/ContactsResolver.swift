@@ -308,6 +308,36 @@ actor ContactsResolver: ContactsResolving {
         return stamp.uint64Value == contactsGeneration.current
     }
 
+    /// The addresses, normalized, of every card whose name contains `query`, for the
+    /// conversation list's search: a row titled by a contact's name its stored title does
+    /// not carry is found by that name (the stored title is the senders' header names, and
+    /// a lookup writes no card name into it). Answered from the email index, on this actor,
+    /// never on the main thread; empty without access or when the index cannot be read.
+    ///
+    /// - Parameter excluding: Addresses never answered, normalized: the user's own, which
+    ///   every conversation has and no list title shows, so the user's own card matching
+    ///   would match every chat.
+    func addressesOfCards(matching query: String, excluding: Set<String> = []) async -> Set<String> {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty, let generation = beginAccountOperation() else { return [] }
+        defer { finishAccountOperation(generation) }
+        do {
+            try await ensureAuthorization()
+        } catch {
+            logAuthorizationFailure(error, operation: "card name search")
+            return []
+        }
+        guard isCurrentAccountGeneration(generation) else { return [] }
+        do {
+            let addresses = try currentEmailIndex().addresses(ofCardsNamedLike: trimmedQuery)
+                .subtracting(excluding.map(EmailNormalizer.normalize))
+            return isCurrentAccountGeneration(generation) ? addresses : []
+        } catch {
+            Log.error("Contact index read failed for a card name search", category: .general, error: error)
+            return []
+        }
+    }
+
     // MARK: - Cache Management
 
     /// Invalidates cached contact data for a specific email.

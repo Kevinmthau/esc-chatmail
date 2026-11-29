@@ -33,6 +33,41 @@ final class ConversationSearchServiceTests: XCTestCase {
         XCTAssertEqual(clock.sleeps, [5_000_000])
     }
 
+    /// The card lookup of a query the user has typed past is not taken for the new
+    /// query's: the addresses land only while the text they were asked for is the
+    /// debounced one (architecture review 2026-11, contacts-person#4).
+    // Revert-check: `cardAddressTask?.cancel()` and the `debouncedSearchText … == query`
+    // guard in `lookUpCardAddresses`, together (either one alone keeps the late answer
+    // out; without both, the first query's late answer replaces the second's).
+    func testCardAddresses_anAnswerForASupersededQuery_neverLands() async {
+        let firstAnswer = AnswerGate()
+        let service = ConversationSearchService(
+            debounceInterval: 0,
+            clock: FakeSyncClock(),
+            cardAddressLookup: { query in
+                if query == "smi" {
+                    await firstAnswer.wait()
+                    return ["first@x.example"]
+                }
+                return ["second@x.example"]
+            }
+        )
+        var changes = 0
+        service.onCardAddressesChange = { changes += 1 }
+
+        service.searchText = "smi"
+        await waitUntil { service.debouncedSearchText == "smi" }
+        service.searchText = "smith"
+        await waitUntil { service.cardAddresses == ["second@x.example"] }
+        await firstAnswer.open()
+        // The first lookup was cancelled when the text changed; give a late answer a
+        // chance to land before checking that it did not.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(service.cardAddresses, ["second@x.example"])
+        XCTAssertEqual(changes, 1)
+    }
+
     // Revert-check: the `searchText.isEmpty` fast path in
     // ConversationSearchService.debounceSearch — routing the empty query
     // through the debounce task would leave `debouncedSearchText` at "abc"
@@ -123,5 +158,22 @@ final class ConversationSearchServiceTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+}
+
+/// Holds the first card lookup until the test lets it answer.
+private actor AnswerGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
     }
 }

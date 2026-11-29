@@ -31,6 +31,7 @@ struct ConversationWindowProvider {
         in context: NSManagedObjectContext,
         limit: Int,
         searchText: String,
+        searchCardAddresses: Set<String> = [],
         filter: ConversationFilter,
         canMatchCurrentFilter: Bool = true,
         matchesVisibility: (Conversation) -> Bool
@@ -39,6 +40,7 @@ struct ConversationWindowProvider {
             in: context,
             limit: limit,
             searchText: searchText,
+            searchCardAddresses: searchCardAddresses,
             filter: filter,
             canMatchCurrentFilter: canMatchCurrentFilter,
             matchesVisibility: matchesVisibility
@@ -52,10 +54,15 @@ struct ConversationWindowProvider {
     /// conversation-list-ui#6). The two empty answers that stay are deliberate: nothing
     /// asked for (not complete, as before: `0 < 0` never latched), and a filter that can
     /// match nothing (complete).
+    ///
+    /// - Parameter searchCardAddresses: Under a search, the addresses of the Contacts
+    ///   cards whose name contains the text (`ConversationSearchService.cardAddresses`): a
+    ///   conversation with one of them matches as one whose title contains the text does.
     func fetchWindowReportingCompleteness(
         in context: NSManagedObjectContext,
         limit: Int,
         searchText: String,
+        searchCardAddresses: Set<String> = [],
         filter: ConversationFilter,
         canMatchCurrentFilter: Bool = true,
         matchesVisibility: (Conversation) -> Bool
@@ -74,7 +81,11 @@ struct ConversationWindowProvider {
             NSSortDescriptor(keyPath: \Conversation.lastMessageDate, ascending: false),
             NSSortDescriptor(keyPath: \Conversation.id, ascending: true)
         ]
-        request.predicate = predicate(searchText: searchText, filter: filter)
+        request.predicate = predicate(
+            searchText: searchText,
+            conversationsOfCards: try conversationIDs(withParticipantAddresses: searchCardAddresses, in: context),
+            filter: filter
+        )
         request.fetchBatchSize = min(pageSize, max(limit, 1))
         request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
         request.includesPendingChanges = true
@@ -195,7 +206,31 @@ struct ConversationWindowProvider {
         ConversationListItem.SortKey(conversation: lhs) < ConversationListItem.SortKey(conversation: rhs)
     }
 
-    private func predicate(searchText: String, filter: ConversationFilter) -> NSPredicate {
+    /// The conversations, stored, with a participant whose address is one of `addresses`:
+    /// one read of the participant rows by their person's email index, so the window's
+    /// own query matches them by key (`self IN`). As an `ANY participants.person.email IN`
+    /// term in that query, Core Data joined every unarchived conversation to all its
+    /// participant rows on every search (measured on the scale store, 2026-11-28).
+    /// Unsaved conversations are matched in memory (`ConversationFilterService`).
+    private func conversationIDs(
+        withParticipantAddresses addresses: Set<String>,
+        in context: NSManagedObjectContext
+    ) throws -> [NSManagedObjectID] {
+        guard !addresses.isEmpty else { return [] }
+        let request = NSFetchRequest<NSDictionary>(entityName: "ConversationParticipant")
+        request.resultType = .dictionaryResultType
+        request.predicate = NSPredicate(format: "person.email IN %@", Array(addresses))
+        request.propertiesToFetch = ["conversation"]
+        request.returnsDistinctResults = true
+        request.includesPendingChanges = false
+        return try context.fetch(request).compactMap { $0["conversation"] as? NSManagedObjectID }
+    }
+
+    private func predicate(
+        searchText: String,
+        conversationsOfCards: [NSManagedObjectID] = [],
+        filter: ConversationFilter
+    ) -> NSPredicate {
         var predicates = [NSPredicate(format: "archivedAt == nil")]
 
         if let filterPredicate = filter.storePredicate {
@@ -203,12 +238,25 @@ struct ConversationWindowProvider {
         }
 
         let trimmedSearchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSearchText.isEmpty {
+        if !trimmedSearchText.isEmpty, conversationsOfCards.isEmpty {
             predicates.append(
                 NSPredicate(
                     format: "(displayName CONTAINS[cd] %@) OR (snippet CONTAINS[cd] %@)",
                     trimmedSearchText,
                     trimmedSearchText
+                )
+            )
+        } else if !trimmedSearchText.isEmpty {
+            // A conversation with someone whose Contacts card's name contains the text
+            // matches too: its stored title is the senders' header names, which may be an
+            // address the row shows as the card's name (architecture review 2026-11,
+            // contacts-person#4).
+            predicates.append(
+                NSPredicate(
+                    format: "(displayName CONTAINS[cd] %@) OR (snippet CONTAINS[cd] %@) OR (self IN %@)",
+                    trimmedSearchText,
+                    trimmedSearchText,
+                    conversationsOfCards
                 )
             )
         }
