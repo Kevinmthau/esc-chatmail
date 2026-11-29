@@ -84,7 +84,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
 
     /// Retires the current account generation and empties every cache.
     /// Only an account transition may advance the generation: `clearCache(level:)`
-    /// is also driven by ordinary memory pressure, and bumping the epoch there
+    /// is also driven by ordinary memory pressure and the background trim, and bumping the epoch there
     /// would make every in-flight load evict and discard the image it just decoded.
     func clearForAccountTransition() async {
         accountGeneration &+= 1
