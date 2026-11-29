@@ -6,8 +6,11 @@ import UIKit
 
 /// Owns the app's single deliberate Contacts permission request and reacts to
 /// authorization changes from any source (this prompt, the contacts filter
-/// toggle, the Settings app), and is the one place the display reacts to a
-/// change in Contacts itself.
+/// toggle, the Settings app), and reacts to a change in Contacts itself for
+/// every screen. The open chat and the Participants sheet still also clear the
+/// resolver and `PersonCache` on each `CNContactStoreDidChange` themselves,
+/// undebounced, until they listen to `.personDisplayInfoDidChange` instead
+/// (contacts-person#4's branch moves them).
 ///
 /// Resolution lookups never present the permission dialog themselves
 /// (`ContactsResolver.ensureAuthorization` fails fast on `.notDetermined`), so
@@ -27,6 +30,14 @@ import UIKit
 /// every rollup rebuild, which brought the old name back (architecture review
 /// 2026-11, contacts-person#5). Becoming active is not a store change: clearing
 /// every cache on every foreground would send every row back to Contacts.
+///
+/// The settle has no maximum wait: posts that keep coming (an import, an iCloud
+/// sync) keep deferring the clear to their end, and nothing is lost, since the
+/// clear after the last one covers every change before it. The coordinator is
+/// made when the list first appears (`requestAccessOnFirstAuthenticatedLaunchIfNeeded`),
+/// so a process a background task launched reacts to no change until then; the
+/// rollup tracker's own observer, which is also `AliasManager`'s validity bump,
+/// is the one that runs there.
 ///
 /// This adopts nothing: the linked addresses and the self set are adopted only
 /// in the sync run's cleanup (`ContactLinkedAddressStore.refreshIfNeeded`), which
