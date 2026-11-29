@@ -153,4 +153,71 @@ final class RedactedErrorChainTests: XCTestCase {
 /// An error whose bridged user info names itself as its underlying error.
 private final class SelfCausedError: Error, CustomNSError {
     var errorUserInfo: [String: Any] { [NSUnderlyingErrorKey: self] }
+
+    /// A token refresh AppAuth refused for its ID token's time (-15) is what a clock set off by
+    /// hand looks like; it was logged as the wrapper's ordinal with AppAuth's code gone. A send's
+    /// two wrappers keep what they wrap too.
+    ///
+    /// Revert-check: dropping the `TokenManagerError` case from `RedactedErrorChain.describeLink`
+    /// prints `esc_chatmail.TokenManagerError#6` and fails this test; dropping the
+    /// `GmailMessageSendError` case fails it as well.
+    func testRedact_tokenAndSendWrappers_printTheirCaseAndWhatTheyWrap() {
+        let appAuth = NSError(domain: "org.openid.appauth.general", code: -15, userInfo: [
+            NSLocalizedDescriptionKey: "Issued at time is more than 600 seconds before or after the current time"
+        ])
+        XCTAssertEqual(
+            Log.redact(error: TokenManagerError.refreshedIDTokenRefused(appAuth)),
+            "TokenManagerError.refreshedIDTokenRefused <- org.openid.appauth.general#-15"
+        )
+        XCTAssertEqual(
+            Log.redact(error: TokenManagerError.refreshFailed(URLError(.notConnectedToInternet))),
+            "TokenManagerError.refreshFailed <- NSURLErrorDomain#-1009"
+        )
+        XCTAssertEqual(Log.redact(error: TokenManagerError.invalidCredentials), "TokenManagerError.invalidCredentials")
+        XCTAssertEqual(
+            Log.redact(error: GmailMessageSendError.ambiguousDelivery(APIError.timeout)),
+            "GmailMessageSendError.ambiguousDelivery <- APIError.timeout"
+        )
+        XCTAssertEqual(
+            Log.redact(error: GmailMessageSendError.transmissionNotStarted(CancellationError())),
+            "GmailMessageSendError.transmissionNotStarted <- Swift.CancellationError#1"
+        )
+    }
+
+    /// An app enum the chain does not list prints as its bridged ordinal, and what it wraps is
+    /// not printed: CLAUDE.md says so, and this keeps that sentence true.
+    ///
+    /// HONEST SCOPE: pins today's behaviour of an unlisted wrapper; it guards nothing a revert
+    /// could remove, and fails if `AccountPersisterError` is given a case in the chain.
+    func testRedact_anUnlistedAppEnum_printsItsOrdinalAndNothingUnderIt() {
+        let redacted = Log.redact(error: AccountPersisterError.fetchFailed(URLError(.timedOut)))
+
+        XCTAssertTrue(redacted.hasPrefix("esc_chatmail.AccountPersisterError#"), redacted)
+        XCTAssertFalse(redacted.contains("<-"), redacted)
+    }
+
+    /// The wiring of the logs this change added, which no test reaches at run time: a save that
+    /// fails through `saveAsync` logs what it names, and the attachment and history paths log
+    /// the status of a 4xx where they throw it.
+    ///
+    /// HONEST SCOPE: from source. Revert-check: deleting `Self.logSaveFailure(error)` from
+    /// `CoreDataStack.saveAsync`, or either path's `logClientErrorStatus` or
+    /// `classifyAndLog403` call, fails this test.
+    func testErrorLogWiring_isInPlace() throws {
+        let save = try repositorySource("esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift")
+        XCTAssertTrue(save.contains("""
+                    Self.logSaveFailure(error)
+                    continuation.resume(throwing: CoreDataError.saveFailed(error))
+        """))
+        for path in [
+            "esc-chatmail/Services/API/GmailAPIClient.swift",
+            "esc-chatmail/Services/API/GmailAPIClient+Attachments.swift",
+            "esc-chatmail/Services/API/GmailAPIClient+History.swift"
+        ] {
+            let source = try repositorySource(path)
+            XCTAssertTrue(source.contains("throw self.classifyAndLog403(from: data)"), path)
+            XCTAssertTrue(source.contains("self.logClientErrorStatus(statusCode)"), path)
+            XCTAssertFalse(source.contains("throw self.classify403(from: data)"), path)
+        }
+    }
 }

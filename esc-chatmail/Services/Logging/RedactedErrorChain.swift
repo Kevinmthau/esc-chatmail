@@ -8,13 +8,15 @@ import Foundation
 /// logged as `esc_chatmail.CoreDataError#2`, the wrapper and its case tag, with the Core Data and
 /// SQLite cause it wrapped gone. Now each link of the chain is printed, joined by ` <- `:
 /// - the app's own wrappers (`APIError`, `CoreDataError`, `PersistentStoreLoadError`,
-///   `AuthError`) as `Type.case`, through switches with no `default`, so a new case is a compile
-///   error and not an unredacted one. Only numeric payloads are kept (`serverError(503)`,
+///   `AuthError`, `TokenManagerError`, `GmailMessageSendError`) as `Type.case`, through switches
+///   with no `default`, so a new case is a compile error and not an unredacted one. Only numeric payloads are kept (`serverError(503)`,
 ///   `rateLimited(retryAfter: 30.0)`); string payloads, which can hold Gmail's message or a
 ///   body's prefix, never are;
 /// - any other error as its bridged `domain#code`, with ` sqlite=N` where Core Data put SQLite's
 ///   code in its user info, and its detailed errors collapsed to a count and their distinct
-///   `domain#code`.
+///   `domain#code`. An app enum not listed above bridges as `esc_chatmail.Type#ordinal` (the
+///   case's position) with nothing under it, whatever error it wraps: listing one here is how its
+///   cause gets into the log.
 ///
 /// It reads nothing of an error but domains, codes, the SQLite number and the errors themselves:
 /// never a localized description, a user-info string or a value (a validation error's object is a
@@ -58,6 +60,10 @@ enum RedactedErrorChain {
         case let error as PersistentStoreLoadError:
             return describe(error)
         case let error as AuthError:
+            return describe(error)
+        case let error as TokenManagerError:
+            return describe(error)
+        case let error as GmailMessageSendError:
             return describe(error)
         default:
             return describe(nsError: error as NSError)
@@ -116,6 +122,31 @@ enum RedactedErrorChain {
             return ("AuthError.cleanupPrerequisitePersistenceFailed", underlying)
         case .missingRequiredScopes: return ("AuthError.missingRequiredScopes", nil)
         case .tokenPersistenceFailed(let underlying): return ("AuthError.tokenPersistenceFailed", underlying)
+        }
+    }
+
+    /// `refreshedIDTokenRefused` carries AppAuth's error (-15 in its general domain where the ID
+    /// token's issue time was too far from the device's clock), which is what a clock set off by
+    /// hand looks like in a log (gap-wall-clock-time#2).
+    private static func describe(_ error: TokenManagerError) -> (text: String, next: Error?) {
+        switch error {
+        case .noValidToken: return ("TokenManagerError.noValidToken", nil)
+        case .refreshFailed(let underlying): return ("TokenManagerError.refreshFailed", underlying)
+        case .networkUnavailable: return ("TokenManagerError.networkUnavailable", nil)
+        case .rateLimitExceeded: return ("TokenManagerError.rateLimitExceeded", nil)
+        case .invalidCredentials: return ("TokenManagerError.invalidCredentials", nil)
+        case .tokenExpired: return ("TokenManagerError.tokenExpired", nil)
+        case .refreshedIDTokenRefused(let underlying):
+            return ("TokenManagerError.refreshedIDTokenRefused", underlying)
+        }
+    }
+
+    private static func describe(_ error: GmailMessageSendError) -> (text: String, next: Error?) {
+        switch error {
+        case .transmissionNotStarted(let underlying):
+            return ("GmailMessageSendError.transmissionNotStarted", underlying)
+        case .ambiguousDelivery(let underlying):
+            return ("GmailMessageSendError.ambiguousDelivery", underlying)
         }
     }
 
