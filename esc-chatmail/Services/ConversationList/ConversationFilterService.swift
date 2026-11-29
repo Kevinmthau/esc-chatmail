@@ -164,6 +164,12 @@ final class ConversationFilterService: ObservableObject {
         }
     }
 
+    /// Marks the set stale and reads it again only for a filter that reads it
+    /// (`requiresContactCache`); the switch to such a filter reads it then. Until
+    /// 2026-11-28 every change in Contacts walked the whole address book again and
+    /// re-filtered the list, under All too (architecture review 2026-11,
+    /// contacts-person#5). A load in flight is still read again when it ends, so
+    /// its answer, read before the change, is never taken as current.
     private func handleContactStoreDidChange() {
         hasLoadedContactsCache = false
 
@@ -172,6 +178,7 @@ final class ConversationFilterService: ObservableObject {
             return
         }
 
+        guard currentFilter.requiresContactCache else { return }
         loadContactsCache()
     }
 
@@ -181,7 +188,11 @@ final class ConversationFilterService: ObservableObject {
 
         if pendingContactsCacheInvalidation {
             pendingContactsCacheInvalidation = false
-            loadContactsCache()
+            // Stale either way, so it is not kept; it is read again now only for a
+            // filter that reads it.
+            if currentFilter.requiresContactCache {
+                loadContactsCache()
+            }
             return
         }
 
