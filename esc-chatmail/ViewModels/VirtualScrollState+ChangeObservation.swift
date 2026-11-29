@@ -720,13 +720,21 @@ extension VirtualScrollState {
 /// gave the rows they already had. A merged refresh carries no changed keys, so the compare
 /// is of the Person's current values with the row's, never of `changedValues()`.
 ///
-/// By objectID, not by address, so a row with no sender Person (a message stored with no
-/// From participant), or with another Person of the same address, is not re-mapped by a
-/// change to a Person it does not read. A deleted sender Person re-maps its rows: a duplicate
-/// merge (`DataCleanupService.mergeDuplicatePersons`) points the loser's participants at the
-/// survivor and deletes the loser in one save, and the re-mapped row reads the survivor. A
-/// participant pointed at another Person while the old one stays is not seen; nothing in the
-/// app does that.
+/// Two keys. By objectID: the row's own sender Person changed what the row shows, or was
+/// deleted. And by address: another Person of the row's sender address now gives the row
+/// other values than it shows, worked out the same way. The second is for a duplicate merge
+/// (`DataCleanupService.mergeDuplicatePersons`), which points the loser's participants at the
+/// survivor and deletes the loser in one save: where the view context had the survivor loaded
+/// and not the loser, which is usual (a window's rows hold objectIDs, not objects), the change
+/// names only the survivor, refreshed, and no deletion. Where the loser was loaded, its
+/// deletion is reported and re-maps its rows by the first key. Either way the re-mapped row
+/// reads the survivor. The second key still asks that the shown values differ, so a refresh
+/// that changes nothing re-maps nothing, and a duplicate the merge has not reached re-maps
+/// only where its values are not the row's (the row then reads its own Person again and shows
+/// what it showed). A row with no sender Person (a message stored with no From participant)
+/// takes neither: it reads no Person, and a merge points no participant of it anywhere. A
+/// participant pointed at a Person of another address while the old one stays is not seen;
+/// nothing in the app does that.
 ///
 /// The values are read through KVC: the non-optional Swift accessor traps on a Person whose
 /// row is gone, as `ConversationListViewModel`'s change observation notes.
@@ -737,29 +745,48 @@ private struct TranscriptPersonChanges {
     }
 
     private let valuesByObjectID: [NSManagedObjectID: Values]
+    private let valuesByAddress: [String: [Values]]
     private let deletedObjectIDs: Set<NSManagedObjectID>
 
     init(changed: Set<NSManagedObject>, deleted: Set<NSManagedObject>) {
         var valuesByObjectID: [NSManagedObjectID: Values] = [:]
+        var valuesByAddress: [String: [Values]] = [:]
         for object in changed {
             guard let person = object as? Person else { continue }
-            valuesByObjectID[person.objectID] = Values(
+            let values = Values(
                 email: person.value(forKey: "email") as? String,
                 displayName: person.value(forKey: "displayName") as? String
             )
+            valuesByObjectID[person.objectID] = values
+            if let email = values.email {
+                let address = EmailNormalizer.normalize(email)
+                if !address.isEmpty {
+                    valuesByAddress[address, default: []].append(values)
+                }
+            }
         }
         self.valuesByObjectID = valuesByObjectID
+        self.valuesByAddress = valuesByAddress
         deletedObjectIDs = Set(deleted.compactMap { ($0 as? Person)?.objectID })
     }
 
     var isEmpty: Bool { valuesByObjectID.isEmpty && deletedObjectIDs.isEmpty }
 
-    /// Whether the row's sender Person was deleted, or now gives another address or name than
-    /// the row shows.
+    /// Whether the row's sender Person was deleted, or it or another Person of the row's
+    /// sender address now gives another address or name than the row shows.
     func changeWhatIsShown(by row: ChatMessageRowModel) -> Bool {
         guard let personID = row.senderPersonObjectID else { return false }
         if deletedObjectIDs.contains(personID) { return true }
-        guard let values = valuesByObjectID[personID] else { return false }
+        if let values = valuesByObjectID[personID], shows(values, otherThan: row) {
+            return true
+        }
+        guard let sender = row.effectiveSenderEmail else { return false }
+        return valuesByAddress[EmailNormalizer.normalize(sender)]?.contains {
+            shows($0, otherThan: row)
+        } ?? false
+    }
+
+    private func shows(_ values: Values, otherThan row: ChatMessageRowModel) -> Bool {
         let shown = ChatMessageRowModelMapper.shownSender(
             headerSenderEmail: row.senderEmail,
             personEmail: values.email,

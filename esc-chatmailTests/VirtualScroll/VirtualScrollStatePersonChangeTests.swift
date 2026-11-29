@@ -98,8 +98,9 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
     /// Rows of messages stored with no From participant read no Person, so a Person of
     /// their header's address that changes, even its name, re-maps none of them.
     ///
-    /// Revert-check: `TranscriptPersonChanges.changeWhatIsShown(by:)` answering true for a
-    /// row with no `senderPersonObjectID` records `[3]`.
+    /// Revert-check: letting a row with no `senderPersonObjectID` through to the address key
+    /// in `TranscriptPersonChanges.changeWhatIsShown(by:)` (the `guard` made an `if let`)
+    /// records `[3]`.
     func testRowsWithNoSenderPerson_aPersonOfTheirAddressRenamed_remapsNoRow() async throws {
         let (state, _, _) = try await makeLoadedState(
             senderDisplayName: "Info",
@@ -124,13 +125,12 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
         XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), [nil, nil, nil])
     }
 
-    /// Another Person of the sender's address (a duplicate the merge has not reached yet) is
-    /// not the one the rows read: renaming it re-maps none of them.
+    /// Another Person of the sender's address (a duplicate the merge has not reached yet)
+    /// refreshed with the values the rows show re-maps none of them.
     ///
-    /// Revert-check: matching a changed Person to rows by address in
-    /// `TranscriptPersonChanges.changeWhatIsShown(by:)` (any Person of the row's sender
-    /// address, not `senderPersonObjectID`) records `[3]`.
-    func testDuplicatePersonOfTheSendersAddress_renamed_remapsNoRow() async throws {
+    /// Revert-check: the address key in `TranscriptPersonChanges.changeWhatIsShown(by:)`
+    /// without its compare (any changed Person of the row's sender address) records `[3]`.
+    func testDuplicatePersonOfTheSendersAddress_refreshedShowingTheSame_remapsNoRow() async throws {
         let (state, sender, _) = try await makeLoadedState(senderDisplayName: "Info")
         defer { state.cleanup() }
         let duplicate = PersonBuilder()
@@ -140,11 +140,7 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
         try viewContext.save()
         viewContext.resetRecordedFetches()
 
-        let duplicateID = duplicate.objectID
-        try await mergeBackgroundSave { context in
-            let person = try XCTUnwrap(try context.existingObject(with: duplicateID) as? Person)
-            person.displayName = "Info Desk"
-        }
+        try await mergeUnchangedRefresh(of: duplicate.objectID)
 
         XCTAssertEqual(viewContext.messageFetches, [])
         XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Info", "Info", "Info"])
@@ -204,40 +200,40 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
     }
 
     /// A duplicate merge (`DataCleanupService.mergeDuplicatePersons`) points the loser's
-    /// participants at the survivor and deletes the loser, in one save. The rows read the
-    /// loser, which only that deletion names (the re-point also reports the survivor, a Person
-    /// the rows do not read yet): the rows are mapped again and show the survivor's name.
+    /// participants at the survivor and deletes the loser, in one save. With the survivor
+    /// loaded in the view context and the loser not, which is usual (the window's rows hold
+    /// objectIDs, not objects), the change names only the survivor, refreshed, and no
+    /// deletion: the rows are found by their sender address, and show the survivor's name.
+    ///
+    /// Revert-check: dropping the address key (`valuesByAddress`) from
+    /// `TranscriptPersonChanges.changeWhatIsShown(by:)` keeps the loser's name.
+    func testDuplicatePersonMerge_loserNotLoaded_rowsShowTheSurvivorsName() async throws {
+        let (state, ids) = try await makeMergeFixture()
+        defer { state.cleanup() }
+        let survivor = try XCTUnwrap(try viewContext.existingObject(with: ids.survivor) as? Person)
+        XCTAssertNil(viewContext.registeredObject(for: ids.loser), "Precondition: the loser is not loaded")
+
+        try await mergeDuplicateMerge(ids)
+
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["New Name", "New Name", "New Name"])
+        withExtendedLifetime(survivor) {}
+    }
+
+    /// The same merge with the loser loaded and the survivor not: the change names the loser,
+    /// deleted, and the rows that read it are mapped again and show the survivor's name.
     ///
     /// Revert-check: dropping the `deletedObjectIDs` branch from
     /// `TranscriptPersonChanges.changeWhatIsShown(by:)` keeps the loser's name.
-    func testDuplicatePersonMerge_rowsShowTheSurvivorsName() async throws {
-        let (state, loser, messages) = try await makeLoadedState(senderDisplayName: "Old Name")
+    func testDuplicatePersonMerge_survivorNotLoaded_rowsShowTheSurvivorsName() async throws {
+        let (state, ids) = try await makeMergeFixture()
         defer { state.cleanup() }
-        let survivor = PersonBuilder()
-            .withEmail(loser.email)
-            .withDisplayName("New Name")
-            .build(in: viewContext)
-        try viewContext.save()
-        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Old Name", "Old Name", "Old Name"])
+        let loser = try XCTUnwrap(try viewContext.existingObject(with: ids.loser) as? Person)
+        XCTAssertNil(viewContext.registeredObject(for: ids.survivor), "Precondition: the survivor is not loaded")
 
-        let loserID = loser.objectID
-        let survivorID = survivor.objectID
-        let messageIDs = messages.map(\.objectID)
-        try await mergeBackgroundSave { context in
-            let survivorInBackground = try XCTUnwrap(try context.existingObject(with: survivorID) as? Person)
-            for messageID in messageIDs {
-                let message = try XCTUnwrap(try context.existingObject(with: messageID) as? Message)
-                for participant in message.participants ?? [] where participant.person?.objectID == loserID {
-                    participant.person = survivorInBackground
-                }
-            }
-            context.delete(try context.existingObject(with: loserID))
-        }
+        try await mergeDuplicateMerge(ids)
 
-        XCTAssertEqual(
-            state.visibleMessages.map(\.senderInfoDisplayName),
-            ["New Name", "New Name", "New Name"]
-        )
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["New Name", "New Name", "New Name"])
+        withExtendedLifetime(loser) {}
     }
 
     // MARK: - Helpers
@@ -301,6 +297,54 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
                 !state.isLoadingMore
         }
         return (state, sender, messages)
+    }
+
+    private struct MergeFixtureIDs {
+        let loser: NSManagedObjectID
+        let survivor: NSManagedObjectID
+        let messages: [NSManagedObjectID]
+    }
+
+    /// A window of three messages from a loser Person "Old Name" beside a survivor Person of the
+    /// same address, "New Name", with nothing registered in the view context once the window has
+    /// loaded (`reset()`: its rows are value snapshots, and the state ignores an invalidate-all),
+    /// so only the Person the caller then loads is loaded.
+    private func makeMergeFixture() async throws -> (VirtualScrollState, MergeFixtureIDs) {
+        let (state, ids) = try await makeMergeFixtureObjects()
+        viewContext.reset()
+        XCTAssertNil(viewContext.registeredObject(for: ids.loser))
+        XCTAssertNil(viewContext.registeredObject(for: ids.survivor))
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Old Name", "Old Name", "Old Name"])
+        return (state, ids)
+    }
+
+    private func makeMergeFixtureObjects() async throws -> (VirtualScrollState, MergeFixtureIDs) {
+        let (state, loser, messages) = try await makeLoadedState(senderDisplayName: "Old Name")
+        let survivor = PersonBuilder()
+            .withEmail(loser.email)
+            .withDisplayName("New Name")
+            .build(in: viewContext)
+        try viewContext.save()
+        return (state, MergeFixtureIDs(
+            loser: loser.objectID,
+            survivor: survivor.objectID,
+            messages: messages.map(\.objectID)
+        ))
+    }
+
+    /// The duplicate merge's save, as `DataCleanupService.mergeDuplicatePersons` makes it: the
+    /// loser's participants re-pointed at the survivor and the loser deleted, in one save.
+    private func mergeDuplicateMerge(_ ids: MergeFixtureIDs) async throws {
+        try await mergeBackgroundSave { context in
+            let survivor = try XCTUnwrap(try context.existingObject(with: ids.survivor) as? Person)
+            for messageID in ids.messages {
+                let message = try XCTUnwrap(try context.existingObject(with: messageID) as? Message)
+                for participant in message.participants ?? [] where participant.person?.objectID == ids.loser {
+                    participant.person = survivor
+                }
+            }
+            context.delete(try context.existingObject(with: ids.loser))
+        }
     }
 
     /// A merged save that writes `personID`'s display name with the value it has.
