@@ -1,3 +1,4 @@
+import Combine
 import CoreData
 import XCTest
 @testable import esc_chatmail
@@ -23,6 +24,11 @@ private final class OriginalEmailLoadViewModel {
     private let recoveringDelay: TimeInterval
     private let onSourceLoaded: @MainActor (OriginalEmailSource) -> Void
     private var session: FullEmailOpenSession?
+    private var stateSubscription: AnyCancellable?
+
+    /// Every load state the session published, in order: a state held for any length of time is
+    /// recorded, where a sample after a sleep can miss it.
+    private(set) var loadStateHistory: [OriginalEmailLoadState] = []
 
     init(
         originalEmailSourceLoader: any OriginalEmailSourceLoading = OriginalEmailSourceLoader.shared,
@@ -38,7 +44,9 @@ private final class OriginalEmailLoadViewModel {
         self.onSourceLoaded = onSourceLoaded
 
         if let initialRequest {
-            self.session = makeSession(for: initialRequest, initialLoadedSource: initialLoadedSource)
+            let session = makeSession(for: initialRequest, initialLoadedSource: initialLoadedSource)
+            self.session = session
+            observe(session)
         }
     }
 
@@ -84,7 +92,16 @@ private final class OriginalEmailLoadViewModel {
 
         let session = makeSession(for: request, initialLoadedSource: nil)
         self.session = session
+        observe(session)
         return session
+    }
+
+    private func observe(_ session: FullEmailOpenSession) {
+        stateSubscription = session.$readerState.sink { [weak self] readerState in
+            MainActor.assumeIsolated {
+                self?.loadStateHistory.append(Self.loadState(from: readerState))
+            }
+        }
     }
 
     private func makeSession(
@@ -234,32 +251,42 @@ final class OriginalEmailLoadViewModelTests: XCTestCase {
         XCTAssertEqual(loader.ensureRequestCount, 1)
     }
 
+    /// A slow ensure shows recovering, times out to a retryable failure before the ensure completes,
+    /// and the ensure it timed out on runs on to completion.
+    ///
+    /// The ensure is held until the test completes it (`ManuallyCompletingOriginalEmailSourceLoader`),
+    /// so the timeout comes first however loaded the runner is. `recoveringDelay` is zero, so the
+    /// recovering mark is queued for the main actor at once, 30 ms ahead of the timeout's resumption,
+    /// and the states are read from what the session published (`loadStateHistory`), never sampled
+    /// after a sleep. Until 2026-11-28 the test slept 15 ms and then 100 ms against an 80 ms stub and
+    /// a 30 ms timeout, and failed under CI load at the first sample (still loading, or already
+    /// failed) and at the ensure count (the stub finished before the timeout was seen).
+    ///
+    /// Revert-check: dropping the `markRecoveringIfCurrent` call from the recovering task in
+    /// `FullEmailOpenSession.loadOriginalEmail` fails this test.
     func testSlowEnsureTimesOutBeforeForegroundRecoveryCompletes() async throws {
-        let loader = StubOriginalEmailSourceLoader(
-            responses: [nil],
-            delayNanoseconds: 80_000_000
-        )
+        let loader = ManuallyCompletingOriginalEmailSourceLoader(source: nil)
         let viewModel = OriginalEmailLoadViewModel(
             originalEmailSourceLoader: loader,
             loadTimeout: 0.03,
-            recoveringDelay: 0.005
+            recoveringDelay: 0
         )
 
-        let task = Task { @MainActor in
-            await viewModel.loadOriginalEmail(for: makeRequest(messageId: "slow-missing"))
-        }
-
-        try await Task.sleep(nanoseconds: 15_000_000)
-        XCTAssertEqual(viewModel.loadState, .recovering)
-
-        _ = await task.value
+        _ = await viewModel.loadOriginalEmail(for: makeRequest(messageId: "slow-missing"))
 
         XCTAssertEqual(viewModel.loadState, .retryableFailure("original_email_unavailable"))
+        let recovering = viewModel.loadStateHistory.firstIndex(of: .recovering)
+        let failed = viewModel.loadStateHistory.firstIndex(of: .retryableFailure("original_email_unavailable"))
+        XCTAssertNotNil(recovering, "\(viewModel.loadStateHistory)")
+        XCTAssertLessThan(recovering ?? .max, failed ?? .min, "Recovering is shown before the timeout")
+        try await waitUntil { loader.ensureRequestCount == 1 }
         XCTAssertEqual(loader.ensureRequestCount, 1)
-        XCTAssertEqual(loader.completedEnsureRequestCount, 0)
+        XCTAssertEqual(loader.completedEnsureRequestCount, 0, "The ensure is still held")
 
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(loader.completedEnsureRequestCount, 1)
+        loader.complete()
+
+        try await waitUntil { loader.completedEnsureRequestCount == 1 }
+        XCTAssertEqual(loader.completedEnsureRequestCount, 1, "The timed-out ensure runs on to completion")
     }
 
     func testRetryableTimeoutAppliesLateSuccessfulSource() async throws {
@@ -791,6 +818,18 @@ final class OriginalEmailLoadViewModelTests: XCTestCase {
             sourceSignature: sourceSignature ?? "\(sourceKind.rawValue)-signature",
             hasHTMLSource: html != nil
         )
+    }
+
+    /// Polls `condition` until it holds or `timeout` passes, by wall-clock deadline.
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        pollIntervalNanoseconds: UInt64 = 5_000_000,
+        condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
     }
 
     private func waitForEnsureRequestCount(

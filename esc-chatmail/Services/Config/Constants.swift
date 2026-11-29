@@ -240,7 +240,9 @@ struct SyncConfig {
     /// apart: `true`, written where a mailbox is emptied on purpose (a sign-out's or an account
     /// reset's `performDurableLocalCleanup`, a fresh install's `setupNewInstallation`), and
     /// absent, a device an earlier build signed out, both move it; `false`, written at every
-    /// successful preparation, keeps it. So a mailbox the device lost while signed in (a restore
+    /// successful preparation and at the launch restore of an install upgraded from a build
+    /// before this key while the keychain names an account
+    /// (`AuthSession.recordMailboxStartForASessionFromAnEarlierBuild`), keeps it. So a mailbox the device lost while signed in (a restore
     /// from a backup that leaves the store out, a recovery reset) keeps its start and re-lists up
     /// to `initialSyncMaxWindow`. Never removed by `clearAccountScopedSyncDefaults` or
     /// `clearFailedGoogleSession`.

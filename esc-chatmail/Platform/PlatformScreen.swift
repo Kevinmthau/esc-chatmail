@@ -10,7 +10,9 @@ import AppKit
 enum PlatformScreen {
     /// `UIScreen.main.scale` on iOS. On the Mac, the highest scale among the connected screens, so
     /// an image stays sharp when its window moves onto a Retina display; 2, the scale of every
-    /// current Mac's built-in display, when no screen is attached.
+    /// current Mac's built-in display, when no screen is attached. Read when it is asked, so a
+    /// screen connected later, or a lid opened after a clamshell session on a 1x monitor, is not
+    /// in an answer given before (`ImageAttachmentLayout.previewDecodeSize`).
     static var scale: CGFloat {
         #if canImport(UIKit)
         UIScreen.main.scale
