@@ -427,6 +427,10 @@ final class BackgroundSyncManager {
             // hour for processing), which is the right pace for a disk the user has to clear.
             // Neither retries early nor spends the shared failure backoff.
             return .deferredForInsufficientStorage
+        case .deferredForRateLimit:
+            // As for a full disk: the ordinary cycle the handlers queued is the retry. The
+            // engine's wait is 15 minutes at most, so it is over by the next app refresh.
+            return .deferredForRateLimit
         }
     }
 
