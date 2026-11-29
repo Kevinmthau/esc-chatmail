@@ -2839,6 +2839,95 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
     }
 
+    // An empty store prepared for an account the keychain does not name (another account's, or
+    // none) holds the previous session's sync defaults, which are cleared (532's re-review, P3-3).
+    // Revert-check: the `clearAccountScopedSyncDefaults()` for an empty store in the
+    // `guard resetRequired` branch of `prepareLocalStoreForAuthenticatedAccount`.
+    func testAccountPreparation_emptyStoreForAnAccountTheKeychainDoesNotName_clearsTheSyncDefaults() async throws {
+        for keychainEmail in ["first@example.com", nil] {
+            let defaults = makeDefaults()
+            Self.storePreviousSessionsSyncDefaults(in: defaults)
+            let keychain = MockKeychainService()
+            if let keychainEmail {
+                keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: keychainEmail])
+            }
+            let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+            try await session.prepareLocalStoreForAuthenticatedAccount("second@example.com", entry: .interactiveSignIn)
+
+            for key in Self.previousSessionsSyncDefaultKeys {
+                XCTAssertNil(defaults.object(forKey: key), "\(key), keychain naming \(keychainEmail ?? "no account")")
+            }
+        }
+    }
+
+    // The account the keychain names keeps its own: its store was lost, not handed over.
+    // Revert-check: clearing for every empty store (dropping the `keychainNamesAccount` condition
+    // there) fails this test.
+    func testAccountPreparation_emptyStoreForTheKeychainsAccount_keepsItsSyncDefaults() async throws {
+        let defaults = makeDefaults()
+        Self.storePreviousSessionsSyncDefaults(in: defaults)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "person@example.com"])
+        let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("Person@Example.com", entry: .interactiveSignIn)
+
+        for key in Self.previousSessionsSyncDefaultKeys {
+            XCTAssertNotNil(defaults.object(forKey: key), key)
+        }
+    }
+
+    private static let previousSessionsSyncDefaultKeys = [
+        SyncConfig.deferredMissedMessageIdsKey,
+        SyncConfig.missedMessageReconciliationCursorKey,
+        SyncConfig.lastSuccessfulSyncTimeKey,
+        SyncConfig.lastReconciliationTimeKey
+    ]
+
+    private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
+        defaults.set(["previous-account-message"], forKey: SyncConfig.deferredMissedMessageIdsKey)
+        defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
+        defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastReconciliationTimeKey)
+    }
+
+    // An install upgraded from a build before the marker, signed in, has its store left out of
+    // backups from its first load on this build; the launch restore records the marker there,
+    // before anything can fail (532's re-review, P3-2). Here the restore then finds the
+    // credentials revoked, the case the marker is for.
+    // Revert-check: the `recordMailboxStartForASessionFromAnEarlierBuild()` call in
+    // `restorePreviousSignIn` fails this test.
+    func testLaunchRestore_ofASessionFromAnEarlierBuild_recordsThatALostStoreKeepsItsStart() async {
+        let defaults = makeDefaults()
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "person@example.com"])
+        let session = makeAuthSession(
+            keychainService: keychain,
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        _ = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // A signed-out device from an earlier build keeps its absent marker, which moves the start.
+    // Revert-check: dropping the keychain condition from
+    // `AuthSession.recordMailboxStartForASessionFromAnEarlierBuild` fails this test.
+    func testLaunchRestore_withNoAccountInTheKeychain_leavesAnAbsentMarkerAbsent() async {
+        let defaults = makeDefaults()
+        let session = makeAuthSession(userDefaults: defaults)
+
+        _ = await session.restorePreviousSignIn()
+
+        XCTAssertNil(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey))
+    }
+
     // Revert-check: the `recordMailboxStart(movesAtNextSignIn: false)` in the `guard resetRequired`
     // branch of `prepareLocalStoreForAuthenticatedAccount`. Without it a restore leaves the
     // marker absent, and the next lost store moves its start.
@@ -2992,6 +3081,22 @@ final class AuthSessionTests: XCTestCase {
             "person@example.com",
             "The account's credentials are not part of the cleanup"
         )
+    }
+
+    // Revert-check: the `recordMailboxStart(movesAtNextSignIn: false)` after
+    // `removeMailboxFilesLeftByStoreRecovery` in `prepareLocalStoreForAuthenticatedAccount`.
+    // Without it the marker is left as it was, here absent, and a store this account later loses
+    // has its start moved.
+    func testAccountPreparation_afterRemovingFilesLeftByStoreRecovery_recordsThatALostStoreKeepsItsStart() async throws {
+        let fixture = RecoveryResetFixture(markerSet: true, keychainEmail: "person@example.com")
+        XCTAssertNil(fixture.defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey))
+        let session = fixture.makeSession(in: self)
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com")
+
+        XCTAssertEqual(fixture.fileCleanup.attemptCount, 1, "Precondition: the recovery branch ran")
+        XCTAssertEqual(fixture.storeReset.attemptCount, 0, "Precondition: not the full cleanup")
+        XCTAssertEqual(fixture.defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
     }
 
     // Revert-check: the `StoreRecoveryResetMarker.isMarked` condition of

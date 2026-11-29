@@ -323,6 +323,9 @@ struct ComposeView: View {
         HStack {
             Text("Subject:")
                 .foregroundColor(.secondary)
+                // Its own width at every text size: squeezed by the field beside it, it wrapped
+                // its colon onto a line of its own at the largest sizes.
+                .fixedSize()
                 .padding(.leading, 16)
 
             TextField("", text: $viewModel.subject)
@@ -333,7 +336,9 @@ struct ComposeView: View {
                     focusedField = .body
                 }
         }
-        .frame(height: 44)
+        // At least 44 points, taller where a larger text size needs it: at the largest sizes
+        // the `.body` field is about 64 points, and a fixed 44 cut the label to "Subje…".
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
         .onTapGesture {
             focusedField = .subject
@@ -397,11 +402,16 @@ struct ComposeView: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 12)
 
-            if let previewHTML = viewModel.forwardedPreviewHTML {
+            switch viewModel.forwardedPreview {
+            case .html(let previewHTML, let previewIsDarkMode):
+                // The appearance the HTML was built for, not the environment's: at a change
+                // of appearance the old HTML stays until the new one is built off the main
+                // actor, and given the new appearance meanwhile WebKit would reload it on
+                // the wrong background, then again (`ForwardedPreviewState.html`).
                 BaseEmailWebView(
                     htmlContent: previewHTML,
                     mode: .simplePreview,
-                    isDarkMode: isDarkMode,
+                    isDarkMode: previewIsDarkMode,
                     inlineResources: viewModel.forwardedPreviewInlineResources
                 )
                     .frame(height: 240)
@@ -411,7 +421,20 @@ struct ComposeView: View {
                             .stroke(Color.gray.opacity(0.2), lineWidth: 1)
                     )
                     .padding(.horizontal, 12)
-            } else {
+            case .preparing:
+                // As tall as the preview, so nothing moves when it arrives.
+                ProgressView()
+                    .accessibilityLabel("Loading the forwarded message")
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 240)
+                    .background(Color.secondarySystemBackground)
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.gray.opacity(0.2), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 12)
+            case .plainText:
                 ScrollView {
                     Text(viewModel.forwardedPreviewText)
                         .font(.caption)

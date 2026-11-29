@@ -199,10 +199,13 @@ struct FullEmailReaderView: View {
     }
 
     private func loadSnapshotPlaceholder() async {
-        guard snapshotPlaceholder == nil,
-              let message = session.message,
-              let metadata = await RenderedMessageCache.shared.latestSnapshotMetadata(messageId: message.id),
-              let entry = await EmailPreviewSnapshotCache.shared.load(for: metadata.snapshotCacheKey),
+        guard snapshotPlaceholder == nil, let message = session.message else {
+            return
+        }
+        let candidates = await RenderedMessageCache.shared.snapshotMetadataNewestFirst(messageId: message.id)
+        guard let entry = await FullEmailReaderSnapshotPlaceholderLookup.newestLoadable(candidates, load: { key in
+                  await EmailPreviewSnapshotCache.shared.load(for: key)
+              }),
               let image = PlatformImage(data: entry.imageData),
               !Task.isCancelled else {
             return

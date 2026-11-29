@@ -485,26 +485,35 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// already-rendered preview bitmap instantly while the live WebView paints, without having to
     /// reconstruct the exact (width/dark-mode/source-signature) snapshot cache key.
     func latestSnapshotMetadata(messageId: String) -> RenderedMessageSnapshotMetadata? {
+        snapshotMetadataNewestFirst(messageId: messageId).first
+    }
+
+    /// The snapshots recorded for the message's newest source, newest first, each key once: the
+    /// variants of the content the newest record is for (another appearance, another width). The
+    /// reader tries them in turn for its placeholder (`FullEmailReaderSnapshotPlaceholderLookup`),
+    /// because the newest can name a snapshot kept in memory only, an incomplete render, which
+    /// lapses while an older complete one is still on disk. Records of other sources are left
+    /// out: their snapshot is of content the message no longer has.
+    func snapshotMetadataNewestFirst(messageId: String) -> [RenderedMessageSnapshotMetadata] {
         guard let keys = keysByMessageId[messageId] else {
-            return nil
+            return []
         }
 
-        var latest: RenderedMessageSnapshotMetadata?
+        var newestSource: (key: RenderedMessageKey, createdAt: Date)?
         for key in keys {
-            guard let entry = entries[key] else {
-                continue
-            }
-            for metadata in entry.artifacts.snapshotMetadataByVariant.values {
-                if let current = latest {
-                    if metadata.createdAt > current.createdAt {
-                        latest = metadata
-                    }
-                } else {
-                    latest = metadata
-                }
+            guard let entry = entries[key] else { continue }
+            for metadata in entry.artifacts.snapshotMetadataByVariant.values
+            where newestSource.map({ metadata.createdAt > $0.createdAt }) ?? true {
+                newestSource = (key, metadata.createdAt)
             }
         }
-        return latest
+        guard let newestSource, let entry = entries[newestSource.key] else {
+            return []
+        }
+        var seenKeys = Set<String>()
+        return entry.artifacts.snapshotMetadataByVariant.values
+            .sorted { $0.createdAt > $1.createdAt }
+            .filter { seenKeys.insert($0.snapshotCacheKey).inserted }
     }
 
     func artifacts(messageId: String, sourceSignature: String) -> RenderedMessageArtifacts? {
