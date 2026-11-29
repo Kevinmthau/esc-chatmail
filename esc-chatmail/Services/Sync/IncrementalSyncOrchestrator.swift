@@ -24,6 +24,12 @@ struct IncrementalSyncResult: Sendable {
     /// frozen slice. False too on the initial-sync fallback, history recovery
     /// and the app refresh's deferrals, which have no continuation token.
     let hasDurableContinuation: Bool
+    /// True when a message GET of the history slice was still refused for a
+    /// rate limit when the run's fetches ended (its last pass, or the pass an
+    /// app refresh could not wait out): Gmail was limiting the account, and
+    /// `SyncEngine` waits before the next run (`SyncRateLimitBackoff`). False
+    /// on every path that fetches no slice.
+    var messageFetchesEndedRateLimited = false
 }
 
 enum IncrementalSyncAccountError: LocalizedError, Equatable {
@@ -377,15 +383,25 @@ final class IncrementalSyncOrchestrator {
                 sourceHistoryId: historyId
             )
 
-            // Phase 2: Fetch new messages
+            // Phase 2: Fetch new messages. A replay of a held slice leaves out what the held
+            // run already stored (`HeldSliceReplayFilter`, sync-engine#3): those IDs are not
+            // attempted, so they are in no bucket of the result and not counted as persisted.
             let messageFetchTimer = timing.start("messageFetch")
+            let replayPartition = await HeldSliceReplayFilter.partition(
+                historyResult.newMessageIds,
+                isReplayOfHeldSlice: activeStrikes.count > 0,
+                in: context
+            )
+            if !replayPartition.skippedStoredIds.isEmpty {
+                log.info("Replaying a held history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
+            }
             let fetchResult = try await messageFetchPhase.execute(
-                input: historyResult.newMessageIds,
+                input: replayPartition.idsToFetch,
                 context: phaseContext
             )
             timing.finish(
                 messageFetchTimer,
-                detail: "success=\(fetchResult.successfulCount) failed=\(fetchResult.failedIds.count)"
+                detail: "success=\(fetchResult.successfulCount) failed=\(fetchResult.failedIds.count) skippedStored=\(replayPartition.skippedStoredIds.count)"
             )
 
             // Phase 2b: Retry previously abandoned messages. Their failures must not
@@ -703,7 +719,8 @@ final class IncrementalSyncOrchestrator {
                 labelChangesProcessed: historyResult.records.count,
                 hadWarnings: fetchResult.hasFailures || historyResult.wasTruncated,
                 needsFollowUp: historyResult.wasTruncated || !advancePlan.shouldAdvance,
-                hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance
+                hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance,
+                messageFetchesEndedRateLimited: !fetchResult.rateLimitedFailedIds.isEmpty
             )
 
         } catch let error as APIError {

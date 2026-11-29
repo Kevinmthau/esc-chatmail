@@ -475,6 +475,30 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertEqual(taskScheduler.retryBackoffs, [60])
     }
 
+    // A run refused while the engine waits out a Gmail limit is no retryable failure either:
+    // the failure backoff's first retry, a minute out, would only meet the same wait.
+    // Revert-check: fails if `.deferredForRateLimit` routes through
+    // `scheduleFailureBackoffRetryIfRunnable` like `.failed`.
+    func testModelV3Executor_rateLimitDeferralSchedulesNoEarlyRetryAndSpendsNoBackoff() async {
+        let executor = await MainActor.run {
+            SequencedBackgroundMailboxSyncExecutorSpy(
+                results: [.deferredForRateLimit, .failed]
+            )
+        }
+        let manager = makeManager(
+            authoritativeSyncExecutor: executor
+        )
+
+        let firstSuccess = await manager.performAuthoritativeSync()
+
+        XCTAssertFalse(firstSuccess)
+        XCTAssertTrue(taskScheduler.retryBackoffs.isEmpty)
+        XCTAssertEqual(taskScheduler.processingScheduleCount, 0)
+
+        _ = await manager.performAuthoritativeSync()
+        XCTAssertEqual(taskScheduler.retryBackoffs, [60], "The deferral spent nothing")
+    }
+
     // Revert-check: fails if `scheduleFailureBackoffRetry()` stops routing through
     // `BackgroundSyncStateManager.incrementRetryAndGetBackoff()` (e.g. is replaced
     // by a fixed delay), which would lose the escalation and the skipped slot.
@@ -984,6 +1008,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
             (.needsFollowUp, .needsFollowUp),
             (.failed, .failed),
             (.deferredForInsufficientStorage, .deferredForInsufficientStorage),
+            (.deferredForRateLimit, .deferredForRateLimit),
             (.blocked(by: nil), .blockedRetrying),
             (.blocked(by: .foregroundIncremental), .blockedRetrying),
             (.blocked(by: .background), .blockedNoRetry)

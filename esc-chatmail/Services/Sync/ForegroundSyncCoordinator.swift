@@ -324,6 +324,10 @@ final class ForegroundSyncCoordinator {
             // a refused run fetches nothing, and the engine admits one once space is freed.
             log.debug("Skipping foreground sync (\(reason)): not enough storage")
             return .skipped
+        case .skippedRateLimitBackoff:
+            // The engine owns the wait after a limited run, as it owns the storage backoff.
+            log.debug("Skipping foreground sync (\(reason)): waiting out a Gmail limit")
+            return .skipped
         }
     }
 

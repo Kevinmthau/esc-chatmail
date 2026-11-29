@@ -15,6 +15,11 @@ enum ForegroundSyncRequestResult {
     /// Refused before fetching anything: the disk is too full, or a recent run hit a full disk
     /// and its backoff has not run out (`SyncStorageBackoff`).
     case skippedInsufficientStorage
+    /// Refused before any request: Gmail limited a recent run and its wait has not run out
+    /// (`SyncRateLimitBackoff`). Only ever with the run boundary idle, where `.alreadyInProgress`
+    /// would have a caller that queues behind the boundary ask again at once, and again, for as
+    /// long as the wait lasts.
+    case skippedRateLimitBackoff
 }
 
 /// How a run ended, as `SyncEngine.runSyncTask` reports it to the entry point that started it.
@@ -80,6 +85,12 @@ final class SyncEngine: ObservableObject, Sendable {
     /// Admission and backoff for a full disk. Main-actor state, read before every run starts.
     /// Readable for tests; written only here.
     private(set) var storageBackoff = SyncStorageBackoff()
+
+    /// The wait after a run Gmail limited (`SyncRateLimitBackoff`). Main-actor state, read before
+    /// every incremental run starts, recorded in `runSyncTask` before `endRun` and cleared at
+    /// every account transition (`resetStorageStateForAccountTransition()`), as the full-disk
+    /// state is. Readable for tests; written only here.
+    private(set) var rateLimitBackoff = SyncRateLimitBackoff()
 
     /// Bumped by `resetStorageStateForAccountTransition()`. An admission refusal suspends on the
     /// run coordinator before it publishes, and a transition can reset the state in that gap;
@@ -335,6 +346,8 @@ final class SyncEngine: ObservableObject, Sendable {
             return .skippedNoNetwork
         case .skippedInsufficientStorage:
             return .skippedInsufficientStorage
+        case .skippedRateLimitBackoff:
+            return .skippedRateLimitBackoff
         }
     }
 
@@ -403,6 +416,8 @@ final class SyncEngine: ObservableObject, Sendable {
             return .failed
         case .skippedInsufficientStorage:
             return .deferredForInsufficientStorage
+        case .skippedRateLimitBackoff:
+            return .deferredForRateLimit
         }
     }
 
@@ -431,6 +446,7 @@ final class SyncEngine: ObservableObject, Sendable {
             // `beginQuiescence()` waits for this run to end, then resets the storage state, so
             // a write after `endRun` could land in the next account.
             recordRunFinished(wasHeld: result.map(Self.wasHeld) ?? false)
+            recordRateLimitOutcome(fetchesEndedRateLimited: result?.messageFetchesEndedRateLimited ?? false)
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .succeeded
         } catch is CancellationError {
@@ -456,6 +472,10 @@ final class SyncEngine: ObservableObject, Sendable {
             // `CancellationError`, and is recorded no more than the cancellation arm records.
             if !syncRunTask.task.isCancelled && !MailboxHealthPolicy.isCancellation(error) {
                 recordRunFailed(error)
+            }
+            // Before `endRun` too. A failure that names no limit leaves the wait as it was.
+            if let limit = SyncRateLimitBackoff.limit(namedBy: error) {
+                recordRunLimited(retryAfter: limit.retryAfter)
             }
             log.error("\(syncType) sync failed", error: error)
             uiState.update(isSyncing: false, status: "Sync failed: \(formatSyncError(error))")
@@ -495,6 +515,22 @@ final class SyncEngine: ObservableObject, Sendable {
         publishMailboxHealthVerdict()
     }
 
+    /// A run finished: one whose fetches ended rate limited opens, or lengthens, the wait
+    /// before the next run; any other ends it, because the limit has lifted.
+    func recordRateLimitOutcome(fetchesEndedRateLimited: Bool) {
+        if fetchesEndedRateLimited {
+            recordRunLimited(retryAfter: nil)
+        } else {
+            rateLimitBackoff.recordUnlimitedRun()
+        }
+    }
+
+    /// A run Gmail limited: open, or lengthen, the wait before the next run.
+    func recordRunLimited(retryAfter: TimeInterval?) {
+        rateLimitBackoff.recordLimitedRun(now: clock.now(), retryAfter: retryAfter)
+        log.info("Gmail limited the last sync; waiting before the next run")
+    }
+
     /// A started run stopped on a full disk: open, or lengthen, the backoff window.
     func recordRunStoppedOnFullDisk() {
         storageBackoff.recordInsufficientStorage(now: clock.now(), availableBytes: availableStorageBytes())
@@ -512,6 +548,8 @@ final class SyncEngine: ObservableObject, Sendable {
         storageStateGeneration &+= 1
         storageBackoff = SyncStorageBackoff()
         setBlockedByInsufficientStorage(false)
+        // The previous account's quota and rate limit are not the next account's.
+        rateLimitBackoff = SyncRateLimitBackoff()
         // The previous account's failing runs are not the next account's.
         mailboxHealth = MailboxHealth()
         publishMailboxHealthVerdict()
@@ -566,6 +604,41 @@ final class SyncEngine: ObservableObject, Sendable {
         log.info("Not enough storage to sync; skipping run")
         setBlockedByInsufficientStorage(true)
         uiState.update(isSyncing: false, status: Self.insufficientStorageStatus)
+        return .refused
+    }
+
+    /// What the rate-limit wait decided for an incremental run about to start.
+    private enum RateLimitAdmission: Equatable {
+        case admitted
+        /// Refused with the run boundary idle: the caller hears `.skippedRateLimitBackoff`.
+        case refused
+        /// Refused while another run or an account transition holds the boundary. The caller
+        /// hears what the boundary would have said, so a request queued behind it asks again
+        /// once it ends, when that run's outcome or the transition's reset may have ended the
+        /// wait.
+        case boundaryBusy
+    }
+
+    /// Refuses a run while the wait after a limited run lasts (`SyncRateLimitBackoff`), before
+    /// any request. Publishes nothing: the run Gmail limited has already said so in the status.
+    ///
+    /// Never `.boundaryBusy` with the boundary idle. `ForegroundSyncCoordinator` answers an
+    /// in-progress refusal by waiting for the boundary and asking again, and an idle boundary
+    /// does not make it wait, so that refusal would have it ask again without end for as long
+    /// as the wait lasts.
+    private func rateLimitAdmission() async -> RateLimitAdmission {
+        if rateLimitBackoff.admitsRun(now: clock.now()) {
+            return .admitted
+        }
+        if await syncRunCoordinator.isBoundaryHeld() {
+            return .boundaryBusy
+        }
+        // Asked again after the suspension: an account transition's reset can have ended the
+        // wait meanwhile.
+        if rateLimitBackoff.admitsRun(now: clock.now()) {
+            return .admitted
+        }
+        log.info("Gmail limited a recent sync; skipping run until its wait is over")
         return .refused
     }
 
@@ -631,6 +704,7 @@ final class SyncEngine: ObservableObject, Sendable {
         case alreadyInProgress
         case skippedNoNetwork
         case skippedInsufficientStorage
+        case skippedRateLimitBackoff
     }
 
     /// - Parameter kind: what the run holds the boundary as. The foreground
@@ -650,6 +724,14 @@ final class SyncEngine: ObservableObject, Sendable {
             break
         case .refused:
             return .skippedInsufficientStorage
+        case .boundaryBusy:
+            return .alreadyInProgress
+        }
+        switch await rateLimitAdmission() {
+        case .admitted:
+            break
+        case .refused:
+            return .skippedRateLimitBackoff
         case .boundaryBusy:
             return .alreadyInProgress
         }

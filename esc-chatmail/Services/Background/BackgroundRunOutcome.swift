@@ -17,6 +17,8 @@ enum BackgroundRunOutcome: String, Codable, CaseIterable, Sendable {
     case failed
     /// Skipped: the device is too full to sync.
     case deferredForInsufficientStorage
+    /// Skipped: Gmail limited a recent run and the engine's wait has not run out.
+    case deferredForRateLimit
     /// The account was signed out for good: a successful no-op (and the cadence was swept).
     case signedOut
     /// No usable session, though the account is not signed out: the launch restore
@@ -41,7 +43,7 @@ enum BackgroundRunOutcome: String, Codable, CaseIterable, Sendable {
         case .completed, .blockedNoRetry, .signedOut, .noSessionYet, .maintenanceSucceeded:
             return true
         case .needsFollowUp, .blockedRetrying, .failed, .deferredForInsufficientStorage,
-             .notReady, .cancelled, .maintenanceFailed, .started:
+             .deferredForRateLimit, .notReady, .cancelled, .maintenanceFailed, .started:
             return false
         }
     }
