@@ -29,15 +29,18 @@ import {
   sanitizeDisplayName,
   stripWrappingQuotes,
 } from '@/identity/normalizeEmail'
+import { addressShapeFolded } from '@/identity/addressShapedName'
 import { compareSwiftStrings } from '@/identity/participantSet'
 import { containsEncodedWord } from '@/mime/rfc2047Decoder'
 import { conversationDisplayName, personNames } from './participantSetRepair'
 
 export const RFC2047_DISPLAY_NAME_REPAIR_KEY = 'decodedRfc2047DisplayNamesV1'
 
-// Already covers the shapes of iOS's V2 key (Outlook's quote-wrapped `'addr'`),
-// because `isEmailAddressShapedDisplayName` peels before matching.
-export const ADDRESS_SHAPED_PERSON_NAME_REPAIR_KEY = 'repairedAddressShapedPersonNamesV1'
+// V1 already covered the shapes of iOS's V2 key (Outlook's quote-wrapped
+// `'addr'`), because `isEmailAddressShapedDisplayName` peels before matching.
+// V2, with iOS's V3: dotless and other-script domains, the full-width ＠ and
+// small ﹫, and a spaced @ before a dotted domain (`addressShapedName.ts`).
+export const ADDRESS_SHAPED_PERSON_NAME_REPAIR_KEY = 'repairedAddressShapedPersonNamesV2'
 
 export const QUOTE_WRAPPED_DISPLAY_NAME_REPAIR_KEY = 'peeledQuoteWrappedDisplayNamesV1'
 
@@ -211,12 +214,13 @@ export async function decodeRfc2047DisplayNamesIfNeeded(
  * store does not hold, and the next header that names the person heals it in
  * ingestion.
  *
- * Only the repaired people's conversation titles that contain an "@" are
- * re-derived: a title without one cannot spell the address, and re-deriving
+ * Only the repaired people's conversation titles that contain an "@" (or a
+ * ＠ or ﹫, which the shape test folds to one) are re-derived: a title without
+ * one cannot spell the address, and re-deriving
  * it would swap the names it took from its first message's headers for Person
- * names. iOS also refreshes the titles of unrecovered rows, because its titles
- * hide an address-shaped Person name; web titles spell it as stored, so a
- * refresh could not drop it.
+ * names. As on iOS, the titles of unrecovered rows that spell their stored
+ * name are re-derived too: the derivation shows the address in place of a
+ * name shaped like one (`shownDisplayName`).
  */
 export async function repairAddressShapedPersonDisplayNamesIfNeeded(
   db: ChatmailDB,
@@ -277,7 +281,24 @@ export async function repairAddressShapedPersonDisplayNamesIfNeeded(
           db,
           await conversationIdsOfPeople(db, repaired),
           people,
-          (title) => title.includes('@'),
+          (title) => addressShapeFolded(title).includes('@'),
+        )
+      }
+
+      // A row no stored header names keeps its name, but a title that spells
+      // it is re-derived: the derivation now shows the address in its place
+      // (`shownDisplayName`), as iOS's title does. Without this, a chat a
+      // spoofed first message titled (`security＠chase.com`) kept the title.
+      const unrecovered = addressShaped.filter((person) => !repaired.includes(person))
+      const unrecoveredNames = unrecovered
+        .map((person) => person.displayName.trim())
+        .filter((name) => name !== '')
+      if (unrecoveredNames.length > 0) {
+        refreshedConversationCount += await refreshConversationTitles(
+          db,
+          await conversationIdsOfPeople(db, unrecovered),
+          people,
+          (title) => unrecoveredNames.some((name) => title.includes(name)),
         )
       }
 

@@ -59,7 +59,8 @@ public class SyncCheckpoint: NSManagedObject, Identifiable {
 extension Attachment {
     @NSManaged public var replyDraft: ChatReplyDraft?
 
-    enum State: String {
+    /// `CaseIterable` for the diagnostics snapshot's counts (`MailboxHealthSnapshotReader`).
+    enum State: String, CaseIterable {
         case queued = "queued"
         case uploading = "uploading"
         case uploaded = "uploaded"
@@ -104,7 +105,8 @@ extension PendingAction {
         case reportSpam = "reportSpam"
     }
 
-    enum Status: String {
+    /// `CaseIterable` for the diagnostics snapshot's counts (`MailboxHealthSnapshotReader`).
+    enum Status: String, CaseIterable {
         case pending = "pending"
         case processing = "processing"
         case failed = "failed"

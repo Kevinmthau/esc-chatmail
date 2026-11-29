@@ -247,9 +247,12 @@ final class MessagePersisterRecipientHeaderTests: XCTestCase {
     /// takes it from the angle brackets, but the bare-address pattern does not
     /// match it as a display name.
     ///
-    /// Revert-check: removing the `normalize(displayName) == normalize(email)`
+    /// Revert-check: removing both `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` and the participant's-own
     /// term in `EmailNormalizer.isEmailAddressShapedDisplayName(_:forEmail:)`
-    /// fails this test (`PersonFactory.findOrCreate` stored the address).
+    /// fails this test (`PersonFactory.findOrCreate` stored the address);
+    /// either one alone keeps it passing, since each recognizes the
+    /// participant's own internationalized address.
     func testCreate_fromHeaderNameThenRepeatedInternationalizedAddress_keepsFromHeaderName() async throws {
         let context = stack.newBackgroundContext()
         let persister = makePersister()
