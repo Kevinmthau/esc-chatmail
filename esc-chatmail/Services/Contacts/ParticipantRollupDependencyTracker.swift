@@ -3,6 +3,14 @@ import Contacts
 
 protocol ParticipantRollupDependencyTracking: AnyObject {
     func fingerprint(for emails: [String]) -> ParticipantRollupDependencyFingerprint
+    /// A point in the tracker's history, taken before a load reads anything, for
+    /// `hasInvalidated(_:since:)` to answer at the load's store.
+    func mark() -> ParticipantRollupDependencyMark
+    /// Whether any of `emails`, or everything, was invalidated after `mark` was taken, or the
+    /// Contacts authorization changed since. A rollup cache stores nothing then: what the load
+    /// read may be from before the change, and a fingerprint taken at the store would record it
+    /// as current (architecture review 2026-11, gap-change-propagation-pipeline#4).
+    func hasInvalidated(_ emails: [String], since mark: ParticipantRollupDependencyMark) -> Bool
     func invalidate(email: String)
     func invalidateAll()
 }
@@ -10,6 +18,13 @@ protocol ParticipantRollupDependencyTracking: AnyObject {
 struct ParticipantRollupDependencyFingerprint: Equatable, Sendable {
     let globalGeneration: UInt64
     let emailGenerations: [String: UInt64]
+    let contactsAuthorizationStatusRawValue: Int
+}
+
+/// What `ParticipantRollupDependencyTracking.mark()` returns: the generation every later
+/// invalidation is stamped at or above, and the Contacts authorization then.
+struct ParticipantRollupDependencyMark: Equatable, Sendable {
+    let generation: UInt64
     let contactsAuthorizationStatusRawValue: Int
 }
 
@@ -59,6 +74,37 @@ final class ParticipantRollupDependencyTracker: ParticipantRollupDependencyTrack
             emailGenerations: versions,
             contactsAuthorizationStatusRawValue: contactsAuthorizationStatusRawValue
         )
+    }
+
+    func mark() -> ParticipantRollupDependencyMark {
+        let contactsAuthorizationStatusRawValue = CNContactStore.authorizationStatus(for: .contacts).rawValue
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Every invalidation stamps `nextGeneration` and then moves it on, so one made after
+        // this point is stamped at or above it, and none made before it is.
+        return ParticipantRollupDependencyMark(
+            generation: nextGeneration,
+            contactsAuthorizationStatusRawValue: contactsAuthorizationStatusRawValue
+        )
+    }
+
+    func hasInvalidated(_ emails: [String], since mark: ParticipantRollupDependencyMark) -> Bool {
+        let normalizedEmails = normalizedUniqueEmails(from: emails)
+        let contactsAuthorizationStatusRawValue = CNContactStore.authorizationStatus(for: .contacts).rawValue
+        guard contactsAuthorizationStatusRawValue == mark.contactsAuthorizationStatusRawValue else {
+            return true
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        // `invalidateAll` clears the per-email stamps, so the global one answers for them.
+        guard globalGeneration < mark.generation else { return true }
+        return normalizedEmails.contains { email in
+            (emailGenerations[email] ?? 0) >= mark.generation
+        }
     }
 
     func invalidate(email: String) {

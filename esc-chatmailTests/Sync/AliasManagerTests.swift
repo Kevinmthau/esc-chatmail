@@ -275,6 +275,20 @@ private final class StubRollupDependencyTracker: ParticipantRollupDependencyTrac
         )
     }
 
+    func mark() -> ParticipantRollupDependencyMark {
+        lock.lock()
+        defer { lock.unlock() }
+
+        return ParticipantRollupDependencyMark(generation: generation, contactsAuthorizationStatusRawValue: 0)
+    }
+
+    func hasInvalidated(_ emails: [String], since mark: ParticipantRollupDependencyMark) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        return generation != mark.generation
+    }
+
     func invalidate(email: String) {
         simulateContactDependencyChange()
     }

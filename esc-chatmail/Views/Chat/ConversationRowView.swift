@@ -261,7 +261,10 @@ struct ConversationRowView: View {
     }
 
     /// The rollup-cache lookup every reader of a row's participants makes: the row's body,
-    /// and `displayedName` for the lists that ask about a row.
+    /// and `displayedName` for the lists that ask about a row. It names the snapshot's
+    /// display-name fingerprint, so an entry a load made from the participants' names before
+    /// a merge changed one misses once the merge has rebuilt the snapshot (architecture review
+    /// 2026-11, gap-change-propagation-pipeline#4).
     @MainActor
     private static func cachedParticipantInfo(
         snapshot: ConversationSnapshot,
@@ -276,7 +279,8 @@ struct ConversationRowView: View {
             currentUserEmail: currentUserEmail,
             maxParticipants: maxDisplayedParticipants,
             fallbackDisplayName: snapshot.displayNameHint,
-            includePhotos: includePhotos
+            includePhotos: includePhotos,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
     }
 
@@ -394,7 +398,8 @@ struct ConversationRowView: View {
             currentUserEmail: currentUserEmail,
             maxParticipants: Self.maxDisplayedParticipants,
             participantHash: snapshot.participantHash,
-            fallbackDisplayName: snapshot.displayNameHint
+            fallbackDisplayName: snapshot.displayNameHint,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
 
         guard participantInfoKey == self.participantInfoKey else { return }

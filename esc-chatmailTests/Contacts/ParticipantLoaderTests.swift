@@ -1998,6 +1998,225 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertEqual(contactsResolver.lookupCount, 2)
     }
 
+    // MARK: - A name that changes while the cache holds it (gap-change-propagation-pipeline#4)
+
+    /// A participant renamed while a load is between its read of the names and its store: the
+    /// load still answers with what it read, and the cache keeps none of it, so the next load
+    /// reads the new name. The tracker is bumped after the load's read, as the persister's
+    /// after-save post and `CacheCoordinator` bump it after a save.
+    ///
+    /// Revert-check: the `hasInvalidated(_:since:)` guard in
+    /// `ParticipantRollupCache.cacheParticipantInfo`. Without it the entry is stored under the
+    /// fingerprint taken at the store, after the bump, and the lookup below, which names no
+    /// display-name fingerprint, finds the old name as current.
+    func testLoadParticipants_renameBetweenTheReadAndTheStore_cachesNothing() async throws {
+        let (conversation, alice) = try makeConversationWithAlice(named: "Alice Old")
+        let tracker = ParticipantRollupDependencyTracker()
+        let contacts = SuspendingContactsResolving()
+        let loader = makeRenameLoader(contactsResolver: contacts, tracker: tracker)
+        let conversationObjectID = conversation.objectID
+        let participantHash = conversation.participantHash
+        let context = try XCTUnwrap(self.context)
+
+        let parkedLoad = Task { @MainActor in
+            await loader.loadParticipants(
+                from: conversationObjectID,
+                in: context,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                participantHash: participantHash,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            )
+        }
+        await contacts.waitUntilFirstLookupStarts()
+
+        alice.displayName = "Alice New"
+        try saveViewContext()
+        tracker.invalidate(email: "alice@example.com")
+        await contacts.releaseFirstLookup()
+
+        let parkedInfo = await parkedLoad.value
+        XCTAssertEqual(parkedInfo.displayNames, ["Alice Old"], "The load answers with what it read")
+        XCTAssertNil(
+            loader.cachedParticipantInfo(
+                conversationObjectID: conversationObjectID,
+                participantHash: participantHash,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            ),
+            "A load whose participant was invalidated after it began stores nothing"
+        )
+
+        let nextInfo = await loader.loadParticipants(
+            from: conversationObjectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: participantHash,
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+        XCTAssertEqual(nextInfo.displayNames, ["Alice New"])
+    }
+
+    /// The tracker is bumped before the save and after it, and neither bump is ordered against
+    /// the view context's merge, so a load can read the old name after the last bump and store
+    /// it as current. Here no bump follows the rename at all. The row's lookup names its
+    /// snapshot's display-name fingerprint, which the merge's rebuild of the snapshot changed,
+    /// and misses; the fingerprint the load read still matches, so the entry is keyed on the
+    /// snapshot's own fingerprint.
+    ///
+    /// Revert-check: the display-name fingerprint comparison in
+    /// `ParticipantRollupCache.cacheTokensMatch` (the row's new snapshot then finds the old name).
+    func testRowLookup_renameNoInvalidationFollowed_missesWithTheNewSnapshot() async throws {
+        let (conversation, alice) = try makeConversationWithAlice(named: "Alice Old")
+        let loader = makeRenameLoader(
+            contactsResolver: MockContactsResolving(),
+            tracker: ParticipantRollupDependencyTracker()
+        )
+        _ = await loader.loadParticipants(
+            from: conversation.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: conversation.participantHash,
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+        let snapshotBeforeRename = ConversationSnapshot(from: conversation)
+
+        alice.displayName = "Alice New"
+        try saveViewContext()
+        let snapshotAfterRename = ConversationSnapshot(from: conversation)
+        XCTAssertNotEqual(
+            snapshotAfterRename.participantDisplayNameFingerprint,
+            snapshotBeforeRename.participantDisplayNameFingerprint
+        )
+
+        func rowLookup(_ snapshot: ConversationSnapshot) -> ParticipantLoader.ParticipantInfo? {
+            loader.cachedParticipantInfo(
+                conversationObjectID: snapshot.objectID,
+                participantHash: snapshot.participantHash,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                fallbackDisplayName: snapshot.displayNameHint,
+                includePhotos: false,
+                participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+            )
+        }
+        XCTAssertEqual(rowLookup(snapshotBeforeRename)?.displayNames, ["Alice Old"])
+        XCTAssertNil(rowLookup(snapshotAfterRename))
+    }
+
+    /// A load given no display-name fingerprint (the chat's) asks the cache only after it has
+    /// read the participants, so the entry from before an untracked rename is not its answer.
+    ///
+    /// Revert-check: the `if let participantDisplayNameFingerprint` around the lookups that
+    /// `loadParticipants(from:in:…)` makes before its read (asked unconditionally, they answer
+    /// with the old name).
+    func testLoadParticipants_noFingerprint_readsTheNamesBeforeTrustingTheCache() async throws {
+        let (conversation, alice) = try makeConversationWithAlice(named: "Alice Old")
+        let loader = makeRenameLoader(
+            contactsResolver: MockContactsResolving(),
+            tracker: ParticipantRollupDependencyTracker()
+        )
+        func load() async -> ParticipantLoader.ParticipantInfo {
+            await loader.loadParticipants(
+                from: conversation.objectID,
+                in: context,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                participantHash: conversation.participantHash,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            )
+        }
+        let first = await load()
+        XCTAssertEqual(first.displayNames, ["Alice Old"])
+
+        alice.displayName = "Alice New"
+        try saveViewContext()
+
+        let second = await load()
+        XCTAssertEqual(second.displayNames, ["Alice New"])
+    }
+
+    /// The entry a load stores is found by the row's lookup, whose fingerprint comes from
+    /// `ConversationSnapshot` and not from the loader's own read: if the two definitions drifted,
+    /// every row would miss and reload without a word. A Hide My Email participant is in the
+    /// fingerprint and not in the addresses, which is the asymmetry the two must share.
+    ///
+    /// Revert-check: the loader's snapshot fingerprint (`participantDisplayNameFingerprint` in
+    /// `fetchConversationParticipantSnapshot`) set to anything but
+    /// `ConversationSnapshot.participantDisplayNameFingerprint(of:)`, `""` for one.
+    func testRowLookup_afterALoad_findsTheEntryWithTheSnapshotsFingerprint() async throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice")
+        let relay = PersonBuilder()
+            .withEmail("relay-1a2b@privaterelay.appleid.com")
+            .withDisplayName("Hide My Email")
+            .build(in: context)
+        addConversationParticipant(person: relay, to: conversation)
+        try saveViewContext()
+
+        let loader = makeRenameLoader(
+            contactsResolver: MockContactsResolving(),
+            tracker: ParticipantRollupDependencyTracker()
+        )
+        _ = await loader.loadParticipants(
+            from: conversation.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: conversation.participantHash,
+            fallbackDisplayName: "Stored Title"
+        )
+
+        let snapshot = ConversationSnapshot(from: conversation)
+        XCTAssertTrue(snapshot.participantDisplayNameFingerprint.contains("Hide My Email"))
+        XCTAssertNotNil(loader.cachedParticipantInfo(
+            conversationObjectID: snapshot.objectID,
+            participantHash: snapshot.participantHash,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            fallbackDisplayName: snapshot.displayNameHint,
+            includePhotos: true,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+        ))
+    }
+
+    /// A one-to-one conversation titled "Stored Title" with alice@example.com, who has no
+    /// contact card and no From header, so the name a row shows is her Person's.
+    private func makeConversationWithAlice(named name: String) throws -> (Conversation, Person) {
+        let conversation = ConversationBuilder()
+            .withDisplayName("Stored Title")
+            .withParticipantHash(calculateParticipantHash(from: ["alice@example.com"]))
+            .build(in: context)
+        let alice = PersonBuilder()
+            .withEmail("alice@example.com")
+            .withDisplayName(name)
+            .build(in: context)
+        addConversationParticipant(person: alice, to: conversation)
+        try saveViewContext()
+        return (conversation, alice)
+    }
+
+    private func makeRenameLoader(
+        contactsResolver: any ContactsResolving,
+        tracker: ParticipantRollupDependencyTracker
+    ) -> ParticipantLoader {
+        ParticipantLoader(
+            contactsResolver: contactsResolver,
+            currentUserAliasesProvider: { _, _ in ["me@example.com"] },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { _ in [] },
+            rollupDependencyTracker: tracker
+        )
+    }
+
     // MARK: - Helpers
 
     private func addConversationParticipant(person: Person, to conversation: Conversation) {
@@ -2070,6 +2289,50 @@ private final class CountingContactsResolving: ContactsResolving, @unchecked Sen
             contactMap.removeValue(forKey: email)
         }
         lock.unlock()
+    }
+}
+
+/// Answers no address, and holds its first lookup until the test releases it: the load is
+/// then parked after its read of the participants and before its store.
+private actor SuspendingContactsResolving: ContactsResolving {
+    private var firstLookupStarted = false
+    private var firstLookupReleased = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lookupCount = 0
+
+    func ensureAuthorization() async throws {}
+
+    func lookup(email: String) async -> ContactMatch? {
+        lookupCount += 1
+        guard lookupCount == 1 else { return nil }
+
+        firstLookupStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if !firstLookupReleased {
+            await withCheckedContinuation { continuation in
+                releaseWaiters.append(continuation)
+            }
+        }
+        return nil
+    }
+
+    func prewarm(emails: [String]) async {}
+
+    func waitUntilFirstLookupStarts() async {
+        guard !firstLookupStarted else { return }
+        await withCheckedContinuation { continuation in
+            startWaiters.append(continuation)
+        }
+    }
+
+    func releaseFirstLookup() {
+        firstLookupReleased = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 }
 
