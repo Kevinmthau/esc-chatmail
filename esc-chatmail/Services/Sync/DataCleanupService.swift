@@ -232,11 +232,13 @@ struct DataCleanupService: Sendable {
     /// Runs full cleanup, including duplicate-conversation removal.
     /// - Parameter context: The Core Data context
     func runFullCleanup(in context: NSManagedObjectContext) async {
+        // Before the gate: the walk of the address book holds up no send.
+        let contactsRead = await readContactsForUnification(in: context)
         await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
             await migrateConversationsToArchiveModel(in: context)
             // Before every pass that hashes: it adopts the linked addresses
             // the rest of this hold hashes with.
-            await unifyConversationsByContactIfNeeded(in: context)
+            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(in: context)
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             await repairAddressShapedPersonDisplayNamesIfNeeded(in: context)
@@ -265,10 +267,12 @@ struct DataCleanupService: Sendable {
         // After the hold's save: it adopts contact links and can rewrite
         // participant rows.
         defer { announceCleanupFinished() }
+        // Before the gate: the walk of the address book holds up no send.
+        let contactsRead = await readContactsForUnification(in: context)
         await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
             // First: it adopts the linked addresses every later pass of this
             // run hashes with. In steady state it reads no conversation.
-            await unifyConversationsByContactIfNeeded(in: context)
+            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(in: context)
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             // After the RFC 2047 pass, which decodes the senderName values
