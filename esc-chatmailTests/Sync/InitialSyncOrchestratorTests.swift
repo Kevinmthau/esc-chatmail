@@ -143,16 +143,16 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
         let archivedConversationID = try await seedInboxConversation(messageID: "m1")
         let context = RollupFetchRecordingContext(
             coordinator: testStack.persistentContainer.persistentStoreCoordinator,
-            failsFirstRollupFetch: true
+            failsFirstWalkNaming: archivedConversationID
         )
 
         _ = try await makeOrchestrator(makeSyncContext: { context }).performSync { _, _ in }
 
-        XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
+        XCTAssertEqual(context.failedWalkCount, 1, "The page's rollup read did not fail")
         let conversationIDs = try await fetchConversationObjectIDs()
         XCTAssertEqual(conversationIDs.count, 2)
         for conversationID in conversationIDs {
-            XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+            XCTAssertEqual(context.walkCount(naming: conversationID), 1, "The final save did not roll it up")
         }
         XCTAssertTrue(conversationIDs.contains(archivedConversationID), "The refetch moved the message")
         let readContext = coreDataStack.newBackgroundContext()
@@ -181,7 +181,7 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
                 .withDate(Date().addingTimeInterval(-60 * 86_400))
                 .inConversation(conversation)
                 .build(in: context)
-            message.labels = [inbox]
+            message.addToLabels(inbox)
             conversation.lastMessageDate = message.internalDate
             conversation.latestInboxDate = message.internalDate
             try context.obtainPermanentIDs(for: [conversation])

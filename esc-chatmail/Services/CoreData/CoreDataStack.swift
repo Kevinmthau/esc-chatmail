@@ -65,6 +65,16 @@ final class CoreDataStack: @unchecked Sendable {
     /// background launch declines a store that already failed with this build.
     /// Nil for a stack a test injects a container into, unless it passes one.
     private let loadFailureRecord: StoreLoadFailureRecord?
+    /// The load's conversion of a store's system labels to flags
+    /// (`SystemLabelFlagConversion`), run before the load is reported. A test
+    /// replaces it to make it fail.
+    private let convertSystemLabels: SystemLabelConversion
+
+    typealias SystemLabelConversion = @Sendable (URL?, NSPersistentStoreCoordinator) throws -> SystemLabelFlagConversion.Outcome
+
+    static let productionSystemLabelConversion: SystemLabelConversion = {
+        try SystemLabelFlagConversion.convertIfNeeded(storeAt: $0, in: $1)
+    }
 
     init() {
         self.injectedContainerForTesting = nil
@@ -73,6 +83,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = { StoreRecoveryResetMarker.mark(in: .standard) }
         self.loadFailureRecord = .shared
+        self.convertSystemLabels = Self.productionSystemLabelConversion
     }
 
     /// Creates a stack backed by an existing, already-loaded container so that
@@ -88,6 +99,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = {}
         self.loadFailureRecord = nil
+        self.convertSystemLabels = Self.productionSystemLabelConversion
         self._isStoreLoaded = true
         self._isContainerCreated = true
     }
@@ -101,7 +113,8 @@ final class CoreDataStack: @unchecked Sendable {
         availableStorageBytes: @escaping @Sendable () -> Int64? = { StoreVolumeFreeSpace.availableBytes() },
         currentModelOrdinal: @escaping @Sendable () -> Int? = { StoreModelCompatibility.currentModelOrdinal() },
         markStoreRemovedByRecovery: @escaping @Sendable () -> Void = {},
-        loadFailureRecord: StoreLoadFailureRecord? = nil
+        loadFailureRecord: StoreLoadFailureRecord? = nil,
+        convertSystemLabels: @escaping SystemLabelConversion = CoreDataStack.productionSystemLabelConversion
     ) {
         self.injectedContainerForTesting = container
         self.injectedContainerNeedsLoading = true
@@ -109,6 +122,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = currentModelOrdinal
         self.markStoreRemovedByRecovery = markStoreRemovedByRecovery
         self.loadFailureRecord = loadFailureRecord
+        self.convertSystemLabels = convertSystemLabels
     }
 #endif
 
@@ -427,6 +441,9 @@ final class CoreDataStack: @unchecked Sendable {
             if let error = error as NSError? {
                 self.handleStoreLoadError(error, for: container)
             } else {
+                guard self.convertSystemLabelsBeforeAnyRead(in: container, storeURL: storeDescription.url) else {
+                    return
+                }
                 self.stampCurrentModelOrdinal(on: container, storeURL: storeDescription.url)
                 Self.leaveStoreFilesOutOfBackups(for: storeDescription)
                 self.loadAttempts = 0
@@ -437,6 +454,45 @@ final class CoreDataStack: @unchecked Sendable {
                     CoreDataBackupManager.pruneBackups(for: storeURL)
                 }
             }
+        }
+    }
+
+    /// Converts a store from before model 10 to its system label flags
+    /// (`SystemLabelFlagConversion`) before the load is reported, so nothing
+    /// reads or writes it first. Returns false when the conversion failed: the
+    /// store is then detached again, which the conversion leaves part done and
+    /// the next load finishes, and the failure is latched as a load error that
+    /// a retry may clear (`.unavailable`, or `.insufficientStorage` for a full
+    /// volume), never as a migration failure, because a retry can succeed.
+    /// Attached as it was, the store would be read as model 10's while its
+    /// mailbox state was still on the joins: every unconverted message would
+    /// read as out of the inbox, and a later conversion would set the flag
+    /// from a join a sync had since made stale.
+    private func convertSystemLabelsBeforeAnyRead(in container: NSPersistentContainer, storeURL: URL?) -> Bool {
+        let coordinator = container.persistentStoreCoordinator
+        do {
+            let outcome = try convertSystemLabels(storeURL, coordinator)
+            if outcome.convertedAnything {
+                let counts = SystemLabel.allCases
+                    .map { "\($0.rawValue)=\(outcome.flaggedMessageCounts[$0] ?? 0)" }
+                    .joined(separator: " ")
+                Log.info(
+                    "Converted system labels to flags: \(counts) labelRows=\(outcome.removedLabelRowCount)",
+                    category: .coreData
+                )
+            }
+            return true
+        } catch {
+            Log.error("System label conversion failed; detaching the store", category: .coreData, error: error)
+            if let storeURL, let store = coordinator.persistentStore(for: storeURL) {
+                do {
+                    try coordinator.remove(store)
+                } catch {
+                    Log.error("Failed to detach the store after a failed label conversion", category: .coreData, error: error)
+                }
+            }
+            setStoreLoadError(PersistentStoreLoadError(classifying: error))
+            return false
         }
     }
 
@@ -851,6 +907,15 @@ final class CoreDataStack: @unchecked Sendable {
                     continuation.resume(throwing: CoreDataError.storeLoadFailed(error))
                 } else {
                     if let self {
+                        guard self.convertSystemLabelsBeforeAnyRead(
+                            in: self.persistentContainer,
+                            storeURL: storeDescription.url
+                        ) else {
+                            continuation.resume(throwing: CoreDataError.storeLoadFailed(
+                                self.storeLoadError ?? CoreDataError.storeNotAttached
+                            ))
+                            return
+                        }
                         self.stampCurrentModelOrdinal(on: self.persistentContainer, storeURL: storeDescription.url)
                     }
                     Self.leaveStoreFilesOutOfBackups(for: storeDescription)

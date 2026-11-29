@@ -66,8 +66,19 @@ final class ScaleStoreTemplate: @unchecked Sendable {
         let storeURL = TestCoreDataStack.makeTemporarySQLiteStoreURL()
         let stack = TestCoreDataStack(storeKind: .sqliteStore(at: storeURL))
         let manifest = try ScaleStoreSeeder.seed(shape, in: stack.newBackgroundContext())
-        // Close the store, so the file is whole and at rest when it is copied.
         let coordinator = stack.persistentContainer.persistentStoreCoordinator
+        // The seeder stores the system labels as builds before model 10 did,
+        // as `Label` rows joined to their messages; the app's load converts
+        // them to flags before anything reads the store, and so does this, so
+        // every copy is the store an upgraded device has.
+        let conversionStart = Date()
+        let conversion = try SystemLabelFlagConversion.convertIfNeeded(storeAt: storeURL, in: coordinator)
+        print(
+            "SCALE-SYSTEM-LABEL-CONVERSION \(shape.messageCount) messages:",
+            "\(Int(Date().timeIntervalSince(conversionStart) * 1_000)) ms,",
+            "INBOX \(conversion.flaggedMessageCounts[.inbox] ?? 0), label rows \(conversion.removedLabelRowCount)"
+        )
+        // Close the store, so the file is whole and at rest when it is copied.
         for store in coordinator.persistentStores {
             try coordinator.remove(store)
         }

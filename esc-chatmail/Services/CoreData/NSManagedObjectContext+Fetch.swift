@@ -195,7 +195,23 @@ extension NSManagedObjectContext {
 
 /// Type-safe predicates for Message entity
 enum MessagePredicates {
-    static let chatExcludedLabelIDs = ["DRAFT", "SPAM", "TRASH"]
+    static let chatExcludedLabelIDs = SystemLabel.chatExcluded.map(\.rawValue)
+
+    /// Not in Drafts, Spam or Trash: flags since model 10 (`SystemLabel`).
+    /// Until then a SUBQUERY over `labels`, because the SQLite store compiled
+    /// `NONE labels.id IN %@` to a label join, which dropped messages with no
+    /// labels at all and kept excluded ones that also carried an allowed label
+    /// (SPAM + INBOX). In-memory stores (and so every unit test) evaluated
+    /// `NONE` correctly, hiding the bug. The dropped messages included every
+    /// just-sent reply: the optimistic row has no labels until its sync echo
+    /// arrives, so the transcript could not publish or scroll to it, and the
+    /// sent bubble appeared only with the echo, often under the keyboard. Flags
+    /// carry none of that: a row with no labels holds NO in each.
+    /// `MessagePredicatesSQLiteTests` pins the overloads against a real SQLite
+    /// store.
+    static let notInExcludedMailbox = NSCompoundPredicate(
+        andPredicateWithSubpredicates: SystemLabel.chatExcluded.map { $0.predicate(present: false) }
+    )
 
     static func id(_ id: String) -> NSPredicate {
         NSPredicate(format: "id == %@", id)
@@ -210,24 +226,12 @@ enum MessagePredicates {
     }
 
     /// Messages shown in a chat transcript: everything in the conversation
-    /// except drafts, spam and trash.
-    ///
-    /// The exclusion is a SUBQUERY, not `NONE labels.id IN %@`: the SQLite
-    /// store compiles `NONE` over this to-many relationship to a label join,
-    /// which dropped messages with no labels at all and kept excluded ones
-    /// that also carry an allowed label (SPAM + INBOX). In-memory stores (and
-    /// so every unit test) evaluated `NONE` correctly, hiding the bug. The
-    /// dropped messages included every just-sent reply: the optimistic row
-    /// has no labels until its sync echo arrives, so the transcript could not
-    /// publish or scroll to it, and the sent bubble appeared only with the
-    /// echo, often under the keyboard. `MessagePredicatesSQLiteTests` pins
-    /// both overloads against a real SQLite store.
+    /// except drafts, spam and trash (`notInExcludedMailbox`).
     static func visibleInChat(conversation: Conversation) -> NSPredicate {
-        NSPredicate(
-            format: "conversation == %@ AND SUBQUERY(labels, $label, $label.id IN %@).@count == 0",
-            conversation,
-            chatExcludedLabelIDs
-        )
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate(format: "conversation == %@", conversation),
+            notInExcludedMailbox
+        ])
     }
 
     /// `visibleInChat(conversation:)` for a caller that holds the
@@ -236,11 +240,10 @@ enum MessagePredicates {
     /// conversation the store has no row for yet, so SQLite cannot find its
     /// messages by it. `visibleInChat(conversationId:)` is the form for those.
     static func visibleInChat(conversationObjectID: NSManagedObjectID) -> NSPredicate {
-        NSPredicate(
-            format: "conversation == %@ AND SUBQUERY(labels, $label, $label.id IN %@).@count == 0",
-            conversationObjectID,
-            chatExcludedLabelIDs
-        )
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate(format: "conversation == %@", conversationObjectID),
+            notInExcludedMailbox
+        ])
     }
 
     /// See `visibleInChat(conversation:)`. This form joins every message to
@@ -253,11 +256,10 @@ enum MessagePredicates {
     /// form needs no join at all.
     /// Use it only where the conversation has no permanent objectID yet.
     static func visibleInChat(conversationId: UUID) -> NSPredicate {
-        NSPredicate(
-            format: "conversation.id == %@ AND SUBQUERY(labels, $label, $label.id IN %@).@count == 0",
-            conversationId as CVarArg,
-            chatExcludedLabelIDs
-        )
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate(format: "conversation.id == %@", conversationId as CVarArg),
+            notInExcludedMailbox
+        ])
     }
 
     /// The unread INBOX messages of one conversation, which is what opening a
@@ -273,23 +275,31 @@ enum MessagePredicates {
     /// (conversation, isUnread), so either spelling is now driven by the
     /// conversation; this one stays because it is the one the plan tests have
     /// measured. `isUnread` is not optional, so the two select the same rows.
-    /// `ScaleQueryPlanTests` pins the plan.
+    /// `ScaleQueryPlanTests` pins the plan. INBOX is a flag since model 10
+    /// (`SystemLabel`), so the fetch joins no label.
     static func unreadInInbox(conversationObjectID: NSManagedObjectID) -> NSPredicate {
         NSPredicate(
-            format: "conversation == %@ AND isUnread != NO AND ANY labels.id == %@",
-            conversationObjectID,
-            "INBOX"
+            format: "conversation == %@ AND isUnread != NO AND hasInboxLabel == YES",
+            conversationObjectID
         )
     }
 
+    /// A system label's flag (`SystemLabel`), else a join with the user label.
     static func hasLabel(_ labelId: String) -> NSPredicate {
-        NSPredicate(format: "ANY labels.id == %@", labelId)
+        if let systemLabel = SystemLabel(rawValue: labelId) {
+            return systemLabel.predicate()
+        }
+        return NSPredicate(format: "ANY labels.id == %@", labelId)
     }
 
-    /// SUBQUERY for the same SQLite reason as `visibleInChat`: `NONE` over
-    /// `labels` dropped messages with no labels.
+    /// A system label's flag (`SystemLabel`), else a SUBQUERY: `NONE` over
+    /// `labels` dropped messages with no labels on SQLite (see
+    /// `notInExcludedMailbox`).
     static func notHavingLabel(_ labelId: String) -> NSPredicate {
-        NSPredicate(format: "SUBQUERY(labels, $label, $label.id == %@).@count == 0", labelId)
+        if let systemLabel = SystemLabel(rawValue: labelId) {
+            return systemLabel.predicate(present: false)
+        }
+        return NSPredicate(format: "SUBQUERY(labels, $label, $label.id == %@).@count == 0", labelId)
     }
 
     static let unread = NSPredicate(format: "isUnread == YES")

@@ -1263,7 +1263,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             return try XCTUnwrap(try context.fetch(request).first?.conversation?.objectID)
         }
         XCTAssertEqual(
-            context.rollupFetchCount(naming: conversationID),
+            context.walkCount(naming: conversationID),
             1,
             "The conversation was rolled up at the flush and again at the final save"
         )
@@ -1320,7 +1320,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         ])
         let context = RollupFetchRecordingContext(
             coordinator: testStack.persistentContainer.persistentStoreCoordinator,
-            failsFirstRollupFetch: true
+            failsFirstWalkNaming: conversationID
         )
 
         _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
@@ -1328,8 +1328,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
             initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
         )
 
-        XCTAssertEqual(context.failedRollupFetchCount, 1, "The flush's rollup read did not fail")
-        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        XCTAssertEqual(context.failedWalkCount, 1, "The flush's rollup read did not fail")
+        XCTAssertEqual(context.walkCount(naming: conversationID), 1, "The final save did not roll it up")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "2000")
         let readContext = coreDataStack.newBackgroundContext()
@@ -1368,7 +1368,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             .build()
         let context = RollupFetchRecordingContext(
             coordinator: testStack.persistentContainer.persistentStoreCoordinator,
-            failsFirstNameRefreshFetch: true
+            failsFirstWalkNaming: groupID
         )
 
         _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
@@ -1376,8 +1376,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
             initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
         )
 
-        XCTAssertEqual(context.failedNameRefreshFetchCount, 1, "The flush's name refresh did not fail")
-        XCTAssertEqual(context.nameRefreshFetchCount(naming: groupID), 1, "The final save did not rename it")
+        XCTAssertEqual(context.failedWalkCount, 1, "The flush's name refresh did not fail")
+        XCTAssertEqual(context.walkCount(naming: groupID), 1, "The final save did not rename it")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "2000")
         let readContext = coreDataStack.newBackgroundContext()
@@ -1412,7 +1412,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
                 .withSender(email: "bob@example.com")
                 .inConversation(direct)
                 .build(in: context)
-            message.labels = [inbox]
+            message.addToLabels(inbox)
             let group = ConversationBuilder().withParticipantHash("p|bob-carol").visible().build(in: context)
             for person in [bob, carol] {
                 let participant = context.insertTestObject(ConversationParticipant.self)
@@ -1429,7 +1429,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
                 .withSender(email: "carol@example.com", name: "Carol King")
                 .inConversation(group)
                 .build(in: context)
-            groupMessage.labels = [inbox]
+            groupMessage.addToLabels(inbox)
             group.displayName = Self.staleGroupTitle
             try context.obtainPermanentIDs(for: [group])
             return group.objectID
@@ -1476,7 +1476,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
         let context = RollupFetchRecordingContext(
             coordinator: testStack.persistentContainer.persistentStoreCoordinator,
-            failsFirstRollupFetch: true
+            failsFirstWalkNaming: conversationID
         )
 
         _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
@@ -1484,10 +1484,10 @@ final class IncrementalSyncCursorTests: XCTestCase {
             initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
         )
 
-        XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
+        XCTAssertEqual(context.failedWalkCount, 1, "The page's rollup read did not fail")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "7777")
-        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        XCTAssertEqual(context.walkCount(naming: conversationID), 1, "The final save did not roll it up")
         let readContext = coreDataStack.newBackgroundContext()
         let (hasInbox, messageConversationID) = try await readContext.perform {
             let request = Message.fetchRequest()
@@ -1515,7 +1515,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
                 .withDate(Date().addingTimeInterval(-60 * 86_400))
                 .inConversation(conversation)
                 .build(in: context)
-            message.labels = []
+            message.hasInboxLabel = false
             conversation.lastMessageDate = message.internalDate
             conversation.latestInboxDate = message.internalDate
             try context.obtainPermanentIDs(for: [conversation])
@@ -1541,7 +1541,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
                 .withDate(Date().addingTimeInterval(-60 * 86_400))
                 .inConversation(conversation)
                 .build(in: context)
-            message.labels = [inbox]
+            message.addToLabels(inbox)
             conversation.lastMessageDate = message.internalDate
             conversation.latestInboxDate = message.internalDate
             try context.obtainPermanentIDs(for: [conversation])
@@ -3506,7 +3506,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         optimistic: Bool = false
     ) async throws {
         let context = coreDataStack.newBackgroundContext()
-        try await context.perform {
+        await context.perform {
             var builder = MessageBuilder().withId(id).withDate(date)
             builder = unread ? builder.unread() : builder.read()
             if optimistic { builder = builder.fromMe() }
@@ -3514,17 +3514,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             if optimistic {
                 message.messageId = MimeBuilder.messageId(forOptimisticMessageID: id)
             }
-            if inbox {
-                let request = Label.fetchRequest()
-                request.predicate = NSPredicate(format: "id == %@", "INBOX")
-                let label = try context.fetch(request).first ?? {
-                    let label = context.insertTestObject(Label.self)
-                    label.id = "INBOX"
-                    label.name = "INBOX"
-                    return label
-                }()
-                message.addToLabels(label)
-            }
+            message.hasInboxLabel = inbox
         }
         try await coreDataStack.saveAsync(context: context)
     }
@@ -3560,7 +3550,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             let request = Message.fetchRequest()
             request.predicate = NSPredicate(format: "id == %@", id)
             guard let message = try context.fetch(request).first else { return nil }
-            return (message.labels?.contains { $0.id == "INBOX" } ?? false, message.isUnread)
+            return (message.hasInboxLabel, message.isUnread)
         }
     }
 

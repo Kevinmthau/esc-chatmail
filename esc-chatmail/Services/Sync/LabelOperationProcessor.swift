@@ -57,15 +57,18 @@ struct LabelOperationProcessor {
             Log.debug("Processing \(items.count) label removals", category: .sync)
         }
 
-        // Collect all message IDs and label IDs upfront for batch fetching
+        // Collect all message IDs and label IDs upfront for batch fetching.
+        // System labels are flags (`SystemLabel`) and have no rows to read.
         let allMessageIds = Set(items.map { $0.message.id })
-        let allLabelIds = Set(items.flatMap { $0.labelIds })
+        let allUserLabelIds = Set(items.flatMap { $0.labelIds }.filter { !SystemLabel.isReserved($0) })
 
         return try await context.perform {
             // Batch fetch all messages
             let messageRequest = Message.fetchRequest()
             messageRequest.predicate = NSPredicate(format: "id IN %@", allMessageIds)
-            messageRequest.relationshipKeyPathsForPrefetching = ["labels", "conversation"]
+            messageRequest.relationshipKeyPathsForPrefetching = allUserLabelIds.isEmpty
+                ? ["conversation"]
+                : ["labels", "conversation"]
 
             let messages = try context.fetch(messageRequest)
 
@@ -73,10 +76,14 @@ struct LabelOperationProcessor {
             let messageDict = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
             // Batch fetch all labels
-            let labelRequest = Label.fetchRequest()
-            labelRequest.predicate = NSPredicate(format: "id IN %@", allLabelIds)
-
-            let labels = try context.fetch(labelRequest)
+            let labels: [Label]
+            if allUserLabelIds.isEmpty {
+                labels = []
+            } else {
+                let labelRequest = Label.fetchRequest()
+                labelRequest.predicate = NSPredicate(format: "id IN %@", allUserLabelIds)
+                labels = try context.fetch(labelRequest)
+            }
 
             // A corrupted store can contain multiple Label rows for the same Gmail id.
             // Apply mutations to every matching row so we don't depend on fetch order.
@@ -116,13 +123,19 @@ struct LabelOperationProcessor {
                     continue
                 }
 
-                let previousHasInboxLabel = message.labels?.contains(where: { $0.id == "INBOX" }) ?? false
+                let previousHasInboxLabel = message.hasInboxLabel
                 let previousUnread = message.isUnread
 
-                // Apply label changes using pre-fetched label objects
+                // Apply label changes: a system label's flag, else every row
+                // of the pre-fetched user label.
                 var foundLabels = 0
                 for labelId in labelIds {
-                    if let labels = labelsById[labelId], !labels.isEmpty {
+                    if SystemLabel.isReserved(labelId) {
+                        if let systemLabel = SystemLabel(rawValue: labelId) {
+                            message.setSystemLabel(systemLabel, present: operation == .add)
+                        }
+                        foundLabels += 1
+                    } else if let labels = labelsById[labelId], !labels.isEmpty {
                         switch operation {
                         case .add:
                             for label in labels {
@@ -149,7 +162,7 @@ struct LabelOperationProcessor {
                 }
 
                 if let conversation = message.conversation {
-                    let currentHasInboxLabel = message.labels?.contains(where: { $0.id == "INBOX" }) ?? false
+                    let currentHasInboxLabel = message.hasInboxLabel
                     applyFastInboxIndicators(
                         for: conversation,
                         message: message,

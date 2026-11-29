@@ -4,7 +4,10 @@ import CoreData
 
 /// Fills a store with a mailbox of a given shape through Core Data, in
 /// batches, so the store is what the app would have written: the model's own
-/// tables, join tables and indexes, and no hand-written SQL.
+/// tables, join tables and indexes, and no hand-written SQL. Its labels are
+/// what builds before model 10 wrote, every one a `Label` row joined to its
+/// messages; `ScaleStoreTemplate` converts the system ones to flags
+/// (`SystemLabelFlagConversion`), as the app's load does.
 ///
 /// It goes into a SQLite store. An in-memory store has no SQL and no faults
 /// to speak of, which is the whole reason for the harness. Use

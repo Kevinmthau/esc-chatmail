@@ -58,7 +58,9 @@ extension MessagePersister {
             var insertedCount = 0
             var updatedCount = 0
 
-            for gmailLabel in gmailLabels {
+            // A system label is a flag on the message and has no row (model 10,
+            // `SystemLabel`): a row for one is what a write would join to.
+            for gmailLabel in gmailLabels where !SystemLabel.isReserved(gmailLabel.id) {
                 if let existingLabel = labelDict[gmailLabel.id] {
                     // Update existing label if name changed
                     if existingLabel.name != gmailLabel.name {

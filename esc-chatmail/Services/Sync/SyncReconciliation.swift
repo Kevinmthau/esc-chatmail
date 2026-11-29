@@ -896,7 +896,7 @@ final class SyncReconciliation: Sendable {
             // Fetch local messages inside context.perform for thread safety
             let messageRequest = Message.fetchRequest()
             messageRequest.predicate = NSPredicate(format: "id IN %@", messageIds)
-            messageRequest.relationshipKeyPathsForPrefetching = ["labels", "conversation"]
+            messageRequest.relationshipKeyPathsForPrefetching = ["conversation"]
             messageRequest.fetchBatchSize = 50
 
             let localMessages: [Message]
@@ -942,19 +942,6 @@ final class SyncReconciliation: Sendable {
                 return (stats, modifiedConversationIDs)
             }
 
-            // Pre-fetch INBOX label once for all messages that might need it
-            let labelRequest = Label.fetchRequest()
-            labelRequest.predicate = NSPredicate(format: "id == %@", "INBOX")
-            labelRequest.fetchLimit = 1
-            let inboxLabel: Label?
-            do {
-                inboxLabel = try context.fetch(labelRequest).first
-            } catch {
-                Log.error("Failed to fetch INBOX label for reconciliation", category: .coreData, error: error)
-                stats.processingFailed = true
-                inboxLabel = nil
-            }
-
             for (messageId, gmail) in gmailData {
                 guard let localMessage = localMessageDict[messageId] else {
                     stats.notInLocalDB += 1
@@ -972,8 +959,9 @@ final class SyncReconciliation: Sendable {
                     continue
                 }
 
-                let localLabels = localMessage.labels ?? []
-                let localHasInbox = localLabels.contains { $0.id == "INBOX" }
+                // INBOX and SPAM are flags (`SystemLabel`): no Label row is read
+                // and no label's membership with it.
+                let localHasInbox = localMessage.hasInboxLabel
                 var messageHadDrift = false
                 var messageWasRepaired = false
                 var wasModified = false
@@ -981,8 +969,7 @@ final class SyncReconciliation: Sendable {
                 // Check INBOX label discrepancy
                 if gmail.hasInbox != localHasInbox {
                     // Don't re-add INBOX if locally marked as SPAM - user intent takes precedence
-                    let localHasSpam = localLabels.contains { $0.id == "SPAM" }
-                    if gmail.hasInbox && localHasSpam {
+                    if gmail.hasInbox && localMessage.hasSpamLabel {
                         stats.skippedChecks += 1
                         continue
                     }
@@ -990,22 +977,9 @@ final class SyncReconciliation: Sendable {
                     stats.labelMismatches += 1
                     messageHadDrift = true
 
-                    if gmail.hasInbox {
-                        if let inboxLabel = inboxLabel {
-                            localMessage.addToLabels(inboxLabel)
-                            messageWasRepaired = true
-                            wasModified = true
-                        } else {
-                            stats.processingFailed = true
-                            stats.skippedChecks += 1
-                        }
-                    } else {
-                        if let existingInbox = localLabels.first(where: { $0.id == "INBOX" }) {
-                            localMessage.removeFromLabels(existingInbox)
-                            messageWasRepaired = true
-                            wasModified = true
-                        }
-                    }
+                    localMessage.setSystemLabel(.inbox, present: gmail.hasInbox)
+                    messageWasRepaired = true
+                    wasModified = true
 
                     if messageWasRepaired {
                         stats.updatedMessages += 1

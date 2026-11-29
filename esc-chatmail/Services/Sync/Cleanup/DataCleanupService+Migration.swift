@@ -1198,7 +1198,7 @@ extension DataCleanupService {
             ]
             request.fetchBatchSize = 500
             request.relationshipKeyPathsForPrefetching = [
-                "participants", "participants.person", "conversation", "labels"
+                "participants", "participants.person", "conversation"
             ]
 
             let messages: [Message]
@@ -1351,7 +1351,7 @@ extension DataCleanupService {
                                     initialLastMessageDate: message.internalDate,
                                     initialSnippet: message.conversationPreviewText,
                                     initialInboxSeed: ConversationInboxSeed(
-                                        isInboxArrival: (message.labels ?? []).contains { $0.id == "INBOX" },
+                                        isInboxArrival: message.hasInboxLabel,
                                         isUnread: message.isUnread,
                                         messageDate: message.internalDate
                                     ),

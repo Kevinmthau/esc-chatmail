@@ -76,7 +76,7 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
                 message.chatPreviewText = row.snippet
                 message.isUnread = row.isUnread
                 message.isFromMe = row.isFromMe
-                message.labels = Set(row.labels.map(label))
+                for id in row.labels { message.addToLabels(label(id)) }
             }
             try context.save()
             return (conversation.objectID, other.objectID)
@@ -216,7 +216,7 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
                 .build(in: context)
             inserted.snippet = "Newest"
             inserted.isUnread = true
-            inserted.labels = [try Self.label("INBOX", in: context)]
+            inserted.addToLabels(try Self.label("INBOX", in: context))
         }
 
         try compare(conversationID, in: context)
@@ -303,7 +303,7 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
                 .withSender(email: "carol@example.com", name: "Carol Q. Smith")
                 .inConversation(conversation)
                 .build(in: context)
-            inserted.labels = [try Self.label("INBOX", in: context)]
+            inserted.addToLabels(try Self.label("INBOX", in: context))
         }
         try compare(conversationID, in: context)
     }
@@ -461,7 +461,7 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
                         .withSender(email: email, name: name)
                         .inConversation(conversation)
                         .build(in: context)
-                    message.labels = [inbox]
+                    message.addToLabels(inbox)
                 }
             }
             conversation.displayName = "alice@example.com, bob@example.com"

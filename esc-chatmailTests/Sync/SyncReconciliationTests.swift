@@ -464,7 +464,7 @@ final class SyncReconciliationTests: XCTestCase {
             request.fetchLimit = 1
 
             let message = try XCTUnwrap(reconcileContext.fetch(request).first)
-            let labelIds = Set((message.labels ?? []).map(\.id))
+            let labelIds = message.storedLabelIDs
             return (isUnread: message.isUnread, labelIds: labelIds)
         }
 
@@ -516,7 +516,7 @@ final class SyncReconciliationTests: XCTestCase {
             request.fetchLimit = 1
 
             let message = try XCTUnwrap(reconcileContext.fetch(request).first)
-            let labelIds = Set((message.labels ?? []).map(\.id))
+            let labelIds = message.storedLabelIDs
             return (isUnread: message.isUnread, labelIds: labelIds)
         }
 
@@ -605,12 +605,19 @@ final class SyncReconciliationTests: XCTestCase {
             request.predicate = NSPredicate(format: "id == %@", "queued-archive")
             request.fetchLimit = 1
             let message = try XCTUnwrap(reconcileContext.fetch(request).first)
-            return (isUnread: message.isUnread, labelIds: Set((message.labels ?? []).map(\.id)))
+            return (isUnread: message.isUnread, labelIds: message.storedLabelIDs)
         }
         return (state, result.outcome)
     }
 
-    func testReconcileLabelStatesWithDiagnosticsIsIncompleteWhenInboxLabelIsMissing() async throws {
+    /// INBOX is a flag (model 10, `SystemLabel`), and a converted store has
+    /// no INBOX label row: the repair needs none. Until model 10 a store
+    /// without the row could not put INBOX back, and the pass was incomplete.
+    ///
+    /// Revert-check: giving up on a missing INBOX row in
+    /// `SyncReconciliation.processReconciliationMismatches` (as before model
+    /// 10) leaves the message out of the inbox and the pass incomplete.
+    func testReconcileLabelStatesWithDiagnostics_withNoInboxLabelRow_repairsTheFlag() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.setMessageList(["message-needs-inbox"])
         mockAPI.addMessage(
@@ -642,14 +649,14 @@ final class SyncReconciliationTests: XCTestCase {
             request.predicate = NSPredicate(format: "id == %@", "message-needs-inbox")
             request.fetchLimit = 1
             let message = try XCTUnwrap(reconcileContext.fetch(request).first)
-            return (message.labels ?? []).contains { $0.id == "INBOX" }
+            return message.hasInboxLabel
         }
 
-        XCTAssertEqual(result.outcome, .incomplete)
+        XCTAssertEqual(result.outcome, .completed)
         XCTAssertEqual(result.diagnostics.driftFound, 1)
-        XCTAssertEqual(result.diagnostics.driftRepaired, 0)
-        XCTAssertEqual(result.diagnostics.skippedChecks, 1)
-        XCTAssertFalse(hasInbox)
+        XCTAssertEqual(result.diagnostics.driftRepaired, 1)
+        XCTAssertEqual(result.diagnostics.skippedChecks, 0)
+        XCTAssertTrue(hasInbox)
     }
 
     func testReconcileLabelStatesWithDiagnosticsCompletesAfterSuccessfulEmptyList() async {

@@ -158,12 +158,29 @@ extension OutboundSendMutationRecord {
 }
 
 extension Message {
+    /// Puts the message in `value`'s label. A system label (`SystemLabel`)
+    /// is never joined: one the store keeps sets its flag, and any other
+    /// (UNREAD, which is `isUnread`, IMPORTANT, the categories) changes
+    /// nothing, so no path can put a system label on the relationship, whose
+    /// inverse is mailbox-sized for those labels.
     func addToLabels(_ value: Label) {
+        if let systemLabel = SystemLabel(rawValue: value.id) {
+            setSystemLabel(systemLabel, present: true)
+            return
+        }
+        guard !SystemLabel.isReserved(value.id) else { return }
         let items = self.mutableSetValue(forKey: "labels")
         items.add(value)
     }
-    
+
+    /// Takes the message out of `value`'s label, by the same rule as
+    /// `addToLabels(_:)`.
     func removeFromLabels(_ value: Label) {
+        if let systemLabel = SystemLabel(rawValue: value.id) {
+            setSystemLabel(systemLabel, present: false)
+            return
+        }
+        guard !SystemLabel.isReserved(value.id) else { return }
         let items = self.mutableSetValue(forKey: "labels")
         items.remove(value)
     }

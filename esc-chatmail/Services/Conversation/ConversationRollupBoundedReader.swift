@@ -22,10 +22,9 @@ import CoreData
 /// - A read that fails throws, and the caller walks the conversation as before.
 ///   A partial answer is never applied: `hasInbox = false` archives the chat.
 /// - The visibility and label spellings are the store's: the visible check is
-///   `MessagePredicates.visibleInChat`'s SUBQUERY (`NONE labels` dropped rows
-///   with no labels on SQLite) over `chatExcludedLabelIDs`, which must stay the
-///   set `MessagePersister.excludedMailboxLabelIDs` names, and the unread count
-///   is `MessagePredicates.unreadInInbox`.
+///   `MessagePredicates.visibleInChat`'s flags (`SystemLabel.chatExcluded`),
+///   which must stay the set `MessagePersister.excludedMailboxLabelIDs` names,
+///   and the unread count is `MessagePredicates.unreadInInbox`.
 /// - The preview can come from an older message than the newest visible one,
 ///   so it is a walk newest first, a page at a time, that stops at the first
 ///   message whose `conversationPreviewText` is not blank.
@@ -184,7 +183,7 @@ enum ConversationRollupBoundedReader {
         in context: NSManagedObjectContext
     ) throws -> Message? {
         try storedMessages(
-            matching: [NSPredicate(format: "conversation == %@ AND ANY labels.id == %@", conversationID, "INBOX")],
+            matching: [NSPredicate(format: "conversation == %@ AND hasInboxLabel == YES", conversationID)],
             excluding: excluded,
             limit: 1,
             in: context
@@ -211,9 +210,8 @@ enum ConversationRollupBoundedReader {
     ) throws -> Bool {
         try storedCount(
             matching: NSPredicate(
-                format: "conversation == %@ AND (isFromMe == YES OR ANY labels.id == %@)",
-                conversationID,
-                "SENT"
+                format: "conversation == %@ AND (isFromMe == YES OR hasSentLabel == YES)",
+                conversationID
             ),
             excluding: excluded,
             limit: 1,
@@ -235,7 +233,8 @@ enum ConversationRollupBoundedReader {
     }
 
     /// Stored messages matching every predicate, newest first (then by ID),
-    /// leaving out `excluded`, with their labels.
+    /// leaving out `excluded`. The rule reads flags alone (model 10), so no
+    /// label is prefetched.
     private static func storedMessages(
         matching predicates: [NSPredicate],
         excluding excluded: [NSManagedObjectID],
@@ -250,7 +249,6 @@ enum ConversationRollupBoundedReader {
         ]
         request.fetchLimit = limit
         request.includesPendingChanges = false
-        request.relationshipKeyPathsForPrefetching = ["labels"]
         return try context.fetch(request)
     }
 

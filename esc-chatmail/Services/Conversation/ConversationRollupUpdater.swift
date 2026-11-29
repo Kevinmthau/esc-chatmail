@@ -98,7 +98,7 @@ struct ConversationRollupUpdater: Sendable {
             snapshot = try ConversationRollupBoundedReader.snapshot(of: conversation, overlay: overlay, in: context)
         } catch {
             Log.error("Bounded rollup read failed; walking the conversation", category: .conversation, error: error)
-            Self.prefetchMessagesForWalk(of: conversation, labels: true, in: context)
+            Self.prefetchMessagesForWalk(of: conversation, in: context)
             updateRollups(for: conversation, myEmail: myEmail, normalizedSelfAddresses: normalizedSelfAddresses)
             return
         }
@@ -124,24 +124,23 @@ struct ConversationRollupUpdater: Sendable {
             return try ConversationRollupBoundedReader.senders(of: conversation, overlay: overlay, in: context)
         } catch {
             Log.error("Bounded sender read failed; walking the conversation", category: .conversation, error: error)
-            prefetchMessagesForWalk(of: conversation, labels: false, in: context)
+            prefetchMessagesForWalk(of: conversation, in: context)
             return .walking(conversation.messages ?? [])
         }
     }
 
-    /// Loads a bounded-route conversation's messages (and their labels, for a
-    /// rollup) in one fetch before a fallback walk: that conversation was
-    /// fetched without them, and walked bare it took a fault per message, one
-    /// more per message's labels, on a chat of thousands. A prefetch that
-    /// fails leaves the faults to the walk.
+    /// Loads a bounded-route conversation's messages in one fetch before a
+    /// fallback walk: that conversation was fetched without them, and walked
+    /// bare it took a fault per message on a chat of thousands. No label is
+    /// prefetched: the rule reads flags (model 10, `SystemLabel`). A prefetch
+    /// that fails leaves the faults to the walk.
     private static func prefetchMessagesForWalk(
         of conversation: Conversation,
-        labels: Bool,
         in context: NSManagedObjectContext
     ) {
         let request = Conversation.fetchRequest()
         request.predicate = NSPredicate(format: "SELF == %@", conversation.objectID)
-        request.relationshipKeyPathsForPrefetching = labels ? ["messages", "messages.labels"] : ["messages"]
+        request.relationshipKeyPathsForPrefetching = ["messages"]
         do {
             _ = try context.fetch(request)
         } catch {
@@ -160,7 +159,7 @@ struct ConversationRollupUpdater: Sendable {
     /// `updateRollupsForModified` routes: a conversation over
     /// `boundedRollupThreshold` stored messages is read with bounded queries
     /// and the context's unsaved messages, and walks only where a read fails;
-    /// the rest are fetched with their messages and labels and walked. Until
+    /// the rest are fetched with their messages and walked. Until
     /// 2026-11-28 each was walked in full, every row of a 20,000-message chat
     /// loaded with its labels (architecture review 2026-11, sync-persist-path#2,
     /// PR 538 review). A conversation whose batched fetch fails is resolved
@@ -173,7 +172,7 @@ struct ConversationRollupUpdater: Sendable {
         let (walkedIDs, boundedCounts) = partitionForRollup(conversationIDs, in: context)
         var conversations: [Conversation] = []
         for (ids, prefetching) in [
-            (Array(walkedIDs), ["messages", "messages.labels"]),
+            (Array(walkedIDs), ["messages"]),
             (Array(boundedCounts.keys), [])
         ] where !ids.isEmpty {
             let request = Conversation.fetchRequest()
@@ -222,7 +221,7 @@ struct ConversationRollupUpdater: Sendable {
                     continue
                 } catch {
                     Log.error("Bounded inline rollup read failed; walking the conversation", category: .conversation, error: error)
-                    Self.prefetchMessagesForWalk(of: conversation, labels: true, in: context)
+                    Self.prefetchMessagesForWalk(of: conversation, in: context)
                 }
             }
             ConversationRollupSnapshot.make(
@@ -298,10 +297,9 @@ struct ConversationRollupUpdater: Sendable {
         await context.perform {
             let request = Conversation.fetchRequest()
             request.fetchBatchSize = 50
-            // Prefetch relationships to avoid N+1 queries when accessing messages/labels/participants
+            // Prefetch relationships to avoid N+1 queries when accessing messages/participants
             request.relationshipKeyPathsForPrefetching = [
                 "messages",
-                "messages.labels",
                 "participants",
                 "participants.person"
             ]
@@ -335,7 +333,7 @@ struct ConversationRollupUpdater: Sendable {
         return await context.perform {
             // A conversation over the threshold is rolled up from bounded
             // queries (`ConversationRollupBoundedReader`); the rest are walked
-            // with their messages and labels prefetched, as before. Until
+            // with their messages prefetched (no labels since model 10). Until
             // 2026-11-28 every touched conversation was walked, every row and
             // its body text loaded (architecture review 2026-11, data-model#4).
             let (walkedIDs, boundedCounts) = self.partitionForRollup(conversationIDs, in: context)
@@ -344,7 +342,6 @@ struct ConversationRollupUpdater: Sendable {
             walkedRequest.predicate = NSPredicate(format: "SELF IN %@", walkedIDs)
             walkedRequest.relationshipKeyPathsForPrefetching = [
                 "messages",
-                "messages.labels",
                 "participants",
                 "participants.person"
             ]
@@ -394,10 +391,9 @@ struct ConversationRollupUpdater: Sendable {
             let request = Conversation.fetchRequest()
             request.predicate = ConversationPredicates.keyHashes(Array(keyHashes))
             request.fetchBatchSize = 50
-            // Prefetch relationships to avoid N+1 queries when accessing messages/labels/participants
+            // Prefetch relationships to avoid N+1 queries when accessing messages/participants
             request.relationshipKeyPathsForPrefetching = [
                 "messages",
-                "messages.labels",
                 "participants",
                 "participants.person"
             ]
@@ -599,7 +595,7 @@ struct ConversationRollupUpdater: Sendable {
             NSPredicate(
                 format: """
                 SUBQUERY(messages, $message,
-                    SUBQUERY($message.labels, $label, $label.id IN %@).@count == 0 AND (
+                    \(SystemLabel.chatExcluded.map { $0.absentFormat(on: "$message") }.joined(separator: " AND ")) AND (
                         ($message.cleanedSnippet != nil AND $message.cleanedSnippet != '' AND NOT ($message.cleanedSnippet MATCHES %@)) OR
                         ($message.chatPreviewText != nil AND $message.chatPreviewText != '' AND NOT ($message.chatPreviewText MATCHES %@)) OR
                         ($message.snippet != nil AND $message.snippet != '' AND NOT ($message.snippet MATCHES %@)) OR
@@ -607,7 +603,6 @@ struct ConversationRollupUpdater: Sendable {
                     )
                 ).@count > 0
                 """,
-                Array(MessagePersister.excludedMailboxLabelIDs),
                 whitespacePattern,
                 whitespacePattern,
                 whitespacePattern,
@@ -633,7 +628,7 @@ struct ConversationRollupUpdater: Sendable {
         let request = Conversation.fetchRequest()
         request.predicate = NSPredicate(format: "SELF IN %@", objectIDs)
         request.fetchBatchSize = objectIDs.count
-        request.relationshipKeyPathsForPrefetching = ["messages", "messages.labels"]
+        request.relationshipKeyPathsForPrefetching = ["messages"]
 
         return try context.fetch(request)
     }

@@ -237,7 +237,7 @@ final class MessageActions: ObservableObject {
         request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             NSPredicate(format: "SELF IN %@", messageObjectIDs),
             NSPredicate(format: "isUnread == YES"),
-            NSPredicate(format: "ANY labels.id == %@", "INBOX")
+            SystemLabel.inbox.predicate()
         ])
         request.fetchBatchSize = messageObjectIDs.count
         request.includesPendingChanges = false
@@ -414,12 +414,12 @@ final class MessageActions: ObservableObject {
             var markedIds: [String] = []
             let modificationDate = Date()
 
-            let messagesByID = Self.fetchMessagesWithLabels(messageIDs, in: context)
+            let messagesByID = Self.fetchMessages(messageIDs, in: context)
             for messageID in messageIDs {
                 guard let message = messagesByID[messageID] else { continue }
                 guard message.isUnread,
                       message.conversation?.objectID == conversationID,
-                      message.labels?.contains(where: { $0.id == "INBOX" }) == true else {
+                      message.hasInboxLabel else {
                     continue
                 }
 
@@ -527,13 +527,13 @@ final class MessageActions: ObservableObject {
         let context = coreDataStack.newBackgroundContext()
         return await context.perform {
             guard let message = try? context.existingObject(with: messageID) as? Message,
-                  let inboxLabel = message.labels?.first(where: { $0.id == "INBOX" }) else {
+                  message.hasInboxLabel else {
                 return nil
             }
 
             // Update local state and mark as locally modified for conflict detection
             let modificationDate = Date()
-            message.removeFromLabels(inboxLabel)
+            message.setSystemLabel(.inbox, present: false)
             message.localModifiedAt = modificationDate
             if let conversation = message.conversation,
                !Self.applyInboxRollup(to: conversation, overlaying: [message], in: context) {
@@ -598,10 +598,10 @@ final class MessageActions: ObservableObject {
 
         let kind: Kind
         /// A batch archives a conversation that has no messages (its rollup
-        /// is all there is to change), and a batch archive does nothing at
-        /// all when the store has no INBOX label. The single-conversation
-        /// actions leave an empty conversation alone, and a single archive
-        /// without an INBOX label still marks the conversation archived.
+        /// is all there is to change). The single-conversation actions leave
+        /// an empty conversation alone. Until model 10 a batch archive also
+        /// did nothing when the store had no INBOX label row; INBOX and SPAM
+        /// are flags now (`SystemLabel`), which need no row.
         let isBatch: Bool
 
         var pendingActionType: PendingAction.ActionType {
@@ -706,8 +706,8 @@ final class MessageActions: ObservableObject {
     /// `context.perform`.
     ///
     /// Every message of each conversation is stamped `localModifiedAt`, and
-    /// Report Spam adds SPAM to every one. INBOX is removed only where it is
-    /// set: removing a label a message does not carry changed nothing. A
+    /// Report Spam adds SPAM to every one. INBOX is cleared only where it is
+    /// set (`setSystemLabel` assigns only a changed flag). A
     /// conversation the store already has the action applied to is left as
     /// it is (`isAlreadyApplied`). The row names `sourceConversationId` and
     /// every Gmail ID the action stamped, and is dated with the stamps.
@@ -718,23 +718,6 @@ final class MessageActions: ObservableObject {
         in context: NSManagedObjectContext,
         savingWith save: BackgroundSave
     ) -> ConversationWideOutcome? {
-        let inboxLabel: Label?
-        let spamLabel: Label?
-        do {
-            inboxLabel = try fetchLabel(id: "INBOX", in: context)
-            spamLabel = mutation.kind == .reportSpam ? try fetchLabel(id: "SPAM", in: context) : nil
-        } catch {
-            // A label that could not be read is not a label the store
-            // lacks. Taken for one, a single archive marked the conversation
-            // archived and left every message in the inbox.
-            Log.error("Failed to read a label to \(mutation.operation)", category: .coreData, error: error)
-            return nil
-        }
-        if mutation.kind == .archive, mutation.isBatch, inboxLabel == nil {
-            Log.warning("INBOX label not found, cannot archive", category: .message)
-            return nil
-        }
-
         var outcome = ConversationWideOutcome()
         let modificationDate = Date()
 
@@ -742,13 +725,13 @@ final class MessageActions: ObservableObject {
             guard let conversation = try? context.existingObject(with: conversationID) as? Conversation else {
                 continue
             }
-            if isAlreadyApplied(mutation.kind, to: conversation, spamLabel: spamLabel, in: context) {
+            if isAlreadyApplied(mutation.kind, to: conversation, in: context) {
                 continue
             }
 
             let messages: [Message]
             do {
-                messages = try fetchMessagesWithLabels(of: conversation, in: context)
+                messages = try fetchMessages(of: conversation, in: context)
             } catch {
                 // A failed read is not an empty conversation: archiving it
                 // on that say-so would leave its messages in the inbox.
@@ -763,14 +746,8 @@ final class MessageActions: ObservableObject {
 
             switch mutation.kind {
             case .archive:
-                // Without an INBOX label there is nothing to remove, and the
-                // messages are left unstamped, as they were before this ran
-                // on a background context.
-                guard let inboxLabel else { break }
                 for message in messages {
-                    if message.labels?.contains(inboxLabel) == true {
-                        message.removeFromLabels(inboxLabel)
-                    }
+                    message.setSystemLabel(.inbox, present: false)
                     message.localModifiedAt = modificationDate
                     if let gmailMessageID = gmailMessageIDForConversationAction(message) {
                         outcome.messageIds.append(gmailMessageID)
@@ -778,12 +755,8 @@ final class MessageActions: ObservableObject {
                 }
             case .reportSpam:
                 for message in messages {
-                    if let inboxLabel, message.labels?.contains(inboxLabel) == true {
-                        message.removeFromLabels(inboxLabel)
-                    }
-                    if let spamLabel {
-                        message.addToLabels(spamLabel)
-                    }
+                    message.setSystemLabel(.inbox, present: false)
+                    message.setSystemLabel(.spam, present: true)
                     message.localModifiedAt = modificationDate
                     if let gmailMessageID = gmailMessageIDForConversationAction(message) {
                         outcome.messageIds.append(gmailMessageID)
@@ -828,13 +801,10 @@ final class MessageActions: ObservableObject {
     /// and queued a second Gmail action for the same messages.
     ///
     /// A count that fails answers false: the action then runs, and its own
-    /// reads decide whether anything is saved. Report Spam with no SPAM
-    /// label in the store labels nothing, so the store cannot say whether it
-    /// ran, and it runs again.
+    /// reads decide whether anything is saved.
     nonisolated private static func isAlreadyApplied(
         _ kind: ConversationWideMutation.Kind,
         to conversation: Conversation,
-        spamLabel: Label?,
         in context: NSManagedObjectContext
     ) -> Bool {
         guard conversation.archivedAt != nil,
@@ -852,13 +822,11 @@ final class MessageActions: ObservableObject {
             case .archive:
                 return true
             case .reportSpam:
-                guard spamLabel != nil else { return false }
                 let notSpam = NSFetchRequest<NSFetchRequestResult>(entityName: "Message")
-                notSpam.predicate = NSPredicate(
-                    format: "conversation == %@ AND SUBQUERY(labels, $label, $label.id == %@).@count == 0",
-                    conversation,
-                    "SPAM"
-                )
+                notSpam.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    MessagePredicates.inConversation(conversation),
+                    SystemLabel.spam.predicate(present: false)
+                ])
                 return try context.count(for: notSpam) == 0
             }
         } catch {
@@ -983,7 +951,7 @@ final class MessageActions: ObservableObject {
 
             for message in changedMessages where !message.isDeleted &&
                 message.conversation == conversation &&
-                message.labels?.contains(where: { $0.id == "INBOX" }) == true {
+                message.hasInboxLabel {
                 inboxCount += 1
                 if message.isUnread { unreadCount += 1 }
                 latestDate = max(latestDate ?? message.internalDate, message.internalDate)
@@ -1009,7 +977,10 @@ final class MessageActions: ObservableObject {
         var predicates = [
             unreadOnly
                 ? MessagePredicates.unreadInInbox(conversationObjectID: conversation.objectID)
-                : NSPredicate(format: "conversation == %@ AND ANY labels.id == %@", conversation, "INBOX")
+                : NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    MessagePredicates.inConversation(conversation),
+                    SystemLabel.inbox.predicate()
+                ])
         ]
         if !excludedIDs.isEmpty {
             predicates.append(NSPredicate(format: "NOT (SELF IN %@)", excludedIDs))
@@ -1032,15 +1003,15 @@ final class MessageActions: ObservableObject {
         return try context.fetch(request).first
     }
 
-    /// Every message of a conversation with its labels loaded, for a
-    /// conversation-wide action. Call inside `context.perform`.
-    nonisolated private static func fetchMessagesWithLabels(
+    /// Every message of a conversation, for a conversation-wide action. Call
+    /// inside `context.perform`. INBOX and SPAM are flags (`SystemLabel`), so
+    /// no label is prefetched.
+    nonisolated private static func fetchMessages(
         of conversation: Conversation,
         in context: NSManagedObjectContext
     ) throws -> [Message] {
         let request = Message.fetchRequest()
         request.predicate = MessagePredicates.inConversation(conversation)
-        request.relationshipKeyPathsForPrefetching = ["labels"]
         request.fetchBatchSize = markReadFetchChunkSize
         return try context.fetch(request)
     }
@@ -1058,15 +1029,15 @@ final class MessageActions: ObservableObject {
     nonisolated static let markReadFetchChunkSize = 500
 
     /// The messages of a mark-read batch that the store still has, by
-    /// objectID, with their labels loaded. Call inside `context.perform`.
+    /// objectID. Call inside `context.perform`.
     ///
-    /// One fetch per chunk, with the labels prefetched, replaces a row fault
-    /// and a labels fault for every message: a newsletter chat opened with
-    /// 5,000 unread took about 10,000 single-row round trips before its
-    /// badge cleared (`docs/scalability-review.md`,
+    /// One fetch per chunk replaces a row fault for every message (and,
+    /// until model 10 made INBOX a flag, a labels fault too): a newsletter
+    /// chat opened with 5,000 unread took about 10,000 single-row round trips
+    /// before its badge cleared (`docs/scalability-review.md`,
     /// `chat-open-unread-snapshot`). A chunk whose fetch fails marks nothing,
     /// as a message that could not be loaded did before.
-    nonisolated private static func fetchMessagesWithLabels(
+    nonisolated private static func fetchMessages(
         _ messageIDs: [NSManagedObjectID],
         in context: NSManagedObjectContext
     ) -> [NSManagedObjectID: Message] {
@@ -1081,7 +1052,6 @@ final class MessageActions: ObservableObject {
 
             let request = NSFetchRequest<Message>(entityName: "Message")
             request.predicate = NSPredicate(format: "SELF IN %@", chunk)
-            request.relationshipKeyPathsForPrefetching = ["labels"]
             request.returnsObjectsAsFaults = false
 
             do {
@@ -1097,19 +1067,6 @@ final class MessageActions: ObservableObject {
             }
         }
         return messagesByID
-    }
-
-    /// The label with this ID, or nil when the store has none. Throws when
-    /// the fetch failed, which is not the same answer: a caller that took a
-    /// failed read for a missing label changed the conversation and left the
-    /// label on its messages.
-    nonisolated private static func fetchLabel(
-        id: String,
-        in context: NSManagedObjectContext
-    ) throws -> Label? {
-        let request = Label.fetchRequest()
-        request.predicate = LabelPredicates.id(id)
-        return try context.fetch(request).first
     }
 
     nonisolated private static func applyArchivedConversationRollup(to conversation: Conversation, at date: Date) {
@@ -1152,8 +1109,8 @@ final class MessageActions: ObservableObject {
                 return
             }
             // Starring changes no rollup. It takes the conversation's turn
-            // because it writes the message's labels, as an archive of the
-            // same message does from another context.
+            // because it writes the message's mailbox state, as an archive of
+            // the same message does from another context.
             let conversationKeys = Self.conversationKeys(for: [message.conversation?.objectID])
             await self.rollupMutationSerializer.perform(conversationKeys: conversationKeys) { [weak self] in
                 guard let self,
@@ -1185,26 +1142,10 @@ final class MessageActions: ObservableObject {
             guard let message = try? context.existingObject(with: messageID) as? Message else {
                 return nil
             }
-            let existingStarLabel = message.labels?.first(where: { $0.id == "STARRED" })
-            guard isStarred != (existingStarLabel != nil) else { return nil }
-
-            if isStarred {
-                let starLabel: Label?
-                do {
-                    starLabel = try Self.fetchLabel(id: "STARRED", in: context)
-                } catch {
-                    // Not "no such label", which stars remotely only.
-                    Log.error("Not starring: the STARRED label could not be read", category: .coreData, error: error)
-                    return nil
-                }
-                if let starLabel {
-                    message.addToLabels(starLabel)
-                } else {
-                    Log.warning("STARRED label not found locally; queueing remote star only", category: .message)
-                }
-            } else if let existingStarLabel {
-                message.removeFromLabels(existingStarLabel)
-            }
+            // A flag (`SystemLabel`): it needs no STARRED row and reads no
+            // label's membership.
+            guard message.hasStarredLabel != isStarred else { return nil }
+            message.setSystemLabel(.starred, present: isStarred)
 
             let modificationDate = Date()
             message.localModifiedAt = modificationDate

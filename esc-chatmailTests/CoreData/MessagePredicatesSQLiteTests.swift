@@ -2,43 +2,47 @@ import XCTest
 import CoreData
 @testable import esc_chatmail
 
-/// Runs the chat visibility predicate against a real SQLite store. The
-/// in-memory store every other chat suite uses evaluates predicates in memory,
-/// where `NONE labels.id IN %@` means what it says. The SQLite store compiled
-/// `conversation.id == %@ AND NONE labels.id IN %@` to a label join that both
-/// dropped messages with no labels and kept excluded ones that also carry an
-/// allowed label (SPAM + INBOX). The just-sent (optimistic) reply has no labels
-/// until its sync echo arrives, so on device the transcript could not publish
-/// or anchor to it: the sent bubble appeared only when the echo landed, often
-/// under the keyboard.
+/// Runs the chat visibility and unread-INBOX predicates against a real SQLite
+/// store. The in-memory store every other chat suite uses evaluates
+/// predicates in memory. Until model 10 the exclusion was over `labels`, and
+/// the SQLite store compiled `conversation.id == %@ AND NONE labels.id IN %@`
+/// to a label join that both dropped messages with no labels and kept
+/// excluded ones that also carried an allowed label (SPAM + INBOX). The
+/// just-sent (optimistic) reply has no labels until its sync echo arrives, so
+/// on device the transcript could not publish or anchor to it: the sent
+/// bubble appeared only when the echo landed, often under the keyboard. Since
+/// model 10 the system labels are flags (`SystemLabel`), and these pin that a
+/// row with none set is kept and an excluded one dropped, on SQLite.
 final class MessagePredicatesSQLiteTests: XCTestCase {
+    @discardableResult
+    private func message(
+        _ id: String,
+        labels: Set<String> = [],
+        unread: Bool = false,
+        in conversation: Conversation,
+        context: NSManagedObjectContext
+    ) -> Message {
+        let builder = MessageBuilder().withId(id).inConversation(conversation)
+        let message = (unread ? builder.unread() : builder.read()).build(in: context)
+        message.setSystemLabels(fromGmailLabelIDs: labels)
+        return message
+    }
+
     private func makeThread(
         in context: NSManagedObjectContext
     ) -> Conversation {
         let conversation = ConversationBuilder().build(in: context)
-        let inbox = LabelBuilder().withId("INBOX").build(in: context)
-        let spam = LabelBuilder().withId("SPAM").build(in: context)
-
-        MessageBuilder()
-            .withId("optimistic-reply")
-            .inConversation(conversation)
-            .build(in: context)
-        MessageBuilder()
-            .withId("inbox-message")
-            .inConversation(conversation)
-            .build(in: context)
-            .labels = [inbox]
-        MessageBuilder()
-            .withId("spam-message")
-            .inConversation(conversation)
-            .build(in: context)
-            .labels = [spam, inbox]
+        message("optimistic-reply", in: conversation, context: context)
+        message("inbox-message", labels: ["INBOX"], in: conversation, context: context)
+        message("spam-message", labels: ["SPAM", "INBOX"], in: conversation, context: context)
+        message("trash-message", labels: ["TRASH"], in: conversation, context: context)
+        message("draft-message", labels: ["DRAFT"], in: conversation, context: context)
         return conversation
     }
 
-    /// Revert-check: restoring `NONE labels.id IN %@` in
-    /// `MessagePredicates.visibleInChat(conversationId:)` fetches
-    /// ["spam-message", "inbox-message"] here.
+    /// Revert-check: dropping the SPAM term from
+    /// `MessagePredicates.notInExcludedMailbox` fetches "spam-message" here
+    /// too, and dropping the TRASH or DRAFT term the other.
     func testVisibleInChatByConversationId_sqliteStore_keepsUnlabeledMessageAndExcludesSpam() throws {
         let stack = TestCoreDataStack(storeKind: .sqlite)
         let context = stack.viewContext
@@ -56,10 +60,8 @@ final class MessagePredicatesSQLiteTests: XCTestCase {
         }
     }
 
-    /// Revert-check: restoring `NONE labels.id IN %@` in
-    /// `MessagePredicates.visibleInChat(conversation:)` fetches
-    /// ["spam-message", "inbox-message"] here (its count is also 2, which is
-    /// why the fetched IDs are asserted).
+    /// Revert-check: `visibleInChat(conversation:)` without
+    /// `notInExcludedMailbox` fetches every message of the thread.
     func testVisibleInChatByConversation_sqliteStore_keepsUnlabeledMessageAndExcludesSpam() throws {
         let stack = TestCoreDataStack(storeKind: .sqlite)
         let context = stack.viewContext
@@ -81,20 +83,16 @@ final class MessagePredicatesSQLiteTests: XCTestCase {
         }
     }
 
-    /// Revert-check: `NONE labels.id IN %@` in
-    /// `MessagePredicates.visibleInChat(conversationObjectID:)` fetches
-    /// ["spam-message", "inbox-message"] here, and dropping its
-    /// `conversation == %@` adds "other-chat-message".
+    /// Revert-check: `visibleInChat(conversationObjectID:)` without
+    /// `notInExcludedMailbox` fetches the excluded messages too, and dropping
+    /// its `conversation == %@` adds "other-chat-message".
     func testVisibleInChatByConversationObjectID_sqliteStore_matchesTheOtherForms() throws {
         let stack = TestCoreDataStack(storeKind: .sqlite)
         let context = stack.viewContext
 
         try context.performAndWait {
             let conversation = makeThread(in: context)
-            MessageBuilder()
-                .withId("other-chat-message")
-                .inConversation(ConversationBuilder().build(in: context))
-                .build(in: context)
+            message("other-chat-message", in: ConversationBuilder().build(in: context), context: context)
             try context.save()
             let conversationID = conversation.objectID
             XCTAssertFalse(conversationID.isTemporaryID)
@@ -112,8 +110,8 @@ final class MessagePredicatesSQLiteTests: XCTestCase {
     ///
     /// Revert-check: dropping `conversation == %@` from
     /// `MessagePredicates.unreadInInbox` adds "other-chat-unread", dropping
-    /// `isUnread != NO` adds "read-inbox", and dropping the label term adds
-    /// "unread-not-in-inbox".
+    /// `isUnread != NO` adds "read-inbox", and dropping the INBOX flag term
+    /// adds "unread-not-in-inbox".
     ///
     /// HONEST SCOPE: `isUnread == YES` in place of `isUnread != NO` selects
     /// the same rows and passes this test. What that spelling costs is the
@@ -125,19 +123,12 @@ final class MessagePredicatesSQLiteTests: XCTestCase {
         try context.performAndWait {
             let conversation = ConversationBuilder().build(in: context)
             let otherConversation = ConversationBuilder().build(in: context)
-            let inbox = LabelBuilder().withId("INBOX").build(in: context)
-            let important = LabelBuilder().withId("IMPORTANT").build(in: context)
 
-            MessageBuilder().withId("unread-inbox").unread().inConversation(conversation)
-                .build(in: context).labels = [inbox]
-            MessageBuilder().withId("unread-inbox-and-important").unread().inConversation(conversation)
-                .build(in: context).labels = [inbox, important]
-            MessageBuilder().withId("read-inbox").read().inConversation(conversation)
-                .build(in: context).labels = [inbox]
-            MessageBuilder().withId("unread-not-in-inbox").unread().inConversation(conversation)
-                .build(in: context).labels = [important]
-            MessageBuilder().withId("other-chat-unread").unread().inConversation(otherConversation)
-                .build(in: context).labels = [inbox]
+            message("unread-inbox", labels: ["INBOX"], unread: true, in: conversation, context: context)
+            message("unread-inbox-and-starred", labels: ["INBOX", "STARRED"], unread: true, in: conversation, context: context)
+            message("read-inbox", labels: ["INBOX"], in: conversation, context: context)
+            message("unread-not-in-inbox", labels: ["STARRED"], unread: true, in: conversation, context: context)
+            message("other-chat-unread", labels: ["INBOX"], unread: true, in: otherConversation, context: context)
             try context.save()
             let conversationID = conversation.objectID
             context.reset()
@@ -147,7 +138,7 @@ final class MessagePredicatesSQLiteTests: XCTestCase {
 
             XCTAssertEqual(
                 try context.fetch(request).map(\.id).sorted(),
-                ["unread-inbox", "unread-inbox-and-important"]
+                ["unread-inbox", "unread-inbox-and-starred"]
             )
             XCTAssertEqual(try context.count(for: request), 2)
         }

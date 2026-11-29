@@ -331,12 +331,13 @@ extension DataCleanupService {
     }
 
     /// Removes stale Label entities that have no associated messages.
-    /// Excludes system labels (INBOX, SENT, etc.) that should always exist.
+    /// Skips system labels, which have no rows since model 10 (`SystemLabel`):
+    /// counting a system label's members, were a row left, would read a
+    /// mailbox-sized set.
     func removeStaleLabels(in context: NSManagedObjectContext) async {
         let startTime = CFAbsoluteTimeGetCurrent()
 
-        // System labels that should never be removed
-        let systemLabels = Set(["INBOX", "SENT", "TRASH", "DRAFT", "SPAM", "STARRED", "IMPORTANT", "UNREAD", "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"])
+        let systemLabels = SystemLabel.reservedIDs
 
         await context.perform {
             let request = Label.fetchRequest()
