@@ -68,6 +68,43 @@ final class ConversationSearchServiceTests: XCTestCase {
         XCTAssertEqual(changes, 1)
     }
 
+    /// A card renamed while the search is on screen changes its results without another
+    /// keystroke: the Contacts coordinator's broadcast asks again, and a card renamed away
+    /// stops matching. A sync's name write, which names its addresses, asks nothing.
+    // Revert-check: `self?.lookUpCardAddresses()` in the broadcast's observer (the old
+    // card's address stays); publishing only a non-empty answer (with `!addresses.isEmpty`
+    // back in the guard, the renamed card keeps matching); and the observer's guard on an
+    // all-names change (the sync's write asks again and its answer lands).
+    func testCardAddresses_theContactsBroadcast_asksAgain() async throws {
+        let center = NotificationCenter()
+        let cards = CardAnswer(["bob@x.example"])
+        let service = ConversationSearchService(
+            debounceInterval: 0,
+            clock: FakeSyncClock(),
+            cardAddressLookup: { _ in cards.addresses },
+            notificationCenter: center
+        )
+        var changes = 0
+        service.onCardAddressesChange = { changes += 1 }
+
+        service.searchText = "smith"
+        await waitUntil { service.cardAddresses == ["bob@x.example"] }
+        cards.addresses = []
+        center.post(name: .personDisplayInfoDidChange, object: nil)
+        await waitUntil { service.cardAddresses.isEmpty }
+        XCTAssertEqual(changes, 2)
+
+        cards.addresses = ["carol@x.example"]
+        center.post(
+            name: .personDisplayInfoDidChange,
+            object: nil,
+            userInfo: [PersonDisplayInfoChangeNotification.emailsUserInfoKey: ["bob@x.example"]]
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(service.cardAddresses, [])
+        XCTAssertEqual(changes, 2)
+    }
+
     // Revert-check: the `searchText.isEmpty` fast path in
     // ConversationSearchService.debounceSearch — routing the empty query
     // through the debounce task would leave `debouncedSearchText` at "abc"
@@ -175,5 +212,20 @@ private actor AnswerGate {
         isOpen = true
         waiters.forEach { $0.resume() }
         waiters.removeAll()
+    }
+}
+
+/// What the card lookup answers, changed by the test; `lock` guards it.
+private final class CardAnswer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Set<String>
+
+    init(_ addresses: Set<String>) {
+        stored = addresses
+    }
+
+    var addresses: Set<String> {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }

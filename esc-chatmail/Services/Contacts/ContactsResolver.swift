@@ -327,6 +327,10 @@ actor ContactsResolver: ContactsResolving {
     /// a lookup writes no card name into it). Answered from the email index, on this actor,
     /// never on the main thread; empty without access or when the index cannot be read.
     ///
+    /// Under limited access the email index is not kept (`currentEmailIndex`), so each
+    /// debounced query walks the cards the user shared; that walk is small and off the main
+    /// thread.
+    ///
     /// - Parameter excluding: Addresses never answered, normalized: the user's own, which
     ///   every conversation has and no list title shows, so the user's own card matching
     ///   would match every chat.
