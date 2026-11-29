@@ -102,6 +102,8 @@ extension ConversationListDependencies {
             conversationManager: resolvedConversationManager,
             notificationCenter: notificationCenter,
             launchRepairTaskPriority: launchRepairTaskPriority,
+            // Never the test machine's own power or thermal state.
+            launchRepairDeviceIsConstrained: { _ in false },
             makeConversationSearchService: { resolvedSearchService },
             makeConversationSelectionService: { resolvedSelectionService },
             makeConversationFilterService: { resolvedFilterService }
