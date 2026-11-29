@@ -404,6 +404,47 @@ final class SyncRunCoordinatorTests: XCTestCase {
         }
     }
 
+    /// A held lease stays active while `beginQuiescence` waits for it; the request it was
+    /// granted for does not. That difference is what a batch pass asks before each write.
+    ///
+    /// Revert-check: dropping `request.generation == accountGeneration` from
+    /// `isAccountWorkRequestCurrent` answers true for the old request once the transition
+    /// has ended.
+    /// HONEST SCOPE: the `!isQuiescing` term is not pinned on its own: `beginQuiescence`
+    /// moves the generation on as it starts, so a request made before it is already stale.
+    /// The term keeps the answer from depending on where that bump is made.
+    func testIsAccountWorkRequestCurrent_isFalseOnceQuiescingAndForAnOlderGeneration() async {
+        let coordinator = SyncRunCoordinator()
+        guard let request = await coordinator.makeAccountWorkRequest(),
+              let lease = await coordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
+            return XCTFail("Expected an account-work lease on an idle coordinator")
+        }
+        let currentBefore = await coordinator.isAccountWorkRequestCurrent(request)
+        XCTAssertTrue(currentBefore)
+
+        let quiescence = Task { await coordinator.beginQuiescence() }
+        let deadline = Date().addingTimeInterval(10)
+        while !(await coordinator.isBoundaryHeld()), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let leaseActiveWhileQuiescing = await coordinator.isActiveRun(lease)
+        let currentWhileQuiescing = await coordinator.isAccountWorkRequestCurrent(request)
+        XCTAssertTrue(leaseActiveWhileQuiescing, "Precondition: quiescence waits for the held lease")
+        XCTAssertFalse(currentWhileQuiescing)
+
+        await coordinator.endRun(lease)
+        await quiescence.value
+        await coordinator.endQuiescence()
+        let currentAfterTransition = await coordinator.isAccountWorkRequestCurrent(request)
+        XCTAssertFalse(currentAfterTransition, "A request from before the transition stays refused")
+
+        guard let fresh = await coordinator.makeAccountWorkRequest() else {
+            return XCTFail("Expected a request once the transition has ended")
+        }
+        let freshIsCurrent = await coordinator.isAccountWorkRequestCurrent(fresh)
+        XCTAssertTrue(freshIsCurrent)
+    }
+
     /// Revert-check: fails if `beginQuiescence()` returns while a non-exclusive
     /// lease is outstanding — for example if its drain loop is narrowed back to
     /// the exclusive run only. There is no active run here, so the old

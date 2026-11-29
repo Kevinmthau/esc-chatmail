@@ -321,6 +321,7 @@ final class ConversationLaunchRepairCoordinator {
                     await self.prepareAndSaveChatPreviewBatch(
                         pass: pass,
                         lease: lease,
+                        request: request,
                         checkpoint: batchCheckpoint,
                         retryAfter: batchRetryCursor
                     )
@@ -370,10 +371,11 @@ final class ConversationLaunchRepairCoordinator {
     private func prepareAndSaveChatPreviewBatch(
         pass: ChatPreviewPass,
         lease: SyncRun,
+        request: AccountWorkRequest,
         checkpoint: ChatPreviewRepair.Checkpoint,
         retryAfter retryCursor: ChatPreviewRepair.RetryCursor?
     ) async -> ChatPreviewRepair.Batch? {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
         context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
         do {
@@ -383,7 +385,7 @@ final class ConversationLaunchRepairCoordinator {
                 retryAfter: retryCursor,
                 limit: Self.chatPreviewRepairBatchSize
             )
-            guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease),
+            guard !Task.isCancelled, await batchMayWrite(lease, for: request),
                   await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
                 await context.perform { context.rollback() }
                 return nil
@@ -518,7 +520,7 @@ final class ConversationLaunchRepairCoordinator {
             }
             // One release for every outcome of the batch: a leaked lease hangs
             // every later sign-out.
-            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, before: cursor)
+            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, request: request, before: cursor)
             await accountWorkCoordinator.endRun(lease)
             // A failed or refused batch leaves the cursor where it was; the
             // next launch or sync completion retries from there.
@@ -534,9 +536,10 @@ final class ConversationLaunchRepairCoordinator {
     private func prepareAndSaveRichContentVerdictBatch(
         _ backfill: RichContentVerdictBackfill,
         lease: SyncRun,
+        request: AccountWorkRequest,
         before cursor: String?
     ) async -> RichContentVerdictBackfill.Batch? {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
         // Store-trump: a row sync or the refresher stamped while this batch
         // classified carries the fresher verdict, and must win.
@@ -548,7 +551,7 @@ final class ConversationLaunchRepairCoordinator {
                 limit: Self.richContentVerdictBackfillBatchSize
             )
             guard !Task.isCancelled,
-                  await accountWorkCoordinator.isActiveRun(lease),
+                  await batchMayWrite(lease, for: request),
                   await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
                 await context.perform { context.rollback() }
                 return nil
@@ -570,6 +573,21 @@ final class ConversationLaunchRepairCoordinator {
             Log.error("Rich content verdict backfill will retry after an incomplete batch", category: .conversation, error: error)
             return nil
         }
+    }
+
+    /// Whether a batch under `lease`, made for `request`, may go on: the lease is still
+    /// held and no account transition has started since the request (architecture review
+    /// 2026-11, concurrency-model#2). A held lease stays active while `beginQuiescence`
+    /// waits for it, so until 2026-11-29 a batch already queued on the cleanup-sensitive
+    /// gate when a sign-out began ran whole and saved, and the sign-out waited for it.
+    /// Asked at each batch's start and again before its save. A refusal saves nothing and
+    /// advances no checkpoint, cursor or flag, so work a batch derived and did not save is
+    /// done again by the pass's next run; the caller releases the lease as on any other
+    /// path. Two hops to the account boundary, neither of which waits, so a lease holder
+    /// may ask it.
+    private func batchMayWrite(_ lease: SyncRun, for request: AccountWorkRequest) async -> Bool {
+        guard await accountWorkCoordinator.isActiveRun(lease) else { return false }
+        return await accountWorkCoordinator.isAccountWorkRequestCurrent(request)
     }
 
     /// `storage.saveIfNeeded` blocks its caller for the commit, and for the
@@ -641,7 +659,7 @@ final class ConversationLaunchRepairCoordinator {
             }
             // One release for every outcome of the chunk: a leaked lease hangs
             // every later sign-out.
-            let chunk = await refreshConversationNameChunk(lease: lease, remainingIDs: remainingIDs)
+            let chunk = await refreshConversationNameChunk(lease: lease, request: request, remainingIDs: remainingIDs)
             await accountWorkCoordinator.endRun(lease)
             guard let chunk else { return }
             examinedCount += chunk.examinedCount
@@ -665,9 +683,10 @@ final class ConversationLaunchRepairCoordinator {
     /// chunk is kept and no flag is latched.
     private func refreshConversationNameChunk(
         lease: SyncRun,
+        request: AccountWorkRequest,
         remainingIDs listedIDs: [NSManagedObjectID]?
     ) async -> ConversationNameRefreshChunk? {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
         let allIDs: [NSManagedObjectID]
         if let listedIDs {
@@ -689,7 +708,7 @@ final class ConversationLaunchRepairCoordinator {
             return nil
         }
         guard !Task.isCancelled,
-              await accountWorkCoordinator.isActiveRun(lease),
+              await batchMayWrite(lease, for: request),
               await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
             await context.perform { context.rollback() }
             return nil
@@ -749,7 +768,7 @@ final class ConversationLaunchRepairCoordinator {
                 return
             }
             // One release for every outcome: a leaked lease hangs every later sign-out.
-            let didComplete = await repairListConversationTitles(lease: lease)
+            let didComplete = await repairListConversationTitles(lease: lease, request: request)
             await accountWorkCoordinator.endRun(lease)
             if didComplete {
                 hasCompletedListConversationTitleRepair = true
@@ -757,8 +776,8 @@ final class ConversationLaunchRepairCoordinator {
         }
     }
 
-    private func repairListConversationTitles(lease: SyncRun) async -> Bool {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return false }
+    private func repairListConversationTitles(lease: SyncRun, request: AccountWorkRequest) async -> Bool {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return false }
         let context = storage.makeBackgroundContext()
         // Store-trump on purpose, mirroring the preview repair (opposite
         // of the app-wide object-trump default): a sync run starting
@@ -779,7 +798,7 @@ final class ConversationLaunchRepairCoordinator {
         // A refused lease or a failed save leaves the pass incomplete, so a
         // later runLaunchRepairsIfNeeded() can retry it this launch.
         guard !Task.isCancelled,
-              await accountWorkCoordinator.isActiveRun(lease),
+              await batchMayWrite(lease, for: request),
               await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
             await context.perform { context.rollback() }
             return false
@@ -845,7 +864,7 @@ final class ConversationLaunchRepairCoordinator {
             let archivedCount: Int?
             do {
                 archivedCount = try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
-                    await self.archiveMessagelessConversationsAndSave(lease: sweepLease)
+                    await self.archiveMessagelessConversationsAndSave(lease: sweepLease, request: request)
                 }
             } catch {
                 // Cancelled while queued on the gate (the only error the
@@ -869,7 +888,7 @@ final class ConversationLaunchRepairCoordinator {
                 }
                 // One release for every outcome of the batch: a leaked lease
                 // hangs every later sign-out.
-                let batch = await repairMissingConversationPreviewBatch(lease: lease, startingAt: offset)
+                let batch = await repairMissingConversationPreviewBatch(lease: lease, request: request, startingAt: offset)
                 await accountWorkCoordinator.endRun(lease)
                 guard let result = batch else { return }
                 totalRepairedCount += result.repairedCount
@@ -908,9 +927,10 @@ final class ConversationLaunchRepairCoordinator {
     /// refused lease or a failed save, which keep nothing and latch nothing.
     private func repairMissingConversationPreviewBatch(
         lease: SyncRun,
+        request: AccountWorkRequest,
         startingAt offset: Int
     ) async -> ConversationPreviewRepairResult? {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
         // Store-trump on purpose (opposite of the app-wide object-trump
         // default): if live sync saves fresher rollups while this pass
@@ -920,7 +940,7 @@ final class ConversationLaunchRepairCoordinator {
         let result = await conversationManager.repairMissingConversationPreviews(in: context, startingAt: offset)
         guard result.repairedCount > 0 else { return result }
         guard !Task.isCancelled,
-              await accountWorkCoordinator.isActiveRun(lease),
+              await batchMayWrite(lease, for: request),
               await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
             await context.perform { context.rollback() }
             return nil
@@ -932,8 +952,8 @@ final class ConversationLaunchRepairCoordinator {
     /// pending anchors and persist the archive while holding the same gate as
     /// optimistic graph creation, failing closed if either operation fails.
     /// Runs inside that gate, under `lease`, on a context of its own.
-    private func archiveMessagelessConversationsAndSave(lease: SyncRun) async -> Int? {
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else { return nil }
+    private func archiveMessagelessConversationsAndSave(lease: SyncRun, request: AccountWorkRequest) async -> Int? {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
         // Store-trump, as for the preview batches: a store version a sync
         // saved meanwhile wins over the values this sweep holds.
@@ -959,7 +979,7 @@ final class ConversationLaunchRepairCoordinator {
             excludingConversationIDs: pendingConversationIDs
         )
         guard archivedCount > 0 else { return 0 }
-        guard !Task.isCancelled, await accountWorkCoordinator.isActiveRun(lease) else {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else {
             await context.perform { context.rollback() }
             return nil
         }
