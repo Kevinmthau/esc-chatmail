@@ -403,19 +403,30 @@ extension DataCleanupService {
     /// can resolve to a different display name or avatar from one fetch to the
     /// next.
     ///
-    /// Both Person relationships cascade on delete, and a cascade that fired
-    /// before its participations were moved would strand participant-less
+    /// A Person's conversation participations cascade on delete, and a cascade
+    /// that fired before they were moved would strand participant-less
     /// conversations — the exact failure the serializer's commit-the-whole-graph
     /// design exists to prevent. Core Data defers cascade propagation to
     /// `processPendingChanges`, and anything that forces a pending-changes pass
     /// in between (a fetch, a relationship fault) lets the cascade win. The
     /// repoint begins with a `MessageParticipant` fetch, so the order is
     /// required, not defensive: a loser deleted before its repoint has its
-    /// participations cascaded away by that fetch. `DuplicatePersonMergeTests`'
-    /// `testRepointsParticipationsInsteadOfCascadingThemAway` and
-    /// `testMovesMessageParticipationsAndCollapsesRedundantOnes` pin it. Losers
-    /// are deleted through the graph rather than by NSBatchDeleteRequest, which
-    /// would cascade in the store behind the context's back.
+    /// conversation participations cascaded away by that fetch.
+    /// `DuplicatePersonMergeTests`' `testRepointsParticipationsInsteadOfCascadingThemAway`
+    /// pins it. Losers are deleted through the graph rather than by
+    /// NSBatchDeleteRequest, which would cascade in the store behind the
+    /// context's back.
+    ///
+    /// Message participations no longer cascade: model 9 gave
+    /// `MessageParticipant.person` no inverse, so deleting a Person neither
+    /// deletes nor nullifies the rows that name it. One left on a deleted loser
+    /// keeps naming the deleted row, and the save raises no error (measured on
+    /// the in-memory test store, where the row then reads nil; on SQLite the
+    /// key names a row that is gone, which is the dangling fault the review
+    /// warned of, not measured). So the repoint must move every one of them
+    /// before the delete, and a loser whose rows could not be read is kept
+    /// (`testMovesMessageParticipationsAndCollapsesRedundantOnes`,
+    /// `testParticipationFetchFails_keepsTheLoserAndItsParticipations`).
     func mergeDuplicatePersons(in context: NSManagedObjectContext) async {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -455,8 +466,10 @@ extension DataCleanupService {
                     } catch {
                         // Nothing was moved (the reads come first), and the
                         // loser must not be deleted with its participations
-                        // still on it: its cascade would take them along. Both
-                        // rows stay, and the next cleanup merges them.
+                        // still on it: its cascade would take the conversation
+                        // ones along, and the message ones would be left
+                        // naming a deleted row (model 9: no inverse). Both rows
+                        // stay, and the next cleanup merges them.
                         Log.error("Failed to read a duplicate person's participations; keeping the row", category: .coreData, error: error)
                         continue
                     }
@@ -579,21 +592,38 @@ extension DataCleanupService {
     /// `ScaleQueryPlanTests` pins the message index. The fetch includes the
     /// context's unsaved changes, and the filter reads each row's person as the
     /// context has it. Call on the context's queue.
+    ///
+    /// The fetch returns every participant row of each message, not only the
+    /// person's: about 240,000 rows at S2 for a duplicate of the user's own
+    /// Person, whose loser is on every message. So the messages are asked
+    /// about `chunkSize` at a time, each chunk's rows let go before the next,
+    /// which bounds the peak at a chunk's rows (not measured).
     static func messageParticipationKeys(
         of person: Person,
         among messages: [Message],
+        chunkSize: Int = messageParticipationKeysChunkSize,
         in context: NSManagedObjectContext
     ) throws -> Set<String> {
         guard !messages.isEmpty else { return [] }
-        let request = MessageParticipant.fetchRequest()
-        request.predicate = NSPredicate(format: "message IN %@", messages)
         let personID = person.objectID
-        return Set(try context.fetch(request).compactMap { participation -> String? in
-            guard participation.person?.objectID == personID,
-                  let message = participation.message else { return nil }
-            return Self.messageParticipationKey(message: message, kind: participation.kind)
-        })
+        var keys = Set<String>()
+        for start in stride(from: 0, to: messages.count, by: max(chunkSize, 1)) {
+            let chunk = Array(messages[start..<min(start + max(chunkSize, 1), messages.count)])
+            try autoreleasepool {
+                let request = MessageParticipant.fetchRequest()
+                request.predicate = NSPredicate(format: "message IN %@", chunk)
+                for participation in try context.fetch(request) {
+                    guard participation.person?.objectID == personID,
+                          let message = participation.message else { continue }
+                    keys.insert(Self.messageParticipationKey(message: message, kind: participation.kind))
+                }
+            }
+        }
+        return keys
     }
+
+    /// How many of a loser's messages one survivor fetch asks about.
+    static let messageParticipationKeysChunkSize = 300
 
     /// The message participations of `persons`, by person, read by a fetch of
     /// `MessageParticipant` (`person IN %@`). Never through

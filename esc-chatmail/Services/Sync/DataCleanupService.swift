@@ -41,9 +41,11 @@ struct DataCleanupService: Sendable {
             now: Date = Date(),
             defaults: UserDefaults = .standard
         ) -> Bool {
-            let lastRun = defaults.double(forKey: lastRunTimeKey)
-            guard lastRun > 0 else { return true }
-            return now.timeIntervalSince1970 - lastRun >= interval
+            WallClockCadence.isDue(
+                lastRun: defaults.double(forKey: lastRunTimeKey),
+                interval: interval,
+                now: now.timeIntervalSince1970
+            )
         }
 
         static func markRun(

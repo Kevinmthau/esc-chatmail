@@ -201,6 +201,10 @@ final class EmailPreviewSourceLoader: EmailPreviewSourceLoading, @unchecked Send
         ) else {
             return nil
         }
+        // A producer cancelled with its last caller gets no parse from the provider, and the
+        // extractor and classifier would then parse the HTML themselves, outside the provider's
+        // permits, for a source the cache discards.
+        guard !Task.isCancelled else { return nil }
         let extractedContent = EmailPreviewContentExtractor.extract(
             canonicalHTML: canonicalHTML,
             bodyText: canonicalContent.plainText,

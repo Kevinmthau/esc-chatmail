@@ -12,10 +12,11 @@ import CoreData
 /// read the whole of it into the writing context, and every sync run, every
 /// background task and every cleanup pass starts with a context that has not
 /// read it yet (review item `inverse-tomany-hub-fault-tax`). So these tests
-/// ask two things of the context after the write and its save: are the two
-/// relationships still faults, and how many objects did the context register.
-/// Neither is a timing, and neither can be seen on an in-memory store or on a
-/// store of a few hundred rows.
+/// ask three things of the context after the write and its save: is the
+/// INBOX label's `messages` still a fault, how many participant rows did the
+/// context register (model 9 left the user's Person no inverse to ask), and
+/// how many objects did it register in all. None is a timing, and none can be
+/// seen on an in-memory store or on a store of a few hundred rows.
 ///
 /// The context under test keeps what it registers (`makeContextUnderTest`).
 /// A context holds a row it has not changed weakly, so after the save a row
@@ -25,39 +26,54 @@ import CoreData
 /// untouched faults. Keeping the rows is the only difference from a sync
 /// run's context, and it changes what the context forgets, not what it reads.
 ///
-/// KNOWN GAPS. Today every one of these writes but the unchanged refetch
-/// reads a hub, so the assertions that say it must not are wrapped in
+/// KNOWN GAPS. Model 9 took the user's Person off as a hub (it dropped the
+/// inverse `Person.messageParticipations`), so no write here reads the user's
+/// participations. Every write but the unchanged refetch still reads the INBOX
+/// label's members, so the assertions that say it must not are wrapped in
 /// `XCTExpectFailure`, each naming what was measured (iOS 27.0 simulator,
-/// 2026-11-16). `XCTExpectFailure` is
+/// 2026-11-16 and 2026-11-28); they come off with the denormalized label
+/// flags. `XCTExpectFailure` is
 /// strict: once the fix lands the assertion passes, the test fails with "no
 /// failure was recorded", and the wrapper comes off in that fix's own change,
 /// which gives the assertion its `Revert-check:`. An assertion outside a
 /// wrapper holds today and must keep holding.
 ///
-/// HONEST SCOPE: nothing here can be revert-checked against a fix that does
-/// not exist yet. What each test checks outside its wrappers (the write
-/// happened, the row is as expected) is what keeps a broken fixture from
-/// counting as the expected failure.
+/// HONEST SCOPE: a write whose fix does not exist yet cannot be revert-checked;
+/// what each such test checks outside its wrappers (the write happened, the
+/// row is as expected) is what keeps a broken fixture from counting as the
+/// expected failure. The unchanged refetch's fix exists, and its test names its
+/// `Revert-check:`.
 final class ScaleHubFaultTests: XCTestCase {
     private static let selfEmail = ScaleStorePlan.selfEmail
 
-    /// Far above what one message needs and far below either hub (97,031
-    /// and 120,000 members), so the bound says "in proportion to the write"
-    /// without pinning a count that moves with every rollup change. Of the
-    /// 217,062 objects the new-message write registers today, 29 are not a
-    /// hub's members.
+    /// Far above what one message needs and far below the INBOX label's
+    /// 97,031 members (and the user's 120,000 participations, a hub until
+    /// model 9), so the bound says "in proportion to the write" without
+    /// pinning a count that moves with every rollup change. Of the 97,039
+    /// objects the new-message write registers today, 8 are not INBOX
+    /// members.
     private static let registeredObjectBound = 1_000
 
     /// Someone who writes to the user now and then, not one of the 25 people
-    /// who post to the seeded mailing list: a sender's own
-    /// `messageParticipations` is read by a new message too, and a list
+    /// who post to the seeded mailing list: until model 9 a sender's own
+    /// `messageParticipations` was read by a new message too, and a list
     /// sender has 800 of them.
     private static let ordinarySenderIndex = 4_000
 
     private struct ContextState {
         let inboxMembersAreFault: Bool
-        let selfParticipationsAreFault: Bool
+        /// How many participant rows the context registered. Until model 9
+        /// a write that set a participant's person read the user's whole
+        /// `Person.messageParticipations` (120,000 rows at S2); model 9 has no
+        /// such inverse to ask `hasFault` of, so the rows are counted.
+        let registeredParticipantCount: Int
         let registeredObjectCount: Int
+
+        /// The user's participations were not read: far fewer participant
+        /// rows than the self hub holds.
+        var selfParticipationsAreUnread: Bool {
+            registeredParticipantCount < ScaleHubFaultTests.registeredObjectBound
+        }
     }
 
     private var stack: TestCoreDataStack!
@@ -107,9 +123,10 @@ final class ScaleHubFaultTests: XCTestCase {
     /// Reads the context as the write and its save left it.
     private func state(of context: NSManagedObjectContext) async throws -> ContextState {
         try await context.perform {
-            // Counted first: the two fetches below register a hub row the
-            // write never touched.
+            // Counted first: the fetch below registers a hub row the write
+            // never touched.
             let registeredObjectCount = context.registeredObjects.count
+            let registeredParticipantCount = context.registeredObjects.filter { $0 is MessageParticipant }.count
 
             // A fetch returns the row the context already holds, as the write
             // left it, and a row the write never registered comes back with
@@ -118,13 +135,9 @@ final class ScaleHubFaultTests: XCTestCase {
             labelRequest.predicate = NSPredicate(format: "id == %@", "INBOX")
             let inbox = try XCTUnwrap(try context.fetch(labelRequest).first)
 
-            let personRequest = NSFetchRequest<Person>(entityName: "Person")
-            personRequest.predicate = NSPredicate(format: "email == %@", Self.selfEmail)
-            let me = try XCTUnwrap(try context.fetch(personRequest).first)
-
             return ContextState(
                 inboxMembersAreFault: inbox.hasFault(forRelationshipNamed: "messages"),
-                selfParticipationsAreFault: me.hasFault(forRelationshipNamed: "messageParticipations"),
+                registeredParticipantCount: registeredParticipantCount,
                 registeredObjectCount: registeredObjectCount
             )
         }
@@ -171,7 +184,7 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTAssertGreaterThan(messageCount, Self.registeredObjectBound)
         XCTAssertGreaterThan(state.registeredObjectCount, messageCount)
         XCTAssertTrue(state.inboxMembersAreFault)
-        XCTAssertTrue(state.selfParticipationsAreFault)
+        XCTAssertTrue(state.selfParticipationsAreUnread)
     }
 
     // MARK: - A rollup
@@ -207,7 +220,197 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTAssertNotNil(lastMessageDate)
         XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         XCTAssertTrue(state.inboxMembersAreFault)
-        XCTAssertTrue(state.selfParticipationsAreFault)
+        XCTAssertTrue(state.selfParticipationsAreUnread)
+    }
+
+    /// The run's rollup of the largest chat as a sync run makes it, inside
+    /// `ConversationRollupMutationSerializer.performThrowingSyncMutation`, on a
+    /// chat whose every message carries a local change: an archive of the chat
+    /// whose action has not completed yet (`localModifiedAt`, set by every
+    /// mark-read and every archive or spam of the chat, and kept until the
+    /// action that set it completes, in
+    /// `PendingActionProcessor.clearLocalModifications`, and for good behind a
+    /// failed action). The serializer first restores newer local read state
+    /// (`preserveNewerLocalReadState`), and that must read the chat's local
+    /// changes as values, not load the messages into the sync context.
+    ///
+    /// Revert-check: `registeredObject(for:)` in `preserveNewerLocalReadState`.
+    /// With `existingObject(with:)` every message with a local change is
+    /// registered in the sync context: 20,063 objects (iOS 27.0 simulator,
+    /// 2026-11-28). HONEST SCOPE: the store read's own cost (it was full rows
+    /// with bodies, in a context of its own, and is now values) is not what
+    /// this counts.
+    @MainActor
+    func testSyncMutationOfTheLargestChat_withLocalChanges_readsABoundedNumberOfRows() async throws {
+        let largestConversationID = manifest.largestConversationID
+        let expectedCount = manifest.largestConversationMessageCount
+        let marker = stack.newBackgroundContext()
+        let conversationID = try await marker.perform {
+            let request = NSFetchRequest<Conversation>(entityName: "Conversation")
+            request.predicate = NSPredicate(format: "id == %@", largestConversationID as CVarArg)
+            let conversationID = try XCTUnwrap(try marker.fetch(request).first).objectID
+            let update = NSBatchUpdateRequest(entityName: "Message")
+            update.predicate = NSPredicate(format: "conversation == %@", conversationID)
+            update.propertiesToUpdate = ["localModifiedAt": Date()]
+            update.resultType = .updatedObjectsCountResultType
+            let result = try XCTUnwrap(try marker.execute(update) as? NSBatchUpdateResult)
+            XCTAssertEqual(result.result as? Int, expectedCount)
+            return conversationID
+        }
+        let context = makeContextUnderTest()
+        let coreDataStack = self.coreDataStack!
+
+        let updated = try await ConversationRollupMutationSerializer().performThrowingSyncMutation(
+            conversationIDs: [conversationID],
+            in: context
+        ) {
+            await ConversationRollupUpdater(coreDataStack: coreDataStack)
+                .updateRollupsForModified(conversationIDs: [conversationID], in: context, myEmail: Self.selfEmail)
+        }
+        let state = try await state(of: context)
+
+        XCTAssertTrue(updated)
+        XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
+    }
+
+    // MARK: - Inline rollups
+
+    /// The largest chat's objectID, with a stale stored snippet that only a
+    /// rollup rewrites, saved in a context of its own.
+    private func largestChatWithAStaleSnippet() throws -> NSManagedObjectID {
+        let largestConversationID = manifest.largestConversationID
+        let context = stack.newBackgroundContext()
+        return try context.performAndWait {
+            let request = NSFetchRequest<Conversation>(entityName: "Conversation")
+            request.predicate = NSPredicate(format: "id == %@", largestConversationID as CVarArg)
+            let conversation = try XCTUnwrap(try context.fetch(request).first)
+            conversation.snippet = Self.staleSnippet
+            try context.save()
+            return conversation.objectID
+        }
+    }
+
+    private static let staleSnippet = "A stale snippet only a rollup rewrites"
+
+    /// How many of the context's registered messages are loaded rows, not
+    /// faults.
+    private func loadedMessageCount(in context: NSManagedObjectContext) async -> Int {
+        await context.perform {
+            context.registeredObjects.filter { $0 is Message && !$0.isFault }.count
+        }
+    }
+
+    /// The batch path's inline rollup of a re-homed message's source
+    /// (`MessagePersisterReroutedSourceRollupBuffer.drainAndApply`, which runs
+    /// in the save that moves the message), for the largest chat, on a
+    /// context that has read nothing. It reads the chat from bounded queries
+    /// (`ConversationRollupUpdater.applyRollupSnapshots`; PR 538 review).
+    ///
+    /// Revert-check: the bounded route in `applyRollupSnapshots` (the
+    /// `boundedCounts` branch). Walk every conversation and the drain
+    /// registers 20,010 objects, 20,000 of them loaded messages; bounded, 26
+    /// (iOS 27.0 simulator, 2026-11-28).
+    ///
+    /// HONEST SCOPE: this is the drain alone. The re-home that registers the
+    /// source (`performExistingMessageUpdate`) is not run here, and it counts
+    /// the source's messages to see whether it is left empty, which registers
+    /// every one of them as a fault before the drain (read from the code, not
+    /// measured).
+    @MainActor
+    func testRollingUpAReHomedSourceInline_largestChat_readsABoundedNumberOfRows() async throws {
+        let conversationID = try largestChatWithAStaleSnippet()
+        let context = makeContextUnderTest()
+        let coreDataStack = self.coreDataStack!
+
+        let snippet = await context.perform {
+            let buffer = MessagePersisterReroutedSourceRollupBuffer(observing: context, coreDataStack: coreDataStack)
+            buffer.register(conversationID)
+            buffer.drainAndApply(in: context)
+            buffer.stopObserving()
+            return (context.registeredObject(for: conversationID) as? Conversation)?.snippet
+        }
+        let state = try await state(of: context)
+
+        XCTAssertNotNil(snippet)
+        XCTAssertNotEqual(snippet, Self.staleSnippet, "The source was not rolled up")
+        XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
+    }
+
+    /// A resolution naming one optimistic row, `local_harness_optimistic`,
+    /// in a conversation the send did not create. Built inside each `perform`
+    /// block: it is not `Sendable`.
+    private static func resolution(
+        superseding optimisticObjectID: NSManagedObjectID
+    ) -> MessagePersister.RemoteCommittedSendMutationResolution {
+        MessagePersister.RemoteCommittedSendMutationResolution(
+            recordObjectIDs: [],
+            supersededOptimisticMessages: [
+                optimisticObjectID: MessagePersister.SupersededOptimisticMessage(
+                    optimisticMessageID: "local_harness_optimistic",
+                    newlyInsertedConversation: false
+                )
+            ],
+            anchoredListConversationObjectID: nil,
+            anchoredListId: nil,
+            shouldConsumeAfterPersistence: true
+        )
+    }
+
+    /// A send echo consumed while its optimistic row was in the largest chat
+    /// and the echo itself was stored elsewhere: the chat is one of the echo's
+    /// other conversations, rolled up inline
+    /// (`MessagePersister.consumeRemoteCommittedSendMutation`), on a context
+    /// that has read nothing. The rollup loads none of the chat's other
+    /// messages.
+    ///
+    /// Revert-check: the bounded route in `applyRollupSnapshots` (the
+    /// `boundedCounts` branch). Walk every conversation and 20,001 messages
+    /// are loaded; bounded, 2 (iOS 27.0 simulator, 2026-11-28).
+    ///
+    /// KNOWN GAP, which the wrapper names: the consumption deletes the
+    /// optimistic row, and processing that deletion registers every message of
+    /// the chat as a fault (inverse maintenance of `Conversation.messages`,
+    /// which `inverse-tomany-hub-fault-tax` lists among a deletion's costs),
+    /// before any rollup. Measured with a throwaway probe: 1 object registered
+    /// before the delete, 20,002 after `processPendingChanges()`. Faults hold
+    /// no row, so the bodies are not read, but the count is the chat's size.
+    /// Measured on the iOS 27.0 simulator only; the item's other wrappers held
+    /// on CI's iOS 26 runtime, and this one's first CI run is that check.
+    @MainActor
+    func testConsumingAnEcho_optimisticRowInTheLargestChat_loadsNoneOfItsOtherMessages() async throws {
+        let conversationID = try largestChatWithAStaleSnippet()
+        let seedContext = stack.newBackgroundContext()
+        let optimisticObjectID = try seedContext.performAndWait {
+            let conversation = try XCTUnwrap(seedContext.existingObject(with: conversationID) as? Conversation)
+            let optimistic = MessageBuilder()
+                .withId("local_harness_optimistic")
+                .withDate(Date())
+                .fromMe()
+                .inConversation(conversation)
+                .build(in: seedContext)
+            try seedContext.save()
+            return optimistic.objectID
+        }
+        let persister = MessagePersister(
+            coreDataStack: coreDataStack,
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
+            photoPrefetcher: { _ in }
+        )
+        let context = makeContextUnderTest()
+
+        let snippet = await context.perform {
+            _ = persister.consumeRemoteCommittedSendMutation(Self.resolution(superseding: optimisticObjectID), in: context)
+            return (context.registeredObject(for: conversationID) as? Conversation)?.snippet
+        }
+        let state = try await state(of: context)
+        let loadedMessages = await loadedMessageCount(in: context)
+
+        XCTAssertNotNil(snippet)
+        XCTAssertNotEqual(snippet, Self.staleSnippet, "The chat was not rolled up")
+        XCTAssertLessThan(loadedMessages, Self.registeredObjectBound)
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: deleting the optimistic row registers the chat's 20,000 messages as faults (20,011 objects)") {
+            XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
+        }
     }
 
     // MARK: - A new message
@@ -246,12 +449,61 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTExpectFailure("inverse-tomany-hub-fault-tax: a new INBOX message reads all 97,031 INBOX members") {
             XCTAssertTrue(state.inboxMembersAreFault)
         }
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: a new message reads all 120,000 of the user's participations") {
-            XCTAssertTrue(state.selfParticipationsAreFault)
-        }
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: one new message registers 217,062 objects") {
+        // Revert-check: model 9's inverse-less `MessageParticipant.person`.
+        // Move the model 9 directory out of the `.xcdatamodeld` and mark
+        // model 8 current (the build rewrites `.xccurrentversion` alone back
+        // to 9): the new message registers 120,025 participant rows.
+        XCTAssertTrue(state.selfParticipationsAreUnread, "\(state.registeredParticipantCount) participant rows")
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: one new message registers 97,039 objects") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
+    }
+
+    // MARK: - A send
+
+    /// A New Message, created as the app creates it: on the main-queue view
+    /// context (`GmailSendService.createOptimisticMessage`), with the user's
+    /// own address as its From row (architecture review 2026-11,
+    /// coredata-stack#4). Setting that row's person read every one of the
+    /// user's participations into the view context, on the main thread, until
+    /// model 9 dropped the inverse. The review's other fix, building the
+    /// graph in a private context, was settled against: it conflicts with
+    /// gap-change-propagation-pipeline#1 (the view-context reads after
+    /// creation), and model 9 removes the cost it was for.
+    ///
+    /// Revert-check: model 9's inverse-less `MessageParticipant.person`. Move
+    /// the model 9 directory out of the `.xcdatamodeld` and mark model 8
+    /// current: the send registers 120,025 participant rows and 120,035
+    /// objects.
+    @MainActor
+    func testSendingANewMessage_onTheViewContext_readsNoneOfTheUsersParticipations() async throws {
+        let viewContext = stack.makeMainQueueViewContext()
+        viewContext.retainsRegisteredObjects = true
+        let authSession = AuthSession(
+            tokenManagerProvider: { MockTokenManager() },
+            keychainService: MockKeychainService(),
+            userDefaults: UserDefaults(suiteName: "ScaleHubFaultTests.\(UUID().uuidString)")!,
+            clearConversationCaches: {},
+            cleanupDownloads: {},
+            resetCoreDataStore: {},
+            clearAttachmentCache: {}
+        )
+        authSession.userEmail = Self.selfEmail
+        authSession.userName = "Me"
+        let recipient = ScaleStoreSeeder.personEmail(at: Self.ordinarySenderIndex)
+        let sendService = GmailSendService(viewContext: viewContext, authSession: authSession)
+
+        let handle = try await sendService.createOptimisticMessage(
+            to: [recipient],
+            body: "Hello",
+            optimisticConversation: .participantHash(calculateParticipantHash(from: [normalizedEmail(recipient)]))
+        )
+
+        let message = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertTrue(message.participants?.contains { $0.person?.email == Self.selfEmail } == true)
+        let registeredParticipants = viewContext.registeredObjects.filter { $0 is MessageParticipant }.count
+        XCTAssertLessThan(registeredParticipants, Self.registeredObjectBound)
+        XCTAssertLessThan(viewContext.registeredObjects.count, Self.registeredObjectBound)
     }
 
     // MARK: - A refetch
@@ -299,7 +551,7 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(try storedMessage(id: messageID)).labels, stored.labels)
 
         XCTAssertTrue(state.inboxMembersAreFault)
-        XCTAssertTrue(state.selfParticipationsAreFault)
+        XCTAssertTrue(state.selfParticipationsAreUnread)
         XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
     }
 
@@ -359,7 +611,7 @@ final class ScaleHubFaultTests: XCTestCase {
         }
         // A label change has nothing to do with who is on the message, and
         // does not read the user's participations today either.
-        XCTAssertTrue(state.selfParticipationsAreFault)
+        XCTAssertTrue(state.selfParticipationsAreUnread)
         XCTExpectFailure("inverse-tomany-hub-fault-tax: one label removal registers 97,034 objects (97,040 while it also walked the conversation)") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
@@ -386,14 +638,17 @@ final class ScaleHubFaultTests: XCTestCase {
         XCTExpectFailure("inverse-tomany-hub-fault-tax: deleting one INBOX message reads every INBOX member") {
             XCTAssertTrue(state.inboxMembersAreFault)
         }
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: deleting one message reads all of the user's participations") {
-            XCTAssertTrue(state.selfParticipationsAreFault)
-        }
-        // 2,885 of them are members of neither hub: 2,841 messages and the
-        // rows of the message's other people. Which read brings those
-        // messages in was not looked into; the count before this context
-        // kept its rows (217,031) could not see them.
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: one deletion registers 219,916 objects") {
+        // Revert-check: model 9's inverse-less `MessageParticipant.person`.
+        // Move the model 9 directory aside and mark model 8 current: 120,038
+        // participant rows (the deletion cascaded to the participants, whose
+        // person's set was read to nullify them).
+        XCTAssertTrue(state.selfParticipationsAreUnread, "\(state.registeredParticipantCount) participant rows")
+        // 2,847 of them are not INBOX members (2,885 before model 9, of
+        // 219,916, when the rows of the message's other people were read
+        // too). Which read brings in the 2,841 messages among them in model
+        // 8 was not looked into, nor what the rest are now; the count before
+        // this context kept its rows (217,031) could not see them.
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: one deletion registers 99,878 objects") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
     }

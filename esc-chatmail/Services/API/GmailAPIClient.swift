@@ -336,12 +336,13 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             if let statusCode {
                 switch statusCode {
                 case 403:
-                    throw self.classify403(from: data)
+                    throw self.classifyAndLog403(from: data)
 
                 case 404:
                     throw APIError.notFound(self.gmailErrorMessage(from: data) ?? "resource")
 
                 case 400...499:
+                    self.logClientErrorStatus(statusCode)
                     let errorMessage = self.gmailErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
                     throw APIError.invalidData("Gmail API \(statusCode): \(errorMessage)")
 
@@ -581,6 +582,22 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                         } catch TokenManagerError.invalidCredentials {
                             Log.error("Refresh token revoked, user must re-authenticate", category: .api)
                             throw APIError.credentialsRevoked
+                        } catch let cancellation as CancellationError
+                                    where behavior.allowsRetransmission && Task.isCancelled {
+                            // The caller was cancelled while it waited for the
+                            // refresh, which no longer holds it to the end
+                            // (`TokenManager.awaitRefresh`, architecture review
+                            // 2026-11, networking#4): a read says so, as the
+                            // preflight does (`apiError(forTokenAcquisitionFailure:)`),
+                            // so a cancelled sync is not an authentication
+                            // failure. Never a send: its 401 proves Gmail
+                            // refused it, and as a cancellation it would be
+                            // ambiguous, "Delivery unknown" for mail never sent.
+                            // Keyed on the caller's cancellation: a retired
+                            // generation's `CancellationError`, with the caller
+                            // still running (a sign-out mid-refresh), stays
+                            // `authenticationError` below.
+                            throw cancellation
                         } catch {
                             Log.error("Token refresh failed during 401 recovery: \(error.localizedDescription)", category: .api)
                             throw APIError.authenticationError
@@ -743,6 +760,26 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// Gmail uses 403 for both retryable rate limiting and terminal
     /// policy/scope failures; the nested `errors[].reason` disambiguates.
     /// See https://developers.google.com/workspace/gmail/api/guides/handle-errors
+    /// `classify403(from:)`, and the status logged where it is thrown: the thrown error's message
+    /// is never logged, and its case alone does not say which 4xx it was (architecture review
+    /// 2026-11, observability-errors#4). A 403 Gmail names a rate limit is not logged here:
+    /// the retry engine retries it, and logs each attempt with its case, so a line here would
+    /// be one per attempt. Every other 403 is thrown once per request.
+    nonisolated func classifyAndLog403(from data: Data) -> APIError {
+        let error = classify403(from: data)
+        if case .rateLimited = error {
+            return error
+        }
+        logClientErrorStatus(403)
+        return error
+    }
+
+    /// The status of a 4xx thrown as an error that carries it only in its message, which is
+    /// never logged. Called once per request: these statuses are not retried.
+    nonisolated func logClientErrorStatus(_ statusCode: Int) {
+        Log.warning("Gmail API returned HTTP \(statusCode)", category: .api)
+    }
+
     nonisolated func classify403(from data: Data) -> APIError {
         let message = gmailErrorMessage(from: data) ?? "Missing required OAuth permissions"
         switch gmailErrorDetail(from: data)?.primaryReason {

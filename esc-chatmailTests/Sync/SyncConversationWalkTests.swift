@@ -88,8 +88,9 @@ final class SyncConversationWalkTests: XCTestCase {
     /// rollup. The old walks recomputed them from every message at once; left
     /// to the rollup, they are what the conversation stored. Whether the write
     /// read the other messages cannot be asked of the context itself: the
-    /// label write reads all of INBOX's members (the hub cost model 9 takes
-    /// away), and measured with the old walk put back (iOS 27.0 simulator,
+    /// label write reads all of INBOX's members (the label hub's cost, which
+    /// model 9 keeps: it needs the denormalized label flags), and measured
+    /// with the old walk put back (iOS 27.0 simulator,
     /// 2026-11-28), `hasFault(forRelationshipNamed:)` answered true for the
     /// conversation's `messages` and the messages' `labels` after it had read
     /// them.

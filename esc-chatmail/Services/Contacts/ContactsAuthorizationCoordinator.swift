@@ -51,6 +51,7 @@ final class ContactsAuthorizationCoordinator {
     private let authorizationStatusProvider: () -> CNAuthorizationStatus
     private let requestAccess: () async -> CNAuthorizationStatus
     private let invalidateResolutionCaches: () async -> Void
+    private let invalidateCachesAfterStoreChange: () async -> Void
     private let broadcastDisplayInfoChange: () -> Void
     private let storeChangeSettle: @Sendable () async throws -> Void
 
@@ -64,6 +65,8 @@ final class ContactsAuthorizationCoordinator {
     /// All closure parameters are testing seams; production code uses `shared`.
     /// `storeChangeSettle` is the wait after the last `CNContactStoreDidChange`
     /// before the caches are cleared; it must throw when cancelled.
+    /// `invalidateCachesAfterStoreChange` is what a settled change clears; a test that
+    /// gives only `invalidateResolutionCaches` has both paths call that one.
     init(
         notificationCenter: NotificationCenter = .default,
         authorizationStatusProvider: @escaping () -> CNAuthorizationStatus = {
@@ -71,6 +74,7 @@ final class ContactsAuthorizationCoordinator {
         },
         requestAccess: (() async -> CNAuthorizationStatus)? = nil,
         invalidateResolutionCaches: (() async -> Void)? = nil,
+        invalidateCachesAfterStoreChange: (() async -> Void)? = nil,
         broadcastDisplayInfoChange: (() -> Void)? = nil,
         storeChangeSettle: @escaping @Sendable () async throws -> Void = {
             try await Task.sleep(nanoseconds: 500_000_000)
@@ -86,6 +90,14 @@ final class ContactsAuthorizationCoordinator {
             // negative-cached — photos for 24h) without permission; drop them
             // so post-grant lookups reach the address book.
             await ContactsResolver.shared.invalidateAllCache()
+            await ProfilePhotoResolver.shared.clearCache()
+            await PersonCache.shared.clearCache()
+        }
+        self.invalidateCachesAfterStoreChange = invalidateCachesAfterStoreChange ?? invalidateResolutionCaches ?? {
+            // The resolver's matches, not its misses: its own observer moved its
+            // generation when the change was posted, so the misses read before it are
+            // already no answer, and a second move dropped the ones read since.
+            await ContactsResolver.shared.invalidateMatchesAfterStoreChange()
             await ProfilePhotoResolver.shared.clearCache()
             await PersonCache.shared.clearCache()
         }
@@ -148,13 +160,14 @@ final class ContactsAuthorizationCoordinator {
 
     /// Clears what was resolved from Contacts and broadcasts the change, whatever
     /// the status. The resolver's matches are cleared before anything is
-    /// broadcast (`invalidateResolutionCaches` clears it first): a rebuild asked
-    /// for between a bump and the clear would cache the old name again.
+    /// broadcast (`invalidateCachesAfterStoreChange` clears them first): a rebuild
+    /// asked for between a bump and the clear would cache the old name again.
     private func applyContactStoreChange() async {
         // A grant through another path also arrives as a store change; recording
         // the status here keeps the next foreground from clearing it all again.
+        // The resolver moves its own generation for the new status when it next asks.
         lastObservedStatusRawValue = authorizationStatusProvider().rawValue
-        await invalidateResolutionCaches()
+        await invalidateCachesAfterStoreChange()
         guard !Task.isCancelled else { return }
         broadcastDisplayInfoChange()
     }

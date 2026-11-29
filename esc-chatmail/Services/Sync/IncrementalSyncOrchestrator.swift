@@ -184,7 +184,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int? = nil,
         allowsExpensiveRecovery: Bool = true,
         allowsDeferrableWork: Bool = true,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         try await MessageFetchWaitBudget.$current.withValue(
@@ -206,7 +206,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int?,
         allowsExpensiveRecovery: Bool,
         allowsDeferrableWork: Bool,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         let syncStartTime = Date()
@@ -883,7 +883,7 @@ final class IncrementalSyncOrchestrator {
     private func performHistoryRecoverySync(
         accountEmail: String,
         priorStrikes: SyncFailureStrikes,
-        progressHandler: @escaping (Double, String) -> Void
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> Bool {
         log.info("Starting history recovery sync")
 
@@ -944,12 +944,12 @@ final class IncrementalSyncOrchestrator {
                     startPageToken: prior?.nextPageToken
                 ) { checkpoint in
                     let progress = 0.1 + Self.streamingRecoveryProgressFraction(for: checkpoint) * 0.7
-                    await MainActor.run {
-                        progressHandler(
-                            progress,
-                            "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
-                        )
-                    }
+                    // The orchestrator is main-actor, and so is this closure, which is not
+                    // `@Sendable`: the handler is called directly, with no hop.
+                    progressHandler(
+                        progress,
+                        "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
+                    )
                 } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
                     // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
                     try await messagePersister.saveMessages(
@@ -1322,10 +1322,11 @@ final class IncrementalSyncOrchestrator {
         ttl: TimeInterval = SyncConfig.labelReconciliationTTL,
         forceInterval: TimeInterval = SyncConfig.reconciliationInterval
     ) -> Bool {
-        guard lastReconciliation > 0 else { return false }
-        let elapsed = now - lastReconciliation
-        let requiredInterval = noHistoryChanges ? forceInterval : ttl
-        return elapsed < requiredInterval
+        !WallClockCadence.isDue(
+            lastRun: lastReconciliation,
+            interval: noHistoryChanges ? forceInterval : ttl,
+            now: now
+        )
     }
 
     static func finalizePersistence(

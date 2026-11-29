@@ -5,6 +5,9 @@ struct AttachmentGrid: View {
     let attachments: [Attachment]
     @ObservedObject var downloader: AttachmentDownloader
     var imagePresentations: [NSManagedObjectID: InlineImagePresentationPolicy] = [:]
+    /// Said before the first cell's own label where the grid leads its transcript row
+    /// (`MessageRowAccessibilityPolicy`); on that cell alone, since every cell is its own element.
+    var leadAccessibilityPrefix: String?
     let onTap: (Attachment) -> Void
 
     var columns: [GridItem] {
@@ -34,6 +37,9 @@ struct AttachmentGrid: View {
                     shownAttachments: attachments,
                     onQuickLook: { onTap(attachment) }
                 )
+                .modifier(MessageRowAccessibilityLabel(
+                    prefix: attachment == attachments.first ? leadAccessibilityPrefix : nil
+                ))
             }
         }
         .cornerRadius(14)

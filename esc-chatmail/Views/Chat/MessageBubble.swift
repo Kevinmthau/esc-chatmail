@@ -217,6 +217,60 @@ struct MessageBubble: View, Equatable {
         let recoveryPrompt = message.isFromMe
             ? FailedSendRecoveryPolicy.prompt(for: message.outboundSendDeliveryState)
             : nil
+        // Who wrote the row, its send state, its time where the row draws one under the bubble
+        // (the Mac's is its time line and its tooltip, already the bubble's hint), and its
+        // subject, said once before the lead element's own label: never content text
+        // (`MessageRowAccessibilityPolicy`).
+        let displayedSubject = displayedSubject(
+            showsCalendarInvitePreviewCard: showsCalendarInvitePreviewCard
+        )
+        let accessibilityPrefix = MessageRowAccessibilityPolicy.labelPrefix(
+            speaker: MessageRowAccessibilityPolicy.speaker(
+                isFromMe: message.isFromMe,
+                loadedSenderName: viewModel.senderName,
+                headerSenderName: message.senderName,
+                senderEmail: message.effectiveSenderEmail
+            ),
+            statusLabel: statusLine?.label,
+            time: style.showsTimestampUnderBubble ? TimestampFormatter.format(message.internalDate) : nil,
+            subject: displayedSubject
+        )
+        // The lead is the row's first element in reading order: the first attachment where the
+        // row draws any (they are above the bubble), else the content's first element.
+        let attachmentsLead = attachmentsDrawAnElement(displayableAttachments)
+        let content =
+            MessageContentView(
+                message: message,
+                style: style,
+                showHTMLPreview: showHTMLPreview,
+                displayInput: displayInput,
+                richVerdictIsKnown: resolvedRichVerdict.isKnown,
+                fullTextContent: viewModel.fullTextContent,
+                fallbackPreviewText: message.fallbackPreviewText,
+                sharedDocumentLinks: resolvedSharedDocumentLinks,
+                hasLoadedContent: viewModel.hasLoadedContent,
+                hasDisplayableAttachments: !displayableAttachments.isEmpty,
+                forwardedDisplayContent: resolvedForwardedDisplayContent,
+                fullEmailOpener: fullEmailOpener,
+                originalEmailSourceWarmer: originalEmailSourceWarmer,
+                sourceRevision: viewModel.sourceRevision,
+                onOpenFullMessage: openFullMessage(source:),
+                sendRecoveryPrompt: recoveryPrompt,
+                onSendRecoveryTap: { isShowingSendRecovery = true },
+                bubbleTail: MessageBubbleRowPolicy.tail(
+                    style: style,
+                    isFromMe: message.isFromMe,
+                    endsRun: runPlacement.endsRun,
+                    layoutDirection: layoutDirection
+                ),
+                textMaxWidth: style.textContentMaxWidth(transcriptWidth: transcriptWidth),
+                accessibilityPrefix: attachmentsLead ? nil : accessibilityPrefix
+            )
+        // The parts the prefix says are hidden only where a prefix is said and the row has an
+        // element to say it on: a row whose only attachment is a collapsed inline image, with no
+        // text, draws none, and hidden they left it with nothing to read at all.
+        let hidesPrefixedParts = MessageRowAccessibilityPolicy.saysPrefix
+            && (attachmentsLead || content.drawsAnElement)
         // The column holds text at the style's text width (the text's own cap where an image
         // can be wider: `MessageTextWidthCap`) and everything else at its own cap
         // (cards at `maxBubbleWidth`, images at `imageMaxWidth(transcriptWidth:)`), so it is as wide as the
@@ -233,12 +287,15 @@ struct MessageBubble: View, Equatable {
         HStack(alignment: recoveryPrompt == nil ? .bottom : Self.sendRecoveryBadgeAlignment, spacing: 8) {
             if !message.isFromMe {
                 leadingContent
+                    // The lead element's prefix names the sender (`MessageRowAccessibilityPolicy`).
+                    .modifier(MessageRowPrefixedPartHidden(isHidden: hidesPrefixedParts))
             } else {
                 Spacer()
             }
 
             VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 4) {
                 senderNameView
+                    .modifier(MessageRowPrefixedPartHidden(isHidden: hidesPrefixedParts))
 
                 // The subject is text, and keeps to the text's width as the bubble under it
                 // does: at the column's width it ran past that bubble's edge wherever an
@@ -248,39 +305,25 @@ struct MessageBubble: View, Equatable {
                         maxWidth: style.textContentMaxWidth(transcriptWidth: transcriptWidth),
                         isFromMe: message.isFromMe
                     ))
+                    // Said in the lead element's prefix.
+                    .modifier(MessageRowPrefixedPartHidden(isHidden: hidesPrefixedParts))
 
-                attachmentsView(displayableAttachments)
-
-                MessageContentView(
-                    message: message,
-                    style: style,
-                    showHTMLPreview: showHTMLPreview,
-                    displayInput: displayInput,
-                    richVerdictIsKnown: resolvedRichVerdict.isKnown,
-                    fullTextContent: viewModel.fullTextContent,
-                    fallbackPreviewText: message.fallbackPreviewText,
-                    sharedDocumentLinks: resolvedSharedDocumentLinks,
-                    hasLoadedContent: viewModel.hasLoadedContent,
-                    hasDisplayableAttachments: !displayableAttachments.isEmpty,
-                    forwardedDisplayContent: resolvedForwardedDisplayContent,
-                    fullEmailOpener: fullEmailOpener,
-                    originalEmailSourceWarmer: originalEmailSourceWarmer,
-                    sourceRevision: viewModel.sourceRevision,
-                    onOpenFullMessage: openFullMessage(source:),
-                    sendRecoveryPrompt: recoveryPrompt,
-                    onSendRecoveryTap: { isShowingSendRecovery = true },
-                    bubbleTail: MessageBubbleRowPolicy.tail(
-                        style: style,
-                        isFromMe: message.isFromMe,
-                        endsRun: runPlacement.endsRun,
-                        layoutDirection: layoutDirection
-                    ),
-                    textMaxWidth: style.textContentMaxWidth(transcriptWidth: transcriptWidth)
+                attachmentsView(
+                    displayableAttachments,
+                    leadAccessibilityPrefix: attachmentsLead ? accessibilityPrefix : nil
                 )
-                .alignmentGuide(Self.sendRecoveryBadgeAlignment) { $0[VerticalAlignment.center] }
+
+                content
+                    .alignmentGuide(Self.sendRecoveryBadgeAlignment) { $0[VerticalAlignment.center] }
 
                 metadataLine(statusLine: statusLine, sendStatus: sendStatus)
+                    // Its status and time are in the lead element's prefix.
+                    .modifier(MessageRowPrefixedPartHidden(isHidden: hidesPrefixedParts))
             }
+            // Never combined into one element: every control here stays its own, and the
+            // prefix rides on the lead (`MessageRowAccessibilityPolicy`; architecture review
+            // 2026-11, gap-accessibility-architecture#1). Modifiers only, always applied, with
+            // values, so a mounted row's height and structure stay.
             .frame(maxWidth: columnMaxWidth, alignment: message.isFromMe ? .trailing : .leading)
             // Room for the bubble's tail on the row's own side, in every row of a style with
             // tails, so a bubble with one and a bubble without line up. Nothing where the
@@ -394,11 +437,20 @@ struct MessageBubble: View, Equatable {
         }
     }
 
+    /// The subject the row draws above its content, if any: one definition for the drawn text
+    /// and the lead element's prefix, which says it in its place.
+    private func displayedSubject(showsCalendarInvitePreviewCard: Bool) -> String? {
+        guard resolvedForwardedDisplayContent == nil,
+              !(showHTMLPreview && (message.isNewsletter || showsCalendarInvitePreviewCard)),
+              let subject = message.subject, !subject.isEmpty else {
+            return nil
+        }
+        return subject
+    }
+
     @ViewBuilder
     private func subjectView(showsCalendarInvitePreviewCard: Bool) -> some View {
-        if resolvedForwardedDisplayContent == nil,
-           !(showHTMLPreview && (message.isNewsletter || showsCalendarInvitePreviewCard)),
-           let subject = message.subject, !subject.isEmpty {
+        if let subject = displayedSubject(showsCalendarInvitePreviewCard: showsCalendarInvitePreviewCard) {
             Text(subject)
                 .font(.footnote)
                 .fontWeight(.semibold)
@@ -581,21 +633,42 @@ struct MessageBubble: View, Equatable {
         isSendingRevealDue = true
     }
 
+    /// How each displayable attachment is drawn inline: one definition for the grid and for
+    /// whether the grid draws anything (`attachmentsDrawAnElement`).
+    private func inlineImagePresentations(
+        _ displayable: [ChatMessageAttachmentModel]
+    ) -> [NSManagedObjectID: InlineImagePresentationPolicy] {
+        Dictionary(uniqueKeysWithValues: displayable.map {
+            ($0.objectID, InlineImagePresentationPolicy.resolve(
+                attachment: $0,
+                isFromMe: message.isFromMe,
+                isHTMLPreview: showHTMLPreview,
+                bodyContentIDs: viewModel.htmlAnalysis.bodyInlineContentIDs,
+                hasLoadedAnalysis: viewModel.hasResolvedHTMLAnalysis
+            ))
+        })
+    }
+
+    /// The attachments view draws at least one element: the grid leaves out collapsed inline
+    /// images (`AttachmentGridView`), and the indicator counts every attachment.
+    private func attachmentsDrawAnElement(_ displayable: [ChatMessageAttachmentModel]) -> Bool {
+        guard !displayable.isEmpty else { return false }
+        guard style.showAttachmentGrid else { return true }
+        let presentations = inlineImagePresentations(displayable)
+        return displayable.contains { presentations[$0.objectID] != .collapsed }
+    }
+
     @ViewBuilder
-    private func attachmentsView(_ displayable: [ChatMessageAttachmentModel]) -> some View {
+    private func attachmentsView(
+        _ displayable: [ChatMessageAttachmentModel],
+        leadAccessibilityPrefix: String?
+    ) -> some View {
         if !displayable.isEmpty {
             if style.showAttachmentGrid {
                 AttachmentGridView(
                     attachments: displayable,
-                    inlineImagePresentations: Dictionary(uniqueKeysWithValues: displayable.map {
-                        ($0.objectID, InlineImagePresentationPolicy.resolve(
-                            attachment: $0,
-                            isFromMe: message.isFromMe,
-                            isHTMLPreview: showHTMLPreview,
-                            bodyContentIDs: viewModel.htmlAnalysis.bodyInlineContentIDs,
-                            hasLoadedAnalysis: viewModel.hasResolvedHTMLAnalysis
-                        ))
-                    })
+                    inlineImagePresentations: inlineImagePresentations(displayable),
+                    leadAccessibilityPrefix: leadAccessibilityPrefix
                 )
                     .frame(maxWidth: max(
                         style.maxBubbleWidth,
@@ -608,6 +681,7 @@ struct MessageBubble: View, Equatable {
                     )
             } else {
                 AttachmentIndicator(count: displayable.count)
+                    .modifier(MessageRowAccessibilityLabel(prefix: leadAccessibilityPrefix))
             }
         }
     }

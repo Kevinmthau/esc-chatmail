@@ -15,5 +15,8 @@ struct AttachmentIndicator: View {
         .padding(.vertical, 4)
         .background(Color.black.opacity(0.1))
         .cornerRadius(8)
+        // One element, so a transcript row's prefix, put on it where it leads its row
+        // (`MessageRowAccessibilityLabel`), is said once and not on the symbol and the text each.
+        .accessibilityElement(children: .combine)
     }
 }

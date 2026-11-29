@@ -15,7 +15,6 @@ import XCTest
 /// this suite's registered objects hold.
 @MainActor
 final class RichContentVerdictBackfillTests: XCTestCase {
-    private typealias Batch = RichContentVerdictBackfill.Batch
 
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
@@ -24,8 +23,10 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     private var directory: URL!
     private var notificationCenter: NotificationCenter!
     private var syncWaiter: MockForegroundSyncEngine!
+    /// The device state the suite's coordinators see; unconstrained unless a test sets it.
+    private let deviceState = LaunchPassDeviceStateStub()
     private var accountWork: SyncRunCoordinator!
-    private var saveSeam: VerdictBackfillSaveSeam!
+    private var saveSeam: LockedSaveSeam!
 
     /// Classifies as rich: `<section>` is one of `RichContentClassifier`'s always-rich signals.
     private let richHTML = """
@@ -66,7 +67,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         notificationCenter = NotificationCenter()
         syncWaiter = MockForegroundSyncEngine()
         accountWork = SyncRunCoordinator()
-        saveSeam = VerdictBackfillSaveSeam(stack: stack)
+        saveSeam = LockedSaveSeam(stack: stack)
     }
 
     override func tearDown() {
@@ -107,9 +108,9 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         try viewContext.save()
 
         let background = stack.newBackgroundContext()
-        let batch = try await makeBackfill().prepareBatch(in: background, before: nil, limit: 10)
+        let batch = try await makeBackfill().prepareBatch(in: background, after: nil, limit: 10)
 
-        XCTAssertEqual(batch, Batch(lastMessageID: "001", stampedCount: 3, didDrain: true))
+        assertBatch(batch, last: "001", stamped: 3, drained: true)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
         let stored = try await storedVerdicts()
         let expected: [String: RichContentVerdict] = [
@@ -153,9 +154,9 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         try viewContext.save()
 
         let background = stack.newBackgroundContext()
-        let batch = try await makeBackfill().prepareBatch(in: background, before: nil, limit: 10)
+        let batch = try await makeBackfill().prepareBatch(in: background, after: nil, limit: 10)
 
-        XCTAssertEqual(batch, Batch(lastMessageID: "001", stampedCount: 2, didDrain: true))
+        assertBatch(batch, last: "001", stamped: 2, drained: true)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
         let stored = try await storedVerdicts()
         let expected: [String: RichContentVerdict] = [
@@ -167,11 +168,12 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         XCTAssertEqual(stored, expected)
     }
 
-    // Revert-check: the descending `id` sort, the strict `id < %@` cursor predicate, and
-    // `batch.lastMessageID = message.id` in `RichContentVerdictBackfill.prepareBatch`. An
-    // ascending scan starts at "001"; `<=` re-examines "004" in the second batch, which then
-    // ends at "003" having stamped one row.
-    func testPrepareBatch_scansNewestFirst_andNextBatchContinuesBelowTheLowestExaminedID() async throws {
+    // Revert-check: the descending (`internalDate`, `id`) sort, the strict `id < %@` term of
+    // the cursor's keyset, and `batch.cursor = Cursor(...)` in
+    // `RichContentVerdictBackfill.prepareBatch`. The suite's rows share one date, so the ID
+    // decides: an ascending scan starts at "001"; `<=` re-examines "004" in the second batch,
+    // which then ends at "003" having stamped one row.
+    func testPrepareBatch_scansNewestFirst_andNextBatchContinuesAfterTheLastExaminedRow() async throws {
         // An own row above every received one: not examined, and it does not use up the limit.
         try row("006", fromMe: true)
         for number in 1...5 {
@@ -181,8 +183,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         let backfill = makeBackfill()
         let background = stack.newBackgroundContext()
 
-        let first = try await backfill.prepareBatch(in: background, before: nil, limit: 2)
-        XCTAssertEqual(first, Batch(lastMessageID: "004", stampedCount: 2, didDrain: false))
+        let first = try await backfill.prepareBatch(in: background, after: nil, limit: 2)
+        assertBatch(first, last: "004", stamped: 2, drained: false)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
         let afterFirst = try await storedVerdicts()
         let expectedAfterFirst: [String: RichContentVerdict] = [
@@ -195,13 +197,13 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         ]
         XCTAssertEqual(afterFirst, expectedAfterFirst)
 
-        let second = try await backfill.prepareBatch(in: background, before: first.lastMessageID, limit: 2)
-        XCTAssertEqual(second, Batch(lastMessageID: "002", stampedCount: 2, didDrain: false))
+        let second = try await backfill.prepareBatch(in: background, after: first.cursor, limit: 2)
+        assertBatch(second, last: "002", stamped: 2, drained: false)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
 
         // Fewer rows than the limit remain: this batch drains.
-        let third = try await backfill.prepareBatch(in: background, before: second.lastMessageID, limit: 2)
-        XCTAssertEqual(third, Batch(lastMessageID: "001", stampedCount: 1, didDrain: true))
+        let third = try await backfill.prepareBatch(in: background, after: second.cursor, limit: 2)
+        assertBatch(third, last: "001", stamped: 1, drained: true)
     }
 
     // Revert-check: `didDrain: messages.count < limit` in
@@ -214,25 +216,25 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         let backfill = makeBackfill()
         let background = stack.newBackgroundContext()
 
-        let full = try await backfill.prepareBatch(in: background, before: nil, limit: 2)
-        XCTAssertEqual(full, Batch(lastMessageID: "001", stampedCount: 2, didDrain: false))
+        let full = try await backfill.prepareBatch(in: background, after: nil, limit: 2)
+        assertBatch(full, last: "001", stamped: 2, drained: false)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
 
         // Nothing below the cursor: it stays where it was.
-        let empty = try await backfill.prepareBatch(in: background, before: full.lastMessageID, limit: 2)
-        XCTAssertEqual(empty, Batch(lastMessageID: "001", stampedCount: 0, didDrain: true))
+        let empty = try await backfill.prepareBatch(in: background, after: full.cursor, limit: 2)
+        assertBatch(empty, last: "001", stamped: 0, drained: true)
     }
 
-    // Revert-check: `Batch(lastMessageID: messageID, didDrain: messages.count < limit)` in
+    // Revert-check: `Batch(cursor: cursor, examinedCount: messages.count, didDrain: messages.count < limit)` in
     // `RichContentVerdictBackfill.prepareBatch`, for a store with no received row at all.
     func testPrepareBatch_emptyStore_drainsImmediately() async throws {
         let batch = try await makeBackfill().prepareBatch(
             in: stack.newBackgroundContext(),
-            before: nil,
+            after: nil,
             limit: 10
         )
 
-        XCTAssertEqual(batch, Batch(lastMessageID: nil, stampedCount: 0, didDrain: true))
+        assertBatch(batch, last: nil, stamped: 0, drained: true)
     }
 
     // Revert-check: the `captureAccountGeneration()` guard that throws
@@ -246,7 +248,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
 
         let background = stack.newBackgroundContext()
         do {
-            _ = try await makeBackfill().prepareBatch(in: background, before: nil, limit: 10)
+            _ = try await makeBackfill().prepareBatch(in: background, after: nil, limit: 10)
             XCTFail("A closed HTML store cannot establish any row's verdict")
         } catch RichContentVerdictBackfill.BackfillError.htmlStorageClosed {
             // Expected: the caller must not advance its cursor.
@@ -261,10 +263,34 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         XCTAssertEqual(stored, expected)
     }
 
+    // Revert-check: `now` alone, in place of `min` of it and `newestReceivedDate`, as the
+    // window's reference in `RichContentVerdictBackfill.prepareBatch`: with the clock 200 days
+    // ahead the cutoff is after every row, the first batch drains, and nothing is stamped.
+    func testPrepareBatch_deviceClockSetAhead_stillStampsTheNewestMail() async throws {
+        try row("003", html: richHTML)
+        try row("002", html: plainHTML)
+        let old = try row("001", html: richHTML)
+        old.internalDate = rowDate.addingTimeInterval(-(RichContentVerdictBackfill.recencyWindow + 86_400))
+        try viewContext.save()
+        var backfill = makeBackfill()
+        let ahead = Date().addingTimeInterval(200 * 86_400)
+        backfill.now = { ahead }
+        let background = stack.newBackgroundContext()
+
+        let batch = try await backfill.prepareBatch(in: background, after: nil, limit: 10)
+        XCTAssertTrue(stack.saveIfNeeded(context: background))
+
+        // The window spans the 90 days before the newest received row, not before the clock.
+        assertBatch(batch, last: "002", stamped: 2, drained: true)
+        let stored = try await storedVerdicts()
+        let expected: [String: RichContentVerdict] = ["003": .rich, "002": .notRich, "001": .unknown]
+        XCTAssertEqual(stored, expected)
+    }
+
     // Revert-check: `ClassifierCandidate.undetermined` for a file that exists but does not
     // load, in `RichContentVerdictResolver.classifierCandidate` (falling through to the next
-    // candidate stamps "002" not rich from its plain body), and `batch.lastMessageID =
-    // message.id` sitting outside the stamped branch of
+    // candidate stamps "002" not rich from its plain body), and `batch.cursor =
+    // Cursor(...)` sitting outside the stamped branch of
     // `RichContentVerdictBackfill.prepareBatch` (inside it, the first batch's cursor stops at
     // "003" and the unreadable row is fetched again by every later batch).
     func testPrepareBatch_unreadableHTMLFile_leavesRowUnknownAndAdvancesPastIt() async throws {
@@ -280,12 +306,12 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         let backfill = makeBackfill()
         let background = stack.newBackgroundContext()
 
-        let first = try await backfill.prepareBatch(in: background, before: nil, limit: 2)
-        XCTAssertEqual(first, Batch(lastMessageID: "002", stampedCount: 1, didDrain: false))
+        let first = try await backfill.prepareBatch(in: background, after: nil, limit: 2)
+        assertBatch(first, last: "002", stamped: 1, drained: false)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
 
-        let second = try await backfill.prepareBatch(in: background, before: first.lastMessageID, limit: 2)
-        XCTAssertEqual(second, Batch(lastMessageID: "001", stampedCount: 1, didDrain: true))
+        let second = try await backfill.prepareBatch(in: background, after: first.cursor, limit: 2)
+        assertBatch(second, last: "001", stamped: 1, drained: true)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
 
         let stored = try await storedVerdicts()
@@ -313,8 +339,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         let backfill = makeBackfill()
         let background = stack.newBackgroundContext()
 
-        let batch = try await backfill.prepareBatch(in: background, before: nil, limit: 5)
-        XCTAssertEqual(batch, Batch(lastMessageID: "001", stampedCount: 2, didDrain: true))
+        let batch = try await backfill.prepareBatch(in: background, after: nil, limit: 5)
+        assertBatch(batch, last: "001", stamped: 2, drained: true)
         XCTAssertTrue(stack.saveIfNeeded(context: background))
 
         let stored = try await storedVerdicts()
@@ -570,6 +596,63 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: dropping the `internalDate >= %@` term from `RichContentVerdictBackfill.prepareBatch` stamps the row older than the window.
+    func testCoordinatorBackfill_stampsOnlyTheRecencyWindow_andLatchesWhenItDrains() async throws {
+        // Measured back from the newest received row, an hour old here.
+        let old = try row("001", html: richHTML)
+        old.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow + 86_400))
+        let edge = try row("002", html: richHTML)
+        edge.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow - 86_400))
+        let newest = try row("003", html: richHTML)
+        newest.internalDate = Date(timeIntervalSinceNow: -3_600)
+        try viewContext.save()
+        latchEarlierLaunchPasses()
+        let repair = makeCoordinator()
+
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+
+        XCTAssertTrue(flags.bool(forKey: migrationKey))
+        let stored = try await storedVerdicts()
+        // The old row stays unknown, never guessed, until a bubble load stamps it.
+        let expected: [String: RichContentVerdict] = ["001": .unknown, "002": .rich, "003": .rich]
+        XCTAssertEqual(stored, expected)
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState(.mailboxWalk)` from the guard in `runRichContentVerdictBackfill` runs the second batch under Low Power Mode, drains and latches.
+    func testCoordinatorBackfill_lowPowerModeBetweenBatches_stopsWithItsCursorKept_andResumes() async throws {
+        let count = batchSize + 2
+        for number in 1...count {
+            try row(messageID(number))
+        }
+        try viewContext.save()
+        latchEarlierLaunchPasses()
+        // The first batch's ask passes; by the second batch's Low Power Mode is on.
+        deviceState.change(afterAnswers: 1, lowPowerMode: true)
+        let repair = makeCoordinator()
+
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+
+        XCTAssertFalse(flags.bool(forKey: migrationKey))
+        XCTAssertEqual(
+            RichContentVerdictBackfill.Cursor.decode(flags.string(forKey: cursorKey))?.messageID,
+            messageID(count - batchSize + 1),
+            "The first batch's cursor is kept"
+        )
+        let afterStop = try await storedVerdicts()
+        XCTAssertEqual(afterStop.values.filter { $0 == .unknown }.count, 2)
+
+        deviceState.setLowPowerMode(false)
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+        XCTAssertTrue(flags.bool(forKey: migrationKey))
+        let afterResume = try await storedVerdicts()
+        XCTAssertEqual(afterResume.values.filter { $0 == .unknown }.count, 0)
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: the account work request made once per run in
     // `ConversationLaunchRepairCoordinator.backfillRichContentVerdicts` and checked by
     // `acquireAccountWorkLease(kind:for:)` before every batch. A request re-made after the
@@ -609,7 +692,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             expected[messageID(number)] = verdict
         }
         XCTAssertFalse(flags.bool(forKey: migrationKey))
-        XCTAssertEqual(flags.string(forKey: cursorKey), firstBatchCursor)
+        XCTAssertEqual(RichContentVerdictBackfill.Cursor.decode(flags.string(forKey: cursorKey))?.messageID, firstBatchCursor)
         XCTAssertEqual(saveSeam.attemptCount, 1, "Only the batch before the transition may save")
         let afterTransition = try await storedVerdicts()
         XCTAssertEqual(afterTransition, expected)
@@ -641,13 +724,14 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         try viewContext.save()
         // Stands in for sync or the refresher: by the time the seam runs, the batch has
         // fetched "001" unknown and classified it as text.
-        saveSeam.stampBeforeNextSave(messageID: "001", verdict: .rich)
+        let competing = CompetingVerdictStamp(stack: stack, messageID: "001", verdict: .rich)
+        saveSeam.runBeforeNextSave { competing.commit() }
         let repair = makeCoordinator()
 
         repair.backfillRichContentVerdicts()
         await joinBackfill(repair)
 
-        XCTAssertEqual(saveSeam.competingStampCount, 1, "Precondition: the competing write committed")
+        XCTAssertTrue(competing.didCommit, "Precondition: the competing write committed")
         let stored = try await storedVerdicts()
         // "002" proves the same save carried the batch's own stamps.
         let expected: [String: RichContentVerdict] = ["002": .notRich, "001": .rich]
@@ -657,8 +741,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     }
 
     // Revert-check: `saveOffMainActor` in `ConversationLaunchRepairCoordinator`. Calling
-    // `storage.saveIfNeeded(context)` directly, as the preview passes do, runs this pass's
-    // save (one per batch, mailbox-wide) on the main thread.
+    // `storage.saveIfNeeded(context)` directly, as the other passes did until 2026-11-29,
+    // runs this pass's save (one per batch, mailbox-wide) on the main thread.
     func testCoordinatorBackfill_savesOffTheMainThread() async throws {
         try row("001")
         try viewContext.save()
@@ -672,8 +756,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
-    // Revert-check: `var cursor = storage.migrationFlags.string(forKey:
-    // Self.richContentVerdictBackfillCursorKey)` in
+    // Revert-check: `var cursor = RichContentVerdictBackfill.Cursor.decode(...)` of
+    // `Self.richContentVerdictBackfillCursorKey` in
     // `ConversationLaunchRepairCoordinator.runRichContentVerdictBackfill`. Starting from nil
     // rescans the mailbox from the top and stamps "004" and "003".
     func testCoordinatorBackfill_inheritedCursor_scansOnlyBelowItAndStillLatches() async throws {
@@ -681,14 +765,14 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             try row(messageID(number))
         }
         try viewContext.save()
-        flags.setString("003", forKey: cursorKey)
+        flags.setString(RichContentVerdictBackfill.Cursor(internalDate: rowDate, messageID: "003").encoded, forKey: cursorKey)
         let repair = makeCoordinator()
 
         repair.backfillRichContentVerdicts()
         await joinBackfill(repair)
 
         let stored = try await storedVerdicts()
-        // The cursor is the lowest ID already examined, so "003" itself is not scanned again.
+        // The cursor is the last row already examined, so "003" itself is not scanned again.
         let expected: [String: RichContentVerdict] = [
             "004": .unknown,
             "003": .unknown,
@@ -751,11 +835,80 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     // Revert-check: `richContentVerdictBackfillCursorKey` staying out of
     // `ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKeys`. Conversation
     // maintenance decodes every key in that list as a `ChatPreviewRepair.Checkpoint` to find
-    // deferred conversations; this cursor is a bare message ID and the pass defers none.
+    // deferred conversations; this cursor is an encoded date and message ID, and the pass
+    // defers none.
     func testCursorKey_isNotAChatPreviewCheckpointKey() {
-        XCTAssertFalse(
-            ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKeys.contains(cursorKey)
-        )
+        let checkpointKeys = ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKeys
+        XCTAssertFalse(checkpointKeys.contains(cursorKey))
+        XCTAssertFalse(checkpointKeys.contains(ConversationLaunchRepairCoordinator.legacyRichContentVerdictBackfillCursorKey))
+        XCTAssertNotEqual(cursorKey, ConversationLaunchRepairCoordinator.legacyRichContentVerdictBackfillCursorKey)
+    }
+
+    // Revert-check: the clear of `legacyRichContentVerdictBackfillCursorKey` at the start of
+    // `ConversationLaunchRepairCoordinator.runRichContentVerdictBackfill` leaves the scan-by-ID
+    // cursor in the preferences, where a later reader could take it for the current one.
+    func testCoordinatorBackfill_legacyIDCursor_isClearedAndTheScanStartsFromTheNewestRow() async throws {
+        for number in 1...4 {
+            try row(messageID(number))
+        }
+        try viewContext.save()
+        let legacyKey = ConversationLaunchRepairCoordinator.legacyRichContentVerdictBackfillCursorKey
+        flags.setString("003", forKey: legacyKey)
+        let repair = makeCoordinator()
+
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+
+        XCTAssertNil(flags.string(forKey: legacyKey))
+        XCTAssertTrue(flags.bool(forKey: migrationKey))
+        // The ID cursor is no position in the scan by date: "004" and "003" are stamped too.
+        let stored = try await storedVerdicts()
+        let expected: [String: RichContentVerdict] = [
+            "004": .notRich,
+            "003": .notRich,
+            "002": .notRich,
+            "001": .notRich
+        ]
+        XCTAssertEqual(stored, expected)
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: `NSSortDescriptor(key: "id", ascending: false, selector:
+    // #selector(NSString.localizedStandardCompare(_:)))` in place of the plain ID sort in
+    // `RichContentVerdictBackfill.prepareBatch`. The keyset's `id < %@` compares the stored
+    // strings byte by byte on SQLite, and a sort that compares them otherwise skips a row of
+    // the shared date (`a1`) at a batch's edge.
+    func testPrepareBatch_rowsOfOneDate_onASQLiteStore_areEachReadOnceAcrossBatchBoundaries() async throws {
+        let sqlite = TestCoreDataStack(storeKind: .sqlite)
+        let context = sqlite.makeMainQueueViewContext()
+        // Their byte order and a case-insensitive order differ.
+        for id in ["c3", "b2", "a1", "B1", "A2"] {
+            let conversation = ConversationBuilder().build(in: context)
+            MessageBuilder().withId(id).withDate(rowDate).inConversation(conversation).build(in: context)
+        }
+        // And one row a minute older, across a change of date.
+        let older = ConversationBuilder().build(in: context)
+        MessageBuilder().withId("z9").withDate(rowDate.addingTimeInterval(-60)).inConversation(older).build(in: context)
+        try context.save()
+        let backfill = makeBackfill()
+        let background = sqlite.newBackgroundContext()
+
+        var cursor: RichContentVerdictBackfill.Cursor?
+        var examined = 0
+        for _ in 0..<10 {
+            let batch = try await backfill.prepareBatch(in: background, after: cursor, limit: 2)
+            XCTAssertTrue(sqlite.saveIfNeeded(context: background))
+            examined += batch.examinedCount
+            cursor = batch.cursor
+            if batch.didDrain { break }
+        }
+
+        XCTAssertEqual(examined, 6, "A row was skipped or read twice")
+        let unstamped = try await background.perform {
+            try background.fetch(Message.fetchRequest()).filter { $0.storedRichContentVerdict == .unknown }.map(\.id)
+        }
+        XCTAssertEqual(unstamped, [])
+        withExtendedLifetime(sqlite) {}
     }
 
     // MARK: - Triggers
@@ -805,6 +958,19 @@ final class RichContentVerdictBackfillTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private func assertBatch(
+        _ batch: RichContentVerdictBackfill.Batch,
+        last: String?,
+        stamped: Int,
+        drained: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(batch.lastMessageID, last, "The cursor's row", file: file, line: line)
+        XCTAssertEqual(batch.stampedCount, stamped, "Rows stamped", file: file, line: line)
+        XCTAssertEqual(batch.didDrain, drained, "Drained", file: file, line: line)
+    }
+
     private func makeBackfill() -> RichContentVerdictBackfill {
         RichContentVerdictBackfill(htmlContentHandler: handler)
     }
@@ -813,13 +979,17 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         String(format: "%03d", number)
     }
 
+    /// One date for every row the suite builds, inside the backfill's window: the scan's
+    /// order among them is then their IDs', which the tests' expectations name.
+    private let rowDate = Date(timeIntervalSinceNow: -3_600)
+
     /// A received row (unless `fromMe`) in a conversation of its own, with `html` stored
     /// under its message ID and named by `bodyStorageURI`. Its default body and snippet are
     /// plain prose, so a row without HTML resolves to not rich.
     @discardableResult
     private func row(_ id: String, html: String? = nil, fromMe: Bool = false) throws -> Message {
         let conversation = ConversationBuilder().build(in: viewContext)
-        let builder = MessageBuilder().withId(id).inConversation(conversation)
+        let builder = MessageBuilder().withId(id).withDate(rowDate).inConversation(conversation)
         let message = (fromMe ? builder.fromMe() : builder).build(in: viewContext)
         if let html {
             message.bodyStorageURI = try XCTUnwrap(handler.saveHTML(html, for: id)).absoluteString
@@ -871,7 +1041,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
-            repairTaskPriority: nil
+            repairTaskPriority: nil,
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
         )
     }
 
@@ -995,101 +1166,47 @@ private final class VerdictBackfillLatch: @unchecked Sendable {
     }
 }
 
-/// The suite's `storage.saveIfNeeded`: counts saves, can fail them, and can commit a
-/// competing verdict from another context just before the next save.
+/// A verdict another context stamps on a message and commits, run by the suite's save seam
+/// just before the backfill's next save (`LockedSaveSeam.runBeforeNextSave`).
 ///
-/// The coordinator calls this seam off the main actor for the backfill (`saveOffMainActor`),
-/// so the closure is formed here, in a type with no actor isolation, rather than in the
-/// `@MainActor` suite.
-///
-/// `@unchecked Sendable`: every access to the mutable state takes `lock`; `stack` is
-/// immutable and performs its own work on the context's queue.
-private final class VerdictBackfillSaveSeam: @unchecked Sendable {
-    private struct CompetingStamp {
-        let messageID: String
-        let verdict: RichContentVerdict
-    }
-
+/// `@unchecked Sendable`: `committed` is read and written under `lock`; `stack` saves on its
+/// contexts' own queues.
+private final class CompetingVerdictStamp: @unchecked Sendable {
     private let stack: TestCoreDataStack
+    private let messageID: String
+    private let verdict: RichContentVerdict
     private let lock = NSLock()
-    private var failsSaves = false
-    private var attempts = 0
-    private var mainThreadAttempts = 0
-    private var pendingStamp: CompetingStamp?
-    private var committedStamps = 0
+    private var committed = false
 
-    init(stack: TestCoreDataStack) {
+    init(stack: TestCoreDataStack, messageID: String, verdict: RichContentVerdict) {
         self.stack = stack
+        self.messageID = messageID
+        self.verdict = verdict
     }
 
-    var attemptCount: Int {
+    var didCommit: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return attempts
+        return committed
     }
 
-    var mainThreadAttemptCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return mainThreadAttempts
-    }
-
-    var competingStampCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return committedStamps
-    }
-
-    func setFailsSaves(_ fails: Bool) {
-        lock.lock()
-        failsSaves = fails
-        lock.unlock()
-    }
-
-    /// Before the next save, another context stamps `verdict` on the message and commits.
-    func stampBeforeNextSave(messageID: String, verdict: RichContentVerdict) {
-        lock.lock()
-        pendingStamp = CompetingStamp(messageID: messageID, verdict: verdict)
-        lock.unlock()
-    }
-
-    func makeSave() -> (NSManagedObjectContext) -> Bool {
-        return { [self] context in
-            let isMainThread = Thread.isMainThread
-            lock.lock()
-            attempts += 1
-            if isMainThread {
-                mainThreadAttempts += 1
-            }
-            let fails = failsSaves
-            let stamp = pendingStamp
-            pendingStamp = nil
-            lock.unlock()
-
-            if let stamp, VerdictBackfillSaveSeam.commit(stamp, in: stack) {
-                lock.lock()
-                committedStamps += 1
-                lock.unlock()
-            }
-            return fails ? false : stack.saveIfNeeded(context: context)
-        }
-    }
-
-    private static func commit(_ stamp: CompetingStamp, in stack: TestCoreDataStack) -> Bool {
+    func commit() {
         let context = stack.newBackgroundContext()
-        var committed = false
+        var saved = false
         context.performAndWait {
             let request = Message.fetchRequest()
-            request.predicate = NSPredicate(format: "id == %@", stamp.messageID)
+            request.predicate = NSPredicate(format: "id == %@", messageID)
             do {
                 guard let message = try context.fetch(request).first else { return }
-                message.storedRichContentVerdict = stamp.verdict
+                message.storedRichContentVerdict = verdict
                 try context.save()
-                committed = true
+                saved = true
             } catch {
-                committed = false
+                saved = false
             }
         }
-        return committed
+        lock.lock()
+        committed = saved
+        lock.unlock()
     }
 }
