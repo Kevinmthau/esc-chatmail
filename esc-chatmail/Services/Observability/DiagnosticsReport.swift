@@ -38,6 +38,12 @@ import Foundation
 /// `Messages` and `Attachments` are left out on purpose: on a large mailbox they are a walk of
 /// up to 150,000 files while the user waits for the share sheet. Eviction adds its own counts
 /// here when it lands (rows with `bodyEvicted`, attachments with `originalEvicted`).
+///
+/// `storeHygiene` is `StoreHygieneRecord` (architecture review 2026-11, coredata-stack#5): for
+/// each job (`historyPurge`, `maintenancePasses`, `orphanFileSweeps`, `analyze`) and each path
+/// that runs it (`storeMaintenance`, the 6-hour run after a sync; `dailyTask`, the daily
+/// background task), the seconds since it last succeeded, or null where it never has. The
+/// device's, not the account's, so it is given whatever `health`'s availability.
 enum DiagnosticsReport {
     static let formatVersion = 1
 
@@ -48,7 +54,8 @@ enum DiagnosticsReport {
         osVersion: String,
         generatedAt: Date,
         backgroundRuns: [Any],
-        health: [String: Any]? = nil
+        health: [String: Any]? = nil,
+        storeHygiene: [String: Any]? = nil
     ) -> Data {
         let records: [[String: Any]] = recordContents.map { name, data in
             var record: [String: Any] = ["file": name]
@@ -69,6 +76,7 @@ enum DiagnosticsReport {
             "backgroundRuns": backgroundRuns
         ]
         report["health"] = health
+        report["storeHygiene"] = storeHygiene
         return (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]))
             ?? Data("{}".utf8)
     }
@@ -82,7 +90,8 @@ enum DiagnosticsReport {
         bundle: Bundle = .main,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         now: Date = Date(),
-        health: [String: Any]? = nil
+        health: [String: Any]? = nil,
+        storeHygieneRecord: StoreHygieneRecord = .shared
     ) throws -> URL {
         let data = makeData(
             records: store.recordContents(),
@@ -91,7 +100,8 @@ enum DiagnosticsReport {
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             generatedAt: now,
             backgroundRuns: backgroundRunsForReport(),
-            health: health
+            health: health,
+            storeHygiene: storeHygieneRecord.jsonObject(now: now)
         )
         let parent = temporaryDirectory.appendingPathComponent("DiagnosticsReport", isDirectory: true)
         removeStaleReports(in: parent, now: now)

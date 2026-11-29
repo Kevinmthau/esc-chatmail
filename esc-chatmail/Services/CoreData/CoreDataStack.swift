@@ -290,7 +290,9 @@ final class CoreDataStack: @unchecked Sendable {
 
         // History tracking stays on (turning it off after a store has opened
         // with it logs a fault) even though nothing consumes history tokens;
-        // DatabaseMaintenanceService purges old transactions during cleanup.
+        // `PersistentHistoryPurger` removes what is older than a day, in steps,
+        // from both the daily cleanup task and the 6-hour store maintenance's
+        // hygiene steps (`DataCleanupService.storeHygieneSteps()`).
         // Remote-change notifications are NOT requested: nothing in the app
         // observes .NSPersistentStoreRemoteChange.
         description?.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)

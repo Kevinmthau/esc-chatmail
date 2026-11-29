@@ -165,6 +165,35 @@ final class ContactsAuthorizationCoordinatorTests: XCTestCase {
         XCTAssertEqual(broadcasts.count, 1)
     }
 
+    /// A settled change in Contacts clears through its own closure, which keeps the
+    /// resolver's misses and generation (its observer already moved the generation); a
+    /// status change still clears everything.
+    // Revert-check: `await invalidateCachesAfterStoreChange()` in `applyContactStoreChange`
+    // (calling `invalidateResolutionCaches()` there, the store change clears everything).
+    func testContactStoreChange_clearsThroughItsOwnClosure_andAStatusChangeThroughTheFullOne() async {
+        let center = NotificationCenter()
+        let status = StatusBox(.authorized)
+        let events = EventLog()
+        let coordinator = ContactsAuthorizationCoordinator(
+            notificationCenter: center,
+            authorizationStatusProvider: { status.status },
+            requestAccess: { .authorized },
+            invalidateResolutionCaches: { events.append("full") },
+            invalidateCachesAfterStoreChange: { events.append("matches") },
+            broadcastDisplayInfoChange: { events.append("broadcast") },
+            storeChangeSettle: { try await Task.sleep(nanoseconds: 50_000_000) }
+        )
+
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        await waitUntil { events.entries.contains("broadcast") }
+        await coordinator.pendingStoreChange?.value
+        XCTAssertEqual(events.entries, ["matches", "broadcast"])
+
+        status.set(.denied)
+        await coordinator.handlePotentialStatusChange()
+        XCTAssertEqual(events.entries, ["matches", "broadcast", "full", "broadcast"])
+    }
+
     func testRequestAccessOnFirstAuthenticatedLaunchRequestsOncePerLaunch() async {
         let status = StatusBox(.notDetermined)
         let requests = InvocationCounter()

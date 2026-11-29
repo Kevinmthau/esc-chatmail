@@ -95,6 +95,654 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(status, .denied)
         XCTAssertEqual(authState.requestCount, 0)
     }
+
+    // MARK: - Misses (architecture review 2026-11, contacts-person#2)
+
+    /// A Gmail address on no card: the predicate cannot match it once its dots are
+    /// stripped, so the search walks the address book. The miss is cached, so the second
+    /// lookup walks nothing. Until 2026-11-28 every bubble load, rollup rebuild and
+    /// prewarm of such a sender walked it again.
+    // Revert-check: `isKnownMiss` in `lookup` (the second lookup walks the address book
+    // again: two enumerations).
+    func testLookup_gmailAddressOnNoCard_walksTheAddressBookOnce() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let first = await resolver.lookup(email: "nobody.here@gmail.com")
+        let second = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertNil(first)
+        XCTAssertNil(second)
+        XCTAssertEqual(store.enumerationCount, 1)
+        XCTAssertEqual(store.predicateSearchCount, 1)
+    }
+
+    /// A change in Contacts makes a cached miss no answer, and the email index walked
+    /// before it too: the card added since is found.
+    // Revert-check: `generation.bump()` in the resolver's `CNContactStoreDidChange`
+    // observer (the miss stays current and the new card is never asked for), and the
+    // `emailIndex.generation == generation` check in `currentEmailIndex` (the stale index
+    // answers that no card lists the address).
+    func testLookup_storeChangeOnTheInjectedCenter_asksAgainAndFindsTheNewCard() async throws {
+        let center = NotificationCenter()
+        // A card listing another address, so the index is kept: an empty one is not.
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+
+        let before = await resolver.lookup(email: "new.friend@gmail.com")
+        XCTAssertNil(before)
+        store.add(Self.card("New Friend", "new.friend@gmail.com"))
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        let after = await resolver.lookup(email: "new.friend@gmail.com")
+
+        XCTAssertEqual(after?.displayName, "New Friend")
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// Closing the account's work clears the misses with everything else, so a reopened
+    /// account asks again.
+    // Revert-check: `missCache.removeAllObjects()` and `contactsGeneration.bump()` in
+    // `invalidateAllCache`, together (either alone makes the cached miss no answer).
+    func testLookup_closeAndReopen_asksAgain() async throws {
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        await resolver.closeAccountWorkAndClear()
+        await resolver.reopenAccountWork()
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// A change in Contacts while a search is running: what the search found was read
+    /// before the change, so it is not cached as current.
+    // Revert-check: `let readGeneration = contactsGeneration.current` taken before the
+    // search in `searchAndRecordMiss` (read after it, the stamp is the changed generation
+    // and the second lookup walks nothing).
+    func testLookup_storeChangeDuringTheSearch_isNotCachedAsCurrent() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [])
+        store.onEnumerate = {
+            center.post(name: .CNContactStoreDidChange, object: nil)
+        }
+        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        store.onEnumerate = nil
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// A walk that failed is no miss: a failed read is never "on no card".
+    // Revert-check: `return .failed` in `searchContactByIndex`'s catch (answered as
+    // `.notFound`, the failure is cached as a miss and the second lookup walks nothing).
+    func testLookup_failedWalk_isNotCachedAsAMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        store.failsEnumeration = true
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        store.failsEnumeration = false
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// An authorization change makes a cached miss no answer.
+    // Revert-check: `contactsGeneration.bump()` in `ensureAuthorization` (after the
+    // grant comes back, the miss read before the withdrawal is still taken).
+    func testLookup_authorizationChange_asksAgain() async throws {
+        let authState = AuthorizationStateBox(.authorized)
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store, status: { authState.status })
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        authState.set(.denied)
+        let whileDenied = await resolver.lookup(email: "nobody.here@gmail.com")
+        authState.set(.authorized)
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertNil(whileDenied)
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// A miss is cached only with full access, and so is the email index: under limited
+    /// access a card the user did not share can list the address, and the user can share
+    /// it with nothing to say so.
+    // Revert-check: `authorizationStatus == .authorized` in `searchAndRecordMiss`
+    // (under limited access the second lookup walks nothing), and the same term in
+    // `currentEmailIndex` (the second lookup is answered from the kept index).
+    func testLookup_limitedAccess_cachesNoMiss() async throws {
+        guard #available(iOS 18.0, macOS 15.0, *) else {
+            throw XCTSkip("Limited Contacts access exists from iOS 18")
+        }
+        #if os(macOS)
+        throw XCTSkip("The app treats no macOS status as limited access")
+        #else
+        // A card listing another address, so it is the access that keeps no index: an
+        // empty one is never kept.
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store, status: { .limited })
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 2)
+        #endif
+    }
+
+    /// A prewarm records its misses, so the lookup after it asks the store nothing.
+    /// Counted in predicate searches: a kept email index would answer the lookup's walk
+    /// either way.
+    // Revert-check: `searchAndRecordMiss(for:)` in `prewarm` (with a bare search there,
+    // the lookup searches again: two predicate searches).
+    func testPrewarm_recordsItsMisses() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        await resolver.prewarm(emails: ["nobody.here@gmail.com"])
+        let match = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertNil(match)
+        XCTAssertEqual(store.predicateSearchCount, 1)
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// A photo batch leaves out an address a search found on no card.
+    // Revert-check: the `isKnownMiss` filter in `resolveAvatarDataBatch` (the batch
+    // asks the store for it again: two predicate searches).
+    func testAvatarBatch_leavesOutAKnownMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        let photos = await resolver.resolveAvatarDataBatch(for: ["nobody.here@gmail.com"])
+
+        XCTAssertEqual(photos, [:])
+        XCTAssertEqual(store.predicateSearchCount, 1)
+    }
+
+    /// A predicate search that failed is no miss either.
+    // Revert-check: `return .failed` in `searchContactResult`'s catch (answered as
+    // `.notFound`, the failure is cached as a miss and the second lookup asks nothing).
+    func testLookup_failedPredicateSearch_isNotCachedAsAMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        store.failsPredicateSearch = true
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "someone@example.com")
+        store.failsPredicateSearch = false
+        _ = await resolver.lookup(email: "someone@example.com")
+
+        XCTAssertEqual(store.predicateSearchCount, 2)
+    }
+
+    /// A settled change in Contacts clears the matches, so a renamed card is read again,
+    /// and keeps the misses cached since the change was posted: the observer already moved
+    /// the generation for it, and a second move walked the address book again for them.
+    // Revert-check: `cache.removeAllObjects()` in `invalidateMatchesAfterStoreChange`
+    // (the old name is answered), and no generation move there (with
+    // `contactsGeneration.bump()` added, the miss is walked for again: two walks).
+    func testSettledStoreChange_clearsMatches_andKeepsMissesReadSinceThePost() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.card("Bob", "bob@example.com")])
+        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let before = await resolver.lookup(email: "bob@example.com")
+        XCTAssertEqual(before?.displayName, "Bob")
+
+        store.replaceAll(with: [Self.card("Robert", "bob@example.com")])
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        await resolver.invalidateMatchesAfterStoreChange()
+        let renamed = await resolver.lookup(email: "bob@example.com")
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(renamed?.displayName, "Robert")
+        XCTAssertEqual(store.enumerationCount, 1, "The miss read after the post is still an answer")
+    }
+
+    /// An edit's invalidation removes that address's entries only, not every miss. Counted
+    /// in predicate searches: a miss that is still an answer asks nothing, and the email
+    /// index answers the walk for both.
+    // Revert-check: no generation move in `invalidateCache(for:)` (with
+    // `contactsGeneration.bump()` there, the other address's miss is searched for again).
+    func testInvalidateCacheForAnAddress_keepsTheOtherMisses() async throws {
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store)
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 2)
+
+        await resolver.invalidateCache(for: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 2, "The other address's miss is still an answer")
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 3, "The edited address is asked again")
+    }
+
+    /// A status the access request is the first to see moves the generation, as a status
+    /// `ensureAuthorization` is the first to see does.
+    // Revert-check: the `contactsGeneration.bump()` before the first assignment of
+    // `authorizationStatus` in `requestAccessIfNeeded`.
+    // HONEST SCOPE: no lookup's answer differs today (a status seen first here is seen
+    // again by the next `ensureAuthorization` only if it changes once more), so this asks
+    // the generation itself.
+    func testRequestAccessIfNeeded_aStatusSeenFirstThere_movesTheGeneration() async {
+        let authState = AuthorizationStateBox(.authorized)
+        let resolver = ContactsResolver(
+            authorizationStatusProvider: { authState.status },
+            accessRequester: { true },
+            contactReader: CountingContactStore(contacts: []),
+            notificationCenter: NotificationCenter()
+        )
+        let before = await resolver.currentContactsGeneration
+
+        authState.set(.denied)
+        _ = await resolver.requestAccessIfNeeded()
+        let after = await resolver.currentContactsGeneration
+
+        XCTAssertNotEqual(after, before)
+    }
+
+    /// The email index keeps the card the walk it replaced took: the first one, in the
+    /// store's order, that lists the address in any dotted form.
+    // Revert-check: `.first` in `searchContactByIndex` (with `.last`, the second card).
+    func testLookup_dottedGmailCards_resolveToTheFirstWalkedCard() async throws {
+        let first = Self.card("First Card", "f.ir.st@gmail.com")
+        let second = Self.card("Second Card", "fi.rst@gmail.com")
+        let store = CountingContactStore(contacts: [Self.card("Unrelated", "other@example.com"), first, second])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let match = await resolver.lookup(email: "first@gmail.com")
+
+        XCTAssertEqual(match?.contactIdentifier, first.identifier)
+        XCTAssertEqual(match?.displayName, "First Card")
+    }
+
+    // MARK: - The email index (contacts-person#2, scalability step 13)
+
+    /// Two Gmail addresses on no card: the predicate matches neither, and one walk of the
+    /// address book answers both. Until 2026-11-28 each miss walked it again.
+    // Revert-check: the `emailIndex.generation == generation` return in
+    // `currentEmailIndex` (each miss walks the address book: two walks).
+    func testLookup_twoGmailMisses_walkTheAddressBookOnce() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// The walk fetches no photo: identifiers, addresses and what a card's name needs
+    /// (the name search reads it; the formatter's keys are a descriptor, not a key, so
+    /// they are not in the list the fake records), where the walks it replaced fetched
+    /// every card's thumbnail.
+    // Revert-check: `ContactEmailIndex.keysToFetch` (with `CNContactThumbnailImageDataKey`
+    // added, the walk fetches every card's thumbnail).
+    func testEmailIndex_walkFetchesNoPhoto() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
+    }
+
+    /// A batch of more than ten photos reads the cards the email index names, by
+    /// identifier, and walks no thumbnails. Each address takes the last of its cards with a
+    /// photo, as the walk with thumbnails it replaced did.
+    // Revert-check: `.last(where:)` in `performBatchLookup` (with `.first(where:)`, the
+    // first card's photo).
+    func testAvatarBatch_largeBatch_readsPhotosByIdentifier_andTheLastCardWithAPhotoWins() async throws {
+        let shared = "shared@example.com"
+        let firstCard = Self.photoCard("First", shared, photo: Data([0x01]))
+        let secondCard = Self.photoCard("Second", shared, photo: Data([0x02]))
+        let others = (0..<10).map { Self.card("Other \($0)", "other\($0)@example.com") }
+        let store = CountingContactStore(contacts: [firstCard, secondCard] + others)
+        let (resolver, _) = try makeResolver(store: store)
+
+        let photos = await resolver.resolveAvatarDataBatch(
+            for: [shared] + (0..<10).map { "other\($0)@example.com" }
+        )
+
+        XCTAssertEqual(photos, [shared: Data([0x02])])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
+        XCTAssertEqual(store.identifierReadCount, 1)
+    }
+
+    /// The conversation list's search asks for the cards whose name contains the text,
+    /// and gets their addresses from the email index: by full name or organization,
+    /// ignoring case and diacritics, one walk for every query until Contacts change.
+    // Revert-check: the name match in `ContactEmailIndex.addresses(ofCardsNamedLike:)`
+    // (an empty answer: no card is found by name).
+    func testAddressesOfCards_matchingTheirNameOrOrganization() async throws {
+        let bob = Self.card("Bob", "bob@x.example", familyName: "Smith")
+        let acme = CNMutableContact()
+        acme.organizationName = "Acmé Supplies"
+        acme.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "Sales@Acme.example" as NSString)]
+        let store = CountingContactStore(contacts: [bob, acme.copy() as! CNContact, Self.card("Carol", "carol@x.example")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let bySurname = await resolver.addressesOfCards(matching: "smith")
+        let byOrganization = await resolver.addressesOfCards(matching: "acme")
+        let byNoOne = await resolver.addressesOfCards(matching: "zed")
+
+        XCTAssertEqual(bySurname, ["bob@x.example"])
+        XCTAssertEqual(byOrganization, ["sales@acme.example"])
+        XCTAssertEqual(byNoOne, [])
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// The user's own addresses are never answered: every conversation has the user,
+    /// and no list title shows them, so the user's own card matching the text would match
+    /// every chat.
+    // Revert-check: `.subtracting(excluding…)` in `addressesOfCards(matching:excluding:)`
+    // (the user's own address is answered).
+    func testAddressesOfCards_leaveOutTheUsersOwnAddresses() async throws {
+        let ownCard = Self.card("Kim", "kim@home.example", familyName: "Vale")
+        let partner = Self.card("Sam", "sam@home.example", familyName: "Vale")
+        let store = CountingContactStore(contacts: [ownCard, partner])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let addresses = await resolver.addressesOfCards(matching: "vale", excluding: ["Kim@Home.example"])
+
+        XCTAssertEqual(addresses, ["sam@home.example"])
+    }
+
+    /// A card gone since the walk: the lookup takes the next card that lists the address,
+    /// with no walk of its own, where it answered nothing until the next change.
+    // Revert-check: `identifiers.lazy.compactMap(…).first` in `searchContactByIndex`
+    // (with only the first identifier read, the lookup answers nothing).
+    func testLookup_firstCardGoneSinceTheWalk_takesTheNextCard() async throws {
+        let unrelated = Self.card("Unrelated", "other@example.com")
+        let first = Self.card("First Card", "f.irst@gmail.com")
+        let second = Self.card("Second Card", "fi.rst@gmail.com")
+        let store = CountingContactStore(contacts: [unrelated, first, second])
+        let (resolver, _) = try makeResolver(store: store)
+        _ = await resolver.lookup(email: "another.miss@gmail.com")
+
+        // Deleted with no change posted yet, so the index walked before still answers.
+        store.replaceAll(with: [unrelated, second])
+        let match = await resolver.lookup(email: "first@gmail.com")
+
+        XCTAssertEqual(match?.contactIdentifier, second.identifier)
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// A walk in which no card lists an address is not kept: it is what a read before
+    /// the device's first unlock may answer, and kept, it answered "no card" for every
+    /// address until the next change in Contacts. The next lookup walks again and finds a
+    /// card added with no change posted.
+    // Revert-check: `!index.isEmpty` in `currentEmailIndex` (the empty index answers the
+    // second lookup: no card).
+    // HONEST SCOPE: what Contacts answer before the first unlock, and whether a change is
+    // posted after it, were not measured; this pins only that an empty walk is not kept.
+    func testEmailIndex_emptyWalk_isNotKept() async throws {
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store)
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        let heldAfterAnEmptyWalk = await resolver.holdsEmailIndex
+
+        store.add(Self.card("A Friend", "a.friend@gmail.com"))
+        let match = await resolver.lookup(email: "afriend@gmail.com")
+
+        XCTAssertFalse(heldAfterAnEmptyWalk)
+        XCTAssertEqual(match?.displayName, "A Friend")
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// A memory warning drops the email index, which `NSCache` would not let go of; the
+    /// next use walks again.
+    // Revert-check: `emailIndex = nil` in `handleMemoryWarning` (the index is kept and the
+    // next miss walks nothing).
+    // HONEST SCOPE: calls the handler; that the resolver starts its `MemoryWarningObserver`
+    // is pinned for no cache here, since a memory warning posted in the test host reaches
+    // every shared cache.
+    func testEmailIndex_memoryWarning_dropsIt() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        let heldBefore = await resolver.holdsEmailIndex
+
+        await resolver.handleMemoryWarning()
+        let heldAfter = await resolver.holdsEmailIndex
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+
+        XCTAssertTrue(heldBefore)
+        XCTAssertFalse(heldAfter)
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// A settled change in Contacts drops an index walked before the change, which is no
+    /// answer now, and keeps one walked since, which is.
+    // Revert-check: the `emailIndex = nil` in `invalidateMatchesAfterStoreChange` (the
+    // stale index is held), and its `generation != contactsGeneration.current` term (with
+    // the index dropped whatever its generation, the one walked since is dropped and the
+    // third miss walks again).
+    func testSettledStoreChange_dropsAStaleIndex_andKeepsOneWalkedSince() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        await resolver.invalidateMatchesAfterStoreChange()
+        let heldAfterTheChange = await resolver.holdsEmailIndex
+
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+        await resolver.invalidateMatchesAfterStoreChange()
+        let heldWhenCurrent = await resolver.holdsEmailIndex
+        _ = await resolver.lookup(email: "third.miss@gmail.com")
+
+        XCTAssertFalse(heldAfterTheChange)
+        XCTAssertTrue(heldWhenCurrent)
+        XCTAssertEqual(store.enumerationCount, 2)
+    }
+
+    /// The walk formats no name: a lookup and a photo batch read none. The first name
+    /// search formats every card's once, and later searches format nothing.
+    // Revert-check: the `if let namedCards { return namedCards }` memo in
+    // `namedCardsFormattingIfNeeded` (the second search finds no card: the walked cards
+    // were let go at the first), and the laziness itself (with
+    // `_ = namedCardsFormattingIfNeeded()` at the end of the index's `init`, the walk
+    // formats every card).
+    func testEmailIndex_formatsNamesOnlyWhenASearchAsks() throws {
+        let store = CountingContactStore(contacts: [
+            Self.card("Bob", "bob@x.example", familyName: "Smith"),
+            Self.card("Carol", "carol@x.example"),
+            Self.card("Dan", "dan@x.example")
+        ])
+        var formatted = 0
+        let index = try ContactEmailIndex(generation: 0, reading: store) { contact in
+            formatted += 1
+            return CNContactFormatter.string(from: contact, style: .fullName)
+        }
+        _ = index.identifiers(listing: "bob@x.example")
+        let formattedByTheWalk = formatted
+
+        let first = index.addresses(ofCardsNamedLike: "smith")
+        let second = index.addresses(ofCardsNamedLike: "carol")
+
+        XCTAssertEqual(formattedByTheWalk, 0)
+        XCTAssertEqual(first, ["bob@x.example"])
+        XCTAssertEqual(second, ["carol@x.example"])
+        XCTAssertEqual(formatted, 3)
+    }
+
+    /// A small batch takes a dotted Gmail card's photo too: the predicate cannot match
+    /// the address once its dots are stripped, so the batch asks the email index for the
+    /// Gmail addresses no predicate matched, as a lookup does. Until 2026-11-28 a batch
+    /// of ten or fewer had no photo for such a sender.
+    // Revert-check: the `photosFromEmailIndex(for: unmatchedGmailAddresses)` merge in
+    // `performBatchLookup` (the dotted card's photo is missing).
+    func testAvatarBatch_smallBatch_findsADottedGmailCardsPhoto() async throws {
+        let dotted = Self.photoCard("Dotted", "fi.rst@gmail.com", photo: Data([0x07]))
+        let store = CountingContactStore(contacts: [dotted])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let photos = await resolver.resolveAvatarDataBatch(for: ["first@gmail.com", "plain@example.com"])
+
+        XCTAssertEqual(photos, ["first@gmail.com": Data([0x07])])
+        XCTAssertEqual(store.predicateSearchCount, 2)
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// A small batch whose misses are not Gmail addresses walks nothing: the predicate
+    /// answered them.
+    // Revert-check: the `EmailNormalizer.isGmailAddress(email)` term in
+    // `performBatchLookup` (every unmatched address goes to the index, which walks).
+    func testAvatarBatch_smallBatchOfOtherMisses_walksNothing() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        let photos = await resolver.resolveAvatarDataBatch(for: ["plain@example.com", "another@example.com"])
+
+        XCTAssertEqual(photos, [:])
+        XCTAssertEqual(store.enumerationCount, 0)
+    }
+
+    // MARK: - Fixture
+
+    private func makeResolver(
+        store: CountingContactStore,
+        status: @escaping () -> CNAuthorizationStatus = { .authorized },
+        notificationCenter: NotificationCenter = NotificationCenter()
+    ) throws -> (ContactsResolver, TestCoreDataStack) {
+        // A match writes its Person through `updatePerson`; keep that in a store of the
+        // test's own.
+        let testStack = TestCoreDataStack()
+        let resolver = ContactsResolver(
+            authorizationStatusProvider: status,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            saveAvatar: { _, _ in nil },
+            contactReader: store,
+            notificationCenter: notificationCenter
+        )
+        return (resolver, testStack)
+    }
+
+    /// A card that has a photo: Contacts gives a card its thumbnail when it saves it, so a
+    /// card made in memory has none, and the fake's stands in for it.
+    private static func photoCard(_ givenName: String, _ email: String, photo: Data) -> CNContact {
+        let contact = PhotoCard(photo: photo)
+        contact.givenName = givenName
+        contact.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: email as NSString)]
+        return contact
+    }
+
+    private static func card(_ givenName: String, _ email: String, familyName: String = "") -> CNContact {
+        let contact = CNMutableContact()
+        contact.givenName = givenName
+        contact.familyName = familyName
+        contact.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: email as NSString)]
+        return contact.copy() as! CNContact
+    }
+}
+
+/// An address book of the test's own, which counts what the resolver reads of it. Its
+/// predicate search matches an address as typed, ignoring case, as Contacts does; the
+/// walk visits the cards in the order they were given.
+///
+/// `@unchecked Sendable`: `lock` guards the cards, the counts and the switches.
+private final class CountingContactStore: ContactStoreReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var contacts: [CNContact]
+    private var _predicateSearchCount = 0
+    private var _enumerationCount = 0
+    private var _enumeratedKeys: [[String]] = []
+    private var _identifierReadCount = 0
+    private var _failsEnumeration = false
+    private var _failsPredicateSearch = false
+    private var _onEnumerate: (() -> Void)?
+
+    init(contacts: [CNContact]) {
+        self.contacts = contacts
+    }
+
+    var predicateSearchCount: Int { lock.withLock { _predicateSearchCount } }
+    var enumerationCount: Int { lock.withLock { _enumerationCount } }
+    /// The plain keys each walk asked for, in order.
+    var enumeratedKeys: [[String]] { lock.withLock { _enumeratedKeys } }
+    var identifierReadCount: Int { lock.withLock { _identifierReadCount } }
+    var failsEnumeration: Bool {
+        get { lock.withLock { _failsEnumeration } }
+        set { lock.withLock { _failsEnumeration = newValue } }
+    }
+    var failsPredicateSearch: Bool {
+        get { lock.withLock { _failsPredicateSearch } }
+        set { lock.withLock { _failsPredicateSearch = newValue } }
+    }
+    /// Run inside each walk, before it visits any card.
+    var onEnumerate: (() -> Void)? {
+        get { lock.withLock { _onEnumerate } }
+        set { lock.withLock { _onEnumerate = newValue } }
+    }
+
+    func add(_ contact: CNContact) {
+        lock.withLock { contacts.append(contact) }
+    }
+
+    func replaceAll(with contacts: [CNContact]) {
+        lock.withLock { self.contacts = contacts }
+    }
+
+    func contacts(matchingEmailAddress email: String, keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
+        let (all, fails) = lock.withLock { () -> ([CNContact], Bool) in
+            _predicateSearchCount += 1
+            return (contacts, _failsPredicateSearch)
+        }
+        if fails {
+            throw NSError(domain: "CountingContactStore", code: 2)
+        }
+        return all.filter { contact in
+            contact.emailAddresses.contains { ($0.value as String).caseInsensitiveCompare(email) == .orderedSame }
+        }
+    }
+
+    func enumerateContacts(keysToFetch: [CNKeyDescriptor], _ body: (CNContact) -> Bool) throws {
+        let (all, fails, hook) = lock.withLock { () -> ([CNContact], Bool, (() -> Void)?) in
+            _enumerationCount += 1
+            _enumeratedKeys.append(keysToFetch.compactMap { $0 as? String })
+            return (contacts, _failsEnumeration, _onEnumerate)
+        }
+        hook?()
+        if fails {
+            throw NSError(domain: "CountingContactStore", code: 1)
+        }
+        for contact in all where body(contact) {
+            return
+        }
+    }
+
+    func contacts(withIdentifiers identifiers: [String], keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
+        let all = lock.withLock { () -> [CNContact] in
+            _identifierReadCount += 1
+            return contacts
+        }
+        let wanted = Set(identifiers)
+        return all.filter { wanted.contains($0.identifier) }
+    }
+}
+
+/// A card with a photo, as Contacts gives one when it saves the card.
+private final class PhotoCard: CNMutableContact {
+    private let photo: Data
+
+    init(photo: Data) {
+        self.photo = photo
+        super.init()
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var imageDataAvailable: Bool { true }
+    override var thumbnailImageData: Data? { photo }
 }
 
 /// Synchronous authorization-state holder for the resolver's testing seams

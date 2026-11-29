@@ -14,6 +14,16 @@ enum CacheVersioning {
     /// in-memory caches need no constant: they start empty on every launch.
     /// The persisted rich-content verdict is versioned separately, by
     /// `richContentVerdictEpoch`: a cleanup change usually needs both bumped.
+    ///
+    /// What a bump costs: it re-arms a pass over every received row in the
+    /// mailbox, each reading its stored HTML and deriving its preview again
+    /// (`ChatPreviewRepair.receivedHTMLRederivation`). At S2, about 105k rows
+    /// and 3 GB of bodies, estimated at 10 to 35 minutes of CPU and not
+    /// measured (`docs/scalability-review.md`, version-bump-full-mailbox-rederivation).
+    /// It runs while the app is in use, 25 rows a lease, and stops under Low
+    /// Power Mode or heat (`LaunchPassPowerPolicy`), so on an iPhone it spreads
+    /// over sessions and days. It has no recency window: a bubble shows a stored
+    /// preview as it is, so a row the pass has not reached keeps the old one.
     static let chatPreviewDerivationVersion = "2026-11-17-trailing-legal-disclaimer-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
@@ -32,6 +42,12 @@ enum CacheVersioning {
     /// (`ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey`).
     /// A missed bump is not permanent either: a bubble load that disagrees with
     /// the stored verdict has it recomputed (`MessageBubbleLoader.loadContent`).
+    ///
+    /// What a bump costs: the backfill reads and classifies every received body
+    /// of the last 90 days again (`RichContentVerdictBackfill.recencyWindow`), 10
+    /// rows a lease, stopping under Low Power Mode or heat
+    /// (`LaunchPassPowerPolicy`); older rows stay unknown until a bubble load
+    /// stamps them. Not measured.
     /// Valid range 1...16383: the stored value is an Int16 holding `epoch * 2 + bit`.
     static let richContentVerdictEpoch: Int16 = 5
 
