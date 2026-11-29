@@ -5,12 +5,6 @@ import Foundation
 @MainActor
 private var hasHandledFreshInstallThisProcess = false
 
-/// Set once an attempt has touched the lazy persistent container. Later
-/// attempts (this loop's, or a foreground launch joining after a cold BGTask
-/// attempt failed) must reload explicitly: the container loads only once.
-@MainActor
-private var hasStartedStoreLoadThisProcess = false
-
 @MainActor
 private func prepareProductionAppPersistence() async -> Bool {
     if !hasHandledFreshInstallThisProcess {
@@ -26,74 +20,9 @@ private func prepareProductionAppPersistence() async -> Bool {
         SettingsAppAccountPublisher.shared.publishAppVersion()
     }
 
-    // Asked before every attempt touches or reloads the store
-    // (`ForegroundStoreLoadPolicy`): a migration is not started below its free
-    // space, and one that is started is announced on the launch screen and runs
-    // with background time held. A refused attempt opens nothing, so the next one
-    // reads the space again.
-    let storeURL = CoreDataStack.defaultStoreURL
-    let verdict = StoreMigrationPreflight.verdict(
-        forStoreAt: storeURL,
-        currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-        currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
-    )
-    let plan = ForegroundStoreLoadPolicy.plan(
-        verdict: verdict,
-        requiredBytes: { StoreMigrationSpaceFloor.requiredBytes(forStoreAt: storeURL) },
-        availableBytes: { StoreVolumeFreeSpace.availableBytes() }
-    )
-    let migrates: Bool
-    switch plan {
-    case .refuseForSpace(let refusal):
-        Log.warning(
-            "Store migration not started: \(refusal.availableBytes) bytes free, \(refusal.requiredBytes) needed",
-            category: .coreData
-        )
-        if case .needsMigration(let storeOrdinal, let storeIdentifier?) = verdict {
-            StoreLoadFailureRecord.shared.recordFailure(
-                storeIdentifier: storeIdentifier,
-                kind: .insufficientSpaceForMigration,
-                storeModelOrdinal: storeOrdinal,
-                buildModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
-                error: CocoaError(.fileWriteOutOfSpace)
-            )
-        }
-        AppLoadingModel.shared.showStoreLoadFailure(refusal)
-        return false
-    case .load(let loadMigrates):
-        migrates = loadMigrates
-    }
-
-    let endBackgroundTime: (@MainActor () -> Void)?
-    if migrates {
-        AppLoadingModel.shared.setUpdatingStore(true)
-        endBackgroundTime = StoreUpdateBackgroundTime.begin()
-    } else {
-        endBackgroundTime = nil
-    }
-    defer {
-        endBackgroundTime?()
-        AppLoadingModel.shared.setUpdatingStore(false)
-    }
-
-    // Start loading only after fresh-install cleanup has had a chance to reset
-    // persistent state, then wait before exposing the store to either
-    // foreground services or background sync.
-    if hasStartedStoreLoadThisProcess {
-        CoreDataStack.shared.retryLoadAfterFailure()
-    } else {
-        hasStartedStoreLoadThisProcess = true
-        _ = CoreDataStack.shared.persistentContainer
-    }
-    do {
-        try await CoreDataStack.shared.waitForStoreToLoad(timeout: .infinity)
-        AppLoadingModel.shared.clearStoreLoadFailure()
-        return true
-    } catch {
-        Log.error("Core Data store failed to load", category: .coreData, error: error)
-        AppLoadingModel.shared.showStoreLoadFailure(error)
-        return false
-    }
+    // The attempt itself, and the guard a migration needs before the store is
+    // touched or reloaded (`ForegroundStoreLoader`).
+    return await ForegroundStoreLoader.shared.attempt()
 }
 
 /// The process-wide services every entry into the app starts once persistence is ready

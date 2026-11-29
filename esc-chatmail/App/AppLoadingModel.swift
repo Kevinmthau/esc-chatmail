@@ -20,9 +20,12 @@ final class AppLoadingModel: ObservableObject {
     private let resetStore: @MainActor () -> CoreDataStack.StoreResetOutcome
     private let availableCapacityBytes: @Sendable () -> Int64?
     private let isProtectedDataAvailable: @MainActor () -> Bool
-    /// How many times the store's migration has failed with this build, the failure on screen
-    /// included (`StoreLoadFailureRecord`); read when a failure is shown.
-    private let recordedFailureCount: @Sendable () -> Int?
+    /// The failure on screen is a latch reloading cannot change
+    /// (`AppLoadingPolicy.isDeterministicLatch`): only then does Try Again permit a reload.
+    private var isShowingDeterministicLatch = false
+    /// The failure on screen is a space refusal (`StoreMigrationSpaceRefusal`), which an
+    /// attempt that starts takes down (`clearSpaceRefusalNotice`).
+    private var isShowingSpaceRefusal = false
     /// Consecutive failures toward offering Reset Mailbox
     /// (`AppLoadingPolicy.resetEligibleFailureCount`).
     private var resetEligibleFailureCount = 0
@@ -43,9 +46,6 @@ final class AppLoadingModel: ObservableObject {
         },
         isProtectedDataAvailable: @escaping @MainActor () -> Bool = {
             ProtectedDataAvailability.isAvailable
-        },
-        recordedFailureCount: @escaping @Sendable () -> Int? = {
-            StoreLoadFailureRecord.shared.failureCountForThisBuild()
         }
     ) {
         self.requestRetry = requestRetry ?? {
@@ -55,10 +55,12 @@ final class AppLoadingModel: ObservableObject {
         self.permitReloadAfterDeterministicFailure = permitReloadAfterDeterministicFailure
         self.availableCapacityBytes = availableCapacityBytes
         self.isProtectedDataAvailable = isProtectedDataAvailable
-        self.recordedFailureCount = recordedFailureCount
     }
 
-    func showStoreLoadFailure(_ error: Error) {
+    /// Shows `error`'s notice. `recordedMigrationFailures`: how many times this store's
+    /// migration has failed with this build (`StoreLoadFailureRecord.migrationFailureCount`),
+    /// which the caller reads for the store it tried.
+    func showStoreLoadFailure(_ error: Error, recordedMigrationFailures: Int? = nil) {
         let availableBytes = availableCapacityBytes()
         let isFreeSpaceKnown = availableBytes != nil
         let kind = AppLoadingPolicy.storeLoadFailureKind(
@@ -78,13 +80,26 @@ final class AppLoadingModel: ObservableObject {
                 isFreeSpaceKnown: isFreeSpaceKnown
             ),
             for: kind,
-            recordedFailureCount: recordedFailureCount()
+            recordedFailureCount: recordedMigrationFailures
         )
+        isShowingDeterministicLatch = AppLoadingPolicy.isDeterministicLatch(error)
+        isShowingSpaceRefusal = error is StoreMigrationSpaceRefusal
     }
 
     func clearStoreLoadFailure() {
         storeLoadFailure = nil
         resetEligibleFailureCount = 0
+        isShowingDeterministicLatch = false
+        isShowingSpaceRefusal = false
+    }
+
+    /// Takes down a space refusal's notice when an attempt starts: a timed retry that now has
+    /// the room would otherwise show "needs more space" over the "Updating your mailbox…" it
+    /// is running. Any other notice stays until the attempt ends.
+    func clearSpaceRefusalNotice() {
+        guard isShowingSpaceRefusal else { return }
+        storeLoadFailure = nil
+        isShowingSpaceRefusal = false
     }
 
     /// Set while a load that migrates the store runs, and cleared when it ends, however it
@@ -99,8 +114,13 @@ final class AppLoadingModel: ObservableObject {
     func retry() {
         storeLoadFailure = nil
         // The user asked: this reload may run a failed migration again, and
-        // after a reset it must load the empty store.
-        permitReloadAfterDeterministicFailure()
+        // after a reset it must load the empty store. Only for a latch: a
+        // permit given over any other notice (a space refusal, before the
+        // container's first load) is not spent by that load, and the next timed
+        // retry would run a failed migration again with it.
+        if isShowingDeterministicLatch {
+            permitReloadAfterDeterministicFailure()
+        }
         let requestRetry = self.requestRetry
         Task {
             await requestRetry()

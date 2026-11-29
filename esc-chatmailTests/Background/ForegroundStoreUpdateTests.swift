@@ -127,33 +127,129 @@ final class ForegroundStoreUpdateTests: XCTestCase {
     }
 
     // Revert-check: the `AppLoadingPolicy.notice(_:for:recordedFailureCount:)` call in
-    // `AppLoadingModel.showStoreLoadFailure` (the screen then never reads the record).
-    func testLoadingModel_failedMigration_readsTheRecordsCount() {
+    // `AppLoadingModel.showStoreLoadFailure` (the count it is given is then never shown).
+    func testLoadingModel_failedMigration_showsTheCountItIsGiven() {
         let model = AppLoadingModel(
             requestRetry: {},
             availableCapacityBytes: { 50 * 1024 * 1024 * 1024 },
-            isProtectedDataAvailable: { true },
-            recordedFailureCount: { 2 }
+            isProtectedDataAvailable: { true }
         )
 
-        model.showStoreLoadFailure(PersistentStoreLoadError.migrationFailed(CocoaError(.migration)))
+        model.showStoreLoadFailure(PersistentStoreLoadError.migrationFailed(CocoaError(.migration)), recordedMigrationFailures: 2)
 
         XCTAssertTrue(model.storeLoadFailure?.message.contains("failed 2 times") == true, model.storeLoadFailure?.message ?? "nil")
     }
 
-    // Revert-check: the build comparison in `StoreLoadFailureRecord.failureCountForThisBuild`
-    // (another build's count, which a fixed migration makes stale, would be shown).
-    func testRecord_failureCountForThisBuild_isThisBuildsOnly() throws {
+    /// Try Again permits a reload only over a latch: a permit given over a space refusal is
+    /// not spent by the container's first load, and the timed retry after a failed migration
+    /// would run it again.
+    ///
+    /// Revert-check: the `if isShowingDeterministicLatch` around the permit in
+    /// `AppLoadingModel.retry`.
+    func testRetry_permitsAReloadOnlyOverALatch() {
+        let permits = PermitCounter()
+        let model = AppLoadingModel(
+            requestRetry: {},
+            permitReloadAfterDeterministicFailure: { permits.count += 1 },
+            availableCapacityBytes: { 50 * 1024 * 1024 * 1024 },
+            isProtectedDataAvailable: { true }
+        )
+
+        model.showStoreLoadFailure(StoreMigrationSpaceRefusal(requiredBytes: 2_000, availableBytes: 1_000))
+        model.retry()
+        XCTAssertEqual(permits.count, 0, "A refusal is no latch")
+        model.showStoreLoadFailure(PersistentStoreLoadError.unavailable(CocoaError(.fileReadUnknown)))
+        model.retry()
+        XCTAssertEqual(permits.count, 0, "Nor is a store kept unopened, which a timed retry reloads anyway")
+        model.showStoreLoadFailure(CoreDataError.storeLoadFailed(PersistentStoreLoadError.migrationFailed(CocoaError(.migration))))
+        model.retry()
+        XCTAssertEqual(permits.count, 1)
+        model.showStoreLoadFailure(PersistentStoreLoadError.storeFromNewerVersion(CocoaError(.migration)))
+        model.retry()
+        XCTAssertEqual(permits.count, 2)
+    }
+
+    // Revert-check: the `guard isShowingSpaceRefusal` in `AppLoadingModel.clearSpaceRefusalNotice`
+    // (an attempt that starts then takes down any notice, a failed migration's included).
+    func testClearSpaceRefusalNotice_takesDownARefusalAndNothingElse() {
+        let model = AppLoadingModel(requestRetry: {}, availableCapacityBytes: { 50 * 1024 * 1024 * 1024 })
+
+        model.showStoreLoadFailure(PersistentStoreLoadError.migrationFailed(CocoaError(.migration)))
+        model.clearSpaceRefusalNotice()
+        XCTAssertNotNil(model.storeLoadFailure)
+
+        model.showStoreLoadFailure(StoreMigrationSpaceRefusal(requiredBytes: 2_000, availableBytes: 1_000))
+        model.clearSpaceRefusalNotice()
+        XCTAssertNil(model.storeLoadFailure)
+    }
+
+    // Revert-check: `entry.kind == .migrationFailed` in
+    // `StoreLoadFailureRecord.migrationFailureCount`, and the store comparison of
+    // `matchingEntry` it rests on (another store's count would be shown).
+    func testRecord_migrationFailureCount_isThisStoresAndBuildsMigrationFailuresOnly() throws {
         let suiteName = "ForegroundStoreUpdateTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let thisBuild = StoreLoadFailureRecord(defaults: defaults, buildVersion: "200")
-        XCTAssertNil(thisBuild.failureCountForThisBuild())
-        thisBuild.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
-        thisBuild.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "200")
+        XCTAssertNil(record.migrationFailureCount(storeIdentifier: "store"))
 
-        XCTAssertEqual(thisBuild.failureCountForThisBuild(), 2)
-        XCTAssertNil(StoreLoadFailureRecord(defaults: defaults, buildVersion: "201").failureCountForThisBuild())
+        record.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+        record.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+
+        XCTAssertEqual(record.migrationFailureCount(storeIdentifier: "store"), 2)
+        XCTAssertNil(record.migrationFailureCount(storeIdentifier: "another store"))
+        XCTAssertNil(record.migrationFailureCount(storeIdentifier: nil))
+        XCTAssertNil(StoreLoadFailureRecord(defaults: defaults, buildVersion: "201").migrationFailureCount(storeIdentifier: "store"))
+
+        // A store a newer version wrote fails every time by design: not a migration failure.
+        record.recordFailure(storeIdentifier: "newer store", kind: .storeFromNewerVersion, storeModelOrdinal: 10, buildModelOrdinal: 9, error: CocoaError(.migration))
+        record.recordFailure(storeIdentifier: "newer store", kind: .storeFromNewerVersion, storeModelOrdinal: 10, buildModelOrdinal: 9, error: CocoaError(.migration))
+        XCTAssertNil(record.migrationFailureCount(storeIdentifier: "newer store"))
+    }
+
+    /// Space refusals are counted apart: they never add to the migration's failures, before
+    /// or after one, and the diagnostics show them as their own number.
+    ///
+    /// Revert-check: `StoreLoadFailureRecord.recordSpaceRefusal` adding to `count` (seven
+    /// refusals and one failure then read "failed 8 times", the review's probe), and the
+    /// refusal redirect at the top of `recordFailure`.
+    func testRecord_spaceRefusals_areCountedApartFromMigrationFailures() throws {
+        let suiteName = "ForegroundStoreUpdateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "200")
+
+        record.recordSpaceRefusal(storeIdentifier: "store", storeModelOrdinal: 8, buildModelOrdinal: 9)
+        XCTAssertNil(record.migrationFailureCount(storeIdentifier: "store"), "Refusals alone are no failure")
+        record.recordFailure(storeIdentifier: "store", kind: .insufficientSpaceForMigration, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.fileWriteOutOfSpace))
+        record.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+        record.recordSpaceRefusal(storeIdentifier: "store", storeModelOrdinal: 8, buildModelOrdinal: 9)
+
+        XCTAssertEqual(record.migrationFailureCount(storeIdentifier: "store"), 1)
+        let entry = try XCTUnwrap(record.entry())
+        XCTAssertEqual(entry.kind, .migrationFailed)
+        XCTAssertEqual(entry.count, 1)
+        XCTAssertEqual(entry.spaceRefusals, 3)
+        let json = try XCTUnwrap(record.jsonObject())
+        XCTAssertEqual(json["count"] as? Int, 1)
+        XCTAssertEqual(json["spaceRefusals"] as? Int, 3)
+    }
+
+    /// A grant the platform expires while `begin` is still asking for it is ended as soon
+    /// as it is stored, not kept as a live grant for a quit hold to wait on.
+    ///
+    /// Revert-check: the `expiredBeforeStored` handling in `StoreUpdateBackgroundTime.begin`
+    /// (the grant is then stored after its expiration ran, and never ended).
+    func testBackgroundTime_expiryDuringBegin_endsTheGrantOnceStored() {
+        let grants = ExpiringAtOnceGrants()
+        let time = StoreUpdateBackgroundTime(provider: grants)
+
+        let end = time.begin()
+
+        XCTAssertFalse(time.isUpdating)
+        XCTAssertEqual(grants.ended, 1)
+        end()
+        XCTAssertEqual(grants.ended, 1)
     }
 
     func testLoadingModel_updatingState_isSetAndCleared() {
@@ -215,4 +311,21 @@ final class ForegroundStoreUpdateTests: XCTestCase {
         XCTAssertFalse(time.isUpdating)
         XCTAssertEqual(grants.ended, 2)
     }
+}
+
+/// A grant the platform expires inside `begin`, before it returns.
+@MainActor
+private final class ExpiringAtOnceGrants: StoreUpdateBackgroundTimeProviding {
+    private(set) var ended = 0
+
+    func begin(onExpiration: @escaping @MainActor @Sendable () -> Void) -> @MainActor () -> Void {
+        onExpiration()
+        return { [weak self] in self?.ended += 1 }
+    }
+}
+
+/// Counts the reload permits a model asked for.
+@MainActor
+private final class PermitCounter {
+    var count = 0
 }

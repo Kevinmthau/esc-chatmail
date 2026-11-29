@@ -19,6 +19,10 @@ final class StoreUpdateBackgroundTime {
 
     private let provider: any StoreUpdateBackgroundTimeProviding
     private var activeGrants: [UUID: @MainActor () -> Void] = [:]
+    /// Grants `begin` is still asking the platform for, not stored yet.
+    private var beginsInProgress: Set<UUID> = []
+    /// Of those, the ones whose expiration arrived first: ended as soon as they are stored.
+    private var expiredBeforeStored: Set<UUID> = []
     private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(provider: any StoreUpdateBackgroundTimeProviding) {
@@ -35,10 +39,22 @@ final class StoreUpdateBackgroundTime {
     /// once; only the first ends anything.
     func begin() -> @MainActor () -> Void {
         let id = UUID()
+        beginsInProgress.insert(id)
         let endPlatformGrant = provider.begin(onExpiration: { [weak self] in
-            self?.end(id, expired: true)
+            guard let self else { return }
+            if self.beginsInProgress.contains(id) {
+                // Expired before `begin` stored it, as `SyncRunBackgroundLease.begin`
+                // tolerates a manager that expires synchronously.
+                self.expiredBeforeStored.insert(id)
+            } else {
+                self.end(id, expired: true)
+            }
         })
+        beginsInProgress.remove(id)
         activeGrants[id] = endPlatformGrant
+        if expiredBeforeStored.remove(id) != nil {
+            end(id, expired: true)
+        }
         return { [weak self] in
             self?.end(id, expired: false)
         }

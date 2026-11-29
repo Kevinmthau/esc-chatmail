@@ -230,6 +230,13 @@ enum AppLoadingPolicy {
         return amended
     }
 
+    /// Whether `error` is a latch that reloading cannot change
+    /// (`CoreDataStack.isDeterministicLoadFailure`), which a reload is allowed only after the
+    /// user asks (`AppLoadingModel.retry`).
+    static func isDeterministicLatch(_ error: Error) -> Bool {
+        CoreDataStack.isDeterministicLoadFailure(unwrappedLoadError(error))
+    }
+
     /// The kinds Reset Mailbox is offered for once
     /// `mailboxResetFailureThreshold` failures have counted. The same set
     /// `CoreDataStack.allowsResetAfterLoadFailure` accepts.
