@@ -29,9 +29,13 @@ final class CalendarInviteSignalsTests: XCTestCase {
     /// built as name, gap, time and meridiem with something around each), the scan answers as
     /// the whole pattern does, and enough of them match for the comparison to mean something.
     ///
-    /// Revert-check, one at a time: in `CalendarInviteSignals.containsDateTimeSignal`, `<=` in
-    /// `timeStart <= reach` written `<` (a time at the run's end is missed), the run lookup's
-    /// `<= lastLetter` (a name in no run reaches), and `reach = nil` for a name with no run.
+    /// Revert-check, one at a time, in `CalendarInviteSignals`: `gapRunRegex` built from a class
+    /// of its own instead of `gapCharacters` (one without the en dash and the bullet), and the
+    /// parts compiled with `.wordBoundaryKind(.default)` instead of `.simple`.
+    ///
+    /// HONEST SCOPE: `<` for `<=` in `timeStart <= reach` and the run lookup's guard are
+    /// equivalent mutants, not gaps: a time's first character is a digit, always inside a run,
+    /// and a name's last letter is a word character, always inside one too.
     func testContainsDateTimeSignal_answersAsTheWholePattern_overGeneratedText() {
         var generator = SignalTextGenerator(seed: 0xDA7E)
         var matched = 0

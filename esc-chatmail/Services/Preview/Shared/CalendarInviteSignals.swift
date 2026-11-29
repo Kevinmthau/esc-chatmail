@@ -105,6 +105,9 @@ enum CalendarInviteSignals {
                 while runIndex < runs.count, runs[runIndex].upperBound <= lastLetter {
                     runIndex += 1
                 }
+                // A name's last letter is a word character, so it is always in a run; the
+                // `else` is for an engine that disagreed, and answers no match rather than a
+                // wrong one.
                 if runIndex < runs.count, runs[runIndex].lowerBound <= lastLetter {
                     reach = runs[runIndex].upperBound
                 } else {
