@@ -87,6 +87,21 @@ final class SyncEngine: ObservableObject, Sendable {
     /// account's full-disk verdict never raises the next account's banner.
     private var storageStateGeneration: UInt64 = 0
 
+    /// What this account's last runs say (`MailboxHealth`), recorded in every arm of
+    /// `runSyncTask` before `endRun` and cleared at every account transition
+    /// (`resetStorageStateForAccountTransition()`), as the full-disk state is. Readable for
+    /// tests; written only here.
+    private(set) var mailboxHealth = MailboxHealth()
+
+    /// `MailboxHealthPolicy`'s verdict, published only when it changes: the list and the Mac
+    /// sidebar observe this engine, and a value set after every 60-second run would redraw
+    /// them each time. Nothing shows it yet (the policy's doc has the proposed surface).
+    @Published private(set) var mailboxHealthVerdict: MailboxHealthPolicy.Verdict = .healthy
+
+    /// `.syncMessagesAbandoned`, posted after the save that abandoned the messages, inside the
+    /// run and so before its `endRun`.
+    private var abandonedMessagesObservation: (any NSObjectProtocol)?
+
     // MARK: - Dependencies
 
     private let initialSyncOrchestrator: InitialSyncOrchestrator
@@ -206,6 +221,23 @@ final class SyncEngine: ObservableObject, Sendable {
             // (`SyncFailureStrikePolicy`).
             clock: clock
         )
+
+        abandonedMessagesObservation = NotificationCenter.default.addObserver(
+            forName: .syncMessagesAbandoned,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let count = notification.userInfo?["count"] as? Int ?? 0
+            MainActor.assumeIsolated {
+                self?.mailboxHealth.recordAbandonedMessages(count)
+            }
+        }
+    }
+
+    deinit {
+        if let abandonedMessagesObservation {
+            NotificationCenter.default.removeObserver(abandonedMessagesObservation)
+        }
     }
 
     // MARK: - Public API
@@ -389,6 +421,8 @@ final class SyncEngine: ObservableObject, Sendable {
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .succeeded
         } catch is CancellationError {
+            // Not a failure of the mailbox: an expired background task, a sign-out, a
+            // superseded run. Health records nothing.
             await syncRunCoordinator.endRun(syncRunTask.run)
             log.info("\(syncType) sync was cancelled")
             uiState.update(isSyncing: false, status: "Sync cancelled")
@@ -403,9 +437,12 @@ final class SyncEngine: ObservableObject, Sendable {
             uiState.update(isSyncing: false, status: Self.insufficientStorageStatus)
             return .insufficientStorage
         } catch {
-            await syncRunCoordinator.endRun(syncRunTask.run)
+            // Before `endRun`, like the other arms: written after it, a failure of the previous
+            // account's last run could land in the next account's health.
+            recordRunFailed(error)
             log.error("\(syncType) sync failed", error: error)
             uiState.update(isSyncing: false, status: "Sync failed: \(formatSyncError(error))")
+            await syncRunCoordinator.endRun(syncRunTask.run)
             return .failed
         }
     }
@@ -418,12 +455,21 @@ final class SyncEngine: ObservableObject, Sendable {
         if storageBackoff.liftsInsufficientStorageBanner(availableBytes: availableStorageBytes()) {
             setBlockedByInsufficientStorage(false)
         }
+        mailboxHealth.recordFinishedRun(at: clock.now())
+        publishMailboxHealthVerdict()
+    }
+
+    /// A started run failed on something other than cancellation or a full disk.
+    func recordRunFailed(_ error: Error) {
+        mailboxHealth.recordFailedRun(MailboxHealthPolicy.failureClass(of: error), at: clock.now())
+        publishMailboxHealthVerdict()
     }
 
     /// A started run stopped on a full disk: open, or lengthen, the backoff window.
     func recordRunStoppedOnFullDisk() {
         storageBackoff.recordInsufficientStorage(now: clock.now(), availableBytes: availableStorageBytes())
         setBlockedByInsufficientStorage(true)
+        publishMailboxHealthVerdict()
     }
 
     /// Forgets the previous account's full-disk verdict: the backoff window and the banner.
@@ -436,6 +482,20 @@ final class SyncEngine: ObservableObject, Sendable {
         storageStateGeneration &+= 1
         storageBackoff = SyncStorageBackoff()
         setBlockedByInsufficientStorage(false)
+        // The previous account's failing runs are not the next account's.
+        mailboxHealth = MailboxHealth()
+        publishMailboxHealthVerdict()
+    }
+
+    /// Publishes `mailboxHealthVerdict` only when the verdict changed.
+    private func publishMailboxHealthVerdict() {
+        let verdict = MailboxHealthPolicy.verdict(
+            for: mailboxHealth,
+            now: clock.now(),
+            isBlockedByInsufficientStorage: isBlockedByInsufficientStorage
+        )
+        guard mailboxHealthVerdict != verdict else { return }
+        mailboxHealthVerdict = verdict
     }
 
     /// Publishes only a change: `@Published` notifies on every assignment, and the conversation
