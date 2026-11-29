@@ -485,11 +485,21 @@ final class ConversationLaunchRepairCoordinator {
     /// verdict then reads as unknown and has to be stamped again.
     nonisolated static let richContentVerdictBackfillMigrationKey =
         "richContentVerdictBackfill.e\(CacheVersioning.richContentVerdictEpoch)"
-    /// The scan cursor: the lowest message ID examined so far. Deliberately not
-    /// one of `chatPreviewRepairCheckpointKeys`. That list is decoded as
-    /// `ChatPreviewRepair.Checkpoint` and read by conversation maintenance for
-    /// deferred conversations, and this pass defers none.
+    /// The scan cursor: the last row examined, as an encoded
+    /// `RichContentVerdictBackfill.Cursor` (its date and message ID). Like the
+    /// quarantine's keys it embeds the migration key, so an epoch bump starts a
+    /// fresh scan. Deliberately not one of `chatPreviewRepairCheckpointKeys`.
+    /// That list is decoded as `ChatPreviewRepair.Checkpoint` and read by
+    /// conversation maintenance for deferred conversations, and this pass
+    /// defers none.
     nonisolated static let richContentVerdictBackfillCursorKey =
+        richContentVerdictBackfillMigrationKey + ".dateCursor"
+    /// The cursor of the scan by ID alone, before 2026-11-29: the lowest message
+    /// ID examined. Cleared at the start of each run that finds it, so nothing
+    /// can later read it as the current cursor; the scan by date starts again
+    /// from the newest row, which re-reads at most the window and skips stamped
+    /// rows without a read.
+    nonisolated static let legacyRichContentVerdictBackfillCursorKey =
         richContentVerdictBackfillMigrationKey + ".cursor"
     private static let richContentVerdictBackfillTaskKey = "backfillRichContentVerdicts"
     /// Rows per account work lease. Each unstamped row reads an HTML file and
@@ -524,8 +534,9 @@ final class ConversationLaunchRepairCoordinator {
     /// Not account-scoped, like the preview passes' flags: every row the
     /// current build ingests is stamped as it is written, so a replacement
     /// account, or a fresh install that latches on an empty store, leaves
-    /// nothing behind. An inherited cursor only makes the scan skip IDs above
-    /// it, and those rows read as unknown until a bubble load stamps them.
+    /// nothing behind. An inherited cursor only makes the scan skip the rows
+    /// before it (newer, or as new with a higher ID), and those rows read as
+    /// unknown until a bubble load stamps them.
     func backfillRichContentVerdicts() {
         guard !isRichContentVerdictBackfillRunning,
               !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) else {
@@ -548,7 +559,12 @@ final class ConversationLaunchRepairCoordinator {
             htmlContentHandler: htmlContentHandler,
             rowQuarantine: rowQuarantine(forPassKey: Self.richContentVerdictBackfillMigrationKey)
         )
-        var cursor = storage.migrationFlags.string(forKey: Self.richContentVerdictBackfillCursorKey)
+        if storage.migrationFlags.string(forKey: Self.legacyRichContentVerdictBackfillCursorKey) != nil {
+            storage.migrationFlags.setString(nil, forKey: Self.legacyRichContentVerdictBackfillCursorKey)
+        }
+        var cursor = RichContentVerdictBackfill.Cursor.decode(
+            storage.migrationFlags.string(forKey: Self.richContentVerdictBackfillCursorKey)
+        )
         while !Task.isCancelled {
             // Never wait for sync while holding a lease: account teardown
             // waits for leases to drain before replacing the store. The wait
@@ -566,12 +582,12 @@ final class ConversationLaunchRepairCoordinator {
             }
             // One release for every outcome of the batch: a leaked lease hangs
             // every later sign-out.
-            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, request: request, before: cursor)
+            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, request: request, after: cursor)
             await accountWorkCoordinator.endRun(lease)
             // A failed or refused batch leaves the cursor where it was; the
             // next launch or sync completion retries from there.
             guard let batch, !batch.didDrain else { return }
-            cursor = batch.lastMessageID
+            cursor = batch.cursor
             await Task.yield()
         }
     }
@@ -583,7 +599,7 @@ final class ConversationLaunchRepairCoordinator {
         _ backfill: RichContentVerdictBackfill,
         lease: SyncRun,
         request: AccountWorkRequest,
-        before cursor: String?
+        after cursor: RichContentVerdictBackfill.Cursor?
     ) async -> RichContentVerdictBackfill.Batch? {
         guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
@@ -593,7 +609,7 @@ final class ConversationLaunchRepairCoordinator {
         do {
             let batch = try await backfill.prepareBatch(
                 in: context,
-                before: cursor,
+                after: cursor,
                 limit: Self.richContentVerdictBackfillBatchSize
             )
             guard !Task.isCancelled,
@@ -609,7 +625,7 @@ final class ConversationLaunchRepairCoordinator {
                 storage.migrationFlags.setString(nil, forKey: Self.richContentVerdictBackfillCursorKey)
             } else {
                 storage.migrationFlags.setString(
-                    batch.lastMessageID,
+                    batch.cursor?.encoded,
                     forKey: Self.richContentVerdictBackfillCursorKey
                 )
             }

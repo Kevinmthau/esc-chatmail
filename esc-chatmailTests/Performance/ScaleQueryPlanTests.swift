@@ -965,27 +965,32 @@ final class ScaleQueryPlanTests: XCTestCase {
 
     /// The verdict backfill stamps only mail of its 90-day window
     /// (`RichContentVerdictBackfill.recencyWindow`, architecture review 2026-11,
-    /// content-pipeline-cpu#3), newest first by ID. Both its first batch and the batch
-    /// that drains the window, whose cursor has every older row below it, must reach
-    /// the window's rows by a search of an index, never walk ZMESSAGE from one end: a
-    /// walk of the ID index would read every row older than the window to find there
-    /// is none, once per epoch bump.
+    /// content-pipeline-cpu#3), newest first by date and then ID. Both its first batch and
+    /// the batch that drains the window, whose cursor has every older row below it, must
+    /// search the index on `internalDate` for the window's range and never walk ZMESSAGE.
+    /// The scan by ID it replaced drained with `SEARCH ... Z_Message_UNIQUE_id (ZID<?)`,
+    /// which reads every row older than the cursor (about 110k here) to find none inside the
+    /// window. The plans are matched by the index's name, never by how Core Data binds a
+    /// list (which differs on CI's iOS 26).
     ///
-    /// HONEST SCOPE: no one line of production code reverts this. It fails if the
-    /// window stops being a range over `internalDate`, or a model version drops that
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the batch
+    /// stops being a range over `internalDate` in date order, or a model version drops that
     /// index.
-    func testVerdictBackfillBatches_readOnlyTheWindowThroughAnIndex() async throws {
+    func testVerdictBackfillBatches_searchTheInternalDateIndexForTheWindowAlone() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         var backfill = RichContentVerdictBackfill(htmlContentHandler: HTMLContentHandler(messagesDirectory: directory))
         let now = ScaleStorePlan.referenceDate
         backfill.now = { now }
         // The oldest message inside the window: messages are evenly spaced over the
-        // mailbox, oldest first by index.
+        // mailbox, oldest first by index (`ScaleStorePlan`).
         let shape = ScaleStoreShape.s2
         let spacing = ScaleStorePlan.mailboxAge / Double(shape.messageCount - 1)
         let oldestIndexInWindow = shape.messageCount - 1 - Int(RichContentVerdictBackfill.recencyWindow / spacing)
-        let drainingCursor = ScaleStoreSeeder.messageID(at: oldestIndexInWindow)
+        let drainingCursor = RichContentVerdictBackfill.Cursor(
+            internalDate: now.addingTimeInterval(-spacing * Double(shape.messageCount - 1 - oldestIndexInWindow)),
+            messageID: ScaleStoreSeeder.messageID(at: oldestIndexInWindow)
+        )
 
         for statistics in Self.bothStatistics {
             let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
@@ -994,18 +999,21 @@ final class ScaleQueryPlanTests: XCTestCase {
             var first: RichContentVerdictBackfill.Batch?
             var draining: RichContentVerdictBackfill.Batch?
             let plans = try await SQLiteQueryPlanRecorder.record {
-                first = try await backfill.prepareBatch(in: context, before: nil, limit: 10)
-                draining = try await backfill.prepareBatch(in: context, before: drainingCursor, limit: 10)
+                first = try await backfill.prepareBatch(in: context, after: nil, limit: 10)
+                draining = try await backfill.prepareBatch(in: context, after: drainingCursor, limit: 10)
             }
 
             XCTAssertEqual(first?.didDrain, false, "\(statistics)")
-            XCTAssertNotNil(first?.lastMessageID, "\(statistics)")
+            XCTAssertEqual(first?.examinedCount, 10, "\(statistics)")
             XCTAssertEqual(draining?.didDrain, true, "\(statistics)")
-            let batchPlans = plans.filter { $0.reads("ZMESSAGE") && $0.sql.contains("ORDER BY") }
+            let batchPlans = plans.filter { $0.reads("ZMESSAGE") && $0.sql.contains("ZINTERNALDATE >=") }
             XCTAssertEqual(batchPlans.count, 2, "\(statistics):\n\(plans)")
             for plan in batchPlans {
                 XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
-                XCTAssertFalse(plan.indexes(on: "ZMESSAGE").isEmpty, "\(statistics): \(plan)")
+                XCTAssertTrue(
+                    plan.steps.contains { $0.hasPrefix("SEARCH") && $0.contains("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan)"
+                )
             }
         }
     }

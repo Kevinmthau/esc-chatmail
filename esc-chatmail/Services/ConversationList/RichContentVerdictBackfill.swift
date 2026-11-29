@@ -19,12 +19,55 @@ import Foundation
 /// touches, so it needs neither, and taking the gate would make an optimistic send wait on a
 /// mailbox-wide scan.
 struct RichContentVerdictBackfill {
+    /// Where the scan is: the last row a batch examined. The scan walks newest date first,
+    /// and among equal dates highest ID first, so the next batch starts after
+    /// (`internalDate`, `messageID`) in that order. Until 2026-11-29 the cursor was the
+    /// lowest ID examined and the scan walked by ID alone; with the recency window that
+    /// cost the batch draining the window a walk of every older row's ID (`SEARCH ...
+    /// Z_Message_UNIQUE_id (ZID<?)`, about 110k rows at S2), where a range of the date
+    /// index reads the window's rows alone (`ScaleQueryPlanTests`).
+    struct Cursor: Codable, Sendable, Equatable {
+        /// `internalDate.timeIntervalSinceReferenceDate`, the number Core Data stores, so
+        /// the bound compares equal to the row it was read from: seconds since 1970
+        /// round-trip a hair off.
+        var internalDate: TimeInterval
+        var messageID: String
+
+        init(internalDate: Date, messageID: String) {
+            self.internalDate = internalDate.timeIntervalSinceReferenceDate
+            self.messageID = messageID
+        }
+
+        var date: Date {
+            Date(timeIntervalSinceReferenceDate: internalDate)
+        }
+
+        var encoded: String? {
+            (try? JSONEncoder().encode(self)).flatMap { String(data: $0, encoding: .utf8) }
+        }
+
+        /// Nil for nil or anything that is not an encoded cursor, which starts the scan
+        /// from the newest row again: a cursor is a position to skip to, never a record
+        /// of work done.
+        static func decode(_ string: String?) -> Cursor? {
+            guard let data = string?.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(Cursor.self, from: data)
+        }
+    }
+
     struct Batch: Sendable, Equatable {
-        /// The scan cursor after this batch: the lowest message ID examined so far.
-        var lastMessageID: String?
+        /// The scan cursor after this batch: the last row examined so far.
+        var cursor: Cursor?
+        /// The rows this batch read, stamped or not.
+        var examinedCount = 0
         var stampedCount = 0
-        /// No received rows inside the window remain below the cursor.
+        /// No received rows inside the window remain after the cursor.
         var didDrain = false
+
+        /// The cursor's message ID.
+        var lastMessageID: String? {
+            cursor?.messageID
+        }
     }
 
     enum BackfillError: Error {
@@ -50,16 +93,16 @@ struct RichContentVerdictBackfill {
     /// The clock the window is measured back from.
     var now: @Sendable () -> Date = { Date() }
 
-    /// Stamps one slice of received rows below `messageID`, newest first: descending by ID,
-    /// which for Gmail's IDs is newest mail first, so the chats people open are stamped
-    /// first. Only rows inside `recencyWindow` are read.
+    /// Stamps one slice of received rows after `cursor`, newest first by date and, among
+    /// equal dates, by ID, so the chats people open are stamped first. Only rows inside
+    /// `recencyWindow` are read, through the index on `internalDate`.
     ///
     /// Rows already stamped under the current epoch are skipped without a read. A row whose
     /// HTML file exists but cannot be read stays unknown and is passed; a bubble load
     /// re-stamps it when it is next shown.
     func prepareBatch(
         in context: NSManagedObjectContext,
-        before messageID: String?,
+        after cursor: Cursor?,
         limit: Int
     ) async throws -> Batch {
         let limit = max(1, limit)
@@ -80,16 +123,27 @@ struct RichContentVerdictBackfill {
                 NSPredicate(format: "isFromMe == NO"),
                 NSPredicate(format: "internalDate >= %@", cutoff as NSDate)
             ]
-            if let messageID {
-                predicates.append(NSPredicate(format: "id < %@", messageID))
+            if let cursor {
+                // A keyset after the cursor in the sort's order. The first term bounds the
+                // date range from above, so SQLite searches the index between the two
+                // dates. The ID tie-break compares as the sort does: both are a plain
+                // comparison of the stored strings (BINARY on SQLite), never a localized
+                // one, or rows of one date would be skipped or read twice at a batch's
+                // edge (`RichContentVerdictBackfillTests`, on a SQLite store).
+                let date = cursor.date as NSDate
+                predicates.append(NSPredicate(format: "internalDate <= %@", date))
+                predicates.append(NSPredicate(format: "internalDate < %@ OR id < %@", date, cursor.messageID))
             }
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-            request.sortDescriptors = [NSSortDescriptor(key: "id", ascending: false)]
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "internalDate", ascending: false),
+                NSSortDescriptor(key: "id", ascending: false)
+            ]
             request.fetchLimit = limit
             request.returnsObjectsAsFaults = false
             let messages = try context.fetch(request)
 
-            var batch = Batch(lastMessageID: messageID, didDrain: messages.count < limit)
+            var batch = Batch(cursor: cursor, examinedCount: messages.count, didDrain: messages.count < limit)
             for message in messages {
                 if message.storedRichContentVerdict == .unknown,
                    rowQuarantine?.isQuarantined(message.id) != true {
@@ -111,7 +165,7 @@ struct RichContentVerdictBackfill {
                         batch.stampedCount += 1
                     }
                 }
-                batch.lastMessageID = message.id
+                batch.cursor = Cursor(internalDate: message.internalDate, messageID: message.id)
             }
             return batch
         }
