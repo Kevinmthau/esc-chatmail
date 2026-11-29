@@ -16,6 +16,14 @@ enum ParticipantsListPolicy {
         case senders
     }
 
+    /// Whether a `.personDisplayInfoDidChange` makes the open sheet resolve its rows again:
+    /// a change of every name and photo (no addresses, the Contacts coordinator's broadcast
+    /// after a change in Contacts), or of an address the sheet shows. Every name a sync
+    /// writes is posted too, and an open sheet reloaded for each of them.
+    static func refreshes(changedEmails: Set<String>, shownEmails: Set<String>) -> Bool {
+        changedEmails.isEmpty || !changedEmails.isDisjoint(with: shownEmails)
+    }
+
     static func listing(conversationType: ConversationType) -> Listing {
         switch conversationType {
         case .oneToOne, .group:

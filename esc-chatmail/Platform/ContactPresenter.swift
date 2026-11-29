@@ -6,9 +6,10 @@ import Contacts
 /// contact opens in the Contacts app instead (`ContactsAppLink`). `ChatContactManager` calls the
 /// same two methods on both platforms.
 ///
-/// Edits made in Contacts reach the app through `.CNContactStoreDidChange`, which the
-/// participants sheet and `ContactsAuthorizationCoordinator` already observe, so nothing here
-/// invalidates caches by hand the way the iOS controller's delegate does.
+/// Edits made in Contacts reach the app through `.CNContactStoreDidChange`, which
+/// `ContactsAuthorizationCoordinator` observes for every screen (it clears the caches and
+/// broadcasts), so nothing here invalidates caches by hand the way the iOS controller's
+/// delegate does.
 @MainActor
 final class ContactPresenter {
     static let shared = ContactPresenter()

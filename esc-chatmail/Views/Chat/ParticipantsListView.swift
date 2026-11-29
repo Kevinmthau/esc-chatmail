@@ -9,8 +9,6 @@ struct ParticipantsListView: View {
     @Environment(\.dismiss) private var dismiss
     private let participantLoader: ParticipantLoader
     private let currentUserEmail: String
-    private let invalidateContactsCache: () async -> Void
-    private let clearPersonCache: () async -> Void
 
     /// Cached list of other participants to avoid recomputation on every render.
     @State private var cachedOtherParticipants: [ParticipantListItem] = []
@@ -30,8 +28,6 @@ struct ParticipantsListView: View {
         self.onEditContact = onEditContact
         self.participantLoader = chatDependencies.contacts.participantLoader
         self.currentUserEmail = chatDependencies.session.authSession.userEmail ?? ""
-        self.invalidateContactsCache = chatDependencies.contacts.invalidateContactsCache
-        self.clearPersonCache = chatDependencies.contacts.clearPersonCache
     }
 
     var body: some View {
@@ -70,14 +66,22 @@ struct ParticipantsListView: View {
             // this makes Escape close the sheet too, as it does the reader's.
             .macSheetClosesOnEscape()
             .task(id: contactRefreshGeneration) {
-                if contactRefreshGeneration > 0 {
-                    await invalidateContactsCache()
-                    await clearPersonCache()
-                    guard !Task.isCancelled else { return }
-                }
                 await updateOtherParticipants()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
+            // A change in Contacts reaches the sheet as the coordinator's broadcast, once
+            // it has cleared the resolver's and the photo resolver's caches
+            // (`ContactsAuthorizationCoordinator`); the sheet clears nothing itself
+            // (architecture review 2026-11, contacts-person#4 and #5). On the main queue:
+            // the post can come from a background executor (the resolver's
+            // `invalidateCache(for:)`, a sync's name write), and `@State` changes on main.
+            .onReceive(
+                NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)
+                    .receive(on: DispatchQueue.main)
+            ) { notification in
+                guard ParticipantsListPolicy.refreshes(
+                    changedEmails: PersonDisplayInfoChangeNotification.emails(from: notification),
+                    shownEmails: Set(cachedOtherParticipants.map { EmailNormalizer.normalize($0.email) })
+                ) else { return }
                 contactRefreshGeneration &+= 1
             }
         }
