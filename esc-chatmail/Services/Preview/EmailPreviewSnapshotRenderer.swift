@@ -21,8 +21,9 @@ struct EmailPreviewSnapshotResult {
     let displayHeight: CGFloat
     let pixelScale: CGFloat
     let cacheKey: String
-    /// Every image in the capture loaded or was blocked on purpose, and every `cid:` image in the
-    /// capture was supplied or will never be (`HTMLPreviewSnapshotImageOutcome`). An incomplete
+    /// Every image in the capture loaded or could not load at any later render (blocked on
+    /// purpose, or not http(s)), and every `cid:` image in the capture was supplied or will never
+    /// be (`HTMLPreviewSnapshotImageOutcome`). An incomplete
     /// snapshot is shown like any other and is never a failure, which would swap the card for a
     /// live web view; it is only not kept on disk (`EmailPreviewSnapshotCache.store`), so a later
     /// view, after images can load, renders it again (architecture review 2026-11,

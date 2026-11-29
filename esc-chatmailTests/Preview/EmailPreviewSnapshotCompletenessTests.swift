@@ -30,11 +30,15 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
 
     // MARK: - Real renderer
 
-    /// Revert-check: ignoring `HTMLPreviewSnapshotImageOutcome` in the session's `isComplete`
+    /// A corrupt `data:` image in the capture does not make the card incomplete: it is its own
+    /// bytes and does not decode at a later render either, so counted it kept the card off disk
+    /// for good. (The session's use of the outcome is pinned by the `cid:` test below.)
+    ///
+    /// Revert-check: counting every scheme in `HTMLPreviewSnapshotImageOutcome.couldLoadAtALaterRender`
     /// fails this.
-    func testRender_brokenImageInTheCapture_isIncomplete() async throws {
+    func testRender_corruptDataImageInTheCapture_isComplete() async throws {
         let result = try await render(body: #"<p>Card</p><img src="data:image/png;base64,AAAA" width="120" height="80">"#)
-        XCTAssertFalse(result.isComplete)
+        XCTAssertTrue(result.isComplete)
     }
 
     func testRender_loadedImageOrNoImage_isComplete() async throws {
@@ -45,17 +49,19 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(withoutImage.isComplete)
     }
 
-    /// A broken tracking pixel or spacer, and a broken image below what the card captures, do not
-    /// make a card incomplete: a dead tracker host would otherwise keep it from ever being stored.
+    /// A missing tracking pixel or spacer, and a missing image below what the card captures, do
+    /// not make a card incomplete: a dead tracker host would otherwise keep it from ever being
+    /// stored. The images are `cid:` ones the scheme handler cannot supply for now, which count
+    /// where the capture shows them.
     ///
     /// Revert-check: dropping the 2×2 size skip, or the capture-height skip, from
     /// `HTMLPreviewSnapshotImageOutcomeScript` fails this (each run alone).
     func testRender_brokenPixelOrImageOutsideTheCapture_isComplete() async throws {
         let result = try await render(body: """
         <p>Card</p>
-        <img src="data:image/png;base64,AAAA" width="1" height="1">
+        <img src="cid:pixel@example.com" width="1" height="1">
         <div style="height: 2000px"></div>
-        <img src="data:image/png;base64,AAAA" width="120" height="80">
+        <img src="cid:below@example.com" width="120" height="80">
         """)
         XCTAssertTrue(result.isComplete)
     }
@@ -71,17 +77,17 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(result.isComplete)
     }
 
-    /// A broken image the reader cannot see, because an ancestor is transparent or clips it away,
+    /// A missing image the reader cannot see, because an ancestor is transparent or clips it away,
     /// or that asks for nothing (lazy-loader markup with only `data-src`), does not make the card
-    /// incomplete.
+    /// incomplete. The first two are `cid:` images the scheme handler cannot supply for now.
     ///
     /// Revert-check: applying no ancestor state (`stateOf`), or dropping the skip of an `<img>`
     /// with no `src`, in `HTMLPreviewSnapshotImageOutcomeScript` fails this (each run alone).
     func testRender_brokenImageHiddenByAnAncestor_orWithNoSource_isComplete() async throws {
         let result = try await render(body: """
         <p>Card</p>
-        <div style="opacity: 0"><img src="data:image/png;base64,AAAA" width="120" height="80"></div>
-        <div style="max-height: 0; overflow: hidden"><img src="data:image/png;base64,AAAA" width="120" height="80"></div>
+        <div style="opacity: 0"><img src="cid:transparent@example.com" width="120" height="80"></div>
+        <div style="max-height: 0; overflow: hidden"><img src="cid:clipped@example.com" width="120" height="80"></div>
         <img data-src="https://cdn.example.com/lazy.png" width="120" height="80">
         """)
         XCTAssertTrue(result.isComplete)
@@ -90,9 +96,10 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
     /// A `cid:` image the scheme handler could not supply now (here: no message to read, a failed
     /// read) makes the card incomplete only where the capture shows it.
     ///
-    /// Revert-check: answering `.notNamed` for a failed lookup in `CIDSchemeHandler` fails the
-    /// first assertion; counting every unavailable Content-ID in
-    /// `HTMLPreviewSnapshotImageOutcome.isComplete` fails the second.
+    /// Revert-check: answering `.notNamed` for a failed lookup in `CIDSchemeHandler`, or ignoring
+    /// `HTMLPreviewSnapshotImageOutcome` in the session's `isComplete`, fails the first assertion;
+    /// counting every unavailable Content-ID in `HTMLPreviewSnapshotImageOutcome.isComplete` fails
+    /// the second.
     func testRender_unavailableCIDImage_isIncompleteOnlyInsideTheCapture() async throws {
         let inside = try await render(body: #"<p>Card</p><img src="cid:logo@example.com" width="120" height="80">"#)
         let below = try await render(body: """
@@ -158,8 +165,16 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
 
     // MARK: - Outcome
 
-    func testImageOutcome_blockedOnPurpose_isTheDetectorsPrivateOrReservedHosts() {
-        for source in ["http://192.168.0.10/", "https://printer/", "http://[::1]/", "http://router.home.arpa/"] {
+    /// The detector's private and reserved hosts, and every IPv6 literal, which the rule list
+    /// refuses whole.
+    ///
+    /// Revert-check: dropping the IPv6-literal branch from
+    /// `HTMLPreviewSnapshotImageOutcome.isBlockedOnPurpose` fails this.
+    func testImageOutcome_blockedOnPurpose_isTheDetectorsPrivateOrReservedHostsAndEveryIPv6Literal() {
+        for source in [
+            "http://192.168.0.10/", "https://printer/", "http://[::1]/", "http://router.home.arpa/",
+            "https://[2606:4700::1111]/", "https://[2001:4860:4860::8888]:443/",
+        ] {
             XCTAssertTrue(HTMLPreviewSnapshotImageOutcome.isBlockedOnPurpose(source), source)
         }
         for source in ["https://cdn.example.com/", "data:", "cid:", "http://", "blob:"] {
@@ -170,7 +185,9 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
     /// What the snapshot leaves out of its count and what gives a sender no base URL
     /// (`EmailSenderBaseURLResolver`) are the same hosts: both ask `PrivateNetworkAddressDetector`,
     /// and a host the one treated as private and the other as public would either keep a card
-    /// off disk for good or let a private host be an email's base.
+    /// off disk for good or let a private host be an email's base. A public IPv6 literal is the
+    /// one difference, and is left out here: the snapshot counts every IPv6 literal as blocked,
+    /// as the rule list does, and a sender at an address literal may still be a base.
     func testImageOutcome_blockedOnPurpose_agreesWithTheSenderBaseURLResolver() {
         let hosts = [
             "127.0.0.1", "127.0.0.1.", "0x7f.1", "192.168.1.1", "10.0.0.8", "[::1]", "storage.local",
@@ -185,14 +202,16 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
     }
 
     /// Revert-check: replacing the `cid:` intersection in `isComplete` with
-    /// `unavailableContentIDs.isEmpty`, or dropping the truncation guard, fails this.
+    /// `unavailableContentIDs.isEmpty`, dropping the truncation guard, or counting every scheme in
+    /// `couldLoadAtALaterRender`, fails this (each run alone).
     func testImageOutcome_isComplete_countsOnlyWhatALaterRenderCouldChange() {
         func outcome(_ incomplete: [String], cids: [String] = [], truncated: Bool = false) -> HTMLPreviewSnapshotImageOutcome {
             HTMLPreviewSnapshotImageOutcome(incompleteSources: incomplete, capturedCIDSources: cids, isTruncated: truncated)
         }
 
         XCTAssertFalse(outcome(["https://cdn.example.com/"]).isComplete(unavailableContentIDs: []))
-        XCTAssertFalse(outcome(["data:"]).isComplete(unavailableContentIDs: []))
+        XCTAssertTrue(outcome(["data:", "blob:", "cid:"]).isComplete(unavailableContentIDs: []), "No later render loads these")
+        XCTAssertTrue(outcome(["https://[2606:4700::1111]/"]).isComplete(unavailableContentIDs: []))
         XCTAssertTrue(outcome(["http://10.0.0.1/", "https://nas/"]).isComplete(unavailableContentIDs: []))
         XCTAssertFalse(outcome([], truncated: true).isComplete(unavailableContentIDs: []))
         XCTAssertFalse(
