@@ -152,6 +152,10 @@ struct ConversationListView: View {
                 }
             }
         }
+        // The rows' timestamps redraw when the day changes; the clock is the modifier's, so a
+        // new day re-runs no body of this view, whose `navigationDestination` holds the open
+        // chat (`CalendarDayClockModifier`).
+        .calendarDayClock()
         .listStyle(.plain)
         .animation(nil, value: viewModel.filteredConversationItems.count)
         .scrollDismissesKeyboard(.immediately)

@@ -179,6 +179,10 @@ struct MacConversationSidebar: View {
                 }
             }
         }
+        // The rows' timestamps redraw when the day changes (`CalendarDayClockModifier`): the
+        // sidebar stays on screen for the whole sign-in, often past midnight. Set on the list,
+        // not above the split view, where the open chat is.
+        .calendarDayClock()
         // The style that draws Messages' list on the Mac: an inset, rounded selection and
         // separators that start at the text. `.sidebar` draws neither (measured off screen on
         // macOS 27.2; `docs/mac-imessage-ui-plan.md`, "Spike results").
