@@ -39,6 +39,12 @@ import Foundation
 /// up to 150,000 files while the user waits for the share sheet. Eviction adds its own counts
 /// here when it lands (rows with `bodyEvicted`, attachments with `originalEvicted`).
 ///
+/// `storeHygiene` is `StoreHygieneRecord` (architecture review 2026-11, coredata-stack#5): for
+/// each job (`historyPurge`, `maintenancePasses`, `orphanFileSweeps`, `analyze`) and each path
+/// that runs it (`storeMaintenance`, the 6-hour run after a sync; `dailyTask`, the daily
+/// background task), the seconds since it last succeeded, or null where it never has. The
+/// device's, not the account's, so it is given whatever `health`'s availability.
+///
 /// `storeLoad` is the store's last deterministic load failure (`StoreLoadFailureRecord`),
 /// absent when there is none: `kind` (`migrationFailed` or `storeFromNewerVersion`),
 /// `storeModelOrdinal` and `buildModelOrdinal` (null where unknown), `writtenByThisBuild`,
@@ -58,6 +64,7 @@ enum DiagnosticsReport {
         generatedAt: Date,
         backgroundRuns: [Any],
         health: [String: Any]? = nil,
+        storeHygiene: [String: Any]? = nil,
         storeLoad: [String: Any]? = nil
     ) -> Data {
         let records: [[String: Any]] = recordContents.map { name, data in
@@ -79,6 +86,7 @@ enum DiagnosticsReport {
             "backgroundRuns": backgroundRuns
         ]
         report["health"] = health
+        report["storeHygiene"] = storeHygiene
         report["storeLoad"] = storeLoad
         return (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]))
             ?? Data("{}".utf8)
@@ -93,7 +101,8 @@ enum DiagnosticsReport {
         bundle: Bundle = .main,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         now: Date = Date(),
-        health: [String: Any]? = nil
+        health: [String: Any]? = nil,
+        storeHygieneRecord: StoreHygieneRecord = .shared
     ) throws -> URL {
         let data = makeData(
             records: store.recordContents(),
@@ -103,6 +112,7 @@ enum DiagnosticsReport {
             generatedAt: now,
             backgroundRuns: backgroundRunsForReport(),
             health: health,
+            storeHygiene: storeHygieneRecord.jsonObject(now: now),
             storeLoad: StoreLoadFailureRecord.shared.jsonObject(now: now)
         )
         let parent = temporaryDirectory.appendingPathComponent("DiagnosticsReport", isDirectory: true)

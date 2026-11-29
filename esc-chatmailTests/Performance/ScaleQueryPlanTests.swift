@@ -715,6 +715,67 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// A search that also matches the conversations of the Contacts cards whose name
+    /// contains the text (architecture review 2026-11, contacts-person#4) finds them by key:
+    /// one read of the participant rows through the person's email index and the
+    /// participant's person index, then the window's own query matching their IDs by
+    /// primary key, with no join. As an `ANY participants.person.email IN %@` term in the window's
+    /// query, Core Data joined every unarchived conversation to all its participant rows
+    /// on every search (measured 2026-11-28). The text terms still read every unarchived
+    /// conversation, as the search always has; that is not asserted here.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this; putting the `ANY`
+    /// term back in the window's predicate, or a model version that drops `Person`'s email
+    /// index, is what it would catch.
+    @MainActor
+    func testConversationListSearch_matchesCardConversationsByKey() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let request = Person.fetchRequest()
+            request.predicate = NSPredicate(format: "email BEGINSWITH %@", "person")
+            request.sortDescriptors = [NSSortDescriptor(key: "email", ascending: true)]
+            request.fetchLimit = 3
+            let addresses = Set(try context.fetch(request).compactMap { $0.email })
+            XCTAssertEqual(addresses.count, 3, "\(statistics): precondition, three correspondents")
+            context.reset()
+            let provider = ConversationWindowProvider()
+
+            var window: [Conversation] = []
+            let plans = try SQLiteQueryPlanRecorder.record {
+                window = try provider.fetchWindow(
+                    in: context,
+                    limit: provider.initialLimit,
+                    searchText: "zzq-no-title-or-snippet-has-this",
+                    searchCardAddresses: addresses,
+                    filter: .all,
+                    matchesVisibility: { _ in true }
+                )
+            }
+
+            XCTAssertFalse(window.isEmpty, "\(statistics): the correspondents' conversations are found")
+            let participantPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATIONPARTICIPANT") && $0.reads("ZPERSON") },
+                "\(statistics):\n\(plans)"
+            )
+            XCTAssertEqual(participantPlan.scans(of: "ZPERSON"), [], "\(statistics): \(participantPlan)")
+            XCTAssertEqual(participantPlan.scans(of: "ZCONVERSATIONPARTICIPANT"), [], "\(statistics): \(participantPlan)")
+            XCTAssertFalse(participantPlan.indexes(on: "ZPERSON").isEmpty, "\(statistics): \(participantPlan)")
+            let windowPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && !$0.reads("ZCONVERSATIONPARTICIPANT") },
+                "\(statistics):\n\(plans)"
+            )
+            // By primary key, whichever way Core Data spells the list: inline `IN (?,…)`
+            // for a few IDs, a bound list for many (`bindsAnIDList`).
+            XCTAssertTrue(windowPlan.sql.contains("t0.Z_PK IN"), "\(statistics): \(windowPlan)")
+            XCTAssertEqual(windowPlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(windowPlan)")
+            XCTAssertFalse(
+                plans.contains { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && $0.reads("ZCONVERSATIONPARTICIPANT") },
+                "\(statistics): the window's query joins no participant row"
+            )
+        }
+    }
+
     /// A Person change the list's rows can show is answered with one fetch of the window
     /// rows whose snapshots show the Person's address
     /// (`ConversationListChangeFetch.storedWindowConversations`), with their participants

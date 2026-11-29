@@ -19,4 +19,11 @@ struct SystemContactStore: ContactStoreReading {
             }
         }
     }
+
+    func contacts(withIdentifiers identifiers: [String], keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
+        try store.unifiedContacts(
+            matching: CNContact.predicateForContacts(withIdentifiers: identifiers),
+            keysToFetch: keysToFetch
+        )
+    }
 }

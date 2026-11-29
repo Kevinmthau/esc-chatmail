@@ -69,11 +69,16 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let readiness = ReadinessProbe(answer: .storeMigrationDeferred(.newerStore))
         let registry = CapturingTaskRegistry()
         let sweep = SweepRecorder()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
         let service = makeService(
             registry: registry,
             stack: stack,
             readiness: { await readiness.ask() },
-            sweep: sweep
+            sweep: sweep,
+            storeHygieneRecord: record
         )
 
         let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
@@ -88,6 +93,43 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         )
         XCTAssertFalse(stack.isStoreLoadInFlight)
         XCTAssertEqual(sweep.count, 0)
+        for job in StoreHygieneRecord.Job.allCases {
+            XCTAssertNil(record.lastSuccess(of: job, by: .dailyTask), "A declined run records no hygiene job (\(job))")
+        }
+        withExtendedLifetime(service) {}
+    }
+
+    /// A declined run records no hygiene job, even over a store that would let the jobs run:
+    /// the record says what ran, and a decline runs nothing.
+    ///
+    /// Revert-check: the `.storeMigrationDeferred` arm of
+    /// `DatabaseMaintenanceService.runOnceReady` running the job (the loaded store then lets
+    /// analyze and the cleanup run, and each records its success).
+    func testHandlers_declinedOverALoadedStore_recordNoHygieneJob() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let registry = CapturingTaskRegistry()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
+        let sweep = SweepRecorder()
+        let service = makeService(
+            registry: registry,
+            stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            readiness: { .storeMigrationDeferred(.needsMigration) },
+            sweep: sweep,
+            storeHygieneRecord: record
+        )
+
+        let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertEqual(analyzed, .storeMigrationDeferred(.needsMigration))
+        XCTAssertEqual(cleaned, .storeMigrationDeferred(.needsMigration))
+        XCTAssertEqual(sweep.count, 0)
+        for job in StoreHygieneRecord.Job.allCases {
+            XCTAssertNil(record.lastSuccess(of: job, by: .dailyTask), "\(job)")
+        }
         withExtendedLifetime(service) {}
     }
 
@@ -164,13 +206,90 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         withExtendedLifetime(service) {}
     }
 
+    /// Each job the daily tasks run to the end is recorded by the daily path, and none by
+    /// the 6-hour one (architecture review 2026-11, coredata-stack#5). The record read is the
+    /// one the cleanup's `DataCleanupService` writes too: the service hands it its own.
+    ///
+    /// Revert-check: each `storeHygieneRecord.recordSuccess(_:by: .dailyTask)` call in
+    /// `DatabaseMaintenanceService.performAnalyze` and `performCleanupWhileStoreIsIdle`, one
+    /// at a time; and the record passed to `makeDataCleanupService` in
+    /// `performCleanupWhileStoreIsIdle` (the `DataCleanupService` then writes elsewhere).
+    func testHandlers_loadedStore_recordEachJobsSuccessByTheDailyPath() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let registry = CapturingTaskRegistry()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
+        let handedRecords = HandedRecordProbe()
+        let service = makeService(
+            registry: registry,
+            stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            readiness: { .ready },
+            sweep: SweepRecorder(),
+            storeHygieneRecord: record,
+            handedRecords: handedRecords
+        )
+
+        let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertEqual(analyzed, .succeeded)
+        XCTAssertEqual(cleaned, .succeeded)
+        XCTAssertEqual(handedRecords.defaults.count, 1)
+        XCTAssertTrue(
+            handedRecords.defaults.allSatisfy { $0 === defaults },
+            "The cleanup's DataCleanupService records into the service's own record"
+        )
+        for job in StoreHygieneRecord.Job.allCases {
+            XCTAssertNotNil(record.lastSuccess(of: job, by: .dailyTask), "\(job)")
+            XCTAssertNil(record.lastSuccess(of: job, by: .storeMaintenance), "\(job)")
+        }
+        withExtendedLifetime(service) {}
+    }
+
+    /// An attachment sweep that stopped (an expiration mid-walk, a path read that failed)
+    /// is not a sweep that ran: the cleanup reports failure and `orphanFileSweeps` is not
+    /// recorded, while what did finish is.
+    ///
+    /// Revert-check: the `attachmentSweep == .completed` guard in
+    /// `DatabaseMaintenanceService.performCleanupWhileStoreIsIdle` (the stopped sweep is then
+    /// recorded as a success).
+    func testCleanup_attachmentSweepStopped_recordsNoOrphanFileSweep() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let registry = CapturingTaskRegistry()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
+        let sweep = SweepRecorder(outcome: .cancelled)
+        let service = makeService(
+            registry: registry,
+            stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            readiness: { .ready },
+            sweep: sweep,
+            storeHygieneRecord: record
+        )
+
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertEqual(cleaned, .failed)
+        XCTAssertEqual(sweep.count, 1)
+        XCTAssertNil(record.lastSuccess(of: .orphanFileSweeps, by: .dailyTask))
+        XCTAssertNotNil(record.lastSuccess(of: .historyPurge, by: .dailyTask))
+        XCTAssertNotNil(record.lastSuccess(of: .maintenancePasses, by: .dailyTask))
+        withExtendedLifetime(service) {}
+    }
+
     // MARK: - Helpers
 
     private func makeService(
         registry: CapturingTaskRegistry? = nil,
         stack: CoreDataStack,
         readiness: @escaping @Sendable () async -> BackgroundLaunchReadiness,
-        sweep: SweepRecorder
+        sweep: SweepRecorder,
+        storeHygieneRecord: StoreHygieneRecord = .shared,
+        handedRecords: HandedRecordProbe = HandedRecordProbe()
     ) -> DatabaseMaintenanceService {
         let messagesDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("DatabaseMaintenanceStoreGateTests-\(UUID().uuidString)", isDirectory: true)
@@ -188,7 +307,8 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
             ),
             htmlContentHandler: { htmlContentHandler },
             sweepOrphanedAttachmentFiles: { sweep.record() },
-            makeDataCleanupService: { coreDataStack in
+            makeDataCleanupService: { coreDataStack, record in
+                handedRecords.note(record)
                 let flags = InMemoryMigrationFlagStore()
                 flags.set(true, forKey: DataCleanupService.participantSetSplitMigrationKey)
                 flags.set(true, forKey: DataCleanupService.rfc2047HeaderTextRepairKey)
@@ -198,9 +318,11 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
                     conversationMutationSerializer: ConversationRollupMutationSerializer(),
                     migrationFlags: flags,
                     identityAliasProvider: { _ in ["me@example.com"] },
-                    announceCleanupFinished: {}
+                    announceCleanupFinished: {},
+                    storeHygieneRecord: record
                 )
-            }
+            },
+            storeHygieneRecord: storeHygieneRecord
         )
     }
 
@@ -225,11 +347,32 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
     }
 }
 
-/// Counts the attachment sweeps the cleanup asked for, in place of the real one.
+/// The records the cleanup handed to the `DataCleanupService` it built.
+private final class HandedRecordProbe: @unchecked Sendable {
+    /// `@unchecked Sendable`: `lock` guards `handed`.
+    private let lock = NSLock()
+    private var handed: [UserDefaults] = []
+
+    var defaults: [UserDefaults] {
+        lock.withLock { handed }
+    }
+
+    func note(_ record: StoreHygieneRecord) {
+        lock.withLock { handed.append(record.defaults) }
+    }
+}
+
+/// Counts the attachment sweeps the cleanup asked for, in place of the real one, and answers
+/// each with `outcome`.
 private final class SweepRecorder: @unchecked Sendable {
-    /// `@unchecked Sendable`: `lock` guards `recorded`.
+    /// `@unchecked Sendable`: `lock` guards `recorded`; `outcome` is immutable.
     private let lock = NSLock()
     private var recorded = 0
+    private let outcome: OrphanedAttachmentSweepOutcome
+
+    init(outcome: OrphanedAttachmentSweepOutcome = .completed) {
+        self.outcome = outcome
+    }
 
     var count: Int {
         lock.lock()
@@ -237,10 +380,11 @@ private final class SweepRecorder: @unchecked Sendable {
         return recorded
     }
 
-    func record() {
+    func record() -> OrphanedAttachmentSweepOutcome {
         lock.lock()
         recorded += 1
         lock.unlock()
+        return outcome
     }
 }
 
