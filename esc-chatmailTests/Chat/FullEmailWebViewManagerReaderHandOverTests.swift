@@ -1,3 +1,6 @@
+#if os(iOS)
+import UIKit
+#endif
 import WebKit
 import XCTest
 @testable import esc_chatmail
@@ -142,6 +145,62 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         fixture.manager.reopenAccountWork()
     }
 
+    #if os(iOS)
+    /// In the background on iOS the pool keeps no reader's view: the background released every
+    /// idle one, and one kept after it would hold its WebContent process for the whole suspension.
+    /// Back in the foreground it is kept again.
+    ///
+    /// Revert-check: dropping `!isAppInBackground` from `adoptClosedReaderWebView`'s guard fails
+    /// this.
+    func testHandOver_isRefusedWhileTheAppIsInTheBackground() async throws {
+        let center = NotificationCenter()
+        let fixture = try await makeFixture(
+            backgroundEventSource: AppBackgroundEventSource(notificationCenter: center)
+        )
+        defer { fixture.manager.clear() }
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertFalse(fixture.handOver(makeReaderWebView()))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertTrue(fixture.handOver(makeReaderWebView()), "Control: in the foreground it is kept")
+    }
+    #endif
+
+    /// A remote-image fallback for the message drops the kept view and builds none: the hand-over
+    /// records no width for the fallback's re-warm, which would render the email off screen again
+    /// and fetch its remote images while nobody looks. The payload is prepared again.
+    ///
+    /// HONEST SCOPE: this pins a decision, so no production line's removal fails it; recording
+    /// the reader's width in `adoptClosedReaderWebView`
+    /// (`rememberRemoteImageFallbackWarmContext(request:message:width:)`) does, because the
+    /// re-warm then builds a view. The absence is read over a bounded window.
+    func testRemoteImageFallback_afterAHandOver_dropsTheKeptViewAndBuildsNone() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.manager.clear() }
+        let reader = makeReaderWebView()
+        XCTAssertTrue(fixture.handOver(reader))
+
+        NotificationCenter.default.post(
+            name: HTMLContentLoader.remoteImageAttachmentFallbackDidWarmNotification,
+            object: nil,
+            userInfo: [HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey: fixture.messageId]
+        )
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline,
+              fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId)
+                || !fixture.manager.hasPreparedPayloadForTesting(messageId: fixture.messageId)
+                || fixture.manager.activeWarmOperationCountForTesting > 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: fixture.messageId), "The payload is prepared again")
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
+        XCTAssertNil(reader.navigationDelegate, "The kept view was torn down")
+    }
+
     // MARK: - Fixtures
 
     private struct Fixture {
@@ -175,12 +234,12 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
     /// reaches this manager (a memory warning or a background notification there would release
     /// the pool under the test). The Mac's take no center: its background source delivers
     /// nothing, and its memory-pressure source is a dispatch source no test can raise.
-    private func makeManager() -> FullEmailWebViewManager {
+    private func makeManager(backgroundEventSource: AppBackgroundEventSource? = nil) -> FullEmailWebViewManager {
         #if os(iOS)
         FullEmailWebViewManager(
             loader: makeLoader(),
             memoryPressureEventSource: MemoryPressureEventSource(notificationCenter: NotificationCenter()),
-            backgroundEventSource: AppBackgroundEventSource(notificationCenter: NotificationCenter())
+            backgroundEventSource: backgroundEventSource ?? AppBackgroundEventSource(notificationCenter: NotificationCenter())
         )
         #else
         FullEmailWebViewManager(loader: makeLoader())
@@ -188,7 +247,7 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
     }
 
     /// A manager holding a prepared payload for one message, as a visible row's warm leaves it.
-    private func makeFixture() async throws -> Fixture {
+    private func makeFixture(backgroundEventSource: AppBackgroundEventSource? = nil) async throws -> Fixture {
         let messageId = "hand-over-\(UUID().uuidString)"
         _ = contentHandler.saveHTML(
             "<!DOCTYPE html><html><body><h1>Hand over</h1><p>Reader content.</p></body></html>",
@@ -201,7 +260,7 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
             senderEmail: "sender@example.com",
             subject: "Subject"
         )
-        let manager = makeManager()
+        let manager = makeManager(backgroundEventSource: backgroundEventSource)
         await manager.warm(request: request, message: nil, width: nil)
         let prepared = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: nil, width: 390))
         guard case .html(let html) = prepared.artifact.body else {

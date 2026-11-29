@@ -425,9 +425,10 @@ final class RichContentVerdictIngestLoaderEquivalenceTests: XCTestCase {
         attachment: MessagePart? = nil
     ) -> GmailMessage {
         // Gmail returns every body base64-encoded beside the part's own
-        // headers. Naming the transfer encoding stops the processor sniffing
-        // quoted-printable in text that merely contains "=3D", which would
-        // rewrite the HTML before it is stored.
+        // headers. Each part names its transfer encoding, as Gmail's do; the
+        // processor decodes quoted-printable only where a part's header names
+        // it (`TransferEncodingDecoder`), so text holding "=3D" is stored as
+        // it is either way.
         func bodyPart(partId: String, mimeType: String, content: String) -> MessagePart {
             MessagePart(
                 partId: partId,

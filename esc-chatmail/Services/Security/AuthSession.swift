@@ -595,6 +595,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         if let outcome = resumeDurableSignedOutStateIfNeeded(keepingHoldIfUnreadable: &heldFailure) {
             return outcome
         }
+        recordMailboxStartForASessionFromAnEarlierBuild()
 
         // A retryable launch restore can be followed by a successful interactive
         // sign-in. A later bootstrap join must not close the account work that
@@ -1419,6 +1420,17 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             if foundEmptyStore, entry == .interactiveSignIn, signInMovesMailboxStart {
                 restartMailboxStartTime()
             }
+            // An empty store says nothing about whose sync defaults are left: after a restore that
+            // left the store out, or a ladder reset with no files left, they are the previous
+            // session's, and a different account signing in carried that account's deferred
+            // missed-message IDs, its missed-message cursor and its last-sync and reconciliation
+            // times into its own session (harmless, as the IDs 404 and the windows are bounded,
+            // but the other account's identifiers; 532's re-review, P3-3). The keychain still
+            // names the previous session's account here (the new one is saved after this gate),
+            // and is read only for an empty store, so an ordinary launch reads nothing more.
+            if foundEmptyStore, !keychainNamesAccount(normalizedEmail) {
+                clearAccountScopedSyncDefaults()
+            }
             recordMailboxStart(movesAtNextSignIn: false)
             // The gate has decided this store: a marker left by a recovery
             // reset says nothing about any later one.
@@ -1457,8 +1469,13 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// keychain here could be thrown as one and left to a later attempt; that
     /// has not been decided, and the full cleanup stays.
     private func isStoreRecoveryOfAccount(_ normalizedEmail: String) -> Bool {
-        guard StoreRecoveryResetMarker.isMarked(in: userDefaults),
-              let persisted = try? keychainService.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
+        StoreRecoveryResetMarker.isMarked(in: userDefaults) && keychainNamesAccount(normalizedEmail)
+    }
+
+    /// Whether the keychain names `normalizedEmail` as its account. A keychain that cannot be
+    /// read, or names none, does not.
+    private func keychainNamesAccount(_ normalizedEmail: String) -> Bool {
+        guard let persisted = try? keychainService.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
               let persistedEmail = Self.normalizedLoginHint(persisted) else {
             return false
         }
@@ -2446,6 +2463,23 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// Written, never removed: absent means an earlier build's state.
     private func recordMailboxStart(movesAtNextSignIn: Bool) {
         userDefaults.set(movesAtNextSignIn, forKey: SyncConfig.mailboxStartsAtNextSignInKey)
+    }
+
+    /// The upgrade window (532's re-review, P3-2): an install from a build before the marker has
+    /// its store left out of backups from its first load on this build, but wrote the marker only
+    /// at its first successful preparation, so a backup taken in between and restored met an
+    /// absent marker and the sign-in after it kept five minutes of mail. Every launch restores
+    /// right after the store has loaded, foreground or a background task's, so here, past the
+    /// resumed sign-outs and credential cleanups, a keychain that names an account is a session
+    /// this device holds, and its mailbox, if lost, keeps its start. Read only while the marker is
+    /// absent, so once on an upgraded install and never on an ordinary launch.
+    private func recordMailboxStartForASessionFromAnEarlierBuild() {
+        guard userDefaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) == nil,
+              let persisted = try? keychainService.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
+              Self.normalizedLoginHint(persisted) != nil else {
+            return
+        }
+        recordMailboxStart(movesAtNextSignIn: false)
     }
 
     private var isAccountRemovalRequested: Bool {
