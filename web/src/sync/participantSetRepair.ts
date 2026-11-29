@@ -8,7 +8,11 @@
 import { cmp } from 'dexie'
 import { conversationMessagesQuery } from '@/db/conversationMessages'
 import { sha256Hex } from '@/identity/hash'
-import { isHideMyEmailDisplayName, normalizeEmail } from '@/identity/normalizeEmail'
+import {
+  isHideMyEmailDisplayName,
+  normalizeEmail,
+  shownDisplayName,
+} from '@/identity/normalizeEmail'
 import {
   calculateParticipantHash,
   compareSwiftStrings,
@@ -118,10 +122,10 @@ function displayNamesForIdentity(
 ): Record<string, string> {
   const result: Record<string, string> = {}
   for (const email of identity.participants) {
-    const name = names.get(email)?.trim()
-    if (name !== undefined && name !== '' && !isHideMyEmailDisplayName(name)) {
-      result[email] = name
-    }
+    // A Person name shaped like an address is the sender's, not a name: the
+    // title falls back to the address (shownDisplayName).
+    const name = shownDisplayName(names.get(email), email)
+    if (name !== null) result[email] = name
   }
   return result
 }

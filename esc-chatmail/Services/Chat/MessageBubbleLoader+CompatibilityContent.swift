@@ -70,9 +70,9 @@ extension MessageBubbleLoader {
             return memoized
         }
 
-        // The memo also answers nil when its producer was invalidated mid-flight: an
-        // `invalidateContent` for this message (sync, either HTML save site) or a memory
-        // warning. That is "nothing memoized", not "not rich". Publishing it as false
+        // The memo also answers nil when its producer was invalidated mid-flight (an
+        // `invalidateContent` for this message: sync, either HTML save site) or when this load
+        // was cancelled. That is "nothing memoized", not "not rich". Publishing it as false
         // showed a rich row as text until its signature next changed, and with a stored
         // verdict on screen it would flip a correctly mounted card to text. Evaluate
         // directly instead.

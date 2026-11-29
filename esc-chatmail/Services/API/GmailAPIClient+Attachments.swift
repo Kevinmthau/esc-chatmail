@@ -66,10 +66,11 @@ extension GmailAPIClient {
             if let statusCode {
                 switch statusCode {
                 case 403:
-                    throw self.classify403(from: data)
+                    throw self.classifyAndLog403(from: data)
                 case 404:
                     throw APIError.notFound(self.gmailErrorMessage(from: data) ?? "attachment")
                 case 400...499:
+                    self.logClientErrorStatus(statusCode)
                     let message = self.gmailErrorMessage(from: data)
                         ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
                     throw APIError.invalidData("Gmail API \(statusCode): \(message)")
