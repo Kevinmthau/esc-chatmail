@@ -14,9 +14,10 @@ import {
   mailboxAddress,
   normalizeEmail,
 } from './address'
-import { extractAttachments, isAttachmentPart, type ParsedAttachment } from './attachments'
+import { extractAttachments, type ParsedAttachment } from './attachments'
 import { analyzeCalendarInvite } from './calendarInvite'
-import { base64UrlDecodeToString, decodeTransferEncoding } from './decode'
+import { base64UrlDecodeToBytes, base64UrlDecodeToString, decodeTransferEncoding } from './decode'
+import { fetchedBodyText } from './fetchedBody'
 import { extractPlainTextFromHtml } from './htmlText'
 import { extractMimeBody, resolvedMimeType } from './mimeBody'
 import { extractDisplayText, extractHtmlFromRawSource } from './rawSource'
@@ -219,9 +220,10 @@ async function fetchLargeBodyContent(
   if (fetchLargeBody === undefined) return null
   try {
     const base64url = await fetchLargeBody(messageId, attachmentId)
-    const text = base64UrlDecodeToString(base64url)
-    if (text === null) return null
-    return decodeTransferEncoding(text, headers)
+    // The sender's own bytes, read by the part's charset (fetchedBody.ts).
+    const bytes = base64UrlDecodeToBytes(base64url)
+    if (bytes === null) return null
+    return fetchedBodyText(bytes, headers)
   } catch (error) {
     // An auth, quota or cancellation condition proves nothing about this
     // message: it stays itself so the run aborts with no per-message verdict,
@@ -243,16 +245,67 @@ async function fetchLargeBodyContent(
  */
 function memoizeLargeBodyFetch(
   fetchLargeBody: ParseGmailMessageOptions['fetchLargeBody'],
-): ParseGmailMessageOptions['fetchLargeBody'] {
-  if (fetchLargeBody === undefined) return undefined
+): MemoizedLargeBodyFetch {
   const inFlight = new Map<string, Promise<string>>()
-  return (messageId, attachmentId) => {
-    const key = `${messageId} ${attachmentId}`
-    const existing = inFlight.get(key)
-    if (existing !== undefined) return existing
-    const pending = fetchLargeBody(messageId, attachmentId)
-    inFlight.set(key, pending)
-    return pending
+  const memoKey = (messageId: string, attachmentId: string) => `${messageId}\u0000${attachmentId}`
+  const fetch: ParseGmailMessageOptions['fetchLargeBody'] =
+    fetchLargeBody === undefined
+      ? undefined
+      : (messageId, attachmentId) => {
+          const existing = inFlight.get(memoKey(messageId, attachmentId))
+          if (existing !== undefined) return existing
+          const pending = fetchLargeBody(messageId, attachmentId)
+          inFlight.set(memoKey(messageId, attachmentId), pending)
+          return pending
+        }
+  return {
+    fetch,
+    holds: (messageId, attachmentId) => inFlight.has(memoKey(messageId, attachmentId)),
+  }
+}
+
+interface MemoizedLargeBodyFetch {
+  fetch: ParseGmailMessageOptions['fetchLargeBody']
+  /** Whether a fetch of the part would be answered from the memo. */
+  holds: (messageId: string, attachmentId: string) => boolean
+}
+
+/**
+ * How many network fetches the embedded-HTML probe may issue for one message
+ * (port of MessageProcessor.embeddedHTMLProbeFetchBudget): a part the memo
+ * holds costs nothing. This memo holds every fetch it started, a rejected one
+ * included, where iOS's keeps successes up to 2 MiB and deterministic
+ * failures, so a part iOS fetches again is free here; both count the fetches
+ * the probe itself issues. A message with no HTML and many unnamed text parts
+ * made one attachments.get per part (architecture review 2026-11,
+ * gap-message-shape-extremes#6).
+ */
+export const EMBEDDED_HTML_PROBE_FETCH_BUDGET = 8
+
+/**
+ * The probe's fetches for one message (port of MessageProcessor.ProbeFetchBudget):
+ * a part the memo holds costs nothing, any other spends one, and a fetch asked
+ * for once none is left is refused and ends the probe.
+ */
+class ProbeFetchBudget {
+  private remaining: number
+  spent = false
+
+  constructor(
+    fetches: number,
+    private readonly memo: MemoizedLargeBodyFetch,
+  ) {
+    this.remaining = Math.max(0, fetches)
+  }
+
+  admitsFetch(messageId: string, attachmentId: string): boolean {
+    if (this.memo.holds(messageId, attachmentId)) return true
+    if (this.remaining <= 0) {
+      this.spent = true
+      return false
+    }
+    this.remaining -= 1
+    return true
   }
 }
 
@@ -272,7 +325,8 @@ async function extractContent(
   messageId: string,
   injectedFetchLargeBody: ParseGmailMessageOptions['fetchLargeBody'],
 ): Promise<ExtractedMessageContent> {
-  const fetchLargeBody = memoizeLargeBodyFetch(injectedFetchLargeBody)
+  const memo = memoizeLargeBodyFetch(injectedFetchLargeBody)
+  const fetchLargeBody = memo.fetch
 
   const decodedBody = async (current: GmailPart): Promise<string | null> => {
     if (current.body?.data !== undefined) {
@@ -297,7 +351,13 @@ async function extractContent(
   const extracted: ExtractedMessageContent = await extractMimeBody(part, decodedBody)
 
   if (extracted.html === null) {
-    extracted.html = await extractEmbeddedHtmlFromTextualBodies(part, messageId, fetchLargeBody)
+    const probeBudget = new ProbeFetchBudget(EMBEDDED_HTML_PROBE_FETCH_BUDGET, memo)
+    extracted.html = await extractEmbeddedHtmlFromTextualBodies(
+      part,
+      messageId,
+      fetchLargeBody,
+      probeBudget,
+    )
   }
 
   return { html: extracted.html, plainText: normalizedPlainTextBody(extracted.plainText) }
@@ -307,18 +367,24 @@ async function extractEmbeddedHtmlFromTextualBodies(
   part: GmailPart,
   messageId: string,
   fetchLargeBody: ParseGmailMessageOptions['fetchLargeBody'],
+  probeBudget: ProbeFetchBudget,
 ): Promise<string | null> {
-  // An attachment part is never a body slot, so it can never hold the message's
-  // embedded HTML — and decoding it would mean pulling the whole file
+  // A spent budget fetches nothing more, like a probe that found no HTML (the
+  // main walk already gave the message its body); candidates that cost no fetch,
+  // inline data and parts the memo holds, are still read.
+  // A file is never a body slot, so it can never hold the message's embedded
+  // HTML, and decoding it would mean pulling the whole file
   // (HTMLContentRecoveryService.collectHTMLCandidates returns [] here too).
-  if (isAttachmentPart(part)) return null
+  // A container with a filename is a file too, as on iOS, so the probe does
+  // not walk into it.
+  if (isProbeFilePart(part)) return null
 
   // The main walk already decided the message's body, so a probe fetch that
   // fails must not fail the message (iOS extractEmbeddedHTMLFromTextualBodies):
   // it yields nothing, and only an account-scoped abort propagates.
   let decodedText: string | null = null
   try {
-    decodedText = await decodedTextualBody(part, messageId, fetchLargeBody)
+    decodedText = await decodedTextualBody(part, messageId, fetchLargeBody, probeBudget)
   } catch (error) {
     if (isAccountScopedSyncAbort(error)) throw error
   }
@@ -333,7 +399,12 @@ async function extractEmbeddedHtmlFromTextualBodies(
   }
 
   for (const subpart of part.parts ?? []) {
-    const html = await extractEmbeddedHtmlFromTextualBodies(subpart, messageId, fetchLargeBody)
+    const html = await extractEmbeddedHtmlFromTextualBodies(
+      subpart,
+      messageId,
+      fetchLargeBody,
+      probeBudget,
+    )
     if (html !== null) {
       return html
     }
@@ -342,10 +413,24 @@ async function extractEmbeddedHtmlFromTextualBodies(
   return null
 }
 
+/**
+ * A file by MIME semantics, whatever its type, a container included: a
+ * filename or an `attachment` disposition (port of
+ * `MIMEBodyExtractor.isAttachmentContentPart`, which iOS's probe asks).
+ * `isAttachmentPart` leaves a container out and counts a Content-ID image,
+ * which suits attachment rows, not the probe.
+ */
+function isProbeFilePart(part: GmailPart): boolean {
+  if ((part.filename?.trim() ?? '') !== '') return true
+  const disposition = part.headers?.find((h) => h.name.toLowerCase() === 'content-disposition')
+  return disposition?.value.toLowerCase().includes('attachment') === true
+}
+
 async function decodedTextualBody(
   part: GmailPart,
   messageId: string,
   fetchLargeBody: ParseGmailMessageOptions['fetchLargeBody'],
+  probeBudget: ProbeFetchBudget,
 ): Promise<string | null> {
   if (!canContainEmbeddedRawSourceHtml(resolvedMimeType(part))) return null
 
@@ -354,6 +439,8 @@ async function decodedTextualBody(
   }
 
   if (part.body?.attachmentId !== undefined) {
+    // A part the memo holds costs nothing; any other spends one fetch of the budget.
+    if (!probeBudget.admitsFetch(messageId, part.body.attachmentId)) return null
     return fetchLargeBodyContent(part.body.attachmentId, messageId, part.headers, fetchLargeBody)
   }
 
