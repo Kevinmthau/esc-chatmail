@@ -783,7 +783,8 @@ final class RenderedMessageCacheTests: XCTestCase {
             variantKey: "snapshot"
         )
 
-        await renderedCache.handleMemoryWarning()
+        // `clear` (an account transition's) and not a memory warning, which keeps the records.
+        await renderedCache.clear()
 
         let diskEntry = await snapshotCache.load(for: snapshotKey)
         let metadata = await renderedCache.snapshotMetadata(
@@ -861,6 +862,89 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(latest?.snapshotCacheKey, "current-dark")
         let none = await renderedCache.snapshotMetadataNewestFirst(messageId: "unknown-message")
         XCTAssertTrue(none.isEmpty)
+    }
+
+    // MARK: - Snapshot records across a purge
+
+    /// A background trim keeps the preview snapshot records, which are the reader's only way to
+    /// its placeholder bitmap and are recorded again only when a card mounts: after it,
+    /// `snapshotMetadataNewestFirst` still returns what was recorded. Everything else the entry
+    /// held is gone, and an entry with no record is removed whole.
+    ///
+    /// Revert-check: `RenderedMessageCache.snapshotRecordsOnly(of:)` answering nil (every entry
+    /// removed whole, as before) fails the records assertion; answering `entry` (the whole entry
+    /// kept) fails the "produced again" one.
+    func testBackgroundTrim_keepsThePreviewSnapshotRecords_andDropsTheRest() async {
+        let cache = RenderedMessageCache()
+        let counter = Counter()
+        await Self.fillForPurge(cache, counter: counter)
+
+        await cache.trimForBackground()
+
+        await Self.assertOnlyTheSnapshotRecordsWereKept(cache, counter: counter)
+    }
+
+    /// A memory warning keeps them too: it comes with the app in front and the cards mounted,
+    /// where the reader is opened from a card that will not record its snapshot again.
+    ///
+    /// Revert-check: as for the trim, `snapshotRecordsOnly(of:)` answering nil fails the records
+    /// assertion and answering `entry` the "produced again" one.
+    func testMemoryWarning_keepsThePreviewSnapshotRecords_andDropsTheRest() async {
+        let cache = RenderedMessageCache()
+        let counter = Counter()
+        await Self.fillForPurge(cache, counter: counter)
+
+        await cache.handleMemoryWarning()
+
+        await Self.assertOnlyTheSnapshotRecordsWereKept(cache, counter: counter)
+    }
+
+    /// Two snapshot records and a plain-text artifact for message-1, a plain-text artifact alone
+    /// for message-2.
+    private static func fillForPurge(_ cache: RenderedMessageCache, counter: Counter) async {
+        for (key, seconds) in [("snapshot-light", 1_000.0), ("snapshot-dark", 2_000.0)] {
+            await cache.recordSnapshotMetadata(
+                RenderedMessageSnapshotMetadata(
+                    snapshotCacheKey: key,
+                    displayHeight: 144,
+                    pixelScale: 2,
+                    createdAt: Date(timeIntervalSince1970: seconds)
+                ),
+                messageId: "message-1",
+                sourceSignature: "source-1",
+                variantKey: RenderedMessageVariantKey("snapshot:\(key)")
+            )
+        }
+        for messageId in ["message-1", "message-2"] {
+            _ = await cache.canonicalPlainText(messageId: messageId, sourceSignature: "source-1") {
+                await counter.increment()
+                return "text"
+            }
+        }
+    }
+
+    private static func assertOnlyTheSnapshotRecordsWereKept(
+        _ cache: RenderedMessageCache,
+        counter: Counter,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let records = await cache.snapshotMetadataNewestFirst(messageId: "message-1")
+        XCTAssertEqual(
+            records.map(\.snapshotCacheKey), ["snapshot-dark", "snapshot-light"],
+            "The snapshot records were kept", file: file, line: line
+        )
+        let statistics = await cache.getStatistics()
+        XCTAssertEqual(statistics.currentEntryCount, 1, "message-2's entry was removed whole", file: file, line: line)
+
+        for messageId in ["message-1", "message-2"] {
+            _ = await cache.canonicalPlainText(messageId: messageId, sourceSignature: "source-1") {
+                await counter.increment()
+                return "text"
+            }
+        }
+        let produced = await counter.value()
+        XCTAssertEqual(produced, 4, "Both plain texts were produced again", file: file, line: line)
     }
 
     private static func image() -> UIImage? {

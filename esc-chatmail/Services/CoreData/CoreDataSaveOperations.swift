@@ -91,9 +91,41 @@ extension CoreDataStack {
                     try context.save()
                     continuation.resume(returning: ())
                 } catch {
+                    Self.logSaveFailure(error)
                     continuation.resume(throwing: CoreDataError.saveFailed(error))
                 }
             }
         }
     }
+
+    /// Logs what a failed save names, at error level, so a save that keeps failing for a reason
+    /// other than a full disk (a validation, a constraint, I/O) can be told apart in a Release
+    /// log: each failure's entity, its validation key and its `domain#code` (architecture review
+    /// 2026-11, observability-errors#4). Called inside the context's `perform`, the only place the
+    /// validation object may be read: its entity's name, never its values. The validation value
+    /// and anything else in the user info are never logged. At most `maximumLoggedSaveFailures`
+    /// lines.
+    static func logSaveFailure(_ error: Error) {
+        for line in saveFailureDescriptions(error) {
+            Log.error("Core Data save failed: \(line)", category: .coreData)
+        }
+    }
+
+    /// The lines `logSaveFailure` writes: `entity E, key K, domain#code` for each failure, and a
+    /// count of those past the limit. Read on the context's queue.
+    static func saveFailureDescriptions(_ error: Error) -> [String] {
+        let nsError = error as NSError
+        let failures = nsError.userInfo[NSDetailedErrorsKey] as? [NSError] ?? [nsError]
+        var lines = failures.prefix(maximumLoggedSaveFailures).map { failure -> String in
+            let entity = (failure.userInfo[NSValidationObjectErrorKey] as? NSManagedObject)?.entity.name ?? "-"
+            let key = failure.userInfo[NSValidationKeyErrorKey] as? String ?? "-"
+            return "entity \(entity), key \(key), \(failure.domain)#\(failure.code)"
+        }
+        if failures.count > maximumLoggedSaveFailures {
+            lines.append("\(failures.count - maximumLoggedSaveFailures) more failures")
+        }
+        return lines
+    }
+
+    static let maximumLoggedSaveFailures = 5
 }
