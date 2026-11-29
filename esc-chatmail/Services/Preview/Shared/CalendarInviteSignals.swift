@@ -72,52 +72,50 @@ enum CalendarInviteSignals {
     }
 
     /// Whether `text` holds a match of `dateTimePattern`, in time linear in the text, with the
-    /// answer the whole pattern gives.
+    /// answer the whole pattern gives, stopping at the first match.
     ///
     /// Everything the pattern matches after the name is a gap character (the time's own
-    /// characters are too), so it matches exactly where a name and a time sit in one maximal run
-    /// of gap characters with the name first: the name's last letter and every character from
-    /// it up to the time's first are in the run. Each of the three parts is searched for once,
-    /// over the whole text, with the whole pattern's semantics, so `\b`, `\d`, `\s` and case
-    /// mean what they meant in it; none retries from a start the way the whole pattern's gap
-    /// did. Matches of one part never overlap one another: a name is a whole word, a time ends
-    /// in am or pm with no colon after its minutes, and a run is maximal.
+    /// characters are too), so it matches exactly where a name is followed by a time with only
+    /// gap characters between them. So the scan finds the next name and the first time after
+    /// it, and asks whether gap characters run from the name's last letter up to that time; if
+    /// they break before it, no name before the break reaches a time, and the scan goes on from
+    /// the break. The first time after a position is kept while it lies ahead of the next name,
+    /// so each stretch of text is searched once by each part. Each search is of one part, with
+    /// the whole pattern's semantics, so `\b`, `\d`, `\s` and case mean what they meant in it;
+    /// none retries from a start the way the whole pattern's gap did. A search of a stretch sees
+    /// its ends as the text's ends, which changes nothing: a name cannot start where gap
+    /// characters break (the character there is no gap character), and a time cannot start
+    /// where a name ends (the character there is no word character).
     /// `CalendarInviteSignalsTests` compares this with the whole pattern over generated text.
     static func containsDateTimeSignal(_ text: String) -> Bool {
         guard let dateWordRegex, let gapRunRegex, let timeRegex else {
             return text.range(of: dateTimePattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
-        // Most text has no time: the cheapest question first.
-        let timeStarts = text.matches(of: timeRegex).map(\.range.lowerBound)
-        guard !timeStarts.isEmpty else { return false }
-        let wordEnds = text.matches(of: dateWordRegex).map(\.range.upperBound)
-        guard !wordEnds.isEmpty else { return false }
-        let runs = text.matches(of: gapRunRegex).map(\.range)
-
-        var wordIndex = 0
-        var runIndex = 0
-        // Where the run holding the last name ending at or before the time ends: the time
-        // matches with that name if it starts no later.
-        var reach: String.Index?
-        for timeStart in timeStarts {
-            while wordIndex < wordEnds.count, wordEnds[wordIndex] <= timeStart {
-                let lastLetter = text.index(before: wordEnds[wordIndex])
-                while runIndex < runs.count, runs[runIndex].upperBound <= lastLetter {
-                    runIndex += 1
+        var searchStart = text.startIndex
+        // The first time at or after the last name's end, while it lies ahead of the next name.
+        var nextTimeStart: String.Index?
+        while searchStart < text.endIndex,
+              let name = text[searchStart...].firstMatch(of: dateWordRegex) {
+            let nameEnd = name.range.upperBound
+            if nextTimeStart.map({ $0 < nameEnd }) ?? true {
+                guard let time = text[nameEnd...].firstMatch(of: timeRegex) else {
+                    // No time follows this name, so none follows any later one.
+                    return false
                 }
-                // A name's last letter is a word character, so it is always in a run; the
-                // `else` is for an engine that disagreed, and answers no match rather than a
-                // wrong one.
-                if runIndex < runs.count, runs[runIndex].lowerBound <= lastLetter {
-                    reach = runs[runIndex].upperBound
-                } else {
-                    reach = nil
-                }
-                wordIndex += 1
+                nextTimeStart = time.range.lowerBound
             }
-            if let reach, timeStart <= reach {
+            guard let timeStart = nextTimeStart, nameEnd <= timeStart else { return false }
+            let lastLetter = text.index(before: nameEnd)
+            // A name's last letter is a word character, so gap characters always start there;
+            // the `else` is for an engine that disagreed, and goes on past the name.
+            guard let run = text[lastLetter..<timeStart].prefixMatch(of: gapRunRegex) else {
+                searchStart = nameEnd
+                continue
+            }
+            if run.range.upperBound == timeStart {
                 return true
             }
+            searchStart = max(run.range.upperBound, nameEnd)
         }
         return false
     }

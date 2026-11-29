@@ -33,9 +33,9 @@ final class CalendarInviteSignalsTests: XCTestCase {
     /// of its own instead of `gapCharacters` (one without the en dash and the bullet), and the
     /// parts compiled with `.wordBoundaryKind(.default)` instead of `.simple`.
     ///
-    /// HONEST SCOPE: `<` for `<=` in `timeStart <= reach` and the run lookup's guard are
-    /// equivalent mutants, not gaps: a time's first character is a digit, always inside a run,
-    /// and a name's last letter is a word character, always inside one too.
+    /// HONEST SCOPE: the `nameEnd <= timeStart` guard and the run's `else` are equivalent
+    /// mutants, not gaps: a kept time lies at or after the name's end by construction, and a
+    /// name's last letter is a word character, so gap characters always start there.
     func testContainsDateTimeSignal_answersAsTheWholePattern_overGeneratedText() {
         var generator = SignalTextGenerator(seed: 0xDA7E)
         var matched = 0
@@ -64,6 +64,10 @@ final class CalendarInviteSignalsTests: XCTestCase {
             "may\n\n12:30 pm", "may!12:30 pm", "may! 12:30 pm", "12:30 pm may", "may 12:3 pm",
             "ſep 9:00 am", "\u{212A}may 9:00 am", "_may 9:00 am", "may_ 9:00 am", "may\u{200D} 9:00 am",
             "may 😀 9:00 am", "may 9:00 a.m.", "tues 9:00 am", "tuesday9:00 am", "may 9:00 ampm",
+            "Oct 3 at 9:00 pm", "Wednesday, 4:15 PM", "wed 4:15 pm", "Thursday 10:00 am", "thu 10:00am",
+            "Fri (1:00 pm)", "Saturday 9:00 AM", "sat 9:00 am", "Sunday, 8:30 pm", "sun 8:30pm",
+            "Feb 2, 7:00 am", "Mar 3 7:00 am", "Apr 4 7:00 am", "Jun 6 7:00 am", "Jul 7 7:00 am",
+            "Aug 8 7:00 am", "Nov 9 7:00 am", "Dec 10 7:00 am", "octopus 9:00 am", "wedding 9:00 am",
             "",
         ]
         for text in shapes {
@@ -89,8 +93,8 @@ final class CalendarInviteSignalsTests: XCTestCase {
     /// Revert-check: `containsDateTimeSignal` searching for `dateTimePattern` whole (the test
     /// takes about a minute and fails its bound).
     ///
-    /// HONEST SCOPE: the bound is a time, two orders of magnitude above what the scan takes; a
-    /// far slower machine could fail it without a regression.
+    /// HONEST SCOPE: the bound is a time, 10 s, for a loaded runner: the scan takes about 50 ms
+    /// here and the whole pattern took 78 s.
     func testContainsDateTimeSignal_monthNamesWithNoTimeInTheirRun_isLinear() {
         let text = String(repeating: "may ", count: 12_500) + "! 12:30 pm"
         let clock = ContinuousClock()
@@ -99,7 +103,25 @@ final class CalendarInviteSignalsTests: XCTestCase {
         let elapsed = clock.measure { answer = CalendarInviteSignals.containsDateTimeSignal(text) }
 
         XCTAssertFalse(answer)
-        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertLessThan(elapsed, .seconds(10))
+    }
+
+    /// A match at the start of a long text is answered without reading the rest: an invite's
+    /// time at the top of a 2,000,000-character body answers in milliseconds, where scanning
+    /// all of it took over a second.
+    ///
+    /// HONEST SCOPE: no one line reverts this; the version at 4f913e73, which found every name,
+    /// time and run before it merged them, takes about 1.7 s on it and fails the bound. The bound
+    /// is a time, 0.5 s, about a hundred times what the early answer takes here.
+    func testContainsDateTimeSignal_matchAtTheStart_answersWithoutReadingTheRest() {
+        let text = "Monday 9:00 am\n" + String(repeating: "may 13:45 ", count: 200_000)
+        let clock = ContinuousClock()
+
+        var answer = false
+        let elapsed = clock.measure { answer = CalendarInviteSignals.containsDateTimeSignal(text) }
+
+        XCTAssertTrue(answer)
+        XCTAssertLessThan(elapsed, .milliseconds(500))
     }
 }
 
@@ -113,7 +135,8 @@ private struct SignalTextGenerator {
 
     private static let pieces: [String] = [
         "may", "May", "MAY", "mayor", "mon", "Monday", "mondays", "tue", "tues", "Tuesday", "sep", "sept", "Sept.",
-        "dec", "jan", "ſep", "\u{212A}",
+        "dec", "jan", "ſep", "\u{212A}", "wed", "Wednesday", "thu", "Thursday", "fri", "sat", "Saturday", "sun",
+        "Sunday", "feb", "mar", "apr", "jun", "jul", "aug", "oct", "Oct", "nov",
         "1", "9", "12", "123", "1:2", "9:00", "12:30", "1:23:45", "١٢:٣٠", "0:00", ":", "::",
         "am", "pm", "AM", "Pm", "a.m.", "ampm",
         " ", "  ", "\n", "\t", "\u{00A0}", "\u{2003}", "\u{2028}",
@@ -121,7 +144,12 @@ private struct SignalTextGenerator {
         "x", "e\u{301}", "\u{301}", "\u{200D}", "😀", "\u{FF1A}",
     ]
 
-    private static let names = ["may", "May", "MAY", "Monday", "mon", "sept", "Sept.", "ſep", "tue", "dec", "mayor"]
+    /// Every weekday and month the pattern names, in its every spelling, and some near misses.
+    private static let names = [
+        "mon", "Monday", "tue", "Tuesday", "wed", "Wednesday", "thu", "Thursday", "fri", "Friday",
+        "sat", "Saturday", "sun", "Sunday", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug",
+        "sep", "sept", "oct", "nov", "dec", "MAY", "Sept.", "ſep", "mayor", "octopus", "wedding", "tues",
+    ]
     private static let times = ["9:00", "12:30", "1:23:45", "١٢:٣٠", "0:00", "12:3", "123:45", "9:00\u{301}"]
     private static let meridiems = ["am", "pm", "AM", "Pm", "a.m.", "ampm", "pmx", "\u{301}pm"]
     private static let separators = [" ", "  ", "\n", "\u{00A0}", ", ", " – ", " — ", "! ", "\u{200D} ", " \u{301}"]

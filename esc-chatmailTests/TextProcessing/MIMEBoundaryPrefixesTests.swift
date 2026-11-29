@@ -1,0 +1,117 @@
+import XCTest
+@testable import esc_chatmail
+
+/// `MIMEBoundaryPrefixes`, which `RawEmailSourceSanitizer` asks whether a line is a boundary
+/// line of any boundary its source declares, in place of a loop over them for every line, which
+/// was quadratic in a source that declares many. It must answer as that loop did: the loop is
+/// kept here and compared with the trie over generated lines and boundaries, and then the source
+/// shape that was quadratic is timed.
+final class MIMEBoundaryPrefixesTests: XCTestCase {
+    /// The loop the trie replaced (`RawEmailSourceSanitizer.isAnyBoundaryLine` before it).
+    private static func loopMatches(_ line: String, _ boundaries: Set<String>) -> Bool {
+        guard line.hasPrefix("--") else { return false }
+        return boundaries.contains { line.hasPrefix("--\($0)") }
+    }
+
+    /// Over 40,000 generated lines and boundary sets, combining marks, joiners and dashes among
+    /// them, the trie answers as the loop does, and enough lines match for that to mean something.
+    ///
+    /// Revert-check, one at a time, in `MIMEBoundaryPrefixes`: the patterns built from the
+    /// boundary alone instead of `"--\(boundary)"` (a boundary that starts with a combining mark
+    /// reads differently), and the `endsAPattern` check inside the walk moved after it (a
+    /// boundary that is another's prefix is missed).
+    func testMatches_answersAsTheLoop_overGeneratedLinesAndBoundaries() {
+        var generator = BoundaryTextGenerator(seed: 0xB0DA)
+        var matched = 0
+        for _ in 0..<40_000 {
+            let boundaries = Set((0..<Int(generator.random() % 4)).map { _ in generator.boundary() })
+            let line = generator.line(using: boundaries)
+            let expected = Self.loopMatches(line, boundaries)
+            if expected { matched += 1 }
+            XCTAssertEqual(
+                MIMEBoundaryPrefixes(boundaries).matches(line),
+                expected,
+                "\(line.debugDescription) against \(boundaries.sorted().debugDescription)"
+            )
+        }
+        XCTAssertGreaterThan(matched, 2_000)
+    }
+
+    /// A source declaring a boundary on each of thousands of `boundary=` in one header line,
+    /// over many short lines, the shape that made the loop quadratic (100,000 characters took
+    /// 4.75 s on the iOS 27.0 simulator), is read in well under the bound.
+    ///
+    /// Revert-check: `RawEmailSourceSanitizer.isAnyBoundaryLine` looping over every declared
+    /// boundary again (the test takes far longer and fails its bound).
+    ///
+    /// HONEST SCOPE: the bound is a time, 10 s, for a loaded runner.
+    func testExtractDisplayText_aSourceDeclaringManyBoundaries_isReadInLinearTime() {
+        let declarations = (0..<15_000).map { "boundary=b\($0)" }.joined(separator: " ")
+        let text = "X: y\nnote content-type: multipart/mixed; " + declarations + "\n"
+            + String(repeating: "a\n", count: 100_000)
+        let clock = ContinuousClock()
+
+        var output = ""
+        let elapsed = clock.measure { output = RawEmailSourceSanitizer.extractDisplayText(from: text) }
+
+        XCTAssertFalse(output.isEmpty)
+        XCTAssertLessThan(elapsed, .seconds(10))
+    }
+}
+
+/// Lines and boundaries of the rule's pieces in random order, seeded so a failure reproduces.
+private struct BoundaryTextGenerator: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    private static let pieces: [String] = [
+        "-", "--", "b", "b0", "b1", "x", "ab", "12", "=", "_", ".", "/", " ", "\u{301}", "e\u{301}", "é",
+        "\u{200D}", "😀", "K", "\u{212A}", "ß", "ss",
+    ]
+
+    mutating func boundary() -> String {
+        var text = ""
+        for _ in 0..<(1 + Int(random() % 4)) {
+            text += pick(Self.pieces)
+        }
+        return text
+    }
+
+    /// A line that often starts with `--` and one of `boundaries`, then anything.
+    mutating func line(using boundaries: Set<String>) -> String {
+        var text = ""
+        switch random() % 4 {
+        case 0, 1:
+            let sorted = boundaries.sorted()
+            text = "--" + (sorted.isEmpty ? "" : sorted[Int(random() % UInt64(sorted.count))])
+        case 2:
+            text = "--"
+        default:
+            break
+        }
+        for _ in 0..<Int(random() % 4) {
+            text += pick(Self.pieces)
+        }
+        return text
+    }
+
+    private mutating func pick(_ choices: [String]) -> String {
+        choices[Int(random() % UInt64(choices.count))]
+    }
+
+    mutating func next() -> UInt64 {
+        random()
+    }
+
+    /// SplitMix64.
+    mutating func random() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
