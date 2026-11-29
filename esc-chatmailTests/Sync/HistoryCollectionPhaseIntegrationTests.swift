@@ -45,6 +45,72 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
         XCTAssertEqual(mockAPI.listHistoryLastMaxResults, SyncConfig.maxHistoryResultsPerRequest)
     }
 
+    /// New IDs keep history order, each once, across pages: a `Set` handed them out in hash
+    /// order, and the fetch phase's 50-ID chunks then picked a conversation epoch by hash order
+    /// (architecture review 2026-11, sync-persist-path#5). Sixty IDs in an order no `Set` keeps,
+    /// with one repeated on the second page. The slice ends at its last page.
+    ///
+    /// Revert-check: collecting into a `Set` again (`formUnion`, `Array(set)`) fails this, at the
+    /// return after the loop.
+    func testExecute_newMessageIds_keepHistoryOrderAcrossPages_eachOnce() async throws {
+        let pages = OrderedHistoryPages()
+        let result = try await executeOverOrderedPages(
+            pages,
+            secondPageNextToken: nil,
+            maxHistoryPages: SyncConfig.maxHistoryPagesPerForegroundSlice
+        )
+
+        XCTAssertNil(result.nextPageToken, "Precondition: the slice ended at its last page")
+        XCTAssertEqual(result.newMessageIds, pages.expectedIDs)
+        XCTAssertEqual(result.newMessageIds.count, Set(pages.firstPage + pages.secondPage).count)
+    }
+
+    /// The same pages, the slice cut at the page limit with a next token still to take: the
+    /// phase's other return, the one a truncated slice takes.
+    ///
+    /// Revert-check: handing the page limit's `HistoryCollectionResult` its IDs through a `Set`
+    /// (`Array(Set(allNewMessageIds))`) fails this and not the test above, whose slice ends at
+    /// its last page.
+    func testExecute_newMessageIds_atThePageLimit_keepHistoryOrderAcrossPages_eachOnce() async throws {
+        let pages = OrderedHistoryPages()
+        let result = try await executeOverOrderedPages(pages, secondPageNextToken: "p2", maxHistoryPages: 2)
+
+        XCTAssertEqual(result.nextPageToken, "p2", "Precondition: the slice stopped at the page limit")
+        XCTAssertEqual(result.newMessageIds, pages.expectedIDs)
+    }
+
+    /// The phase runs off the main actor, and its progress writes `SyncUIState`, main-actor state:
+    /// the handler and `reportProgress` are main-actor, so every report lands on the main thread
+    /// (architecture review 2026-11, concurrency-model#6).
+    ///
+    /// HONEST SCOPE: the guarantee is the compiler's (a phase must `await` the main-actor
+    /// `reportProgress`); no single-line mutation reverts it and still compiles, because the
+    /// `await`s would then warn. This pins where the reports land when the phase is run from a
+    /// detached task.
+    func testExecute_fromADetachedTask_reportsProgressOnTheMainThread() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.setHistoryResponsesByPageToken(makeTruncatedHistoryPages(pageCount: 2))
+        let phase = HistoryCollectionPhase(
+            messageFetcher: MessageFetcher(apiClient: mockAPI),
+            historyProcessor: HistoryProcessor(),
+            maxHistoryPages: 2
+        )
+        let reports = ProgressThreadLog()
+        let context = makePhaseContext(progressHandler: { _, _ in
+            reports.record(onMainThread: Thread.isMainThread)
+        })
+
+        _ = try await Task.detached {
+            try await phase.execute(
+                input: HistoryCollectionRequest(startHistoryId: "1000", pageToken: nil),
+                context: context
+            )
+        }.value
+
+        XCTAssertFalse(reports.entries.isEmpty, "Precondition: the phase reported progress")
+        XCTAssertEqual(Set(reports.entries), [true])
+    }
+
     func testExecute_propagatesHistoryIdExpiredForRecoveryHandling() async {
         let mockAPI = MockGmailAPIClient()
         mockAPI.listHistoryError = APIError.historyIdExpired
@@ -283,7 +349,67 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
         XCTAssertFalse(result.wasTruncated)
     }
 
-    private func makePhaseContext() -> SyncPhaseContext {
+    /// Two pages of new IDs in an order no `Set` keeps, the second repeating one of the first.
+    private struct OrderedHistoryPages {
+        let firstPage = (0..<30).map { "id-\((30 - $0) * 7 % 61)" }
+        var secondPage: [String] { (0..<30).map { "id-\((60 - $0) * 11 % 97)" } + [firstPage[3]] }
+
+        /// History order, each ID once (the first time it is added).
+        var expectedIDs: [String] {
+            var expected: [String] = []
+            for id in firstPage + secondPage where !expected.contains(id) {
+                expected.append(id)
+            }
+            return expected
+        }
+
+        func record(_ ids: [String], id: String) -> HistoryRecord {
+            HistoryRecord(
+                id: id,
+                messages: nil,
+                messagesAdded: ids.map { messageID in
+                    HistoryMessageAdded(message: GmailMessage(
+                        id: messageID,
+                        threadId: "thread-\(messageID)",
+                        labelIds: ["INBOX"],
+                        snippet: nil,
+                        historyId: nil,
+                        internalDate: nil,
+                        payload: nil,
+                        sizeEstimate: nil
+                    ))
+                },
+                messagesDeleted: nil,
+                labelsAdded: nil,
+                labelsRemoved: nil
+            )
+        }
+    }
+
+    private func executeOverOrderedPages(
+        _ pages: OrderedHistoryPages,
+        secondPageNextToken: String?,
+        maxHistoryPages: Int
+    ) async throws -> HistoryCollectionResult {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [pages.record(pages.firstPage, id: "h1")], nextPageToken: "p1", historyId: "5000")),
+            (pageToken: "p1", response: HistoryResponse(history: [pages.record(pages.secondPage, id: "h2")], nextPageToken: secondPageNextToken, historyId: "5001")),
+        ])
+        let phase = HistoryCollectionPhase(
+            messageFetcher: MessageFetcher(apiClient: mockAPI),
+            historyProcessor: HistoryProcessor(),
+            maxHistoryPages: maxHistoryPages
+        )
+        return try await phase.execute(
+            input: HistoryCollectionRequest(startHistoryId: "1000", pageToken: nil),
+            context: makePhaseContext()
+        )
+    }
+
+    private func makePhaseContext(
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void = { _, _ in }
+    ) -> SyncPhaseContext {
         let testStack = TestCoreDataStack()
         let defaults = UserDefaults(suiteName: defaultsSuiteName)!
         let failureTracker = SyncFailureTracker(defaults: defaults, coreDataStack: .shared)
@@ -293,7 +419,7 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
             labelIds: [],
             myAliases: [],
             syncStartTime: Date(),
-            progressHandler: { _, _ in },
+            progressHandler: progressHandler,
             failureTracker: failureTracker
         )
     }
@@ -335,5 +461,21 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
         }
 
         return pages
+    }
+}
+
+/// Whether each progress report arrived on the main thread.
+///
+/// `@unchecked Sendable`: `values` is read and written only under `lock`.
+private final class ProgressThreadLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool] = []
+
+    func record(onMainThread: Bool) {
+        lock.withLock { values.append(onMainThread) }
+    }
+
+    var entries: [Bool] {
+        lock.withLock { values }
     }
 }

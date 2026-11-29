@@ -373,7 +373,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             if let apiClientOverride {
                 apiClient = apiClientOverride
             } else {
-                apiClient = await MainActor.run { GmailAPIClient.shared }
+                apiClient = await SharedGmailAPIClient.client()
             }
 
             let data = try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)

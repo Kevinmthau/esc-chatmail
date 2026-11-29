@@ -40,8 +40,8 @@ final class BackgroundLaunchEntryTests: XCTestCase {
         let background = await bootstrap.preparePersistenceForBackgroundTask()
         let backgroundSync = await bootstrap.prepareForBackgroundSync()
 
-        XCTAssertEqual(background, .storeMigrationDeferred)
-        XCTAssertEqual(backgroundSync, .storeMigrationDeferred)
+        XCTAssertEqual(background, .storeMigrationDeferred(.needsMigration))
+        XCTAssertEqual(backgroundSync, .storeMigrationDeferred(.needsMigration))
         let stepsAfterDecline = await recorder.steps
         XCTAssertEqual(stepsAfterDecline, ["admission", "admission"], "Nothing is prepared, served or restored")
 
@@ -109,8 +109,16 @@ final class BackgroundLaunchEntryTests: XCTestCase {
     /// The whole of it on a real stack: a store stamped with version 5's hashes, which this
     /// model cannot migrate from (its tables already have the later columns), behind the
     /// production preflight. The decline creates no container, claims no load, leaves no
-    /// waiter and records nothing; the foreground's own load then fails and records it, and
-    /// the next background launch still declines.
+    /// waiter and records nothing; the foreground's own load then fails and records it. The
+    /// next background launch still declines, by the preflight (the header still names
+    /// version 5), not by the record, whose own wiring is
+    /// `testProductionAdmission_compatibleStoreWithARecordedFailure_declines`.
+    ///
+    /// HONEST SCOPE: the "touches nothing" checks see the stack this test hands the bootstrap,
+    /// so they show that the injected preparation did not run, which is all a decline could
+    /// reach here. That the production entry reaches nothing of `CoreDataStack.shared` rests
+    /// on the source scan (`BackgroundLaunchEntrySourceTests.testAdmission_readsNothingOfTheStack`)
+    /// alone, and no test runs a decline while a foreground preparation is in flight.
     ///
     /// Revert-check: the admission check in `preparePersistenceForBackgroundTask` (the
     /// container is created and the load runs in the background attempt).
@@ -149,7 +157,7 @@ final class BackgroundLaunchEntryTests: XCTestCase {
 
         let background = await bootstrap.preparePersistenceForBackgroundTask()
 
-        XCTAssertEqual(background, .storeMigrationDeferred)
+        XCTAssertEqual(background, .storeMigrationDeferred(.needsMigration))
         XCTAssertFalse(stack.debugIsContainerCreated, "No container is created")
         XCTAssertFalse(stack.isStoreLoadInFlight, "No load is claimed")
         XCTAssertEqual(stack.debugPendingLoadWaiterCount, 0, "Nothing waits for the store")
@@ -166,7 +174,42 @@ final class BackgroundLaunchEntryTests: XCTestCase {
         XCTAssertEqual(entry.storeModelOrdinal, 5)
 
         let again = await bootstrap.preparePersistenceForBackgroundTask()
-        XCTAssertEqual(again, .storeMigrationDeferred)
+        XCTAssertEqual(again, .storeMigrationDeferred(.needsMigration))
+    }
+
+    /// The production admission over a store this build opens without migrating: admitted,
+    /// until the record holds a failure of that store with this build, which declines it.
+    ///
+    /// Revert-check: `failureRecord.matchingEntry(storeIdentifier:)` in
+    /// `BackgroundStoreAdmission.forProductionStore` (answer nil there, and a store that
+    /// already failed with this build is opened in the background at every wake again).
+    func testProductionAdmission_compatibleStoreWithARecordedFailure_declines() throws {
+        let storeURL = try makeStore(stampedWithVersion: nil)
+        let storeIdentifier = try XCTUnwrap(
+            try NSPersistentStoreCoordinator.metadataForPersistentStore(
+                ofType: NSSQLiteStoreType,
+                at: storeURL,
+                options: [NSSQLitePragmasOption: Self.rollbackJournal]
+            )[NSStoreUUIDKey] as? String
+        )
+        let suiteName = "BackgroundLaunchEntryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+
+        XCTAssertEqual(BackgroundStoreAdmission.forProductionStore(storeURL: storeURL, failureRecord: record), .admitted)
+        record.recordFailure(
+            storeIdentifier: storeIdentifier,
+            kind: .migrationFailed,
+            storeModelOrdinal: 9,
+            buildModelOrdinal: 9,
+            error: CocoaError(.migration)
+        )
+
+        XCTAssertEqual(
+            BackgroundStoreAdmission.forProductionStore(storeURL: storeURL, failureRecord: record),
+            .declined(.earlierLoadFailure, storeOrdinal: 9)
+        )
     }
 
     // MARK: - Helpers
@@ -177,6 +220,12 @@ final class BackgroundLaunchEntryTests: XCTestCase {
     /// ordinal, so Core Data runs the inferred migration from version 5 over tables that
     /// already have the later columns, which fails (`CoreDataStackMigrationFailureTests`).
     private func makeStoreThatCannotMigrate() throws -> URL {
+        try makeStore(stampedWithVersion: ("ESCChatmail 5", 5))
+    }
+
+    /// A store on this model with one label: its header names this model, unless `stamp`
+    /// replaces its hashes and ordinal with an older version's.
+    private func makeStore(stampedWithVersion stamp: (name: String, ordinal: Int)?) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BackgroundLaunchEntryTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -197,6 +246,7 @@ final class BackgroundLaunchEntryTests: XCTestCase {
         for store in seed.persistentStoreCoordinator.persistentStores {
             try seed.persistentStoreCoordinator.remove(store)
         }
+        guard let stamp else { return storeURL }
 
         let options: [AnyHashable: Any] = [NSSQLitePragmasOption: Self.rollbackJournal]
         var metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(
@@ -204,8 +254,8 @@ final class BackgroundLaunchEntryTests: XCTestCase {
             at: storeURL,
             options: options
         )
-        metadata[NSStoreModelVersionHashesKey] = try XCTUnwrap(Self.bundledVersionHashes()?["ESCChatmail 5"])
-        metadata[StoreModelCompatibility.modelOrdinalMetadataKey] = 5
+        metadata[NSStoreModelVersionHashesKey] = try XCTUnwrap(Self.bundledVersionHashes()?[stamp.name])
+        metadata[StoreModelCompatibility.modelOrdinalMetadataKey] = stamp.ordinal
         try NSPersistentStoreCoordinator.setMetadata(
             metadata,
             forPersistentStoreOfType: NSSQLiteStoreType,

@@ -349,7 +349,7 @@ actor AppStartupBootstrap {
                 "Background launch left the store closed (\(reason.rawValue)): store model \(storeOrdinal.map { String($0) } ?? "unstamped"), this build's \(StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? "unknown")",
                 category: .coreData
             )
-            return .storeMigrationDeferred
+            return .storeMigrationDeferred(reason)
         }
         return await preparePersistenceIfNeeded() ? .ready : .notReady
     }
@@ -360,8 +360,8 @@ actor AppStartupBootstrap {
         switch await preparePersistenceForBackgroundTask() {
         case .ready:
             return await restoreAuthenticationIfNeeded() ? .ready : .notReady
-        case .storeMigrationDeferred:
-            return .storeMigrationDeferred
+        case .storeMigrationDeferred(let reason):
+            return .storeMigrationDeferred(reason)
         case .notReady:
             return .notReady
         }

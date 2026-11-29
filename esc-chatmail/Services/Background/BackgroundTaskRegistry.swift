@@ -277,6 +277,7 @@ final class BackgroundTaskRegistry {
                     startedAt: startedAt,
                     endedAt: now(),
                     outcome: Self.journalOutcome(for: handlerOutcome),
+                    storeDeferralReason: handlerOutcome.storeDeferralReason,
                     reported: reported,
                     expired: didExpire
                 )

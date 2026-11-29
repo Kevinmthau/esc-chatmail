@@ -140,8 +140,8 @@ final class DatabaseMaintenanceService: ObservableObject {
         switch await persistenceReadiness() {
         case .ready:
             return BackgroundTaskHandlerOutcome(succeeded: await job())
-        case .storeMigrationDeferred:
-            return .storeMigrationDeferred
+        case .storeMigrationDeferred(let reason):
+            return .storeMigrationDeferred(reason)
         case .notReady:
             return .failed
         }

@@ -482,45 +482,70 @@ final class PendingActionsManagerTests: XCTestCase {
 
     // MARK: - Account transition isolation
 
-    func testQueueActionWaitsBehindSyncAndPersistsWhenAccountDoesNotTransition() async throws {
+    /// The enqueue `MessageActions` makes holds an account-work lease, and
+    /// inside it a conversation's turn, so it never waits for the exclusive
+    /// run: with a sync in flight, sync waits on that turn, and an enqueue
+    /// parked behind sync is a hang. The row commits while sync holds the
+    /// boundary, and the processing the enqueue schedules is what waits for
+    /// the run. This replaces a test of the removed acquiring enqueue, which
+    /// waited behind sync on purpose (architecture review 2026-11,
+    /// concurrency-model#3).
+    ///
+    /// Revert-check: an `await syncRunCoordinator.waitUntilIdle()` in
+    /// `PendingActionsManager.queueAction(_:within:)` keeps the enqueue from
+    /// returning while the sync run is held; removing
+    /// `scheduleProcessingAfterEnqueue()` from it leaves the row unexecuted
+    /// once the run ends.
+    func testStagedEnqueue_duringASyncRun_commitsAtOnceAndItsProcessingWaitsForTheRun() async throws {
         let coordinator = SyncRunCoordinator()
         guard let blockingRun = await coordinator.beginRun(kind: .foregroundIncremental) else {
             return XCTFail("Expected foreground sync to own the boundary")
         }
-        guard let request = await coordinator.makeAccountWorkRequest() else {
-            return XCTFail("Expected an account-work request while sync is active")
-        }
+        let executor = RecordingActionExecutor()
         let manager = PendingActionsManager(
             coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
-            networkMonitor: NeverConnectedNetworkMonitor(),
+            actionExecutor: executor,
+            networkMonitor: AlwaysConnectedNetworkMonitor(),
             syncRunCoordinator: coordinator
         )
 
-        let enqueueTask = Task {
-            await manager.queueAction(
-                type: .markRead,
-                messageId: "waits-for-sync",
-                accountWorkRequest: request
-            )
+        let enqueueReturned = expectation(description: "The enqueue returns while sync holds the boundary")
+        let enqueue = Task {
+            let result = await manager.queueStagedAction(type: .markRead, messageId: "during-sync")
+            enqueueReturned.fulfill()
+            return result
         }
-        for _ in 0..<20 {
-            await Task.yield()
-        }
-        XCTAssertEqual(try pendingActionCount(), 0)
+        await fulfillment(of: [enqueueReturned], timeout: 2)
+
+        XCTAssertEqual(try pendingActionCount(), 1, "The row is committed while sync holds the boundary")
+        XCTAssertEqual(executor.executedMessageIds, [], "Processing waits for the sync run")
 
         await coordinator.endRun(blockingRun)
-        await enqueueTask.value
+        let result = await enqueue.value
+        await manager.waitUntilScheduledProcessingIsIdle()
 
-        XCTAssertEqual(try pendingActionCount(), 1)
+        XCTAssertEqual(result, .queued)
+        XCTAssertEqual(executor.executedMessageIds, ["during-sync"])
+        XCTAssertEqual(try pendingActionCount(), 0)
     }
 
-    func testQueueActionBlockedBehindSyncAbortsAfterAccountTransition() async throws {
+    /// An enqueue stamped for the old account must not write into the store
+    /// the transition reset. `MessageActions` stamps its request and asks for
+    /// its lease in one step, and the lease is refused both during the
+    /// transition and, for a request stamped before it, after it. This
+    /// replaces the removed acquiring enqueue's version, whose stamped
+    /// request waited behind sync for the exclusive run.
+    ///
+    /// HONEST SCOPE: the refusal is `SyncRunCoordinator`'s
+    /// (`acquireAccountWorkLease`'s generation check); the manager's `within:`
+    /// witness has no generation of its own and relies on the lease.
+    /// Revert-check: dropping `request.generation == accountGeneration` from
+    /// `SyncRunCoordinator.acquireAccountWorkLease` queues the stale request's
+    /// action.
+    func testStagedEnqueueStampedBeforeAnAccountTransition_writesNothing() async throws {
         let coordinator = SyncRunCoordinator()
-        guard let blockingRun = await coordinator.beginRun(kind: .foregroundIncremental) else {
-            return XCTFail("Expected foreground sync to own the boundary")
-        }
         guard let oldAccountRequest = await coordinator.makeAccountWorkRequest() else {
-            return XCTFail("Expected an account-work request while sync is active")
+            return XCTFail("Expected an account-work request on an idle coordinator")
         }
         let manager = PendingActionsManager(
             coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
@@ -528,37 +553,71 @@ final class PendingActionsManagerTests: XCTestCase {
             syncRunCoordinator: coordinator
         )
 
-        let enqueueTask = Task {
-            await manager.queueAction(
-                type: .archive,
-                messageId: "old-account-message",
-                accountWorkRequest: oldAccountRequest
-            )
-        }
-        let transitionTask = Task {
-            await coordinator.beginQuiescence()
-        }
-
-        var transitionStarted = false
-        for _ in 0..<100 {
-            if await coordinator.makeAccountWorkRequest() == nil {
-                transitionStarted = true
-                break
-            }
-            await Task.yield()
-        }
-        XCTAssertTrue(transitionStarted, "Expected account transition to close the boundary")
-
-        await coordinator.endRun(blockingRun)
-        await transitionTask.value
+        await coordinator.beginQuiescence()
+        let duringTransition = await manager.queueStagedAction(type: .archive, messageId: "during-transition")
         await coordinator.endQuiescence()
-        await enqueueTask.value
+        let afterTransition = await manager.queueStagedAction(
+            type: .archive,
+            messageId: "old-account-message",
+            accountWorkRequest: oldAccountRequest
+        )
 
+        XCTAssertEqual(duringTransition, .leaseRefused)
+        XCTAssertEqual(afterTransition, .leaseRefused)
         XCTAssertEqual(
             try pendingActionCount(),
             0,
             "A request stamped for the old account must not write into the reset store"
         )
+    }
+
+    /// The manager starts processing only for a caller that still owns its
+    /// account-work run: a committed row it is told of after the lease ended
+    /// stays queued, for the next processing to find, and starts nothing.
+    ///
+    /// Revert-check: removing the `isActiveRun` guard from
+    /// `PendingActionsManager.queueAction(_:within:)`, or from
+    /// `queueConversationAction(_:within:)`, schedules processing, which runs
+    /// and removes both rows.
+    func testCommittedActionsToldWithAReleasedLease_scheduleNoProcessing() async throws {
+        let coordinator = SyncRunCoordinator()
+        let executor = RecordingActionExecutor()
+        let manager = PendingActionsManager(
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            actionExecutor: executor,
+            networkMonitor: AlwaysConnectedNetworkMonitor(),
+            syncRunCoordinator: coordinator
+        )
+        guard let request = await coordinator.makeAccountWorkRequest(),
+              let lease = await coordinator.acquireAccountWorkLease(kind: .pendingActions, for: request) else {
+            return XCTFail("Expected an account-work lease on an idle coordinator")
+        }
+        let backgroundContext = testStack.newBackgroundContext()
+        let (message, conversation) = try await backgroundContext.perform {
+            let message = PendingActionEnqueue.stageMessageAction(
+                type: .markRead,
+                messageId: "told-after-release",
+                createdAt: Date(),
+                in: backgroundContext
+            )
+            let conversation = PendingActionEnqueue.stageConversationAction(
+                type: .archiveConversation,
+                sourceConversationId: UUID(),
+                messageIds: ["conversation-told-after-release"],
+                createdAt: Date(),
+                in: backgroundContext
+            )
+            try backgroundContext.save()
+            return (message, conversation)
+        }
+        await coordinator.endRun(lease)
+
+        await manager.queueAction(message, within: lease)
+        await manager.queueConversationAction(conversation, within: lease)
+        await manager.waitUntilScheduledProcessingIsIdle()
+
+        XCTAssertEqual(executor.executedMessageIds, [])
+        XCTAssertEqual(try pendingActionCount(), 2, "The committed rows stay queued")
     }
 
     func testProcessingBlockedBehindSyncResumesAgainstCurrentStoreAfterAccountTransition() async throws {
@@ -720,55 +779,6 @@ final class PendingActionsManagerTests: XCTestCase {
         XCTAssertNil(activeRunKind, "The read's lease is released")
     }
 
-    func testCancelRequestedBeforeAccountTransitionDoesNotDeleteReplacementAction() async throws {
-        let coordinator = SyncRunCoordinator()
-        guard let blockingRun = await coordinator.beginRun(kind: .foregroundIncremental),
-              let oldAccountRequest = await coordinator.makeAccountWorkRequest() else {
-            return XCTFail("Expected a foreground run and account-work request")
-        }
-        let manager = PendingActionsManager(
-            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
-            networkMonitor: NeverConnectedNetworkMonitor(),
-            syncRunCoordinator: coordinator
-        )
-
-        _ = PendingActionBuilder()
-            .markAsRead()
-            .forMessage("same-message-id")
-            .pending()
-            .build(in: context)
-        try saveViewContext()
-
-        let cancelTask = Task {
-            await manager.cancelPendingAction(
-                forMessageId: "same-message-id",
-                type: .markRead,
-                accountWorkRequest: oldAccountRequest
-            )
-        }
-        await coordinator.waitUntilWorkIsWaiting()
-
-        let transitionTask = Task { await coordinator.beginQuiescence() }
-        await waitUntilAccountTransitionStarts(coordinator)
-        await coordinator.endRun(blockingRun)
-        await transitionTask.value
-
-        let oldActions = try context.fetch(PendingAction.fetchRequest())
-        oldActions.forEach(context.delete)
-        _ = PendingActionBuilder()
-            .markAsRead()
-            .forMessage("same-message-id")
-            .pending()
-            .build(in: context)
-        try saveViewContext()
-
-        await coordinator.endQuiescence()
-        await cancelTask.value
-
-        let actions = try context.fetch(PendingAction.fetchRequest())
-        XCTAssertEqual(actions.map(\.messageId), ["same-message-id"])
-    }
-
     func testDismissAllRequestedBeforeAccountTransitionDoesNotDeleteReplacementAbandonedActions() async throws {
         let coordinator = SyncRunCoordinator()
         guard let blockingRun = await coordinator.beginRun(kind: .foregroundIncremental),
@@ -857,7 +867,7 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "authentication-retry")
+        await manager.queueStagedAction(type: .markRead, messageId: "authentication-retry")
         await manager.waitUntilScheduledProcessingIsIdle()
         await sleeper.waitUntilScheduled()
 
@@ -903,9 +913,9 @@ final class PendingActionsManagerTests: XCTestCase {
             syncRunCoordinator: SyncRunCoordinator()
         )
 
-        await manager.queueAction(type: .archive, messageId: "revoked-action")
+        await manager.queueStagedAction(type: .archive, messageId: "revoked-action")
         await manager.waitUntilScheduledProcessingIsIdle()
-        await manager.queueAction(type: .markRead, messageId: "queued-during-reauth")
+        await manager.queueStagedAction(type: .markRead, messageId: "queued-during-reauth")
         // Barrier: under a revert of the latch, the enqueue above schedules a
         // rescan task that would not have run yet by the time the assertion
         // executes — waiting for idle lets the illegal rescan actually land so
@@ -967,9 +977,9 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "first-auth-action")
+        await manager.queueStagedAction(type: .markRead, messageId: "first-auth-action")
         await lifecycleProbe.waitUntilFirstScheduledProcessingRunPauses()
-        await manager.queueAction(type: .archive, messageId: "concurrent-auth-action")
+        await manager.queueStagedAction(type: .archive, messageId: "concurrent-auth-action")
         await lifecycleProbe.resumeFirstScheduledProcessingRun()
         await manager.waitUntilScheduledProcessingIsIdle()
         await sleeper.waitUntilScheduled()
@@ -1017,7 +1027,7 @@ final class PendingActionsManagerTests: XCTestCase {
             )
         )
 
-        await manager.queueAction(type: .markRead, messageId: "recovered-after-release")
+        await manager.queueStagedAction(type: .markRead, messageId: "recovered-after-release")
         await lifecycleProbe.waitUntilFirstScheduledProcessingRunPauses()
 
         // Reauthentication can finish after the inner coordinator run ends
@@ -1065,7 +1075,7 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "retired-quota-outcome")
+        await manager.queueStagedAction(type: .markRead, messageId: "retired-quota-outcome")
         await lifecycleProbe.waitUntilFirstScheduledProcessingRunPauses()
 
         await manager.resetRetryStateForAccountTransition()
@@ -1552,7 +1562,7 @@ final class PendingActionsManagerTests: XCTestCase {
         await manager.processAllPendingActions()
         try await recorder.waitUntilScheduled(count: 1)
         await manager.processAllPendingActions()
-        await manager.queueAction(type: .star, messageId: "enqueued-during-wait")
+        await manager.queueStagedAction(type: .star, messageId: "enqueued-during-wait")
         await manager.waitUntilScheduledProcessingIsIdle()
 
         XCTAssertEqual(executor.executedMessageIds, ["head"])
@@ -1907,9 +1917,9 @@ final class PendingActionsManagerTests: XCTestCase {
             transientRetrySleeper: { delay in await recorder.record(delay: delay) }
         )
 
-        await manager.queueAction(type: .archive, messageId: "revoked-at-preflight")
+        await manager.queueStagedAction(type: .archive, messageId: "revoked-at-preflight")
         await manager.waitUntilScheduledProcessingIsIdle()
-        await manager.queueAction(type: .markRead, messageId: "queued-while-parked")
+        await manager.queueStagedAction(type: .markRead, messageId: "queued-while-parked")
         await manager.waitUntilScheduledProcessingIsIdle()
 
         XCTAssertEqual(tokenManager.getCurrentTokenCallCount, 1, "The parked queue asks for no second token")
@@ -1977,7 +1987,7 @@ final class PendingActionsManagerTests: XCTestCase {
             syncRunCoordinator: SyncRunCoordinator()
         )
 
-        await manager.queueAction(type: .markRead, messageId: "scheduled-quota-action")
+        await manager.queueStagedAction(type: .markRead, messageId: "scheduled-quota-action")
         await manager.waitUntilScheduledProcessingIsIdle()
 
         XCTAssertEqual(
@@ -2006,7 +2016,7 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "quota-retry-action")
+        await manager.queueStagedAction(type: .markRead, messageId: "quota-retry-action")
         await manager.waitUntilScheduledProcessingIsIdle()
         await sleeper.waitUntilScheduled()
 
@@ -2154,13 +2164,13 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "first-action")
+        await manager.queueStagedAction(type: .markRead, messageId: "first-action")
         await lifecycleProbe.waitUntilFirstScheduledProcessingRunPauses()
 
         // The processing run has released the single-flight lease, but its
         // quota outcome has not cleared pendingProcessTask yet. This enqueue's
         // schedule request must be remembered without bypassing quota backoff.
-        await manager.queueAction(type: .archive, messageId: "concurrent-action")
+        await manager.queueStagedAction(type: .archive, messageId: "concurrent-action")
         await lifecycleProbe.resumeFirstScheduledProcessingRun()
         await manager.waitUntilScheduledProcessingIsIdle()
         await sleeper.waitUntilScheduled()
@@ -2228,7 +2238,7 @@ final class PendingActionsManagerTests: XCTestCase {
             }
         )
 
-        await manager.queueAction(type: .markRead, messageId: "offline-quota-action")
+        await manager.queueStagedAction(type: .markRead, messageId: "offline-quota-action")
         await manager.waitUntilScheduledProcessingIsIdle()
         await sleeper.waitUntilScheduled()
 
@@ -2287,7 +2297,7 @@ final class PendingActionsManagerTests: XCTestCase {
             syncRunCoordinator: coordinator
         )
 
-        await manager.queueAction(type: .archive, messageId: "cancel-during-teardown")
+        await manager.queueStagedAction(type: .archive, messageId: "cancel-during-teardown")
         await executor.waitUntilStarted()
 
         await coordinator.beginQuiescence()
@@ -2374,7 +2384,7 @@ final class PendingActionsManagerTests: XCTestCase {
         )
         let messageIds = (0..<2_001).map { "multi-select-\($0)" }
 
-        await manager.queueConversationAction(
+        await manager.queueStagedConversationAction(
             type: .archiveConversation,
             sourceConversationId: UUID(),
             messageIds: messageIds
