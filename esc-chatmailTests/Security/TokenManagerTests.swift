@@ -688,6 +688,67 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertTrue(sut.isAuthError(error))
     }
 
+    /// A caller cancelled while a refresh is in flight stops waiting at once, and the refresh,
+    /// which other callers share, goes on: the second waiter still gets its token (architecture
+    /// review 2026-11, networking#4).
+    ///
+    /// Revert-check: `awaitRefresh` waiting on `handle.task.value` alone again holds the cancelled
+    /// caller until the refresh ends, which here is the five-second fallback release, and it then
+    /// returns the token instead of throwing.
+    func testGetCurrentToken_cancelledWhileARefreshRuns_throwsAtOnce_andTheOtherWaiterGetsTheToken() async throws {
+        let refresher = HeldTokenRefresher(token: "held-access-token")
+        let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
+        let cancelled = Task { try await sut.getCurrentToken() }
+        await refresher.waitUntilHolding()
+        let other = Task { try await sut.getCurrentToken() }
+        // Bounds a regression: nothing else releases the refresh before the assertions below.
+        let fallbackRelease = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await refresher.releaseFirstRefresh()
+        }
+        defer { fallbackRelease.cancel() }
+
+        cancelled.cancel()
+        let cancelledResult = await cancelled.result
+        let releasedBeforeItReturned = await refresher.isReleased
+
+        XCTAssertThrowsError(try cancelledResult.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertFalse(releasedBeforeItReturned, "It returned while the refresh was still held")
+
+        await refresher.releaseFirstRefresh()
+        let token = try await other.value
+        XCTAssertEqual(token, "held-access-token")
+        let refreshCount = await refresher.refreshCount
+        XCTAssertEqual(refreshCount, 1, "The cancelled caller cancelled nothing: one refresh served both")
+    }
+
+    /// Every waiter cancelled, and the refresh then fails: its entry is still cleared, so a later
+    /// caller starts a refresh of its own rather than being handed the old one's error.
+    ///
+    /// Revert-check: dropping `clearWhenFinished(handle)` from `awaitRefresh`'s cancelled path
+    /// leaves the failed refresh in the coordinator, and the later call throws its error.
+    func testGetCurrentToken_everyWaiterCancelledThenTheRefreshFails_aLaterCallRefreshesAgain() async throws {
+        let refresher = HeldTokenRefresher(token: "second-access-token", firstError: TokenManagerError.invalidCredentials)
+        let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
+        let cancelled = Task { try await sut.getCurrentToken() }
+        await refresher.waitUntilHolding()
+        cancelled.cancel()
+        _ = await cancelled.result
+
+        await refresher.releaseFirstRefresh()
+        let deadline = Date().addingTimeInterval(5)
+        while sut.isRefreshing, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let token = try await sut.getCurrentToken()
+        XCTAssertEqual(token, "second-access-token")
+        let refreshCount = await refresher.refreshCount
+        XCTAssertEqual(refreshCount, 2)
+    }
+
     func testIsAuthError_500_returnsFalse() {
         let error = NSError(domain: "HTTP", code: 500)
         XCTAssertFalse(sut.isAuthError(error))
@@ -696,6 +757,58 @@ final class TokenManagerTests: XCTestCase {
     func testIsAuthError_urlErrorUserAuthRequired_returnsTrue() {
         let error = URLError(.userAuthenticationRequired)
         XCTAssertTrue(sut.isAuthError(error))
+    }
+}
+
+/// A refresher whose refresh is held until the test releases it, so a test can cancel one waiter
+/// while the refresh is in flight. Its first refresh answers `firstOutcome` on release; any later
+/// one answers `token` at once.
+private actor HeldTokenRefresher: TokenRefresherProtocol {
+    private let token: String
+    private let firstError: Error?
+    private var callCount = 0
+    private var isHolding = false
+    private(set) var isReleased = false
+    private var release: CheckedContinuation<Void, Never>?
+
+    init(token: String, firstError: Error? = nil) {
+        self.token = token
+        self.firstError = firstError
+    }
+
+    func refreshTokens() async throws -> (accessToken: String, refreshToken: String?, expirationDate: Date) {
+        callCount += 1
+        if callCount == 1 {
+            isHolding = true
+            if !isReleased {
+                await withCheckedContinuation { release = $0 }
+            }
+            if let firstError {
+                throw firstError
+            }
+        }
+        return (accessToken: token, refreshToken: nil, expirationDate: Date().addingTimeInterval(3_600))
+    }
+
+    func forceRefreshTokens() async throws -> (accessToken: String, refreshToken: String?, expirationDate: Date) {
+        XCTFail("HeldTokenRefresher is not asked for a forced refresh")
+        throw TokenManagerError.noValidToken
+    }
+
+    func releaseFirstRefresh() {
+        isReleased = true
+        release?.resume()
+        release = nil
+    }
+
+    var refreshCount: Int { callCount }
+
+    /// Deadline-bounded (house rule).
+    func waitUntilHolding() async {
+        let deadline = Date().addingTimeInterval(5)
+        while !isHolding, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 }
 

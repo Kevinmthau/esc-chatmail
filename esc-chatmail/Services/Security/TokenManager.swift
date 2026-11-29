@@ -391,18 +391,46 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
         }
     }
 
+    /// Waits for the refresh `handle` names, and stops waiting when the caller is cancelled
+    /// (architecture review 2026-11, networking#4): a plain `await handle.task.value` held a
+    /// cancelled caller (a sign-out's drain, a cancelled sync, an expired background task) for the
+    /// whole refresh, up to three attempts and their backoff. A cancelled caller throws
+    /// `CancellationError` at once.
+    ///
+    /// The refresh itself is never cancelled here: other callers may be waiting for it, and it is
+    /// the epoch's single flight. So a caller that leaves early hands on what a waiter does when
+    /// the refresh ends, clearing its entry in the coordinator (`clearWhenFinished`): left in place,
+    /// a refresh that ended in an error would answer the next caller with that error.
     private nonisolated func awaitRefresh(_ handle: TokenRefreshTaskHandle) async throws -> String {
-        do {
-            let token = try await handle.task.value
-            if await refreshCoordinator.clearTask(id: handle.id) {
-                await MainActor.run { self.isRefreshing = false }
-            }
-            return token
-        } catch {
-            if await refreshCoordinator.clearTask(id: handle.id) {
-                await MainActor.run { self.isRefreshing = false }
-            }
-            throw error
+        let settled: Result<String, Error>? = await awaitValueUnlessCancelled(
+            of: Task { () -> Result<String, Error>? in
+                do {
+                    return .success(try await handle.task.value)
+                } catch {
+                    return .failure(error)
+                }
+            },
+            cancellationValue: nil
+        )
+        guard let settled else {
+            clearWhenFinished(handle)
+            throw CancellationError()
+        }
+        if await refreshCoordinator.clearTask(id: handle.id) {
+            await MainActor.run { self.isRefreshing = false }
+        }
+        return try settled.get()
+    }
+
+    /// Clears the refresh's entry once it ends, for a caller that stopped waiting for it. Only the
+    /// handle that still owns the entry clears it (`clearTask`), so this and a waiter that saw the
+    /// end clear it once between them.
+    private nonisolated func clearWhenFinished(_ handle: TokenRefreshTaskHandle) {
+        let refreshCoordinator = self.refreshCoordinator
+        Task { [weak self] in
+            _ = try? await handle.task.value
+            guard await refreshCoordinator.clearTask(id: handle.id), let self else { return }
+            await MainActor.run { self.isRefreshing = false }
         }
     }
 
