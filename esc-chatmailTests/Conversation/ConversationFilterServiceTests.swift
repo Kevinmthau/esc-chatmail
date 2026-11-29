@@ -8,6 +8,8 @@ final class ConversationFilterServiceTests: XCTestCase {
     // branch (fed by handleContactStoreDidChange's mid-load latch) — without
     // it the stale first result would publish into contactEmailsCache and no
     // follow-up load would run, failing the loadCalls == 2 assertion.
+    // Under the Contacts filter, which reads the set: under All a store change
+    // reads nothing (testContactStoreChangeDuringLoad_underAll_keepsNothing…).
     func testContactStoreChangeDuringLoad_discardsStaleResultAndRunsFollowUpRefresh() async {
         let notificationCenter = NotificationCenter()
         let firstLoadCanFinish = AsyncGate()
@@ -19,8 +21,9 @@ final class ConversationFilterServiceTests: XCTestCase {
         var loadCalls = 0
         let service = ConversationFilterService(
             contactEmailLoader: { requestAccessIfNeeded in
-                XCTAssertFalse(requestAccessIfNeeded)
                 loadCalls += 1
+                // The first load is the switch to the Contacts filter's, which asks.
+                XCTAssertEqual(requestAccessIfNeeded, loadCalls == 1)
 
                 switch loadCalls {
                 case 1:
@@ -45,7 +48,7 @@ final class ConversationFilterServiceTests: XCTestCase {
             }
         }
 
-        service.loadContactsCache()
+        service.currentFilter = .contacts
         await fulfillment(of: [firstLoadStarted], timeout: 1.0)
 
         notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
@@ -65,7 +68,8 @@ final class ConversationFilterServiceTests: XCTestCase {
     // pendingContactsCacheInvalidation latch — repeated notifications during
     // one load set the same Bool, so finishContactsLoad runs exactly one
     // follow-up refresh; a per-notification reload would trip the
-    // loadCalls-limiting XCTFail in the loader.
+    // loadCalls-limiting XCTFail in the loader. Under the Contacts filter, which
+    // reads the set.
     func testRepeatedContactStoreChangesDuringLoad_coalesceIntoSingleFollowUpRefresh() async {
         let notificationCenter = NotificationCenter()
         let firstLoadCanFinish = AsyncGate()
@@ -75,8 +79,9 @@ final class ConversationFilterServiceTests: XCTestCase {
         var loadCalls = 0
         let service = ConversationFilterService(
             contactEmailLoader: { requestAccessIfNeeded in
-                XCTAssertFalse(requestAccessIfNeeded)
                 loadCalls += 1
+                // The first load is the switch to the Contacts filter's, which asks.
+                XCTAssertEqual(requestAccessIfNeeded, loadCalls == 1)
 
                 switch loadCalls {
                 case 1:
@@ -99,7 +104,7 @@ final class ConversationFilterServiceTests: XCTestCase {
             }
         }
 
-        service.loadContactsCache()
+        service.currentFilter = .contacts
 
         notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
         notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
@@ -187,7 +192,8 @@ final class ConversationFilterServiceTests: XCTestCase {
     // Revert-check: the hasLoadedContactsCache = false reset in
     // ConversationFilterService.handleContactStoreDidChange — without it the
     // warm-cache guard (F12) would skip the post-notification reload and this
-    // test would time out waiting for the refreshed cache.
+    // test would time out waiting for the refreshed cache. Under the Contacts
+    // filter, which reads the set.
     func testLoadContactsCache_contactStoreChangeAfterWarmCache_reloadsCache() async {
         let notificationCenter = NotificationCenter()
         let firstCachePopulated = expectation(description: "first load populated the cache")
@@ -212,7 +218,7 @@ final class ConversationFilterServiceTests: XCTestCase {
             }
         }
 
-        service.loadContactsCache()
+        service.currentFilter = .contacts
         await fulfillment(of: [firstCachePopulated], timeout: 1.0)
 
         notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
@@ -220,6 +226,103 @@ final class ConversationFilterServiceTests: XCTestCase {
         await fulfillment(of: [refreshedCachePopulated], timeout: 1.0)
         XCTAssertEqual(loadCalls, 2)
         XCTAssertEqual(service.contactEmailsCache, Set(["refreshed@example.com"]))
+    }
+
+    /// Under All the set is read by nothing, so a change in Contacts marks it stale
+    /// and walks no address book; the switch to the Contacts filter reads it then.
+    /// Until 2026-11-28 every change re-read it whatever the filter
+    /// (architecture review 2026-11, contacts-person#5).
+    // Revert-check: `guard currentFilter.requiresContactCache` in
+    // `handleContactStoreDidChange` (the change reloads at once, with
+    // `requestAccessIfNeeded` false, and the switch then finds the set loaded and
+    // reads nothing: the flags read [false, false]).
+    func testContactStoreChange_underAll_readsNothing_andTheSwitchToContactsReadsTheSet() async throws {
+        let notificationCenter = NotificationCenter()
+        let firstCachePopulated = expectation(description: "first load populated the cache")
+        let switchedCachePopulated = expectation(description: "the switch to Contacts populated the cache")
+        // Each filter change and each new set calls `onFilterStateChange`, so the
+        // same set can be seen more than once.
+        firstCachePopulated.assertForOverFulfill = false
+        switchedCachePopulated.assertForOverFulfill = false
+
+        var recordedAccessRequests: [Bool] = []
+        let service = ConversationFilterService(
+            contactEmailLoader: { requestAccessIfNeeded in
+                recordedAccessRequests.append(requestAccessIfNeeded)
+                return recordedAccessRequests.count == 1 ? ["first@example.com"] : ["changed@example.com"]
+            },
+            notificationCenter: notificationCenter
+        )
+        service.onFilterStateChange = {
+            if service.contactEmailsCache == Set(["first@example.com"]) {
+                firstCachePopulated.fulfill()
+            }
+            if service.contactEmailsCache == Set(["changed@example.com"]) {
+                switchedCachePopulated.fulfill()
+            }
+        }
+        XCTAssertEqual(service.currentFilter, .all)
+        service.loadContactsCache()
+        await fulfillment(of: [firstCachePopulated], timeout: 1.0)
+
+        notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
+        // Long enough for the observer's main-actor task and a load it started.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(recordedAccessRequests, [false], "A change under All reads no address book")
+
+        service.currentFilter = .contacts
+
+        await fulfillment(of: [switchedCachePopulated], timeout: 1.0)
+        XCTAssertEqual(recordedAccessRequests, [false, true])
+    }
+
+    /// A load in flight under All when Contacts change: its answer was read before
+    /// the change, so it is not kept, and nothing reads the set again until a
+    /// filter needs it (architecture review 2026-11, contacts-person#5).
+    // Revert-check: `if currentFilter.requiresContactCache` in
+    // `finishContactsLoad`'s pending branch (the follow-up load runs under All:
+    // `loadCalls` reads 2 before the switch).
+    func testContactStoreChangeDuringLoad_underAll_keepsNothing_andReadsAgainOnlyForContacts() async throws {
+        let notificationCenter = NotificationCenter()
+        let firstLoadStarted = expectation(description: "first load started")
+        let firstLoadCanFinish = AsyncGate()
+        let switchedCachePopulated = expectation(description: "the switch to Contacts populated the cache")
+        switchedCachePopulated.assertForOverFulfill = false
+
+        var loadCalls = 0
+        let service = ConversationFilterService(
+            contactEmailLoader: { _ in
+                loadCalls += 1
+                if loadCalls == 1 {
+                    firstLoadStarted.fulfill()
+                    await firstLoadCanFinish.wait()
+                    return ["stale@example.com"]
+                }
+                return ["fresh@example.com"]
+            },
+            notificationCenter: notificationCenter
+        )
+        service.onFilterStateChange = {
+            if service.contactEmailsCache == Set(["fresh@example.com"]) {
+                switchedCachePopulated.fulfill()
+            }
+        }
+
+        service.loadContactsCache()
+        await fulfillment(of: [firstLoadStarted], timeout: 1.0)
+        notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
+        // The observer's main-actor task latches the change before the load ends.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await firstLoadCanFinish.open()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(loadCalls, 1, "Nothing reads the set again under All")
+        XCTAssertTrue(service.contactEmailsCache.isEmpty, "The answer read before the change is not kept")
+
+        service.currentFilter = .contacts
+
+        await fulfillment(of: [switchedCachePopulated], timeout: 1.0)
+        XCTAssertEqual(loadCalls, 2)
     }
 
     // Revert-check: the isLoadingContactsCache = false reset in

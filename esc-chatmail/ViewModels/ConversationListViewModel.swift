@@ -507,6 +507,12 @@ final class ConversationListViewModel: ObservableObject {
             guard await Task.sleepUnlessCancelled(nanoseconds: 500_000_000) else { return } // 0.5s
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
+                // Only for a filter that reads the contact set: the switch to one reads
+                // it then. Until 2026-11-28 every appearance (each pop back from a chat on
+                // iPhone) walked the address book again after a change in Contacts, and a
+                // set that changed reset the window to its first page under All
+                // (architecture review 2026-11, contacts-person#5).
+                guard self.filterService.currentFilter.requiresContactCache else { return }
                 self.loadContactsCache(requestAccessIfNeeded: false)
             }
         }

@@ -155,6 +155,70 @@ final class ProfilePhotoResolverPrefetchGateTests: XCTestCase {
         XCTAssertEqual(readThreads.reads, [false])
     }
 
+    // MARK: - A clear during a request (contacts-person#5)
+
+    /// A photo read before a change in Contacts cleared the cache is not stored after the
+    /// clear: the next request asks again and gets the new photo. Until 2026-11-28 the old
+    /// answer, a miss included, was stored for 24 hours.
+    // Revert-check: `guard cacheGeneration == cacheGenerationAtStart` before the store in
+    // `resolvePhoto` (the old photo is stored after the clear and answered again).
+    func testResolvePhoto_anAnswerReadBeforeAClear_isNotStoredAfterIt() async throws {
+        let email = "friend@example.com"
+        let contacts = GatedPhotoContactsResolver(firstPhoto: Data([0x01]), laterPhoto: Data([0x02]))
+        let resolver = makeResolver(contactsResolver: contacts)
+
+        let inFlight = Task { await resolver.resolvePhoto(for: email) }
+        await waitUntil { await contacts.requestCount == 1 }
+        await resolver.clearCache()
+        await contacts.releaseFirst()
+        let before = await inFlight.value
+        let after = await resolver.resolvePhoto(for: email)
+
+        XCTAssertEqual(before?.imageData, Data([0x01]), "The caller that asked before the clear gets its answer")
+        XCTAssertEqual(after?.imageData, Data([0x02]))
+        let requestCount = await contacts.requestCount
+        XCTAssertEqual(requestCount, 2)
+    }
+
+    /// A request made after the clear does not join one made before it.
+    // Revert-check: `cacheGeneration` in `RequestKey` (the second request joins the first
+    // and Contacts is asked once).
+    func testResolvePhoto_aRequestAfterAClear_doesNotJoinOneMadeBeforeIt() async throws {
+        let email = "friend@example.com"
+        let contacts = GatedPhotoContactsResolver(firstPhoto: Data([0x01]), laterPhoto: Data([0x02]))
+        let resolver = makeResolver(contactsResolver: contacts)
+
+        let first = Task { await resolver.resolvePhoto(for: email) }
+        await waitUntil { await contacts.requestCount == 1 }
+        await resolver.clearCache()
+        let second = Task { await resolver.resolvePhoto(for: email) }
+        await waitUntil { await contacts.requestCount == 2 }
+        await contacts.releaseFirst()
+
+        let secondPhoto = await second.value
+        _ = await first.value
+        XCTAssertEqual(secondPhoto?.imageData, Data([0x02]))
+    }
+
+    /// Polls `condition` until it holds or `timeout` elapses. The condition is checked
+    /// before the deadline on every pass.
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        pollIntervalNanoseconds: UInt64 = 10_000_000,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: () async -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()) {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeResolver(contactsResolver: any ContactsResolving) -> ProfilePhotoResolver {
@@ -213,4 +277,40 @@ private actor RecordingContactsResolver: ContactsResolving {
         }
         return results
     }
+}
+
+/// Holds its first photo request until the test releases it, and answers it with
+/// `firstPhoto`; every later request answers `laterPhoto` at once.
+private actor GatedPhotoContactsResolver: ContactsResolving {
+    private let firstPhoto: Data
+    private let laterPhoto: Data
+    private var firstReleased = false
+    private var firstWaiter: CheckedContinuation<Void, Never>?
+    private(set) var requestCount = 0
+
+    init(firstPhoto: Data, laterPhoto: Data) {
+        self.firstPhoto = firstPhoto
+        self.laterPhoto = laterPhoto
+    }
+
+    func releaseFirst() {
+        firstReleased = true
+        firstWaiter?.resume()
+        firstWaiter = nil
+    }
+
+    func ensureAuthorization() async throws {}
+    func lookup(email: String) async -> ContactMatch? { nil }
+    func prewarm(emails: [String]) async {}
+
+    func resolveAvatarData(for email: String) async -> Data? {
+        requestCount += 1
+        guard requestCount == 1 else { return laterPhoto }
+        if !firstReleased {
+            await withCheckedContinuation { firstWaiter = $0 }
+        }
+        return firstPhoto
+    }
+
+    func resolveAvatarDataBatch(for emails: [String]) async -> [String: Data] { [:] }
 }
