@@ -28,6 +28,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     private var migrationFlags: InMemoryMigrationFlagStore!
     private var notificationCenter: NotificationCenter!
     private var syncWaiter: MockForegroundSyncEngine!
+    /// The device state the suite's coordinators see; unconstrained unless a test sets it.
+    private let deviceState = LaunchPassDeviceStateStub()
     /// The suite's own account boundary, so a test's quiescence reaches no other suite.
     private var accountWork: SyncRunCoordinator!
 
@@ -510,6 +512,104 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
     }
 
+    // Revert-check: dropping `!stopsForDeviceState(.mailboxWalk)` from the guard in `runConversationNameRefresh` refreshes and latches under Low Power Mode.
+    func testRefreshConversationNames_lowPowerMode_refreshesNothing_latchesNothing_andRunsOnceItIsOff() async throws {
+        let conversation = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        deviceState.setLowPowerMode(true)
+        let coordinator = makeCoordinator()
+
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice")
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+
+        deviceState.setLowPowerMode(false)
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice@example.com")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState(.perLaunchRepair)` from the sweep's guard in `repairMissingConversationPreviews` archives the shell while the device is hot.
+    func testRepairMissingConversationPreviews_deviceHot_sweepsAndRepairsNothing_andRunsOnceItCools() async throws {
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "constrained-preview", snippet: "Repaired once unconstrained")
+        try viewContext.save()
+        deviceState.setThermalState(.serious)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        XCTAssertNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertNil(try fetchConversation(broken.objectID).snippet)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+
+        deviceState.setThermalState(.nominal)
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired once unconstrained")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState(.perLaunchRepair)` from the batch loop's guard in `repairMissingConversationPreviews` repairs the preview and latches after the device became hot.
+    func testRepairMissingConversationPreviews_deviceHotAfterTheSweep_repairsNoBatchAndLatchesNothing() async throws {
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "constrained-after-sweep", snippet: "Not yet")
+        try viewContext.save()
+        // The sweep's ask passes; by the first batch's the device is hot.
+        deviceState.change(afterAnswers: 1, thermalState: .serious)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertNil(try fetchConversation(broken.objectID).snippet)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState(.perLaunchRepair)` from the guard in `repairListConversationTitles` heals the title while the device is hot.
+    func testRepairListConversationTitles_deviceHot_writesNothing_andRunsOnceItCools() async throws {
+        let conversation = makeMachineTitledListConversation()
+        try viewContext.save()
+        deviceState.setThermalState(.serious)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, Self.machineListTitle)
+
+        deviceState.setThermalState(.nominal)
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "Time Out")
+    }
+
+    // The cheap per-launch repairs are not stopped by Low Power Mode, which can stay on for
+    // days and would leave what they mend on screen as long.
+    // Revert-check: `isLowPowerModeEnabled || isHot` for `.perLaunchRepair` in
+    // `LaunchPassPowerPolicy.shouldStop` leaves the title, the shell and the preview unrepaired.
+    func testPerLaunchRepairs_underLowPowerModeAlone_stillRun() async throws {
+        let listConversation = makeMachineTitledListConversation()
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "low-power-preview", snippet: "Repaired in Low Power Mode")
+        try viewContext.save()
+        deviceState.setLowPowerMode(true)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+
+        XCTAssertEqual(try fetchConversation(listConversation.objectID).displayName, "Time Out")
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired in Low Power Mode")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
     // MARK: - The name refresh's chunks (concurrency-model#5)
 
     // Revert-check: stopping `runConversationNameRefresh` after its first chunk (`, refreshedCount == 0` added to its `guard !chunk.remainingIDs.isEmpty`) leaves a conversation unrefreshed, one sync wait, and the flag clear.
@@ -696,7 +796,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             notificationCenter: notificationCenter,
             accountWorkCoordinator: accountWork,
             // Inherit the test's priority: see repairTaskPriority's doc.
-            repairTaskPriority: nil
+            repairTaskPriority: nil,
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
         )
     }
 

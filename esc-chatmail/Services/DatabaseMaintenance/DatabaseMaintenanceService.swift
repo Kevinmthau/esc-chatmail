@@ -50,10 +50,15 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// `Messages` directory, and this service is built in `App.init`, a Mac
     /// unit-test host's included, whose container is the real one.
     let htmlContentHandler: @Sendable () -> HTMLContentHandler
-    /// The cleanup's last step, the sweep of `Attachments` and `Previews`.
-    let sweepOrphanedAttachmentFiles: @Sendable () async -> Void
-    /// Builds the cleanup's store-wide passes over this service's stack.
-    let makeDataCleanupService: @Sendable (CoreDataStack) -> DataCleanupService
+    /// The cleanup's last step, the sweep of `Attachments` and `Previews`, and how it ended:
+    /// `orphanFileSweeps` is recorded only when it and the body sweep both completed.
+    let sweepOrphanedAttachmentFiles: @Sendable () async -> OrphanedAttachmentSweepOutcome
+    /// Builds the cleanup's store-wide passes over this service's stack, recording into this
+    /// service's record, so the two paths write one record (`StoreHygieneRecord`).
+    let makeDataCleanupService: @Sendable (CoreDataStack, StoreHygieneRecord) -> DataCleanupService
+    /// Where the daily path records each job's success (`StoreHygieneRecord`), beside what
+    /// the 6-hour store maintenance records, and whose ages are logged at each launch.
+    let storeHygieneRecord: StoreHygieneRecord
 
     /// Internal (not private) only so tests can inject a seamed registry.
     /// Never construct a second instance against the default `.shared`
@@ -83,12 +88,13 @@ final class DatabaseMaintenanceService: ObservableObject {
         },
         storeMaintenanceCoordinator: StoreMaintenanceCoordinator = .shared,
         htmlContentHandler: @escaping @Sendable () -> HTMLContentHandler = { .shared },
-        sweepOrphanedAttachmentFiles: @escaping @Sendable () async -> Void = {
+        sweepOrphanedAttachmentFiles: @escaping @Sendable () async -> OrphanedAttachmentSweepOutcome = {
             await AttachmentDownloader.shared.cleanupOrphanedFiles()
         },
-        makeDataCleanupService: @escaping @Sendable (CoreDataStack) -> DataCleanupService = { coreDataStack in
-            DataCleanupService(coreDataStack: coreDataStack)
-        }
+        makeDataCleanupService: @escaping @Sendable (CoreDataStack, StoreHygieneRecord) -> DataCleanupService = { coreDataStack, record in
+            DataCleanupService(coreDataStack: coreDataStack, storeHygieneRecord: record)
+        },
+        storeHygieneRecord: StoreHygieneRecord = .shared
     ) {
         self.taskRegistry = taskRegistry ?? PlatformBackgroundTaskRegistry.shared
         self.coreDataStack = coreDataStack
@@ -97,6 +103,7 @@ final class DatabaseMaintenanceService: ObservableObject {
         self.htmlContentHandler = htmlContentHandler
         self.sweepOrphanedAttachmentFiles = sweepOrphanedAttachmentFiles
         self.makeDataCleanupService = makeDataCleanupService
+        self.storeHygieneRecord = storeHygieneRecord
         registerBackgroundTasks()
     }
 
@@ -157,6 +164,16 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// registry instead resumes each job's persisted due date
     /// (`BackgroundActivitySchedulePolicy`).
     func scheduleMaintenanceTasks() async {
+        // Once a launch: how long ago each hygiene job last succeeded, by each path. At
+        // warning when a job is overdue (`StoreHygieneRecord.overdueAge`), which a Release
+        // build keeps, so a TestFlight log shows a device whose hygiene never runs; at info,
+        // which a Release build drops, otherwise.
+        let summary = storeHygieneRecord.launchSummary()
+        if summary.overdueJobs.isEmpty {
+            Log.info(summary.text, category: .coreData)
+        } else {
+            Log.warning(summary.text, category: .coreData)
+        }
         await taskRegistry.scheduleIfNotPending([
             Self.analyzeTaskIdentifier,
             Self.cleanupTaskIdentifier
