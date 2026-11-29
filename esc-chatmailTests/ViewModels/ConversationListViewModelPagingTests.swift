@@ -84,13 +84,19 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                 .build(in: viewContext)
         }
         try viewContext.save()
+        let scanContext = FetchRecordingContext(
+            recordedEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .privateQueueConcurrencyType
+        )
         let viewModel = makeViewModel(
             initialLimit: 3,
             pageSize: 2,
-            searchService: ConversationSearchService(debounceInterval: 10_000_000)
+            searchService: ConversationSearchService(debounceInterval: 10_000_000),
+            makeScanContext: { scanContext }
         )
         viewModel.onAppear(in: observed)
-        let searchWindow = try freshWindow(limit: 3, searchText: "row")
+        let searchWindow = try await freshSearchWindow(limit: 3, searchText: "row")
         XCTAssertNotEqual(
             viewModel.filteredConversationItems.map(\.id),
             searchWindow,
@@ -100,13 +106,14 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         await waitUntil { viewModel.filteredConversationItems.map(\.id) == searchWindow }
 
         for expectedCount in [5, 7] {
-            let requestsBefore = observed.executedRequests.count
+            let requestsBefore = scanContext.executedRequests.count
             let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
             viewModel.loadMoreIfNeeded(currentItem: last)
+            await waitUntil { viewModel.filteredConversationItems.count == expectedCount }
 
             // A read by key chooses no row: Core Data's own `SELF IN $batch`, which fills a
             // batched fetch's rows, and the scan's reads of the rows it listed.
-            let scanRequests = observed.executedRequests.dropFirst(requestsBefore).filter {
+            let scanRequests = scanContext.executedRequests.dropFirst(requestsBefore).filter {
                 !($0.predicate?.predicateFormat.hasPrefix("SELF IN ") ?? false)
             }
             XCTAssertFalse(scanRequests.isEmpty)
@@ -114,13 +121,9 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                 scanRequests.allSatisfy { $0.predicate?.predicateFormat.contains("id > ") == true },
                 "Every request of the page reads past the edge: \(scanRequests.map { $0.predicate?.predicateFormat ?? "" })"
             )
-            XCTAssertEqual(viewModel.filteredConversationItems.count, expectedCount)
         }
-        XCTAssertEqual(
-            viewModel.filteredConversationItems.map(\.id),
-            try freshWindow(limit: 7, searchText: "row"),
-            "The paged window is a fresh fetch's prefix"
-        )
+        let freshScan = try await freshSearchWindow(limit: 7, searchText: "row")
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), freshScan, "The paged window is a fresh scan's prefix")
     }
 
     /// A switch to Other, which reads the contact set, waits for the set to be read
@@ -165,6 +168,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         let requestsBefore = observed.executedRequests.count
         let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
         viewModel.loadMoreIfNeeded(currentItem: last)
+        // Other's page would be scanned off the main thread: had one started, it lands here.
+        await viewModel.latestScanTask?.value
 
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
         XCTAssertEqual(observed.executedRequests.count, requestsBefore, "Nothing is read while the switch waits")
@@ -173,11 +178,15 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         let archived = try XCTUnwrap(observed.existingObject(with: unread0.objectID) as? Conversation)
         archived.archivedAt = Date()
         observed.processPendingChanges()
+        await viewModel.latestScanTask?.value
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread1.objectID])
         XCTAssertEqual(observed.executedRequests.count, requestsBefore, "No backfill is read while the switch waits")
 
         heldSet.answer([])
         await waitUntil { !filterService.filterChangeAwaitsContactSet }
+        // Other's window is scanned off the main thread.
+        await waitUntil { viewModel.latestScanTask != nil }
+        await viewModel.latestScanTask?.value
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), try freshWindow(limit: 2, in: observed))
     }
 
@@ -343,23 +352,32 @@ final class ConversationListViewModelPagingTests: XCTestCase {
     }
 
     /// What a full window fetch reads, on a new context unless one is given.
-    private func freshWindow(
-        limit: Int,
-        searchText: String = "",
-        in context: NSManagedObjectContext? = nil
-    ) throws -> [NSManagedObjectID] {
+    private func freshWindow(limit: Int, in context: NSManagedObjectContext? = nil) throws -> [NSManagedObjectID] {
         let fetchContext = context ?? stack.makeMainQueueViewContext()
         return try ConversationWindowProvider().fetchWindow(
             in: fetchContext,
             limit: limit,
+            searchText: "",
+            filter: .all,
+            matchesVisibility: { _ in true }
+        ).map(\.objectID)
+    }
+
+    /// What a search's window reads, scanned as the list scans it, on a new context.
+    private func freshSearchWindow(limit: Int, searchText: String) async throws -> [NSManagedObjectID] {
+        let rule = ConversationVisibilityRule(
+            searchText: searchText,
+            searchCardAddresses: [],
+            filter: .all,
+            contactEmails: []
+        )
+        return try await ConversationWindowProvider().scannedWindow(
+            in: stack.makeMainQueueViewContext(),
+            limit: limit,
             searchText: searchText,
             filter: .all,
-            matchesVisibility: { conversation in
-                searchText.isEmpty || [conversation.displayName, conversation.snippet].contains { text in
-                    text?.range(of: searchText, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-                }
-            }
-        ).map(\.objectID)
+            scanMatches: { rule.matches($0) }
+        ).rows.map(\.objectID)
     }
 
     private func makeViewModel(
@@ -367,7 +385,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         pageSize: Int,
         notificationCenter: NotificationCenter = NotificationCenter(),
         searchService: ConversationSearchService? = nil,
-        filterService: ConversationFilterService? = nil
+        filterService: ConversationFilterService? = nil,
+        makeScanContext: (() -> NSManagedObjectContext)? = nil
     ) -> ConversationListViewModel {
         ConversationListViewModel(
             dependencies: .forTesting(
@@ -386,7 +405,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                     preloadThreshold: 1,
                     contactFilterCandidateMultiplier: 5
                 )
-            )
+            ),
+            makeScanContext: makeScanContext
         )
     }
 
