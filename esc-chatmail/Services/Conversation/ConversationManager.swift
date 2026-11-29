@@ -123,15 +123,6 @@ final class ConversationManager: Sendable {
         rollupUpdater.updateDisplayNameOnly(for: conversation, myEmail: myEmail)
     }
 
-    /// Refreshes stored conversation display names without touching sync-owned rollup fields.
-    @MainActor
-    func updateAllConversationDisplayNames(in context: NSManagedObjectContext) async {
-        await rollupUpdater.updateDisplayNamesForAllConversations(
-            in: context,
-            myEmail: currentUserEmail()
-        )
-    }
-
     /// Refreshes stored display names for selected conversations without touching rollup fields.
     /// - Returns: false when the conversation fetch failed.
     @MainActor
@@ -196,10 +187,14 @@ final class ConversationManager: Sendable {
         )
     }
 
-    /// Repairs active conversations that have a date but no preview text.
+    /// Repairs active conversations that have a date but no preview text: one
+    /// bounded batch from `offset` (`ConversationRollupUpdater.repairMissingConversationPreviews`).
     @MainActor
-    func repairMissingConversationPreviews(in context: NSManagedObjectContext) async -> ConversationPreviewRepairResult {
-        await rollupUpdater.repairMissingConversationPreviews(in: context)
+    func repairMissingConversationPreviews(
+        in context: NSManagedObjectContext,
+        startingAt offset: Int = 0
+    ) async -> ConversationPreviewRepairResult {
+        await rollupUpdater.repairMissingConversationPreviews(in: context, startingAt: offset)
     }
 
     /// Archives stranded conversation shells that have a date but no messages,
