@@ -48,8 +48,15 @@ enum ImageAttachmentLayout {
     /// current one: a window dragged from a 1x display onto a Retina one doubles it. Measured
     /// on neither: drawn from a bitmap decoded for the narrow 1x frame, the image would have been
     /// upscaled up to three times (architecture review 2026-11, caching-memory#1's review). On
-    /// iOS both are the frame and the scale it has, and a rotation's change of width is within the
-    /// size's 128-pixel rounding.
+    /// iOS both are the frame and the scale it has, and a rotation's change of width is nearly
+    /// within the size's 128-pixel rounding, not wholly: on a 375- or 393-point iPhone a portrait
+    /// frame of 244 or 255 points rounds to 768 pixels and the landscape one of 280 points needs
+    /// 840, so a rotated photo is drawn about 9% upscaled until its row mounts again.
+    ///
+    /// The Mac's largest scale is read when the bubble loads. A screen not connected then is not
+    /// in it: with the lid closed on a 1x monitor (clamshell mode) the built-in Retina display is
+    /// not in `NSScreen.screens`, so rows loaded then stay decoded for 1x after the lid opens,
+    /// until they mount again. Rare, and left as it is.
     static func previewDecodeSize(
         pixelWidth: CGFloat,
         pixelHeight: CGFloat,
