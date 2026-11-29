@@ -42,12 +42,113 @@ export interface BubbleResult {
   hasRichContent: boolean
 }
 
-// Detects genuine HTML tags while avoiding false positives like `5 < 10 > 3`.
-const HTML_TAG_PATTERN =
-  /<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>]*)?>|<\/[a-zA-Z][a-zA-Z0-9]*>|<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>\n]*)?$/
+// What ICU's `\s` matches, all of it in the Basic Multilingual Plane, as iOS's
+// `ChatBubbleTextProcessor.containsHTMLTags` writes it out (measured there over every code
+// point): tab through carriage return, space, U+0085, U+00A0, U+1680, U+2000 through U+200A,
+// U+2028, U+2029, U+202F, U+205F and U+3000. JavaScript's `\s` is another set: it leaves out
+// U+0085 and takes U+FEFF.
+function isRegexWhiteSpace(unit: number): boolean {
+  return (
+    (unit >= 0x09 && unit <= 0x0d) ||
+    unit === 0x20 ||
+    unit === 0x85 ||
+    unit === 0xa0 ||
+    unit === 0x1680 ||
+    (unit >= 0x2000 && unit <= 0x200a) ||
+    unit === 0x2028 ||
+    unit === 0x2029 ||
+    unit === 0x202f ||
+    unit === 0x205f ||
+    unit === 0x3000
+  )
+}
 
+// What ICU's `$` takes as a line terminator: line feed through carriage return, U+0085, U+2028
+// and U+2029.
+function isRegexLineTerminator(unit: number): boolean {
+  return (unit >= 0x0a && unit <= 0x0d) || unit === 0x85 || unit === 0x2028 || unit === 0x2029
+}
+
+function isAsciiLetter(unit: number): boolean {
+  return (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a)
+}
+
+function isAsciiLetterOrDigit(unit: number): boolean {
+  return isAsciiLetter(unit) || (unit >= 0x30 && unit <= 0x39)
+}
+
+/**
+ * Whether `text` holds what reads as an HTML tag, while `5 < 10 > 3` does not: a `<name>`, a
+ * `<name` and white space with a `>` anywhere after them, a `</name>`, or a `<name`, optionally
+ * white space and then no `>` or line feed, ending the text. A name is an ASCII letter, then
+ * ASCII letters and digits.
+ *
+ * A port of iOS's `ChatBubbleTextProcessor.containsHTMLTags`, rule for rule, which gives the
+ * answer of the ICU regex both platforms used:
+ * `<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>]*)?>|</[a-zA-Z][a-zA-Z0-9]*>|<[a-zA-Z][a-zA-Z0-9]*(?:\s[^>\n]*)?$`.
+ * Run as a JavaScript regex it read to the end of the text from every `<name` and white space
+ * with no `>` after it (quadratic: 69 ms at 24 KB on the bubble's render path), and it answered
+ * as ICU does not, because JavaScript's `\s` is another set and its `$` without the `m` flag
+ * matches at the end only, where ICU's also matches before one line terminator that ends the
+ * text. This reads the text a fixed number of times and answers as ICU does; the golden corpus's
+ * `htmlTagDetectionCases` hold both platforms to it.
+ */
 export function containsHtmlTags(text: string): boolean {
-  return HTML_TAG_PATTERN.test(text)
+  const count = text.length
+  // ICU's `$` also matches before a final `\r\n`; from before its `\n` the answers are the same,
+  // because `\r` is white space and stops nothing, so that case is not written out.
+  const endAnchors = [count]
+  if (count >= 1 && isRegexLineTerminator(text.charCodeAt(count - 1))) {
+    endAnchors.push(count - 1)
+  }
+  const lastGreaterThan = text.lastIndexOf('>')
+  // For each end anchor, the last `>` or line feed before it: a tag start's line reaches that
+  // anchor only from after it.
+  const anchors = endAnchors.map((anchor) => {
+    let lastStop = anchor - 1
+    while (lastStop >= 0) {
+      const unit = text.charCodeAt(lastStop)
+      if (unit === 0x3e || unit === 0x0a) break
+      lastStop -= 1
+    }
+    return { anchor, lastStop }
+  })
+
+  let index = 0
+  while (index < count) {
+    if (text.charCodeAt(index) !== 0x3c) {
+      index += 1
+      continue
+    }
+    const next = index + 1
+    if (next >= count) return false
+    const nextUnit = text.charCodeAt(next)
+    if (isAsciiLetter(nextUnit)) {
+      let nameEnd = next + 1
+      while (nameEnd < count && isAsciiLetterOrDigit(text.charCodeAt(nameEnd))) nameEnd += 1
+      if (endAnchors.includes(nameEnd)) return true
+      if (nameEnd < count) {
+        const following = text.charCodeAt(nameEnd)
+        if (following === 0x3e) return true
+        if (isRegexWhiteSpace(following)) {
+          if (lastGreaterThan > nameEnd) return true
+          for (const { anchor, lastStop } of anchors) {
+            if (anchor > nameEnd && lastStop <= nameEnd) return true
+          }
+        }
+      }
+      // Nothing from here to `nameEnd` is a `<`.
+      index = nameEnd
+    } else if (nextUnit === 0x2f && next + 1 < count && isAsciiLetter(text.charCodeAt(next + 1))) {
+      let nameEnd = next + 2
+      while (nameEnd < count && isAsciiLetterOrDigit(text.charCodeAt(nameEnd))) nameEnd += 1
+      if (nameEnd < count && text.charCodeAt(nameEnd) === 0x3e) return true
+      index = nameEnd
+    } else {
+      index = next
+    }
+  }
+  return false
 }
 
 /** Master entry point mirroring ChatBubbleTextProcessor.process. */
