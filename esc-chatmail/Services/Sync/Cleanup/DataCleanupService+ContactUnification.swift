@@ -60,7 +60,10 @@ extension DataCleanupService {
     /// `AppliedAccountAddresses`). The router hashes with a new send-as list
     /// from the run that fetched it, so without this an archived chat whose
     /// rows name an address that became the user's kept its old hash, and new
-    /// mail from that person opened a chat beside it.
+    /// mail from that person opened a chat beside it. They are recorded by
+    /// address, so a pass an anchored conversation kept from finishing records
+    /// all but the addresses that conversation names
+    /// (`AccountAddressChange.addressesApplied`).
     ///
     /// - Parameter knownAddresses: The account's addresses, when the caller
     ///   has them before the `Account` row is saved (the initial sync); nil
@@ -97,8 +100,9 @@ extension DataCleanupService {
             knownAddresses: known,
             legacyOfLastRead: contactLinkStore.legacySelfAddressesOfLastRead()
         )
+        let recordedAccountAddresses = known.isEmpty ? nil : appliedAccountAddresses.addresses(forKnown: known)
         let accountChange = known.isEmpty ? AccountAddressChange.none : AccountAddressChange(
-            applied: appliedAccountAddresses.addresses(forKnown: known),
+            applied: recordedAccountAddresses,
             current: known,
             contactSelfSets: [
                 selfAddresses,
@@ -131,7 +135,18 @@ extension DataCleanupService {
                 "Applied contact-linked addresses to conversations (\(changedAddresses.count) changed address(es))",
                 category: .coreData
             )
-        case .blockedByProtectedConversation:
+        case .blockedByProtectedConversation(let unfinishedAddresses):
+            // The account's addresses are recorded by address, so the rest of
+            // them can be: left unrecorded, the first pass of an account (every
+            // one of its addresses in scope) ran again at every sync for as
+            // long as a draft anchored a conversation it could not finish.
+            if accountChange.needsPass {
+                appliedAccountAddresses.markApplied(AccountAddressChange.addressesApplied(
+                    recorded: recordedAccountAddresses,
+                    current: known,
+                    unfinished: unfinishedAddresses
+                ))
+            }
             Log.debug(
                 "Contact-linked addresses applied except to a protected conversation; will retry next cleanup",
                 category: .coreData
@@ -318,22 +333,52 @@ extension DataCleanupService {
         ///     With the account's they make the note-to-self key.
         init(applied: Set<String>?, current: Set<String>, contactSelfSets: [Set<String>]) {
             let contactSets = contactSelfSets.isEmpty ? [[]] : contactSelfSets
-            let keysNow = contactSets.compactMap { Self.noteToSelfKey(known: current, contactAddresses: $0) }
             guard let applied else {
-                changedAddresses = current.union(keysNow)
+                changedAddresses = current.union(
+                    contactSets.compactMap { Self.noteToSelfKey(known: current, contactAddresses: $0) }
+                )
                 return
             }
             var changed = applied.symmetricDifference(current)
-            if !changed.isEmpty {
-                // A note-to-self chat is keyed on the first of the user's
-                // addresses in sorted order (`makeParticipantSetIdentity`), and
-                // its one row is that address, which need not be one that
-                // changed: a send-as address added that sorts first moves the
-                // key, and the chat holding the old key names only the old one.
-                changed.formUnion(keysNow)
-                changed.formUnion(contactSets.compactMap { Self.noteToSelfKey(known: applied, contactAddresses: $0) })
+            // A note-to-self chat is keyed on the first of the user's addresses
+            // in sorted order (`makeParticipantSetIdentity`), and its one row is
+            // that address, which need not be one that changed: a send-as
+            // address added that sorts first moves the key, and the chat holding
+            // the old key names only the old one. Both keys are in scope only
+            // where the key moved: where it stayed, the note-to-self chat keeps
+            // its hash, and a conversation that becomes one (its rows name only
+            // an address that became the user's) is in scope through that
+            // address, with the chat it merges into read beside it
+            // (`fetchActiveConversationsOnCorrectedHashes`).
+            for contactAddresses in contactSets {
+                let keyBefore = Self.noteToSelfKey(known: applied, contactAddresses: contactAddresses)
+                let keyNow = Self.noteToSelfKey(known: current, contactAddresses: contactAddresses)
+                guard keyBefore != keyNow else { continue }
+                if let keyBefore { changed.insert(keyBefore) }
+                if let keyNow { changed.insert(keyNow) }
             }
             changedAddresses = changed
+        }
+
+        /// What a pass that could not finish the anchored conversations whose
+        /// rows name `unfinished` may record as applied: the current
+        /// addresses, except that each address one of them names keeps what
+        /// was recorded for it. The next pass then takes up the changed
+        /// addresses those conversations name and no others, until their
+        /// anchors are released and the pass completes.
+        ///
+        /// - Parameters:
+        ///   - recorded: What was recorded for this account before the pass,
+        ///     or nil when nothing was.
+        ///   - current: The account's address and send-as addresses now.
+        ///   - unfinished: The addresses the unfinished conversations' rows
+        ///     name (`ParticipantHashRepairOutcome.blockedByProtectedConversation`).
+        static func addressesApplied(
+            recorded: Set<String>?,
+            current: Set<String>,
+            unfinished: Set<String>
+        ) -> Set<String> {
+            current.subtracting(unfinished).union((recorded ?? []).intersection(unfinished))
         }
 
         private static func noteToSelfKey(known: Set<String>, contactAddresses: Set<String>) -> String? {

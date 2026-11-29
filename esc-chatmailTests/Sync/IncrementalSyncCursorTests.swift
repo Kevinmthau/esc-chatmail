@@ -1073,6 +1073,88 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertTrue(storedAliases.contains(alias))
     }
 
+    /// A run inside the send-as list's 24-hour interval fetches no list, so its commit
+    /// records no refresh. Re-stamped by every run that saves, the interval would never
+    /// end while the app syncs every minute, and the list would never be fetched again.
+    ///
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
+    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the run
+    /// re-stamps a refresh it did not make).
+    @MainActor
+    func testRunInsideTheSendAsInterval_recordsNoRefresh() async throws {
+        addTeardownBlock {
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        let lastRefresh = Date().addingTimeInterval(-60 * 60).timeIntervalSince1970
+        defaults.set(lastRefresh, forKey: refreshKey)
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 0, "Positive control: inside the interval no list is fetched")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "Positive control: the run saved and committed")
+        XCTAssertEqual(
+            defaults.double(forKey: refreshKey), lastRefresh,
+            "A run that fetched no list must not move the refresh's time"
+        )
+    }
+
+    /// A run whose `listSendAs` throws keeps the stored list, which it did not refresh,
+    /// and records no refresh: the next run asks Gmail again.
+    ///
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
+    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the failed
+    /// fetch is recorded as a refresh and the list waits 24 hours).
+    @MainActor
+    func testRunWhoseSendAsFetchFails_recordsNoRefresh() async throws {
+        addTeardownBlock {
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.listSendAsError = APIError.timeout
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        XCTAssertNil(defaults.object(forKey: refreshKey), "Precondition: the refresh is due")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 1, "Positive control: the run asked for the list")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "Positive control: the run saved and committed")
+        XCTAssertNil(defaults.object(forKey: refreshKey), "A failed fetch is no refresh")
+        XCTAssertTrue(SendAsAliasRefreshPolicy(userDefaults: defaults).shouldRefresh(accountEmail: Self.myEmail))
+    }
+
+    /// A slice whose one record deletes a message the store never had: the run saves and
+    /// advances, and its final save is its only save.
+    private func makeDeletionOnlySlice() -> HistoryResponse {
+        HistoryResponse(
+            history: [
+                HistoryRecord(
+                    id: "5000",
+                    messages: nil,
+                    messagesAdded: nil,
+                    messagesDeleted: [
+                        HistoryMessageDeleted(message: MessageListItem(id: "m-unknown", threadId: "t-unknown"))
+                    ],
+                    labelsAdded: nil,
+                    labelsRemoved: nil
+                )
+            ],
+            nextPageToken: nil,
+            historyId: "2000"
+        )
+    }
+
     /// The failure-side mirror of testFailingRunCommitsDeferredLedgerRowsWithFrozenCursor:
     /// when the final save fails, the staged deferred rows die with the
     /// context (nothing reaches the store), including its checkpointed strike.

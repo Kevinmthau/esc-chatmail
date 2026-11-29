@@ -90,9 +90,6 @@ final class AccountPersisterTests: XCTestCase {
         XCTAssertEqual(savedHistoryId, "history-old")
     }
 
-    // Revert-check: `AccountPersister.setAccountHistoryId` throwing
-    // `AccountPersisterError.accountMissing`. With the earlier body, which logged
-    // "No account found" and returned, nothing is thrown and this test fails.
     /// The run records a send-as refresh only for a list it staged, so the stager says
     /// whether it staged one: not where the account's row is not there.
     ///
@@ -136,6 +133,9 @@ final class AccountPersisterTests: XCTestCase {
         XCTAssertEqual(storedAliases, [], "The list commits with the run's save, never with the stager")
     }
 
+    // Revert-check: `AccountPersister.setAccountHistoryId` throwing
+    // `AccountPersisterError.accountMissing`. With the earlier body, which logged
+    // "No account found" and returned, nothing is thrown and this test fails.
     func testSetAccountHistoryId_withNoAccountRow_throwsAccountMissingAndStagesNothing() async throws {
         let context = stack.newBackgroundContext()
 

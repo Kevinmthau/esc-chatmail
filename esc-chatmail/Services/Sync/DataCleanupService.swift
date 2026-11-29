@@ -125,7 +125,12 @@ struct DataCleanupService: Sendable {
         /// or any anchor in maintenance) it kept a wrong hash. The rest of the
         /// scope was repaired and saved; the pass is due again once the anchor
         /// is released.
-        case blockedByProtectedConversation
+        ///
+        /// `unfinishedAddresses` are the normalized addresses the rows of those
+        /// anchored conversations name, so that a caller recording what it
+        /// applied by address (`AppliedAccountAddresses`) can record the rest
+        /// and take up only these again.
+        case blockedByProtectedConversation(unfinishedAddresses: Set<String>)
         /// Nothing was committed: the account's aliases are not known yet, or
         /// a fetch or the save failed.
         case incomplete

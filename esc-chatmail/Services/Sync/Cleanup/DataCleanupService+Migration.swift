@@ -138,6 +138,10 @@ extension DataCleanupService {
             var byCorrectHash: [String: [Conversation]] = [:]
             var isBlockedByProtectedConversation = false
             var correctHashesOfProtectedActiveConversations = Set<String>()
+            // What the rows of the anchored conversations the pass could not
+            // finish name, by the hash they hold for an active one, and in all.
+            var protectedActiveAddressesByCorrectHash: [String: Set<String>] = [:]
+            var unfinishedAddresses = Set<String>()
             var conversationsWithFoldedRows: [Conversation] = []
 
             for conv in conversations {
@@ -194,12 +198,18 @@ extension DataCleanupService {
                         // fold, a type to set, or a hash it could not give.
                         if rowIdentity.needsRepair(of: conv) {
                             isBlockedByProtectedConversation = true
+                            unfinishedAddresses.formUnion(rowIdentity.rowAddresses)
                         }
                         // Nor for two anchors that share a hash: neither can
                         // be merged into the other while both are anchored.
-                        if conv.archivedAt == nil,
-                           !correctHashesOfProtectedActiveConversations.insert(correctHash).inserted {
-                            isBlockedByProtectedConversation = true
+                        if conv.archivedAt == nil {
+                            if !correctHashesOfProtectedActiveConversations.insert(correctHash).inserted {
+                                isBlockedByProtectedConversation = true
+                                unfinishedAddresses.formUnion(rowIdentity.rowAddresses)
+                                unfinishedAddresses.formUnion(protectedActiveAddressesByCorrectHash[correctHash] ?? [])
+                            }
+                            protectedActiveAddressesByCorrectHash[correctHash, default: []]
+                                .formUnion(rowIdentity.rowAddresses)
                         }
                     }
                     continue
@@ -245,8 +255,9 @@ extension DataCleanupService {
             // A protected conversation is excluded from merging, so an active
             // conversation that now shares its hash stays beside it until the
             // protection ends.
-            if correctHashesOfProtectedActiveConversations.contains(where: { byCorrectHash[$0] != nil }) {
+            for hash in correctHashesOfProtectedActiveConversations where byCorrectHash[hash] != nil {
                 isBlockedByProtectedConversation = true
+                unfinishedAddresses.formUnion(protectedActiveAddressesByCorrectHash[hash] ?? [])
             }
 
             // Merge groups with multiple conversations
@@ -302,7 +313,9 @@ extension DataCleanupService {
                 let duration = CFAbsoluteTimeGetCurrent() - startTime
                 Log.info("Fixed and merged \(mergedCount) conversations with incorrect participantHashes in \(String(format: "%.3f", duration))s", category: .coreData)
             }
-            return isBlockedByProtectedConversation ? .blockedByProtectedConversation : .completed
+            return isBlockedByProtectedConversation
+                ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
+                : .completed
         }
     }
 
@@ -310,6 +323,8 @@ extension DataCleanupService {
     /// rows that identity leaves out.
     private struct ParticipantRowIdentity {
         let identity: ParticipantSetIdentity
+        /// Every address a row names, normalized, the user's own included.
+        let rowAddresses: Set<String>
         /// Hide-My-Email relay rows, which are no participant.
         let relayRows: [ConversationParticipant]
         /// Rows for a further address of a person another row already stands
@@ -373,6 +388,7 @@ extension DataCleanupService {
 
         return ParticipantRowIdentity(
             identity: identity,
+            rowAddresses: Set(addressedRows.map(\.email)),
             relayRows: relayRows,
             linkedExtraRows: linkedExtraRows
         )
