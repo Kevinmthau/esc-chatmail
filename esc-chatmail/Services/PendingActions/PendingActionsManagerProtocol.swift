@@ -6,13 +6,6 @@ import CoreData
 /// This protocol defines the public interface for managing pending actions
 /// that need to be synced to Gmail when network is available.
 protocol PendingActionsManagerProtocol: Actor {
-    /// Queues an action for a single message.
-    /// - Parameters:
-    ///   - type: The type of action to perform
-    ///   - messageId: The Gmail message ID
-    ///   - payload: Optional additional data for the action
-    func queueAction(type: PendingAction.ActionType, messageId: String, payload: [String: Any]?) async
-
     /// Tells the manager of an action whose row the caller staged in its own
     /// context (`PendingActionEnqueue.stageMessageAction`) and committed in
     /// the save of the local change it describes, while the caller owns the
@@ -24,30 +17,36 @@ protocol PendingActionsManagerProtocol: Actor {
     ///
     /// A required witness, with no protocol-extension default (neither has its
     /// conversation counterpart below): until 2026-11-27 a default forwarded a
-    /// missing or mistyped `within:` witness to the acquiring overload above,
-    /// which calls `acquireRun`. `MessageActions` calls this while it holds a
-    /// conversation's turn, so the fallback was a silent one that compiled:
-    /// with a sync in flight, `acquireRun` parks behind it while sync waits on
-    /// the turn, a hang; with none, it takes the exclusive run and skips the
-    /// caller's `isActiveRun` guard. The test conformers implemented only the
-    /// acquiring overloads, so no test ran the real witnesses (architecture
-    /// review 2026-11, invariant-enforcement#2). A conformer that forgets it
-    /// now fails to compile.
+    /// missing or mistyped `within:` witness to an acquiring overload,
+    /// `queueAction(type:messageId:payload:)`, which called `acquireRun`.
+    /// `MessageActions` calls this while it holds a conversation's turn, so the
+    /// fallback was a silent one that compiled: with a sync in flight,
+    /// `acquireRun` parks behind it while sync waits on the turn, a hang; with
+    /// none, it takes the exclusive run and skips the caller's `isActiveRun`
+    /// guard. The test conformers implemented only the acquiring overloads, so
+    /// no test ran the real witnesses (architecture review 2026-11,
+    /// invariant-enforcement#2). A conformer that forgets it now fails to
+    /// compile.
+    ///
+    /// The two `within:` members are the protocol's only enqueue. The
+    /// acquiring overloads, and `cancelPendingAction(forMessageId:type:)`,
+    /// were removed on 2026-11-29: nothing in the app called them, and each
+    /// wrote on the view context under the exclusive run (architecture review
+    /// 2026-11, concurrency-model#3). `PendingActionsManagerProtocolSourceTests`
+    /// pins that every `queue` requirement takes a staged receipt and a
+    /// `within:` run, and that the manager stages no row and touches no view
+    /// context. Tests queue an action through
+    /// `PendingActionsManager.queueStagedAction` (`TestSupport`), which does
+    /// what `MessageActions` does.
     func queueAction(
         _ action: PendingActionEnqueue.StagedMessageAction,
         within syncRun: SyncRun
     ) async
 
-    /// Queues an action for an entire conversation (multiple messages).
-    /// - Parameters:
-    ///   - type: The type of action to perform
-    ///   - sourceConversationId: Local conversation metadata for tracing/debugging only.
-    ///     Execution for batch actions is driven by `messageIds`.
-    ///   - messageIds: The Gmail message IDs in the conversation
-    func queueConversationAction(type: PendingAction.ActionType, sourceConversationId: UUID, messageIds: [String]) async
-
     /// Conversation-action counterpart to `queueAction(_:within:)`, for a row
-    /// staged with `PendingActionEnqueue.stageConversationAction`.
+    /// staged with `PendingActionEnqueue.stageConversationAction`. Its
+    /// `sourceConversationId` is local metadata for tracing; execution is
+    /// driven by `messageIds`.
     func queueConversationAction(
         _ action: PendingActionEnqueue.StagedConversationAction,
         within syncRun: SyncRun
@@ -66,13 +65,6 @@ protocol PendingActionsManagerProtocol: Actor {
     ///   - type: The action type to check for
     /// - Returns: true if a matching pending action exists
     func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool
-
-    /// Cancels a pending action for a specific message and type.
-    /// Only cancels actions with "pending" status (not already processing).
-    /// - Parameters:
-    ///   - messageId: The Gmail message ID
-    ///   - type: The action type to cancel
-    func cancelPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async
 
     /// Stops network monitoring and cleans up resources.
     func stopMonitoring()

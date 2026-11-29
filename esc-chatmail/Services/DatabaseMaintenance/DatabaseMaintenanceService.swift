@@ -34,11 +34,15 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// the handler made the store's first load itself (migration and recovery
     /// ladder included) ahead of the fresh-install cleanup, and went on
     /// against a coordinator with no store when that load was kept as failed.
-    /// The default is the single-attempt `preparePersistenceIfNeeded()`, as
-    /// background sync's: never the foreground's retry loop, which does not
-    /// end in a background task, and never the auth restore, which takes the
-    /// account boundary that the maintenance run waits on.
-    let persistenceReadiness: @Sendable () async -> Bool
+    /// The default is the background entry,
+    /// `AppStartupBootstrap.preparePersistenceForBackgroundTask()`, as
+    /// background sync's: a store that would migrate, or already failed with
+    /// this build, is left closed for the next foreground launch and the run
+    /// reports success (`BackgroundTaskHandlerOutcome.storeMigrationDeferred`);
+    /// otherwise its single attempt. Never the foreground's retry loop, which
+    /// does not end in a background task, and never the auth restore, which
+    /// takes the account boundary that the maintenance run waits on.
+    let persistenceReadiness: @Sendable () async -> BackgroundLaunchReadiness
     /// The exclusive maintenance run both tasks take. `.shared` in the app.
     let storeMaintenanceCoordinator: StoreMaintenanceCoordinator
     /// The boundary the cleanup's body sweep removes files through. Asked
@@ -46,10 +50,12 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// `Messages` directory, and this service is built in `App.init`, a Mac
     /// unit-test host's included, whose container is the real one.
     let htmlContentHandler: @Sendable () -> HTMLContentHandler
-    /// The cleanup's last step, the sweep of `Attachments` and `Previews`.
-    let sweepOrphanedAttachmentFiles: @Sendable () async -> Void
-    /// Builds the cleanup's store-wide passes over this service's stack.
-    let makeDataCleanupService: @Sendable (CoreDataStack) -> DataCleanupService
+    /// The cleanup's last step, the sweep of `Attachments` and `Previews`, and how it ended:
+    /// `orphanFileSweeps` is recorded only when it and the body sweep both completed.
+    let sweepOrphanedAttachmentFiles: @Sendable () async -> OrphanedAttachmentSweepOutcome
+    /// Builds the cleanup's store-wide passes over this service's stack, recording into this
+    /// service's record, so the two paths write one record (`StoreHygieneRecord`).
+    let makeDataCleanupService: @Sendable (CoreDataStack, StoreHygieneRecord) -> DataCleanupService
     /// Where the daily path records each job's success (`StoreHygieneRecord`), beside what
     /// the 6-hour store maintenance records, and whose ages are logged at each launch.
     let storeHygieneRecord: StoreHygieneRecord
@@ -74,19 +80,19 @@ final class DatabaseMaintenanceService: ObservableObject {
     init(
         taskRegistry: (any BackgroundTaskRegistering)? = nil,
         coreDataStack: CoreDataStack = .shared,
-        persistenceReadiness: @escaping @Sendable () async -> Bool = {
+        persistenceReadiness: @escaping @Sendable () async -> BackgroundLaunchReadiness = {
             // A task the system delivers to a unit-test host must not run
             // the launch bootstrap there.
-            guard !RuntimeEnvironment.isRunningUnitTests else { return false }
-            return await AppStartupBootstrap.shared.preparePersistenceIfNeeded()
+            guard !RuntimeEnvironment.isRunningUnitTests else { return .notReady }
+            return await AppStartupBootstrap.shared.preparePersistenceForBackgroundTask()
         },
         storeMaintenanceCoordinator: StoreMaintenanceCoordinator = .shared,
         htmlContentHandler: @escaping @Sendable () -> HTMLContentHandler = { .shared },
-        sweepOrphanedAttachmentFiles: @escaping @Sendable () async -> Void = {
+        sweepOrphanedAttachmentFiles: @escaping @Sendable () async -> OrphanedAttachmentSweepOutcome = {
             await AttachmentDownloader.shared.cleanupOrphanedFiles()
         },
-        makeDataCleanupService: @escaping @Sendable (CoreDataStack) -> DataCleanupService = { coreDataStack in
-            DataCleanupService(coreDataStack: coreDataStack)
+        makeDataCleanupService: @escaping @Sendable (CoreDataStack, StoreHygieneRecord) -> DataCleanupService = { coreDataStack, record in
+            DataCleanupService(coreDataStack: coreDataStack, storeHygieneRecord: record)
         },
         storeHygieneRecord: StoreHygieneRecord = .shared
     ) {
@@ -115,8 +121,8 @@ final class DatabaseMaintenanceService: ObservableObject {
                 requiresPower: false
             ),
             handler: { [weak self] in
-                guard let self, await self.persistenceReadiness() else { return false }
-                return await self.performAnalyze()
+                guard let self else { return .failed }
+                return await self.runOnceReady { await self.performAnalyze() }
             }
         )
 
@@ -128,10 +134,24 @@ final class DatabaseMaintenanceService: ObservableObject {
                 requiresPower: false
             ),
             handler: { [weak self] in
-                guard let self, await self.persistenceReadiness() else { return false }
-                return await self.performCleanup()
+                guard let self else { return .failed }
+                return await self.runOnceReady { await self.performCleanup() }
             }
         )
+    }
+
+    /// Runs a maintenance job once the launch's persistence is ready, and says how it ended:
+    /// a store left closed for the foreground (`BackgroundLaunchReadiness
+    /// .storeMigrationDeferred`) runs nothing and is not a failure.
+    func runOnceReady(_ job: () async -> Bool) async -> BackgroundTaskHandlerOutcome {
+        switch await persistenceReadiness() {
+        case .ready:
+            return BackgroundTaskHandlerOutcome(succeeded: await job())
+        case .storeMigrationDeferred(let reason):
+            return .storeMigrationDeferred(reason)
+        case .notReady:
+            return .failed
+        }
     }
 
     /// Submits the two maintenance requests, skipping any still pending with
@@ -144,9 +164,16 @@ final class DatabaseMaintenanceService: ObservableObject {
     /// registry instead resumes each job's persisted due date
     /// (`BackgroundActivitySchedulePolicy`).
     func scheduleMaintenanceTasks() async {
-        // Once a launch: how long ago each hygiene job last succeeded, by each path, so a
-        // device whose daily tasks never run shows in its log as well as in diagnostics.
-        Log.info(storeHygieneRecord.launchSummary(), category: .coreData)
+        // Once a launch: how long ago each hygiene job last succeeded, by each path. At
+        // warning when a job is overdue (`StoreHygieneRecord.overdueAge`), which a Release
+        // build keeps, so a TestFlight log shows a device whose hygiene never runs; at info,
+        // which a Release build drops, otherwise.
+        let summary = storeHygieneRecord.launchSummary()
+        if summary.overdueJobs.isEmpty {
+            Log.info(summary.text, category: .coreData)
+        } else {
+            Log.warning(summary.text, category: .coreData)
+        }
         await taskRegistry.scheduleIfNotPending([
             Self.analyzeTaskIdentifier,
             Self.cleanupTaskIdentifier
