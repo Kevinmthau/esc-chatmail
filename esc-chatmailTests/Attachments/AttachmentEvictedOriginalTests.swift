@@ -56,6 +56,23 @@ final class AttachmentEvictedOriginalTests: XCTestCase {
         }
     }
 
+    /// Only a row whose original is gone and whose preview is on disk is restored as an evicted
+    /// original. One whose original is back on disk with the marker still set is not, so a
+    /// download of it is an ordinary one.
+    ///
+    /// Revert-check: the original's `fileExists` read in
+    /// `Attachment.isEvictedOriginalBesideItsPreview` (the row with its original on disk reads
+    /// as one to restore).
+    func testIsEvictedOriginalBesideItsPreview_needsTheOriginalGone() throws {
+        try context.performAndWait {
+            let restorable = try makeAttachment(original: false, preview: true, evicted: true)
+            let originalBack = try makeAttachment(original: true, preview: true, evicted: true)
+
+            XCTAssertTrue(restorable.isEvictedOriginalBesideItsPreview)
+            XCTAssertFalse(originalBack.isEvictedOriginalBesideItsPreview)
+        }
+    }
+
     /// An original missing without the marker is drawn as before: downloaded again.
     ///
     /// Revert-check: `needsRedownloadToDraw` answering false for every downloaded row.

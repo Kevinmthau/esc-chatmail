@@ -69,6 +69,77 @@ final class ContentEvictionPolicyTests: XCTestCase {
     ///
     /// Revert-check: `>=` in `ContentEvictionGraceAnchor.graceHasEnded` read as `>` fails the
     /// boundary.
+    /// The pass's clock reading from an estimate: the earlier of the device's time and Gmail's
+    /// is the one the cutoff and the grace are measured against, the later the one the anchor
+    /// is written with, whichever clock is ahead; nil while no Gmail time is recorded.
+    ///
+    /// Revert-check, one at a time: in `ContentEvictionPass.gmailTime`, `min` written `max`
+    /// (or the two fields swapped), and `stampDate` replaced by the device's time.
+    ///
+    /// HONEST SCOPE: `gmailTimeIfKnown`, the app's closure over `ServerClockEstimate.shared` and
+    /// `Date()`, is not run here: the shared estimate is the process's, fed by every response.
+    func testGmailTime_isTheEarlierClockForTheCutoff_andTheLaterForTheAnchor() {
+        let server = Date(timeIntervalSince1970: 1_800_000_000)
+        for device in [server.addingTimeInterval(25 * 86_400), server.addingTimeInterval(-10 * 86_400)] {
+            let estimate = ServerClockEstimate(deviceNow: { device }, elapsed: { .zero })
+            XCTAssertNil(ContentEvictionPass.gmailTime(estimate: estimate, deviceNow: device))
+            estimate.record(serverDate: server)
+
+            let time = ContentEvictionPass.gmailTime(estimate: estimate, deviceNow: device)
+
+            XCTAssertEqual(time?.conservative, min(device, server))
+            XCTAssertEqual(time?.latest, max(device, server))
+        }
+    }
+
+    /// `mayBeLikelyCalendarInvite`, which the pass asks in place of `isLikelyCalendarInvite`,
+    /// answers true for each way a message is a likely invite, and for an invite's subject and
+    /// structure with no date the pattern would find; a message with none of the signals is not.
+    ///
+    /// Revert-check, one at a time: the calendar-attachment term, the Google Calendar marker
+    /// term and the subject-and-structure term of `Message.mayBeLikelyCalendarInvite`.
+    func testMayBeLikelyCalendarInvite_isTrueWhereverIsLikelyCalendarInviteIs() throws {
+        let stack = TestCoreDataStack()
+        let context = stack.newBackgroundContext()
+        try context.performAndWait {
+            func message(subject: String, body: String, calendarFile: Bool = false) -> Message {
+                let message = MessageBuilder()
+                    .withId("maybe-invite-\(UUID().uuidString)")
+                    .withSubject(subject)
+                    .withSnippet("")
+                    .withBody(body)
+                    .build(in: context)
+                if calendarFile {
+                    _ = AttachmentBuilder()
+                        .withId("ics-\(UUID().uuidString)")
+                        .withFilename("invite.ics")
+                        .withMimeType("text/calendar")
+                        .forMessage(message)
+                        .build(in: context)
+                }
+                return message
+            }
+            let marker = message(subject: "Board sync", body: "Invitation from Google Calendar\nBoard sync")
+            let calendarFile = message(subject: "Invitation: Board sync", body: "See you", calendarFile: true)
+            let subjectStructureAndDate = message(
+                subject: "Invitation: Board sync",
+                body: "Board sync\nWhen\nMonday May 5, 2026 9:00am - 9:30am\nWhere\nRoom 4"
+            )
+            let subjectAndStructureOnly = message(subject: "Invitation: Board sync", body: "Board sync\nWhen\nsoon\nWhere\nRoom 4")
+            let plain = message(subject: "Lunch?", body: "Are you free on Monday?")
+            try context.save()
+
+            for (name, invite) in [("marker", marker), ("calendar file", calendarFile), ("subject, structure, date", subjectStructureAndDate)] {
+                XCTAssertTrue(invite.isLikelyCalendarInvite, "\(name): the fixture is no invite")
+                XCTAssertTrue(invite.mayBeLikelyCalendarInvite, name)
+            }
+            XCTAssertFalse(subjectAndStructureOnly.isLikelyCalendarInvite)
+            XCTAssertTrue(subjectAndStructureOnly.mayBeLikelyCalendarInvite)
+            XCTAssertFalse(plain.isLikelyCalendarInvite)
+            XCTAssertFalse(plain.mayBeLikelyCalendarInvite)
+        }
+    }
+
     func testGraceHasEnded_onBothSidesOfTheInterval() {
         let anchor = Date(timeIntervalSince1970: 1_800_000_000)
         let end = anchor.addingTimeInterval(ContentEvictionPolicy.graceInterval)

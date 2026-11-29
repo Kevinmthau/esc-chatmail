@@ -199,6 +199,49 @@ final class ContentEvictionPassTests: XCTestCase {
         XCTAssertTrue(exists(fixture.originalURL))
     }
 
+    /// The cutoff is measured back from the earlier of the two clocks. With the device's clock
+    /// 25 days ahead of Gmail's, mail 80 days old by Gmail's time keeps its files; measured from
+    /// the later clock it was 105 days old and went. Mail 200 days old goes either way.
+    ///
+    /// Revert-check: `let now = time.conservative` in `ContentEvictionPass.runReporting`
+    /// (written `time.latest`, the 80-day-old message's files go).
+    func testRun_deviceClockAhead_measuresTheCutoffFromGmailsTime() async throws {
+        let recent = try makeMessage(daysOld: 80)
+        let old = try makeMessage(daysOld: 200)
+        let gmailNow = now
+        let deviceAhead = now.addingTimeInterval(25 * 86_400)
+
+        let outcome = await makePass(gmailTime: {
+            ContentEvictionPass.GmailTime(conservative: gmailNow, latest: deviceAhead)
+        }).runReporting(in: context)
+
+        XCTAssertTrue(exists(recent.bodyURL))
+        XCTAssertTrue(exists(recent.originalURL))
+        XCTAssertFalse(exists(old.bodyURL))
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
+    }
+
+    /// The grace's end is measured against the earlier of the two clocks too. Ten days before
+    /// it ends by Gmail's time, with the device's clock 25 days ahead, nothing is removed.
+    ///
+    /// Revert-check: `let now = time.conservative` in `ContentEvictionPass.runReporting`
+    /// (written `time.latest`, the grace reads as ended and both files go).
+    func testRun_deviceClockAhead_measuresTheGracesEndFromGmailsTime() async throws {
+        defaults.set(now.addingTimeInterval(-80 * 86_400).timeIntervalSince1970, forKey: ContentEvictionGraceAnchor.key)
+        let fixture = try makeMessage(daysOld: 200)
+        let gmailNow = now
+        let deviceAhead = now.addingTimeInterval(25 * 86_400)
+
+        let outcome = await makePass(gmailTime: {
+            ContentEvictionPass.GmailTime(conservative: gmailNow, latest: deviceAhead)
+        }).runReporting(in: context)
+
+        XCTAssertEqual(outcome.result, .done)
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report())
+        XCTAssertTrue(exists(fixture.bodyURL))
+        XCTAssertTrue(exists(fixture.originalURL))
+    }
+
     /// With Gmail's time not known in this process (a device clock set ahead past the estimate's
     /// plausible skew records none) nothing is removed and no anchor is written.
     ///
@@ -728,6 +771,59 @@ final class ContentEvictionPassTests: XCTestCase {
     }
 
     // MARK: - Pacing
+
+    /// The body pass stops asking whether a chunk's bubbles read their bodies once its time is
+    /// spent, and the chunk ends before the first row it did not ask about: with no time at
+    /// all, a chunk of ten takes one row a run, and the cursor leaves the others to the next.
+    ///
+    /// Revert-check: the deadline `break` in `ContentEvictionPass.messagesWhoseBubbleReadsTheBody`
+    /// (the first run takes all three bodies).
+    func testRun_budgetSpentWhileAskingAboutBubbles_endsTheChunkThere() async throws {
+        let first = try makeMessage(daysOld: 300, attachment: false)
+        let second = try makeMessage(daysOld: 250, attachment: false)
+        let third = try makeMessage(daysOld: 200, attachment: false)
+        let pass = makePass(passDurationBudget: .zero, chunkSize: 10)
+
+        let firstRun = await pass.runReporting(in: context)
+
+        XCTAssertEqual(firstRun.result, .moreToDo)
+        XCTAssertEqual(firstRun.report.evictedBodies, 1)
+        XCTAssertFalse(exists(first.bodyURL))
+        XCTAssertTrue(exists(second.bodyURL))
+        XCTAssertTrue(exists(third.bodyURL))
+
+        _ = await pass.runReporting(in: context)
+        _ = await pass.runReporting(in: context)
+        XCTAssertFalse(exists(second.bodyURL))
+        XCTAssertFalse(exists(third.bodyURL))
+    }
+
+    /// A body whose text is 50,000 characters of month words with no time, which the invite
+    /// date pattern takes 55 s to search (iOS 27.0 simulator), is decided on in well under a
+    /// second: the pass asks `mayBeLikelyCalendarInvite`, which has no such pattern.
+    ///
+    /// Revert-check: `mayBeLikelyCalendarInvite` replaced by `isLikelyCalendarInvite` in
+    /// `ContentEvictionPolicy.bubbleReadsTheBody` (the run takes about a minute).
+    ///
+    /// HONEST SCOPE: the bound is a time, at about fifty times the cost measured with the
+    /// superset; a much slower machine could fail it without a regression.
+    func testRun_bodyTextFullOfMonthWords_isDecidedOnWithoutTheDatePattern() async throws {
+        let fixture = try makeMessage(
+            daysOld: 200,
+            attachment: false,
+            bodyText: String(repeating: "may ", count: 12_500)
+        )
+        let clock = ContinuousClock()
+
+        var outcome: (result: StoreHygieneStep.Result, report: ContentEvictionPass.Report)?
+        let elapsed = await clock.measure {
+            outcome = await makePass().runReporting(in: context)
+        }
+
+        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertEqual(outcome?.report.evictedBodies, 1)
+        XCTAssertFalse(exists(fixture.bodyURL))
+    }
 
     /// A run whose time is spent leaves the rest for the next run, which finishes it.
     ///

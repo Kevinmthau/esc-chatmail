@@ -5,8 +5,8 @@ import Foundation
 /// memory of what a fetch returned (`ContentEvictionPass`; scalability review step 12, Kevin's
 /// rule: mail not opened for 90 days).
 ///
-/// The pass removes two kinds of file, and only where the chat draws the message exactly as it
-/// did with the file:
+/// The pass removes two kinds of file, and only where the chat routes and draws the message at
+/// mount exactly as it did with the file:
 /// - the original of a received image whose preview was made from it at a smaller size, or of a
 ///   received PDF, whose preview is its first page. The views draw those from the preview, which
 ///   stays; an image of 1,600 px or less is its own preview (a clone of the original's file, or
@@ -19,6 +19,12 @@ import Foundation
 ///   row with no stored preview goes through the bubble's compatibility path, whose recovery
 ///   gate opens only where `bodyText` is blank too, so it would show its plain text and fetch
 ///   nothing; a row whose verdict is unknown would publish "not rich" with no body to classify.
+///   A text bubble is drawn from its stored preview, and its HTML analysis is the same without
+///   the body wherever `bubbleReadsTheBody` says no. A card is not: a rich or a received
+///   forwarded card still reads the body when it is shown, fetching it from Gmail again
+///   (`EmailPreviewPipeline`, through the content loader's recovery), and offline it falls back
+///   to a card built from `bodyText`. That is accepted (the design's third decision): the row
+///   is a card at mount as before, and a card shown is opened, which stamps it as viewed.
 ///
 /// `lastViewedAt` is named here and in the pass's re-check, inside fetch predicates only:
 /// its writer's batch update reaches no context (`MessageLastViewedStampWrite`), so a
@@ -123,12 +129,15 @@ enum ContentEvictionPolicy {
     /// less is drawn compact, not standard, once the analysis is empty), and through the
     /// calendar-invite card (`supportsCalendarInvitePreviewCard`, which needs
     /// `isLikelyCalendarInvite`: with the body gone the card is not drawn and its `.ics` shows
-    /// as an attachment). A message with neither draws the same without its body, so only its
-    /// body may go. Asked of the fetched candidates in memory: neither has a store predicate,
-    /// `isLikelyCalendarInvite` being read from the text.
+    /// as an attachment). A message with neither draws its stored preview the same without its
+    /// body. Asked of the fetched candidates in memory: neither has a store predicate, the
+    /// invite signals being read from the text. The invite term is
+    /// `mayBeLikelyCalendarInvite`, a superset of `isLikelyCalendarInvite` with no date pattern,
+    /// which is quadratic in the sender's text: asked inside the exclusive run of every
+    /// candidate, one body of 50,000 characters held the run for 55 s.
     static func bubbleReadsTheBody(of message: Message) -> Bool {
         message.attachmentsArray.contains { EmailDocument.normalizedContentID($0.contentId) != nil }
-            || message.isLikelyCalendarInvite
+            || message.mayBeLikelyCalendarInvite
     }
 
     /// Whether a stored preview fetched as a candidate has something to show. The store

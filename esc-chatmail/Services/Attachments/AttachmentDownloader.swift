@@ -1138,6 +1138,12 @@ final class AttachmentDownloader: ObservableObject {
             }
 
             if !saveSucceeded || !processedResult.savedOriginal {
+                // A restore whose save did not land removes the original it wrote: left on disk
+                // beside a row still marked evicted, it would never be evicted again and the
+                // health count would count it as gone.
+                if restoresEvictedOriginal, processedResult.savedOriginal {
+                    await rollBack(exactOriginalPath: originalPath)
+                }
                 return
             }
 
@@ -1164,10 +1170,6 @@ final class AttachmentDownloader: ObservableObject {
 
             // Rollback any partial download artifacts to prevent orphaned files
             await rollBack(exactOriginalPath: nil)
-            // An evicted original that could not be fetched is still drawn from its preview: the
-            // row is left `downloaded` and evicted, never `.failed`, which would show a failed
-            // card for a photo the chat had no need of the original to draw.
-            guard !restoresEvictedOriginal else { return }
 
             // One call of the client, whose retry engine is the single retry owner
             // (`performRetryingRequest`: the 401 refresh, the 429 pacing, the transport
@@ -1183,7 +1185,15 @@ final class AttachmentDownloader: ObservableObject {
             await context.perform {
                 guard !generation.isCancelled else { return }
                 if let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment {
-                    attachmentInContext.state = .failed
+                    // An evicted original that could not be fetched is still drawn from its
+                    // preview: the row stays `downloaded` and evicted, never `.failed`, which
+                    // would show a failed card for a photo the chat had no need of the original
+                    // to draw. Its time is recorded as any failure's is. Each later use of the
+                    // whole file asks Gmail again, which is what it is for: every one is a
+                    // person's tap, Open, Save or forward.
+                    if !restoresEvictedOriginal {
+                        attachmentInContext.state = .failed
+                    }
                     attachmentInContext.lastDownloadFailedAt = Date()
                     guard !generation.isCancelled else {
                         context.rollback()

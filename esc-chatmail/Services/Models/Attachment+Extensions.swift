@@ -110,8 +110,17 @@ extension Attachment {
     /// leaves the row and its preview as they were. Without that a re-download that failed
     /// offline removed the preview and marked the row failed, which turned a photo the chat drew
     /// into a failed card.
+    ///
+    /// The original must be gone too. One on disk with the marker still set is not evicted
+    /// whatever the marker says, and a download of it is an ordinary one: taken as a restore it
+    /// was a row whose original another write had put back, and a full disk then took the
+    /// out-of-space branch, which keeps an original it found there and removes the preview.
     var isEvictedOriginalBesideItsPreview: Bool {
-        originalEvicted && state == .downloaded && !needsRedownloadToDraw
+        guard originalEvicted, state == .downloaded, !needsRedownloadToDraw else { return false }
+        guard let localPath = localURL, let originalURL = AttachmentPaths.fullURL(for: localPath) else {
+            return true
+        }
+        return !FileManager.default.fileExists(atPath: originalURL.path)
     }
 
     /// Whether this attachment is marked as downloaded but the file is missing from disk: the

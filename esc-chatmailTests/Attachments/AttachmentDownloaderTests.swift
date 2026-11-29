@@ -1020,11 +1020,14 @@ final class AttachmentDownloaderTests: XCTestCase {
     /// and its preview stays, so the chat goes on drawing the photo. While it runs, its message
     /// is one the pass leaves alone.
     ///
+    /// Its failure's time is recorded, as any failed download's is.
+    ///
     /// Revert-check, one at a time: the `isEvictedOriginalBesideItsPreview` check in
     /// `AttachmentDownloader.performDownloadAttachmentIfNeeded` (the row is `queued` while it
     /// runs), the restore branch of `rollBack(exactOriginalPath:)` in `performAttachmentDownload`
-    /// (the preview is removed), the `guard !restoresEvictedOriginal` after it (the row is
-    /// marked `.failed`), and `downloadingMessageIDs` answering an empty set.
+    /// (the preview is removed), the `if !restoresEvictedOriginal` around the failure's state
+    /// write (the row is marked `.failed`), the failure's `lastDownloadFailedAt` write, and
+    /// `downloadingMessageIDs` answering an empty set.
     @MainActor
     func testDownloadAttachmentIfNeeded_evictedOriginalBesideItsPreview_failing_keepsTheRowAndThePreview() async throws {
         let fixture = try makeEvictedOriginalBesideItsPreview()
@@ -1052,7 +1055,7 @@ final class AttachmentDownloaderTests: XCTestCase {
         let after = try await fetchAttachmentState(objectID: fixture.attachment.objectID)
         XCTAssertEqual(apiClient.getAttachmentCallCountSnapshot(), 1)
         XCTAssertEqual(after.state, .downloaded)
-        XCTAssertNil(after.lastDownloadFailedAt)
+        XCTAssertNotNil(after.lastDownloadFailedAt)
         XCTAssertEqual(after.previewURL, fixture.previewPath)
         let stillEvicted = try await fetchOriginalEvicted(fixture.attachment.objectID)
         XCTAssertTrue(stillEvicted)
@@ -1087,6 +1090,45 @@ final class AttachmentDownloaderTests: XCTestCase {
         let stillEvicted = try await fetchOriginalEvicted(fixture.attachment.objectID)
         XCTAssertFalse(stillEvicted)
         XCTAssertEqual(AttachmentPaths.loadData(from: fixture.originalPath), original)
+        XCTAssertEqual(AttachmentPaths.loadData(from: fixture.previewPath), fixture.previewData)
+    }
+
+    /// A restore whose save does not land (here a context holding an object that cannot be
+    /// saved) removes the original it wrote: left beside a row still marked evicted, that
+    /// original would never be evicted again. The row is left as it was, evicted and drawn from
+    /// its preview.
+    ///
+    /// Revert-check: the `rollBack(exactOriginalPath: originalPath)` under `!saveSucceeded` in
+    /// `AttachmentDownloader.performAttachmentDownload` (the original stays on disk).
+    @MainActor
+    func testDownloadAttachment_evictedOriginalWhoseSaveFails_removesTheOriginalItWrote() async throws {
+        let fixture = try makeEvictedOriginalBesideItsPreview()
+        defer { fixture.removeFiles() }
+        let original = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])
+        let apiClient = MockGmailAPIClient()
+        apiClient.attachmentResponses["\(fixture.messageID):\(fixture.attachmentID)"] = original
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        )
+        let context = testStack.newBackgroundContext()
+        // A message with no ID, which fails validation: the download's save of this context fails.
+        await context.perform {
+            _ = NSEntityDescription.insertNewObject(forEntityName: "Message", into: context)
+        }
+
+        await downloader.downloadAttachment(
+            attachmentObjectID: fixture.attachment.objectID,
+            messageId: fixture.messageID,
+            in: context
+        )
+
+        XCTAssertEqual(apiClient.getAttachmentCallCountSnapshot(), 1)
+        XCTAssertNil(AttachmentPaths.loadData(from: fixture.originalPath))
+        let after = try await fetchAttachmentState(objectID: fixture.attachment.objectID)
+        XCTAssertEqual(after.state, .downloaded)
+        let stillEvicted = try await fetchOriginalEvicted(fixture.attachment.objectID)
+        XCTAssertTrue(stillEvicted)
         XCTAssertEqual(AttachmentPaths.loadData(from: fixture.previewPath), fixture.previewData)
     }
 

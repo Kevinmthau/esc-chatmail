@@ -123,11 +123,19 @@ struct ContentEvictionPass: Sendable {
     }
 
     static let gmailTimeIfKnown: @Sendable () -> GmailTime? = {
-        let estimate = ServerClockEstimate.shared
-        guard estimate.estimatedServerNow != nil else { return nil }
+        gmailTime(estimate: .shared, deviceNow: Date())
+    }
+
+    /// `GmailTime` from `estimate` and one reading of the device's clock, or nil while the
+    /// estimate has recorded no Gmail time. Internal for its test: a swap of the two readings
+    /// would measure the cutoff and the grace from the later clock, which with the device's
+    /// clock 25 days ahead evicts mail 25 days early.
+    static func gmailTime(estimate: ServerClockEstimate, deviceNow: Date) -> GmailTime? {
+        guard let server = estimate.estimatedServerNow else { return nil }
         return GmailTime(
-            conservative: estimate.conservativeNow(),
-            latest: MessageLastViewedStampClock(serverClock: estimate).now()
+            // `ServerClockEstimate.conservativeNow()`'s rule, on the device reading `latest` uses.
+            conservative: min(deviceNow, server),
+            latest: MessageLastViewedStampClock.stampDate(device: deviceNow, estimatedServer: server)
         )
     }
 
@@ -380,6 +388,7 @@ struct ContentEvictionPass: Sendable {
         report: inout Report
     ) async -> PassOutcome {
         let started = ContinuousClock.now
+        let deadline = started + passDurationBudget
         var skipped = Set<NSManagedObjectID>()
         var resumeAt = cursor.cursor(for: .bodies)
         while true {
@@ -398,7 +407,8 @@ struct ContentEvictionPass: Sendable {
                         startingAt: startingAt,
                         onScreen: onScreen,
                         skipped: skippedSoFar,
-                        limit: chunkSize
+                        limit: chunkSize,
+                        checkingUntil: deadline
                     )
                 }
             } catch {
@@ -490,6 +500,11 @@ struct ContentEvictionPass: Sendable {
 
     /// The body pass's candidate fetch. Call inside `context`'s `perform`. Internal for
     /// `ScaleQueryPlanTests`, which records its plan.
+    ///
+    /// Asking whether each row's bubble reads its body reads that row's text, which is linear
+    /// in it but can be long, so past `deadline` it asks no further and the chunk ends before
+    /// the first row it did not ask about. The cursor ends there with it, so that row is read
+    /// again next. At least one row is always asked about, so a chunk makes progress.
     static func fetchBodyCandidates(
         in context: NSManagedObjectContext,
         cutoff: Date,
@@ -497,7 +512,8 @@ struct ContentEvictionPass: Sendable {
         startingAt: Date?,
         onScreen: ContentEvictionExclusions.OnScreen,
         skipped: Set<NSManagedObjectID>,
-        limit: Int
+        limit: Int,
+        checkingUntil deadline: ContinuousClock.Instant? = nil
     ) throws -> [BodyCandidate] {
         try CoreDataStack.requireAttachedStore(in: context)
         let exclusions = try ContentEvictionExclusions.read(in: context, onScreen: onScreen)
@@ -529,41 +545,57 @@ struct ContentEvictionPass: Sendable {
                     ContentEvictionPolicy.hasMeaningfulPreview(row["chatPreviewText"] as? String)
                 )
             }
-        let readTheirBodies = try messagesWhoseBubbleReadsTheBody(
-            rows.filter(\.hasPreview).map(\.objectID),
-            in: context
-        )
-        return rows.map { row in
+        let previewIDs = rows.filter(\.hasPreview).map(\.objectID)
+        let decided = try messagesWhoseBubbleReadsTheBody(previewIDs, in: context, until: deadline)
+        var taken = rows[...]
+        if decided.asked < previewIDs.count,
+           let end = rows.firstIndex(where: { $0.objectID == previewIDs[decided.asked] }) {
+            taken = rows[..<end]
+        }
+        return taken.map { row in
             BodyCandidate(
                 objectID: row.objectID,
                 internalDate: row.internalDate,
                 messageId: row.messageId,
                 bodyStorageURI: row.bodyStorageURI,
-                admitted: row.hasPreview && !readTheirBodies.contains(row.objectID)
+                admitted: row.hasPreview && !decided.readTheirBodies.contains(row.objectID)
             )
         }
     }
 
-    /// The messages among `objectIDs` whose bubble reads the body beyond its stored preview
-    /// (`ContentEvictionPolicy.bubbleReadsTheBody`), read as objects with their attachments in
-    /// one fetch and turned back into faults. Call inside `context`'s `perform`.
+    /// Which of `objectIDs`, asked in their order, have a bubble that reads the body beyond its
+    /// stored preview (`ContentEvictionPolicy.bubbleReadsTheBody`), and how many were asked
+    /// before `deadline` passed (at least one). A row the fetch did not return counts as one
+    /// that reads its body: a row not read is never one with nothing to keep. Read as objects
+    /// with their attachments in one fetch, and turned back into faults. Call inside
+    /// `context`'s `perform`.
     private static func messagesWhoseBubbleReadsTheBody(
         _ objectIDs: [NSManagedObjectID],
-        in context: NSManagedObjectContext
-    ) throws -> Set<NSManagedObjectID> {
-        guard !objectIDs.isEmpty else { return [] }
+        in context: NSManagedObjectContext,
+        until deadline: ContinuousClock.Instant?
+    ) throws -> (readTheirBodies: Set<NSManagedObjectID>, asked: Int) {
+        guard !objectIDs.isEmpty else { return ([], 0) }
         let request = NSFetchRequest<Message>(entityName: "Message")
         request.predicate = NSPredicate(format: "SELF IN %@", objectIDs)
         request.relationshipKeyPathsForPrefetching = ["attachments"]
         request.includesPendingChanges = false
+        let messages = try context.fetch(request)
+        defer { messages.forEach { context.refresh($0, mergeChanges: false) } }
+        let byID = Dictionary(messages.map { ($0.objectID, $0) }, uniquingKeysWith: { first, _ in first })
         var readTheirBodies = Set<NSManagedObjectID>()
-        for message in try context.fetch(request) {
-            if ContentEvictionPolicy.bubbleReadsTheBody(of: message) {
-                readTheirBodies.insert(message.objectID)
+        var asked = 0
+        for objectID in objectIDs {
+            if asked > 0, let deadline, ContinuousClock.now >= deadline { break }
+            asked += 1
+            guard let message = byID[objectID] else {
+                readTheirBodies.insert(objectID)
+                continue
             }
-            context.refresh(message, mergeChanges: false)
+            if ContentEvictionPolicy.bubbleReadsTheBody(of: message) {
+                readTheirBodies.insert(objectID)
+            }
         }
-        return readTheirBodies
+        return (readTheirBodies, asked)
     }
 
     // MARK: - Shared
