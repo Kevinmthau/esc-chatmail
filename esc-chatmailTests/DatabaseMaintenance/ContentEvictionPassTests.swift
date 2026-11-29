@@ -420,16 +420,19 @@ final class ContentEvictionPassTests: XCTestCase {
         let outcome = await makePass().runReporting(in: detached)
 
         XCTAssertEqual(outcome.result, .stopped)
-        detached.performAndWait {
-            XCTAssertThrowsError(try ContentEvictionPass.fetchAttachmentCandidates(
+        let refused = await detached.perform { () -> (attachments: Bool, bodies: Bool) in
+            let attachments = try? ContentEvictionPass.fetchAttachmentCandidates(
                 in: detached, cutoff: cutoff, now: now, startingAt: nil,
                 onScreen: .init(), skipped: [], limit: 1
-            ))
-            XCTAssertThrowsError(try ContentEvictionPass.fetchBodyCandidates(
+            )
+            let bodies = try? ContentEvictionPass.fetchBodyCandidates(
                 in: detached, cutoff: cutoff, now: now, startingAt: nil,
                 onScreen: .init(), skipped: [], limit: 1
-            ))
+            )
+            return (attachments == nil, bodies == nil)
         }
+        XCTAssertTrue(refused.attachments, "The attachment fetch read a storeless context as empty")
+        XCTAssertTrue(refused.bodies, "The body fetch read a storeless context as empty")
     }
 
     // MARK: - Exclusions
