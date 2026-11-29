@@ -45,15 +45,11 @@ actor ConversationRollupMutationSerializer {
 
     /// Where a mutation was asked for, which a stall report names: the file and line of the
     /// call, taken by each entry point's `fileID:` and `line:` defaults, so every call site has
-    /// a label of its own and none has to write one.
+    /// a label of its own and none has to write one. Kept as the literal and the number, and
+    /// made into text only when a report is made: every mutation records one.
     struct CallSite: Sendable, CustomStringConvertible {
-        let fileID: String
+        let fileID: StaticString
         let line: UInt
-
-        init(fileID: StaticString, line: UInt) {
-            self.fileID = "\(fileID)"
-            self.line = line
-        }
 
         var description: String { "\(fileID):\(line)" }
     }
@@ -61,7 +57,7 @@ actor ConversationRollupMutationSerializer {
     private struct QueuedMutation: Sendable {
         let token: UUID
         let site: CallSite
-        let queuedAt: Date
+        let queuedAt: ContinuousClock.Instant
     }
 
     /// Reports a mutation that has waited for its keys' turns longer than the watch's threshold
@@ -316,7 +312,9 @@ actor ConversationRollupMutationSerializer {
 
     /// Names the call site holding a turn this mutation waits for, the oldest of them where it
     /// waits for several, and how long each has been queued. Nil once it is first in every
-    /// queue: it is no longer waiting. Names no key: a key is a conversation's URI.
+    /// queue: it is no longer waiting. Names no key: a key is a conversation's URI. A holder is
+    /// taken out of its queues only when its call resumes after its operation, so one starved of
+    /// the scheduler can be named after its work is done (`GateStallWatch`).
     private func stallReport(for entry: QueuedMutation, keys: Set<String>) -> String? {
         var holders: [UUID: QueuedMutation] = [:]
         for key in keys {

@@ -18,7 +18,7 @@ final class GateStallReportRecorder: @unchecked Sendable {
         GateStallWatch(
             threshold: 0,
             sleep: { _ in },
-            now: { Date() },
+            now: { ContinuousClock.now },
             report: { [weak self] message in self?.record(message) }
         )
     }

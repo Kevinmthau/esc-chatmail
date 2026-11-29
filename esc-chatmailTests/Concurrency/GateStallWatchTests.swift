@@ -3,8 +3,10 @@ import XCTest
 
 /// The log-only watches on the app's hand-rolled gates (architecture review 2026-11,
 /// concurrency-model#2, step 3): a wait that outlasts the threshold logs one line naming its
-/// holder and itself, and the wait goes on exactly as before. Each gate's own suite of
-/// assertions is here, against a watch that reports at once (`GateStallReportRecorder`).
+/// holder (and, for the conversation turns and the auth gate, itself), and the wait goes on
+/// exactly as before. The conversation turns' and the teardown drain's are here, against a
+/// watch that reports at once (`GateStallReportRecorder`); the auth gate's are in
+/// `AuthSessionTests`, whose fixtures for holding a sign-in open are its own.
 ///
 /// HONEST SCOPE: nothing here waits out the app's five seconds, and what the log line looks
 /// like in Console was not read.
@@ -27,7 +29,7 @@ final class GateStallWatchTests: XCTestCase {
         let held = GateStallWatch(
             threshold: 0,
             sleep: { _ in await gate.wait() },
-            now: { Date() },
+            now: { ContinuousClock.now },
             report: recorder.immediateWatch.report
         )
 
@@ -39,6 +41,29 @@ final class GateStallWatchTests: XCTestCase {
         await cancelled.value
 
         XCTAssertEqual(recorder.reports, ["waited"])
+    }
+
+    /// A wait that ends while the report is being written reports nothing: the watch asks
+    /// whether it was cancelled again once `describe` has answered.
+    ///
+    /// Revert-check: the second `guard !Task.isCancelled` in `GateStallWatch.watch` (the stale
+    /// line is reported).
+    func testWatch_cancelledWhileDescribing_reportsNothing() async {
+        let recorder = GateStallReportRecorder()
+        let describing = TestGate()
+        let describeMayAnswer = TestGate()
+
+        let watch = recorder.immediateWatch.watch {
+            await describing.open()
+            await describeMayAnswer.wait()
+            return "stale"
+        }
+        await describing.wait()
+        watch.cancel()
+        await describeMayAnswer.open()
+        await watch.value
+
+        XCTAssertEqual(recorder.reports, [])
     }
 
     // MARK: - Conversation turns
@@ -72,7 +97,8 @@ final class GateStallWatchTests: XCTestCase {
 
         let reported = await waitUntil { !recorder.reports.isEmpty }
         XCTAssertTrue(reported)
-        let ranEarly = await waiterRan.value
+        // Given time to jump ahead, which a waiter let go by its report would take.
+        let ranEarly = await waitUntil(timeout: 0.2) { await waiterRan.value }
         XCTAssertFalse(ranEarly, "The report leaves the wait as it was")
         let report = try XCTUnwrap(recorder.reports.first)
         XCTAssertTrue(report.hasPrefix("Conversation mutation at esc_chatmailTests/GateStallWatchTests.swift:"), report)
@@ -88,14 +114,17 @@ final class GateStallWatchTests: XCTestCase {
         XCTAssertEqual(recorder.reports.count, 1)
     }
 
-    /// The non-throwing form reports the same way.
+    /// The non-throwing form reports the same way, and its waiter still waits.
     ///
-    /// Revert-check: the `enqueue(…)` watch in `ConversationRollupMutationSerializer.perform`.
+    /// Revert-check: the `enqueue(…)` watch in `ConversationRollupMutationSerializer.perform`
+    /// (nothing is reported); and the previous-task loop removed from its task (the waiter runs
+    /// ahead of the holder, which the bounded `waiterRan` check sees).
     func testSerializer_nonThrowingWaiter_isReportedAndStillWaits() async {
         let recorder = GateStallReportRecorder()
         let serializer = ConversationRollupMutationSerializer(stallWatch: recorder.immediateWatch)
         let holderCanFinish = TestGate()
         let holderStarted = TestGate()
+        let waiterRan = TestFlag()
 
         let holder = Task {
             await serializer.perform(conversationKeys: ["chat"]) {
@@ -105,15 +134,23 @@ final class GateStallWatchTests: XCTestCase {
         }
         await holderStarted.wait()
         let waiter = Task {
-            await serializer.perform(conversationKeys: ["chat"]) { 7 }
+            await serializer.perform(conversationKeys: ["chat"]) { () -> Int in
+                await waiterRan.set()
+                return 7
+            }
         }
 
         let reported = await waitUntil { !recorder.reports.isEmpty }
         XCTAssertTrue(reported)
+        let ranEarly = await waitUntil(timeout: 0.2) { await waiterRan.value }
+        XCTAssertFalse(ranEarly, "The report leaves the wait as it was")
+
         await holderCanFinish.open()
         await holder.value
         let value = await waiter.value
         XCTAssertEqual(value, 7)
+        let ran = await waiterRan.value
+        XCTAssertTrue(ran)
     }
 
     /// The cleanup-sensitive gate names the call site that asked for it, not the serializer's
@@ -147,6 +184,32 @@ final class GateStallWatchTests: XCTestCase {
         await holderCanFinish.open()
         try await holder.value
         try await waiter.value
+    }
+
+    /// Every wrapper hands its caller's site on, so a report names the caller and not the
+    /// serializer's own line. Pinned from source for all five, beside the cleanup-sensitive
+    /// gate's behavior test above: the sync wrappers need a context and conversation IDs.
+    ///
+    /// Revert-check: drop `fileID: fileID, line: line` from any one wrapper's call.
+    func testSerializerWrappers_forwardTheCallersSite() throws {
+        let source = try repositorySource("esc-chatmail/Services/Conversation/ConversationRollupMutationSerializer.swift")
+        let wrappers = [
+            "performCleanupSensitiveMutation",
+            "performThrowingCleanupSensitiveMutation",
+            "performThrowingAnchoredSendMutation",
+            "performSyncMutation",
+            "performThrowingSyncMutation"
+        ]
+        for wrapper in wrappers {
+            let start = try XCTUnwrap(source.range(of: "func \(wrapper)<"), wrapper)
+            let rest = source[start.upperBound...]
+            let ends = ["\n    func ", "\n    private ", "\n    nonisolated "].compactMap { rest.range(of: $0)?.lowerBound }
+            let body = String(rest[..<(ends.min() ?? rest.endIndex)])
+            XCTAssertTrue(body.contains("fileID: StaticString = #fileID"), "\(wrapper) takes its caller's file")
+            XCTAssertTrue(body.contains("line: UInt = #line"), "\(wrapper) takes its caller's line")
+            XCTAssertTrue(body.contains("fileID: fileID"), "\(wrapper) forwards the file")
+            XCTAssertTrue(body.contains("line: line"), "\(wrapper) forwards the line")
+        }
     }
 
     // MARK: - Account teardown's drain

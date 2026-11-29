@@ -377,7 +377,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     private var isSignedOutCleanupActive = false
     private var authenticationTransitionWaiters: [AuthenticationTransitionWaiter] = []
     /// Which entry path holds the auth-transition gate, and since when, for the stall report.
-    private var authenticationTransitionOwner: (path: AuthenticationTransitionPath, since: Date)?
+    private var authenticationTransitionOwner: (path: AuthenticationTransitionPath, since: ContinuousClock.Instant)?
     /// Reports a transition that has waited for the gate longer than its threshold
     /// (architecture review 2026-11, concurrency-model#2, step 3). It only logs: the gate's
     /// waits stay uncancellable, and no deadline lets one go ahead.
@@ -2539,7 +2539,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     private func authenticationTransitionStallReport(
         waiterID: UUID,
         path: AuthenticationTransitionPath,
-        queuedAt: Date
+        queuedAt: ContinuousClock.Instant
     ) -> String? {
         guard authenticationTransitionWaiters.contains(where: { $0.id == waiterID }) else { return nil }
         let watch = authenticationTransitionStallWatch

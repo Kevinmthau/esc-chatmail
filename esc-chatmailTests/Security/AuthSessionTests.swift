@@ -1181,6 +1181,60 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(recorder.reports.count, 1)
     }
 
+    /// After a hand-over the gate's owner is the transition it was handed to: a report made
+    /// then names the new owner. Sign-in holds the gate, two restores queue, the sign-in is
+    /// cancelled and the first restore takes the gate; the second's report says it waits
+    /// behind that restore.
+    ///
+    /// Revert-check: `authenticationTransitionOwner = (nextOwner.path, …)` in
+    /// `AuthSession.endAuthenticationTransition` (the report still names the sign-in).
+    func testAuthTransitionGate_aReportAfterAHandOverNamesTheNewOwner() async {
+        let recorder = GateStallReportRecorder()
+        let watchesMayReport = AuthSessionAsyncGate()
+        let watch = GateStallWatch(
+            threshold: 0,
+            sleep: { _ in await watchesMayReport.wait() },
+            now: { ContinuousClock.now },
+            report: recorder.immediateWatch.report
+        )
+        let interactiveSignIn = AuthSessionInteractiveSignInGate()
+        let googleRestore = AuthSessionGoogleRestoreGate()
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                googleRestore.begin(completion)
+            },
+            interactiveGoogleSignIn: { _, _, completion in
+                interactiveSignIn.begin(completion: completion)
+            },
+            authenticationTransitionStallWatch: watch
+        )
+        let signInTask = Task { @MainActor in
+            try await session.signIn(presenting: makePresentationAnchor())
+        }
+        await interactiveSignIn.waitUntilStarted()
+        let firstRestore = Task { @MainActor in await session.restorePreviousSignIn() }
+        await session.waitUntilAuthenticationTransitionWaiterCountForTesting(1)
+        let secondRestore = Task { @MainActor in await session.restorePreviousSignIn() }
+        await session.waitUntilAuthenticationTransitionWaiterCountForTesting(2)
+
+        interactiveSignIn.cancel()
+        _ = try? await signInTask.value
+        // The first restore now holds the gate, inside its Google restore.
+        await waitUntil { googleRestore.isHoldingTheFirst }
+        await watchesMayReport.open()
+
+        await waitUntil { !recorder.reports.isEmpty }
+        XCTAssertEqual(recorder.reports.count, 1, "Only the restore still waiting reports: \(recorder.reports)")
+        let report = recorder.reports.first ?? ""
+        XCTAssertTrue(report.hasPrefix("Auth transition restorePreviousSignIn has waited"), report)
+        XCTAssertTrue(report.contains("behind restorePreviousSignIn, which has held it"), report)
+
+        googleRestore.releaseFirst(with: URLError(.notConnectedToInternet))
+        _ = await firstRestore.value
+        _ = await secondRestore.value
+    }
+
     // Revert-check: fails if `restorePreviousSignIn()` or `signIn(presenting:)` drops
     // its `await beginAuthenticationTransition(_:)` / `defer { endAuthenticationTransition() }`
     // pair. Without the gate the background restore closes participants/downloads
@@ -4831,6 +4885,53 @@ private actor AuthSessionNthStoreResetGate {
         let waiters = releaseWaiters
         releaseWaiters.removeAll(keepingCapacity: false)
         waiters.forEach { $0.resume() }
+    }
+}
+
+/// GoogleSignIn's restore for a test that holds the first restore open: the first call waits
+/// for `releaseFirst`, and every later one fails at once with the error it was released with.
+@MainActor
+private final class AuthSessionGoogleRestoreGate {
+    private var first: ((GIDGoogleUser?, Error?) -> Void)?
+    private var releasedWith: Error?
+    private(set) var isHoldingTheFirst = false
+
+    func begin(_ completion: @escaping (GIDGoogleUser?, Error?) -> Void) {
+        if let releasedWith {
+            completion(nil, releasedWith)
+        } else if first == nil, !isHoldingTheFirst {
+            first = completion
+            isHoldingTheFirst = true
+        } else {
+            completion(nil, URLError(.notConnectedToInternet))
+        }
+    }
+
+    func releaseFirst(with error: Error) {
+        releasedWith = error
+        let first = self.first
+        self.first = nil
+        isHoldingTheFirst = false
+        first?(nil, error)
+    }
+}
+
+/// An async gate a stall watch's sleep waits on, so a test decides when a report is made.
+private actor AuthSessionAsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
     }
 }
 

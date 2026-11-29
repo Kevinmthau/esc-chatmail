@@ -54,7 +54,7 @@ actor SyncRunCoordinator {
     /// What a lease was granted for and when, which account teardown's stall report names.
     private struct AccountWorkLease {
         let kind: SyncRunKind
-        let grantedAt: Date
+        let grantedAt: ContinuousClock.Instant
     }
 
     /// Reports a teardown whose drain of the boundary outlasts its threshold (architecture
@@ -317,7 +317,11 @@ actor SyncRunCoordinator {
         // shrinks from here and this loop terminates.
         //
         // A drain that outlasts the watch's threshold logs what still holds the
-        // boundary, and nothing more: the loop runs until it is drained.
+        // boundary, and nothing more: the loop runs until it is drained. The
+        // report names no waiter, which is always this teardown. The wait for an
+        // earlier teardown above (`quiescenceAcquisitionWaiters`) is not watched:
+        // every teardown runs inside an auth transition, so a second one is
+        // already waiting at the auth-transition gate, whose wait is.
         let drainStartedAt = stallWatch.now()
         let watch = activeRun != nil || !accountWorkLeases.isEmpty
             ? stallWatch.watch { [weak self] in await self?.drainStallReport(since: drainStartedAt) }
@@ -332,7 +336,7 @@ actor SyncRunCoordinator {
 
     /// What account teardown still waits for: the exclusive run's kind, and the leases by
     /// kind with the oldest one's age. Nil once the boundary has drained.
-    private func drainStallReport(since drainStartedAt: Date) -> String? {
+    private func drainStallReport(since drainStartedAt: ContinuousClock.Instant) -> String? {
         guard activeRun != nil || !accountWorkLeases.isEmpty else { return nil }
         var holders: [String] = []
         if let activeRun {
