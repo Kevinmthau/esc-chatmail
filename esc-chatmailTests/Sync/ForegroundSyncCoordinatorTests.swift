@@ -323,6 +323,39 @@ final class ForegroundSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(syncEngine.triggerIncrementalSyncIfPossibleCalls, 1)
     }
 
+    /// The throttle measures on the monotonic clock alone, so a wall clock set back cannot hold
+    /// every unforced request off for as long as it went back (architecture review 2026-11,
+    /// gap-wall-clock-time#3; the Mac's session runs across activations, so its poll froze).
+    ///
+    /// Revert-check: reading the real clock (`Date()`, as before, or `ContinuousClock.now`) in
+    /// place of the injected `monotonicNow` in
+    /// `ForegroundSyncCoordinator.isThrottlingUnforcedRequests` fails this test: the injected
+    /// clock passes the gap while the real one has not.
+    func testThrottle_followsTheMonotonicClockAlone() async {
+        let syncEngine = MockForegroundSyncEngine()
+        let authSession = MockForegroundSyncAuthSession(isAuthenticated: true)
+        var instant = ContinuousClock.now
+        let coordinator = ForegroundSyncCoordinator(
+            syncEngine: syncEngine,
+            authSession: authSession,
+            periodicInterval: 3_600,
+            minimumSyncGap: 30,
+            monotonicNow: { instant }
+        )
+        defer { coordinator.stop(reason: "testCleanup") }
+        XCTAssertFalse(coordinator.isThrottlingUnforcedRequests, "Nothing started yet")
+
+        try? await coordinator.performIncrementalSync()
+        XCTAssertEqual(syncEngine.triggerIncrementalSyncIfPossibleCalls, 1)
+        XCTAssertTrue(coordinator.isThrottlingUnforcedRequests)
+
+        instant = instant.advanced(by: .seconds(29))
+        XCTAssertTrue(coordinator.isThrottlingUnforcedRequests)
+
+        instant = instant.advanced(by: .seconds(2))
+        XCTAssertFalse(coordinator.isThrottlingUnforcedRequests, "31 s have passed on the monotonic clock")
+    }
+
     func testStart_triggerImmediateSyncAfterStop_runsAgain() async {
         let syncEngine = MockForegroundSyncEngine()
         let authSession = MockForegroundSyncAuthSession(isAuthenticated: true)
