@@ -14,6 +14,9 @@ struct ConversationListDependencies {
     /// Priority of the launch repair's leased passes; see
     /// `ConversationLaunchRepairCoordinator.init`'s `repairTaskPriority`.
     var launchRepairTaskPriority: TaskPriority? = .utility
+    /// Whether the launch repair's passes stop for now; see
+    /// `ConversationLaunchRepairCoordinator.init`'s `deviceIsConstrained`.
+    var launchRepairDeviceIsConstrained: @MainActor () -> Bool = LaunchPassPowerPolicy.currentDeviceShouldStop
     let makeConversationSearchService: @MainActor () -> ConversationSearchService
     let makeConversationSelectionService: @MainActor () -> ConversationSelectionService
     let makeConversationFilterService: @MainActor () -> ConversationFilterService

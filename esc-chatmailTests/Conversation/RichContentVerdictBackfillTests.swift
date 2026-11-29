@@ -23,6 +23,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     private var directory: URL!
     private var notificationCenter: NotificationCenter!
     private var syncWaiter: MockForegroundSyncEngine!
+    /// The device state the suite's coordinators see; unconstrained unless a test sets it.
+    private let deviceState = LaunchPassDeviceStateStub()
     private var accountWork: SyncRunCoordinator!
     private var saveSeam: LockedSaveSeam!
 
@@ -591,6 +593,39 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `runRichContentVerdictBackfill` runs the second batch while the device is constrained, drains and latches.
+    func testCoordinatorBackfill_deviceBecomesConstrainedBetweenBatches_stopsWithItsCursorKept_andResumes() async throws {
+        let count = batchSize + 2
+        for number in 1...count {
+            try row(messageID(number))
+        }
+        try viewContext.save()
+        latchEarlierLaunchPasses()
+        // The first batch's ask passes; the second batch's does not.
+        deviceState.becomeConstrained(afterUnconstrainedAnswers: 1)
+        let repair = makeCoordinator()
+
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+
+        XCTAssertFalse(flags.bool(forKey: migrationKey))
+        XCTAssertEqual(
+            RichContentVerdictBackfill.Cursor.decode(flags.string(forKey: cursorKey))?.messageID,
+            messageID(count - batchSize + 1),
+            "The first batch's cursor is kept"
+        )
+        let afterStop = try await storedVerdicts()
+        XCTAssertEqual(afterStop.values.filter { $0 == .unknown }.count, 2)
+
+        deviceState.setConstrained(false)
+        repair.backfillRichContentVerdicts()
+        await joinBackfill(repair)
+        XCTAssertTrue(flags.bool(forKey: migrationKey))
+        let afterResume = try await storedVerdicts()
+        XCTAssertEqual(afterResume.values.filter { $0 == .unknown }.count, 0)
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: the account work request made once per run in
     // `ConversationLaunchRepairCoordinator.backfillRichContentVerdicts` and checked by
     // `acquireAccountWorkLease(kind:for:)` before every batch. A request re-made after the
@@ -979,7 +1014,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
-            repairTaskPriority: nil
+            repairTaskPriority: nil,
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained() }
         )
     }
 

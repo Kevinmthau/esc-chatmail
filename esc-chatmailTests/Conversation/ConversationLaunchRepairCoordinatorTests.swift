@@ -28,6 +28,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     private var migrationFlags: InMemoryMigrationFlagStore!
     private var notificationCenter: NotificationCenter!
     private var syncWaiter: MockForegroundSyncEngine!
+    /// The device state the suite's coordinators see; unconstrained unless a test sets it.
+    private let deviceState = LaunchPassDeviceStateStub()
     /// The suite's own account boundary, so a test's quiescence reaches no other suite.
     private var accountWork: SyncRunCoordinator!
 
@@ -510,6 +512,81 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
     }
 
+    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `runConversationNameRefresh` refreshes and latches while the device is constrained.
+    func testRefreshConversationNames_deviceConstrained_refreshesNothing_latchesNothing_andRunsOnceItIsNot() async throws {
+        let conversation = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        deviceState.setConstrained(true)
+        let coordinator = makeCoordinator()
+
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice")
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+
+        deviceState.setConstrained(false)
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice@example.com")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState()` from the sweep's guard in `repairMissingConversationPreviews` archives the shell while the device is constrained.
+    func testRepairMissingConversationPreviews_deviceConstrained_sweepsAndRepairsNothing_andRunsOnceItIsNot() async throws {
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "constrained-preview", snippet: "Repaired once unconstrained")
+        try viewContext.save()
+        deviceState.setConstrained(true)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        XCTAssertNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertNil(try fetchConversation(broken.objectID).snippet)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+
+        deviceState.setConstrained(false)
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired once unconstrained")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState()` from the batch loop's guard in `repairMissingConversationPreviews` repairs the preview and latches after the device became constrained.
+    func testRepairMissingConversationPreviews_deviceConstrainedAfterTheSweep_repairsNoBatchAndLatchesNothing() async throws {
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "constrained-after-sweep", snippet: "Not yet")
+        try viewContext.save()
+        // The sweep's ask passes; the first batch's does not.
+        deviceState.becomeConstrained(afterUnconstrainedAnswers: 1)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertNil(try fetchConversation(broken.objectID).snippet)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
+    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `repairListConversationTitles` heals the title while the device is constrained.
+    func testRepairListConversationTitles_deviceConstrained_writesNothing_andRunsOnceItIsNot() async throws {
+        let conversation = makeMachineTitledListConversation()
+        try viewContext.save()
+        deviceState.setConstrained(true)
+        let coordinator = makeCoordinator()
+
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, Self.machineListTitle)
+
+        deviceState.setConstrained(false)
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "Time Out")
+    }
+
     // MARK: - The name refresh's chunks (concurrency-model#5)
 
     // Revert-check: stopping `runConversationNameRefresh` after its first chunk (`, refreshedCount == 0` added to its `guard !chunk.remainingIDs.isEmpty`) leaves a conversation unrefreshed, one sync wait, and the flag clear.
@@ -696,7 +773,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             notificationCenter: notificationCenter,
             accountWorkCoordinator: accountWork,
             // Inherit the test's priority: see repairTaskPriority's doc.
-            repairTaskPriority: nil
+            repairTaskPriority: nil,
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained() }
         )
     }
 

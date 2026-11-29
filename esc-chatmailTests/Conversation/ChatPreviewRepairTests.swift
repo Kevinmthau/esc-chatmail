@@ -23,6 +23,8 @@ final class ChatPreviewRepairTests: XCTestCase {
     private var handler: HTMLContentHandler!
     private var directory: URL!
     private var syncWaiter: MockForegroundSyncEngine!
+    /// The device state the suite's coordinators see; unconstrained unless a test sets it.
+    private let deviceState = LaunchPassDeviceStateStub()
     private var accountWork: SyncRunCoordinator!
     private let html = "<div>Keep this reply.</div><div class=\"gmail_signature\">Best,<br>Alex<br>Manager<br>alex@example.com</div>"
 
@@ -1054,6 +1056,34 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // MARK: - Stopped under Low Power Mode or heat (startup-lifecycle#5)
+
+    // Revert-check: dropping `!stopsForDeviceState()` from the guard in `runChatPreviewPass` runs both passes while the device is constrained.
+    func testCoordinatorRepair_deviceConstrained_stopsBeforeAnyLease_latchesNothing_andResumesOnceItIsNot() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        deviceState.setConstrained(true)
+        let repair = coordinator()
+
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        XCTAssertGreaterThan(deviceState.askCount, 0, "Precondition: the pass asked")
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview")
+        XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.blankChatPreviewBackfillMigrationKey))
+
+        deviceState.setConstrained(false)
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: empty derivations never replace a non-empty saved preview.
     func testEmptyHTMLPreservesSavedPreview() async throws {
         let empty = try message("001")
@@ -1647,7 +1677,8 @@ final class ChatPreviewRepairTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
-            repairTaskPriority: nil
+            repairTaskPriority: nil,
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained() }
         )
     }
 
