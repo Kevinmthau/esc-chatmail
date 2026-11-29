@@ -285,8 +285,10 @@ enum ChatBubbleTextProcessor {
     static func containsHTMLTags(_ text: String) -> Bool {
         let units = Array(text.utf16)
         let count = units.count
-        // ICU's `$` also matches before a final `\r\n`, which is not written out: from before
-        // its `\n` the answers are the same, because `\r` is white space and stops nothing.
+        // Before a final `\r\n` ICU's `$` matches at the `\r` (count - 2), never between the two;
+        // the scan anchors before the `\n` (count - 1) instead, and the answers are the same,
+        // because `\r` is white space and stops nothing. It is not a slip to correct: anchoring
+        // at count - 2 as well changes no answer.
         var endAnchors = [count]
         if count >= 1, isRegexLineTerminator(units[count - 1]) {
             endAnchors.append(count - 1)

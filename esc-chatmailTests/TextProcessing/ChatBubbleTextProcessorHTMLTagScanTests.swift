@@ -63,13 +63,12 @@ final class ChatBubbleTextProcessorHTMLTagScanTests: XCTestCase {
 
     /// A plain-text body of `<a` lines: the regex read to the end of the text from every one
     /// (6.4 s at 60 KB). The same input is timed at n and 4n and the larger may take at most
-    /// 8 times as long: about 4 for a linear scan, about 16 for the regex. A ratio and not a
-    /// time, so it holds on a slower or busier machine. Each timing repeats the call until
-    /// 20 ms have passed and divides, so the scan, well under a millisecond at n, is timed
-    /// above the clock's noise and the regex is still called once.
+    /// 8 times as long: about 4 for a linear scan, about 16 for the regex (`growthRatio`, which
+    /// repeats the call until the small run takes 50 ms, interleaves the two and keeps the
+    /// fastest of seven).
     ///
     /// Revert-check: answering through `legacyRegex` in
-    /// `ChatBubbleTextProcessor.containsHTMLTags`.
+    /// `ChatBubbleTextProcessor.containsHTMLTags` fails this (a ratio of about 16).
     func testContainsHTMLTags_aBodyOfUnclosedTagStarts_isLinear() {
         let small = String(repeating: "<a\n", count: 5_000) + "x"
         let large = String(repeating: "<a\n", count: 20_000) + "x"
@@ -77,31 +76,10 @@ final class ChatBubbleTextProcessorHTMLTagScanTests: XCTestCase {
         // the regex only after reading to the end from every line before it.
         XCTAssertTrue(ChatBubbleTextProcessor.containsHTMLTags(small))
         XCTAssertEqual(ChatBubbleTextProcessor.containsHTMLTags(small), Self.legacyContainsHTMLTags(small))
-        let smallSeconds = Self.fastestSecondsPerCall { _ = ChatBubbleTextProcessor.containsHTMLTags(small) }
-        let largeSeconds = Self.fastestSecondsPerCall { _ = ChatBubbleTextProcessor.containsHTMLTags(large) }
-        print("containsHTMLTags n: \(smallSeconds) s, 4n: \(largeSeconds) s")
-        XCTAssertLessThan(largeSeconds / smallSeconds, 8)
+        let ratio = growthRatio(small: small, large: large) { _ = ChatBubbleTextProcessor.containsHTMLTags($0) }
+        XCTAssertLessThan(ratio, 8)
     }
 
-    // MARK: - Helpers
-
-    /// The fastest of three timings of `body`, each the time per call of as many calls as
-    /// fill 20 ms, on the monotonic clock.
-    private static func fastestSecondsPerCall(_ body: () -> Void) -> TimeInterval {
-        var fastest = TimeInterval.infinity
-        for _ in 0..<3 {
-            let start = ProcessInfo.processInfo.systemUptime
-            var calls = 0
-            var elapsed: TimeInterval = 0
-            repeat {
-                body()
-                calls += 1
-                elapsed = ProcessInfo.processInfo.systemUptime - start
-            } while elapsed < 0.02
-            fastest = min(fastest, elapsed / Double(calls))
-        }
-        return fastest
-    }
 }
 
 /// Text from the pieces the regex's three alternatives look at.

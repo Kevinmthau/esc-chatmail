@@ -277,12 +277,13 @@ function isLikelyTransactionalOrMarketingContent(
 }
 
 /**
- * ASCII-only lowercase, which keeps every index: `toLowerCase` can change a string's length
- * (`İ` becomes two code units), and the strip reads positions in the lowered copy and slices
- * the original at them. The needles it looks for are ASCII.
+ * Lowercases ASCII and U+212A KELVIN SIGN only, which keeps every index: `toLowerCase` can change a
+ * string's length (`İ` becomes two code units), and the strip reads positions in the lowered copy
+ * and slices the original at them. The needles it looks for are ASCII, and Foundation's
+ * case-insensitive search, which iOS's strip uses, also matches the Kelvin sign as `k`.
  */
 function asciiLowercase(text: string): string {
-  return text.replace(/[A-Z]+/g, (run) => run.toLowerCase())
+  return text.replace(/[A-Z\u212A]+/g, (run) => run.toLowerCase())
 }
 
 /**

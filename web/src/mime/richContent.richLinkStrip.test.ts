@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { stripAppleRichLinkPreviews } from './richContent'
+import { growthRatio } from '../test/growthRatio'
 
 // `stripAppleRichLinkPreviews` is one pass over the original text, ported rule for rule from
 // iOS's `RichContentClassifier` (architecture review 2026-11, content-pipeline-cpu#1). The old
@@ -102,23 +103,6 @@ function generateDocument(random: () => number): string {
   return `<html><body>${content(0)}</body></html>`
 }
 
-/** The fastest of three timings, each the time per call of as many calls as fill 20 ms. */
-function fastestSecondsPerCall(body: () => void): number {
-  let fastest = Infinity
-  for (let run = 0; run < 3; run++) {
-    const start = performance.now()
-    let calls = 0
-    let elapsed = 0
-    do {
-      body()
-      calls += 1
-      elapsed = performance.now() - start
-    } while (elapsed < 20)
-    fastest = Math.min(fastest, elapsed / calls / 1000)
-  }
-  return fastest
-}
-
 describe('stripAppleRichLinkPreviews', () => {
   it('answers as the old loop did on Apple Mail blocks', () => {
     const substantial = 'Personal message text. '.repeat(30)
@@ -157,6 +141,19 @@ describe('stripAppleRichLinkPreviews', () => {
     expect(legacyStrip(html)).not.toBe(html)
   })
 
+  // Folds case as iOS does (Foundation's case-insensitive search takes U+212A KELVIN SIGN as `k`),
+  // and keeps every index where a lowercase is longer (`İ`).
+  // Revert-check: dropping \u212A from `asciiLowercase` fails the first; lowering with
+  // `toLowerCase` fails the second.
+  it('folds case as iOS does and cuts at the right place', () => {
+    expect(
+      stripAppleRichLinkPreviews('<div class="apple-rich-lin\u212A"><video></video></div>'),
+    ).toBe('')
+    expect(
+      stripAppleRichLinkPreviews('\u0130\u0130\u0130<div class="apple-rich-link">x</div>tail'),
+    ).toBe('\u0130\u0130\u0130tail')
+  })
+
   it('ends the pass at a marker before any <div', () => {
     const html = `apple-rich-link mentioned first. ${appleMailBlock}`
     expect(stripAppleRichLinkPreviews(html)).toBe(html)
@@ -175,11 +172,10 @@ describe('stripAppleRichLinkPreviews', () => {
       ],
     ]
     for (const [name, input] of shapes) {
-      const small = input(1000)
-      const large = input(4000)
-      const smallSeconds = fastestSecondsPerCall(() => stripAppleRichLinkPreviews(small))
-      const largeSeconds = fastestSecondsPerCall(() => stripAppleRichLinkPreviews(large))
-      expect(largeSeconds / smallSeconds, name).toBeLessThan(8)
+      expect(growthRatio(input(1000), input(4000), stripAppleRichLinkPreviews), name).toBeLessThan(
+        8,
+      )
     }
-  })
+    // Seven rounds of runs of 50 ms or more, under a full parallel run: past the 5 s default.
+  }, 60_000)
 })

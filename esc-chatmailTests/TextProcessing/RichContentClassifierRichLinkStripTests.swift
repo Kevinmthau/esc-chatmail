@@ -63,6 +63,25 @@ final class RichContentClassifierRichLinkStripTests: XCTestCase {
         XCTAssertGreaterThan(stripped, 1_000, "Precondition: most documents hold a block")
     }
 
+    /// The marker is matched as Foundation's case-insensitive search matches it, U+212A KELVIN
+    /// SIGN as `k` included; the web port lowers it too. And a character whose lowercase is
+    /// longer (`İ`) shifts nothing: the block is cut at the right place, as the web port's
+    /// index-keeping lowering must cut it.
+    func testStrip_caseFoldingTheWebPortMustMatch() {
+        XCTAssertEqual(
+            RichContentClassifier.stripAppleRichLinkPreviews(
+                from: "<div class=\"apple-rich-lin\u{212A}\"><video></video></div>"
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            RichContentClassifier.stripAppleRichLinkPreviews(
+                from: "\u{130}\u{130}\u{130}<div class=\"apple-rich-link\">x</div>tail"
+            ),
+            "\u{130}\u{130}\u{130}tail"
+        )
+    }
+
     // MARK: - Malformed input
 
     /// The marker in plain text after a run of `<div>` blocks, inside a wrapper of the whole
@@ -91,8 +110,7 @@ final class RichContentClassifierRichLinkStripTests: XCTestCase {
     /// Many rich-link blocks, and many plain blocks before a marker in text: the old loop moved
     /// the rest of the string at every removal, and rescanned the text before the marker at
     /// every one. Each input is timed at n and 4n, and the larger may take at most 8 times as
-    /// long: about 4 for one pass, about 16 for the old loop. Each timing repeats the call until
-    /// 20 ms have passed and divides, so the pass is timed above the clock's noise.
+    /// long: about 4 for one pass, about 16 for the old loop (`growthRatio`).
     ///
     /// Revert-check: answering through the old loop (`LegacyRichLinkStrip.strip`'s body) in
     /// `stripAppleRichLinkPreviews` fails this on the plain blocks (a ratio of about 12). HONEST
@@ -107,31 +125,11 @@ final class RichContentClassifierRichLinkStripTests: XCTestCase {
             }),
         ]
         for (name, input) in shapes {
-            let small = input(1_000)
-            let large = input(4_000)
-            let smallSeconds = Self.fastestSecondsPerCall { _ = RichContentClassifier.stripAppleRichLinkPreviews(from: small) }
-            let largeSeconds = Self.fastestSecondsPerCall { _ = RichContentClassifier.stripAppleRichLinkPreviews(from: large) }
-            print("stripAppleRichLinkPreviews \(name) n: \(smallSeconds) s, 4n: \(largeSeconds) s")
-            XCTAssertLessThan(largeSeconds / smallSeconds, 8, name)
+            let ratio = growthRatio(small: input(1_000), large: input(4_000)) {
+                _ = RichContentClassifier.stripAppleRichLinkPreviews(from: $0)
+            }
+            XCTAssertLessThan(ratio, 8, name)
         }
-    }
-
-    /// The fastest of three timings of `body`, each the time per call of as many calls as fill
-    /// 20 ms, on the monotonic clock.
-    private static func fastestSecondsPerCall(_ body: () -> Void) -> TimeInterval {
-        var fastest = TimeInterval.infinity
-        for _ in 0..<3 {
-            let start = ProcessInfo.processInfo.systemUptime
-            var calls = 0
-            var elapsed: TimeInterval = 0
-            repeat {
-                body()
-                calls += 1
-                elapsed = ProcessInfo.processInfo.systemUptime - start
-            } while elapsed < 0.02
-            fastest = min(fastest, elapsed / Double(calls))
-        }
-        return fastest
     }
 }
 
