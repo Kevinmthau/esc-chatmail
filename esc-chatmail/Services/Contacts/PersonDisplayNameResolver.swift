@@ -201,11 +201,14 @@ enum PersonDisplayNameResolver {
     /// rows stored before it did hold Outlook's `'Jacob Laycock'`, which
     /// titles, the Participants sheet and bubble sender names showed with its
     /// quotes, and the quotes kept the address-derived test from seeing it.
+    /// The bidi controls `sanitizeDisplayName` strips from new names are
+    /// stripped here too, for the rows stored before it did.
     private static func normalizedCandidate(_ displayName: String?) -> String? {
         guard let displayName else { return nil }
         let normalized = RegexSanitizer.replace(
             in: EmailNormalizer.strippingWrappingQuotes(
-                displayName.replacingOccurrences(of: "\"", with: "")
+                EmailNormalizer.strippingBidiControls(displayName)
+                    .replacingOccurrences(of: "\"", with: "")
             ),
             regex: RegexSanitizer.whitespaceRunRegex,
             with: " "

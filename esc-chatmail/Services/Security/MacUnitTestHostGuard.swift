@@ -16,11 +16,14 @@ enum MacUnitTestHostGuard {
         guard isRunningUnitTests else { return }
 
         let reason: String
-        switch MacUnitTestHostPolicy.verdict(environment: environment) {
+        switch MacUnitTestHostPolicy.verdict(
+            environment: environment,
+            entitlement: SandboxEvidence.processEntitlement
+        ) {
         case .permitted:
             return
         case .refusedOutsideAppSandbox:
-            reason = "This test host has no \(SandboxTripwirePolicy.containerIdentifierEnvironmentKey), so it is not in an App Sandbox container and its Documents and Application Support folders are the user's own. Sign the build with the team; never run Mac tests from a CODE_SIGNING_ALLOWED=NO build."
+            reason = "This test host is not signed into an App Sandbox (its entitlement reads \(SandboxEvidence.processEntitlement)) or has no \(SandboxTripwirePolicy.containerIdentifierEnvironmentKey), so its Documents and Application Support folders may be the user's own. Sign the build with the team; never run Mac tests from a CODE_SIGNING_ALLOWED=NO build."
         case .refusedOutsideMacTestPlan:
             reason = "This test host was not started by Mac.xctestplan (\(MacUnitTestHostPolicy.macTestPlanEnvironmentKey) is not set). Only that plan's suites stay out of the app's real container; the other plans run on an iOS simulator. In Xcode, pick the Mac test plan."
         }

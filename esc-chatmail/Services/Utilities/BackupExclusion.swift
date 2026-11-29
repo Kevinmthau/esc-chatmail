@@ -43,10 +43,10 @@ enum BackupExclusion {
     /// Whether this process may mark files at all. Always on iOS, where every app is
     /// sandboxed; on the Mac only inside an App Sandbox container.
     static func marksFiles(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        evidence: SandboxEvidence = .current
     ) -> Bool {
         #if os(macOS)
-        return SandboxTripwirePolicy.destructiveCleanupVerdict(environment: environment) == .permitted
+        return SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: evidence) == .permitted
         #else
         return true
         #endif

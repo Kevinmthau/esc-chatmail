@@ -440,6 +440,22 @@ describe('applyPersist — creation and routing', () => {
     expect(conversation.inboxUnreadCount).toBe(2)
   })
 
+  // A first name is "better" than none before any shape test, so a spoofed
+  // name titled the chat and became the Person's name (review P2-6).
+  // Revert-check: dropping the `isEmailAddressShapedDisplayName` guard in
+  // `identityParticipants` fails the title assertion, and dropping it from
+  // `addParticipant`'s `personName` fails the Person assertion.
+  it('never titles a chat or names a Person with a name shaped like an address', async () => {
+    await persistMessages([
+      textMessage({ id: 'm1', from: '"security\uff20chase.com" <attacker@evil.example>' }),
+    ])
+    const conversation = (await db.conversations.toArray())[0]!
+    expect(conversation.displayName).toBe('attacker@evil.example')
+    expect((await db.people.get('attacker@evil.example'))?.displayName).toBe('')
+    const participant = await db.msgParticipants.where('messageId').equals('m1').first()
+    expect(participant?.displayName).toBe('security\uff20chase.com')
+  })
+
   it('persists body, participants, people, and attachments with the message', async () => {
     const msg = textMessage({
       id: 'm1',

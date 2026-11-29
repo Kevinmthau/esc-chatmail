@@ -85,7 +85,19 @@ final class SandboxTripwireTests: XCTestCase {
     }
 
     #if os(macOS)
-    /// The tripwire's only signal is `APP_SANDBOX_CONTAINER_ID`, which macOS
+    /// The signed entitlement as the running test host reads it: what the tripwire now asks
+    /// first (mac-platform#6). Run with `codex-test.sh --ci-mac-host`, an ad-hoc-signed host
+    /// whose signature keeps the App Sandbox entitlement.
+    ///
+    /// HONEST SCOPE: this checks the signal in one host, not a code path.
+    func testRealEntitlement_inSandboxedMacTestHost_readsPresent() {
+        let evidence = SandboxEvidence.current
+        print("SANDBOX-EVIDENCE entitlement=\(evidence.entitlement) containerVariable=\(evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? "absent" : "set")")
+        XCTAssertEqual(evidence.entitlement, .present)
+        XCTAssertEqual(SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: evidence), .permitted)
+    }
+
+    /// The tripwire's fallback signal is `APP_SANDBOX_CONTAINER_ID`, which macOS
     /// sets in a sandboxed process. `Scripts/run-tests.sh` runs the Mac plan
     /// only in a test host signed with the App Sandbox entitlement, so this is
     /// where the signal is first seen in a real sandboxed launch of the app.

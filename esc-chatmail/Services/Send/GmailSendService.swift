@@ -21,6 +21,8 @@ final class GmailSendService: ObservableObject {
     /// conversations it may anchor to. Nil in the app: a test learns from it
     /// that a send is waiting behind an Archive, with no sleep.
     let anchorTurnDidEnqueue: (@Sendable () async -> Void)?
+    /// The readings an optimistic send's stamp starts from (`OptimisticSendStampPolicy`).
+    let stampClock: OptimisticSendClock
 
     // MARK: - Initialization
 
@@ -29,13 +31,15 @@ final class GmailSendService: ObservableObject {
         apiClient: (any GmailAPIClientProtocol)? = nil,
         authSession: AuthSession? = nil,
         conversationMutationSerializer: ConversationRollupMutationSerializer = .shared,
-        anchorTurnDidEnqueue: (@Sendable () async -> Void)? = nil
+        anchorTurnDidEnqueue: (@Sendable () async -> Void)? = nil,
+        stampClock: OptimisticSendClock = OptimisticSendClock()
     ) {
         self.viewContext = viewContext
         self.apiClient = apiClient ?? GmailAPIClient.shared
         self.authSession = authSession ?? .shared
         self.conversationMutationSerializer = conversationMutationSerializer
         self.anchorTurnDidEnqueue = anchorTurnDidEnqueue
+        self.stampClock = stampClock
     }
 
     // MARK: - Public API

@@ -14,10 +14,25 @@
 // continuation read, joined or not.
 
 import type { GmailPart } from '../gmail/types'
-import { isAttachmentPart } from './attachments'
 import { hasMeaningfulContent } from './richContent'
 
 export type BodyKind = 'html' | 'plainText'
+
+/**
+ * A file by MIME semantics, whatever its type, a container included: a
+ * filename or an `attachment` disposition (port of
+ * `MIMEBodyExtractor.isAttachmentContentPart`). Such a part is never a body,
+ * nor is anything inside it: a container with a filename is an attachment
+ * whose text is its own content, never the message's. `isAttachmentPart`
+ * (attachments.ts) leaves a `multipart/*` container out and counts a
+ * Content-ID image, which suits attachment rows, not the body; with it this
+ * walk read a named container's text as the body where iOS's skips it.
+ */
+export function isFileContentPart(part: GmailPart): boolean {
+  if ((part.filename?.trim() ?? '') !== '') return true
+  const disposition = part.headers?.find((h) => h.name.toLowerCase() === 'content-disposition')
+  return disposition?.value.toLowerCase().includes('attachment') === true
+}
 
 export interface MimeBody {
   html: string | null
@@ -68,7 +83,7 @@ async function walk(
   budget: ContinuationBudget,
   decodedBody: (part: GmailPart) => Promise<string | null>,
 ): Promise<MimeBody> {
-  if (isAttachmentPart(part)) {
+  if (isFileContentPart(part)) {
     return { html: null, plainText: null }
   }
 
@@ -325,7 +340,7 @@ function kindOfLeafMimeType(mimeType: string | null): BodyKind | null {
 
 /** The kind of body `part` is, when it is a text leaf the walk reads. */
 function bodyLeafKind(part: GmailPart): BodyKind | null {
-  if ((part.parts?.length ?? 0) > 0 || isAttachmentPart(part)) return null
+  if ((part.parts?.length ?? 0) > 0 || isFileContentPart(part)) return null
   return kindOfLeafMimeType(resolvedMimeType(part))
 }
 

@@ -585,7 +585,10 @@ extension DataCleanupService {
     // Bump whenever `EmailNormalizer.isEmailAddressShapedDisplayName` starts
     // recognizing a new shape, so stores that latched an older pass select
     // the rows it missed. V2: quote-wrapped addresses, Outlook's `'addr'`.
-    static let addressShapedPersonNameRepairKey = "hasRepairedAddressShapedPersonNamesV2"
+    // V3: dotless and other-script domains, the full-width ＠ and small ﹫,
+    // and a spaced @ before a dotted domain
+    // (`EmailNormalizer+AddressShapedName.swift`).
+    static let addressShapedPersonNameRepairKey = "hasRepairedAddressShapedPersonNamesV3"
 
     /// One-time repair for `Person.displayName` rows that hold an email
     /// address instead of a name. Before `EmailNormalizer.isBetterDisplayName(_:than:forEmail:)`
@@ -623,8 +626,15 @@ extension DataCleanupService {
             let request = Person.fetchRequest()
             // "@" narrows the scan to candidate rows; the shape test below is
             // the one `isBetterDisplayName` uses, so "Jake @ Studs" is left
-            // alone.
-            request.predicate = NSPredicate(format: "displayName CONTAINS %@", "@")
+            // alone. The full-width ＠ (U+FF20) and small ﹫ (U+FE6B) are the
+            // only characters the shape test folds to "@", and a stored name
+            // can hold either. An @ followed by a combining mark is found too:
+            // SQLite's CONTAINS compares characters, not graphemes (measured;
+            // an in-memory store, evaluating as NSString does, would miss it).
+            request.predicate = NSPredicate(
+                format: "displayName CONTAINS %@ OR displayName CONTAINS %@ OR displayName CONTAINS %@",
+                "@", "\u{FF20}", "\u{FE6B}"
+            )
             request.fetchBatchSize = 100
             request.relationshipKeyPathsForPrefetching = [
                 "conversationParticipations.conversation"
@@ -762,7 +772,7 @@ extension DataCleanupService {
     /// are folded newest-first through `isBetterDisplayName`, starting from
     /// nil, so of two equally good names the newer one wins.
     /// `participations` are the person's message participations
-    /// (`messageParticipations(of:in:)`). Call on their context's queue.
+    /// (`messageParticipations(of:prefetchingMessages:in:)`). Call on their context's queue.
     private static func recoveredHeaderDisplayName(
         fromParticipations participations: [MessageParticipant],
         email: String

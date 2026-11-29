@@ -1322,10 +1322,11 @@ final class IncrementalSyncOrchestrator {
         ttl: TimeInterval = SyncConfig.labelReconciliationTTL,
         forceInterval: TimeInterval = SyncConfig.reconciliationInterval
     ) -> Bool {
-        guard lastReconciliation > 0 else { return false }
-        let elapsed = now - lastReconciliation
-        let requiredInterval = noHistoryChanges ? forceInterval : ttl
-        return elapsed < requiredInterval
+        !WallClockCadence.isDue(
+            lastRun: lastReconciliation,
+            interval: noHistoryChanges ? forceInterval : ttl,
+            now: now
+        )
     }
 
     static func finalizePersistence(
