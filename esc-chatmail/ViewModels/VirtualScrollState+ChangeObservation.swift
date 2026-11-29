@@ -243,19 +243,15 @@ extension VirtualScrollState {
             }
         }
 
-        let changedPersonEmails = Set(contextObjects(
+        let changedPersons = TranscriptPersonChanges(contextObjects(
             forKeys: [NSUpdatedObjectsKey, NSRefreshedObjectsKey],
             in: notification
-        ).compactMap { object -> String? in
-            guard let person = object as? Person else { return nil }
-            let email = EmailNormalizer.normalize(person.email)
-            return email.isEmpty ? nil : email
-        })
+        ))
 
-        if !changedPersonEmails.isEmpty {
+        if !changedPersons.isEmpty {
             for messageID in cachedMessageIDs {
                 guard let row = resolveCachedRow(for: messageID),
-                      row.matchesSenderEmail(in: changedPersonEmails) else {
+                      changedPersons.changeWhatIsShown(by: row) else {
                     continue
                 }
 
@@ -699,15 +695,60 @@ extension VirtualScrollState {
     }
 }
 
-private extension ChatMessageRowModel {
-    func matchesSenderEmail(in emails: Set<String>) -> Bool {
-        [
-            senderInfoEmail,
-            effectiveSenderEmail,
-            senderEmail
-        ]
-        .compactMap { $0 }
-        .map(EmailNormalizer.normalize)
-        .contains { emails.contains($0) }
+/// The Persons a view-context change names, by normalized address, with the two values a
+/// transcript row reads of a Person (`ChatMessageRowModelMapper.map`): its display name, as
+/// `senderInfoDisplayName`, and its address, as `effectiveSenderEmail` where the message's
+/// header names none. Nothing else of a Person reaches a row: the photo is the live
+/// Contacts match and `Person.avatarURL` is dead (CLAUDE.md's Contacts bullet).
+///
+/// A row is re-mapped only where one of those differs from what the row shows
+/// (`changeWhatIsShown(by:)`). Until 2026-11-29 every Person in a change re-mapped every
+/// window row whose sender has its address, with no compare (architecture review 2026-11,
+/// gap-change-propagation-pipeline#1): a merged sync save that refreshed a sender's Person,
+/// or a send that touched the recipients' Persons, re-fetched and re-mapped those rows,
+/// up to the whole window, on the main thread, and every re-map gave the rows they
+/// already had. A merged refresh carries no changed keys, so the compare is of the
+/// Person's current values with the row's, never of `changedValues()`.
+///
+/// Matched by the Person's current address, as before: a Person whose address itself
+/// changed to another one is not matched to the rows of the old one (it never was).
+/// A duplicate Person of the same address whose name differs from the row's re-maps the
+/// row, which then reads its own sender's Person again and shows what it showed.
+private struct TranscriptPersonChanges {
+    private struct Values {
+        let email: String
+        let displayName: String?
+    }
+
+    private let valuesByAddress: [String: [Values]]
+
+    init(_ objects: Set<NSManagedObject>) {
+        var valuesByAddress: [String: [Values]] = [:]
+        for object in objects {
+            guard let person = object as? Person else { continue }
+            let address = EmailNormalizer.normalize(person.email)
+            guard !address.isEmpty else { continue }
+            valuesByAddress[address, default: []].append(
+                Values(email: person.email, displayName: person.displayName)
+            )
+        }
+        self.valuesByAddress = valuesByAddress
+    }
+
+    var isEmpty: Bool { valuesByAddress.isEmpty }
+
+    /// Whether a changed Person of the row's sender address holds another display name
+    /// than the row shows, or, for a row whose header names no address (so its address
+    /// is its Person's), another spelling of the address.
+    func changeWhatIsShown(by row: ChatMessageRowModel) -> Bool {
+        let addresses = Set([row.senderInfoEmail, row.effectiveSenderEmail, row.senderEmail]
+            .compactMap { $0 }
+            .map(EmailNormalizer.normalize))
+        return addresses.contains { address in
+            valuesByAddress[address]?.contains { values in
+                values.displayName != row.senderInfoDisplayName ||
+                    (row.senderEmail == nil && values.email != row.effectiveSenderEmail)
+            } ?? false
+        }
     }
 }
