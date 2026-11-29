@@ -363,6 +363,83 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
         XCTAssertNotNil(fallenBack.lastMessageDate)
     }
 
+    // MARK: - Inline snapshots
+
+    /// The same unsaved changes in `context`: m04 re-homed to the other
+    /// conversation, m01 deleted.
+    private static func stageRehomeAndDelete(
+        conversationID: NSManagedObjectID,
+        otherID: NSManagedObjectID,
+        in context: NSManagedObjectContext
+    ) throws {
+        try context.performAndWait {
+            let other = try XCTUnwrap(context.existingObject(with: otherID) as? Conversation)
+            try message("m04", in: context).conversation = other
+            context.delete(try message("m01", in: context))
+        }
+    }
+
+    /// The inline rollup of a consumed echo's other conversations and of a
+    /// re-homed message's source (`ConversationRollupUpdater.applyRollupSnapshots`)
+    /// stores what the walk stores on both routes, over an unsaved re-home out
+    /// of the conversation and an unsaved delete.
+    ///
+    /// Revert-check: the overlay the inline route hands the reader
+    /// (`overlays[conversation.objectID]` in `applyRollupSnapshots`). Pass nil
+    /// and the source still counts the re-homed and the deleted message.
+    func testInlineRollupSnapshots_boundedRoute_storeWhatTheWalkStores() throws {
+        let (conversationID, otherID) = try seed(mixedRows)
+        let walkedContext = stack.newBackgroundContext()
+        let boundedContext = stack.newBackgroundContext()
+        for context in [walkedContext, boundedContext] {
+            try Self.stageRehomeAndDelete(conversationID: conversationID, otherID: otherID, in: context)
+        }
+
+        walkedContext.performAndWait {
+            ConversationRollupUpdater(boundedRollupThreshold: .max)
+                .applyRollupSnapshots(toConversationsWithIDs: [conversationID, otherID], in: walkedContext)
+        }
+        boundedContext.performAndWait {
+            ConversationRollupUpdater(boundedRollupThreshold: 0)
+                .applyRollupSnapshots(toConversationsWithIDs: [conversationID, otherID], in: boundedContext)
+        }
+
+        for id in [conversationID, otherID] {
+            XCTAssertEqual(try rollupFields(of: id, in: boundedContext), try rollupFields(of: id, in: walkedContext))
+        }
+        // Of the source's three unread INBOX rows, m01 was deleted and m04
+        // re-homed; m06 (INBOX and TRASH) stays.
+        XCTAssertEqual(try rollupFields(of: conversationID, in: boundedContext).inboxUnreadCount, 1)
+        XCTAssertEqual(try rollupFields(of: otherID, in: boundedContext).inboxUnreadCount, 1)
+    }
+
+    /// An inline rollup whose bounded read fails walks the conversation;
+    /// nothing partial is applied.
+    ///
+    /// Revert-check: the walk after the catch in `applyRollupSnapshots`. Skip
+    /// it and the conversation keeps its stored, unrolled fields.
+    func testInlineRollupSnapshots_boundedReadFails_fallBackToTheWalk() throws {
+        let (conversationID, _) = try seed(mixedRows)
+        let walkedContext = stack.newBackgroundContext()
+        let failingContext = MessageFetchFailingAfterFirstContext(
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
+
+        walkedContext.performAndWait {
+            ConversationRollupUpdater(boundedRollupThreshold: .max)
+                .applyRollupSnapshots(toConversationsWithIDs: [conversationID], in: walkedContext)
+        }
+        failingContext.performAndWait {
+            ConversationRollupUpdater(boundedRollupThreshold: 0)
+                .applyRollupSnapshots(toConversationsWithIDs: [conversationID], in: failingContext)
+        }
+
+        XCTAssertGreaterThan(failingContext.failedFetches, 0, "No bounded read failed")
+        let walked = try rollupFields(of: conversationID, in: walkedContext)
+        XCTAssertEqual(try rollupFields(of: conversationID, in: failingContext), walked)
+        XCTAssertNotNil(walked.lastMessageDate)
+    }
+
     /// A conversation whose title comes from its messages' From names: two
     /// participants whose stored names are empty, and messages naming them.
     private func seedTitledConversation() throws -> NSManagedObjectID {

@@ -1841,6 +1841,15 @@ final class GoldenCorpusReplayTests: XCTestCase {
             }
         }
 
+        XCTAssertFalse(corpus.htmlTagDetectionCases.isEmpty, "htmlTagDetectionCases is empty")
+        for scenario in corpus.htmlTagDetectionCases {
+            XCTAssertEqual(
+                ChatBubbleTextProcessor.containsHTMLTags(scenario.input),
+                scenario.expectedContainsHTMLTags,
+                scenario.notes ?? "HTML tag detection mismatch for scenario \(scenario.id)"
+            )
+        }
+
         for scenario in corpus.displayPolicyCases {
             XCTContext.runActivity(named: "displayPolicy:\(scenario.id)") { _ in
                 let shouldShowPreview = MessageDisplayPolicy.shouldShowHTMLPreview(.init(
@@ -2032,6 +2041,7 @@ private struct GoldenCorpus: Decodable {
     let htmlToBubbleTextCases: [HTMLToBubbleTextCase]
     let rawSourceHTMLRecoveryCases: [RawSourceHTMLRecoveryCase]
     let richHTMLDetectionCases: [RichHTMLDetectionCase]
+    let htmlTagDetectionCases: [HTMLTagDetectionCase]
     let displayPolicyCases: [DisplayPolicyCase]
     let conversationListSnippetCases: [ConversationListSnippetCase]
     let cleanedSnippetCases: [CleanedSnippetCase]
@@ -2044,6 +2054,7 @@ private struct GoldenCorpus: Decodable {
         case htmlToBubbleTextCases
         case rawSourceHTMLRecoveryCases
         case richHTMLDetectionCases
+        case htmlTagDetectionCases
         case displayPolicyCases
         case conversationListSnippetCases
         case cleanedSnippetCases
@@ -2058,6 +2069,7 @@ private struct GoldenCorpus: Decodable {
         htmlToBubbleTextCases = try container.decodeIfPresent([HTMLToBubbleTextCase].self, forKey: .htmlToBubbleTextCases) ?? []
         rawSourceHTMLRecoveryCases = try container.decodeIfPresent([RawSourceHTMLRecoveryCase].self, forKey: .rawSourceHTMLRecoveryCases) ?? []
         richHTMLDetectionCases = try container.decodeIfPresent([RichHTMLDetectionCase].self, forKey: .richHTMLDetectionCases) ?? []
+        htmlTagDetectionCases = try container.decodeIfPresent([HTMLTagDetectionCase].self, forKey: .htmlTagDetectionCases) ?? []
         displayPolicyCases = try container.decodeIfPresent([DisplayPolicyCase].self, forKey: .displayPolicyCases) ?? []
         conversationListSnippetCases = try container.decodeIfPresent([ConversationListSnippetCase].self, forKey: .conversationListSnippetCases) ?? []
         cleanedSnippetCases = try container.decode([CleanedSnippetCase].self, forKey: .cleanedSnippetCases)
@@ -2094,6 +2106,15 @@ private struct RichHTMLDetectionCase: Decodable {
     let id: String
     let inputHTML: String
     let expectedHasRichHTMLContent: Bool
+    let notes: String?
+}
+
+/// `ChatBubbleTextProcessor.containsHTMLTags`, and web's port of it, on inputs where the web
+/// app's old JavaScript regex answered other than ICU's.
+private struct HTMLTagDetectionCase: Decodable {
+    let id: String
+    let input: String
+    let expectedContainsHTMLTags: Bool
     let notes: String?
 }
 

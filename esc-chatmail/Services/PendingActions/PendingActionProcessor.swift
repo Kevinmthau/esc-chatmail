@@ -80,12 +80,7 @@ extension PendingActionsManager {
 
         return await context.perform {
             let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
-            let statusPredicate = NSPredicate(format: "status == %@", "processing")
-            let stalePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
-                NSPredicate(format: "lastAttempt == nil"),
-                NSPredicate(format: "lastAttempt < %@", cutoffDate as NSDate)
-            ])
-            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [statusPredicate, stalePredicate])
+            request.predicate = Self.stuckProcessingPredicate(staleProcessingCutoff: cutoffDate)
 
             do {
                 let stuckActions = try context.fetch(request)
@@ -154,13 +149,34 @@ extension PendingActionsManager {
         ])
     }
 
-    private nonisolated static func stuckProcessingPredicate(
-        staleProcessingCutoff: Date
+    /// A `processing` row whose attempt is older than the cutoff, or has none, or is dated more
+    /// than `WallClockCadence.futureTolerance` ahead of `now`: an attempt stamped before the clock
+    /// was set back read as fresh, and the row waited that long and ten minutes more to be
+    /// recovered (gap-wall-clock-time#3). Safe because recovery runs inside the exclusive
+    /// pending-actions run and every action is an idempotent label change, never a send. The
+    /// disjunct only adds rows: the `lastAttempt == nil` one stays.
+    ///
+    /// What reprocessing a recovered row does: `recoverStuckProcessingActions` sets it `failed`,
+    /// and the queue runs it again through `ActionExecutor`, whose seven actions (mark read and
+    /// unread, archive one or a conversation, star, unstar, report spam) are each a Gmail
+    /// `modify` or `batchModify` of labels, and none sends (`WallClockCadenceTests` runs every
+    /// one through the executor). The retry spends one unit of the row's budget. Applied twice
+    /// in a row, a label change leaves the message as once. Not when its opposite completed in
+    /// between: an action Gmail applied whose `completed` save failed stays `processing`, a
+    /// later opposite one (mark unread after mark read) completes meanwhile, and the recovered
+    /// first one is applied again after it, leaving the message as the earlier tap left it.
+    /// That window is as old as this recovery; the disjunct below only opens it for a row
+    /// stamped ahead of now, which before waited for its stamp to come within the cutoff.
+    nonisolated static func stuckProcessingPredicate(
+        staleProcessingCutoff: Date,
+        now: Date = Date()
     ) -> NSPredicate {
+        let futureCutoff = now.addingTimeInterval(WallClockCadence.futureTolerance)
         let statusPredicate = NSPredicate(format: "status == %@", "processing")
         let stalePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
             NSPredicate(format: "lastAttempt == nil"),
-            NSPredicate(format: "lastAttempt < %@", staleProcessingCutoff as NSDate)
+            NSPredicate(format: "lastAttempt < %@", staleProcessingCutoff as NSDate),
+            NSPredicate(format: "lastAttempt > %@", futureCutoff as NSDate)
         ])
         return NSCompoundPredicate(andPredicateWithSubpredicates: [statusPredicate, stalePredicate])
     }
