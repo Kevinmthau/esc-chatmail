@@ -1,0 +1,180 @@
+import XCTest
+@testable import esc_chatmail
+
+/// `AttachmentDownloadSlots` and `AttachmentTransferDeadline`: two transfers at a time, a
+/// person's request first, a wait that ends when its task is cancelled, and a deadline scaled to
+/// the attachment's size that cancels the transfer when it passes.
+final class AttachmentDownloadSlotsTests: XCTestCase {
+
+    // MARK: - Slots
+
+    /// Two transfers hold slots at once; a third waits until one is given back, and then holds it.
+    ///
+    /// Revert-check: the `inUse < capacity` admission in `AttachmentDownloadSlots.acquire` (the
+    /// third holds a slot at once).
+    func testAcquire_twoAtATime_theThirdWaitsUntilOneIsGivenBack() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 2)
+        try await slots.acquire(.shown)
+        try await slots.acquire(.shown)
+
+        let third = Task { try await slots.acquire(.shown) }
+        try await waitUntil { await slots.occupancy() == (2, 1) }
+        await slots.release()
+        try await third.value
+
+        let occupancy = await slots.occupancy()
+        XCTAssertEqual(occupancy.inUse, 2)
+        XCTAssertEqual(occupancy.waiting, 0)
+    }
+
+    /// A slot given back goes to the first `asked` wait before an earlier `shown` one, and a
+    /// `shown` wait asked for again (`promote`) is served as `asked`, in its place.
+    ///
+    /// Revert-check, one at a time: the `asked` search in `AttachmentDownloadSlots.release` (the
+    /// earlier `shown` wait is served first), and the priority write in `promote` (the promoted
+    /// wait is served after the later `asked` one).
+    func testRelease_servesAnAskedWaitFirst_andAPromotedOneInItsPlace() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        try await slots.acquire(.asked)
+        let order = ServedOrder()
+        let promotedTicket = UUID()
+
+        let promoted = Task { try await slots.acquire(.shown, ticket: promotedTicket); await order.append("promoted") }
+        try await waitUntil { await slots.occupancy().waiting == 1 }
+        let shown = Task { try await slots.acquire(.shown); await order.append("shown") }
+        try await waitUntil { await slots.occupancy().waiting == 2 }
+        let asked = Task { try await slots.acquire(.asked); await order.append("asked") }
+        try await waitUntil { await slots.occupancy().waiting == 3 }
+        await slots.promote(promotedTicket)
+
+        for _ in 0..<3 {
+            await slots.release()
+            let served = await order.count
+            try await waitUntil { await order.count == served + 1 }
+        }
+        _ = try await (promoted.value, shown.value, asked.value)
+
+        let served = await order.names
+        XCTAssertEqual(served, ["promoted", "asked", "shown"])
+    }
+
+    /// A wait whose task is cancelled ends at once with `CancellationError` and holds no slot.
+    ///
+    /// Revert-check: the cancellation handler's `withdraw` in `AttachmentDownloadSlots.acquire`
+    /// (the wait never ends; the test fails at its bound rather than hanging).
+    func testAcquire_cancelledWhileWaiting_throwsAndHoldsNoSlot() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        try await slots.acquire(.shown)
+        let waiting = Task { try await slots.acquire(.asked) }
+        try await waitUntil { await slots.occupancy().waiting == 1 }
+
+        waiting.cancel()
+        let outcome = await withDeadline(seconds: 5) { await waiting.result }
+
+        let result = try XCTUnwrap(outcome, "the cancelled wait did not end")
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        let occupancy = await slots.occupancy()
+        XCTAssertEqual(occupancy.inUse, 1)
+        XCTAssertEqual(occupancy.waiting, 0)
+        await slots.release()
+        let afterRelease = await slots.occupancy()
+        XCTAssertEqual(afterRelease.inUse, 0)
+    }
+
+    // MARK: - Deadline
+
+    /// A minute plus the response's time at 16 KB/s, and never more than the session's cap,
+    /// which a size that was not reported gets.
+    ///
+    /// Revert-check: `AttachmentTransferDeadline.seconds(forByteSize:)` answering the cap for
+    /// every size (the one-megabyte case).
+    func testDeadline_scalesWithSize_underTheSessionsCap() {
+        let cap = NetworkConfig.attachmentTransferResourceTimeout
+        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 0), cap)
+        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: -1), cap)
+        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 1_048_576), 60 + 1.4 * 64, accuracy: 0.001)
+        XCTAssertEqual(AttachmentTransferDeadline.seconds(forByteSize: 100_000_000), cap)
+    }
+
+    /// A transfer still running at its deadline is cancelled and the run throws
+    /// `APIError.timeout`, at once, and a file it hands back late is removed.
+    ///
+    /// Revert-check, one at a time: the deadline child in `AttachmentTransferDeadline.run` (the
+    /// run waits for the transfer), and the late file's removal there (the file stays).
+    func testRun_pastTheDeadline_throwsATimeout_andRemovesALateFile() async throws {
+        let late = FileManager.default.temporaryDirectory.appendingPathComponent("late-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: late) }
+        let clock = ContinuousClock()
+
+        var thrown: Error?
+        let elapsed = await clock.measure {
+            do {
+                _ = try await AttachmentTransferDeadline.run(seconds: 0.05) {
+                    // Ignores cancellation, as a transfer finishing its last write might.
+                    usleep(300_000)
+                    try Data("late".utf8).write(to: late)
+                    return late
+                }
+            } catch {
+                thrown = error
+            }
+        }
+
+        guard case .timeout? = thrown as? APIError else {
+            return XCTFail("expected APIError.timeout, got \(String(describing: thrown))")
+        }
+        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: late.path))
+    }
+
+    /// A caller cancelled during the transfer (a sign-out's drain) ends it at once: the transfer
+    /// is a child task.
+    ///
+    /// Revert-check: the transfer run as an unstructured `Task` in `AttachmentTransferDeadline.run`
+    /// (the run waits out the transfer's sleep).
+    func testRun_callerCancelled_endsTheTransferAtOnce() async throws {
+        let started = AsyncFlag()
+        let run = Task {
+            try await AttachmentTransferDeadline.run(seconds: 60) {
+                await started.set()
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                return URL(fileURLWithPath: "/dev/null")
+            }
+        }
+        try await waitUntil { await started.isSet }
+        run.cancel()
+
+        let outcome = await withDeadline(seconds: 5) { await run.result }
+
+        let result = try XCTUnwrap(outcome, "the cancelled run did not end")
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+    }
+
+    // MARK: - Helpers
+
+    private func waitUntil(
+        timeout: TimeInterval = 5,
+        pollIntervalNanoseconds: UInt64 = 5_000_000,
+        _ condition: @escaping () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()) {
+            if Date() > deadline {
+                XCTFail("condition not met within \(timeout) s")
+                return
+            }
+            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+    }
+}
+
+private actor ServedOrder {
+    private(set) var names: [String] = []
+    var count: Int { names.count }
+    func append(_ name: String) { names.append(name) }
+}
+
+private actor AsyncFlag {
+    private(set) var isSet = false
+    func set() { isSet = true }
+}

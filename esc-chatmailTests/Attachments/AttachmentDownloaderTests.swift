@@ -1245,6 +1245,154 @@ final class AttachmentDownloaderTests: XCTestCase {
         }
     }
 
+    // MARK: - Slots and deadline
+
+    /// Three attachments asked for at once transfer two at a time: the third request is sent
+    /// only once one of the first two has ended.
+    ///
+    /// Revert-check: the `downloadSlots.acquire` around the transfer in
+    /// `AttachmentDownloader.performAttachmentDownload` (three run at once).
+    @MainActor
+    func testDownloads_threeAskedAtOnce_transferTwoAtATime() async throws {
+        let attachments = try makeQueuedTextAttachments(count: 3)
+        let gate = TransferGate()
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { _, _ in
+            await gate.pass()
+            return Data("bytes".utf8)
+        }
+        let slots = AttachmentDownloadSlots()
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            downloadSlots: slots
+        )
+        defer { attachments.forEach { removeDownloadedFiles(of: $0) } }
+
+        let downloads = attachments.map { attachment in
+            Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown) }
+        }
+        await waitUntilAsync { await slots.occupancy() == (2, 1) }
+        let insideBeforeOpening = await gate.inside
+        await gate.open()
+        for download in downloads { await download.value }
+
+        let mostAtOnce = await gate.mostAtOnce
+        XCTAssertEqual(insideBeforeOpening, 2)
+        XCTAssertEqual(mostAtOnce, 2)
+        XCTAssertEqual(apiClient.getAttachmentCallCountSnapshot(), 3)
+        for attachment in attachments {
+            let state = try await fetchAttachmentState(objectID: attachment.objectID)
+            XCTAssertEqual(state.state, .downloaded)
+        }
+    }
+
+    /// A transfer still running at its deadline is cancelled, and the row is marked failed as
+    /// for any timed-out download.
+    ///
+    /// Revert-check: `AttachmentTransferDeadline.run` around the transfer in
+    /// `AttachmentDownloader.performAttachmentDownload` (the transfer runs its 30 s and the test
+    /// fails its bound).
+    @MainActor
+    func testDownload_pastItsDeadline_isCancelledAndMarkedFailed() async throws {
+        let attachment = try XCTUnwrap(makeQueuedTextAttachments(count: 1).first)
+        defer { removeDownloadedFiles(of: attachment) }
+        let cancelled = CancellationFlag()
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { _, _ in
+            do {
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            } catch {
+                await cancelled.set()
+                throw error
+            }
+            return Data("bytes".utf8)
+        }
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            transferDeadline: { _ in 0.1 }
+        )
+
+        let finished = await withDeadline(seconds: 10) { @MainActor in
+            await downloader.downloadAttachmentIfNeeded(for: attachment)
+            return true
+        }
+
+        XCTAssertEqual(finished, true, "the download outlived its deadline")
+        let wasCancelled = await cancelled.isSet
+        XCTAssertTrue(wasCancelled)
+        let state = try await fetchAttachmentState(objectID: attachment.objectID)
+        XCTAssertEqual(state.state, .failed)
+        XCTAssertNotNil(state.lastDownloadFailedAt)
+    }
+
+    /// A sign-out's drain ends a download waiting for a slot as well as the one transferring,
+    /// and leaves no wait behind.
+    ///
+    /// Revert-check: `AttachmentDownloadSlots.acquire`'s cancellation handler (the waiting
+    /// download never ends and the drain fails its bound).
+    @MainActor
+    func testCancelAndAwaitAllDownloads_endsADownloadWaitingForASlot() async throws {
+        let attachments = try makeQueuedTextAttachments(count: 2)
+        defer { attachments.forEach { removeDownloadedFiles(of: $0) } }
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { _, _ in
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            return Data("bytes".utf8)
+        }
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            downloadSlots: slots
+        )
+        let downloads = attachments.map { attachment in
+            Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: attachment) }
+        }
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+
+        let drained = await withDeadline(seconds: 10) { @MainActor in
+            await downloader.cancelAndAwaitAllDownloads()
+            return true
+        }
+
+        XCTAssertEqual(drained, true, "the drain waited on a queued download")
+        for download in downloads { await download.value }
+        let occupancy = await slots.occupancy()
+        XCTAssertEqual(occupancy.inUse, 0)
+        XCTAssertEqual(occupancy.waiting, 0)
+    }
+
+    /// Queued text attachments, one message each, saved.
+    @MainActor
+    private func makeQueuedTextAttachments(count: Int) throws -> [Attachment] {
+        AttachmentPaths.setupDirectories()
+        let attachments = (0..<count).map { index -> Attachment in
+            let message = MessageBuilder()
+                .withId("message-slot-\(index)-\(UUID().uuidString)")
+                .withAttachments()
+                .build(in: viewContext)
+            return AttachmentBuilder()
+                .withId("attachment-slot-\(index)-\(UUID().uuidString)")
+                .withFilename("notes.txt")
+                .withMimeType("text/plain")
+                .withByteSize(5)
+                .queued()
+                .forMessage(message)
+                .build(in: viewContext)
+        }
+        try saveViewContext()
+        return attachments
+    }
+
+    @MainActor
+    private func removeDownloadedFiles(of attachment: Attachment) {
+        guard let messageId = attachment.message?.id, let attachmentId = attachment.id else { return }
+        AttachmentPaths.deleteFile(at: AttachmentPaths.originalPath(messageId: messageId, attachmentId: attachmentId, ext: "txt"))
+        AttachmentPaths.deleteFile(at: AttachmentPaths.previewPath(messageId: messageId, attachmentId: attachmentId))
+    }
+
     @MainActor
     func testConcurrentReusedAttachmentIDKeepsMessageFilesAndRollbackIsolated() async throws {
         let sharedAttachmentID = "shared-remote-attachment-\(UUID().uuidString)"
@@ -1296,11 +1444,14 @@ final class AttachmentDownloaderTests: XCTestCase {
         apiClient.getAttachmentOperation = { messageId, _ in
             try await requestGate.perform(messageId: messageId)
         }
+        // Three slots: the gate holds every request until all three are in flight, and the
+        // downloader's own two slots would hold the third back.
         let downloader = AttachmentDownloader(
             apiClient: apiClient,
             coreDataStack: CoreDataStack(
                 persistentContainerForTesting: testStack.persistentContainer
-            )
+            ),
+            downloadSlots: AttachmentDownloadSlots(capacity: 3)
         )
 
         let firstTask = Task { @MainActor in
@@ -2415,6 +2566,24 @@ final class AttachmentDownloaderTests: XCTestCase {
         }
     }
 
+    /// `waitUntil` for a condition that awaits.
+    private func waitUntilAsync(
+        timeout: TimeInterval = 5.0,
+        pollIntervalNanoseconds: UInt64 = 10_000_000,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: @escaping () async -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()) {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+    }
+
     private func makeSynthesizedInlineMessage(
         messageID: String,
         data: Data,
@@ -2636,4 +2805,33 @@ private final class SynchronousCallCounter: @unchecked Sendable {
         value += 1
         lock.unlock()
     }
+}
+
+/// Transfers that wait at a gate until the test opens it, counting how many are inside at once.
+private actor TransferGate {
+    private(set) var inside = 0
+    private(set) var mostAtOnce = 0
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func pass() async {
+        inside += 1
+        mostAtOnce = max(mostAtOnce, inside)
+        if !isOpen {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        inside -= 1
+    }
+
+    func open() {
+        isOpen = true
+        let resumed = waiting
+        waiting.removeAll()
+        resumed.forEach { $0.resume() }
+    }
+}
+
+private actor CancellationFlag {
+    private(set) var isSet = false
+    func set() { isSet = true }
 }
