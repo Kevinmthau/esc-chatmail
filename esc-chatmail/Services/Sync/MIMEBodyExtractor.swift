@@ -404,7 +404,10 @@ enum MIMEBodyExtractor {
     }
 
     /// A file by MIME semantics: a filename, or an `attachment` disposition.
-    /// Such a part is never a body, whatever its type.
+    /// Such a part is never a body, whatever its type, a container included:
+    /// a named container's text is the attachment's own content. Web's
+    /// `mimeBody.ts` ports it as `isFileContentPart`, for its walk and its
+    /// probe both.
     static func isAttachmentContentPart(_ part: MessagePart) -> Bool {
         let trimmedFilename = part.filename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedFilename.isEmpty {
