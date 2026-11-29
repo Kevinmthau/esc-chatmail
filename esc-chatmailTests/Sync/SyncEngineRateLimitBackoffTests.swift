@@ -8,8 +8,8 @@ import XCTest
 ///
 /// HONEST SCOPE: a run that finishes with its fetches rate limited cannot be driven through
 /// the engine here (a successful incremental run needs `AuthSession`'s account). That arm is
-/// pinned through `recordRateLimitOutcome(fetchesEndedRateLimited:)`, and the flag it reads
-/// in `IncrementalSyncCursorTests` and `MessageFetcherTests`.
+/// pinned through `recordRateLimitOutcome(_:)`, and the evidence it reads in
+/// `IncrementalSyncCursorTests` and `MessageFetcherTests`.
 @MainActor
 final class SyncEngineRateLimitBackoffTests: XCTestCase {
     private static let cleanupKey = "hasDoneDuplicateCleanupV1"
@@ -77,19 +77,26 @@ final class SyncEngineRateLimitBackoffTests: XCTestCase {
     }
 
     /// A run whose request Gmail refused for a rate limit, after the client's own retries,
-    /// opens the wait too, and a Retry-After longer than its first minute lengthens it.
+    /// opens the wait too. Its Retry-After is the longest the client hands on
+    /// (`NetworkConfig.maxRetryAfterSeconds`), which is no longer than the first wait: the
+    /// Retry-After floor moves no wait today and is a guard for a later change of that cap.
     ///
     /// Revert-check: the `SyncRateLimitBackoff.limit(namedBy:)` recording in
     /// `SyncEngine.runSyncTask`'s failure arm (the next run starts).
-    func testRateLimitedRun_waitsAtLeastItsRetryAfter() async throws {
+    func testRateLimitedRun_opensTheWait() async throws {
         let coordinator = SyncRunCoordinator()
         let engine = makeEngine(coordinator: coordinator)
-        try await runToFailure(engine, coordinator: coordinator, with: APIError.rateLimited(retryAfter: 180))
+        try await runToFailure(
+            engine,
+            coordinator: coordinator,
+            with: APIError.rateLimited(retryAfter: NetworkConfig.maxRetryAfterSeconds)
+        )
+        XCTAssertLessThanOrEqual(NetworkConfig.maxRetryAfterSeconds, SyncRateLimitBackoff.initialDelay)
 
-        clock.advance(by: 179)
-        let beforeTheRetryAfter = await engine.triggerIncrementalSyncIfPossible(completion: { _ in false })
-        guard case .skippedRateLimitBackoff = beforeTheRetryAfter else {
-            return XCTFail("Expected the run to be refused, got \(beforeTheRetryAfter)")
+        clock.advance(by: SyncRateLimitBackoff.initialDelay - 1)
+        let beforeTheWait = await engine.triggerIncrementalSyncIfPossible(completion: { _ in false })
+        guard case .skippedRateLimitBackoff = beforeTheWait else {
+            return XCTFail("Expected the run to be refused, got \(beforeTheWait)")
         }
 
         clock.advance(by: 1)
@@ -166,18 +173,24 @@ final class SyncEngineRateLimitBackoffTests: XCTestCase {
         XCTAssertEqual(engine.rateLimitBackoff, SyncRateLimitBackoff())
     }
 
-    /// A run that finished with its fetches rate limited waits; one that finished with none
-    /// ends the wait, because the limit has lifted.
+    /// A run whose slice's fetches ended rate limited waits; one whose fetches ended with none
+    /// ends the wait, because the limit has lifted; and a run that fetched no slice (a history
+    /// recovery, the initial-sync fallback) leaves it as it was.
     ///
-    /// Revert-check: either arm of `SyncEngine.recordRateLimitOutcome`.
-    func testFinishedRun_rateLimitedFetchesWait_andAnUnlimitedRunEndsIt() {
+    /// Revert-check: each arm of `SyncEngine.recordRateLimitOutcome`, the `.none` one made
+    /// `recordUnlimitedRun()` (the wait ends after the recovery).
+    func testFinishedRun_rateLimitedFetchesWait_unlimitedOnesEndIt_andOthersLeaveIt() {
         let engine = makeEngine(coordinator: SyncRunCoordinator())
 
-        engine.recordRateLimitOutcome(fetchesEndedRateLimited: true)
+        engine.recordRateLimitOutcome(.limited)
         XCTAssertFalse(engine.rateLimitBackoff.admitsRun(now: clock.now()))
         XCTAssertEqual(engine.rateLimitBackoff.consecutiveLimitedRuns, 1)
 
-        engine.recordRateLimitOutcome(fetchesEndedRateLimited: false)
+        engine.recordRateLimitOutcome(.none)
+        XCTAssertFalse(engine.rateLimitBackoff.admitsRun(now: clock.now()), "A run that fetched no slice proves nothing")
+        XCTAssertEqual(engine.rateLimitBackoff.consecutiveLimitedRuns, 1)
+
+        engine.recordRateLimitOutcome(.unlimited)
         XCTAssertTrue(engine.rateLimitBackoff.admitsRun(now: clock.now()))
         XCTAssertEqual(engine.rateLimitBackoff.consecutiveLimitedRuns, 0)
     }
@@ -197,7 +210,7 @@ final class SyncEngineRateLimitBackoffTests: XCTestCase {
         let endRuns = body.ranges(of: "await syncRunCoordinator.endRun(syncRunTask.run)")
         XCTAssertEqual(endRuns.count, 4, "One endRun in each arm")
 
-        let success = try XCTUnwrap(body.range(of: "recordRateLimitOutcome(fetchesEndedRateLimited:"))
+        let success = try XCTUnwrap(body.range(of: "recordRateLimitOutcome(result?.rateLimitEvidence"))
         XCTAssertLessThan(success.lowerBound, endRuns[0].lowerBound, "Recorded before the success arm's endRun")
         let failure = try XCTUnwrap(body.range(of: "SyncRateLimitBackoff.limit(namedBy: error)"))
         XCTAssertGreaterThan(failure.lowerBound, endRuns[2].lowerBound, "In the failure arm")

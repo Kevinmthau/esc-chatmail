@@ -14,6 +14,10 @@ final class SyncRateLimitBackoffTests: XCTestCase {
         XCTAssertEqual(delays, [0, 60, 120, 240, 480, 900, 900, 900])
     }
 
+    /// A guard for a later change of the client's cap: today it hands on no Retry-After over
+    /// `NetworkConfig.maxRetryAfterSeconds` (60 s), no longer than the first wait, so the floor
+    /// moves no wait the app makes.
+    ///
     /// Revert-check: the `max(backoff, …)` in `SyncRateLimitBackoff.delay` replaced by `backoff`
     /// waits a minute after Gmail asked for five.
     func testDelay_isNeverLessThanARetryAfter_upToTheMaximum() {

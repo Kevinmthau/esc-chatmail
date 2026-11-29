@@ -24,12 +24,14 @@ struct IncrementalSyncResult: Sendable {
     /// frozen slice. False too on the initial-sync fallback, history recovery
     /// and the app refresh's deferrals, which have no continuation token.
     let hasDurableContinuation: Bool
-    /// True when a message GET of the history slice was still refused for a
-    /// rate limit when the run's fetches ended (its last pass, or the pass an
-    /// app refresh could not wait out): Gmail was limiting the account, and
-    /// `SyncEngine` waits before the next run (`SyncRateLimitBackoff`). False
-    /// on every path that fetches no slice.
-    var messageFetchesEndedRateLimited = false
+    /// What the history slice's message fetches say about a Gmail rate limit,
+    /// for `SyncEngine`'s wait before the next run (`SyncRateLimitBackoff`):
+    /// `.limited` when a GET was still refused for one when the fetches ended
+    /// (its last pass, or the pass an app refresh could not wait out), else
+    /// `.unlimited`. `.none` on every path that fetches no slice (history
+    /// recovery, the initial-sync fallback, the app refresh's deferrals), whose
+    /// GETs this does not read: they leave the wait as it was, never end it.
+    var rateLimitEvidence: SyncRateLimitBackoff.Evidence = .none
 }
 
 enum IncrementalSyncAccountError: LocalizedError, Equatable {
@@ -390,10 +392,17 @@ final class IncrementalSyncOrchestrator {
             let replayPartition = await HeldSliceReplayFilter.partition(
                 historyResult.newMessageIds,
                 isReplayOfHeldSlice: activeStrikes.count > 0,
+                lastFailingSetIsStaged: !(await failureTracker.hasUnstagedFailingSet),
                 in: context
             )
             if !replayPartition.skippedStoredIds.isEmpty {
                 log.info("Replaying a held history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
+                // Rolled up as if fetched: a held run that threw after a batch save rolled its
+                // tracker back, and its refetch was what tracked them again.
+                await ModificationTracker.shared.trackModifiedConversations(
+                    replayPartition.skippedConversationIDs,
+                    in: modificationTransaction
+                )
             }
             let fetchResult = try await messageFetchPhase.execute(
                 input: replayPartition.idsToFetch,
@@ -720,7 +729,7 @@ final class IncrementalSyncOrchestrator {
                 hadWarnings: fetchResult.hasFailures || historyResult.wasTruncated,
                 needsFollowUp: historyResult.wasTruncated || !advancePlan.shouldAdvance,
                 hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance,
-                messageFetchesEndedRateLimited: !fetchResult.rateLimitedFailedIds.isEmpty
+                rateLimitEvidence: fetchResult.rateLimitedFailedIds.isEmpty ? .unlimited : .limited
             )
 
         } catch let error as APIError {

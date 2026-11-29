@@ -446,7 +446,7 @@ final class SyncEngine: ObservableObject, Sendable {
             // `beginQuiescence()` waits for this run to end, then resets the storage state, so
             // a write after `endRun` could land in the next account.
             recordRunFinished(wasHeld: result.map(Self.wasHeld) ?? false)
-            recordRateLimitOutcome(fetchesEndedRateLimited: result?.messageFetchesEndedRateLimited ?? false)
+            recordRateLimitOutcome(result?.rateLimitEvidence ?? .none)
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .succeeded
         } catch is CancellationError {
@@ -515,13 +515,17 @@ final class SyncEngine: ObservableObject, Sendable {
         publishMailboxHealthVerdict()
     }
 
-    /// A run finished: one whose fetches ended rate limited opens, or lengthens, the wait
-    /// before the next run; any other ends it, because the limit has lifted.
-    func recordRateLimitOutcome(fetchesEndedRateLimited: Bool) {
-        if fetchesEndedRateLimited {
+    /// A run finished: one whose slice's fetches ended rate limited opens, or lengthens, the
+    /// wait before the next run; one whose fetches ended unlimited ends it, because the limit
+    /// has lifted; and a run that fetched no slice leaves it as it was.
+    func recordRateLimitOutcome(_ evidence: SyncRateLimitBackoff.Evidence) {
+        switch evidence {
+        case .limited:
             recordRunLimited(retryAfter: nil)
-        } else {
+        case .unlimited:
             rateLimitBackoff.recordUnlimitedRun()
+        case .none:
+            break
         }
     }
 

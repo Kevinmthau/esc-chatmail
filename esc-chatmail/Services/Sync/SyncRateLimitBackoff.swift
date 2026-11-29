@@ -18,18 +18,27 @@ import Foundation
 /// starts until the wait is over, and the pacer goes on pacing the GETs of the run that does.
 ///
 /// Three things open or lengthen the wait (`SyncEngine.runSyncTask`, before `endRun`): a run that
-/// failed with `quotaExhausted` or `rateLimited`, and a run that finished with a message GET
-/// still refused for a rate limit when its fetches ended
-/// (`IncrementalSyncResult.messageFetchesEndedRateLimited`). A run that finished with none ends
-/// it. A run that failed for any other reason, or was cancelled, leaves it as it was: it proves
-/// nothing about the limit.
+/// failed with `quotaExhausted` or `rateLimited`, and a run that finished with a message GET of
+/// its history slice still refused for a rate limit when its fetches ended
+/// (`IncrementalSyncResult.rateLimitEvidence`, `.limited`). Only a run whose slice's fetches
+/// ended with none refused (`.unlimited`) ends it. Every other run leaves it as it was: one that
+/// failed for another reason or was cancelled proves nothing about the limit, and a history
+/// recovery or the initial-sync fallback (`.none`) are not read for it, so they cannot end a
+/// wait Gmail may still hold the account to.
 ///
-/// The waits are 1, 2, 4 … minutes up to 15, and never less than a Retry-After Gmail named, as
-/// for the pending-action queue's transient retry. They are wall-clock deadlines, read whenever a
-/// run asks to start, with no timer behind them: a deadline that has passed no longer gates, and
-/// one further off than the longest wait was written by a clock that has since been set back,
-/// and does not gate either. Account-scoped plain state, which `SyncEngine` owns and clears at
-/// every account transition (`resetStorageStateForAccountTransition()`).
+/// The waits are 1, 2, 4 … minutes up to 15. Each is meant to be no shorter than a Retry-After
+/// Gmail named, but today that floor never moves one: the client caps a Retry-After at
+/// `NetworkConfig.maxRetryAfterSeconds` (60 s), the shortest wait is already 60 s, and a
+/// finished run's GETs pass none. The floor is a guard for a later change of that cap. They
+/// are wall-clock deadlines, read whenever a run asks to start, with no timer behind them: a
+/// deadline that has passed no longer gates, and one further off than the longest wait was
+/// written by a clock that has since been set back, and does not gate either. Account-scoped
+/// plain state, which `SyncEngine` owns and clears at every account transition
+/// (`resetStorageStateForAccountTransition()`).
+///
+/// A refused run is no run, so nothing after it runs either: where the refused run was the
+/// foreground's queued continuation, the store maintenance the run before it left to that
+/// continuation (`SyncEngine.runStoreMaintenanceAfterSync`) waits for the next chain of runs.
 ///
 /// Never a request-level limit in `GmailAPIClient`, and never fed to its `RateLimitTracker`,
 /// whose breaker messages.send also meets.
@@ -70,6 +79,16 @@ struct SyncRateLimitBackoff: Equatable {
     /// A run that finished with nothing refused for a limit: the limit has lifted.
     mutating func recordUnlimitedRun() {
         self = SyncRateLimitBackoff()
+    }
+
+    /// What a finished run's fetches say about a limit (`IncrementalSyncResult.rateLimitEvidence`).
+    enum Evidence: Equatable, Sendable {
+        /// The run fetched no history slice, or this was not read: the wait stays as it was.
+        case none
+        /// A GET was still refused for a rate limit when the slice's fetches ended.
+        case limited
+        /// The slice's fetches ended with none refused: the limit has lifted.
+        case unlimited
     }
 
     /// A limit a failed run's error named, with the Retry-After Gmail gave, if any.

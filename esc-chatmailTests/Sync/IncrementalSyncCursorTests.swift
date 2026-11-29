@@ -1334,6 +1334,31 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
     }
 
+    /// A stored conversation whose rollup still says it is in the inbox though its only message
+    /// carries no INBOX label: what a held run that threw after its batch save leaves.
+    private func seedConversationLeftInTheInbox(messageID: String) async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let conversationID = try await context.perform {
+            let conversation = ConversationBuilder()
+                .withParticipantHash("p|left-in-the-inbox")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId(messageID)
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .inConversation(conversation)
+                .build(in: context)
+            message.labels = []
+            conversation.lastMessageDate = message.internalDate
+            conversation.latestInboxDate = message.internalDate
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return conversationID
+    }
+
     /// A stored conversation in the inbox whose only message carries INBOX,
     /// dated well before any reconciliation window.
     private func seedInboxConversation(messageID: String) async throws -> NSManagedObjectID {
@@ -3778,8 +3803,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// says so, and `SyncEngine` waits before the next run (`SyncRateLimitBackoff`). A run
     /// held by a timeout does not.
     ///
-    /// Revert-check: the `messageFetchesEndedRateLimited:` argument of the slice path's
-    /// result in `IncrementalSyncOrchestrator` (the first run reports false).
+    /// Revert-check: the `rateLimitEvidence:` argument of the slice path's result in
+    /// `IncrementalSyncOrchestrator` (the first run reports `.none`).
     @MainActor
     func testHeldRun_rateLimitedToTheEnd_reportsItsFetchesEndedRateLimited() async throws {
         apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageId: "m-stuck"))
@@ -3791,7 +3816,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
 
         XCTAssertTrue(limited.needsFollowUp)
-        XCTAssertTrue(limited.messageFetchesEndedRateLimited)
+        XCTAssertEqual(limited.rateLimitEvidence, .limited)
 
         apiClient.getMessageErrors["m-stuck"] = APIError.timeout
         let timedOut = try await makeOrchestrator().performSync(
@@ -3800,7 +3825,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
 
         XCTAssertTrue(timedOut.needsFollowUp)
-        XCTAssertFalse(timedOut.messageFetchesEndedRateLimited)
+        XCTAssertEqual(timedOut.rateLimitEvidence, .unlimited)
     }
 
     /// A replay of a held slice does not fetch again what the held run already stored
@@ -3896,6 +3921,104 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
 
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A stored row an abandoned or an exhausted ledger row names is fetched again on a replay,
+    /// as a deferred one's is: the ledger is read in any state.
+    ///
+    /// Revert-check: `gmailMessageId IN %@` in `HeldSliceReplayFilter`'s ledger read narrowed
+    /// with `AND state == "deferred"` (neither is fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_fetchesStoredMessagesAbandonedOrExhaustedRowsName() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        for id in ["m-abandoned", "m-exhausted"] {
+            try await seedStoredMessage(id: id, internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+            apiClient.getMessageResponses[id] = makeFullMessage(id: id)
+        }
+        // Not due for the drain, which would fetch it whatever the replay does.
+        try await seedLedgerRow(id: "m-abandoned", state: .abandoned, nextRetryAt: Date(timeIntervalSinceNow: 86_400))
+        try await seedLedgerRow(
+            id: "m-exhausted",
+            state: .exhausted,
+            retryCount: Int16(SyncConfig.maxAbandonedMessageRetries)
+        )
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-abandoned", "m-exhausted"]))
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(Set(apiClient.getMessageCalledIds.filter { $0.hasPrefix("m-") }), ["m-abandoned", "m-exhausted"])
+    }
+
+    /// While the failure tracker holds its staging latch (the last failing set never reached
+    /// the ledger) a replay fetches everything: a stored row whose update failed then has no
+    /// ledger row to say so, and skipped it would be dropped without a trace.
+    ///
+    /// Revert-check: `lastFailingSetIsStaged:` passed `true` in `IncrementalSyncOrchestrator`
+    /// (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_whileTheStagingLatchIsSet_fetchesEverything() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        await failureTracker.recordFailure(fetchFailedIds: ["m-stored"], in: try FailingReadStore.makeFailingContext())
+        let latched = await failureTracker.hasUnstagedFailingSet
+        XCTAssertTrue(latched, "The failing set was not staged")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A replay rolls up the conversations of the rows it does not fetch. A held run that threw
+    /// after a batch save rolled its tracker back, so what that batch saved was never rolled up;
+    /// the replay's refetch used to track those conversations again, and a skipped row does not.
+    ///
+    /// Revert-check: the `trackModifiedConversations(replayPartition.skippedConversationIDs…)`
+    /// in `IncrementalSyncOrchestrator` (the conversation stays in the inbox with no INBOX
+    /// message).
+    @MainActor
+    func testReplayOfAHeldSlice_rollsUpTheConversationsOfTheRowsItSkips() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        let conversationID = try await seedConversationLeftInTheInbox(messageID: "m-stored")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-stuck"]))
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-stored"))
+        let readContext = coreDataStack.newBackgroundContext()
+        let hasInbox = try await readContext.perform {
+            let conversation = try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation)
+            return conversation.hasInbox
+        }
+        XCTAssertFalse(hasInbox, "The skipped row's conversation was rolled up")
+    }
+
+    /// A history recovery's result says nothing about a rate limit, so it cannot end a wait
+    /// Gmail may still hold the account to: only a slice's fetches are read for it.
+    ///
+    /// Revert-check: `rateLimitEvidence`'s default in `IncrementalSyncResult` set to
+    /// `.unlimited`.
+    @MainActor
+    func testHistoryRecovery_reportsNoRateLimitEvidence() async throws {
+        configureCleanRecoveryListing()
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(result.rateLimitEvidence, .none)
     }
 
     /// While any outbound send record exists the replay fetches everything: a record whose
@@ -4296,7 +4419,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     private func seedLedgerRow(
         id: String,
         state: AbandonedSyncMessage.State,
-        retryCount: Int16 = 0
+        retryCount: Int16 = 0,
+        nextRetryAt: Date? = nil
     ) async throws {
         let context = coreDataStack.newBackgroundContext()
         try await context.perform {
@@ -4306,6 +4430,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             record.setValue(Date(timeIntervalSinceNow: -3600), forKey: "abandonedAt")
             record.setValue(retryCount, forKey: "retryCount")
             record.setValue(state.rawValue, forKey: "state")
+            record.setValue(nextRetryAt, forKey: "nextRetryAt")
             try context.save()
         }
     }

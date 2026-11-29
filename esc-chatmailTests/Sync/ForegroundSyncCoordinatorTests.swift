@@ -507,6 +507,48 @@ final class ForegroundSyncCoordinatorTests: XCTestCase {
         XCTAssertFalse(laterRequestAsked, "A plain request inside the gap starts nothing")
     }
 
+    /// A plain request that replaces a queued continuation keeps the continuation's budget,
+    /// not a fresh one: with its own, a chain that had spent its immediate continuations got
+    /// a whole new set.
+    ///
+    /// Revert-check: `min(remainingImmediateFollowUps, deferredSyncRemainingFollowUps)` in the
+    /// private `triggerSyncAfterCurrent` replaced by `remainingImmediateFollowUps` (the queued
+    /// request's completion queues another continuation).
+    func testTriggerSyncAfterCurrent_replacingAQueuedContinuation_keepsItsSpentBudget() async {
+        let syncEngine = MockForegroundSyncEngine()
+        let authSession = MockForegroundSyncAuthSession(isAuthenticated: true)
+        let coordinator = ForegroundSyncCoordinator(
+            syncEngine: syncEngine,
+            authSession: authSession,
+            periodicInterval: 3_600,
+            minimumSyncGap: 0,
+            maxImmediateFollowUpRuns: 1
+        )
+        defer { coordinator.stop(reason: "testCleanup") }
+        let runCanEnd = AsyncGate()
+        syncEngine.onWaitForCurrentSyncToComplete = { await runCanEnd.wait() }
+        syncEngine.requestResults = [.started, .alreadyInProgress, .started]
+
+        coordinator.start(reason: "sceneBecameActive", triggerImmediateSync: true)
+        let firstRunStarted = await waitUntil { syncEngine.triggerIncrementalSyncIfPossibleCalls == 1 }
+        XCTAssertTrue(firstRunStarted)
+        // The run staged a continuation: the chain's one continuation is spent on it, and it
+        // finds another run holding the boundary, so it queues behind it.
+        XCTAssertTrue(syncEngine.completeRequest(at: 0, hasDurableContinuation: true))
+        let continuationQueued = await waitUntil { syncEngine.waitForCurrentSyncToCompleteCalls == 1 }
+        XCTAssertTrue(continuationQueued)
+
+        coordinator.triggerSyncAfterCurrent(reason: "networkPathBecameUsableAfterCurrent", force: false)
+        await runCanEnd.open()
+        let queuedRequestAsked = await waitUntil { syncEngine.triggerIncrementalSyncIfPossibleCalls == 3 }
+        XCTAssertTrue(queuedRequestAsked)
+
+        XCTAssertFalse(
+            syncEngine.completeRequest(at: 2, hasDurableContinuation: true),
+            "The chain had spent its continuations; the replacement queues none"
+        )
+    }
+
     /// A trigger heard in the same turn the session stops starts nothing. The trigger is heard
     /// while the session runs, but `triggerSync` asks in a task of its own, which ran after
     /// `stop()` and asked the engine anyway: on iOS, a sync started after the scene went to the

@@ -50,6 +50,9 @@ final class ForegroundSyncCoordinator {
     /// once the request has run, or the session stopped, it is no longer queued, and what it
     /// held says nothing.
     private var deferredSyncForce = false
+    /// The queued request's budget of immediate continuations. A request that replaces it keeps
+    /// the smaller of the two, as it keeps the force.
+    private var deferredSyncRemainingFollowUps = 0
     /// Bumped by every `stop`. A trigger takes it when it is heard and its task starts nothing
     /// once it has moved (`triggerSync(reason:force:remainingImmediateFollowUps:)`).
     private var sessionStopCount: UInt64 = 0
@@ -195,15 +198,26 @@ final class ForegroundSyncCoordinator {
     /// (`performIncrementalSync`), and a plain request heard during the same run (the periodic
     /// tick, the network path's return) replaced it, so once the run had ended within the
     /// minimum gap of its start the replacement was throttled to nothing and the reply's echo
-    /// waited for the next tick.
+    /// waited for the next tick. It also keeps the smaller budget of immediate continuations:
+    /// with its own, a plain request replacing a queued continuation gave a chain that had spent
+    /// its budget a whole new one.
+    ///
+    /// A request replaced while it is already asking the engine is not taken back: the run it
+    /// asked for starts, and the replacement, forced, waits for it and starts one more. That
+    /// extra sync is accepted.
     private func triggerSyncAfterCurrent(
         reason: String,
         force: Bool,
         remainingImmediateFollowUps: Int
     ) {
-        let force = force || (deferredSyncTask != nil && deferredSyncForce)
+        let replacesAQueuedRequest = deferredSyncTask != nil
+        let force = force || (replacesAQueuedRequest && deferredSyncForce)
+        let remainingImmediateFollowUps = replacesAQueuedRequest
+            ? min(remainingImmediateFollowUps, deferredSyncRemainingFollowUps)
+            : remainingImmediateFollowUps
         deferredSyncTask?.cancel()
         deferredSyncForce = force
+        deferredSyncRemainingFollowUps = remainingImmediateFollowUps
         let taskID = UUID()
         deferredSyncTaskID = taskID
         deferredSyncTask = Task { @MainActor [weak self] in
