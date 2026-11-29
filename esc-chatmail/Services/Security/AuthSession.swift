@@ -375,7 +375,13 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     private var pendingAccountRemovalRequests: Set<AccountRemovalRequest> = []
     private var isAuthenticationTransitionActive = false
     private var isSignedOutCleanupActive = false
-    private var authenticationTransitionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var authenticationTransitionWaiters: [AuthenticationTransitionWaiter] = []
+    /// Which entry path holds the auth-transition gate, and since when, for the stall report.
+    private var authenticationTransitionOwner: (path: AuthenticationTransitionPath, since: ContinuousClock.Instant)?
+    /// Reports a transition that has waited for the gate longer than its threshold
+    /// (architecture review 2026-11, concurrency-model#2, step 3). It only logs: the gate's
+    /// waits stay uncancellable, and no deadline lets one go ahead.
+    private let authenticationTransitionStallWatch: GateStallWatch
 
     init(
         tokenManagerProvider: @escaping @MainActor @Sendable () -> TokenManagerProtocol = { TokenManager.shared },
@@ -513,7 +519,8 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         outboundTaskRegistry: OutboundTaskRegistry? = nil,
         revokeGoogleToken: @escaping @Sendable (String) async throws -> Void = { token in
             try await AuthSession.revokeGoogleToken(token)
-        }
+        },
+        authenticationTransitionStallWatch: GateStallWatch = .standard
     ) {
         self.tokenManagerProvider = tokenManagerProvider
         self.keychainService = keychainService
@@ -542,6 +549,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         self.syncRunCoordinator = syncRunCoordinator
         self.outboundTaskRegistry = outboundTaskRegistry ?? .shared
         self.revokeGoogleToken = revokeGoogleToken
+        self.authenticationTransitionStallWatch = authenticationTransitionStallWatch
         // Don't auto-restore on init
         // The app will call restorePreviousSignIn() AFTER fresh install check
     }
@@ -552,7 +560,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     
     @discardableResult
     func restorePreviousSignIn() async -> AuthRestoreOutcome {
-        await beginAuthenticationTransition()
+        await beginAuthenticationTransition(.restorePreviousSignIn)
         var shouldSweepBackgroundTasksOnTransitionEnd = false
         // Whether this restore ends holding the account. Decided as the transition
         // ends, so every return below either holds the account or lets it go, and
@@ -822,7 +830,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     
     @MainActor
     func signIn(presenting viewController: PresentationAnchor, loginHint: String? = nil) async throws {
-        await beginAuthenticationTransition()
+        await beginAuthenticationTransition(.signIn)
         var shouldSweepBackgroundTasksOnTransitionEnd = false
         defer {
             endAuthenticationTransition(
@@ -984,7 +992,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         // sign-out verdict. Sweep before the first suspension; all later
         // scheduling gates also reject that verdict until cleanup finishes.
         cancelBackgroundTaskRequests()
-        await beginAuthenticationTransition()
+        await beginAuthenticationTransition(.signOut)
         defer {
             // A delivered handler can re-arm while the account drains suspend.
             // Sweep once more at the transition boundary after all such awaits.
@@ -1244,7 +1252,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         let removalRequest = registerAccountRemovalRequest()
         outboundTaskRegistry.closeAdmission()
         cancelBackgroundTaskRequests()
-        await beginAuthenticationTransition()
+        await beginAuthenticationTransition(.signOutAndDisconnect)
         defer {
             cancelBackgroundTaskRequests()
             finishAccountRemovalRequest(removalRequest)
@@ -2512,21 +2520,48 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// either operation can advance `OutboundTaskRegistry`'s generation. In
     /// particular, a bootstrap restore retry waits for interactive sign-in to
     /// publish (or fail), then rechecks `isAuthenticated` under this lease.
-    private func beginAuthenticationTransition() async {
+    ///
+    /// A wait that outlasts the stall watch's threshold logs the waiting path and the owning
+    /// one, and nothing more: the wait goes on until the owner hands the gate over.
+    private func beginAuthenticationTransition(_ path: AuthenticationTransitionPath) async {
         guard isAuthenticationTransitionActive else {
             isAuthenticationTransitionActive = true
+            authenticationTransitionOwner = (path, authenticationTransitionStallWatch.now())
             return
         }
 
-        await withCheckedContinuation { continuation in
-            authenticationTransitionWaiters.append(continuation)
+        let waiterID = UUID()
+        let queuedAt = authenticationTransitionStallWatch.now()
+        let watch = authenticationTransitionStallWatch.watch { [weak self] in
+            await self?.authenticationTransitionStallReport(waiterID: waiterID, path: path, queuedAt: queuedAt)
         }
+        await withCheckedContinuation { continuation in
+            authenticationTransitionWaiters.append(
+                AuthenticationTransitionWaiter(id: waiterID, path: path, continuation: continuation)
+            )
+        }
+        watch.cancel()
+    }
+
+    /// Nil once the waiter has been handed the gate. Names paths and durations only.
+    private func authenticationTransitionStallReport(
+        waiterID: UUID,
+        path: AuthenticationTransitionPath,
+        queuedAt: ContinuousClock.Instant
+    ) -> String? {
+        guard authenticationTransitionWaiters.contains(where: { $0.id == waiterID }) else { return nil }
+        let watch = authenticationTransitionStallWatch
+        let owner = authenticationTransitionOwner.map {
+            "\($0.path.rawValue), which has held it \(watch.secondsSince($0.since)) s"
+        } ?? "an unknown owner"
+        return "Auth transition \(path.rawValue) has waited \(watch.secondsSince(queuedAt)) s for the gate, behind \(owner)"
     }
 
     private func endAuthenticationTransition(sweepIfDurablySignedOut: Bool = false) {
         guard isAuthenticationTransitionActive else { return }
         guard !authenticationTransitionWaiters.isEmpty else {
             isAuthenticationTransitionActive = false
+            authenticationTransitionOwner = nil
             // Background-task handlers re-arm before their worker can ask for
             // the durable verdict. While a transition owns this lease that
             // verdict deliberately fails safe, so a cancelled sign-in (or a
@@ -2539,10 +2574,16 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         }
 
         let nextOwner = authenticationTransitionWaiters.removeFirst()
-        nextOwner.resume()
+        authenticationTransitionOwner = (nextOwner.path, authenticationTransitionStallWatch.now())
+        nextOwner.continuation.resume()
     }
 
 #if DEBUG
+    /// Whether a transition is parked on the auth-transition gate.
+    var hasAuthenticationTransitionWaiterForTesting: Bool {
+        !authenticationTransitionWaiters.isEmpty
+    }
+
     /// Bounded so a regression fails the calling test's next assertion instead
     /// of hanging the whole suite on an unreachable waiter count. Kept short:
     /// tests may call this several times, and each timed-out call burns the
@@ -2554,6 +2595,21 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         }
     }
 #endif
+}
+
+/// The four entry paths that take the auth-transition gate, which a stall report names.
+enum AuthenticationTransitionPath: String, Sendable {
+    case restorePreviousSignIn
+    case signIn
+    case signOut
+    case signOutAndDisconnect
+}
+
+/// A transition waiting for the auth-transition gate, in FIFO order.
+private struct AuthenticationTransitionWaiter {
+    let id: UUID
+    let path: AuthenticationTransitionPath
+    let continuation: CheckedContinuation<Void, Never>
 }
 
 enum AuthError: LocalizedError {
