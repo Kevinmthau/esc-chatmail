@@ -104,10 +104,10 @@ final class ConversationListViewModelPagingTests: XCTestCase {
             let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
             viewModel.loadMoreIfNeeded(currentItem: last)
 
-            // Core Data's own `SELF IN $batch` fills a batched fetch's rows; it reads no row
-            // of its own choosing.
+            // A read by key chooses no row: Core Data's own `SELF IN $batch`, which fills a
+            // batched fetch's rows, and the scan's reads of the rows it listed.
             let scanRequests = observed.executedRequests.dropFirst(requestsBefore).filter {
-                $0.predicate?.predicateFormat != "SELF IN $batch"
+                !($0.predicate?.predicateFormat.hasPrefix("SELF IN ") ?? false)
             }
             XCTAssertFalse(scanRequests.isEmpty)
             XCTAssertTrue(
@@ -121,6 +121,64 @@ final class ConversationListViewModelPagingTests: XCTestCase {
             try freshWindow(limit: 7, searchText: "row"),
             "The paged window is a fresh fetch's prefix"
         )
+    }
+
+    /// A switch to Other, which reads the contact set, waits for the set to be read
+    /// (`ConversationFilterService.filterChangeAwaitsContactSet`), and meanwhile
+    /// `currentFilter` already names Other while the window is still Unread's. A page then
+    /// would read Other's rows past Unread's edge into Unread's window, read rows among the
+    /// unread ones, and under Contacts with no set yet it answers an empty, complete page that
+    /// latched the old window as final (this change's review). So nothing pages until the
+    /// switch reaches the list, which reloads the window then.
+    // Revert-check (one at a time): `guard !filterService.filterChangeAwaitsContactSet` in
+    // `loadMoreIfNeeded` (Other's next rows, Read 0 among them, are paged into the Unread
+    // window), and its term in `backfillConversationWindowIfNeeded` (the archive's backfill
+    // pages Read 0 in).
+    func testLoadMore_whileAFilterSwitchWaitsForTheContactSet_pagesNothing() async throws {
+        func row(_ name: String, date: TimeInterval, unread: Bool) -> Conversation {
+            let conversation = ConversationBuilder()
+                .withDisplayName(name)
+                .withSnippet("snippet")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: date))
+                .withCreatedAt(Date())
+                .build(in: viewContext)
+            conversation.inboxUnreadCount = unread ? 1 : 0
+            return conversation
+        }
+        let unread0 = row("Unread 0", date: 1_000, unread: true)
+        let unread1 = row("Unread 1", date: 999, unread: true)
+        _ = row("Read 0", date: 998, unread: false)
+        _ = row("Unread 2", date: 997, unread: true)
+        _ = row("Read 1", date: 996, unread: false)
+        try viewContext.save()
+        let heldSet = HeldContactSet()
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in await heldSet.load() })
+        let viewModel = makeViewModel(initialLimit: 2, pageSize: 2, filterService: filterService)
+        viewModel.onAppear(in: observed)
+        viewModel.currentFilter = .unread
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
+
+        viewModel.currentFilter = .other
+        await waitUntil { heldSet.isAsked }
+        XCTAssertTrue(filterService.filterChangeAwaitsContactSet, "Precondition: the switch waits for the set")
+        let requestsBefore = observed.executedRequests.count
+        let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+        viewModel.loadMoreIfNeeded(currentItem: last)
+
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
+        XCTAssertEqual(observed.executedRequests.count, requestsBefore, "Nothing is read while the switch waits")
+
+        // A row leaving the window owes a backfill, which waits for the switch too.
+        let archived = try XCTUnwrap(observed.existingObject(with: unread0.objectID) as? Conversation)
+        archived.archivedAt = Date()
+        observed.processPendingChanges()
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread1.objectID])
+        XCTAssertEqual(observed.executedRequests.count, requestsBefore, "No backfill is read while the switch waits")
+
+        heldSet.answer([])
+        await waitUntil { !filterService.filterChangeAwaitsContactSet }
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), try freshWindow(limit: 2, in: observed))
     }
 
     /// A page that reaches the store's end completes the window, so paging stops.
@@ -308,7 +366,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         initialLimit: Int,
         pageSize: Int,
         notificationCenter: NotificationCenter = NotificationCenter(),
-        searchService: ConversationSearchService? = nil
+        searchService: ConversationSearchService? = nil,
+        filterService: ConversationFilterService? = nil
     ) -> ConversationListViewModel {
         ConversationListViewModel(
             dependencies: .forTesting(
@@ -317,7 +376,8 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                 migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
                 contactEmailLoader: { _ in [] },
                 notificationCenter: notificationCenter,
-                searchService: searchService
+                searchService: searchService,
+                filterService: filterService
             ),
             windowProvider: ConversationWindowProvider(
                 configuration: ConversationListWindowConfiguration(
@@ -348,5 +408,24 @@ final class ConversationListViewModelPagingTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+}
+
+/// A contact set whose read the test answers: the filter's switch waits on it.
+@MainActor
+private final class HeldContactSet {
+    private var continuation: CheckedContinuation<Set<String>?, Never>?
+
+    var isAsked: Bool {
+        continuation != nil
+    }
+
+    func load() async -> Set<String>? {
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func answer(_ addresses: Set<String>) {
+        continuation?.resume(returning: addresses)
+        continuation = nil
     }
 }

@@ -75,8 +75,8 @@ final class ConversationListViewModel: ObservableObject {
     /// Set when a window fetch failed and the window on screen is the one from before
     /// it: the next `.syncCompleted` reloads, and only then (`retryOwedWindowReload`),
     /// never every sync, which would refetch the whole window on the main thread after
-    /// each one.
-    private var windowReloadOwed = false
+    /// each one. Readable for tests, which ask whether a failure owed it.
+    private(set) var windowReloadOwed = false
     /// Emails already handed to the person/avatar prefetchers for the current
     /// window generation. Reset when the query changes or the store is
     /// invalidated wholesale, so a genuinely fresh window prefetches again.
@@ -606,6 +606,10 @@ final class ConversationListViewModel: ObservableObject {
 
     func loadMoreIfNeeded(currentItem item: ConversationListItem) {
         guard !listStore.isComplete else { return }
+        // A page would read the new filter's rows past the old filter's window, and under
+        // Contacts with no set yet answer an empty, complete page that latched the old
+        // window as final. The switch reloads the window when the set is read.
+        guard !filterService.filterChangeAwaitsContactSet else { return }
         // Page only when the appearing row sits within preloadThreshold of the
         // window's end; a row that is no longer in the window pages nothing.
         let pagingTriggerItems = filteredConversationItems.suffix(windowProvider.preloadThreshold)
@@ -764,7 +768,9 @@ final class ConversationListViewModel: ObservableObject {
     private func backfillConversationWindowIfNeeded() -> Bool {
         guard observedConversationContext != nil,
               !listStore.isComplete,
-              listStore.visibleItems.count < loadedConversationLimit else {
+              listStore.visibleItems.count < loadedConversationLimit,
+              // As for a page (`loadMoreIfNeeded`): the switch's reload fills the window.
+              !filterService.filterChangeAwaitsContactSet else {
             return false
         }
 

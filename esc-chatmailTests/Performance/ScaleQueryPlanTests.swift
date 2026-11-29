@@ -717,7 +717,8 @@ final class ScaleQueryPlanTests: XCTestCase {
 
     /// A page of a search (`ConversationWindowProvider.fetchPage` under search text), the
     /// in-memory scan begun after the window's last row (architecture review 2026-11,
-    /// conversation-list-ui#2): its every request holds the keyset term, so it reads only the
+    /// conversation-list-ui#2): its listing of the candidates holds the keyset term (and its
+    /// reads of their rows are by key), so it reads only the
     /// rows after the edge, and it finds them as the window does, the unarchived conversations
     /// through an index and never ZCONVERSATION from one end. Its rows are the ones a fetch
     /// of the longer window puts after the first. The text terms still read every unarchived
@@ -777,6 +778,71 @@ final class ScaleQueryPlanTests: XCTestCase {
                 XCTAssertTrue(pagePlan.sql.contains("ZID >"), "\(statistics): the keyset term: \(pagePlan.sql)")
                 XCTAssertEqual(pagePlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(pagePlan)")
                 XCTAssertFalse(pagePlan.indexes(on: "ZCONVERSATION").isEmpty, "\(statistics): \(pagePlan)")
+            }
+        }
+    }
+
+    /// A page under Contacts (`ConversationWindowProvider.fetchPage`), whose rows the store
+    /// cannot pick, lists its candidates past the edge in one statement: the keyset term in
+    /// it, no OFFSET, and the unarchived conversations found through an index, never
+    /// ZCONVERSATION from one end; the rows are then read by key. The OFFSET batches it
+    /// replaced listed candidates again in every batch, each statement sorting every row past
+    /// the edge again (20 statements for a page of a skewed Contacts set, against 7 for the
+    /// full reload before keyset paging, in this change's review), and a save between two of
+    /// them passed over a row. The contact set is three correspondents of this store, whose
+    /// conversations are few, so the page's one match lies past the first chunk.
+    // Revert-check: the OFFSET batches `fetchFilteredWindow` read before (the page makes
+    // several statements that sort the rows past the edge).
+    @MainActor
+    func testConversationListContactsPage_listsItsCandidatesInOneStatement() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let request = Person.fetchRequest()
+            request.predicate = NSPredicate(format: "email BEGINSWITH %@", "person")
+            request.sortDescriptors = [NSSortDescriptor(key: "email", ascending: true)]
+            request.fetchLimit = 3
+            let addresses = Set(try context.fetch(request).compactMap { $0.email })
+            XCTAssertEqual(addresses.count, 3, "\(statistics): precondition, three correspondents")
+            context.reset()
+            let isContact: (Conversation) -> Bool = { conversation in
+                (conversation.participants ?? []).contains { participant in
+                    guard let email = participant.person?.email else { return false }
+                    return addresses.contains(EmailNormalizer.normalize(email))
+                }
+            }
+            let provider = ConversationWindowProvider()
+            let window = try provider.fetchWindowReportingCompleteness(
+                in: context,
+                limit: 1,
+                searchText: "",
+                filter: .contacts,
+                matchesVisibility: isContact
+            )
+            let windowEnd = try XCTUnwrap(window.rows.last, "\(statistics): precondition, a contact's conversation")
+            XCTAssertFalse(window.isComplete, "\(statistics)")
+
+            var page: ConversationWindowProvider.Window?
+            let plans = try SQLiteQueryPlanRecorder.record {
+                page = try provider.fetchPage(
+                    in: context,
+                    after: ConversationListItem.SortKey(conversation: windowEnd),
+                    limit: 1,
+                    filter: .contacts,
+                    matchesVisibility: isContact
+                )
+            }
+
+            XCTAssertEqual(try XCTUnwrap(page, "\(statistics)").rows.count, 1, "\(statistics): precondition, a second one")
+            let listings = plans.filter {
+                $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && !$0.reads("ZCONVERSATIONPARTICIPANT")
+            }
+            XCTAssertEqual(listings.count, 1, "\(statistics): one listing of the candidates:\n\(listings)")
+            for listing in listings {
+                XCTAssertTrue(listing.sql.contains("ZID >"), "\(statistics): the keyset term: \(listing.sql)")
+                XCTAssertFalse(listing.sql.contains(" OFFSET "), "\(statistics): \(listing.sql)")
+                XCTAssertEqual(listing.scans(of: "ZCONVERSATION"), [], "\(statistics): \(listing)")
+                XCTAssertFalse(listing.indexes(on: "ZCONVERSATION").isEmpty, "\(statistics): \(listing)")
             }
         }
     }
