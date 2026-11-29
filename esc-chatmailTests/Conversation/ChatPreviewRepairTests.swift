@@ -873,11 +873,14 @@ final class ChatPreviewRepairTests: XCTestCase {
     func testFailedSaveDoesNotAdvanceCursorAndNextCoordinatorResumes() async throws {
         let received = try message("001")
         try viewContext.save()
-        var attemptedSave = false
-        let failing = coordinator(save: { _ in attemptedSave = true; return false })
+        // The save is made off the main actor, so the failing seam is a locked
+        // type rather than a closure of this suite, which would be the main actor's.
+        let failingSave = LockedSaveSeam(stack: stack)
+        failingSave.failSaves(fromAttempt: 1)
+        let failing = coordinator(saveSeam: failingSave)
         failing.repairPersistedChatPreviews()
         await failing.waitForChatPreviewRepairCompletion()
-        XCTAssertTrue(attemptedSave)
+        XCTAssertGreaterThan(failingSave.attemptCount, 0)
         viewContext.refreshAllObjects()
         XCTAssertEqual(received.chatPreviewText, "Old preview")
         XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
@@ -891,6 +894,40 @@ final class ChatPreviewRepairTests: XCTestCase {
         XCTAssertEqual(received.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
         XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
         withExtendedLifetime((failing, resumed)) {}
+    }
+
+    // Revert-check: `storage.saveIfNeeded(context)` for `saveOffMainActor` at the batch's save in `prepareAndSaveChatPreviewBatch` fails the main-thread count; moving `persistChatPreviewCheckpoint` out of the gate, to after `performThrowingCleanupSensitiveMutation` returns in `runChatPreviewPass`, has the mutation queued behind the batch read no checkpoint.
+    // HONEST SCOPE: under that second revert the queued mutation and the coordinator's write
+    // after the gate race, so the failure is not guaranteed; it failed in 13 of 13 runs on the
+    // iOS 27.0 simulator. With the checkpoint written inside the gate there is no race.
+    func testBatchSave_isOffMain_andItsCheckpointIsWrittenBeforeTheGateIsReleased() async throws {
+        // One row more than a batch, so the first batch leaves a checkpoint.
+        for index in 1...(ConversationLaunchRepairCoordinator.chatPreviewRepairBatchSize + 1) {
+            _ = try message(String(format: "%03d", index))
+        }
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let seam = LockedSaveSeam(stack: stack)
+        let probe = CheckpointOrderProbe(
+            flags: flags,
+            serializer: serializer,
+            key: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        seam.setBeforeSave { probe.observeFirstSave() }
+        let repair = coordinator(saveSeam: seam, serializer: serializer)
+
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        await waitUntil { probe.queuedMutationReading != nil }
+
+        XCTAssertEqual(seam.mainThreadAttemptCount, 0, "A batch was saved on the main thread")
+        XCTAssertEqual(probe.saveReading, .some(nil), "A checkpoint was written before the first batch's save")
+        XCTAssertNotNil(
+            probe.queuedMutationReading.flatMap { $0 },
+            "The mutation queued behind the first batch ran before that batch's checkpoint was written"
+        )
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
     }
 
     // Revert-check: a persisted cursor survives coordinator recreation and completed versions are skipped.
@@ -1385,13 +1422,20 @@ final class ChatPreviewRepairTests: XCTestCase {
         )
     }
 
-    private func coordinator(save: ((NSManagedObjectContext) -> Bool)? = nil) -> ConversationLaunchRepairCoordinator {
+    /// - Parameters:
+    ///   - saveSeam: The passes' saves, which are made off the main actor; nil saves
+    ///     through the stack.
+    ///   - serializer: The cleanup-sensitive gate; nil for one of the coordinator's own.
+    private func coordinator(
+        saveSeam: LockedSaveSeam? = nil,
+        serializer: ConversationRollupMutationSerializer? = nil
+    ) -> ConversationLaunchRepairCoordinator {
         let stack = self.stack!
         return ConversationLaunchRepairCoordinator(
             storage: StorageDependencies(
                 viewContext: viewContext,
                 makeBackgroundContext: { stack.newBackgroundContext() },
-                saveIfNeeded: save ?? { stack.saveIfNeeded(context: $0) },
+                saveIfNeeded: (saveSeam ?? LockedSaveSeam(stack: stack)).makeSave(),
                 migrationFlags: flags,
                 personCache: Dependencies.shared.personCache,
                 profilePhotoResolver: Dependencies.shared.profilePhotoResolver
@@ -1399,7 +1443,7 @@ final class ChatPreviewRepairTests: XCTestCase {
             conversationManager: ConversationManager(currentUserEmail: { "me@example.com" }),
             syncWaiter: syncWaiter,
             notificationCenter: NotificationCenter(),
-            conversationMutationSerializer: ConversationRollupMutationSerializer(),
+            conversationMutationSerializer: serializer ?? ConversationRollupMutationSerializer(),
             accountWorkCoordinator: accountWork,
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
@@ -1472,4 +1516,69 @@ private final class NoContactsResolver: ContactsResolving, @unchecked Sendable {
     func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
+}
+
+/// Reads the chat-preview checkpoint as the first batch saves, then again from a
+/// cleanup-sensitive mutation queued behind that batch while it saves, which runs as soon as
+/// the batch releases the gate.
+///
+/// `@unchecked Sendable`: the readings are written and read under `lock`; `flags` is the
+/// suite's locked store and `serializer` an actor.
+private final class CheckpointOrderProbe: @unchecked Sendable {
+    private let flags: InMemoryMigrationFlagStore
+    private let serializer: ConversationRollupMutationSerializer
+    private let key: String
+    private let lock = NSLock()
+    private var hasObservedSave = false
+    private var atSave: String??
+    private var atQueuedMutation: String??
+
+    init(flags: InMemoryMigrationFlagStore, serializer: ConversationRollupMutationSerializer, key: String) {
+        self.flags = flags
+        self.serializer = serializer
+        self.key = key
+    }
+
+    /// The checkpoint at the first save: `.some(nil)` when there was none, nil before it.
+    var saveReading: String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        return atSave
+    }
+
+    /// The checkpoint the queued mutation read, in the same form.
+    var queuedMutationReading: String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        return atQueuedMutation
+    }
+
+    /// Called on the saving thread, before each save. The first one is held until the
+    /// mutation is queued behind the batch, whose gate is held for the whole save.
+    func observeFirstSave() {
+        lock.lock()
+        let isFirst = !hasObservedSave
+        hasObservedSave = true
+        lock.unlock()
+        guard isFirst else { return }
+
+        let reading = flags.string(forKey: key)
+        lock.lock()
+        atSave = .some(reading)
+        lock.unlock()
+        let enqueued = DispatchSemaphore(value: 0)
+        Task {
+            await self.serializer.performCleanupSensitiveMutation(onEnqueued: { enqueued.signal() }) {
+                self.recordQueuedMutationReading()
+            }
+        }
+        _ = enqueued.wait(timeout: .now() + LockedSaveSeam.holdTimeout)
+    }
+
+    private func recordQueuedMutationReading() {
+        let reading = flags.string(forKey: key)
+        lock.lock()
+        atQueuedMutation = .some(reading)
+        lock.unlock()
+    }
 }

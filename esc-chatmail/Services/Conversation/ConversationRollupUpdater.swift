@@ -612,41 +612,6 @@ struct ConversationRollupUpdater: Sendable {
         return try context.fetch(request)
     }
 
-    /// Refreshes stored conversation display names without recomputing any other rollup fields.
-    @MainActor
-    func updateDisplayNamesForAllConversations(
-        in context: NSManagedObjectContext,
-        myEmail: String
-    ) async {
-        await context.perform {
-            let request = Conversation.fetchRequest()
-            request.fetchBatchSize = 50
-            request.relationshipKeyPathsForPrefetching = [
-                "messages",
-                "participants",
-                "participants.person"
-            ]
-
-            let conversations: [Conversation]
-            do {
-                conversations = try context.fetch(request)
-            } catch {
-                Log.error("Failed to fetch conversations for display-name refresh", category: .conversation, error: error)
-                return
-            }
-
-            let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
-                self.updateDisplayNameOnly(
-                    for: conversation,
-                    myEmail: myEmail,
-                    normalizedSelfAddresses: selfAddresses,
-                    senders: { .walking(conversation.messages ?? []) }
-                )
-            }
-        }
-    }
-
     /// Refreshes stored display names for selected conversations without recomputing rollups.
     /// - Returns: false when the conversation fetch failed, so a caller that
     ///   latches a one-shot flag can leave it clear instead of reading the

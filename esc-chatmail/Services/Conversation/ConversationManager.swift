@@ -123,15 +123,6 @@ final class ConversationManager: Sendable {
         rollupUpdater.updateDisplayNameOnly(for: conversation, myEmail: myEmail)
     }
 
-    /// Refreshes stored conversation display names without touching sync-owned rollup fields.
-    @MainActor
-    func updateAllConversationDisplayNames(in context: NSManagedObjectContext) async {
-        await rollupUpdater.updateDisplayNamesForAllConversations(
-            in: context,
-            myEmail: currentUserEmail()
-        )
-    }
-
     /// Refreshes stored display names for selected conversations without touching rollup fields.
     /// - Returns: false when the conversation fetch failed.
     @MainActor
