@@ -23,6 +23,13 @@ protocol PeriodicCleanupHandler: AnyObject, Sendable {
 ///     }
 /// }
 /// ```
+///
+/// `@unchecked Sendable`, with no lock: `start` is called once, before anything else touches the
+/// object, from the task each owner's initializer starts (`DiskImageCache`, `PersonCache`,
+/// `EmailPreviewSnapshotCache`), and its writes to `task` and `handler` happen before the cleanup
+/// `Task` it creates, the only other reader; `cancel` runs from `deinit`, when nothing else holds
+/// it. Calling `start` a second time, or `cancel` from anywhere else, would race those two
+/// properties: give it a lock before doing either.
 final class PeriodicCleanupTask: @unchecked Sendable {
     private var task: Task<Void, Never>?
     private weak var handler: (any PeriodicCleanupHandler)?

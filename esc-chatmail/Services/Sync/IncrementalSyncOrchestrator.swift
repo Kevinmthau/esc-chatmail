@@ -184,7 +184,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int? = nil,
         allowsExpensiveRecovery: Bool = true,
         allowsDeferrableWork: Bool = true,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         try await MessageFetchWaitBudget.$current.withValue(
@@ -206,7 +206,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int?,
         allowsExpensiveRecovery: Bool,
         allowsDeferrableWork: Bool,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         let syncStartTime = Date()
@@ -883,7 +883,7 @@ final class IncrementalSyncOrchestrator {
     private func performHistoryRecoverySync(
         accountEmail: String,
         priorStrikes: SyncFailureStrikes,
-        progressHandler: @escaping (Double, String) -> Void
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> Bool {
         log.info("Starting history recovery sync")
 

@@ -22,7 +22,7 @@ struct LabelProcessingPhase: SyncPhase {
     ) async throws {
         guard !records.isEmpty else { return }
 
-        context.reportProgress(0, status: "Processing label changes...", phase: self)
+        await context.reportProgress(0, status: "Processing label changes...", phase: self)
         log.debug("Processing \(records.count) history records for label changes")
 
         for (index, record) in records.enumerated() {
@@ -38,10 +38,10 @@ struct LabelProcessingPhase: SyncPhase {
 
             if index % 10 == 0 {
                 let progress = Double(index) / Double(records.count)
-                context.reportProgress(progress, status: "Processing label changes...", phase: self)
+                await context.reportProgress(progress, status: "Processing label changes...", phase: self)
             }
         }
 
-        context.reportProgress(1.0, status: "Labels processed", phase: self)
+        await context.reportProgress(1.0, status: "Labels processed", phase: self)
     }
 }

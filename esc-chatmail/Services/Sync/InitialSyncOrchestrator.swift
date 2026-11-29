@@ -92,7 +92,7 @@ final class InitialSyncOrchestrator {
     /// - Parameter progressHandler: Callback for progress updates
     /// - Returns: Result of the sync operation
     func performSync(
-        progressHandler: @escaping (Double, String) -> Void
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> InitialSyncResult {
         let syncStartTime = CFAbsoluteTimeGetCurrent()
         var timing = SyncTimingRecorder(syncType: "initial", runStartedAt: syncStartTime)
@@ -404,7 +404,7 @@ final class InitialSyncOrchestrator {
         modificationTransaction: ModificationTracker.Transaction,
         context: NSManagedObjectContext,
         stageProgress: @escaping (MessageListPageProgress) async throws -> Void,
-        progressHandler: @escaping (Double, String) -> Void
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> BatchProcessingResult {
         return try await MessageListPaginator.fetchAndProcess(
             query: query,

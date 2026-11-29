@@ -33,7 +33,7 @@ struct HistoryCollectionPhase: SyncPhase {
         input request: HistoryCollectionRequest,
         context: SyncPhaseContext
     ) async throws -> HistoryCollectionResult {
-        context.reportProgress(0, status: "Fetching history...", phase: self)
+        await context.reportProgress(0, status: "Fetching history...", phase: self)
 
         var pageToken = request.pageToken
         var latestHistoryId = request.startHistoryId
@@ -83,7 +83,7 @@ struct HistoryCollectionPhase: SyncPhase {
             // stages it with this slice's effects in the final Core Data save.
             if pageCount >= maxHistoryPages && pageToken != nil {
                 log.warning("History collection reached page limit (\(maxHistoryPages)); returning a resumable continuation")
-                context.reportProgress(1.0, status: "History slice collected", phase: self)
+                await context.reportProgress(1.0, status: "History slice collected", phase: self)
                 return HistoryCollectionResult(
                     newMessageIds: allNewMessageIds,
                     records: allHistoryRecords,
@@ -95,7 +95,7 @@ struct HistoryCollectionPhase: SyncPhase {
 
         log.info("History collection: \(allNewMessageIds.count) unique messages, \(allHistoryRecords.count) records")
 
-        context.reportProgress(1.0, status: "History collected", phase: self)
+        await context.reportProgress(1.0, status: "History collected", phase: self)
 
         return HistoryCollectionResult(
             newMessageIds: allNewMessageIds,

@@ -24,7 +24,11 @@ struct SyncPhaseContext {
     let modificationTransaction: ModificationTracker.Transaction?
     let allowsIntermediateContextSaves: Bool
     let syncStartTime: Date
-    let progressHandler: (Double, String) -> Void
+    /// Writes `SyncUIState`, which is main-actor state, so it is a main-actor function, and
+    /// `reportProgress` with it: a phase that runs off the main actor must `await` the hop, where
+    /// it used to call the handler on its own executor (architecture review 2026-11,
+    /// concurrency-model#6).
+    let progressHandler: @MainActor @Sendable (Double, String) -> Void
     let failureTracker: SyncFailureTracker
     /// The frozen history cursor this run started from; stamped onto deferred
     /// failure-ledger rows so recovery can bound re-enumeration.
@@ -38,7 +42,7 @@ struct SyncPhaseContext {
         modificationTransaction: ModificationTracker.Transaction? = nil,
         allowsIntermediateContextSaves: Bool = true,
         syncStartTime: Date,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         failureTracker: SyncFailureTracker,
         sourceHistoryId: String? = nil
     ) {
@@ -54,7 +58,8 @@ struct SyncPhaseContext {
         self.sourceHistoryId = sourceHistoryId
     }
 
-    /// Reports progress within the phase's progress range
+    /// Reports progress within the phase's progress range, on the main actor.
+    @MainActor
     func reportProgress(_ localProgress: Double, status: String, phase: any SyncPhase) {
         let range = phase.progressRange
         let globalProgress = range.lowerBound + (localProgress * (range.upperBound - range.lowerBound))
