@@ -32,6 +32,9 @@ struct AttachmentStatusIcon: View {
                         .foregroundColor(.red)
                         .font(.system(size: 20))
                 }
+                // The symbol's name ("Exclamation Mark In A Filled Circle") said nothing of
+                // what the button does.
+                .accessibilityLabel("Retry")
             case .refusedForSpace:
                 AttachmentSpaceRefusalButton(onRetry: retry)
             case .notDownloaded, .none:

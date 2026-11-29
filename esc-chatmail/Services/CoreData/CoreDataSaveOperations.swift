@@ -12,7 +12,8 @@ extension CoreDataStack {
     func saveIfNeeded(context: NSManagedObjectContext, caller: String = #function) -> Bool {
         // No `hasChanges` fast path before `performAndWait`: callers pass
         // background contexts from whatever thread they are on (the launch
-        // repair passes call this from the main actor), and `hasChanges` on a
+        // repair passes call this off the main actor, through
+        // `ConversationLaunchRepairCoordinator.saveOffMainActor`), and `hasChanges` on a
         // private-queue context is an off-queue access that traps under
         // `-com.apple.CoreData.ConcurrencyDebug 1`. The check below is the
         // same test, taken on the context's own queue.

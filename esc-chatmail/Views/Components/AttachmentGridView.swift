@@ -4,6 +4,10 @@ import CoreData
 struct AttachmentGridView: View {
     let attachments: [ChatMessageAttachmentModel]
     var inlineImagePresentations: [NSManagedObjectID: InlineImagePresentationPolicy] = [:]
+    /// Said before the first attachment's own label where the attachments lead their transcript
+    /// row (`MessageRowAccessibilityPolicy`): on one element, never on the grid as a whole, whose
+    /// cells are each their own element (a label on the grid reached none of them).
+    var leadAccessibilityPrefix: String?
     @EnvironmentObject private var deps: Dependencies
     @Environment(\.managedObjectContext) private var viewContext
     @State private var quickLookPresentation: QuickLookPresentation?
@@ -44,6 +48,7 @@ struct AttachmentGridView: View {
                         )
                     }
                 )
+                .modifier(MessageRowAccessibilityLabel(prefix: leadAccessibilityPrefix))
                 .macAttachmentDragSource(
                     attachment: attachment,
                     onClick: {
@@ -68,6 +73,7 @@ struct AttachmentGridView: View {
                     attachments: resolvedAttachments,
                     downloader: deps.attachmentDownloader,
                     imagePresentations: inlineImagePresentations,
+                    leadAccessibilityPrefix: leadAccessibilityPrefix,
                     onTap: { attachment in
                         presentQuickLook(
                             for: attachment,
@@ -77,6 +83,7 @@ struct AttachmentGridView: View {
                 )
             } else if attachments.contains(where: { inlineImagePresentations[$0.objectID] != .collapsed }) {
                 AttachmentIndicator(count: attachments.filter { inlineImagePresentations[$0.objectID] != .collapsed }.count)
+                    .modifier(MessageRowAccessibilityLabel(prefix: leadAccessibilityPrefix))
             }
         }
         // A UIKit modal on iOS, the Quick Look panel on the Mac; either clears
