@@ -248,18 +248,38 @@ final class ContentEvictionPassTests: XCTestCase {
 
     // MARK: - Races
 
-    /// A stamp that lands after the candidates were read (the writer's lease runs beside the
-    /// maintenance run) keeps the message's files: the re-check asks the store again.
+    /// A stamp that lands after a body candidate was read (the writer's lease runs beside the
+    /// maintenance run) keeps the body: the re-check asks the store again.
     ///
-    /// Revert-check: the `stillEligible` filter in either pass of `ContentEvictionPass` (both
-    /// files go).
-    func testRun_stampWrittenAfterTheFetch_keepsTheFiles() async throws {
-        let fixture = try makeMessage(daysOld: 200)
+    /// Revert-check: the `stillEligible` filter in `ContentEvictionPass.evictBodies`.
+    func testRun_stampWrittenAfterTheBodyFetch_keepsTheBody() async throws {
+        let fixture = try makeMessage(daysOld: 200, attachment: false)
+
+        let outcome = await makePass(afterDecision: stampHook(fixture)).runReporting(in: context)
+
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report())
+        XCTAssertTrue(exists(fixture.bodyURL))
+    }
+
+    /// The same for an attachment original.
+    ///
+    /// Revert-check: the `stillEligible` filter in `ContentEvictionPass.evictOriginals`.
+    func testRun_stampWrittenAfterTheAttachmentFetch_keepsTheOriginal() async throws {
+        let fixture = try makeMessage(daysOld: 200, bodyAndPreviewText: false)
+
+        let outcome = await makePass(afterDecision: stampHook(fixture)).runReporting(in: context)
+
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report())
+        XCTAssertTrue(exists(fixture.originalURL))
+    }
+
+    /// Stamps `fixture`'s message as `MessageLastViewedStampWrite` does, by a batch update
+    /// against the store.
+    private func stampHook(_ fixture: Fixture) -> @Sendable () async -> Void {
         let stack = self.stack!
         let messageObjectID = fixture.messageObjectID
         let stampedAt = now
-
-        let outcome = await makePass(afterDecision: {
+        return {
             let writer = stack.newBackgroundContext()
             try? await writer.perform {
                 let update = NSBatchUpdateRequest(entityName: "Message")
@@ -267,11 +287,7 @@ final class ContentEvictionPassTests: XCTestCase {
                 update.propertiesToUpdate = ["lastViewedAt": stampedAt]
                 _ = try writer.execute(update)
             }
-        }).runReporting(in: context)
-
-        XCTAssertEqual(outcome.report, ContentEvictionPass.Report())
-        XCTAssertTrue(exists(fixture.bodyURL))
-        XCTAssertTrue(exists(fixture.originalURL))
+        }
     }
 
     /// A file written after the pass decided (a recovery saving the body again, a download) is
