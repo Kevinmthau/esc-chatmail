@@ -123,11 +123,10 @@ enum Log {
         var fullMessage = message()
 
         // Add error details if present
+        // The redacted chain carries every code. The bridged code that was appended here
+        // repeated an NSError's and gave a Swift wrapper's case tag (observability-errors#4).
         if let error = error {
             fullMessage += " | Error: \(Log.redact(error: error))"
-            if let nsError = error as NSError? {
-                fullMessage += " (code: \(nsError.code))"
-            }
         }
 
         // Add location if configured
