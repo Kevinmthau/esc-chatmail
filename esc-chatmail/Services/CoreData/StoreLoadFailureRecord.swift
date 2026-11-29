@@ -9,8 +9,8 @@ import Foundation
 /// and Share Diagnostics says what failed (`DiagnosticsReport`'s `storeLoad`).
 ///
 /// One entry, for the store as its metadata names it (`NSStoreUUIDKey`), written when a load
-/// latches `.migrationFailed` or `.storeFromNewerVersion` and removed by a load that attaches
-/// the store. It counts only for the store and the build it was written for
+/// latches `.migrationFailed` or `.storeFromNewerVersion`, or when the foreground does not start
+/// a migration below its free-space floor, and removed by a load that attaches the store. It counts only for the store and the build it was written for
 /// (`matchingEntry`): a new store (a Reset Mailbox) or another build (which may have fixed
 /// the migration) is tried again. The build is `CFBundleVersion`, which Xcode Cloud numbers
 /// for every shipped build; a local development build is always 1, so one dev build's record
@@ -30,6 +30,11 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         case migrationFailed
         /// The store was written by a newer model (`PersistentStoreLoadError.storeFromNewerVersion`).
         case storeFromNewerVersion
+        /// The foreground did not start the store's migration below its free-space floor
+        /// (`StoreMigrationSpaceRefusal`); nothing was opened. An entry has this kind only
+        /// while refusals are all it holds: a refusal is counted apart
+        /// (`recordSpaceRefusal`), never as a failure of the migration.
+        case insufficientSpaceForMigration
     }
 
     struct Entry: Codable, Equatable, Sendable {
@@ -45,10 +50,16 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         /// The underlying error's domain and code: a system name and a number, no message.
         let errorDomain: String
         let errorCode: Int
-        /// Failures of this store with this build, counted across launches.
+        /// Load failures of this store with this build (`migrationFailed`,
+        /// `storeFromNewerVersion`), counted across launches. Space refusals are not in it.
         let count: Int
         let firstFailureAt: Date
         let lastFailureAt: Date
+        /// The launches in which the foreground did not start the migration for want of
+        /// space, at most one a process (`ForegroundStoreLoader`), nil for none. Optional, so
+        /// an entry an earlier build wrote still decodes.
+        var spaceRefusals: Int? = nil
+        var lastSpaceRefusalAt: Date? = nil
     }
 
     static let defaultsKey = "storeLoadFailureRecord.v1"
@@ -88,8 +99,54 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         }
     }
 
-    /// Records a failure of the store named `storeIdentifier`. A failure of the same store
-    /// with the same build adds to the count; any other replaces the entry.
+    /// How many times this store's migration has failed with this build, the failure on screen
+    /// included, or nil when the entry is another store's or build's, holds no migration
+    /// failure, or there is none. Space refusals are not failures of the migration and are
+    /// never counted here.
+    func migrationFailureCount(storeIdentifier: String?) -> Int? {
+        guard let entry = matchingEntry(storeIdentifier: storeIdentifier),
+              entry.kind == .migrationFailed,
+              entry.count > 0 else {
+            return nil
+        }
+        return entry.count
+    }
+
+    /// Records that the foreground did not start this store's migration for want of space.
+    /// Counted apart from the load failures, and kept beside them: the entry's kind and count
+    /// are a failure's when it has one.
+    func recordSpaceRefusal(
+        storeIdentifier: String,
+        storeModelOrdinal: Int?,
+        buildModelOrdinal: Int?,
+        at date: Date = Date()
+    ) {
+        lock.withLock {
+            var entry = entryLocked().flatMap { entry in
+                entry.storeIdentifier == storeIdentifier && entry.buildVersion == buildVersion ? entry : nil
+            } ?? Entry(
+                storeIdentifier: storeIdentifier,
+                kind: .insufficientSpaceForMigration,
+                storeModelOrdinal: storeModelOrdinal,
+                buildModelOrdinal: buildModelOrdinal,
+                buildVersion: buildVersion,
+                errorDomain: NSCocoaErrorDomain,
+                errorCode: CocoaError.Code.fileWriteOutOfSpace.rawValue,
+                count: 0,
+                firstFailureAt: date,
+                lastFailureAt: date
+            )
+            entry.spaceRefusals = (entry.spaceRefusals ?? 0) + 1
+            entry.lastSpaceRefusalAt = date
+            guard let data = try? JSONEncoder().encode(entry) else { return }
+            defaults.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    /// Records a load failure of the store named `storeIdentifier` (`migrationFailed` or
+    /// `storeFromNewerVersion`; a space refusal is `recordSpaceRefusal`). A failure of the
+    /// same store with the same build adds to the count and keeps its refusals; any other
+    /// replaces the entry.
     func recordFailure(
         storeIdentifier: String,
         kind: Kind,
@@ -98,6 +155,16 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         error: Error,
         at date: Date = Date()
     ) {
+        // A refusal is never a failure of the migration, whoever records it.
+        guard kind != .insufficientSpaceForMigration else {
+            recordSpaceRefusal(
+                storeIdentifier: storeIdentifier,
+                storeModelOrdinal: storeModelOrdinal,
+                buildModelOrdinal: buildModelOrdinal,
+                at: date
+            )
+            return
+        }
         let nsError = error as NSError
         lock.withLock {
             let earlier = entryLocked().flatMap { entry in
@@ -112,8 +179,11 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
                 errorDomain: nsError.domain,
                 errorCode: nsError.code,
                 count: (earlier?.count ?? 0) + 1,
-                firstFailureAt: earlier?.firstFailureAt ?? date,
-                lastFailureAt: date
+                // A refusals-only entry's dates are the refusals'.
+                firstFailureAt: earlier.flatMap { $0.count > 0 ? $0.firstFailureAt : nil } ?? date,
+                lastFailureAt: date,
+                spaceRefusals: earlier?.spaceRefusals,
+                lastSpaceRefusalAt: earlier?.lastSpaceRefusalAt
             )
             guard let data = try? JSONEncoder().encode(entry) else { return }
             defaults.set(data, forKey: Self.defaultsKey)
@@ -142,7 +212,11 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
             "errorCode": entry.errorCode,
             "count": entry.count,
             "secondsSinceFirstFailure": Int(now.timeIntervalSince(entry.firstFailureAt).rounded(.down)),
-            "secondsSinceLastFailure": Int(now.timeIntervalSince(entry.lastFailureAt).rounded(.down))
+            "secondsSinceLastFailure": Int(now.timeIntervalSince(entry.lastFailureAt).rounded(.down)),
+            "spaceRefusals": entry.spaceRefusals ?? 0,
+            "secondsSinceLastSpaceRefusal": entry.lastSpaceRefusalAt.map {
+                Int(now.timeIntervalSince($0).rounded(.down)) as Any
+            } ?? NSNull()
         ]
     }
 

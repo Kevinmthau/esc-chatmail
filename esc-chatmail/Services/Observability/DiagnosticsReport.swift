@@ -50,9 +50,11 @@ import Foundation
 /// `storeLoad` is the store's last deterministic load failure (`StoreLoadFailureRecord`),
 /// absent when there is none: `kind` (`migrationFailed` or `storeFromNewerVersion`),
 /// `storeModelOrdinal` and `buildModelOrdinal` (null where unknown), `writtenByThisBuild`,
-/// the underlying error's `errorDomain` and `errorCode`, `count`, and
-/// `secondsSinceFirstFailure` and `secondsSinceLastFailure`. Ordinals, codes, counts and
-/// ages only: not the store's identifier, not a build number, not a date.
+/// the underlying error's `errorDomain` and `errorCode`, `count` (load failures),
+/// `secondsSinceFirstFailure` and `secondsSinceLastFailure`, and the space refusals apart:
+/// `spaceRefusals` (launches in which the migration was not started for want of space) and
+/// `secondsSinceLastSpaceRefusal` (null where none). Ordinals, codes, counts and ages only:
+/// not the store's identifier, not a build number, not a date.
 enum DiagnosticsReport {
     static let formatVersion = 1
 

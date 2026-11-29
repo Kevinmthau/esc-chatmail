@@ -20,7 +20,7 @@ import Foundation
 enum AppLoadingPolicy {
     struct StoreLoadFailureNotice: Equatable {
         let title: String
-        let message: String
+        var message: String
         /// Shows Reset Mailbox beside Try Again.
         let offersMailboxReset: Bool
         /// What the confirmation behind Reset Mailbox says.
@@ -45,6 +45,11 @@ enum AppLoadingPolicy {
         /// fix that keeps the mailbox; the reset is offered as for any other
         /// failure, in words that say so (Kevin, 2026-11-24).
         case storeFromNewerVersion
+        /// The store needs a migration and the device has less free space
+        /// than it is started with (`StoreMigrationSpaceRefusal`): nothing was
+        /// opened. Freeing the shortfall is the fix, so a reset is never
+        /// offered.
+        case insufficientStorageForUpdate(shortfallBytes: Int64)
         /// Any other error. `CoreDataStack.resetStoreAfterLoadFailure()`
         /// refuses to reset these, so the screen does not offer it.
         case other
@@ -99,6 +104,10 @@ enum AppLoadingPolicy {
             $0 < StoreVolumeFreeSpace.lowStorageThresholdBytes
         } ?? false
         let loadError = unwrappedLoadError(error)
+        // Before the generic full disk: it names how much the update needs.
+        if let refusal = loadError as? StoreMigrationSpaceRefusal {
+            return .insufficientStorageForUpdate(shortfallBytes: refusal.shortfallBytes)
+        }
         if isInsufficientStorage(loadError) || isLowOnStorage {
             return .insufficientStorage
         }
@@ -150,6 +159,12 @@ enum AppLoadingPolicy {
         isFreeSpaceKnown: Bool
     ) -> StoreLoadFailureNotice {
         switch kind {
+        case .insufficientStorageForUpdate(let shortfallBytes):
+            return StoreLoadFailureNotice(
+                title: "Not Enough Storage",
+                message: "MushMail needs \(ByteCountFormatter.string(fromByteCount: shortfallBytes, countStyle: .file)) more free space to update your mailbox for this version. Free up storage in Settings, then try again.",
+                offersMailboxReset: false
+            )
         case .insufficientStorage:
             return StoreLoadFailureNotice(
                 title: "Not Enough Storage",
@@ -197,6 +212,31 @@ enum AppLoadingPolicy {
         }
     }
 
+    /// The notice for a migration that has failed before with this build, on an earlier attempt
+    /// or launch (`StoreLoadFailureRecord`, whose count includes the failure on screen): it
+    /// says how many times, so a user who keeps getting this screen knows trying again has
+    /// not helped. Only the migration's own failure says so; a store a newer version saved
+    /// fails every time by design, and the full-disk notices already say what would help.
+    static func notice(
+        _ notice: StoreLoadFailureNotice,
+        for kind: StoreLoadFailureKind,
+        recordedFailureCount: Int?
+    ) -> StoreLoadFailureNotice {
+        guard case .migrationFailed = kind, let recordedFailureCount, recordedFailureCount >= 2 else {
+            return notice
+        }
+        var amended = notice
+        amended.message += " The update has failed \(recordedFailureCount) times on this device."
+        return amended
+    }
+
+    /// Whether `error` is a latch that reloading cannot change
+    /// (`CoreDataStack.isDeterministicLoadFailure`), which a reload is allowed only after the
+    /// user asks (`AppLoadingModel.retry`).
+    static func isDeterministicLatch(_ error: Error) -> Bool {
+        CoreDataStack.isDeterministicLoadFailure(unwrappedLoadError(error))
+    }
+
     /// The kinds Reset Mailbox is offered for once
     /// `mailboxResetFailureThreshold` failures have counted. The same set
     /// `CoreDataStack.allowsResetAfterLoadFailure` accepts.
@@ -204,7 +244,7 @@ enum AppLoadingPolicy {
         switch kind {
         case .storeUnavailable, .migrationFailed, .storeFromNewerVersion:
             return true
-        case .insufficientStorage, .other:
+        case .insufficientStorage, .insufficientStorageForUpdate, .other:
             return false
         }
     }
