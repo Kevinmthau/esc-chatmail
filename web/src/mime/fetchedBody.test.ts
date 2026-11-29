@@ -316,7 +316,7 @@ describe('parseGmailMessage: the embedded-HTML probe budget', () => {
   // The fixture is a named multipart/mixed, which no mainstream client is
   // known to write; a forwarded message comes as message/rfc822, which both
   // platforms already skip as a file.
-  // Revert-check: leaving containers out of the `isProbeFilePart` check in
+  // Revert-check: leaving containers out of the `isFileContentPart` check in
   // `extractEmbeddedHtmlFromTextualBodies`, as `isAttachmentPart` does, fails
   // this test.
   it('does not walk into a named container', async () => {
