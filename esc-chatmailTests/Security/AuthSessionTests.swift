@@ -1117,7 +1117,7 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(outboundTaskRegistry.reopenAdmission(after: interactiveTransition), .reopened)
         session.isAuthenticated = true
 
-        let backgroundResult = await bootstrap.prepareForBackgroundSync()
+        let backgroundResult = await bootstrap.prepareForBackgroundSync() == .ready
 
         XCTAssertTrue(backgroundResult)
         XCTAssertEqual(
@@ -1286,7 +1286,7 @@ final class AuthSessionTests: XCTestCase {
         let eventStart = cleanup.events.count
 
         let backgroundRestoreTask = Task {
-            await bootstrap.prepareForBackgroundSync()
+            await bootstrap.prepareForBackgroundSync() == .ready
         }
         // Deterministic: the restore has genuinely parked on the auth-transition
         // gate (owned by the interactive sign-in) before the rollback begins.
