@@ -8,6 +8,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Menu, MenuItem } from '@/components/ui/Menu'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { archiveConversation, reportSpam } from '@/data/actions'
+import { displayedName } from '@/identity/normalizeEmail'
 import { useAccountLiveQuery, useConversation } from '@/live/hooks'
 
 export function ChatHeader({ conversationId }: { conversationId: string }) {
@@ -38,7 +39,8 @@ export function ChatHeader({ conversationId }: { conversationId: string }) {
   }
 
   const isGroup = conversation?.type === 'group'
-  const displayName = conversation?.displayName ?? ''
+  // A title stored before bidi controls were stripped is drawn without them.
+  const displayName = displayedName(conversation?.displayName ?? '')
 
   return (
     <header className="border-border bg-glass flex h-14 shrink-0 items-center gap-2 border-b px-2 backdrop-blur-xl">
