@@ -103,8 +103,8 @@ struct ConversationWindowProvider {
 
     /// Complete when the scan ran out of the store's rows before it found `limit`
     /// visible ones (the loop below leaves early only on reaching `limit`) and the
-    /// context's pending rows, merged in, still fit: a dropped tombstone is not counted,
-    /// so it keeps the scan going instead of ending it.
+    /// context's pending visible rows, all of them, still fit beside them: a dropped
+    /// tombstone is not counted, so it keeps the scan going instead of ending it.
     private func fetchFilteredWindow(
         request: NSFetchRequest<Conversation>,
         in context: NSManagedObjectContext,
@@ -116,14 +116,14 @@ struct ConversationWindowProvider {
             .union(context.deletedObjects)
         let pendingConversations = pendingObjects.compactMap { $0 as? Conversation }
         let pendingIDs = Set(pendingConversations.map(\.objectID))
-        let pendingVisibleConversations = pendingConversations
+        let allPendingVisibleConversations = pendingConversations
             .filter { conversation in
                 Self.isListable(conversation) &&
                     conversation.archivedAt == nil &&
                     matchesVisibility(conversation)
             }
             .sorted(by: sortsBefore(_:_:))
-            .prefix(limit)
+        let pendingVisibleConversations = allPendingVisibleConversations.prefix(limit)
 
         // Core Data reapplies pending inserts and updates to every offset page
         // when includesPendingChanges is true. Page only persisted rows, then
@@ -171,7 +171,12 @@ struct ConversationWindowProvider {
                     .sorted(by: sortsBefore(_:_:))
                     .prefix(limit)
             ),
-            isComplete: persistedVisibleConversations.count < limit && conversationsByID.count <= limit
+            // Counted before the pending rows are cut to `limit`: cut first, more than
+            // `limit` unsaved visible rows and no stored match read as complete (PR 527's
+            // re-review). Pending IDs are left out of the stored scan, so the two counts
+            // are of different rows.
+            isComplete: persistedVisibleConversations.count < limit
+                && allPendingVisibleConversations.count + persistedVisibleConversations.count <= limit
         )
     }
 
