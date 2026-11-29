@@ -12,9 +12,11 @@ import CoreData
 /// nothing when its sources were invalidated after the mark it took before it read
 /// anything (`cacheParticipantInfo(…since:)`): the fingerprint is taken at the store,
 /// after the load's awaited reads, so a load that read the old name and stored after the
-/// change's invalidations recorded that name under the new fingerprint. And the token carries the
-/// participants' display-name fingerprint the load read
-/// (`ConversationSnapshot.participantDisplayNameFingerprint(of:)`), which a lookup
+/// change's invalidations recorded that name under the new fingerprint. The check and the
+/// fingerprint the entry records are one call (`fingerprint(for:ifUnchangedSince:)`),
+/// because invalidations come from other threads and one between two calls was not
+/// refused. And the token carries the participants' display-name fingerprint the load
+/// read (`ConversationSnapshot.participantDisplayNameFingerprint(of:)`), which a lookup
 /// that knows the current one passes: the tracker is bumped before the save and by
 /// `CacheCoordinator` after it, neither ordered against the view context's merge, so
 /// a load could still read the old name after the last bump, and only the merge's
@@ -188,7 +190,13 @@ final class ParticipantRollupCache {
         fullInfo: ParticipantLoader.ParticipantInfo?,
         since dependencyMark: ParticipantRollupDependencyMark
     ) {
-        guard !rollupDependencyTracker.hasInvalidated(sourceEmails, since: dependencyMark) else {
+        // The check and the fingerprint the entry records, in one call: taken apart, an
+        // invalidation from another thread between them was not refused, and the entry
+        // recorded the fingerprint after it over a read from before it.
+        guard let dependencyFingerprint = rollupDependencyTracker.fingerprint(
+            for: sourceEmails,
+            ifUnchangedSince: dependencyMark
+        ) else {
             return
         }
 
@@ -212,7 +220,7 @@ final class ParticipantRollupCache {
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: token,
             sourceEmails: sourceEmails,
-            dependencyFingerprint: rollupDependencyTracker.fingerprint(for: sourceEmails),
+            dependencyFingerprint: dependencyFingerprint,
             baseInfo: baseInfo,
             photoInfo: cacheablePhotoInfo(from: fullInfo),
             cachedAt: now,

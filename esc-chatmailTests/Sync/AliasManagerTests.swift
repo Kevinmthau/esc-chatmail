@@ -282,11 +282,19 @@ private final class StubRollupDependencyTracker: ParticipantRollupDependencyTrac
         return ParticipantRollupDependencyMark(generation: generation, contactsAuthorizationStatusRawValue: 0)
     }
 
-    func hasInvalidated(_ emails: [String], since mark: ParticipantRollupDependencyMark) -> Bool {
+    func fingerprint(
+        for emails: [String],
+        ifUnchangedSince mark: ParticipantRollupDependencyMark
+    ) -> ParticipantRollupDependencyFingerprint? {
         lock.lock()
         defer { lock.unlock() }
 
-        return generation != mark.generation
+        guard generation == mark.generation else { return nil }
+        return ParticipantRollupDependencyFingerprint(
+            globalGeneration: generation,
+            emailGenerations: [:],
+            contactsAuthorizationStatusRawValue: 0
+        )
     }
 
     func invalidate(email: String) {

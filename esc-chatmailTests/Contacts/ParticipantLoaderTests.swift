@@ -2005,8 +2005,9 @@ final class ParticipantLoaderTests: XCTestCase {
     /// reads the new name. The tracker is bumped after the load's read, as the persister's
     /// after-save post and `CacheCoordinator` bump it after a save.
     ///
-    /// Revert-check: the `hasInvalidated(_:since:)` guard in
-    /// `ParticipantRollupCache.cacheParticipantInfo`. Without it the entry is stored under the
+    /// Revert-check: the `fingerprint(for:ifUnchangedSince:)` guard in
+    /// `ParticipantRollupCache.cacheParticipantInfo`, replaced by an unconditional
+    /// `fingerprint(for: sourceEmails)`. Without it the entry is stored under the
     /// fingerprint taken at the store, after the bump, and the lookup below, which names no
     /// display-name fingerprint, finds the old name as current.
     func testLoadParticipants_renameBetweenTheReadAndTheStore_cachesNothing() async throws {
@@ -2187,6 +2188,146 @@ final class ParticipantLoaderTests: XCTestCase {
         ))
     }
 
+    /// An invalidation comes from another thread and can land at any point of a store. Asked
+    /// as two calls, the check and the fingerprint the entry records left a moment between
+    /// them, and an invalidation there was not refused: the entry recorded the fingerprint from
+    /// after it over names read before it, and was served as current. The tracker here lands
+    /// the invalidation at the store's own read of the fingerprint, if it makes one apart from
+    /// its check, and otherwise just after the store; either way the entry is not served.
+    ///
+    /// Revert-check: the fingerprint `fingerprint(for:ifUnchangedSince:)` returns, as the one
+    /// `ParticipantRollupCache.cacheParticipantInfo` records. With the check kept and the
+    /// fingerprint read again (`rollupDependencyTracker.fingerprint(for: sourceEmails)`), the
+    /// invalidation lands between the two and the old name is served.
+    func testCacheStore_invalidationBetweenItsCheckAndItsFingerprint_isNotServedAsCurrent() throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice Old")
+        let tracker = InvalidatingAtStoreTracker()
+        let cache = ParticipantRollupCache(
+            rollupDependencyTracker: tracker,
+            participantRollupCacheTTL: 300,
+            maxParticipantRollupCacheEntries: 10
+        )
+        let oldInfo = ParticipantLoader.ParticipantInfo(
+            emails: ["alice@example.com"],
+            displayNames: ["Alice Old"],
+            photos: [],
+            formattedDisplayName: "Alice Old",
+            totalUniqueParticipants: 1
+        )
+        let mark = cache.dependencyMark()
+
+        tracker.invalidateAtNextPlainFingerprint(email: "alice@example.com")
+        cache.cacheParticipantInfo(
+            conversationObjectID: conversation.objectID,
+            participantHash: conversation.participantHash,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            fallbackDisplayName: "Stored Title",
+            sourceEmails: ["alice@example.com"],
+            participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
+                of: conversation
+            ),
+            baseInfo: oldInfo,
+            fullInfo: nil,
+            since: mark
+        )
+        tracker.invalidateNowIfStillPending()
+
+        XCTAssertNil(
+            cache.cachedParticipantInfo(
+                conversationObjectID: conversation.objectID,
+                participantHash: conversation.participantHash,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            ),
+            "An entry stored around an invalidation of its participant is not served after it"
+        )
+    }
+
+    /// The store's one call answers nil for an invalidation since the mark of one of its
+    /// addresses, or of everything, and for one of another address answers the fingerprint
+    /// `fingerprint(for:)` gives.
+    ///
+    /// Revert-check: the per-address term of the guard in
+    /// `ParticipantRollupDependencyTracker.fingerprint(for:ifUnchangedSince:)` (Alice's own
+    /// invalidation then answers a fingerprint).
+    func testDependencyTracker_fingerprintIfUnchangedSince_isNilOnlyForItsAddressesOrEverything() {
+        let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+        let emails = ["alice@example.com"]
+
+        let markBeforeBob = tracker.mark()
+        tracker.invalidate(email: "bob@example.com")
+        XCTAssertEqual(
+            tracker.fingerprint(for: emails, ifUnchangedSince: markBeforeBob),
+            tracker.fingerprint(for: emails)
+        )
+
+        let markBeforeAlice = tracker.mark()
+        tracker.invalidate(email: "Alice@Example.com")
+        XCTAssertNil(tracker.fingerprint(for: emails, ifUnchangedSince: markBeforeAlice))
+
+        let markBeforeEverything = tracker.mark()
+        tracker.invalidateAll()
+        XCTAssertNil(tracker.fingerprint(for: emails, ifUnchangedSince: markBeforeEverything))
+
+        let markAfterEverything = tracker.mark()
+        XCTAssertEqual(
+            tracker.fingerprint(for: emails, ifUnchangedSince: markAfterEverything),
+            tracker.fingerprint(for: emails)
+        )
+    }
+
+    /// The mark comes before the load's first read, the alias read included. A load waits
+    /// there for `AliasManager`, whose first load of the aliases invalidates everything, and
+    /// what the load reads after an invalidation there stays out of the cache, as after one
+    /// during any later read. A mark taken after the alias read (or after the participants'
+    /// read, just before the build) let such a load store what it read as current.
+    ///
+    /// Revert-check: `let dependencyMark = rollupCache.dependencyMark()` in
+    /// `ParticipantLoader.loadParticipants(from:in:…)` moved below its `loadCurrentUserAliases`
+    /// (the invalidation is then before the mark, and the load's result is stored).
+    func testLoadParticipants_invalidationDuringTheAliasRead_cachesNothing() async throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice Old")
+        let tracker = ParticipantRollupDependencyTracker()
+        let loader = ParticipantLoader(
+            contactsResolver: MockContactsResolving(),
+            currentUserAliasesProvider: { _, _ in
+                // As `AliasManager.cacheAliases` does when the aliases go from none to some.
+                tracker.invalidateAll()
+                return ["me@example.com"]
+            },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { _ in [] },
+            rollupDependencyTracker: tracker
+        )
+
+        let info = await loader.loadParticipants(
+            from: conversation.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: conversation.participantHash,
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+
+        XCTAssertEqual(info.displayNames, ["Alice Old"], "The load answers with what it read")
+        XCTAssertNil(
+            loader.cachedParticipantInfo(
+                conversationObjectID: conversation.objectID,
+                participantHash: conversation.participantHash,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            ),
+            "A load invalidated during its alias read stores nothing"
+        )
+    }
+
     /// A one-to-one conversation titled "Stored Title" with alice@example.com, who has no
     /// contact card and no From header, so the name a row shows is her Person's.
     private func makeConversationWithAlice(named name: String) throws -> (Conversation, Person) {
@@ -2292,47 +2433,56 @@ private final class CountingContactsResolving: ContactsResolving, @unchecked Sen
     }
 }
 
-/// Answers no address, and holds its first lookup until the test releases it: the load is
-/// then parked after its read of the participants and before its store.
-private actor SuspendingContactsResolving: ContactsResolving {
-    private var firstLookupStarted = false
-    private var firstLookupReleased = false
-    private var startWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-    private var lookupCount = 0
+/// A real tracker, with one invalidation the test arranges to land at the next plain
+/// `fingerprint(for:)` (a store's own read of the fingerprint, if it makes one apart from its
+/// check), or at `invalidateNowIfStillPending()` if nothing read one first. The checked
+/// `fingerprint(for:ifUnchangedSince:)` is the real tracker's one critical section, inside
+/// which no invalidation can land.
+private final class InvalidatingAtStoreTracker: ParticipantRollupDependencyTracking, @unchecked Sendable {
+    private let base = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+    private let lock = NSLock()
+    private var pendingEmail: String?
 
-    func ensureAuthorization() async throws {}
-
-    func lookup(email: String) async -> ContactMatch? {
-        lookupCount += 1
-        guard lookupCount == 1 else { return nil }
-
-        firstLookupStarted = true
-        let waiters = startWaiters
-        startWaiters.removeAll()
-        waiters.forEach { $0.resume() }
-        if !firstLookupReleased {
-            await withCheckedContinuation { continuation in
-                releaseWaiters.append(continuation)
-            }
-        }
-        return nil
+    func invalidateAtNextPlainFingerprint(email: String) {
+        lock.withLock { pendingEmail = email }
     }
 
-    func prewarm(emails: [String]) async {}
-
-    func waitUntilFirstLookupStarts() async {
-        guard !firstLookupStarted else { return }
-        await withCheckedContinuation { continuation in
-            startWaiters.append(continuation)
-        }
+    func invalidateNowIfStillPending() {
+        landPendingInvalidation()
     }
 
-    func releaseFirstLookup() {
-        firstLookupReleased = true
-        let waiters = releaseWaiters
-        releaseWaiters.removeAll()
-        waiters.forEach { $0.resume() }
+    func fingerprint(for emails: [String]) -> ParticipantRollupDependencyFingerprint {
+        landPendingInvalidation()
+        return base.fingerprint(for: emails)
+    }
+
+    func mark() -> ParticipantRollupDependencyMark {
+        base.mark()
+    }
+
+    func fingerprint(
+        for emails: [String],
+        ifUnchangedSince mark: ParticipantRollupDependencyMark
+    ) -> ParticipantRollupDependencyFingerprint? {
+        base.fingerprint(for: emails, ifUnchangedSince: mark)
+    }
+
+    func invalidate(email: String) {
+        base.invalidate(email: email)
+    }
+
+    func invalidateAll() {
+        base.invalidateAll()
+    }
+
+    private func landPendingInvalidation() {
+        let email = lock.withLock { () -> String? in
+            defer { pendingEmail = nil }
+            return pendingEmail
+        }
+        if let email {
+            base.invalidate(email: email)
+        }
     }
 }
 
