@@ -34,6 +34,16 @@ import CoreData
 /// that window restored that text, so the sent reply reappeared, ready to be
 /// sent twice, or was doubled when a failed send handed it over too.
 ///
+/// Nor may any composer write the stored draft in that window, because it
+/// is the reply's only durable copy. A draft save that finds a send of the
+/// conversation unpersisted writes nothing and is held here
+/// (`holdDraftSave`), and the last of those sends to end makes it
+/// (`endUnpersistedSend`). Until 2026-11-29 a composer opened in the window
+/// started empty and saved anyway: the chat's load gives it an automatic
+/// reply target (`ChatViewModel.initializeReplyingTo`), the debounce saved
+/// that change 350 ms later, and the empty save removed the stored copy, so
+/// a process killed before the send persisted lost the reply.
+///
 /// And it is what the Mac's quit asks about drafts: it makes the saves the
 /// on-screen composers' debounce still owes (`flushPresentedDraftsForTermination`),
 /// and its `draftWriteTracker` counts every draft write its composers have
@@ -81,6 +91,12 @@ final class ChatReplyComposerDirectory {
     private var draftOwners: [NSManagedObjectID: Presentation] = [:]
     private var presentedComposers: [NSManagedObjectID: Presentation] = [:]
     private var unpersistedSendCounts: [NSManagedObjectID: Int] = [:]
+    /// The composers whose draft save wrote nothing because a send of the
+    /// conversation was unpersisted (`holdDraftSave`), until the last such
+    /// send ends. Held strongly: the save that was refused returned, and a
+    /// composer whose screen is gone may have nothing else keeping it, or
+    /// the text typed into it in that window.
+    private var composersHoldingDraftSaves: [NSManagedObjectID: [ChatViewModel]] = [:]
 
     /// Makes `composer` the on-screen composer and the draft owner for the
     /// conversation, superseding any earlier one. Returns its generation.
@@ -136,21 +152,12 @@ final class ChatReplyComposerDirectory {
     /// starts in `startReplyDraftSave`, is made only by a composer on screen,
     /// waits for the cleanup-sensitive gate, and reads the composer there,
     /// where it writes nothing while the composer is sending, when another
-    /// composer owns the draft, or for another account. A composer that a
-    /// save has read as it is, is left alone: the flush makes the saves the
-    /// composers owe sooner and no others. Saved anyway, an empty composer
-    /// opened while an earlier screen's reply was still unpersisted would
-    /// remove the stored copy of that reply (`hasUnpersistedSend`).
-    ///
-    /// HONEST SCOPE: in the app that keeps the stored copy only until the
-    /// chat's load gives the empty composer an automatic reply target
-    /// (`ChatViewModel.initializeReplyingTo`). That is a change, so 350 ms
-    /// later the debounce makes the same empty save, as it did before this
-    /// flush existed, and so do the composer's disappearance and the scene
-    /// leaving `.active` (`ChatView`), which save whatever the composer holds.
-    /// The reply is lost only if the process dies before it is persisted: a
-    /// send that fails gives it to the open composer, or merges it into the
-    /// stored draft (`ChatViewModel.returnUnsentReply`).
+    /// composer owns the draft, for another account, or while a reply of the
+    /// conversation is unpersisted (`holdDraftSave`). A composer that a save
+    /// has read as it is, is left alone: the flush makes the saves the
+    /// composers owe sooner and no others. A composer whose save is held
+    /// owes it still, so it is not asked either; the quit waits for the send,
+    /// whose end makes that save.
     ///
     /// A composer off screen is not asked. It started its save when it left
     /// (`ChatViewModel.composerDidDisappear`), and `draftWriteTracker` still
@@ -170,13 +177,31 @@ final class ChatReplyComposerDirectory {
 
     /// Whether the conversation's stored draft may still hold a reply that is
     /// being sent (see the type comment). A composer created meanwhile starts
-    /// empty instead of restoring it.
+    /// empty instead of restoring it, and no composer's save writes the
+    /// stored draft (`ChatViewModel.writeComposerToReplyDraft`).
     func hasUnpersistedSend(for conversationObjectID: NSManagedObjectID) -> Bool {
         (unpersistedSendCounts[conversationObjectID] ?? 0) > 0
+    }
+
+    /// A save of `composer` read it while a send of the conversation was
+    /// unpersisted and wrote nothing. The last such send to end makes it
+    /// (`ChatViewModel.saveReplyDraftHeldForUnpersistedSend`).
+    func holdDraftSave(of composer: ChatViewModel, for conversationObjectID: NSManagedObjectID) {
+        guard hasUnpersistedSend(for: conversationObjectID) else { return }
+        var held = composersHoldingDraftSaves[conversationObjectID] ?? []
+        guard !held.contains(where: { $0 === composer }) else { return }
+        held.append(composer)
+        composersHoldingDraftSaves[conversationObjectID] = held
     }
 
     fileprivate func endUnpersistedSend(for conversationObjectID: NSManagedObjectID) {
         let remaining = (unpersistedSendCounts[conversationObjectID] ?? 0) - 1
         unpersistedSendCounts[conversationObjectID] = remaining > 0 ? remaining : nil
+        // Counted down first: the saves made here must find no send held.
+        guard remaining <= 0,
+              let held = composersHoldingDraftSaves.removeValue(forKey: conversationObjectID) else { return }
+        for composer in held {
+            composer.saveReplyDraftHeldForUnpersistedSend()
+        }
     }
 }

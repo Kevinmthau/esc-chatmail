@@ -3420,6 +3420,198 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertNil(third.sendErrorAlert)
     }
 
+    // MARK: - Saves of a composer opened while a reply from the chat is unpersisted
+
+    /// Holds the queue every draft write waits in, as a sync's cleanup pass
+    /// does, until the returned closure is called.
+    private func holdDraftWriteQueue(
+        of serializer: ConversationRollupMutationSerializer
+    ) async -> (release: () -> Void, holder: Task<Void, Never>) {
+        let (queueHeld, queueHeldContinuation) = AsyncStream<Void>.makeStream()
+        let (queueRelease, queueReleaseContinuation) = AsyncStream<Void>.makeStream()
+        let holder = Task {
+            await serializer.performCleanupSensitiveMutation {
+                queueHeldContinuation.finish()
+                for await _ in queueRelease {}
+            }
+        }
+        for await _ in queueHeld {}
+        return ({ queueReleaseContinuation.finish() }, holder)
+    }
+
+    func testReplyDraft_chatReopenedAndLoadedDuringUnpersistedSend_keepsTheStoredReplyThroughEverySave() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        coordinator.suspendsBeforePersistence = true
+        coordinator.persistsOptimisticMessage = {
+            // What the production optimistic transaction does to the slot.
+            try? draftStore.remove(conversationID: fixture.conversation.id)
+        }
+        // The debounced autosave stored the reply before the tap. Until the
+        // send persists, that stored draft is the reply's only durable copy.
+        viewModel.replyText = "Being sent"
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+
+        // Another chat and back while the optimistic message is not durable
+        // yet. The new composer starts empty (`restoreReplyDraft`).
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+        let reopened = fixture.reopenChat()
+        XCTAssertEqual(reopened.replyText, "")
+
+        // The chat's load, as `ChatView` makes it, gives the empty composer
+        // its automatic reply target. That is a change, and 350 ms later the
+        // debounce hands it to a save. The queue is held so that the save is
+        // seen waiting, then let go.
+        let queue = await holdDraftWriteQueue(of: serializer)
+        reopened.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        XCTAssertEqual(
+            reopened.replyingTo,
+            fixture.replyTarget,
+            "The load must set a target, or this is not the case under test"
+        )
+        await waitUntil(timeout: 3) { tracker.hasOutstandingWrites }
+        queue.release()
+        await queue.holder.value
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // What a process killed now would find.
+        // Revert-check: deleting the `hasUnpersistedSend` guard from
+        // `ChatViewModel.writeComposerToReplyDraft` has the debounced save of
+        // the empty composer remove the stored draft: nil here, and the reply
+        // being sent is in no store.
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent")
+
+        // The two saves the screen makes with no change: the scene leaving
+        // `.active` (`ChatView`), and leaving the chat.
+        reopened.scheduleReplyDraftSave()
+        await reopened.waitForScheduledReplyDraftSave()
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent")
+        reopened.composerDidDisappear()
+        await reopened.waitForScheduledReplyDraftSave()
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent")
+
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNotNil(result)
+        await waitUntil { !tracker.hasOutstandingWrites }
+        // The send's transaction removed the copy, and the empty composer
+        // has nothing to add.
+        XCTAssertNil(try draftStore.load(conversationID: fixture.conversation.id))
+        XCTAssertEqual(reopened.replyText, "")
+    }
+
+    func testReplyDraft_typedIntoComposerOpenedDuringUnpersistedSend_isSavedOnceTheSendPersists() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        coordinator.suspendsBeforePersistence = true
+        coordinator.persistsOptimisticMessage = {
+            try? draftStore.remove(conversationID: fixture.conversation.id)
+        }
+        viewModel.replyText = "Being sent"
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+        let reopened = fixture.reopenChat()
+
+        // The chat loads and the next reply is typed while the first is
+        // still unpersisted. The debounce hands both changes to one save,
+        // which is seen waiting behind the held queue and then let go, so no
+        // debounced save is still to come when the send ends.
+        let queue = await holdDraftWriteQueue(of: serializer)
+        reopened.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        reopened.replyText = "Next reply"
+        await waitUntil(timeout: 3) { tracker.hasOutstandingWrites }
+        queue.release()
+        await queue.holder.value
+        await waitUntil { !tracker.hasOutstandingWrites }
+        // Revert-check: deleting the `hasUnpersistedSend` guard from
+        // `ChatViewModel.writeComposerToReplyDraft` stores "Next reply" over
+        // the reply being sent.
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent")
+
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNotNil(result)
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // The send's transaction removed its copy, and the save held for it
+        // was made then.
+        // Revert-check: emptying the loop over the held composers in
+        // `ChatReplyComposerDirectory.endUnpersistedSend` leaves nothing
+        // stored, and "Next reply" lives only in the composer.
+        let (draft, _) = try XCTUnwrap(draftStore.load(conversationID: fixture.conversation.id))
+        XCTAssertEqual(draft.text, "Next reply")
+        XCTAssertEqual(draft.targetURI, fixture.replyTarget.objectID.uriRepresentation())
+        XCTAssertEqual(reopened.replyText, "Next reply")
+    }
+
+    func testReplyDraft_composerOpenedDuringUnpersistedSendThenLeft_mergesItsTextWithTheFailedReply() async throws {
+        let fixture = makeComposerSendFixture()
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        coordinator.suspendsBeforePersistence = true
+        coordinator.sendErrorBeforePersistence = MockChatSendError.preflightFailed
+        viewModel.replyText = "Not sent"
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+
+        // Opened again, the next reply typed, and left again, all while the
+        // first is unpersisted. Nothing else holds the screen's view model:
+        // its held save is what keeps it.
+        var reopened: ChatViewModel? = fixture.reopenChat()
+        reopened?.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        reopened?.replyText = "Typed while it was sending"
+        reopened?.composerDidDisappear()
+        await reopened?.waitForScheduledReplyDraftSave()
+        reopened = nil
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Not sent")
+
+        // The send fails with no composer on screen, so the reply is merged
+        // into the stored draft, and then the held save is made.
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNil(result)
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // Revert-check: making the held save off screen with
+        // `startReplyDraftSave` in `ChatViewModel.saveReplyDraftHeldForUnpersistedSend`
+        // replaces the failed reply with "Typed while it was sending".
+        // Revert-check: holding the composers weakly in
+        // `ChatReplyComposerDirectory.holdDraftSave` lets this one go before
+        // the send ends, and "Typed while it was sending" is lost.
+        // Revert-check: dropping `isNewerThanStoredDraft: true` from that
+        // function's hand-off puts the newer text first: "Typed while it was
+        // sending\nNot sent".
+        XCTAssertEqual(
+            try draftStore.load(conversationID: fixture.conversation.id)?.0.text,
+            "Not sent\nTyped while it was sending"
+        )
+    }
+
     // MARK: - Archive / Report Spam during a reply send
 
     /// A chat whose Archive and Report Spam run through a real `MessageActions`
@@ -3768,23 +3960,24 @@ final class ChatViewModelTests: XCTestCase {
         // yet: the new composer starts empty (`hasUnpersistedSend`), and
         // nothing is typed into it before the quit.
         viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
         let reopened = fixture.reopenChat()
         XCTAssertEqual(reopened.replyText, "")
 
-        // HONEST SCOPE: the reopened composer is never loaded, so no
-        // automatic reply target is set in it. In the app the chat's load
-        // sets one (`ChatViewModel.initializeReplyingTo`), which is a change,
-        // and 350 ms later the debounce makes the empty save this pins the
-        // flush not making (`ChatReplyComposerDirectory.flushPresentedDraftsForTermination`).
-        // So this pins only that the flush adds no save the composer's own
-        // saves would not make.
+        // The reopened composer is never loaded, so no automatic reply target
+        // is set in it, and nothing asks it for a save. What keeps the stored
+        // copy through the composer's own saves is that they are held while
+        // the send is unpersisted (`testReplyDraft_chatReopenedAndLoadedDuringUnpersistedSend_keepsTheStoredReplyThroughEverySave`).
+        // This pins that the flush adds no save the composer did not owe.
+        XCTAssertFalse(tracker.hasOutstandingWrites)
         fixture.composerDirectory.flushPresentedDraftsForTermination()
-        await waitUntil { !tracker.hasOutstandingWrites }
 
         // Revert-check: replacing the condition after `!replyDraftSaveIsOwed`
         // in `ChatViewModel.saveReplyDraftChangeForTermination` with `true`
-        // has the quit save the empty composer, which removes the stored copy
-        // of the reply being sent: a save nothing in the composer asked for.
+        // has the quit start a save of the empty composer, a save nothing in
+        // the composer asked for. (It writes nothing now: the send holds it.)
+        XCTAssertFalse(tracker.hasOutstandingWrites)
+        await waitUntil { !tracker.hasOutstandingWrites }
         XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent at quit")
 
         coordinator.resumePersistence()
