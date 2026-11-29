@@ -586,7 +586,7 @@ extension MessagePersister {
                     // boundary for these sync-owned fields. A large source is
                     // read with bounded queries, as the batch path's buffer
                     // reads it.
-                    ConversationRollupUpdater(coreDataStack: coreDataStack)
+                    ConversationRollupUpdater(coreDataStack: self.coreDataStack)
                         .applyRollupSnapshots(to: [source], in: context)
                 }
                 // Never delete a drained source here. PendingAction and
