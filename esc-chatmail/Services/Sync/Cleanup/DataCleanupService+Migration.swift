@@ -1,59 +1,16 @@
 import Foundation
 import CoreData
 
-// MARK: - Archive Model Migration
+// MARK: - Participant Hash Repair
+
+// The archive-model migration (`hasDoneArchiveModelMigrationV1`) that stood
+// first here is deleted (architecture review 2026-11, invariant-enforcement#6).
+// It ran only in `runFullCleanup`, which the first initial sync runs before
+// anything is stored, so it latched on an empty store and did nothing; run on
+// a populated store it would have archived every chat with no INBOX mail,
+// every sent-only chat among them (a send never sets `hasInbox`).
 
 extension DataCleanupService {
-
-    /// Migrates existing conversations to the new archive model
-    /// - Sets archivedAt for conversations that are hidden or have no inbox messages
-    /// - Sets participantHash for conversations that don't have one
-    func migrateConversationsToArchiveModel(in context: NSManagedObjectContext) async {
-        let hasDoneMigration = migrationFlags.bool(forKey: "hasDoneArchiveModelMigrationV1")
-        guard !hasDoneMigration else { return }
-
-        Log.info("Starting archive model migration...", category: .coreData)
-        let startTime = CFAbsoluteTimeGetCurrent()
-
-        await context.perform {
-            let request = Conversation.fetchRequest()
-            request.fetchBatchSize = 50
-            request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
-
-            guard let conversations = try? context.fetch(request) else {
-                Log.warning("Failed to fetch conversations for migration", category: .coreData)
-                return
-            }
-
-            var archivedCount = 0
-            var participantHashCount = 0
-
-            for conversation in conversations {
-                // Set archivedAt for archived conversations
-                if conversation.archivedAt == nil && (conversation.hidden || !conversation.hasInbox) {
-                    conversation.archivedAt = conversation.lastMessageDate ?? Date()
-                    archivedCount += 1
-                }
-
-                // Set participantHash if missing
-                if conversation.participantHash == nil {
-                    // Build participant hash from participants
-                    let emails = conversation.participantsArray.map { normalizedEmail($0) }
-                    if !emails.isEmpty {
-                        conversation.participantHash = calculateParticipantHash(from: emails)
-                        participantHashCount += 1
-                    }
-                }
-            }
-
-            self.coreDataStack.saveIfNeeded(context: context)
-
-            let duration = CFAbsoluteTimeGetCurrent() - startTime
-            Log.info("Archive model migration complete in \(String(format: "%.2f", duration))s - archivedAt: \(archivedCount), participantHash: \(participantHashCount)", category: .coreData)
-        }
-
-        migrationFlags.set(true, forKey: "hasDoneArchiveModelMigrationV1")
-    }
 
     /// Fixes conversations with incorrect participantHashes (e.g., ones that include the user's email)
     /// and merges them with the correct conversation.
