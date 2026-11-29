@@ -294,6 +294,9 @@ final class Dependencies: ObservableObject {
                 composeForwardModeContextBuilder: makeComposeForwardModeContextBuilder(),
                 downloadAttachmentForForwarding: downloadAttachmentForForwarding ?? { attachment in
                     await attachmentDownloader.downloadAttachmentIfNeeded(for: attachment)
+                },
+                recoverBodyForForwarding: { messageId in
+                    _ = await htmlContentRecoveryService.recoverHTMLContent(messageId: messageId)
                 }
             ),
             contacts: ChatContactDependencies(

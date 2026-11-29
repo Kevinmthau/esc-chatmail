@@ -22,6 +22,8 @@ struct StoreHygieneRecord: Sendable {
         case orphanFileSweeps
         /// The daily `ANALYZE`.
         case analyze
+        /// `ContentEvictionPass` found nothing more it may remove (or is still in its grace).
+        case contentEviction
     }
 
     enum Path: String, CaseIterable, Sendable {

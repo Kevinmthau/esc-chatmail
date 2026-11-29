@@ -31,6 +31,18 @@ struct MacAttachmentExportMenu: ViewModifier {
     /// The attachment's file and name, nil where it has no file. A parameter so the tests can
     /// keep their files in a temporary directory.
     var resolveItem: (Attachment) -> AttachmentExportItem? = { AttachmentExportItem(attachment: $0) }
+    /// Downloads an original the content eviction pass removed (`Attachment.originalEvicted`)
+    /// before an entry that needs the whole file reads it: without it Open and Save found no
+    /// file and Save All left the attachment out. Only such an attachment waits for it; every
+    /// other one is still read in the turn its entry is chosen. A parameter so the tests
+    /// download nothing.
+    var fetchEvictedOriginal: (Attachment) async -> Void = {
+        await AttachmentDownloader.shared.downloadAttachmentIfNeeded(for: $0)
+    }
+
+    private static func hasEvictedOriginal(_ attachment: Attachment) -> Bool {
+        attachment.originalEvicted && attachment.needsRedownload
+    }
     /// In a property wrapper, which neither of the two compilers this builds with makes a
     /// parameter of the memberwise initializer the tests use.
     @Environment(\.macEnclosingMessageMenu) private var messageMenu
@@ -63,20 +75,46 @@ struct MacAttachmentExportMenu: ViewModifier {
         case .quickLook:
             onQuickLook()
         case .open:
-            let exportItem = resolveItem(attachment)
             let displayFilename = AttachmentExportItem.displayFilename(of: attachment)
+            guard Self.hasEvictedOriginal(attachment) else {
+                let exportItem = resolveItem(attachment)
+                Task {
+                    await opener.open(exportItem, displayFilename: displayFilename)
+                }
+                return
+            }
             Task {
-                await opener.open(exportItem, displayFilename: displayFilename)
+                await fetchEvictedOriginal(attachment)
+                await opener.open(resolveItem(attachment), displayFilename: displayFilename)
             }
         case .save:
-            let exportItem = resolveItem(attachment)
             let displayFilename = AttachmentExportItem.displayFilename(of: attachment)
+            guard Self.hasEvictedOriginal(attachment) else {
+                let exportItem = resolveItem(attachment)
+                Task {
+                    await exporter.save(exportItem, displayFilename: displayFilename)
+                }
+                return
+            }
             Task {
-                await exporter.save(exportItem, displayFilename: displayFilename)
+                await fetchEvictedOriginal(attachment)
+                await exporter.save(resolveItem(attachment), displayFilename: displayFilename)
             }
         case .saveAll:
-            let resolved = AttachmentExportItem.resolve(shownAttachments, resolveItem: resolveItem)
+            let attachments = shownAttachments
+            let evicted = attachments.filter(Self.hasEvictedOriginal)
+            guard !evicted.isEmpty else {
+                let resolved = AttachmentExportItem.resolve(attachments, resolveItem: resolveItem)
+                Task {
+                    await exporter.saveAll(resolved.items, missingFilenames: resolved.missingFilenames)
+                }
+                return
+            }
             Task {
+                for attachment in evicted {
+                    await fetchEvictedOriginal(attachment)
+                }
+                let resolved = AttachmentExportItem.resolve(attachments, resolveItem: resolveItem)
                 await exporter.saveAll(resolved.items, missingFilenames: resolved.missingFilenames)
             }
         }

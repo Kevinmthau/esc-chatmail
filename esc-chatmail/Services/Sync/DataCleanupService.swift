@@ -169,6 +169,10 @@ struct DataCleanupService: Sendable {
     /// The store-hygiene steps' clock: their cadences and the history purge's cutoff. Injected
     /// so a test can make the history it just wrote older than the retention.
     let storeHygieneNow: @Sendable () -> Date
+    /// The content eviction step (`ContentEvictionPass`), last of the store-hygiene steps. Nil
+    /// leaves the step out: the default is the app's pass, which is nil under unit tests, so
+    /// only a test that builds its own pass runs one.
+    let contentEviction: ContentEvictionPass?
 
     // MARK: - Initialization
 
@@ -192,7 +196,8 @@ struct DataCleanupService: Sendable {
             NotificationCenter.default.post(name: .conversationCleanupFinished, object: nil)
         },
         remoteConfig: any RemoteConfigProvider = StaticRemoteConfigProvider.shared,
-        storeHygieneNow: @escaping @Sendable () -> Date = { Date() }
+        storeHygieneNow: @escaping @Sendable () -> Date = { Date() },
+        contentEviction: ContentEvictionPass? = ContentEvictionPass.app
     ) {
         self.coreDataStack = coreDataStack
         self.conversationManager = conversationManager
@@ -205,6 +210,7 @@ struct DataCleanupService: Sendable {
         self.announceCleanupFinished = announceCleanupFinished
         self.remoteConfig = remoteConfig
         self.storeHygieneNow = storeHygieneNow
+        self.contentEviction = contentEviction
     }
 
     // MARK: - Orchestration

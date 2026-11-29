@@ -519,6 +519,13 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
 
+    /// The messages with an attachment downloading now. The content eviction pass leaves
+    /// their files alone (`ContentEvictionExclusions`): a download it overlapped could write
+    /// an original just before the pass removed it.
+    func downloadingMessageIDs() -> Set<String> {
+        Set(activeDownloadKeys.map(\.messageId))
+    }
+
     /// Whether the attachment's last download was refused, or stopped, for want of space.
     func isRefusedForSpace(messageId: String?, attachmentId: String?) -> Bool {
         guard let messageId, let attachmentId else { return false }
@@ -1068,6 +1075,10 @@ final class AttachmentDownloader: ObservableObject {
                 if processedResult.savedOriginal {
                     attachmentInContext.state = .downloaded
                     attachmentInContext.lastDownloadFailedAt = nil
+                    // The original is on disk again (`Attachment.originalEvicted`).
+                    if attachmentInContext.originalEvicted {
+                        attachmentInContext.originalEvicted = false
+                    }
                 }
 
                 guard !generation.isCancelled else {

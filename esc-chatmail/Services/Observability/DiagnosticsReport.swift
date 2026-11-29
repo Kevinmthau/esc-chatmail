@@ -18,6 +18,8 @@ import Foundation
 ///   were revoked is still read: its mail is still on the device, it is this account's, and why
 ///   it stopped syncing is what the counts help tell;
 /// - `messages`, `conversations`: rows;
+/// - `evictedBodies`, `evictedOriginals`: messages whose body, and attachments whose original,
+///   the content eviction pass removed (`Message.bodyEvicted`, `Attachment.originalEvicted`);
 /// - `attachmentsByState`: attachment rows by `Attachment.State` (`queued`, `uploading`,
 ///   `uploaded`, `failed`, `downloaded`), and `other` for a state no case names; they sum to the
 ///   attachment rows;
@@ -36,11 +38,11 @@ import Foundation
 ///   and this build's.
 /// No identifier, address, subject, name, path or date of a message is in it. Folder sizes of
 /// `Messages` and `Attachments` are left out on purpose: on a large mailbox they are a walk of
-/// up to 150,000 files while the user waits for the share sheet. Eviction adds its own counts
-/// here when it lands (rows with `bodyEvicted`, attachments with `originalEvicted`).
+/// up to 150,000 files while the user waits for the share sheet.
 ///
 /// `storeHygiene` is `StoreHygieneRecord` (architecture review 2026-11, coredata-stack#5): for
-/// each job (`historyPurge`, `maintenancePasses`, `orphanFileSweeps`, `analyze`) and each path
+/// each job (`historyPurge`, `maintenancePasses`, `orphanFileSweeps`, `analyze`,
+/// `contentEviction`) and each path
 /// that runs it (`storeMaintenance`, the 6-hour run after a sync; `dailyTask`, the daily
 /// background task), the seconds since it last succeeded, or null where it never has. The
 /// device's, not the account's, so it is given whatever `health`'s availability.

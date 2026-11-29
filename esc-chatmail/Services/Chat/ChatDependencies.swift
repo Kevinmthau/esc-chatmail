@@ -36,6 +36,11 @@ struct ChatMessagingDependencies {
     /// app's `AttachmentDownloader`. The default does nothing, for tests that
     /// build these by hand and forward nothing.
     var downloadAttachmentForForwarding: @MainActor (Attachment) async -> Void = { _ in }
+    /// Fetches the body of a message the content eviction pass removed it from
+    /// (`Message.bodyEvicted`), by its Gmail ID, before a forward reads it: without it the
+    /// forward was built from the plain text. `makeChatDependencies` hands it the app's
+    /// `HTMLContentRecoveryService`, which stores the body again. The default does nothing.
+    var recoverBodyForForwarding: @MainActor (String) async -> Void = { _ in }
 }
 
 struct ChatContactDependencies {

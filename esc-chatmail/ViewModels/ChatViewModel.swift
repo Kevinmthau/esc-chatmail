@@ -222,6 +222,7 @@ final class ChatViewModel: ObservableObject {
     private let outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
     private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> Void
+    private let recoverBodyForForwarding: @MainActor (String) async -> Void
     private struct ForwardPreparation {
         let id: UUID
         let messageObjectID: NSManagedObjectID
@@ -360,6 +361,7 @@ final class ChatViewModel: ObservableObject {
         self.outboundReplyContextBuilder = chatDependencies.messaging.outboundReplyContextBuilder
         self.composeForwardModeContextBuilder = chatDependencies.messaging.composeForwardModeContextBuilder
         self.downloadAttachmentForForwarding = chatDependencies.messaging.downloadAttachmentForForwarding
+        self.recoverBodyForForwarding = chatDependencies.messaging.recoverBodyForForwarding
         self.contactManager = chatDependencies.contacts.makeChatContactManager()
 
         // Forward child observable changes to trigger view updates
@@ -905,12 +907,21 @@ final class ChatViewModel: ObservableObject {
         let missingFileIDs = message.attachmentsForForwarding
             .filter(ForwardAttachmentDownloadPolicy.needsDownload)
             .map(\.objectID)
-        guard !missingFileIDs.isEmpty else {
+        // A body the content eviction pass removed is fetched again first (`Message.bodyEvicted`):
+        // the forward quotes the original HTML, and without its file it quoted the plain text.
+        let evictedBodyMessageID = message.bodyEvicted && loadOriginalHTML(for: message) == nil
+            ? message.id
+            : nil
+        guard !missingFileIDs.isEmpty || evictedBodyMessageID != nil else {
             openForwardCompose(for: message)
             return
         }
         let preparationID = UUID()
         let task = Task { [weak self] in
+            if let evictedBodyMessageID, let self {
+                let recover = self.recoverBodyForForwarding
+                await Task { await recover(evictedBodyMessageID) }.value
+            }
             for attachmentID in missingFileIDs {
                 guard !Task.isCancelled, let self else { return }
                 // Asked again after every wait: a sync may have deleted the row meanwhile,

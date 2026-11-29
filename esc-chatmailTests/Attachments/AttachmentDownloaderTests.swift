@@ -958,6 +958,63 @@ final class AttachmentDownloaderTests: XCTestCase {
         XCTAssertFalse(attachment.needsRedownload)
     }
 
+    /// The download that stores an evicted original again clears its marker, so the views and
+    /// the next eviction run read it as a downloaded attachment again.
+    ///
+    /// Revert-check: the `originalEvicted = false` write in
+    /// `AttachmentDownloader.performAttachmentDownload`.
+    @MainActor
+    func testDownloadAttachment_ofAnEvictedOriginal_clearsTheEvictionMarker() async throws {
+        let message = MessageBuilder()
+            .withId("message-evicted-\(UUID().uuidString)")
+            .withAttachments()
+            .build(in: viewContext)
+        let attachmentID = "attachment-evicted-\(UUID().uuidString)"
+        let originalPath = AttachmentPaths.originalPath(messageId: message.id, attachmentId: attachmentID, ext: "png")
+        let attachment = AttachmentBuilder()
+            .withId(attachmentID)
+            .withFilename("photo.png")
+            .withMimeType("image/png")
+            .downloaded()
+            .withLocalURL(originalPath)
+            .withPreviewURL(AttachmentPaths.previewPath(messageId: message.id, attachmentId: attachmentID))
+            .forMessage(message)
+            .build(in: viewContext)
+        attachment.originalEvicted = true
+        try saveViewContext()
+
+        let apiClient = MockGmailAPIClient()
+        apiClient.attachmentResponses["\(message.id):\(attachmentID)"] = Data("not an image".utf8)
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(
+                persistentContainerForTesting: testStack.persistentContainer
+            )
+        )
+        defer {
+            AttachmentPaths.deleteFile(at: originalPath)
+            AttachmentPaths.deleteFile(
+                at: AttachmentPaths.previewPath(messageId: message.id, attachmentId: attachmentID)
+            )
+        }
+
+        await downloader.downloadAttachment(
+            attachmentObjectID: attachment.objectID,
+            messageId: message.id,
+            in: testStack.newBackgroundContext()
+        )
+
+        let objectID = attachment.objectID
+        let stored = try await testStack.performBackgroundTask { context in
+            guard let attachment = try context.existingObject(with: objectID) as? Attachment else {
+                throw NSError(domain: "AttachmentDownloaderTests", code: 1)
+            }
+            return (attachment.state, attachment.originalEvicted)
+        }
+        XCTAssertEqual(stored.0, .downloaded)
+        XCTAssertFalse(stored.1)
+    }
+
     @MainActor
     func testConcurrentReusedAttachmentIDKeepsMessageFilesAndRollbackIsolated() async throws {
         let sharedAttachmentID = "shared-remote-attachment-\(UUID().uuidString)"

@@ -1537,6 +1537,50 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(forwardContext.forwardedRegularAttachments.compactMap(\.localURL), [downloadedPath])
     }
 
+    /// A body the content eviction pass removed is fetched again before the forward's draft
+    /// opens, so the forward quotes its HTML and not its plain text.
+    ///
+    /// Revert-check: the `evictedBodyMessageID` branch of `ChatViewModel.setMessageToForward`
+    /// (the draft opens at once and no body is asked for).
+    func testSetMessageToForward_evictedBody_isRecoveredBeforeTheDraftOpens() async throws {
+        let stack = TestCoreDataStack()
+        let context: NSManagedObjectContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder()
+            .withDisplayName("Test Chat")
+            .visible()
+            .recentlyActive()
+            .build(in: context)
+        let message = MessageBuilder()
+            .withId("message-forward-evicted-\(UUID().uuidString)")
+            .withSubject("Forward Me")
+            .inConversation(conversation)
+            .build(in: context)
+        message.bodyEvicted = true
+        message.bodyStorageURI = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(message.id).html").absoluteString
+        try context.save()
+
+        let recovered = ForwardDownloadRequests()
+        let chatDependencies = makeChatDependencies(
+            viewContext: context,
+            stack: stack,
+            downloadAttachmentForForwarding: { _ in },
+            recoverBodyForForwarding: { recovered.ids.append($0) }
+        )
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: chatDependencies)
+
+        viewModel.isModalShownOverApp = { false } // Whatever the test host shows.
+        viewModel.setMessageToForward(message)
+        XCTAssertNil(viewModel.destination, "The draft waits for the body")
+        let preparation = try XCTUnwrap(viewModel.forwardPreparationTask)
+        await preparation.value
+
+        XCTAssertEqual(recovered.ids, [message.id])
+        guard case .forwardCompose = viewModel.destination else {
+            return XCTFail("Expected forward compose destination")
+        }
+    }
+
     /// The draft opens late, so it must not open over what the user opened meanwhile.
     ///
     /// Revert-check: dropping `!self.hasOpenScreenOverChat` from the forward's last guard makes
@@ -1684,15 +1728,20 @@ final class ChatViewModelTests: XCTestCase {
     private func makeChatDependencies(
         viewContext: NSManagedObjectContext,
         stack: TestCoreDataStack,
-        downloadAttachmentForForwarding: @escaping @MainActor (Attachment) async -> Void
+        downloadAttachmentForForwarding: @escaping @MainActor (Attachment) async -> Void,
+        recoverBodyForForwarding: (@MainActor (String) async -> Void)? = nil
     ) -> ChatDependencies {
         let base = makeDependencies(
             authSession: makeTestAuthSession(userEmail: "me@example.com")
         ).makeChatDependencies(downloadAttachmentForForwarding: downloadAttachmentForForwarding)
+        var messaging = base.messaging
+        if let recoverBodyForForwarding {
+            messaging.recoverBodyForForwarding = recoverBodyForForwarding
+        }
         return ChatDependencies(
             session: base.session,
             content: base.content,
-            messaging: base.messaging,
+            messaging: messaging,
             contacts: base.contacts,
             storage: ChatStorageDependencies(
                 viewContext: viewContext,

@@ -1033,6 +1033,77 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    // MARK: - Content eviction
+
+    /// The content eviction pass's two candidate fetches (`ContentEvictionPass`), with every
+    /// message older than the cutoff, from the oldest and from a cursor
+    /// (`ContentEvictionCursor`). The S2 store keeps a stored preview on every message but no
+    /// body location and no attachment, so neither fetch finds anything: a mailbox the pass has
+    /// finished, the most a fetch reads. Each must be a range over the index on `internalDate`,
+    /// in its order (no sort), and the attachment fetch reaches attachments by their message;
+    /// neither may walk a table. The time each takes is printed for the record
+    /// (`CONTENT-EVICTION`), never asserted.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if a fetch stops
+    /// being a range over `internalDate` in its sort order (a sort on another attribute, an `OR`
+    /// around the age term), or a model version drops that index. The store has no rows the
+    /// pass would take, so what a fetch costs while candidates remain is not measured here.
+    func testContentEvictionCandidateFetches_areRangesOverTheInternalDateIndex() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let now = ScaleStorePlan.referenceDate.addingTimeInterval(86_400)
+            let cutoff = now
+            let resumeAt = ScaleStorePlan.referenceDate.addingTimeInterval(-365 * 86_400)
+            let limit = ContentEvictionPolicy.chunkSize
+
+            func fetchBoth(startingAt: Date?) async throws -> Int {
+                let bodies = try await context.perform {
+                    try ContentEvictionPass.fetchBodyCandidates(
+                        in: context, cutoff: cutoff, now: now, startingAt: startingAt,
+                        onScreen: .init(), skipped: [], limit: limit
+                    )
+                }
+                let originals = try await context.perform {
+                    try ContentEvictionPass.fetchAttachmentCandidates(
+                        in: context, cutoff: cutoff, now: now, startingAt: startingAt,
+                        onScreen: .init(), skipped: [], limit: limit
+                    )
+                }
+                return bodies.count + originals.count
+            }
+
+            let clock = ContinuousClock()
+            var found = 0
+            let fromTheOldest = try await clock.measure { found += try await fetchBoth(startingAt: nil) }
+            let fromACursor = try await clock.measure { found += try await fetchBoth(startingAt: resumeAt) }
+            print("CONTENT-EVICTION \(statistics): nothing left, both fetches from the oldest \(fromTheOldest), from a cursor a year back \(fromACursor)")
+            XCTAssertEqual(found, 0, "\(statistics)")
+
+            for startingAt in [nil, resumeAt] as [Date?] {
+                let plans = try await SQLiteQueryPlanRecorder.record {
+                    _ = try await fetchBoth(startingAt: startingAt)
+                }
+                let label = "\(statistics), cursor \(startingAt == nil ? "none" : "set")"
+                let bodyPlan = try XCTUnwrap(
+                    plans.first { $0.reads("ZMESSAGE") && !$0.reads("ZATTACHMENT") },
+                    "\(label): no body fetch recorded:\n\(plans)"
+                )
+                let attachmentPlan = try XCTUnwrap(
+                    plans.first { $0.reads("ZATTACHMENT") },
+                    "\(label): no attachment fetch recorded:\n\(plans)"
+                )
+                for plan in [bodyPlan, attachmentPlan] {
+                    XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(label): \(plan)")
+                    XCTAssertEqual(plan.scans(of: "ZATTACHMENT"), [], "\(label): \(plan)")
+                    XCTAssertTrue(plan.indexes(on: "ZMESSAGE").contains("Z_Message_byInternalDateIndex"), "\(label): \(plan)")
+                    XCTAssertFalse(plan.steps.contains { $0.contains("FOR ORDER BY") }, "\(label): \(plan)")
+                }
+                XCTAssertFalse(attachmentPlan.indexes(on: "ZATTACHMENT").isEmpty, "\(label): \(attachmentPlan)")
+            }
+        }
+    }
+
     /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
     /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
     /// runtime's spelling of the same statement is still found.
