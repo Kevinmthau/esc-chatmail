@@ -33,7 +33,7 @@ struct PendingActionLifecycleHooks: Sendable {
 /// The implementation is split across multiple files:
 /// - `PendingActionsManagerProtocol.swift`: Protocol definition
 /// - `PendingActionProcessor.swift`: Action execution and retry logic
-/// - `PendingActionQueries.swift`: Query methods (count, hasPending, cancel)
+/// - `PendingActionQueries.swift`: Query methods (count, hasPending, abandoned rows)
 /// - `PendingActionOversizedBatchRequeue.swift`: One-shot requeue of archive
 ///   and spam rows abandoned by the unchunked batchModify
 ///
@@ -665,60 +665,21 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
 
     // MARK: - Queue Actions
 
-    public func queueAction(
-        type: PendingAction.ActionType,
-        messageId: String,
-        payload: [String: Any]? = nil
-    ) async {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            Log.info("Discarding pending action requested during an account transition", category: .sync)
-            return
-        }
-
-        await queueAction(
-            type: type,
-            messageId: messageId,
-            payload: payload,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    /// Internal request-stamped entry point keeps the generation capture
-    /// separate from acquisition so stale-queue behavior can be exercised
-    /// deterministically in tests.
-    func queueAction(
-        type: PendingAction.ActionType,
-        messageId: String,
-        payload: [String: Any]? = nil,
-        accountWorkRequest: AccountWorkRequest
-    ) async {
-        ensureInitialized()
-
-        guard let syncRun = await syncRunCoordinator.acquireRun(
-            kind: .pendingActions,
-            for: accountWorkRequest
-        ) else {
-            Log.info("Discarding pending action invalidated by an account transition", category: .sync)
-            return
-        }
-
-        let saveSucceeded = await persistAction(
-            type: type,
-            messageId: messageId,
-            payload: payload
-        )
-        await syncRunCoordinator.endRun(syncRun)
-        finishSingleActionEnqueue(
-            saveSucceeded: saveSucceeded,
-            type: type,
-            messageId: messageId
-        )
-    }
-
-    /// The caller committed the row in its own save, with the change it
-    /// describes (`PendingActionEnqueue`), so there is nothing to insert or
-    /// save here, and a refusal below leaves the row queued: it only does not
-    /// start processing for a caller that no longer owns its run.
+    /// The only enqueue. The caller committed the row in its own save, with
+    /// the change it describes (`PendingActionEnqueue`), so there is nothing
+    /// to insert or save here, and a refusal below leaves the row queued: it
+    /// only does not start processing for a caller that no longer owns its
+    /// run.
+    ///
+    /// The caller holds an account-work lease, and inside `MessageActions` a
+    /// conversation's turn, so nothing here may wait for the exclusive run
+    /// (`acquireRun`, `beginRun`, `waitUntilIdle`): processing is scheduled
+    /// and takes the run in its own task. The acquiring enqueues that did
+    /// take it, `queueAction(type:messageId:payload:)` and its conversation
+    /// counterpart, inserted the row in a view-context save of their own;
+    /// nothing in the app called them once the row moved into the change's
+    /// save, and they were removed on 2026-11-29 (architecture review 2026-11,
+    /// concurrency-model#3).
     func queueAction(
         _ action: PendingActionEnqueue.StagedMessageAction,
         within syncRun: SyncRun
@@ -730,60 +691,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
             return
         }
 
-        finishSingleActionEnqueue(
-            saveSucceeded: true,
-            type: action.type,
-            messageId: action.messageId
-        )
-    }
-
-    public func queueConversationAction(
-        type: PendingAction.ActionType,
-        sourceConversationId: UUID,
-        messageIds: [String]
-    ) async {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            Log.info("Discarding conversation action requested during an account transition", category: .sync)
-            return
-        }
-
-        await queueConversationAction(
-            type: type,
-            sourceConversationId: sourceConversationId,
-            messageIds: messageIds,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    /// See `queueAction(...accountWorkRequest:)` for why the request stamp is
-    /// passed explicitly to the implementation.
-    func queueConversationAction(
-        type: PendingAction.ActionType,
-        sourceConversationId: UUID,
-        messageIds: [String],
-        accountWorkRequest: AccountWorkRequest
-    ) async {
-        ensureInitialized()
-
-        guard let syncRun = await syncRunCoordinator.acquireRun(
-            kind: .pendingActions,
-            for: accountWorkRequest
-        ) else {
-            Log.info("Discarding conversation action invalidated by an account transition", category: .sync)
-            return
-        }
-
-        let saveSucceeded = await persistConversationAction(
-            type: type,
-            sourceConversationId: sourceConversationId,
-            messageIds: messageIds
-        )
-        await syncRunCoordinator.endRun(syncRun)
-        finishConversationActionEnqueue(
-            saveSucceeded: saveSucceeded,
-            type: type,
-            sourceConversationId: sourceConversationId
-        )
+        scheduleProcessingAfterEnqueue()
     }
 
     /// See `queueAction(_:within:)`: the row is already committed.
@@ -799,78 +707,16 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         }
 
         Log.info("Queued \(action.type.rawValue) for \(action.messageIds.count) messages", category: .sync)
-        finishConversationActionEnqueue(
-            saveSucceeded: true,
-            type: action.type,
-            sourceConversationId: action.sourceConversationId
-        )
+        scheduleProcessingAfterEnqueue()
     }
 
-    private func persistAction(
-        type: PendingAction.ActionType,
-        messageId: String,
-        payload: [String: Any]?
-    ) async -> Bool {
-        let context = coreDataStack.viewContext
-        return await context.perform {
-            PendingActionEnqueue.stageMessageAction(
-                type: type,
-                messageId: messageId,
-                payload: payload,
-                createdAt: Date(),
-                in: context
-            )
-            return context.saveOrLog(operation: "queue pending action: \(type.rawValue)")
-        }
-    }
-
-    private func persistConversationAction(
-        type: PendingAction.ActionType,
-        sourceConversationId: UUID,
-        messageIds: [String]
-    ) async -> Bool {
-        // sourceConversationId is metadata-only and stored for tracing/UI context.
-        // Execution uses the payload message IDs.
-        Log.info("Queueing \(type.rawValue) for \(messageIds.count) messages", category: .sync)
-
-        let context = coreDataStack.viewContext
-        return await context.perform {
-            PendingActionEnqueue.stageConversationAction(
-                type: type,
-                sourceConversationId: sourceConversationId,
-                messageIds: messageIds,
-                createdAt: Date(),
-                in: context
-            )
-            return context.saveOrLog(operation: "queue conversation action: \(type.rawValue)")
-        }
-    }
-
-    private func finishSingleActionEnqueue(
-        saveSucceeded: Bool,
-        type: PendingAction.ActionType,
-        messageId: String
-    ) {
-        // Only process if save succeeded - prevents processing stale/incomplete actions.
-        // Remote processing is scheduled so callers return after durable enqueue.
-        if saveSucceeded && networkMonitor.isConnected {
+    /// Processing is scheduled, never run here: the caller returns as soon as
+    /// its row is durable, and the scheduled task takes the exclusive run on
+    /// its own. Both callers have a committed row, so there is no failed
+    /// save to skip, as there was for the removed enqueues.
+    private func scheduleProcessingAfterEnqueue() {
+        if networkMonitor.isConnected {
             scheduleProcessing()
-        } else if !saveSucceeded {
-            Log.error("Failed to save pending action \(type.rawValue) for message \(messageId) - action will not be queued", category: .sync)
-        }
-    }
-
-    private func finishConversationActionEnqueue(
-        saveSucceeded: Bool,
-        type: PendingAction.ActionType,
-        sourceConversationId: UUID
-    ) {
-        // Only process if save succeeded - prevents processing stale/incomplete actions.
-        // Remote processing is scheduled so callers return after durable enqueue.
-        if saveSucceeded && networkMonitor.isConnected {
-            scheduleProcessing()
-        } else if !saveSucceeded {
-            Log.error("Failed to save conversation action \(type.rawValue) for conversation \(sourceConversationId) - action will not be queued", category: .sync)
         }
     }
 

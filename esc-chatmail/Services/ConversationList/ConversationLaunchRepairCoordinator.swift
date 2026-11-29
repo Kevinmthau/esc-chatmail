@@ -43,6 +43,8 @@ final class ConversationLaunchRepairCoordinator {
     private let accountWorkCoordinator: SyncRunCoordinator
     private let htmlContentHandler: HTMLContentHandler
     private let repairTaskPriority: TaskPriority?
+    /// Asked before each lease of every pass (`LaunchPassPowerPolicy`).
+    private let deviceIsConstrained: @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool
     private var isChatPreviewRepairRunning = false
     private var isRichContentVerdictBackfillRunning = false
     private let taskManager = ViewModelTaskManager()
@@ -81,6 +83,9 @@ final class ConversationLaunchRepairCoordinator {
     ///     `.background` jobs sat unscheduled for over a minute, and neither
     ///     polling nor joining the worker task reliably lifts jobs it has
     ///     already queued, so suites that assert on repair results timed out.
+    ///   - deviceIsConstrained: Whether a leased pass of a kind stops for now
+    ///     (`LaunchPassPowerPolicy`). Production reads `ProcessInfo`; tests pass
+    ///     a value of their own, so a hot or low-power test machine changes nothing.
     init(
         storage: StorageDependencies,
         conversationManager: ConversationManager,
@@ -89,13 +94,17 @@ final class ConversationLaunchRepairCoordinator {
         conversationMutationSerializer: ConversationRollupMutationSerializer = .shared,
         accountWorkCoordinator: SyncRunCoordinator = .shared,
         htmlContentHandler: HTMLContentHandler = .shared,
-        repairTaskPriority: TaskPriority? = .utility
+        repairTaskPriority: TaskPriority? = .utility,
+        deviceIsConstrained: @escaping @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool = {
+            LaunchPassPowerPolicy.currentDeviceShouldStop($0)
+        }
     ) {
         self.storage = storage
         self.conversationManager = conversationManager
         self.syncWaiter = syncWaiter
         self.notificationCenter = notificationCenter
         self.repairTaskPriority = repairTaskPriority
+        self.deviceIsConstrained = deviceIsConstrained
         self.conversationMutationSerializer = conversationMutationSerializer
         self.accountWorkCoordinator = accountWorkCoordinator
         self.htmlContentHandler = htmlContentHandler
@@ -154,15 +163,16 @@ final class ConversationLaunchRepairCoordinator {
         blankChatPreviewBackfillCheckpointKey
     ]
     private static let chatPreviewRepairTaskKey = "repairPersistedChatPreviews"
-    /// Rows per cleanup-sensitive hold. Each re-derivation row reads an HTML
-    /// file and runs the preview derivation while the gate is held, and an
-    /// optimistic send queued behind that hold waits for the whole batch at
-    /// this pass's priority (the gate's continuation does not
-    /// escalate it). 100-row batches could hold it for seconds on a large,
-    /// throttled store; the per-batch lease, sync-idle check, and save are
-    /// cheap next to the derivation. Unmeasured: tune with a trace if needed.
-    /// A cancelled run does not finish its batch: `ChatPreviewRepair` stops at
-    /// the next row and the hold ends there.
+    /// Rows per lease. Each re-derivation row reads an HTML file and runs the
+    /// preview derivation under the lease, which a sign-out waits for without
+    /// being able to cancel it. The cleanup-sensitive gate is held only for the
+    /// apply step (a fetch of the batch's rows by ID, their writes and the
+    /// save), not for the derivation: until 2026-11-29 the gate was held for
+    /// all of it, and an optimistic send queued behind it waited for the whole
+    /// batch, at the background priority this pass then ran at (architecture
+    /// review 2026-11, content-pipeline-cpu#3). Unmeasured: tune with a trace if needed. A
+    /// cancelled run does not finish its batch: `ChatPreviewRepair` stops at
+    /// the next row.
     static let chatPreviewRepairBatchSize = 25
 
     /// One entry per persisted-preview pass, run in order under a single
@@ -203,7 +213,8 @@ final class ConversationLaunchRepairCoordinator {
         return ChatPreviewRepair(
             htmlContentHandler: htmlContentHandler,
             pass: pass,
-            didDeriveRow: chatPreviewRepairDidDeriveRow
+            didDeriveRow: chatPreviewRepairDidDeriveRow,
+            didApplyRow: chatPreviewRepairDidApplyRow
         )
 #else
         return ChatPreviewRepair(htmlContentHandler: htmlContentHandler, pass: pass)
@@ -226,6 +237,8 @@ final class ConversationLaunchRepairCoordinator {
     /// a run starts, so a test can land `cancel()` between two rows of a
     /// batch this coordinator is running.
     var chatPreviewRepairDidDeriveRow: (@Sendable (_ messageID: String) -> Void)?
+    /// Test seam: handed to each pass's `ChatPreviewRepair.didApplyRow`.
+    var chatPreviewRepairDidApplyRow: (@Sendable (_ messageID: String) -> Void)?
 
     func waitForChatPreviewRepairCompletion() async {
         await taskManager.waitForCompletion(of: Self.chatPreviewRepairTaskKey)
@@ -301,34 +314,50 @@ final class ConversationLaunchRepairCoordinator {
             // Never wait for sync while holding a lease: account teardown
             // waits for leases to drain before replacing the store.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !Task.isCancelled,
+            // Stopped for now, before the lease: a later pass of this run
+            // would read as many bodies, so none runs either.
+            guard !stopsForDeviceState(.mailboxWalk),
+                  !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return .stopped
             }
             let batchCheckpoint = checkpoint
-            let batchRetryCursor = retryCursor
-            // The throwing variant on purpose: it runs the batch in this
-            // task, so `cancel()` reaches it (the cancellation handler in
-            // `ChatPreviewRepair.performBatch` and the `Task.isCancelled`
-            // guards in `prepareAndSaveChatPreviewBatch`). The non-throwing
-            // `performCleanupSensitiveMutation` runs its operation in an
-            // unstructured task this task's cancellation never reaches, so a
-            // cancelled batch derived every remaining row, saved, and
-            // checkpointed under the lease and the gate.
+            // Derived under the lease alone, in this task, so `cancel()` stops
+            // it at its next row (`ChatPreviewRepair.performBatch`) and no
+            // send or draft save waits for its HTML reads.
+            let derivation = await deriveChatPreviewBatch(
+                pass: pass,
+                lease: lease,
+                request: request,
+                checkpoint: batchCheckpoint,
+                retryAfter: retryCursor
+            )
+            // Applied in the throwing variant on purpose: it runs the apply
+            // step in this task, so `cancel()` reaches it (the cancellation
+            // handler in `ChatPreviewRepair.performBatch` and the
+            // `Task.isCancelled` guards in `applyAndSaveChatPreviewBatch`).
+            // The non-throwing `performCleanupSensitiveMutation` runs its
+            // operation in an unstructured task this task's cancellation never
+            // reaches, so a cancelled batch saved and checkpointed under the
+            // lease and the gate.
             let batch: ChatPreviewRepair.Batch?
-            do {
-                batch = try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
-                    await self.prepareAndSaveChatPreviewBatch(
-                        pass: pass,
-                        lease: lease,
-                        request: request,
-                        checkpoint: batchCheckpoint,
-                        retryAfter: batchRetryCursor
-                    )
+            if let derivation {
+                do {
+                    batch = try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
+                        await self.applyAndSaveChatPreviewBatch(
+                            derivation,
+                            pass: pass,
+                            lease: lease,
+                            request: request,
+                            checkpoint: batchCheckpoint
+                        )
+                    }
+                } catch {
+                    // Cancelled while queued on the gate (the only error the
+                    // serializer throws here): the batch was never applied.
+                    batch = nil
                 }
-            } catch {
-                // Cancelled while queued on the gate (the only error the
-                // serializer throws here): the batch never started.
+            } else {
                 batch = nil
             }
             var isComplete = false
@@ -359,32 +388,63 @@ final class ConversationLaunchRepairCoordinator {
         return .stopped
     }
 
-    /// Runs inside the cleanup-sensitive hold, and persists the advanced
-    /// checkpoint there too, as soon as the save returns: the participant-set
-    /// split and the hash-correcting merge take the same gate and read the
-    /// deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`) to leave
-    /// deferred conversations' rows in place. Persisting after the hold would
-    /// let a split queued on the gate run between a batch that deferred a
-    /// conversation and the write that records it, and move rows the retry
-    /// then never finds. The save runs off the main actor (`saveOffMainActor`),
-    /// so the function suspends for it with the hold still held.
-    private func prepareAndSaveChatPreviewBatch(
+    /// The derive step: under the lease, with no gate held, on a context that
+    /// writes nothing. Nil when the batch could not be derived (cancelled, the
+    /// lease refused, a failed read, the HTML boundary closed), which advances
+    /// nothing.
+    private func deriveChatPreviewBatch(
         pass: ChatPreviewPass,
         lease: SyncRun,
         request: AccountWorkRequest,
         checkpoint: ChatPreviewRepair.Checkpoint,
         retryAfter retryCursor: ChatPreviewRepair.RetryCursor?
-    ) async -> ChatPreviewRepair.Batch? {
+    ) async -> ChatPreviewRepair.Derivation? {
         guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
-        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
         do {
-            let batch = try await pass.repair.prepareNextBatch(
+            return try await pass.repair.deriveNextBatch(
                 in: context,
                 checkpoint: checkpoint,
                 retryAfter: retryCursor,
                 limit: Self.chatPreviewRepairBatchSize
             )
+        } catch is CancellationError {
+            // `cancel()` landed mid-batch and the repair stopped at its next
+            // row. Nothing was written, so a later run redoes the batch: not a
+            // failure to log.
+            return nil
+        } catch {
+            Log.error("Chat preview repair will retry after an incomplete batch", category: .conversation, error: error)
+            return nil
+        }
+    }
+
+    /// The apply step. Runs inside the cleanup-sensitive hold, and persists
+    /// the advanced checkpoint there too, as soon as the save returns: the
+    /// participant-set split and the hash-correcting merge take the same gate
+    /// and read the deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`)
+    /// to leave deferred conversations' rows in place. Persisting after the
+    /// hold would let a split queued on the gate run between a batch that
+    /// deferred a conversation and the write that records it, and move rows
+    /// the retry then never finds. The pending sends are read again here, for
+    /// the same reason: a send that landed while the batch was derived defers
+    /// its conversation in this hold. The save runs off the main actor
+    /// (`saveOffMainActor`), so the function suspends for it with the hold
+    /// still held.
+    private func applyAndSaveChatPreviewBatch(
+        _ derivation: ChatPreviewRepair.Derivation,
+        pass: ChatPreviewPass,
+        lease: SyncRun,
+        request: AccountWorkRequest,
+        checkpoint: ChatPreviewRepair.Checkpoint
+    ) async -> ChatPreviewRepair.Batch? {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
+        // A context of its own, so the compare-and-set reads each row as the
+        // store has it now, not as the derive step read it.
+        let context = storage.makeBackgroundContext()
+        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
+        do {
+            let batch = try await pass.repair.applyDerivation(derivation, in: context)
             guard !Task.isCancelled, await batchMayWrite(lease, for: request),
                   await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
                 await context.perform { context.rollback() }
@@ -401,10 +461,8 @@ final class ConversationLaunchRepairCoordinator {
             }
             return batch
         } catch is CancellationError {
-            // `cancel()` landed mid-batch and the repair stopped at its next
-            // row. Nothing was saved or checkpointed, so a later run redoes
-            // the batch: the same outcome as the cancellation guard above,
-            // not a failure to log.
+            // `cancel()` landed while the batch was applied. Nothing was saved
+            // or checkpointed, so a later run redoes the batch.
             await context.perform { context.rollback() }
             return nil
         } catch {
@@ -439,11 +497,21 @@ final class ConversationLaunchRepairCoordinator {
     /// verdict then reads as unknown and has to be stamped again.
     nonisolated static let richContentVerdictBackfillMigrationKey =
         "richContentVerdictBackfill.e\(CacheVersioning.richContentVerdictEpoch)"
-    /// The scan cursor: the lowest message ID examined so far. Deliberately not
-    /// one of `chatPreviewRepairCheckpointKeys`. That list is decoded as
-    /// `ChatPreviewRepair.Checkpoint` and read by conversation maintenance for
-    /// deferred conversations, and this pass defers none.
+    /// The scan cursor: the last row examined, as an encoded
+    /// `RichContentVerdictBackfill.Cursor` (its date and message ID). Like the
+    /// quarantine's keys it embeds the migration key, so an epoch bump starts a
+    /// fresh scan. Deliberately not one of `chatPreviewRepairCheckpointKeys`.
+    /// That list is decoded as `ChatPreviewRepair.Checkpoint` and read by
+    /// conversation maintenance for deferred conversations, and this pass
+    /// defers none.
     nonisolated static let richContentVerdictBackfillCursorKey =
+        richContentVerdictBackfillMigrationKey + ".dateCursor"
+    /// The cursor of the scan by ID alone, before 2026-11-29: the lowest message
+    /// ID examined. Cleared at the start of each run that finds it, so nothing
+    /// can later read it as the current cursor; the scan by date starts again
+    /// from the newest row, which re-reads at most the window and skips stamped
+    /// rows without a read.
+    nonisolated static let legacyRichContentVerdictBackfillCursorKey =
         richContentVerdictBackfillMigrationKey + ".cursor"
     private static let richContentVerdictBackfillTaskKey = "backfillRichContentVerdicts"
     /// Rows per account work lease. Each unstamped row reads an HTML file and
@@ -478,8 +546,9 @@ final class ConversationLaunchRepairCoordinator {
     /// Not account-scoped, like the preview passes' flags: every row the
     /// current build ingests is stamped as it is written, so a replacement
     /// account, or a fresh install that latches on an empty store, leaves
-    /// nothing behind. An inherited cursor only makes the scan skip IDs above
-    /// it, and those rows read as unknown until a bubble load stamps them.
+    /// nothing behind. An inherited cursor only makes the scan skip the rows
+    /// before it (newer, or as new with a higher ID), and those rows read as
+    /// unknown until a bubble load stamps them.
     func backfillRichContentVerdicts() {
         guard !isRichContentVerdictBackfillRunning,
               !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) else {
@@ -502,7 +571,12 @@ final class ConversationLaunchRepairCoordinator {
             htmlContentHandler: htmlContentHandler,
             rowQuarantine: rowQuarantine(forPassKey: Self.richContentVerdictBackfillMigrationKey)
         )
-        var cursor = storage.migrationFlags.string(forKey: Self.richContentVerdictBackfillCursorKey)
+        if storage.migrationFlags.string(forKey: Self.legacyRichContentVerdictBackfillCursorKey) != nil {
+            storage.migrationFlags.setString(nil, forKey: Self.legacyRichContentVerdictBackfillCursorKey)
+        }
+        var cursor = RichContentVerdictBackfill.Cursor.decode(
+            storage.migrationFlags.string(forKey: Self.richContentVerdictBackfillCursorKey)
+        )
         while !Task.isCancelled {
             // Never wait for sync while holding a lease: account teardown
             // waits for leases to drain before replacing the store. The wait
@@ -511,7 +585,8 @@ final class ConversationLaunchRepairCoordinator {
             // batch context's store-trump policy and from the persister
             // stamping every row it writes.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !Task.isCancelled,
+            guard !stopsForDeviceState(.mailboxWalk),
+                  !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(
                       kind: .maintenance,
                       for: request
@@ -520,12 +595,12 @@ final class ConversationLaunchRepairCoordinator {
             }
             // One release for every outcome of the batch: a leaked lease hangs
             // every later sign-out.
-            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, request: request, before: cursor)
+            let batch = await prepareAndSaveRichContentVerdictBatch(backfill, lease: lease, request: request, after: cursor)
             await accountWorkCoordinator.endRun(lease)
             // A failed or refused batch leaves the cursor where it was; the
             // next launch or sync completion retries from there.
             guard let batch, !batch.didDrain else { return }
-            cursor = batch.lastMessageID
+            cursor = batch.cursor
             await Task.yield()
         }
     }
@@ -537,7 +612,7 @@ final class ConversationLaunchRepairCoordinator {
         _ backfill: RichContentVerdictBackfill,
         lease: SyncRun,
         request: AccountWorkRequest,
-        before cursor: String?
+        after cursor: RichContentVerdictBackfill.Cursor?
     ) async -> RichContentVerdictBackfill.Batch? {
         guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
         let context = storage.makeBackgroundContext()
@@ -547,7 +622,7 @@ final class ConversationLaunchRepairCoordinator {
         do {
             let batch = try await backfill.prepareBatch(
                 in: context,
-                before: cursor,
+                after: cursor,
                 limit: Self.richContentVerdictBackfillBatchSize
             )
             guard !Task.isCancelled,
@@ -563,7 +638,7 @@ final class ConversationLaunchRepairCoordinator {
                 storage.migrationFlags.setString(nil, forKey: Self.richContentVerdictBackfillCursorKey)
             } else {
                 storage.migrationFlags.setString(
-                    batch.lastMessageID,
+                    batch.cursor?.encoded,
                     forKey: Self.richContentVerdictBackfillCursorKey
                 )
             }
@@ -573,6 +648,17 @@ final class ConversationLaunchRepairCoordinator {
             Log.error("Rich content verdict backfill will retry after an incomplete batch", category: .conversation, error: error)
             return nil
         }
+    }
+
+    /// Whether a pass of `kind` stops before its next lease: a mailbox walk under
+    /// Low Power Mode or heat, a per-launch repair under heat alone
+    /// (`LaunchPassPowerPolicy`). Every leased pass asks it. The stop latches
+    /// nothing: the pass resumes at its checkpoint or cursor, or from its start,
+    /// the next time it is started.
+    private func stopsForDeviceState(_ kind: LaunchPassPowerPolicy.PassKind) -> Bool {
+        guard deviceIsConstrained(kind) else { return false }
+        Log.debug("Launch repair pass stopped for now: Low Power Mode or thermal state", category: .conversation)
+        return true
     }
 
     /// Whether a batch under `lease`, made for `request`, may go on: the lease is still
@@ -653,7 +739,8 @@ final class ConversationLaunchRepairCoordinator {
             // Never wait for sync while holding a lease: account teardown
             // waits for leases to drain before replacing the store.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !Task.isCancelled,
+            guard !stopsForDeviceState(.mailboxWalk),
+                  !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return
             }
@@ -763,7 +850,8 @@ final class ConversationLaunchRepairCoordinator {
             // these rows; let it finish before rewriting titles. Never while
             // holding a lease: account teardown waits for leases to drain.
             await syncWaiter.waitForCurrentSyncToComplete()
-            guard !Task.isCancelled,
+            guard !stopsForDeviceState(.perLaunchRepair),
+                  !Task.isCancelled,
                   let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                 return
             }
@@ -855,7 +943,8 @@ final class ConversationLaunchRepairCoordinator {
             // batches take theirs, and the gate is the throwing variant, which
             // runs the sweep in this task, so `cancel()` reaches a sweep still
             // queued on it.
-            guard let sweepLease = await accountWorkCoordinator.acquireAccountWorkLease(
+            guard !stopsForDeviceState(.perLaunchRepair),
+                  let sweepLease = await accountWorkCoordinator.acquireAccountWorkLease(
                 kind: .maintenance,
                 for: request
             ) else {
@@ -882,7 +971,8 @@ final class ConversationLaunchRepairCoordinator {
             var offset = 0
             while !Task.isCancelled {
                 await syncWaiter.waitForCurrentSyncToComplete()
-                guard !Task.isCancelled,
+                guard !stopsForDeviceState(.perLaunchRepair),
+                      !Task.isCancelled,
                       let lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
                     return
                 }

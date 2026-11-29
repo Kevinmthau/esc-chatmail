@@ -109,7 +109,8 @@ final class ConversationListViewModel: ObservableObject {
             conversationManager: resolvedDependencies.conversationManager,
             syncWaiter: resolvedDependencies.syncWaiter,
             notificationCenter: resolvedDependencies.notificationCenter,
-            repairTaskPriority: resolvedDependencies.launchRepairTaskPriority
+            repairTaskPriority: resolvedDependencies.launchRepairTaskPriority,
+            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained
         )
         self.windowProvider = windowProvider
         self.loadedConversationLimit = windowProvider.initialLimit
@@ -569,6 +570,11 @@ final class ConversationListViewModel: ObservableObject {
         searchService.onDebouncedSearchTextChange = { [weak self] in
             self?.recomputeFilteredConversations()
         }
+        // The same query, now also matching the conversations of the Contacts cards whose
+        // name contains it (contacts-person#4).
+        searchService.onCardAddressesChange = { [weak self] in
+            self?.recomputeFilteredConversations()
+        }
 
         filterService.onFilterStateChange = { [weak self] in
             self?.recomputeFilteredConversations()
@@ -691,6 +697,7 @@ final class ConversationListViewModel: ObservableObject {
                 in: conversationContext,
                 limit: loadedConversationLimit,
                 searchText: searchService.debouncedSearchText,
+                searchCardAddresses: searchService.cardAddresses,
                 filter: filterService.currentFilter,
                 canMatchCurrentFilter: canCurrentFilterMatchConversations,
                 matchesVisibility: matchesVisibleConversation(_:)
@@ -826,6 +833,10 @@ final class ConversationListViewModel: ObservableObject {
     }
 
     private func matchesVisibleConversation(_ conversation: Conversation) -> Bool {
-        filterService.matches(conversation, searchText: searchService.debouncedSearchText)
+        filterService.matches(
+            conversation,
+            searchText: searchService.debouncedSearchText,
+            searchCardAddresses: searchService.cardAddresses
+        )
     }
 }

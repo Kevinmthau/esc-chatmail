@@ -24,7 +24,7 @@ extension DatabaseMaintenanceService {
         let htmlContentHandler = self.htmlContentHandler()
         let htmlAccountGeneration = htmlContentHandler.captureAccountGeneration()
         let context = coreDataStack.newBackgroundContext()
-        let cleanupService = makeDataCleanupService(coreDataStack)
+        let cleanupService = makeDataCleanupService(coreDataStack, storeHygieneRecord)
 
         guard !Task.isCancelled else { return false }
 
@@ -38,10 +38,17 @@ extension DatabaseMaintenanceService {
             return false
         }
 
-        // Best-effort, isolated from the rest of cleanup: a purge failure must
-        // not abort attachment cleanup below (which bails on the first false).
-        await context.perform {
-            _ = PersistentHistoryPurger.purgeHistory(in: context)
+        // Best-effort, isolated from the rest of cleanup: a purge that failed
+        // or stopped at its step limit must not abort attachment cleanup below
+        // (which bails on the first false). In steps, as the 6-hour hygiene
+        // step purges, so that no one delete holds the store's write lock for
+        // all of it.
+        let purge = await PersistentHistoryPurger.purgeInSteps(
+            olderThan: Date().addingTimeInterval(-PersistentHistoryPurger.retention),
+            in: context
+        )
+        if purge.isCaughtUp {
+            storeHygieneRecord.recordSuccess(.historyPurge, by: .dailyTask)
         }
 
         let succeeded = await context.perform {
@@ -72,7 +79,7 @@ extension DatabaseMaintenanceService {
         // that completes.
         switch await cleanupService.runMaintenanceCleanup(in: context) {
         case .completed:
-            break
+            storeHygieneRecord.recordSuccess(.maintenancePasses, by: .dailyTask)
         case .cancelled:
             Log.info("Database cleanup cancelled before its last maintenance pass", category: .coreData)
             return false
@@ -81,7 +88,12 @@ extension DatabaseMaintenanceService {
             return false
         }
 
-        guard coreDataStack.saveIfNeeded(context: context) else {
+        // On the context's own queue, awaited: `saveIfNeeded` is a
+        // `performAndWait`, which from this main-actor service held the main
+        // thread for the commit and for SQLite's writer lock (architecture
+        // review 2026-11, mac-platform#4). It usually finds nothing to commit:
+        // each maintenance pass saves its own work.
+        guard await context.performSaveIfNeeded(caller: "database cleanup") else {
             Log.error("Database cleanup failed while saving maintenance changes", category: .coreData)
             return false
         }
@@ -105,12 +117,20 @@ extension DatabaseMaintenanceService {
         }
         // A body sweep that stopped early (an unreadable chunk, an account
         // transition) leaves the attachment sweep its own read; the cleanup
-        // is still reported as not done.
-        await sweepOrphanedAttachmentFiles()
+        // is still reported as not done. The job is a success only when both
+        // walked to the end: an attachment sweep that stopped (an expiration
+        // mid-walk, a path read that failed) recorded as done kept the
+        // record fresh for good.
+        let attachmentSweep = await sweepOrphanedAttachmentFiles()
         guard bodySweep == .completed else {
             Log.info("Database cleanup's orphaned body sweep did not complete", category: .coreData)
             return false
         }
+        guard attachmentSweep == .completed else {
+            Log.info("Database cleanup's orphaned attachment sweep did not complete (\(attachmentSweep))", category: .coreData)
+            return false
+        }
+        storeHygieneRecord.recordSuccess(.orphanFileSweeps, by: .dailyTask)
         return true
     }
 

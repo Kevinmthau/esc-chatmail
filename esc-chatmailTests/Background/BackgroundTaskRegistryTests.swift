@@ -20,7 +20,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
     func testScheduleIfNotPending_pendingIdentifier_isNotResubmitted() async {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
-        registry.register(config: .dailyProcessing(identifier: "task.pending"), handler: { true })
+        registry.register(config: .dailyProcessing(identifier: "task.pending"), handler: { .succeeded })
         spy.pendingIdentifiers = ["task.pending"]
 
         await registry.scheduleIfNotPending(["task.pending"])
@@ -40,7 +40,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
                 requiresNetwork: false,
                 requiresPower: true
             ),
-            handler: { true }
+            handler: { .succeeded }
         )
 
         await registry.scheduleIfNotPending(["task.vacuumlike"])
@@ -61,7 +61,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
         for identifier in ["task.a", "task.b", "task.c"] {
-            registry.register(config: .dailyProcessing(identifier: identifier), handler: { true })
+            registry.register(config: .dailyProcessing(identifier: identifier), handler: { .succeeded })
         }
         spy.pendingIdentifiers = ["task.b"]
 
@@ -81,7 +81,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
     func testSchedule_identifierStillListedAsPending_submitsUnconditionally() async {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
-        registry.register(config: .dailyProcessing(identifier: "task.rearm"), handler: { true })
+        registry.register(config: .dailyProcessing(identifier: "task.rearm"), handler: { .succeeded })
         spy.pendingIdentifiers = ["task.rearm"]
 
         registry.schedule("task.rearm")
@@ -115,7 +115,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
     func testRunTaskOperation_expiration_cancelsTheHandlerAndCompletesOnceAfterItReturns() async {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
-        registry.register(config: .dailyProcessing(identifier: "task.expiring"), handler: { true })
+        registry.register(config: .dailyProcessing(identifier: "task.expiring"), handler: { .succeeded })
         let run = FiredTaskRecorder()
         let handlerStarted = expectation(description: "handler started")
         let completed = expectation(description: "task completed")
@@ -132,7 +132,7 @@ final class BackgroundTaskRegistryTests: XCTestCase {
                     try? await Task.sleep(nanoseconds: 2_000_000)
                 }
                 run.handlerReturned(sawCancellation: Task.isCancelled)
-                return true
+                return .succeeded
             },
             installExpirationHandler: { expire = $0 },
             onComplete: { success in
@@ -162,13 +162,13 @@ final class BackgroundTaskRegistryTests: XCTestCase {
     func testRunTaskOperation_handlerFinishes_rearmsBeforeItCompletes() async {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
-        registry.register(config: .dailyProcessing(identifier: "task.finishing"), handler: { true })
+        registry.register(config: .dailyProcessing(identifier: "task.finishing"), handler: { .succeeded })
         let run = FiredTaskRecorder()
         let completed = expectation(description: "task completed")
 
         registry.runTaskOperation(
             identifier: "task.finishing",
-            handler: { true },
+            handler: { .succeeded },
             installExpirationHandler: { _ in },
             onComplete: { success in
                 run.completed(success: success, submittedSoFar: spy.submittedRequests.map(\.identifier))

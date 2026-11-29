@@ -101,8 +101,10 @@ final class ConversationFilterService: ObservableObject {
     // MARK: - Filtering
 
     /// Returns true when the conversation should be visible for the current filter state.
-    func matches(_ conversation: Conversation, searchText: String) -> Bool {
-        matchesSearch(conversation, searchText: searchText) &&
+    /// - Parameter searchCardAddresses: Under a search, the addresses of the Contacts
+    ///   cards whose name contains the text: a conversation with one of them matches.
+    func matches(_ conversation: Conversation, searchText: String, searchCardAddresses: Set<String> = []) -> Bool {
+        matchesSearch(conversation, searchText: searchText, searchCardAddresses: searchCardAddresses) &&
         matchesCurrentFilter(conversation)
     }
 
@@ -149,7 +151,11 @@ final class ConversationFilterService: ObservableObject {
         pendingContactsCacheInvalidation = false
     }
 
-    private func matchesSearch(_ conversation: Conversation, searchText: String) -> Bool {
+    private func matchesSearch(
+        _ conversation: Conversation,
+        searchText: String,
+        searchCardAddresses: Set<String>
+    ) -> Bool {
         let trimmedSearchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSearchText.isEmpty else { return true }
 
@@ -160,7 +166,18 @@ final class ConversationFilterService: ObservableObject {
         ) != nil || conversation.snippet?.range(
             of: trimmedSearchText,
             options: comparisonOptions
-        ) != nil
+        ) != nil || hasParticipant(of: conversation, in: searchCardAddresses)
+    }
+
+    /// Whether a participant's address is one of `addresses` (normalized, as
+    /// `Person.email` is stored): the in-memory mirror of the window predicate's
+    /// `ANY participants.person.email IN` term.
+    private func hasParticipant(of conversation: Conversation, in addresses: Set<String>) -> Bool {
+        guard !addresses.isEmpty else { return false }
+        return (conversation.participants ?? []).contains { participant in
+            guard let email = participant.person?.email else { return false }
+            return addresses.contains(EmailNormalizer.normalize(email))
+        }
     }
 
     private func matchesCurrentFilter(_ conversation: Conversation) -> Bool {
