@@ -12,6 +12,8 @@ enum LogDiagnosticArea: String, CaseIterable, Hashable {
     case htmlPreview = "html-preview"
     case pendingActions = "pending-actions"
     case conversationRollups = "conversation-rollups"
+    /// A part labelled quoted-printable that was already decoded (`TransferEncodingDecoder`).
+    case mimeDecoding = "mime-decoding"
 
     static let environmentKey = "ESC_LOG_DIAGNOSTICS"
 
