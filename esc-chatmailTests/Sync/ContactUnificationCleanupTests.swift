@@ -1100,7 +1100,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     ///
     /// Revert-check: `.union((recorded ?? []).intersection(unfinished))` in
     /// `DataCleanupService.AccountAddressChange.addressesApplied` (the removed address
-    /// is recorded as gone, and the conversation naming it is not taken up again).
+    /// would be recorded as gone, which no later pass takes up, so nothing is recorded).
     func testAccountAddressChange_addressesApplied_keepsTheUnfinishedAddressesAsRecorded() {
         let removed = "old.me@alias.example"
         let added = "new.me@alias.example"
@@ -1109,7 +1109,8 @@ final class ContactUnificationCleanupTests: XCTestCase {
         let applied = DataCleanupService.AccountAddressChange.addressesApplied(
             recorded: [Self.me, removed],
             current: current,
-            unfinished: [Self.carol, removed, added]
+            unfinished: [Self.carol, removed, added],
+            contactSelfSets: [[]]
         )
 
         XCTAssertEqual(applied, [Self.me, removed])
@@ -1119,6 +1120,34 @@ final class ContactUnificationCleanupTests: XCTestCase {
             ).changedAddresses,
             [removed, added]
         )
+    }
+
+    /// A note-to-self chat is in scope because its key moved, and its one row is the
+    /// old key, which both sets hold: withholding its rows would record the current
+    /// set, and no later pass would move the chat. So nothing is recorded where the next
+    /// pass would not reach an unfinished conversation this one reached: here with a
+    /// send-as address that sorts first, and on a first pass, where the key is an
+    /// address Contacts add.
+    ///
+    /// Revert-check: the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the current set is
+    /// recorded in both cases).
+    func testAccountAddressChange_addressesApplied_recordsNothingTheNextPassWouldNotReach() {
+        let first = "a.me@alias.example"
+        XCTAssertNil(DataCleanupService.AccountAddressChange.addressesApplied(
+            recorded: [Self.me],
+            current: [Self.me, first],
+            unfinished: [Self.me],
+            contactSelfSets: [[]]
+        ))
+
+        let fromContacts = "a.me@icloud.example"
+        XCTAssertNil(DataCleanupService.AccountAddressChange.addressesApplied(
+            recorded: nil,
+            current: [Self.me],
+            unfinished: [fromContacts],
+            contactSelfSets: [[fromContacts]]
+        ))
     }
 
     /// A first pass (nothing recorded, so every account address is in scope) that a
@@ -1174,6 +1203,189 @@ final class ContactUnificationCleanupTests: XCTestCase {
         state = try XCTUnwrap(try fetchConversationStates().first)
         XCTAssertEqual(state.typeRaw, ConversationType.oneToOne.rawValue)
         XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, alias])
+    }
+
+    // MARK: - Note-to-self chats a pass could not finish
+
+    /// A chat-preview retry's anchor keeps its hash, so a note-to-self chat it anchors
+    /// stays on the old key when a send-as address that sorts first moves the key. The
+    /// chat is in scope because the key moved, and its one row is the old key, which
+    /// both sets hold: nothing may be recorded, or no later pass moves it. Once the
+    /// retry has run, the next pass does.
+    ///
+    /// Revert-check: the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the blocked pass
+    /// records the current set, and the chat keeps the old key's hash for good).
+    func testUnify_noteToSelfChatAChatPreviewRetryAnchors_movesOnceTheRetryHasRun() async throws {
+        try await assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(archived: false)
+    }
+
+    /// The archived note-to-self chat, which no 6-hour pass reads, so only the contact
+    /// pass can move it.
+    ///
+    /// Revert-check: as for the active chat, the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied`.
+    func testUnify_archivedNoteToSelfChatAChatPreviewRetryAnchors_movesOnceTheRetryHasRun() async throws {
+        try await assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(archived: true)
+    }
+
+    /// A note-to-self chat a saved draft anchors takes the new key's hash in place, and is
+    /// merged with nothing while the draft is kept: here with the chat whose one row is
+    /// the address that became the user's and moved the key, which is on that hash
+    /// already. The draft's chat names only the old key, so nothing is recorded, and the
+    /// pass after the draft goes merges the two.
+    ///
+    /// Revert-check: the `unfinishedAddresses.formUnion` after the loop in
+    /// `fixAndMergeIncorrectParticipantHashes`, for an active conversation on a hash an
+    /// anchor holds (nothing is unfinished, the current set is recorded, and the two
+    /// chats wait for the 6-hour pass); and the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the same).
+    func testUnify_noteToSelfChatADraftAnchors_isMergedWithTheChatOnTheNewKeyOnceReleased() async throws {
+        let first = "a.me@alias.example"
+        let newKey = calculateParticipantHash(from: [first])
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: false, messageID: "note-1")
+        let notesID = notes.id
+        // Mail from the address before it was the user's: its chat is keyed on it,
+        // which is the new note-to-self key.
+        try seedChat(with: first, hash: newKey, messageIDs: ["first-1"], startingAt: 300)
+        let draft = context.insertTestObject(ChatReplyDraft.self)
+        draft.conversationId = notesID
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        var states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "The draft's chat is merged with nothing")
+        XCTAssertEqual(states.first { $0.id == notesID }?.participantHash, newKey, "It takes the new key in place")
+        XCTAssertEqual(states.first { $0.id == notesID }?.messageIDs, ["note-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me], "Nothing recorded")
+
+        context.delete(draft)
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.participantHash, newKey)
+        XCTAssertEqual(states.first?.messageIDs, ["note-1", "first-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first])
+    }
+
+    /// Two chats that become note-to-self, each with a saved draft, both take the new
+    /// key's hash in place, and neither can be merged into the other while both are
+    /// anchored. Both are unfinished, so the record keeps both addresses as they were,
+    /// and the pass after the drafts go merges the two.
+    ///
+    /// Revert-check: the `unfinishedAddresses.formUnion` for two anchors on one hash in
+    /// `fixAndMergeIncorrectParticipantHashes` (nothing is unfinished, the current set is
+    /// recorded, and the two chats wait for the 6-hour pass).
+    func testUnify_twoChatsThatBecomeNoteToSelfWithDrafts_areMergedOnceReleased() async throws {
+        let first = "a.me@alias.example"
+        let newKey = calculateParticipantHash(from: [first])
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: false, messageID: "note-1")
+        let firstChat = try seedChat(with: first, hash: newKey, messageIDs: ["first-1"], startingAt: 300)
+        firstChat.conversationType = .oneToOne
+        var drafts: [ChatReplyDraft] = []
+        for chat in [notes, firstChat] {
+            let draft = context.insertTestObject(ChatReplyDraft.self)
+            draft.conversationId = chat.id
+            drafts.append(draft)
+        }
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        var states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "Neither anchored chat is merged into the other")
+        XCTAssertEqual(Set(states.map(\.participantHash)), [newKey], "Positive control: both take the new key")
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me])
+
+        for draft in drafts {
+            context.delete(draft)
+        }
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.messageIDs, ["note-1", "first-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first])
+    }
+
+    private func assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(
+        archived: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let first = "a.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: archived, messageID: "note-1")
+        try context.save()
+        let checkpointKey = ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        migrationFlags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(notes)]
+            ).encoded,
+            forKey: checkpointKey
+        )
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        let repaired = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(repaired, file: file, line: line)
+        XCTAssertEqual(
+            try fetchConversationStates().first?.participantHash, calculateParticipantHash(from: [Self.me]),
+            "Positive control: a retry's anchor keeps its hash", file: file, line: line
+        )
+        XCTAssertEqual(
+            applied.addresses(forKnown: [Self.me]), [Self.me],
+            "Nothing recorded: the next pass has to reach the chat", file: file, line: line
+        )
+
+        migrationFlags.setString(nil, forKey: checkpointKey)
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        let state = try XCTUnwrap(try fetchConversationStates().first, file: file, line: line)
+        XCTAssertEqual(state.participantHash, calculateParticipantHash(from: [first]), file: file, line: line)
+        XCTAssertEqual(state.archivedAt != nil, archived, "It keeps its archive state", file: file, line: line)
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first], file: file, line: line)
+    }
+
+    /// The note-to-self chat as stored before a send-as address that sorts first was
+    /// added: keyed on `me`, its one row `me`.
+    private func seedNoteToSelfChat(archived: Bool, messageID: String) throws -> Conversation {
+        let builder = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.me]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+        let chat = archived
+            ? builder.archivedOn(Date(timeIntervalSince1970: 150)).setHidden().hasInboxMessages(false).build(in: context)
+            : builder.visible().build(in: context)
+        chat.conversationType = .oneToOne
+        addConversationParticipant(email: Self.me, to: chat)
+        try addMessage(
+            id: messageID, date: Date(timeIntervalSince1970: 100),
+            from: Self.me, to: [Self.me], labels: archived ? [] : nil, in: chat
+        )
+        return chat
     }
 
     // MARK: - Conversations read beside the scope
