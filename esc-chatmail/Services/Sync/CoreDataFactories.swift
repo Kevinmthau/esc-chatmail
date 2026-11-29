@@ -93,7 +93,15 @@ struct PersonFactory {
             // on cache hits too, so batches keep improving names.
             if EmailNormalizer.isBetterDisplayName(displayName, than: existing.displayName, forEmail: email) {
                 existing.displayName = displayName
-                PersonDisplayInfoChangeNotification.invalidatePersonCacheAndPostLater(emails: [email])
+                // After the context's save, as the persister's own name updates post: posted
+                // from here, before anything was saved, it told the rows to reload while the
+                // store still held the old name, which is what their reload read (architecture
+                // review 2026-11, gap-change-propagation-pipeline#4). This only stages the
+                // address on the context, whose owner saves it; never save here.
+                PersonDisplayInfoChangeNotification.invalidatePersonCacheAndPostAfterContextSave(
+                    emails: [email],
+                    in: context
+                )
             }
             return existing
         }

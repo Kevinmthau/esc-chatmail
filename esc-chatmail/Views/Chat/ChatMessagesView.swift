@@ -318,9 +318,6 @@ struct ChatMessagesView: View {
                     isInitialWindowLoaded: scrollState.isInitialLoadComplete
                 ) { performBottomAnchor($0, proxy: proxy) }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
-                coordinator.handleContactStoreDidChange(senderGroupingMessages: senderGroupingMessages(for: scrollState.visibleMessages))
-            }
             .onReceive(NotificationCenter.default.publisher(for: .personDisplayInfoDidChange).receive(on: DispatchQueue.main)) { notification in
                 let groupingMessages = senderGroupingMessages(for: scrollState.visibleMessages)
                 guard shouldRefreshForPersonDisplayInfoChange(notification, messages: groupingMessages) else { return }
@@ -446,6 +443,10 @@ struct ChatMessagesView: View {
                         // does not remount for. Not gated by the anchor hold,
                         // which only parks window moves.
                         scrollState.markRowRealized(row.id)
+                        // Stamped later in one batch update, which no
+                        // context hears of, so it re-maps no row
+                        // (`MessageLastViewedStampWrite`).
+                        rowActions.noteRowShown(message.messageObjectID)
                         if index == displayedMessages.count - 1 {
                             coordinator.handleNewestRowRealized()
                         }

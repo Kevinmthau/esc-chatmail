@@ -33,6 +33,10 @@ final class BackgroundRunJournal: @unchecked Sendable {
         /// What `setTaskCompleted(success:)` was given. For a `started` entry, false and
         /// meaningless: nothing was reported yet.
         let reportedSuccess: Bool
+        /// For a `storeMigrationDeferred` run, why the store was left closed
+        /// (`BackgroundStoreAdmission.DeclineReason`), else nil. Absent from entries an earlier
+        /// build wrote, which decode with nil.
+        var storeDeferralReason: BackgroundStoreAdmission.DeclineReason? = nil
     }
 
     static let defaultsKey = "diagnostics.backgroundRunJournal.v1"
@@ -97,14 +101,23 @@ final class BackgroundRunJournal: @unchecked Sendable {
 
     /// Records a run and, for an expired or abnormal one, logs one warning line (which a
     /// Release build keeps; the outcome and task name are the app's own words).
-    func record(task: String, startedAt: Date, endedAt: Date, outcome: BackgroundRunOutcome, reported: Bool, expired: Bool) {
+    func record(
+        task: String,
+        startedAt: Date,
+        endedAt: Date,
+        outcome: BackgroundRunOutcome,
+        storeDeferralReason: BackgroundStoreAdmission.DeclineReason? = nil,
+        reported: Bool,
+        expired: Bool
+    ) {
         append(Entry(
             task: task,
             startedAt: startedAt,
             endedAt: endedAt,
             outcome: outcome,
             expired: expired,
-            reportedSuccess: reported
+            reportedSuccess: reported,
+            storeDeferralReason: storeDeferralReason
         ))
         if expired || outcome.isAbnormal {
             let seconds = Int(endedAt.timeIntervalSince(startedAt).rounded())

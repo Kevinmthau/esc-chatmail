@@ -12,10 +12,11 @@ import Foundation
 ///
 /// To add a step, add it to `storeHygieneSteps()` with a job of its own in
 /// `StoreHygieneRecord.Job`, a cadence and a bounded share of work per run. Step 12's eviction
-/// pass is meant to be the next one: a chunked pass over the eviction candidates that answers
-/// `.moreToDo` while candidates remain and `.done` once none do, with its own cancellation and
-/// generation checks between chunks. A step takes the cleanup-sensitive gate itself if it
-/// changes anything a send or a draft anchors to; the history purge changes no row.
+/// pass is the second (`ContentEvictionPass`): a chunked pass over the eviction candidates that
+/// answers `.moreToDo` while candidates remain and `.done` once none do, with its own
+/// cancellation and generation checks between chunks. A step takes the cleanup-sensitive gate
+/// itself if it changes anything a send or a draft anchors to; the history purge changes no
+/// row, and eviction changes only its two markers and the files they describe.
 extension DataCleanupService {
     /// The key a step's cadence is stamped under, in `maintenanceScheduleDefaults`.
     static func storeHygieneCadenceKey(for job: StoreHygieneRecord.Job) -> String {
@@ -24,7 +25,7 @@ extension DataCleanupService {
 
     /// The steps, in run order.
     func storeHygieneSteps() -> [StoreHygieneStep] {
-        [
+        var steps = [
             // Day-sized steps up to a day ago, at most `maximumStepsPerPass` of them a run:
             // a device that has never purged catches up over a few runs.
             StoreHygieneStep(job: .historyPurge, interval: 24 * 60 * 60) { [storeHygieneNow, purgeHistoryInSteps] context in
@@ -39,6 +40,15 @@ extension DataCleanupService {
                 }
             }
         ]
+        // After the purge, which is bounded and cheap, so a cancellation stops this one
+        // rather than it. Its own history is trimmed by a later purge either way: the purge
+        // keeps the last day.
+        if let contentEviction {
+            steps.append(StoreHygieneStep(job: .contentEviction, interval: 24 * 60 * 60) { context in
+                await contentEviction.run(in: context)
+            })
+        }
+        return steps
     }
 
     /// Runs each step whose cadence is due, in order, and stops once the task is cancelled.

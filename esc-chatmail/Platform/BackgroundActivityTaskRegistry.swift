@@ -25,7 +25,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     private struct Registration {
         let config: BackgroundTaskConfiguration
-        let handler: () async -> Bool
+        let handler: () async -> BackgroundTaskHandlerOutcome
     }
 
     /// `token` tells the activity's own block which schedule it belongs to,
@@ -59,7 +59,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     func register(
         config: BackgroundTaskConfiguration,
-        handler: @escaping () async -> Bool
+        handler: @escaping () async -> BackgroundTaskHandlerOutcome
     ) {
         registrations[config.identifier] = Registration(config: config, handler: handler)
         Log.debug("Registered background activity: \(config.identifier)", category: .background)
@@ -155,8 +155,16 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
         // Asked again while the handler runs, which is cancelled the first time
         // the answer is yes (`DeferrableActivityRunner`); until 2026-11-29 it was
         // asked once, before the start, and a run the system wanted back went on
-        // to its end (architecture review 2026-11, mac-platform#4).
-        let outcome = await runner.run(handler: registration.handler, shouldDefer: shouldDefer)
+        // to its end (architecture review 2026-11, mac-platform#4). The runner
+        // takes what the system would be told. A handler here never answers
+        // `.storeMigrationDeferred`: activities start only after the
+        // foreground's `preparePersistenceUntilReady()`, so their readiness is
+        // always the warm shortcut (`BackgroundStoreAdmission`). If one ever
+        // did, finishing it would store a full interval's due date for a job
+        // that ran nothing; completing it as `.deferred`, with the due date
+        // kept, would be the right answer then.
+        let handler = registration.handler
+        let outcome = await runner.run(handler: { await handler().reportsSuccess }, shouldDefer: shouldDefer)
         runningIdentifiers.remove(identifier)
         guard case .finished(let success) = outcome else {
             // Completed once, as `.deferred`, after the cancelled handler has

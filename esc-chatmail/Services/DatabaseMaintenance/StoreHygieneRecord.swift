@@ -22,6 +22,16 @@ struct StoreHygieneRecord: Sendable {
         case orphanFileSweeps
         /// The daily `ANALYZE`.
         case analyze
+        /// `ContentEvictionPass` found nothing more it may remove (or is still in its grace).
+        case contentEviction
+
+        /// Whether the launch summary warns of this job once `overdueAge` has passed with no
+        /// success. Content eviction is never judged: only the 6-hour path runs it, which runs
+        /// only after a foreground or processing-task sync, and once its grace has ended a large
+        /// mailbox's first backlog takes many runs that each end with more to do, none of them a
+        /// success until it has caught up. A warning there would say for weeks that something
+        /// was wrong when nothing was. Its age is still in the summary and the report.
+        var isJudgedOverdue: Bool { self != .contentEviction }
     }
 
     enum Path: String, CaseIterable, Sendable {
@@ -115,6 +125,7 @@ struct StoreHygieneRecord: Sendable {
             return "\(job.rawValue): \(byPath.joined(separator: ", "))"
         }
         let overdue = Job.allCases.filter { job in
+            guard job.isJudgedOverdue else { return false }
             let latest = Path.allCases.compactMap { lastSuccess(of: job, by: $0) }.max() ?? firstSummary
             return now.timeIntervalSince(latest) > Self.overdueAge
         }

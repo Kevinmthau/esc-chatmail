@@ -54,12 +54,7 @@ struct AttachmentGrid: View {
     }
 
     private func downloadOverflowAttachments() {
-        let overflow = attachments.dropFirst(Self.visibleCellCount).filter {
-            !$0.isDeleted && $0.managedObjectContext != nil &&
-                !InlineImagePresentationPolicy.requiresExplicitRetry(
-                    attachment: $0, isFromMe: $0.message?.isFromMe ?? false
-                )
-        }
+        let overflow = Self.overflowAttachmentsToDownload(attachments)
         guard !overflow.isEmpty else { return }
         Task {
             for attachment in overflow where !attachment.isDeleted && attachment.managedObjectContext != nil {
@@ -69,5 +64,21 @@ struct AttachmentGrid: View {
     }
 
     static let visibleCellCount = 6
+
+    /// The attachments past the sixth cell that the grid downloads as it appears: those a cell
+    /// would download as it appeared (queued, failed, or whose drawing needs a download), less
+    /// those waiting for an explicit Retry. The draw question, never `needsRedownload`: an
+    /// original the content eviction pass removed is drawn from its preview, and asked as a
+    /// whole file every evicted photo past the sixth was downloaded in full, on any network,
+    /// each time the grid appeared (`Attachment.needsRedownloadToDraw`).
+    static func overflowAttachmentsToDownload(_ attachments: [Attachment]) -> [Attachment] {
+        attachments.dropFirst(visibleCellCount).filter {
+            !$0.isDeleted && $0.managedObjectContext != nil &&
+                !InlineImagePresentationPolicy.requiresExplicitRetry(
+                    attachment: $0, isFromMe: $0.message?.isFromMe ?? false
+                ) &&
+                ($0.state == .queued || $0.state == .failed || $0.needsRedownloadToDraw)
+        }
+    }
 
 }

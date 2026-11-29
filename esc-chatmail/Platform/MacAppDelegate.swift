@@ -16,9 +16,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         mainWindowCloseObserver = observer
     }
 
-    /// Holds the quit while a send is between reservation and outcome, or a
-    /// reply-draft write has not finished, for at most
-    /// `AppLifecyclePolicy.outstandingWorkTerminationTimeout` for both
+    /// Holds the quit while a send is between reservation and outcome, a
+    /// reply-draft write has not finished, or the launch is migrating the store
+    /// (`StoreUpdateBackgroundTime`), for at most
+    /// `AppLifecyclePolicy.outstandingWorkTerminationTimeout` for all of them
     /// together. Nothing is cancelled or resent either way, and no draft is
     /// written outside a composer's own save (`AppTerminationWait`).
     ///
@@ -38,27 +39,33 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let composerDirectory = ChatReplyComposerDirectory.shared
         composerDirectory.flushPresentedDraftsForTermination()
         let draftWriteTracker = composerDirectory.draftWriteTracker
+        let storeUpdates = StoreUpdateBackgroundTime.shared
         switch AppLifecyclePolicy.terminationDecision(
             hasOutstandingSends: outboundTaskRegistry.hasOutstandingSends,
-            hasOutstandingDraftWrites: draftWriteTracker.hasOutstandingWrites
+            hasOutstandingDraftWrites: draftWriteTracker.hasOutstandingWrites,
+            hasStoreUpdateInFlight: storeUpdates.isUpdating
         ) {
         case .terminateNow:
             return .terminateNow
         case .terminateAfterOutstandingWork(let timeout):
-            Log.info("Quit waiting for sends in flight or reply drafts being saved", category: .message)
+            Log.info("Quit waiting for sends in flight, reply drafts being saved or the mailbox update", category: .message)
             Task { @MainActor in
                 let outcome = await AppTerminationWait.waitForOutstandingWork(
                     sends: outboundTaskRegistry,
                     draftWrites: draftWriteTracker,
+                    storeUpdates: storeUpdates,
                     timeout: timeout,
                     clock: SystemSyncClock()
                 )
-                if case .timedOut(let sendsOutstanding, let draftWritesOutstanding) = outcome {
+                if case .timedOut(let sendsOutstanding, let draftWritesOutstanding, let storeUpdateOutstanding) = outcome {
                     if sendsOutstanding {
                         Log.warning("Quitting with a send still in flight", category: .message)
                     }
                     if draftWritesOutstanding {
                         Log.warning("Quitting with a reply draft not yet saved", category: .message)
+                    }
+                    if storeUpdateOutstanding {
+                        Log.warning("Quitting with the mailbox update still running", category: .coreData)
                     }
                 }
                 sender.reply(toApplicationShouldTerminate: true)

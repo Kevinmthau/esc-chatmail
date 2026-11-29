@@ -48,7 +48,6 @@ actor PersonCache: PeriodicCleanupHandler {
     // In-memory cache: email -> Person
     private var cache: [String: CachedPerson] = [:]
     private let fetchPersons: @Sendable ([String]) async -> [(email: String, displayName: String?)]
-    private let fetchDisplayName: @Sendable (String) async -> String?
 
     /// Periodic cleanup task helper
     private let cleanupTask = PeriodicCleanupTask()
@@ -74,13 +73,12 @@ actor PersonCache: PeriodicCleanupHandler {
         }
     }
 
-    /// The injected fetches and cleanup toggle keep account-boundary tests
+    /// The injected fetch and cleanup toggle keep account-boundary tests
     /// hermetic; production uses the shared Core Data stack and periodic task.
     init(
         coreDataStack: CoreDataStack = .shared,
         startsPeriodicCleanup: Bool = true,
-        fetchPersons: (@Sendable ([String]) async -> [(email: String, displayName: String?)])? = nil,
-        fetchDisplayName: (@Sendable (String) async -> String?)? = nil
+        fetchPersons: (@Sendable ([String]) async -> [(email: String, displayName: String?)])? = nil
     ) {
         self.fetchPersons = fetchPersons ?? { emails in
             let context = coreDataStack.newBackgroundContext()
@@ -97,15 +95,6 @@ actor PersonCache: PeriodicCleanupHandler {
                     Log.error("Failed to prefetch Person entities", category: .coreData, error: error)
                     return []
                 }
-            }
-        }
-        self.fetchDisplayName = fetchDisplayName ?? { email in
-            let context = coreDataStack.newBackgroundContext()
-            return await context.perform {
-                let request = Person.fetchRequest()
-                request.predicate = NSPredicate(format: "email == %@", email)
-                request.fetchLimit = 1
-                return try? context.fetch(request).first?.displayName
             }
         }
 
@@ -176,44 +165,6 @@ actor PersonCache: PeriodicCleanupHandler {
         }
 
         return nil
-    }
-
-    /// Get Person display name, fetching from DB if not cached
-    func getDisplayName(for email: String) async -> String {
-        guard let generation = beginAccountOperation() else {
-            return PersonDisplayNameResolver.fallbackConversationName()
-        }
-        defer { finishAccountOperation(generation) }
-
-        let normalized = EmailNormalizer.normalize(email)
-
-        // Check cache first
-        if let cached = cache[normalized], !cached.isExpired {
-            return PersonDisplayNameResolver.sanitizedRealDisplayName(
-                cached.displayName,
-                forEmail: email
-            ) ?? PersonDisplayNameResolver.fallbackConversationName()
-        }
-
-        let displayName = await fetchDisplayName(normalized)
-        guard isCurrentAccountGeneration(generation) else {
-            return PersonDisplayNameResolver.fallbackConversationName()
-        }
-
-        // Cache the result (actor-isolated)
-        cache[normalized] = CachedPerson(
-            displayName: displayName,
-            email: normalized,
-            cachedAt: Date()
-        )
-
-        // Enforce max size to prevent unbounded growth
-        enforceMaxSize()
-
-        return PersonDisplayNameResolver.sanitizedRealDisplayName(
-            displayName,
-            forEmail: email
-        ) ?? PersonDisplayNameResolver.fallbackConversationName()
     }
 
     /// Clear expired cache entries

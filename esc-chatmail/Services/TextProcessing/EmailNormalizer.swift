@@ -901,11 +901,54 @@ class EmailNormalizer {
     }
 
     static func isAddressDerivedDisplayName(_ displayName: String?, forEmail email: String) -> Bool {
-        guard let displayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !displayName.isEmpty else {
+        guard let comparableDisplayName = comparableCandidateDisplayName(displayName) else {
             return false
         }
 
+        let forms = addressDerivedDisplayNameForms(forEmail: email)
+        return comparableDisplayName == forms.localPart || comparableDisplayName == forms.formatted
+    }
+
+    /// The forms `isAddressDerivedDisplayName(_:forEmail:)` compares a name with, for each of
+    /// `emails`: its local part and its formatted name, as compared. Built once for a
+    /// participant set, it answers whether a name is derived from any of their addresses with
+    /// one normalization of the name (`isAddressDerivedDisplayName(_:amongForms:)`). Asked
+    /// address by address, a conversation's title was normalized again for every participant,
+    /// on the main thread at every evaluation of a row's body (architecture review 2026-11,
+    /// gap-message-shape-extremes#2).
+    static func addressDerivedDisplayNameForms(of emails: some Sequence<String>) -> Set<String> {
+        var forms = Set<String>()
+        for email in emails {
+            let emailForms = addressDerivedDisplayNameForms(forEmail: email)
+            forms.insert(emailForms.localPart)
+            forms.insert(emailForms.formatted)
+        }
+        return forms
+    }
+
+    /// Whether `isAddressDerivedDisplayName(displayName, forEmail:)` holds for any of the
+    /// addresses `forms` was built from (`addressDerivedDisplayNameForms(of:)`).
+    static func isAddressDerivedDisplayName(_ displayName: String?, amongForms forms: Set<String>) -> Bool {
+        guard let comparableDisplayName = comparableCandidateDisplayName(displayName) else {
+            return false
+        }
+
+        return forms.contains(comparableDisplayName)
+    }
+
+    /// The name as `isAddressDerivedDisplayName` compares it, or nil for a name that is blank.
+    private static func comparableCandidateDisplayName(_ displayName: String?) -> String? {
+        guard let displayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !displayName.isEmpty else {
+            return nil
+        }
+
+        return displayNameForComparison(displayName)
+    }
+
+    /// The two forms of `email` a name derived from it takes, as compared: its local part, and
+    /// `formatAsDisplayName(email:)`.
+    private static func addressDerivedDisplayNameForms(forEmail email: String) -> (localPart: String, formatted: String) {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let localPart: String
         if let atIndex = trimmedEmail.firstIndex(of: "@") {
@@ -914,9 +957,10 @@ class EmailNormalizer {
             localPart = trimmedEmail
         }
 
-        let comparableDisplayName = displayNameForComparison(displayName)
-        return comparableDisplayName == displayNameForComparison(localPart)
-            || comparableDisplayName == displayNameForComparison(formatAsDisplayName(email: email))
+        return (
+            localPart: displayNameForComparison(localPart),
+            formatted: displayNameForComparison(formatAsDisplayName(email: email))
+        )
     }
 
     /// Returns true for Apple's "Hide My Email" placeholder contact labels.

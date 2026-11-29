@@ -14,15 +14,16 @@ extension Attachment {
     @NSManaged public var localURL: String?
     @NSManaged public var previewURL: String?
     @NSManaged public var lastDownloadFailedAt: Date?
-    /// True once a retention pass has removed this attachment's downloaded
-    /// original from disk to save space while keeping its preview (model 9;
-    /// scalability review step 12). Nothing sets it yet. When the eviction
-    /// lands, an evicted original is fetched again only for a use that needs
-    /// the full file (opening, saving, sharing, forwarding), never because its
-    /// chat was drawn: `needsRedownload`, which the attachment views ask as
-    /// they appear, must read it, or every evicted original is downloaded
-    /// again as soon as its chat is shown. Never set for a `local_` original,
-    /// which cannot be downloaded again. Not optional, default NO: model 9's
+    /// True once the content eviction pass has removed this attachment's
+    /// downloaded original from disk to save space while keeping its preview
+    /// (model 9; scalability review step 12; `ContentEvictionPass`). An
+    /// evicted original is fetched again only for a use that needs the full
+    /// file (Quick Look, Open, Save, a forward), never because its chat was
+    /// drawn: the attachment views ask `needsRedownloadToDraw` as they appear,
+    /// which reads it, and the full-file uses ask `needsRedownload`, which does
+    /// not. Cleared by the download that stores the original again
+    /// (`AttachmentDownloader`). Never set for a `local_` original, which
+    /// cannot be downloaded again. Not optional, default NO: model 9's
     /// migration gives every existing row NO (`InverselessSelfEdgeV9MigrationTests`).
     @NSManaged public var originalEvicted: Bool
     @NSManaged public var byteSize: Int64
@@ -88,7 +89,43 @@ extension Attachment {
             normalizedFilename.hasSuffix(".ics")
     }
 
-    /// Whether this attachment is marked as downloaded but the file is missing from disk
+    /// What an attachment view asks as it appears: whether drawing this attachment needs a
+    /// download. `needsRedownload`, except for an original the content eviction pass removed
+    /// (`originalEvicted`): the view draws that one from its preview, which the pass keeps, so it
+    /// needs a download only once the preview is gone too. Without this every evicted original
+    /// was downloaded again as soon as its chat was shown, which undid the eviction.
+    var needsRedownloadToDraw: Bool {
+        guard originalEvicted, state == .downloaded else { return needsRedownload }
+        guard let previewPath = readablePreviewURLValue,
+              let previewURL = AttachmentPaths.fullURL(for: previewPath) else {
+            return true
+        }
+        return !FileManager.default.fileExists(atPath: previewURL.path)
+    }
+
+    /// An original the content eviction pass removed whose preview is still on disk, the row
+    /// drawn from that preview. A download of it (for a forward, Quick Look, the Mac's Open and
+    /// Save) only puts the original back (`AttachmentDownloader`): the row stays `downloaded`
+    /// while it runs, its preview is neither made again nor removed, and a download that fails
+    /// leaves the row and its preview as they were. Without that a re-download that failed
+    /// offline removed the preview and marked the row failed, which turned a photo the chat drew
+    /// into a failed card.
+    ///
+    /// The original must be gone too. One on disk with the marker still set is not evicted
+    /// whatever the marker says, and a download of it is an ordinary one: taken as a restore it
+    /// was a row whose original another write had put back, and a full disk then took the
+    /// out-of-space branch, which keeps an original it found there and removes the preview.
+    var isEvictedOriginalBesideItsPreview: Bool {
+        guard originalEvicted, state == .downloaded, !needsRedownloadToDraw else { return false }
+        guard let localPath = localURL, let originalURL = AttachmentPaths.fullURL(for: localPath) else {
+            return true
+        }
+        return !FileManager.default.fileExists(atPath: originalURL.path)
+    }
+
+    /// Whether this attachment is marked as downloaded but the file is missing from disk: the
+    /// question of every use that needs the full file (a forward, Quick Look, the Mac's Open and
+    /// Save), which an evicted original answers true. The views ask `needsRedownloadToDraw`.
     var needsRedownload: Bool {
         guard state == .downloaded || state == .uploaded else { return false }
         guard let localPath = localURL else { return true }

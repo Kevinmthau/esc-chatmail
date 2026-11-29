@@ -348,8 +348,6 @@ final class ChatMessagesCoordinator: ObservableObject {
     private let prefetchSenderContacts: ([String]) -> Void
     private let cancelPrefetch: () -> Void
     private let loadSenderGroupingKeys: SenderGroupingLoader
-    private let invalidateContactsCache: AsyncAction
-    private let clearPersonCache: AsyncAction
     private let sleep: Sleep
     /// Sleeps for the reveal watchdog and the post-reveal audit, the two
     /// long timers. Kept apart from `sleep`, which paces the short re-probes:
@@ -521,8 +519,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.loadSenderGroupingKeys = { senderEmails in
             await chatDependencies.contacts.participantLoader.senderGroupingKeys(for: senderEmails)
         }
-        self.invalidateContactsCache = chatDependencies.contacts.invalidateContactsCache
-        self.clearPersonCache = chatDependencies.contacts.clearPersonCache
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
@@ -547,8 +543,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         prefetchSenderContacts: @escaping ([String]) -> Void,
         cancelPrefetch: @escaping () -> Void,
         loadSenderGroupingKeys: @escaping SenderGroupingLoader,
-        invalidateContactsCache: @escaping AsyncAction,
-        clearPersonCache: @escaping AsyncAction,
         sleep: @escaping Sleep,
         now: @escaping Now = { ProcessInfo.processInfo.systemUptime },
         ensureVisibleMessage: @escaping MessageVisibilityEnsurer = { _ in true },
@@ -573,8 +567,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.prefetchSenderContacts = prefetchSenderContacts
         self.cancelPrefetch = cancelPrefetch
         self.loadSenderGroupingKeys = loadSenderGroupingKeys
-        self.invalidateContactsCache = invalidateContactsCache
-        self.clearPersonCache = clearPersonCache
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
@@ -2108,19 +2100,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 #endif
-
-    func handleContactStoreDidChange(senderGroupingMessages: [ChatMessageRowModel]) {
-        taskManager.run("contactRefresh") { [invalidateContactsCache, clearPersonCache] in
-            await invalidateContactsCache()
-            await clearPersonCache()
-
-            guard !Task.isCancelled else { return }
-
-            self.contactRefreshToken &+= 1
-            self.loadResolvedDisplayName()
-            self.refreshSenderGroupingKeys(using: senderGroupingMessages)
-        }
-    }
 
     func handlePersonDisplayInfoDidChange(senderGroupingMessages: [ChatMessageRowModel]) {
         contactRefreshToken &+= 1

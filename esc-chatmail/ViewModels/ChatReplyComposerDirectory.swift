@@ -175,6 +175,22 @@ final class ChatReplyComposerDirectory {
         (unpersistedSendCounts[conversationObjectID] ?? 0) > 0
     }
 
+    /// Every conversation a composer is using: one on screen, a draft owner that left the
+    /// screen and whose save may still be to come, and one with a reply send whose content has
+    /// no durable owner yet. The content eviction pass leaves their messages alone
+    /// (`ContentEvictionExclusions`): this is the open chat, on the Mac the one in the chat
+    /// column, whose `ChatView` presents its composer as every chat's does.
+    func conversationsInUse() -> Set<NSManagedObjectID> {
+        var conversations = Set(unpersistedSendCounts.keys)
+        for (conversation, presentation) in presentedComposers where presentation.composer() != nil {
+            conversations.insert(conversation)
+        }
+        for (conversation, presentation) in draftOwners where presentation.composer() != nil {
+            conversations.insert(conversation)
+        }
+        return conversations
+    }
+
     fileprivate func endUnpersistedSend(for conversationObjectID: NSManagedObjectID) {
         let remaining = (unpersistedSendCounts[conversationObjectID] ?? 0) - 1
         unpersistedSendCounts[conversationObjectID] = remaining > 0 ? remaining : nil

@@ -20,6 +20,9 @@ struct BatchProcessingResult {
     /// The paginator's `trackedIds` that this run resolved: persisted,
     /// excluded, unprocessable or gone (404).
     var resolvedTrackedIds: Set<String> = []
+    /// The `failedIds` whose last GET was refused for a rate limit
+    /// (`MessageBatchOutcome.rateLimitedFetchFailedIds`).
+    var rateLimitedFailedIds: [String] = []
 
     var hasFailures: Bool { !failedIds.isEmpty || !persistence.failedIds.isEmpty }
 
@@ -51,6 +54,7 @@ struct BatchProcessor {
         var totalProcessed = 0
         var allFailedIds: [String] = []
         var allGoneIds: [String] = []
+        var allRateLimitedFailedIds: [String] = []
         var persistence = MessagePersistenceReport()
 
         for batch in messageIds.chunked(into: batchSize) {
@@ -65,6 +69,7 @@ struct BatchProcessor {
 
             allFailedIds.append(contentsOf: outcome.fetchFailedIds)
             allGoneIds.append(contentsOf: outcome.goneIds)
+            allRateLimitedFailedIds.append(contentsOf: outcome.rateLimitedFetchFailedIds)
             persistence.merge(outcome.persistence)
             totalProcessed += batch.count
 
@@ -79,7 +84,8 @@ struct BatchProcessor {
             successfulCount: persistence.persistedIds.count,
             failedIds: allFailedIds,
             goneIds: allGoneIds,
-            persistence: persistence
+            persistence: persistence,
+            rateLimitedFailedIds: allRateLimitedFailedIds
         )
     }
 

@@ -372,7 +372,7 @@ final class SyncRunCoordinatorTests: XCTestCase {
     }
 
     /// Revert-check: fails if `isActiveRun(_:)` drops its
-    /// `accountWorkLeases.contains(run.id)` arm or if `endRun(_:)` stops
+    /// `accountWorkLeases[run.id] != nil` arm or if `endRun(_:)` stops
     /// removing leases. `MessageActions.ownsAccountWork(_:)`, before the save
     /// that commits an action's change and its row, and
     /// `PendingActionsManager.queueAction(_:within:)` validate the caller's

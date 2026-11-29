@@ -1023,6 +1023,198 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    // MARK: - Viewed-message stamp
+
+    /// A day of reading, 300 messages shown in chats and the reader, stamped as
+    /// `MessageLastViewedStampWrite` stamps them: one UPDATE of the message table, which
+    /// finds each row by its primary key and walks no table or index from one end, and which
+    /// registers nothing in its context. Core Data spells the statement
+    /// `UPDATE OR FAIL ZMESSAGE AS t0 SET ZLASTVIEWEDAT = ?, Z_OPT = (Z_OPT + 1) WHERE
+    /// (Z_PK IN carray(?) AND …)` (iOS 27.0 simulator, 2026-11-29), which is also where the
+    /// row's version is bumped, and the alias is read from it.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the update's
+    /// predicate stops leading with the ID list (an `OR` around it, say), or if the write
+    /// becomes a fetch and a save, which registers every row it stamps.
+    func testStampingADayOfViewedMessages_isOneUpdateByPrimaryKey_andRegistersNothing() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let reader = stack.newBackgroundContext()
+            let objectIDs: [NSManagedObjectID] = try await reader.perform {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                request.resultType = .managedObjectIDResultType
+                request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
+                request.fetchLimit = 300
+                return try reader.fetch(request)
+            }
+            XCTAssertEqual(objectIDs.count, 300, "\(statistics)")
+            let coordinator = SyncRunCoordinator()
+            let accountWorkRequest = await coordinator.makeAccountWorkRequest()
+            let context = stack.newBackgroundContext()
+
+            var outcome: MessageLastViewedStampWrite.Outcome?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                outcome = await MessageLastViewedStampWrite.stamp(
+                    objectIDs,
+                    viewedAt: Date(),
+                    request: accountWorkRequest,
+                    accountWorkCoordinator: coordinator,
+                    context: context
+                )
+            }
+            let registered = await context.perform { context.registeredObjects.count }
+
+            XCTAssertEqual(outcome, .stamped(count: 300), "\(statistics)")
+            XCTAssertEqual(registered, 0, "\(statistics)")
+            // Measured on the iOS 27.0 simulator only; CI runs this on iOS 26. The two ways it
+            // can fail there are told apart, because each needs a different fix.
+            let updateStatements = plans.filter { $0.sql.hasPrefix("UPDATE") }
+            guard !updateStatements.isEmpty else {
+                XCTFail("\(statistics): no plan of an UPDATE was recorded on this runtime (SQLiteQueryPlanRecorder keeps only statements Core Data printed a plan for). Recorded:\n\(plans)")
+                continue
+            }
+            let updates = updateStatements.filter { Self.updatedTableAlias(in: $0.sql, table: "ZMESSAGE") != nil }
+            XCTAssertEqual(
+                updates.count,
+                1,
+                "\(statistics): an UPDATE's plan was recorded, but not one spelled `UPDATE [OR …] ZMESSAGE AS tN` (`updatedTableAlias`). The UPDATEs recorded:\n\(updateStatements)"
+            )
+            let update = try XCTUnwrap(updates.first, "\(statistics):\n\(updateStatements)")
+            XCTAssertTrue(update.bindsAnIDList, "\(statistics): \(update)")
+            let alias = try XCTUnwrap(Self.updatedTableAlias(in: update.sql, table: "ZMESSAGE"))
+            XCTAssertEqual(
+                update.steps.filter { $0 == "SCAN \(alias)" || $0.hasPrefix("SCAN \(alias) ") },
+                [],
+                "\(statistics): \(update)"
+            )
+            XCTAssertTrue(
+                update.steps.contains { $0.hasPrefix("SEARCH \(alias) USING INTEGER PRIMARY KEY") },
+                "\(statistics): \(update)"
+            )
+        }
+    }
+
+    // MARK: - Content eviction
+
+    /// The content eviction pass's two candidate fetches (`ContentEvictionPass`), with every
+    /// message older than the cutoff, from the oldest and from a cursor
+    /// (`ContentEvictionCursor`). The S2 store keeps a stored preview on every message but no
+    /// body location and no attachment, so neither fetch finds anything: a mailbox the pass has
+    /// finished, the most a fetch reads. Each must be a range over the index on `internalDate`,
+    /// in its order (no sort), and the attachment fetch reaches attachments by their message;
+    /// neither may walk a table. The time each takes is printed for the record
+    /// (`CONTENT-EVICTION`), never asserted.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if a fetch stops
+    /// being a range over `internalDate` in its sort order (a sort on another attribute, an `OR`
+    /// around the age term), or a model version drops that index. The store has no rows the
+    /// pass would take, so what a fetch costs while candidates remain is not measured here.
+    func testContentEvictionCandidateFetches_areRangesOverTheInternalDateIndex() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let now = ScaleStorePlan.referenceDate.addingTimeInterval(86_400)
+            let cutoff = now
+            let resumeAt = ScaleStorePlan.referenceDate.addingTimeInterval(-365 * 86_400)
+            let limit = ContentEvictionPolicy.chunkSize
+
+            func fetchBoth(startingAt: Date?) async throws -> Int {
+                let bodies = try await context.perform {
+                    try ContentEvictionPass.fetchBodyCandidates(
+                        in: context, cutoff: cutoff, now: now, startingAt: startingAt,
+                        onScreen: .init(), skipped: [], limit: limit
+                    )
+                }
+                let originals = try await context.perform {
+                    try ContentEvictionPass.fetchAttachmentCandidates(
+                        in: context, cutoff: cutoff, now: now, startingAt: startingAt,
+                        onScreen: .init(), skipped: [], limit: limit
+                    )
+                }
+                return bodies.count + originals.count
+            }
+
+            let clock = ContinuousClock()
+            var found = 0
+            let fromTheOldest = try await clock.measure { found += try await fetchBoth(startingAt: nil) }
+            let fromACursor = try await clock.measure { found += try await fetchBoth(startingAt: resumeAt) }
+            print("CONTENT-EVICTION \(statistics): nothing left, both fetches from the oldest \(fromTheOldest), from a cursor a year back \(fromACursor)")
+            XCTAssertEqual(found, 0, "\(statistics)")
+
+            for startingAt in [nil, resumeAt] as [Date?] {
+                let plans = try await SQLiteQueryPlanRecorder.record {
+                    _ = try await fetchBoth(startingAt: startingAt)
+                }
+                let label = "\(statistics), cursor \(startingAt == nil ? "none" : "set")"
+                let bodyPlan = try XCTUnwrap(
+                    plans.first { $0.reads("ZMESSAGE") && !$0.reads("ZATTACHMENT") },
+                    "\(label): no body fetch recorded:\n\(plans)"
+                )
+                let attachmentPlan = try XCTUnwrap(
+                    plans.first { $0.reads("ZATTACHMENT") },
+                    "\(label): no attachment fetch recorded:\n\(plans)"
+                )
+                for plan in [bodyPlan, attachmentPlan] {
+                    XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(label): \(plan)")
+                    XCTAssertEqual(plan.scans(of: "ZATTACHMENT"), [], "\(label): \(plan)")
+                    XCTAssertTrue(plan.indexes(on: "ZMESSAGE").contains("Z_Message_byInternalDateIndex"), "\(label): \(plan)")
+                    XCTAssertFalse(plan.steps.contains { $0.contains("FOR ORDER BY") }, "\(label): \(plan)")
+                }
+                XCTAssertFalse(attachmentPlan.indexes(on: "ZATTACHMENT").isEmpty, "\(label): \(attachmentPlan)")
+            }
+        }
+    }
+
+    /// The body pass's re-check before a chunk's unlinks
+    /// (`ContentEvictionPass.fetchStillEligibleBodies`), for a full chunk of 100 rows: a search
+    /// of the message table by primary key for each, which walks no table.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the re-check stops
+    /// leading with its ID list (an `OR` around it, say). The attachment pass's re-check
+    /// (`fetchStillEligibleOriginals`) is not asked about: the S2 store holds no attachment rows.
+    func testContentEvictionBodyRecheck_isASearchByPrimaryKey() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let objectIDs: [NSManagedObjectID] = try await context.perform {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                request.resultType = .managedObjectIDResultType
+                request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: true)]
+                request.fetchLimit = ContentEvictionPolicy.chunkSize
+                return try context.fetch(request)
+            }
+            let cutoff = ScaleStorePlan.referenceDate.addingTimeInterval(86_400)
+
+            var stillEligible = Set<NSManagedObjectID>()
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                stillEligible = try await context.perform {
+                    try ContentEvictionPass.fetchStillEligibleBodies(objectIDs, cutoff: cutoff, in: context)
+                }
+            }
+
+            XCTAssertEqual(stillEligible.count, ContentEvictionPolicy.chunkSize, "\(statistics)")
+            let plan = try XCTUnwrap(
+                plans.first { $0.reads("ZMESSAGE") && $0.sql.contains("ZBODYEVICTED") },
+                "\(statistics): no re-check recorded:\n\(plans)"
+            )
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertTrue(plan.steps.contains { $0.contains("USING INTEGER PRIMARY KEY") }, "\(statistics): \(plan)")
+        }
+    }
+
+    /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
+    /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
+    /// runtime's spelling of the same statement is still found.
+    private static func updatedTableAlias(in sql: String, table: String) -> String? {
+        let pattern = "^UPDATE (?:OR [A-Z]+ )?\(NSRegularExpression.escapedPattern(for: table)) AS (t[0-9]+)\\b"
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)),
+              let range = Range(match.range(at: 1), in: sql) else {
+            return nil
+        }
+        return String(sql[range])
+    }
+
     // MARK: - Rich-content verdict backfill
 
     /// The verdict backfill stamps only mail of its 90-day window

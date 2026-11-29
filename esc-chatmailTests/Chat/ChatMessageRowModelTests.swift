@@ -178,7 +178,6 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(row.senderGroupingKeyInput, "participant@example.com")
         XCTAssertEqual(row.senderInfoEmail, "participant@example.com")
         XCTAssertEqual(row.senderInfoDisplayName, "Participant Person")
-        XCTAssertEqual(row.senderInfoAvatarURL, "file:///avatar.png")
         XCTAssertEqual(row.fallbackPreviewText, "Cleaned Snippet")
         XCTAssertEqual(row.chatPreviewText, "Chat preview\n\nText")
         XCTAssertEqual(row.attachments.count, 1)

@@ -104,11 +104,17 @@ extension MessagePersister {
         }
     }
 
+    /// Stages the account's send-as list into the caller's context and saves nothing.
+    /// - Returns: Whether the list was staged: false when the account's row could not be
+    ///   read or is not there, which leaves the stored list as it was. The caller records
+    ///   the refresh only for a staged list, and only once the save that carries it has
+    ///   succeeded (`IncrementalSyncOrchestrator`'s commit).
+    @discardableResult
     func updateSendAsAliases(
         accountEmail: String,
         sendAsAliases: [SendAsAlias],
         in context: NSManagedObjectContext
-    ) async {
+    ) async -> Bool {
         await context.perform {
             let validAliases = SendAsAlias.deduplicated(sendAsAliases)
             let request = Account.fetchRequest()
@@ -117,12 +123,13 @@ extension MessagePersister {
 
             guard let account = try? context.fetch(request).first else {
                 Log.warning("No account found to update send-as aliases", category: .sync)
-                return
+                return false
             }
 
             account.aliasesArray = validAliases.map(\.emailAddress)
             account.sendAsAliasesArray = validAliases
             Log.debug("Updated send-as aliases for account: \(Log.redact(email: accountEmail))", category: .sync)
+            return true
         }
     }
 

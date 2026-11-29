@@ -91,13 +91,30 @@ struct AttachmentGridView: View {
         .modifier(AttachmentQuickLookModifier(presentation: $quickLookPresentation))
     }
 
+    /// Quick Look shows the attachment's own file (`AttachmentPreviewItem`). An original the
+    /// content eviction pass removed is downloaded first (`Attachment.originalEvicted`), so the
+    /// tapped attachment opens whole and not as its preview; one that cannot be downloaded
+    /// opens as its preview, as a missing original always has. The other attachments Quick Look
+    /// pages through are not downloaded for it: an evicted one among them shows its preview.
     private func presentQuickLook(
         for attachment: Attachment,
         in resolvedAttachments: [Attachment]
     ) {
-        quickLookPresentation = QuickLookPresentation(
-            attachments: resolvedAttachments,
-            selectedAttachment: attachment
-        )
+        guard attachment.originalEvicted, attachment.needsRedownload else {
+            quickLookPresentation = QuickLookPresentation(
+                attachments: resolvedAttachments,
+                selectedAttachment: attachment
+            )
+            return
+        }
+        let downloader = deps.attachmentDownloader
+        Task {
+            await downloader.downloadAttachmentIfNeeded(for: attachment)
+            guard !attachment.isDeleted else { return }
+            quickLookPresentation = QuickLookPresentation(
+                attachments: resolvedAttachments,
+                selectedAttachment: attachment
+            )
+        }
     }
 }

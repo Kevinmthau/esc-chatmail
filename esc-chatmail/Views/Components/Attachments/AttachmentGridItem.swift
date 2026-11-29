@@ -54,7 +54,7 @@ struct AttachmentGridItem: View {
             let waitsForRetry = InlineImagePresentationPolicy.requiresExplicitRetry(
                 attachment: attachment, isFromMe: attachment.message?.isFromMe ?? false
             )
-            if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownload {
+            if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
                 Task {
                     await downloader.downloadAttachmentIfNeeded(for: attachment)
                 }

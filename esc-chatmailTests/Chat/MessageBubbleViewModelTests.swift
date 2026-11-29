@@ -1514,8 +1514,7 @@ final class MessageBubbleViewModelTests: XCTestCase {
             prefetchedSenderName: prefetchedSenderName,
             senderRequest: includesSenderRequest ? MessageBubbleSenderRequest(
                 email: senderEmail,
-                personDisplayName: nil,
-                personAvatarURL: "file:///person-avatar"
+                personDisplayName: nil
             ) : nil,
             contentRequest: MessageBubbleContentRequest(
                 messageID: messageID,
@@ -1612,7 +1611,7 @@ actor GatedMessageBubbleLoader: MessageBubbleLoading {
         }
         return MessageBubbleSenderResult(
             name: PersonDisplayNameResolver.fallbackSenderName(),
-            avatarURL: request.personAvatarURL,
+            avatarURL: nil,
             imageData: nil
         )
     }
@@ -1745,7 +1744,7 @@ actor MockMessageBubbleLoader: MessageBubbleLoading {
         }
         return MessageBubbleSenderResult(
             name: PersonDisplayNameResolver.fallbackSenderName(),
-            avatarURL: request.personAvatarURL,
+            avatarURL: nil,
             imageData: nil
         )
     }

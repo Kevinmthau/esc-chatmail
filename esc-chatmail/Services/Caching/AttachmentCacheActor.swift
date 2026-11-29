@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreData
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -542,6 +543,74 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             ) else { return }
             await Task.yield()
         }
+    }
+
+    /// One attachment whose original the content eviction pass chose (`ContentEvictionPass`).
+    struct EvictableOriginal: Sendable, Hashable {
+        let objectID: NSManagedObjectID
+        let originalPath: String
+        let previewPath: String
+    }
+
+    /// Removes the originals the content eviction pass chose, whose rows and previews stay.
+    /// One turn on this actor with no suspension, so `closeAdmission()` cannot land between the
+    /// generation check and the unlinks.
+    ///
+    /// An original is left, and its row is not marked, where:
+    /// - its path is not `AttachmentPaths.isRedownloadable` (asserted again here: a `local_`
+    ///   file exists only on this device);
+    /// - its preview is missing, or is as large as the original: a preview stored as a clone of
+    ///   its original (`AttachmentPaths.storeClone`), or a copy of its bytes, shares what the
+    ///   original holds or is all the view has to draw, so neither half is removed;
+    /// - it was written after `decidedAt` (a download since the pass decided), or at or after
+    ///   `writtenBefore`, the pass's age cutoff (the age was read from the message's date, and a
+    ///   message stored again lately has a new file), its date or size cannot be read, or the
+    ///   removal failed.
+    ///
+    /// A missing original with its preview on disk is gone already and is reported as gone.
+    ///
+    /// - Returns: The rows whose originals are gone now, or nil when the caller's account is no
+    ///   longer the current one: nothing was removed.
+    func evictOriginals(
+        _ originals: [EvictableOriginal],
+        decidedAt: Date,
+        writtenBefore: Date,
+        expectedAccountGeneration: AttachmentCacheAccountGeneration
+    ) -> Set<NSManagedObjectID>? {
+        guard isAccountGenerationCurrent(expectedAccountGeneration) else { return nil }
+        var gone = Set<NSManagedObjectID>()
+        for original in originals {
+            guard AttachmentPaths.isRedownloadable(original.originalPath),
+                  let originalURL = AttachmentPaths.fullURL(for: original.originalPath),
+                  let previewURL = AttachmentPaths.fullURL(for: original.previewPath),
+                  let previewSize = try? previewURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                continue
+            }
+            guard FileManager.default.fileExists(atPath: originalURL.path) else {
+                gone.insert(original.objectID)
+                continue
+            }
+            guard let values = try? originalURL.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey]
+            ),
+                  let originalSize = values.fileSize,
+                  let modified = values.contentModificationDate,
+                  modified <= decidedAt,
+                  modified < writtenBefore,
+                  previewSize < originalSize else {
+                continue
+            }
+            do {
+                try FileManager.default.removeItem(at: originalURL)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                // Gone between the two calls: what the removal wanted.
+            } catch {
+                Log.error("Evicting an attachment original failed", category: .attachment, error: error)
+                continue
+            }
+            gone.insert(original.objectID)
+        }
+        return gone
     }
 
     /// False once the caller's account is no longer the current one.

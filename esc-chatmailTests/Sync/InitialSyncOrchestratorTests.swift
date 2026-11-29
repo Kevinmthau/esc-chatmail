@@ -918,6 +918,110 @@ final class InitialSyncOrchestratorFailureTrackerTests: XCTestCase {
         XCTAssertEqual(durableFailureCount, 0, "A clean run must reset the durable strike counter")
     }
 
+    /// The contact pass before the first routing records the account addresses this run
+    /// fetched as the ones the stored conversations carry, so it must hash with them. A
+    /// resumed initial sync finds the conversations an earlier attempt stored, and an
+    /// earlier attempt's list in `AliasManager`; a send-as address Gmail added between
+    /// the two is recorded as applied, so a conversation naming it that the pass hashed
+    /// with the earlier list kept its old hash for good. Archived here, because the
+    /// run's full cleanup repairs active conversations whatever the record says.
+    ///
+    /// Revert-check: the `AliasManager.shared.setAliases(accountAddresses)` ahead of
+    /// `adoptContactsBeforeRouting` in `InitialSyncOrchestrator.performSync` (the pass
+    /// hashes with the earlier list and the chat keeps the hash with the alias).
+    @MainActor
+    func testPerformSync_contactPassBeforeRouting_hashesWithTheAddressesItRecords() async throws {
+        let me = "initial-sync-alias@example.com"
+        let alias = "zz.alias.\(UUID().uuidString.prefix(8).lowercased())@example.com"
+        let carol = "carol@example.com"
+        addTeardownBlock {
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        // What an earlier attempt of this initial sync left in the alias cache.
+        _ = await AliasManager.shared.setAliases([me])
+        let profile = GmailProfile(emailAddress: me, messagesTotal: 0, threadsTotal: 0, historyId: "history-1")
+        let apiClient = MockGmailAPIClient()
+        apiClient.profileResponse = profile
+        apiClient.sendAsResponse = [
+            SendAs(
+                sendAsEmail: alias,
+                displayName: nil,
+                replyToAddress: nil,
+                signature: nil,
+                isPrimary: false,
+                isDefault: false,
+                treatAsAlias: true,
+                verificationStatus: "accepted"
+            )
+        ]
+        apiClient.labelsResponse = [
+            GmailLabel(id: "INBOX", name: "Inbox", messageListVisibility: nil, labelListVisibility: nil, type: "system")
+        ]
+        apiClient.listMessagesResponse = MessagesListResponse(messages: [], nextPageToken: nil, resultSizeEstimate: 0)
+
+        let seed = testStack.makeMainQueueViewContext()
+        let archived = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [carol, alias]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 10))
+            .archivedOn(Date(timeIntervalSince1970: 50))
+            .setHidden()
+            .hasInboxMessages(false)
+            .build(in: seed)
+        for email in [carol, alias] {
+            let participant = seed.insertTestObject(ConversationParticipant.self)
+            participant.id = UUID()
+            participant.role = ParticipantRole.normal.rawValue
+            participant.person = PersonBuilder().withEmail(email).build(in: seed)
+            participant.conversation = archived
+        }
+        // A message with no participant rows, which no re-homing pass moves.
+        _ = MessageBuilder()
+            .withId("stored-earlier")
+            .withThreadId("thread-stored-earlier")
+            .withDate(Date(timeIntervalSince1970: 10))
+            .inConversation(archived)
+            .build(in: seed)
+        try seed.save()
+        let archivedObjectID = archived.objectID
+
+        let appliedSuite = "InitialSyncOrchestratorTests.applied.\(UUID().uuidString)"
+        let appliedDefaults = try XCTUnwrap(UserDefaults(suiteName: appliedSuite))
+        addTeardownBlock { appliedDefaults.removePersistentDomain(forName: appliedSuite) }
+        let applied = AppliedAccountAddresses(defaults: appliedDefaults)
+        applied.markApplied([me])
+
+        let conversationManager = ConversationManager(currentUserEmail: { me })
+        let sut = InitialSyncOrchestrator(
+            messageFetcher: MessageFetcher(apiClient: apiClient, clock: FakeSyncClock()),
+            messagePersister: MessagePersister(
+                coreDataStack: coreDataStack,
+                saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
+                conversationManager: conversationManager
+            ),
+            conversationManager: conversationManager,
+            dataCleanupService: DataCleanupService(
+                coreDataStack: coreDataStack,
+                conversationManager: conversationManager,
+                migrationFlags: InMemoryMigrationFlagStore(),
+                identityAliasProvider: { _ in await AliasManager.shared.getCachedAliases() },
+                appliedAccountAddresses: applied
+            ),
+            coreDataStack: coreDataStack,
+            failureTracker: SyncFailureTracker(defaults: defaults, coreDataStack: coreDataStack),
+            performanceLogger: .shared
+        )
+
+        _ = try await sut.performSync { _, _ in }
+
+        XCTAssertEqual(applied.addresses(forKnown: [me]), [me, alias], "Positive control: the pass recorded the alias")
+        let readContext = coreDataStack.newBackgroundContext()
+        let storedHash: String? = await readContext.perform {
+            (try? readContext.existingObject(with: archivedObjectID) as? Conversation)?.participantHash
+        }
+        XCTAssertEqual(storedHash, calculateParticipantHash(from: [carol]))
+    }
+
     private func fetchFailureCounter(
         in context: NSManagedObjectContext
     ) async throws -> Int? {
