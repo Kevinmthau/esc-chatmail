@@ -1,7 +1,18 @@
 import { Avatar } from '@/components/ui/Avatar'
 import { cn } from '@/lib/cn'
 import type { PersonRow } from '@/db/types'
+import { displayedName, isEmailAddressShapedDisplayName } from '@/identity/normalizeEmail'
 import { autocompleteOptionId } from './recipients'
+
+/**
+ * A stored Person name to show, or null: blank, or shaped like an address,
+ * which a row stored before ingestion refused those names can still hold.
+ */
+function shownName(person: PersonRow): string | null {
+  const name = displayedName(person.displayName)
+  if (name === '') return null
+  return isEmailAddressShapedDisplayName(name, person.email) ? null : name
+}
 
 /**
  * Suggestion popover under the recipient input. Presentational: the field owns
@@ -43,10 +54,10 @@ export function RecipientAutocomplete({
           onMouseEnter={() => onHighlight(index)}
           onClick={() => onSelect(person)}
         >
-          <Avatar name={person.displayName || person.email} size="compact" />
+          <Avatar name={shownName(person) ?? person.email} size="compact" />
           <span className="flex min-w-0 flex-col">
-            {person.displayName !== '' && (
-              <span className="truncate text-sm text-fg">{person.displayName}</span>
+            {shownName(person) !== null && (
+              <span className="truncate text-sm text-fg">{shownName(person)}</span>
             )}
             <span className="truncate text-xs text-fg-muted">{person.email}</span>
           </span>
