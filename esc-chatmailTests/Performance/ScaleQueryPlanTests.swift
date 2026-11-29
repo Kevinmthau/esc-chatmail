@@ -854,7 +854,8 @@ final class ScaleQueryPlanTests: XCTestCase {
     /// 120,000 rows at S2, in three of the four cases the review measured: no
     /// statistics at 3 and at 300 messages, and analyzed at 300. That is a
     /// SEARCH, so a "no scan" assertion cannot see it: this asserts the index.
-    /// Once model 9 drops the inverse it is the cost left in the merge.
+    /// Model 9 dropped the inverse, so moving the rows reads no hub, and this
+    /// fetch is the cost left in the merge.
     ///
     /// Revert-check: the `message IN %@` predicate in
     /// `messageParticipationKeys(of:among:in:)`. Put the person back in it and
