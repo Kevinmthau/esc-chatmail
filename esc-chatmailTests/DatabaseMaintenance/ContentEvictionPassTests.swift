@@ -407,17 +407,29 @@ final class ContentEvictionPassTests: XCTestCase {
     /// A context whose coordinator has no store answers a fetch with nothing: the pass stops
     /// rather than read that as nothing to remove.
     ///
-    /// Revert-check: `CoreDataStack.requireAttachedStore` in the candidate fetches (the step
-    /// answers `.done`).
+    /// Revert-check: `CoreDataStack.requireAttachedStore` in either candidate fetch
+    /// (`ContentEvictionPass.fetchAttachmentCandidates`, `fetchBodyCandidates`).
     func testRun_storeNotAttached_stops() async throws {
         let detached = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         detached.persistentStoreCoordinator = NSPersistentStoreCoordinator(
             managedObjectModel: stack.persistentContainer.managedObjectModel
         )
+        let now = self.now
+        let cutoff = now
 
         let outcome = await makePass().runReporting(in: detached)
 
         XCTAssertEqual(outcome.result, .stopped)
+        detached.performAndWait {
+            XCTAssertThrowsError(try ContentEvictionPass.fetchAttachmentCandidates(
+                in: detached, cutoff: cutoff, now: now, startingAt: nil,
+                onScreen: .init(), skipped: [], limit: 1
+            ))
+            XCTAssertThrowsError(try ContentEvictionPass.fetchBodyCandidates(
+                in: detached, cutoff: cutoff, now: now, startingAt: nil,
+                onScreen: .init(), skipped: [], limit: 1
+            ))
+        }
     }
 
     // MARK: - Exclusions
