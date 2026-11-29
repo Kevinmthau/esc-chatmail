@@ -158,6 +158,35 @@ final class SyncEngineRateLimitBackoffTests: XCTestCase {
         foreground.stop(reason: "test")
     }
 
+    /// A pull-to-refresh during the wait is refused like every other run (Kevin, 2026-11-29: the
+    /// wait has no bypass for the user's own request). It asks the engine once, sends nothing,
+    /// leaves the wait as it was and returns, which is what ends the list's spinner.
+    ///
+    /// Revert-check: the coordinator's `.skippedRateLimitBackoff` arm in
+    /// `ForegroundSyncCoordinator.requestSyncIfNeeded` answering `.alreadyInProgress` (the
+    /// refresh waits for the idle boundary and asks the engine a second time).
+    func testPullToRefresh_duringTheWait_isRefused_andAsksOnce() async throws {
+        let coordinator = SyncRunCoordinator()
+        let engine = makeEngine(coordinator: coordinator)
+        try await runToFailure(engine, coordinator: coordinator, with: APIError.quotaExhausted("dailyLimitExceeded"))
+        let waitBefore = engine.rateLimitBackoff
+
+        let spy = CountingForegroundSync(engine: engine)
+        let foreground = ForegroundSyncCoordinator(
+            syncEngine: spy,
+            authSession: SignedInSession(),
+            networkPath: NetworkMonitorService(manualStatus: nil)
+        )
+        await foreground.performUserInitiatedSync(reason: "pullToRefresh")
+
+        XCTAssertEqual(spy.requestCount, 1, "A refused pull-to-refresh asks once and returns")
+        XCTAssertEqual(spy.lastResult, .skippedRateLimitBackoff)
+        XCTAssertEqual(apiClient.getProfileCallCount, 1, "No request may follow a refusal")
+        XCTAssertEqual(engine.rateLimitBackoff, waitBefore, "The user's request does not end the wait")
+        XCTAssertFalse(engine.rateLimitBackoff.admitsRun(now: clock.now()))
+        foreground.stop(reason: "test")
+    }
+
     /// The previous account's limit is not the next account's.
     ///
     /// Revert-check: the reset in `SyncEngine.resetStorageStateForAccountTransition`.

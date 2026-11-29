@@ -368,7 +368,9 @@ final class ForegroundSyncCoordinator {
             log.debug("Skipping foreground sync (\(reason)): not enough storage")
             return .skipped
         case .skippedRateLimitBackoff:
-            // The engine owns the wait after a limited run, as it owns the storage backoff.
+            // The engine owns the wait after a limited run, as it owns the storage backoff. A
+            // forced request is refused too, a pull-to-refresh included (Kevin, 2026-11-29), and
+            // `.skipped` returns it at once, so its spinner ends.
             log.debug("Skipping foreground sync (\(reason)): waiting out a Gmail limit")
             return .skipped
         }
