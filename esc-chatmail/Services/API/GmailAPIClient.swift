@@ -582,6 +582,22 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                         } catch TokenManagerError.invalidCredentials {
                             Log.error("Refresh token revoked, user must re-authenticate", category: .api)
                             throw APIError.credentialsRevoked
+                        } catch let cancellation as CancellationError
+                                    where behavior.allowsRetransmission && Task.isCancelled {
+                            // The caller was cancelled while it waited for the
+                            // refresh, which no longer holds it to the end
+                            // (`TokenManager.awaitRefresh`, architecture review
+                            // 2026-11, networking#4): a read says so, as the
+                            // preflight does (`apiError(forTokenAcquisitionFailure:)`),
+                            // so a cancelled sync is not an authentication
+                            // failure. Never a send: its 401 proves Gmail
+                            // refused it, and as a cancellation it would be
+                            // ambiguous, "Delivery unknown" for mail never sent.
+                            // Keyed on the caller's cancellation: a retired
+                            // generation's `CancellationError`, with the caller
+                            // still running (a sign-out mid-refresh), stays
+                            // `authenticationError` below.
+                            throw cancellation
                         } catch {
                             Log.error("Token refresh failed during 401 recovery: \(error.localizedDescription)", category: .api)
                             throw APIError.authenticationError
