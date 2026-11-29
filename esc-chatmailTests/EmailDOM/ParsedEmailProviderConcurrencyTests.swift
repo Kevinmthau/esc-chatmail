@@ -432,6 +432,70 @@ final class ParsedEmailProviderConcurrencyTests: XCTestCase {
         XCTAssertNotNil(qualityParsed?.renderQuality)
     }
 
+    /// A request whose entry is lost between its passes, each time with a fresh plain parse
+    /// registered meanwhile (here two invalidates, each followed by a plain request): its last
+    /// pass starts a parse of its own instead of joining the third plain one, and is answered.
+    ///
+    /// Revert-check: dropping the last pass's refusal of a non-covering parse in
+    /// `ParsedEmailProvider.parsedEmail` fails this (the request answers nil).
+    func testLastPass_startsItsOwnParse_ratherThanJoinAnotherThatDoesNotCoverIt() async throws {
+        let parser = GatedParser()
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        func plainHTML(_ name: String) -> String {
+            "<html><body><p>\(name)</p></body></html>"
+        }
+        let first = parse(provider, html: plainHTML("first"))
+        let firstEntered = await waitUntil { parser.enteredHTML.contains(plainHTML("first")) }
+        XCTAssertTrue(firstEntered)
+        let withImages = parse(provider, html: Self.imageHTML, images: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        await provider.invalidate(messageId: "message-joined")
+        let second = parse(provider, html: plainHTML("second"))
+        let secondEntered = await waitUntil { parser.enteredHTML.contains(plainHTML("second")) }
+        XCTAssertTrue(secondEntered)
+        parser.release(plainHTML("first"))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        await provider.invalidate(messageId: "message-joined")
+        let third = parse(provider, html: plainHTML("third"))
+        let thirdEntered = await waitUntil { parser.enteredHTML.contains(plainHTML("third")) }
+        XCTAssertTrue(thirdEntered)
+        parser.release(plainHTML("second"))
+
+        let ownParse = await waitUntil { parser.enteredHTML.contains(Self.imageHTML) }
+        XCTAssertTrue(ownParse, "The last pass started a parse of its own")
+        parser.release(Self.imageHTML)
+        parser.release(plainHTML("third"))
+        let answered = await withImages.value
+        _ = await (first.value, second.value, third.value)
+
+        XCTAssertNotNil(answered?.previewImages)
+    }
+
+    /// A caller cancelled before it asks is still answered what is stored.
+    ///
+    /// Revert-check: putting the `Task.isCancelled` guard back above the cache hit in
+    /// `ParsedEmailProvider.parsedEmail` fails this.
+    func testAlreadyCancelledCaller_isAnsweredAStoredEntry() async {
+        let parser = GatedParser(gatesNothing: true)
+        let provider = ParsedEmailProvider(parser: parser.parse)
+        let stored = await parse(provider, "stored").value
+        XCTAssertNotNil(stored)
+
+        let request = Task { () -> ParsedEmail? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await provider.parsedEmail(
+                messageId: "message-stored",
+                sourceSignature: "sha256:stored",
+                canonicalHTML: Self.html("stored")
+            )
+        }
+
+        let answered = await request.value
+        XCTAssertEqual(answered, stored)
+    }
+
     // MARK: - Cancellation
 
     /// A caller already cancelled when it asks starts no parse: its cancellation handler, which

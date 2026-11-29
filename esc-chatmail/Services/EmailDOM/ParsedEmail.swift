@@ -312,9 +312,9 @@ extension ParsedEmailProviding {
 ///   and a parse still waiting for a permit is cancelled once none of its callers is waiting
 ///   for it (`waiterCancelled`), registered or abandoned. A SwiftSoup parse that has started
 ///   cannot be stopped. Both production callers ask from inside `RenderedMessageCache`
-///   producers, which a row leaving the screen cancels only once that cache cancels a producer
-///   with its last caller (its `produceOrJoin`); until then nothing cancels a caller here in
-///   production, and the permits bound the parses at once without dropping any.
+///   producers, which run in tasks of their own that nothing cancels when a row leaves the
+///   screen, so in production nothing cancels a caller here yet, and the permits bound the
+///   parses at once without dropping any.
 /// - A memory warning clears the stored entries only (`clearAll`) and never the generation:
 ///   the same asymmetry as `AttachmentCacheActor`. Parses in flight still store.
 ///
@@ -433,10 +433,7 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
 
         // Three passes at most: a parse in flight that does not cover the request is awaited, and
         // the request then upgrades what that parse stored, or what a second one stored.
-        for _ in 0..<3 {
-            // A caller already cancelled starts and joins nothing: its cancellation handler,
-            // which would leave the parse, runs only once a parse is awaited.
-            guard !Task.isCancelled else { return nil }
+        for pass in 0..<3 {
             guard isStillAccepting(expectedAccountGeneration, entryGeneration: entryGeneration) else {
                 return nil
             }
@@ -445,11 +442,23 @@ actor ParsedEmailProvider: ParsedEmailProviding, MemoryWarningHandler {
                 logCacheEvent("cache-hit", key: key)
                 return entry.parsed
             }
+            // A caller already cancelled starts and joins nothing, though it is still answered
+            // what is stored: its cancellation handler, which would leave a parse, runs only once
+            // a parse is awaited.
+            guard !Task.isCancelled else { return nil }
             if let work = inFlight[key], work.task.isCancelled {
                 // Its callers all left. Cancelled before it took a permit it parses nothing;
                 // cancelled after, it parses to the end and stores nothing, since it is taken out
                 // of the map here, and this request parses the key again: a duplicate parse,
                 // accepted, for a row back on screen as its parse was given up.
+                inFlight.removeValue(forKey: key)
+                abandoned[work.id] = work
+            }
+            if pass == 2, let work = inFlight[key], !work.facts.covers(requested) {
+                // The last pass joins only a parse that answers it. The entry an earlier pass
+                // awaited can be gone by now (a clear, an eviction, an invalidate, a body over a
+                // quarter of the budget, which is never kept) with a fresh plain parse
+                // registered meanwhile; joined, it would leave this request with no pass.
                 inFlight.removeValue(forKey: key)
                 abandoned[work.id] = work
             }
