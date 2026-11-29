@@ -26,8 +26,11 @@ import CoreData
 /// is cached only with full access: under limited access a card the user did not share
 /// can still list the address. What Contacts answer before the device's first unlock
 /// has not been measured: a read that answers empty there without throwing is cached as
-/// a miss until the next change in Contacts or authorization.
-actor ContactsResolver: ContactsResolving {
+/// a miss until the next change in Contacts or authorization. The email index walked
+/// then would answer "no card" for every address until that change, so an index in which
+/// no card lists an address is not kept (`currentEmailIndex`): the next use walks again.
+/// The misses it answered are cached as any empty predicate search's are.
+actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
     static let shared = ContactsResolver()
 
     // MARK: - Dependencies (internal for extensions)
@@ -45,15 +48,24 @@ actor ContactsResolver: ContactsResolving {
     private let missCache = NSCache<NSString, NSNumber>()
     private let contactsGeneration: ContactsReadGeneration
     /// The address book's addresses, walked once per Contacts generation
-    /// (`ContactEmailIndex`); nil until a Gmail miss or a large photo batch needs it,
-    /// and after the caches were cleared.
+    /// (`ContactEmailIndex`); nil until a Gmail miss, a photo batch or a card name
+    /// search needs it, and after the caches were cleared, a memory warning, or a settled
+    /// change in Contacts that left it stale. Its size has not been measured: it holds
+    /// every address and identifier of the address book, and every card that lists an
+    /// address until a search formats their names.
     private var emailIndex: ContactEmailIndex?
+    private let memoryObserver = MemoryWarningObserver()
     private let notificationCenter: NotificationCenter
     private let storeChangeObserver: NSObjectProtocol
 
     /// The Contacts generation now, for tests of what moves it.
     var currentContactsGeneration: UInt64 {
         contactsGeneration.current
+    }
+
+    /// Whether an email index is kept, for tests of what drops it.
+    var holdsEmailIndex: Bool {
+        emailIndex != nil
     }
     private var authorizationStatus: CNAuthorizationStatus
     private let authorizationStatusProvider: () -> CNAuthorizationStatus
@@ -109,6 +121,19 @@ actor ContactsResolver: ContactsResolving {
         self.authorizationStatusProvider = authorizationStatusProvider
         self.accessRequester = accessRequester ?? { try await store.requestAccess(for: .contacts) }
         self.authorizationStatus = authorizationStatusProvider()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.memoryObserver.start(handler: self)
+        }
+    }
+
+    // MARK: - MemoryWarningHandler
+
+    /// Drops the email index, the one thing here that `NSCache` does not let go of by
+    /// itself; the next use walks the address book again.
+    func handleMemoryWarning() async {
+        emailIndex = nil
     }
 
     deinit {
@@ -302,7 +327,12 @@ actor ContactsResolver: ContactsResolving {
     ///
     /// Kept only with full access, as a miss is: under limited access the user can share
     /// more cards, and nothing says when, so a kept index would hide them as a cached miss
-    /// would. There each answer walks, as before the index.
+    /// would. There each answer walks, as before the index. Not kept either when no card
+    /// lists an address (see the type's note on the first unlock).
+    ///
+    /// Rebuilds are not debounced: each change in Contacts moves the generation, and the
+    /// first use after it walks again, so a burst of changes (an import, an iCloud sync)
+    /// with lookups between them walks once for each change that a lookup follows.
     func currentEmailIndex() throws -> ContactEmailIndex {
         // Read before the walk: a change reported during it leaves this index stale.
         let generation = contactsGeneration.current
@@ -310,7 +340,7 @@ actor ContactsResolver: ContactsResolving {
             return emailIndex
         }
         let index = try ContactEmailIndex(generation: generation, reading: contactReader)
-        emailIndex = authorizationStatus == .authorized ? index : nil
+        emailIndex = authorizationStatus == .authorized && !index.isEmpty ? index : nil
         return index
     }
 
@@ -371,13 +401,18 @@ actor ContactsResolver: ContactsResolving {
     }
 
     /// What a settled change in Contacts clears (`ContactsAuthorizationCoordinator`'s
-    /// store-change reaction): the matches, then the rollups that hold them. Not the
-    /// misses and not the generation: the resolver's own observer moved the generation
-    /// when the change was posted, which made every miss read before it no answer, and a
-    /// second move here dropped the misses cached since, read after the change, and
-    /// walked the address book again for them.
+    /// store-change reaction): the matches, then the rollups that hold them, and an email
+    /// index walked before the change, which is no answer now and would otherwise be held
+    /// until the next use replaced it. Not the misses, not an index walked since, and not
+    /// the generation: the resolver's own observer moved the generation when the change
+    /// was posted, which made every miss and index read before it no answer, and a second
+    /// move here dropped the misses cached since, read after the change, and walked the
+    /// address book again for them.
     public func invalidateMatchesAfterStoreChange() {
         cache.removeAllObjects()
+        if let emailIndex, emailIndex.generation != contactsGeneration.current {
+            self.emailIndex = nil
+        }
         ParticipantRollupDependencyTracker.shared.invalidateAll()
     }
 

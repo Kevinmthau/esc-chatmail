@@ -54,18 +54,28 @@ extension ContactsResolver {
     }
 
     /// Looks the address up in the email index (`ContactEmailIndex`), one walk of the
-    /// address book per Contacts generation, and reads the card by its identifier: the
+    /// address book per Contacts generation, and reads the cards by their identifiers: the
     /// first card in the store's order that lists the address, which the walk this
-    /// replaced took. Used for Gmail addresses, which the predicate cannot match once
-    /// their dots are stripped.
+    /// replaced took, or the next one where that card has left the address book since the
+    /// walk. Used for Gmail addresses, which the predicate cannot match once their dots
+    /// are stripped.
     private func searchContactByIndex(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
         let normalizedTarget = EmailNormalizer.normalize(email)
         do {
-            guard let identifier = try currentEmailIndex().identifiers(listing: normalizedTarget).first else {
+            let identifiers = try currentEmailIndex().identifiers(listing: normalizedTarget)
+            guard !identifiers.isEmpty else {
                 return .notFound
             }
-            guard let contact = try contactReader.contacts(withIdentifiers: [identifier], keysToFetch: keysToFetch).first else {
-                // The card left after the index was walked: no answer, and no miss either.
+            // One read for every card that lists it; the store answers in no set order,
+            // so the index's order decides.
+            let cardsByIdentifier = Dictionary(
+                try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: keysToFetch)
+                    .map { ($0.identifier, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            guard let contact = identifiers.lazy.compactMap({ cardsByIdentifier[$0] }).first else {
+                // Every card left after the index was walked: no answer, and no miss
+                // either.
                 return .failed
             }
             return .found(createMatch(from: contact, email: email))
@@ -134,61 +144,75 @@ extension ContactsResolver {
     /// Performs batch contact lookup for avatar data.
     /// Uses different strategies for small vs large batches.
     func performBatchLookup(for normalizedEmails: Set<String>) -> [String: Data] {
-        var results: [String: Data] = [:]
-
-        let keysToFetch: [CNKeyDescriptor] = [
-            CNContactEmailAddressesKey as CNKeyDescriptor,
-            CNContactImageDataAvailableKey as CNKeyDescriptor,
-            CNContactThumbnailImageDataKey as CNKeyDescriptor
-        ]
-
         // For large batches, find the cards in the email index and read only their
-        // photos, by identifier: each address takes the last of its cards, in the
-        // store's order, that has a photo, as the walk of the whole address book with
-        // thumbnails that this replaced did. For small batches, use individual predicates.
-        if normalizedEmails.count > 10 {
-            do {
-                let index = try currentEmailIndex()
-                var cardsByEmail: [String: [String]] = [:]
-                for email in normalizedEmails {
-                    let identifiers = index.identifiers(listing: email)
-                    if !identifiers.isEmpty {
-                        cardsByEmail[email] = identifiers
-                    }
-                }
-                let identifiers = Array(Set(cardsByEmail.values.joined()))
-                guard !identifiers.isEmpty else { return results }
-                var photosByIdentifier: [String: Data] = [:]
-                for contact in try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: keysToFetch) {
-                    if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
-                        photosByIdentifier[contact.identifier] = imageData
-                    }
-                }
-                for (email, cards) in cardsByEmail {
-                    if let card = cards.last(where: { photosByIdentifier[$0] != nil }) {
-                        results[email] = photosByIdentifier[card]
-                    }
-                }
-            } catch {
-                Log.error("Batch contact photo read failed", category: .general, error: error)
-            }
-        } else {
-            // For smaller batches, use individual predicates (avoids full scan)
-            for email in normalizedEmails {
-                do {
-                    let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: keysToFetch)
-                    if let contact = contacts.first,
-                       contact.imageDataAvailable,
-                       let imageData = contact.thumbnailImageData {
-                        results[email] = imageData
-                    }
-                } catch {
-                    // Individual lookup failed, continue with others
-                    continue
-                }
-            }
+        // photos, by identifier. For small batches, use individual predicates, and the
+        // email index only for the Gmail addresses no predicate matched, which a dotted
+        // card lists as the predicate cannot match (as a lookup does).
+        guard normalizedEmails.count <= 10 else {
+            return photosFromEmailIndex(for: normalizedEmails)
         }
 
+        var results: [String: Data] = [:]
+        var unmatchedGmailAddresses = Set<String>()
+        for email in normalizedEmails {
+            do {
+                let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: Self.batchPhotoKeys)
+                if let contact = contacts.first {
+                    if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
+                        results[email] = imageData
+                    }
+                } else if EmailNormalizer.isGmailAddress(email) {
+                    unmatchedGmailAddresses.insert(email)
+                }
+            } catch {
+                // Individual lookup failed, continue with others
+                continue
+            }
+        }
+        if !unmatchedGmailAddresses.isEmpty {
+            results.merge(photosFromEmailIndex(for: unmatchedGmailAddresses)) { predicate, _ in predicate }
+        }
+        return results
+    }
+
+    /// What a photo batch reads of a card.
+    private static let batchPhotoKeys: [CNKeyDescriptor] = [
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+        CNContactImageDataAvailableKey as CNKeyDescriptor,
+        CNContactThumbnailImageDataKey as CNKeyDescriptor
+    ]
+
+    /// The photos of the cards the email index names for the addresses, read by
+    /// identifier: each address takes the last of its cards, in the store's order, that
+    /// has a photo, as the walk of the whole address book with thumbnails that this
+    /// replaced did. Empty when the index or the photos cannot be read.
+    private func photosFromEmailIndex(for normalizedEmails: Set<String>) -> [String: Data] {
+        var results: [String: Data] = [:]
+        do {
+            let index = try currentEmailIndex()
+            var cardsByEmail: [String: [String]] = [:]
+            for email in normalizedEmails {
+                let identifiers = index.identifiers(listing: email)
+                if !identifiers.isEmpty {
+                    cardsByEmail[email] = identifiers
+                }
+            }
+            let identifiers = Array(Set(cardsByEmail.values.joined()))
+            guard !identifiers.isEmpty else { return results }
+            var photosByIdentifier: [String: Data] = [:]
+            for contact in try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: Self.batchPhotoKeys) {
+                if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
+                    photosByIdentifier[contact.identifier] = imageData
+                }
+            }
+            for (email, cards) in cardsByEmail {
+                if let card = cards.last(where: { photosByIdentifier[$0] != nil }) {
+                    results[email] = photosByIdentifier[card]
+                }
+            }
+        } catch {
+            Log.error("Batch contact photo read failed", category: .general, error: error)
+        }
         return results
     }
 }
