@@ -1319,7 +1319,9 @@ final class AttachmentDownloaderTests: XCTestCase {
             return true
         }
 
-        XCTAssertEqual(finished, true, "the download outlived its deadline")
+        guard finished == true else {
+            return XCTFail("the download outlived its deadline")
+        }
         let wasCancelled = await cancelled.isSet
         XCTAssertTrue(wasCancelled)
         let state = try await fetchAttachmentState(objectID: attachment.objectID)
@@ -1357,7 +1359,10 @@ final class AttachmentDownloaderTests: XCTestCase {
             return true
         }
 
-        XCTAssertEqual(drained, true, "the drain waited on a queued download")
+        guard drained == true else {
+            // The queued download never ended: awaiting it would hang the run.
+            return XCTFail("the drain waited on a queued download")
+        }
         for download in downloads { await download.value }
         let occupancy = await slots.occupancy()
         XCTAssertEqual(occupancy.inUse, 0)
