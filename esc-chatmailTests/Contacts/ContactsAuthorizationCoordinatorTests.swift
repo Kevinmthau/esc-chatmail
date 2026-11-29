@@ -173,7 +173,9 @@ final class ContactsAuthorizationCoordinatorTests: XCTestCase {
     // Revert-check: putting back `ChatMessagesView`'s or `ParticipantsListView`'s
     // `.onReceive(… .CNContactStoreDidChange)`.
     func testNoViewObservesAContactsChange() throws {
+        // The Mac's own views and presenters are under Platform.
         let views = try repositorySwiftFilePaths(under: "esc-chatmail/Views")
+            + repositorySwiftFilePaths(under: "esc-chatmail/Platform")
         XCTAssertFalse(views.isEmpty)
         for path in views {
             let code = try repositorySource(path)

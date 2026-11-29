@@ -71,8 +71,17 @@ struct ParticipantsListView: View {
             // A change in Contacts reaches the sheet as the coordinator's broadcast, once
             // it has cleared the resolver's and the photo resolver's caches
             // (`ContactsAuthorizationCoordinator`); the sheet clears nothing itself
-            // (architecture review 2026-11, contacts-person#4 and #5).
-            .onReceive(NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)) { _ in
+            // (architecture review 2026-11, contacts-person#4 and #5). On the main queue:
+            // the post can come from a background executor (the resolver's
+            // `invalidateCache(for:)`, a sync's name write), and `@State` changes on main.
+            .onReceive(
+                NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)
+                    .receive(on: DispatchQueue.main)
+            ) { notification in
+                guard ParticipantsListPolicy.refreshes(
+                    changedEmails: PersonDisplayInfoChangeNotification.emails(from: notification),
+                    shownEmails: Set(cachedOtherParticipants.map { EmailNormalizer.normalize($0.email) })
+                ) else { return }
                 contactRefreshGeneration &+= 1
             }
         }
