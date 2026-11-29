@@ -13,8 +13,9 @@ import AppKit
 /// A row's timestamp is worked out when its body runs, and a row's body runs again only when
 /// its snapshot changes or it remounts. So a list left open past midnight (the Mac sidebar, an
 /// iOS app resumed the next morning) kept yesterday's bare "11:40 PM" on every row that got no
-/// new mail, which reads as today's. Each list holds a clock and sets its day in the
-/// environment of its own `List` (`calendarDay`), and only the rows' timestamp leaf reads it
+/// new mail, which reads as today's. Each list's `List` carries a `CalendarDayClockModifier`,
+/// which holds a clock and sets its day in the list's environment (`calendarDay`), so a new day
+/// re-runs no list view's body, and only the rows' timestamp leaf reads it
 /// (`ConversationRowTimestamp`), so a new day redraws a few texts and nothing else: never the
 /// rows' snapshots, the list store or a window reload (the full re-snapshot of every row on the
 /// main thread), and never the open chat, whose rows must not change after they mount.

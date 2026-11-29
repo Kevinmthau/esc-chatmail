@@ -10,9 +10,9 @@ private struct CalendarDayKey: EnvironmentKey {
 
 extension EnvironmentValues {
     /// The day the conversation rows' timestamps are drawn for. Each list sets it on its own
-    /// `List` from its `CalendarDayClock` (the iOS `ConversationListView` and the Mac's
-    /// `MacConversationSidebar`), never above it: the Mac's open chat is beside the sidebar and
-    /// must not be re-evaluated at a change of day.
+    /// `List` with `calendarDayClock()` (the iOS `ConversationListView` and the Mac's
+    /// `MacConversationSidebar`), never above it and never from a clock the list view holds:
+    /// the open chat must not be re-evaluated at a change of day.
     var calendarDay: CalendarDay {
         get { self[CalendarDayKey.self] }
         set { self[CalendarDayKey.self] = newValue }

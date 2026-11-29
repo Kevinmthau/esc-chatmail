@@ -63,10 +63,6 @@ struct MacConversationSidebar: View {
     /// (Xcode 27) leaves the plain property out too, so that spelling builds on this Mac and
     /// fails only CI's "Build (macOS)".
     @Environment(\.appearsActive) private var appearsActive
-    /// The day the rows' timestamps are drawn for, set on the list alone (`calendarDay`): the
-    /// sidebar stays on screen for the whole sign-in, often past midnight. A property wrapper,
-    /// so it is no parameter of the memberwise initializer either.
-    @StateObject private var dayClock = CalendarDayClock()
 
     var body: some View {
         // Empty unless several rows are selected, and then one pass over the rows down to the
@@ -183,9 +179,10 @@ struct MacConversationSidebar: View {
                 }
             }
         }
-        // The rows' timestamps redraw when the day changes (`CalendarDayClock`); nothing else
-        // reads it, and it is set here, not above the split view, where the open chat is.
-        .environment(\.calendarDay, dayClock.day)
+        // The rows' timestamps redraw when the day changes (`CalendarDayClockModifier`): the
+        // sidebar stays on screen for the whole sign-in, often past midnight. Set on the list,
+        // not above the split view, where the open chat is.
+        .calendarDayClock()
         // The style that draws Messages' list on the Mac: an inset, rounded selection and
         // separators that start at the text. `.sidebar` draws neither (measured off screen on
         // macOS 27.2; `docs/mac-imessage-ui-plan.md`, "Spike results").

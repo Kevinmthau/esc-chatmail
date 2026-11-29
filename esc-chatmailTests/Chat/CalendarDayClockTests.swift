@@ -116,14 +116,16 @@ final class CalendarDayClockTests: XCTestCase {
     }
 
     /// Only the rows' timestamp leaf reads the day, and only the two lists set it, on their
-    /// `List`: never the open chat or the split view around it, whose rows must not change after
-    /// they mount, and never through `ConversationSnapshot`.
+    /// `List` through the modifier that holds the clock: never the open chat or the split view
+    /// around it, whose rows must not change after they mount, never through
+    /// `ConversationSnapshot`, and never from a clock the list view holds, whose publish re-runs
+    /// that view's body and with it the iOS list's `navigationDestination`.
     ///
     /// HONEST SCOPE: from source. SwiftUI's redraw of the leaf at a new day is not observed
     /// here; nothing in the test host shows a list across midnight.
     func testDay_isReadByTheRowTimestampAlone_andSetOnTheTwoLists() throws {
         // Revert-check: the row drawing `Text(TimestampFormatter.format(date))` itself again
-        // fails this.
+        // fails this, and so does a list holding the clock as a `@StateObject` again.
         let leaf = try repositorySource("esc-chatmail/Views/Chat/ConversationRowTimestamp.swift")
         XCTAssertTrue(leaf.contains("TimestampFormatter.format(date, now: Date(), calendar: calendarDay.calendar)"))
 
@@ -135,8 +137,15 @@ final class CalendarDayClockTests: XCTestCase {
             "esc-chatmail/Views/Main/ConversationListView.swift",
             "esc-chatmail/Platform/MacConversationSidebar.swift"
         ] {
-            XCTAssertTrue(try repositorySource(list).contains(".environment(\\.calendarDay, dayClock.day)"), list)
+            XCTAssertTrue(try repositorySource(list).contains(".calendarDayClock()"), list)
         }
+        var clockHolders: [String] = []
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
+            if try repositorySource(path).contains("CalendarDayClock()") {
+                clockHolders.append(path)
+            }
+        }
+        XCTAssertEqual(clockHolders, ["esc-chatmail/Views/Components/CalendarDayClockModifier.swift"])
 
         var readers: [String] = []
         for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
@@ -145,9 +154,8 @@ final class CalendarDayClockTests: XCTestCase {
             }
         }
         XCTAssertEqual(readers, [
-            "esc-chatmail/Platform/MacConversationSidebar.swift",
             "esc-chatmail/Views/Chat/ConversationRowTimestamp.swift",
-            "esc-chatmail/Views/Main/ConversationListView.swift"
+            "esc-chatmail/Views/Components/CalendarDayClockModifier.swift"
         ])
     }
 
