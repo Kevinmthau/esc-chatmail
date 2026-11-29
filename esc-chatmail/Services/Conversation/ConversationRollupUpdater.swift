@@ -4,6 +4,11 @@ import CoreData
 struct ConversationPreviewRepairResult: Sendable {
     let repairedCount: Int
     let didDrain: Bool
+    /// The candidates this call read and examined.
+    var examinedCount = 0
+    /// Where the next call starts once this call's repairs are saved: a repaired
+    /// conversation leaves the candidate set and an unrepairable one stays in it.
+    var nextOffset = 0
 }
 
 /// Handles updating conversation rollup data (lastMessageDate, snippet, hasInbox, etc.)
@@ -487,35 +492,55 @@ struct ConversationRollupUpdater: Sendable {
 
     /// Repairs active conversations that have a last-message date but no stored
     /// row preview by deriving the preview from their current visible messages.
+    ///
+    /// Reads at most `readLimit` candidates from `offset`, newest first, and
+    /// repairs at most `limit` of them, so one call is a bounded batch: the
+    /// launch pass runs each call under an account-work lease, which a sign-out
+    /// waits for. Until 2026-11-29 a call paged on until it had repaired `limit`
+    /// or run out, and a store of unrepairable candidates was read whole under
+    /// one lease. Resume at `nextOffset` after saving.
     @MainActor
     func repairMissingConversationPreviews(
         in context: NSManagedObjectContext,
-        limit: Int = 200
+        limit: Int = 200,
+        startingAt offset: Int = 0,
+        readLimit: Int = 200
     ) async -> ConversationPreviewRepairResult {
-        guard limit > 0 else {
-            return ConversationPreviewRepairResult(repairedCount: 0, didDrain: false)
+        guard limit > 0, readLimit > 0 else {
+            return ConversationPreviewRepairResult(repairedCount: 0, didDrain: false, nextOffset: offset)
         }
 
         return await context.perform {
             var repairedCount = 0
+            var examinedCount = 0
             let chunkSize = 50
-            var fetchOffset = 0
+            // The store's own order: this call's repairs are unsaved, and the
+            // candidate fetch reads no pending changes.
+            var fetchOffset = max(0, offset)
+            func result(didDrain: Bool) -> ConversationPreviewRepairResult {
+                ConversationPreviewRepairResult(
+                    repairedCount: repairedCount,
+                    didDrain: didDrain,
+                    examinedCount: examinedCount,
+                    nextOffset: max(0, offset) + examinedCount - repairedCount
+                )
+            }
 
-            while repairedCount < limit {
+            while repairedCount < limit, examinedCount < readLimit {
                 let candidateIDs: [NSManagedObjectID]
                 do {
                     candidateIDs = try self.fetchConversationPreviewRepairCandidateIDs(
                         in: context,
-                        fetchLimit: chunkSize,
+                        fetchLimit: min(chunkSize, readLimit - examinedCount),
                         fetchOffset: fetchOffset
                     )
                 } catch {
                     Log.error("Failed to fetch conversations for preview repair", category: .conversation, error: error)
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+                    return result(didDrain: false)
                 }
 
                 guard !candidateIDs.isEmpty else {
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: true)
+                    return result(didDrain: true)
                 }
                 fetchOffset += candidateIDs.count
 
@@ -527,12 +552,13 @@ struct ConversationRollupUpdater: Sendable {
                     )
                 } catch {
                     Log.error("Failed to fetch conversation repair chunk", category: .conversation, error: error)
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+                    return result(didDrain: false)
                 }
 
                 let conversationsByID = Dictionary(uniqueKeysWithValues: conversations.map { ($0.objectID, $0) })
                 for objectID in candidateIDs {
                     guard repairedCount < limit else { break }
+                    examinedCount += 1
                     guard let conversation = conversationsByID[objectID] else { continue }
                     context.refresh(conversation, mergeChanges: false)
 
@@ -552,7 +578,7 @@ struct ConversationRollupUpdater: Sendable {
                 }
             }
 
-            return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+            return result(didDrain: false)
         }
     }
 

@@ -132,11 +132,12 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         // batch until it latches. Latch it up front so that pass adds no
         // sync waits to the count below: otherwise the assertion would also
         // depend on it having taken its wait before the count is sampled and
-        // latched (against the shared handler and coordinator this fixture
-        // defaults to) before the notification. The list-title repair and
-        // the chat-preview passes still share this waiter, as they did
-        // before the backfill existed. The one-shot name refresh is latched
-        // for the same reason: it waits for sync before each chunk.
+        // latched (against the shared handler this fixture defaults to)
+        // before the notification. The one-shot name refresh is latched for
+        // the same reason: it waits for sync before each chunk. The list-title
+        // repair and the chat-preview passes still share this waiter, and
+        // every pass waits before each of its batches, so each one is joined
+        // before the count is sampled.
         migrationFlags.set(
             true,
             forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey
@@ -157,6 +158,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
                 forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         }
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+        await coordinator.waitForChatPreviewRepairCompletion()
         let waitCallsAfterCompletion = syncWaiter.waitForCurrentSyncToCompleteCalls
 
         // Breakage that lands after the completed pass waits for next launch.
@@ -443,6 +447,69 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
     }
 
+    // Revert-check: dropping `!fetchedIDs.isEmpty` from `refreshConversationNameChunk` latches the refresh on an empty listing.
+    func testRefreshConversationNames_emptyListing_latchesNothing() async throws {
+        _ = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        // The store has a conversation (the view context counts it), and the
+        // listing comes back empty: a context of another, empty store.
+        let emptyStack = TestCoreDataStack()
+        let coordinator = makeCoordinator(makeBackgroundContext: { emptyStack.newBackgroundContext() })
+
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+        withExtendedLifetime(emptyStack) {}
+    }
+
+    // Revert-check: a fresh request for every chunk after the first (`remainingIDs == nil ? request : makeAccountWorkRequest()!` at the chunk's lease in `runConversationNameRefresh`) makes the run parked on the second chunk's wait write it after the transition.
+    func testRefreshConversationNames_accountTransitionBeforeTheSecondChunk_keepsTheFirstAndWritesNoMore() async throws {
+        let count = ConversationLaunchRepairCoordinator.conversationNameRefreshChunkSize + 1
+        for index in 0..<count {
+            _ = makeStaleNamedConversation(email: "person\(index)@example.com")
+        }
+        try viewContext.save()
+        let coordinator = makeCoordinator()
+
+        await transitionAccountWhileParkedOnTheSyncWait(wait: 2) {
+            coordinator.refreshConversationNames()
+        } join: {
+            await coordinator.waitForConversationNameRefreshCompletion()
+        }
+        // The first chunk saved under the old account's lease, before the transition.
+        XCTAssertEqual(try refreshedConversationCount(), ConversationLaunchRepairCoordinator.conversationNameRefreshChunkSize)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertEqual(try refreshedConversationCount(), count)
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+    }
+
+    // Revert-check: a fresh request for the batches after the sweep (`makeAccountWorkRequest()!` in place of `request` at the batch lease in `repairMissingConversationPreviews`) makes the run parked on the wait after the sweep repair the preview and latch.
+    func testRepairMissingConversationPreviews_accountTransitionAfterTheSweep_writesNoBatchAndLatchesNothing() async throws {
+        let shell = makeStrandedShell()
+        let broken = makeBrokenPreviewConversation(messageID: "coordinator-transition-after-sweep", snippet: "Repaired after the transition")
+        try viewContext.save()
+        let coordinator = makeCoordinator()
+
+        await transitionAccountWhileParkedOnTheSyncWait(wait: 2) {
+            coordinator.repairMissingConversationPreviews()
+        } join: {
+            await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        }
+        // The sweep saved under the old account's lease, before the transition.
+        XCTAssertNotNil(try fetchConversation(shell.objectID).archivedAt)
+        XCTAssertNil(try fetchConversation(broken.objectID).snippet)
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+
+        coordinator.repairMissingConversationPreviews()
+        await coordinator.waitForMissingConversationPreviewRepairCompletion()
+        XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired after the transition")
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
+    }
+
     // MARK: - The name refresh's chunks (concurrency-model#5)
 
     // Revert-check: stopping `runConversationNameRefresh` after its first chunk (`, refreshedCount == 0` added to its `guard !chunk.remainingIDs.isEmpty`) leaves a conversation unrefreshed, one sync wait, and the flag clear.
@@ -524,19 +591,25 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertEqual(seam.mainThreadAttemptCount, 0, "A save was made on the main thread", file: file, line: line)
     }
 
-    /// Parks the pass `start` begins on its first sync wait, runs a whole account transition,
-    /// lets the pass go and joins it. Copies `ChatPreviewRepairTests`'
+    /// Parks the pass `start` begins on its `wait`th sync wait (counted from 1), runs a whole
+    /// account transition, lets the pass go and joins it. Copies `ChatPreviewRepairTests`'
     /// `testAccountTransitionWhileWaitingDoesNotWriteOrMarkCompletion`.
     private func transitionAccountWhileParkedOnTheSyncWait(
+        wait: Int = 1,
         file: StaticString = #filePath,
         line: UInt = #line,
         start: () -> Void,
         join: () async -> Void
     ) async {
         let gate = AsyncGate()
-        syncWaiter.onWaitForCurrentSyncToComplete = { await gate.wait() }
+        syncWaiter.onWaitForCurrentSyncToComplete = { [unowned self] in
+            // The mock counts a wait before it runs this.
+            if self.syncWaiter.waitForCurrentSyncToCompleteCalls >= wait {
+                await gate.wait()
+            }
+        }
         start()
-        await waitUntil(file: file, line: line) { self.syncWaiter.waitForCurrentSyncToCompleteCalls == 1 }
+        await waitUntil(file: file, line: line) { self.syncWaiter.waitForCurrentSyncToCompleteCalls == wait }
         await accountWork.beginQuiescence()
         await accountWork.endQuiescence()
         await gate.open()

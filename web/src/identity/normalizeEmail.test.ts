@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import corpusJson from '@fixtures/golden_message_corpus.json'
 import {
+  displayedName,
   extractAllEmails,
   extractDisplayName,
   extractEmail,
@@ -9,6 +11,8 @@ import {
   isGmailAddress,
   isHideMyEmailDisplayName,
   normalizeEmail,
+  sanitizeDisplayName,
+  shownDisplayName,
   stripWrappingQuotes,
 } from './normalizeEmail'
 
@@ -508,16 +512,28 @@ describe('isBetterDisplayNameForEmail', () => {
       ).toBe(true)
     })
 
-    // Revert-check: dropping the `normalizeEmail(candidate) === normalizeEmail(email)`
-    // term in `isEmailAddressShapedDisplayName` fails this test (each address
-    // outranked the one-word name by length).
+    // Revert-check: dropping the `normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)`
+    // term in `isEmailAddressShapedDisplayName` fails this test (each spaced
+    // address outranked the one-word name by length).
+    it.each([
+      ['ops @ intranet', 'Ops', 'ops@intranet'],
+      ['ops @ [192.0.2.1]', 'Ops', 'ops@[192.0.2.1]'],
+    ])('never lets own spaced address %s replace %s', (spaced, name, address) => {
+      expect(isBetterDisplayNameForEmail(spaced, name, address)).toBe(false)
+      expect(isBetterDisplayNameForEmail(name, spaced, address)).toBe(true)
+    })
+
+    // Revert-check: dropping `foldedTextHasAddressShape` from
+    // `isEmailAddressShapedDisplayName` fails this test (another
+    // participant's dotless address outranked the one-word name by length,
+    // where only the participant's own was caught before).
     it.each([
       ['ops@intranet', 'Ops'],
       ['jose@correo.españa', 'José'],
       ['ops@[192.0.2.1]', 'Ops'],
-    ])('never lets own address %s, which the bare pattern misses, replace %s', (address, name) => {
-      expect(isBetterDisplayNameForEmail(address, name, address)).toBe(false)
-      expect(isBetterDisplayNameForEmail(name, address, address)).toBe(true)
+    ])("never lets another participant's address %s replace %s", (address, name) => {
+      expect(isBetterDisplayNameForEmail(address, name, 'admin@intranet')).toBe(false)
+      expect(isBetterDisplayNameForEmail(name, address, 'admin@intranet')).toBe(true)
     })
 
     // A row stored before sanitizing peeled the quotes holds the quoted
@@ -526,13 +542,16 @@ describe('isBetterDisplayNameForEmail', () => {
     // Revert-check: dropping both the peel at the top of
     // `isBetterDisplayNameForEmail` (ranking the names as stored) and the
     // `stripWrappingQuotes` call in `isEmailAddressShapedDisplayName` fails
-    // this test (the quoted address outranked "Jake" as the longer one-part
-    // name, and the address-derived "Jacob Laycock" on comparison parts);
-    // either one alone keeps it passing.
+    // this test (the quoted spaced address outranked "Jake" and the
+    // address-derived "Jacob Laycock" on comparison parts); either one alone
+    // keeps it passing. The unspaced quoted address is caught with its quotes
+    // on, now that any `local@domain` counts, so only the spaced one needs a
+    // peel.
     it.each(['Jake', 'Jacob Laycock'])("never lets Outlook's 'addr' replace %s", (name) => {
-      const quoted = `'${email}'`
-      expect(isBetterDisplayNameForEmail(quoted, name, email)).toBe(false)
-      expect(isBetterDisplayNameForEmail(name, quoted, email)).toBe(true)
+      for (const quoted of [`'${email}'`, "'jacob.laycock @ studs.com'"]) {
+        expect(isBetterDisplayNameForEmail(quoted, name, email), quoted).toBe(false)
+        expect(isBetterDisplayNameForEmail(name, quoted, email), quoted).toBe(true)
+      }
     })
   })
 
@@ -726,20 +745,157 @@ describe('isEmailAddressShapedDisplayName', () => {
     expect(isEmailAddressShapedDisplayName('Jacob @ Studs')).toBe(false)
   })
 
-  // Header extraction takes any bracketed address, but the bare pattern
-  // needs a dotted domain ending in an ASCII label, so these repeated
-  // addresses are recognized only by matching the participant's own.
-  // Revert-check: dropping the `normalizeEmail(candidate) === normalizeEmail(email)`
-  // term in `isEmailAddressShapedDisplayName` fails this test.
-  it("recognizes the participant's own address that the bare pattern misses", () => {
-    for (const address of ['ops@intranet', 'jose@correo.españa', 'ops@[192.0.2.1]']) {
-      expect(isEmailAddressShapedDisplayName(address), `precondition: ${address}`).toBe(false)
-      expect(isEmailAddressShapedDisplayName(address, address), address).toBe(true)
+  // The bare pattern needs a dotted domain ending in an ASCII label, so a
+  // dotless, internationalized or domain-literal address used to count only
+  // where it was the participant's own. Any `local@domain` written with no
+  // space counts now, another participant's included.
+  // Revert-check: dropping `foldedTextHasAddressShape` from
+  // `isEmailAddressShapedDisplayName` fails this test.
+  it('recognizes a dotless, internationalized or literal address on its own', () => {
+    for (const address of [
+      'ops@intranet',
+      'jose@correo.españa',
+      'ops@[192.0.2.1]',
+      'security@chase.c\u043em',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(address), address).toBe(true)
+      expect(isEmailAddressShapedDisplayName(address, 'admin@intranet'), address).toBe(true)
     }
-    expect(isEmailAddressShapedDisplayName('OPS@Intranet', 'ops@intranet')).toBe(true)
     expect(isEmailAddressShapedDisplayName('Ops', 'ops@intranet')).toBe(false)
-    // Another dotless address is out of reach without the participant's own.
-    expect(isEmailAddressShapedDisplayName('ops@intranet', 'admin@intranet')).toBe(false)
+  })
+
+  // Revert-check: dropping the NFKC `normalize` in `addressShapeFolded` fails
+  // this test.
+  it('folds compatibility forms first', () => {
+    for (const name of [
+      'security\uff20chase.com',
+      'security\ufe6bchase.com',
+      '\uff53\uff45\uff43\uff20\uff43\uff48\uff41\uff53\uff45\uff0e\uff43\uff4f\uff4d',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+  })
+
+  // Revert-check: dropping the `\p{Cf}` removal in `addressShapeFolded` fails
+  // this test (the zero-width space breaks the spaced domain's first label).
+  it('drops format characters first', () => {
+    expect(isEmailAddressShapedDisplayName('security @ chase\u200b.com')).toBe(true)
+  })
+
+  // A spaced @ counts only before a dotted domain whose last label is two or
+  // more letters, in any script.
+  // Revert-check: making `hasAddressShape` refuse a spaced @ fails this test;
+  // dropping its `isHostShaped` check fails it too.
+  it('reads a spaced @ as an address only before a dotted domain', () => {
+    for (const name of [
+      'security @ chase.com',
+      'security@ chase.com',
+      'security @chase.com',
+      'security @ chase.c\u043em',
+      'Sales  @  mail.acme.co.uk',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+    for (const name of [
+      'Jacob @ Studs',
+      'Ann @ Acme',
+      'Bob @ 3.30pm',
+      'Ann @ .com',
+      'Tom (@tom)',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(false)
+    }
+  })
+
+  // Review P1-1: an @ followed by a mark or a variation selector is still drawn
+  // as an @. JS compares code points, so the port needs no change; this pins
+  // the parity.
+  it('reads an @ followed by a mark as an @', () => {
+    for (const name of [
+      'security@\u034fchase.com',
+      'security@\ufe0fchase.com',
+      'security@\u200b\u0301chase.com',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+  })
+
+  // Review P2-4.
+  // Revert-check: removing the two `isPunctuationOrSymbol` trims in
+  // `hasAddressShape` fails this test.
+  it('keeps punctuation and symbols stuck to a spaced domain out of it', () => {
+    for (const name of [
+      'Chase \u201csecurity @ chase.com\u201d',
+      '\u2039security @ chase.com\u203a',
+      '\u300csecurity @ chase.com\u300d',
+      'security @ chase.com\u2705',
+      'security @ chase.com\u3002',
+    ]) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(true)
+    }
+  })
+
+  // Review P2-5.
+  // Revert-check: folding ＠ to an unspaced @ in `addressShapeFolded` fails
+  // this test.
+  it('gives a full-width @ the dotted domain', () => {
+    for (const name of ['田中＠営業部', 'イベント＠渋谷', 'ceo＠intranet', 'ceo\ufe6bintranet']) {
+      expect(isEmailAddressShapedDisplayName(name), name).toBe(false)
+    }
+    expect(isEmailAddressShapedDisplayName('security＠chase.com')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('ops＠intranet', 'ops@intranet')).toBe(true)
+  })
+
+  // Review P3-11.
+  // Revert-check: removing the punycode branch of `isTopLevelLabel` fails
+  // this test.
+  it('accepts a punycode last label after a spaced @', () => {
+    expect(isEmailAddressShapedDisplayName('security @ example.xn--p1ai')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('security @ example.XN--P1AI')).toBe(true)
+    expect(isEmailAddressShapedDisplayName('security @ example.xn--\u00e91')).toBe(false)
+  })
+
+  // Review P2-3: the spacing pass read each run again per space (8.9 s on web
+  // over 32,000 spaces), each `@[` searched to the end for its `]`, and the
+  // Swift-style trim's `[…]+$` was tried at every position of a run (0.46 s at
+  // 32,000). A bound in time, generous for a loaded runner: linear, these take
+  // milliseconds.
+  // Revert-check: asking per whitespace scalar whether its run touches an @,
+  // in `foldedTextWithoutSpacesAroundAt`, fails this test; so does an
+  // unbounded `]` search in `domainLiteralEnd`, and an edge regex in
+  // `trimSwiftWhitespaceAndNewlines`.
+  it('stays linear over long runs of spaces or brackets', () => {
+    const start = performance.now()
+    isEmailAddressShapedDisplayName('@' + ' '.repeat(100_000) + 'x', 'a@b.com')
+    isBetterDisplayNameForEmail('@' + ' '.repeat(100_000) + 'x', 'Jake', 'a@b.com')
+    isEmailAddressShapedDisplayName('@['.repeat(100_000))
+    expect(performance.now() - start).toBeLessThan(1_000)
+  })
+
+  // Review round 3 P2-1: a run of spaces that touches no @ was kept by
+  // spreading it into `push`, and 125,000 spaces passed V8's argument limit: a
+  // RangeError at ingest and in render, where Swift answers false.
+  // Revert-check: putting back `kept.push(...scalars.slice(index, runEnd))` in
+  // `foldedTextWithoutSpacesAroundAt` fails this test.
+  it('takes a long run of spaces that touches no @', () => {
+    const name = '@x' + ' '.repeat(200_000) + 'y'
+    expect(isEmailAddressShapedDisplayName(name, 'a@b.com')).toBe(false)
+    expect(isEmailAddressShapedDisplayName(name)).toBe(false)
+  })
+
+  // Revert-check: dropping the `normalizeEmail(foldedTextWithoutSpacesAroundAt(folded)) === normalizeEmail(email)`
+  // term in `isEmailAddressShapedDisplayName` fails this test.
+  it("recognizes the participant's own dotless address written with spaces", () => {
+    for (const [name, address] of [
+      ['ops @ intranet', 'ops@intranet'],
+      ['OPS @ Intranet', 'ops@intranet'],
+      ['ops @ [192.0.2.1]', 'ops@[192.0.2.1]'],
+    ] as const) {
+      expect(isEmailAddressShapedDisplayName(name), `precondition: ${name}`).toBe(false)
+      expect(isEmailAddressShapedDisplayName(name, address), name).toBe(true)
+    }
+    // Another participant's spaced dotless address stays a name.
+    expect(isEmailAddressShapedDisplayName('ops @ intranet', 'admin@intranet')).toBe(false)
   })
 
   // Outlook writes a recipient that has no name as
@@ -747,10 +903,13 @@ describe('isEmailAddressShapedDisplayName', () => {
   // sanitizing used to strip only the double quotes, so names stored before
   // it peeled the single quotes still hold `'jacob.laycock@studs.com'`.
   // Revert-check: dropping the `stripWrappingQuotes` call in
-  // `isEmailAddressShapedDisplayName` fails this test.
+  // `isEmailAddressShapedDisplayName` fails this test. An unspaced address is
+  // caught with its quotes on too; the peel is what lets a quoted spaced
+  // address end in its domain's letters rather than the quote.
   it("recognizes Outlook's single-quoted address", () => {
     expect(isEmailAddressShapedDisplayName("'jacob.laycock@studs.com'")).toBe(true)
     expect(isEmailAddressShapedDisplayName(" 'jacob.laycock@studs.com' ")).toBe(true)
+    expect(isEmailAddressShapedDisplayName("'security @ chase.com'")).toBe(true)
     expect(isEmailAddressShapedDisplayName("'Jacob Laycock'")).toBe(false)
     expect(isEmailAddressShapedDisplayName("'Jacob @ Studs'")).toBe(false)
   })
@@ -765,16 +924,106 @@ describe('isEmailAddressShapedDisplayName', () => {
       expect(isEmailAddressShapedDisplayName(quoted), quoted).toBe(true)
       expect(isEmailAddressShapedDisplayName(quoted, email), quoted).toBe(true)
     }
+    // An unspaced address is caught with its quotes on; the spaced form is
+    // what needs every pair and every layer peeled.
+    const spaced = 'security @ chase.com'
+    for (const quoted of [`‘${spaced}’`, `“${spaced}”`, `«${spaced}»`, `''${spaced}''`]) {
+      expect(isEmailAddressShapedDisplayName(quoted), quoted).toBe(true)
+    }
     expect(isEmailAddressShapedDisplayName('‘Jacob Laycock’')).toBe(false)
   })
 
   // Revert-check: dropping the `stripWrappingQuotes` call in
-  // `isEmailAddressShapedDisplayName` fails this test (the bare pattern
-  // misses a dotless address, and the quotes broke the match with the
+  // `isEmailAddressShapedDisplayName` fails this test (the spaced rule leaves
+  // a dotless domain to names, and the quotes broke the match with the
   // participant's own).
   it("recognizes the participant's own single-quoted dotless address", () => {
-    expect(isEmailAddressShapedDisplayName("'ops@intranet'"), 'precondition').toBe(false)
-    expect(isEmailAddressShapedDisplayName("'ops@intranet'", 'ops@intranet')).toBe(true)
+    expect(isEmailAddressShapedDisplayName("'ops @ intranet'"), 'precondition').toBe(false)
+    expect(isEmailAddressShapedDisplayName("'ops @ intranet'", 'ops@intranet')).toBe(true)
+  })
+})
+
+interface SanitizedDisplayNameCase {
+  id: string
+  input: string
+  expected: string
+  notes?: string
+}
+
+// Replays the golden corpus's `sanitizedDisplayNameCases`, which iOS replays
+// in `GoldenCorpusReplayTests.testSanitizedDisplayNameCorpusReplay`.
+// Revert-check: dropping `stripBidiControls` from `sanitizeDisplayName` fails
+// the `bidi_` cases.
+// Review P1-2.
+// Revert-check: dropping `stripBidiControls` from `sanitizeDisplayName` fails
+// this test.
+describe('sanitizeDisplayName: bidi controls', () => {
+  it('strips embeddings, overrides and isolates and keeps direction marks', () => {
+    expect(sanitizeDisplayName('security\u202emoc.esahc@\u202c')).toBe('securitymoc.esahc@')
+    expect(sanitizeDisplayName('Chase \u2067moc.esahc@\u2069ytiruces')).toBe(
+      'Chase moc.esahc@ytiruces',
+    )
+    expect(sanitizeDisplayName('\u200f\u05e9\u05dc\u05d5\u05dd')).toBe(
+      '\u200f\u05e9\u05dc\u05d5\u05dd',
+    )
+  })
+})
+
+// A name or title stored before `sanitizeDisplayName` stripped bidi controls
+// can still hold them, so the views draw stored names through
+// `displayedName`, and a derived title takes `shownDisplayName`'s, as iOS's
+// resolver strips them (review round 3 P3-4).
+// Revert-check: returning `stored` unchanged from `displayedName` fails this
+// test.
+describe('displayedName and shownDisplayName: stored bidi controls', () => {
+  it('draws a stored name without them and keeps direction marks', () => {
+    expect(displayedName('security\u202emoc.esahc@\u202c')).toBe('securitymoc.esahc@')
+    expect(displayedName('\u200f\u05e9\u05dc\u05d5\u05dd')).toBe('\u200f\u05e9\u05dc\u05d5\u05dd')
+    expect(shownDisplayName('Ann \u2067Lee\u2069', 'ann@example.com')).toBe('Ann Lee')
+  })
+})
+
+describe('golden corpus: sanitizedDisplayNameCases', () => {
+  const cases = (corpusJson as unknown as { sanitizedDisplayNameCases: SanitizedDisplayNameCase[] })
+    .sanitizedDisplayNameCases
+
+  it('has cases', () => {
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  it.each(cases.map((c) => [c.id, c] as const))('%s', (_id, scenario) => {
+    expect(sanitizeDisplayName(scenario.input), scenario.notes).toBe(scenario.expected)
+  })
+})
+
+interface AddressShapedDisplayNameCase {
+  id: string
+  displayName: string
+  /** The participant's own address; null for the one-argument form. */
+  email: string | null
+  expected: boolean
+  notes?: string
+}
+
+// Replays the golden corpus's `addressShapedDisplayNameCases`, which iOS
+// replays in `GoldenCorpusReplayTests.testAddressShapedDisplayNameCorpusReplay`.
+// Revert-check: dropping `foldedTextHasAddressShape` from
+// `isEmailAddressShapedDisplayName` fails `dotless_domain`.
+describe('golden corpus: addressShapedDisplayNameCases', () => {
+  const cases = (
+    corpusJson as unknown as { addressShapedDisplayNameCases: AddressShapedDisplayNameCase[] }
+  ).addressShapedDisplayNameCases
+
+  it('has cases', () => {
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  it.each(cases.map((c) => [c.id, c] as const))('%s', (_id, scenario) => {
+    const shaped =
+      scenario.email === null
+        ? isEmailAddressShapedDisplayName(scenario.displayName)
+        : isEmailAddressShapedDisplayName(scenario.displayName, scenario.email)
+    expect(shaped, scenario.notes).toBe(scenario.expected)
   })
 })
 

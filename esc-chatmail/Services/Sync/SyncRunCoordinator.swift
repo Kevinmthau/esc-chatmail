@@ -267,6 +267,17 @@ actor SyncRunCoordinator {
         activeRun?.run.id == run.id || accountWorkLeases.contains(run.id)
     }
 
+    /// Whether work captured under `request` may still write: no account transition has
+    /// started since it was made (`beginQuiescence`), and none has finished. A held lease
+    /// stays active (`isActiveRun`) while `beginQuiescence` waits for it to be released, so
+    /// a lease holder that asks this too, before each write, stops at once instead of
+    /// finishing its batch while a sign-out waits (architecture review 2026-11,
+    /// concurrency-model#2). A snapshot that never waits, so a lease holder may ask it: it
+    /// is not the exclusive boundary.
+    func isAccountWorkRequestCurrent(_ request: AccountWorkRequest) -> Bool {
+        !isQuiescing && request.generation == accountGeneration
+    }
+
     /// Prevents new account-scoped work, cancels a cancellable active run, and
     /// waits for the current owner to release the boundary. Callers must pair
     /// this with `endQuiescence()` after destructive account cleanup.

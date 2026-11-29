@@ -91,6 +91,10 @@ struct ChatPreviewRepair {
     /// Test seam: runs on the context's queue after each row a batch derives,
     /// so a test can land a cancellation between two rows of one batch.
     var didDeriveRow: (@Sendable (_ messageID: String) -> Void)?
+    /// Test seam: runs on the apply step's context queue after each row it
+    /// writes or leaves, so a test can land an account transition between a
+    /// batch's apply and its save.
+    var didApplyRow: (@Sendable (_ messageID: String) -> Void)?
 #endif
 
     /// The calling task's cancellation, in a form a `context.perform` block
@@ -436,6 +440,9 @@ struct ChatPreviewRepair {
                     for row in rows {
                         guard let message = messages[row.messageID] else { continue }
                         Self.write(row, to: message, recordingChangeIn: &batch)
+#if DEBUG
+                        didApplyRow?(row.messageID)
+#endif
                     }
                     if finished {
                         batch.retriedConversationIDs.append(entry.id)
@@ -541,6 +548,9 @@ struct ChatPreviewRepair {
                     continue
                 }
                 Self.write(row, to: message, recordingChangeIn: &batch)
+#if DEBUG
+                didApplyRow?(row.messageID)
+#endif
             }
             return batch
         }
