@@ -505,11 +505,11 @@ final class ContentEvictionPassTests: XCTestCase {
 
     /// A run whose time is spent leaves the rest for the next run, which finishes it.
     ///
-    /// Revert-check: the `passDurationBudget` check at the end of each pass's loop in
-    /// `ContentEvictionPass` (the first run removes both and is done).
+    /// Revert-check: the `passDurationBudget` check at the end of either pass's loop in
+    /// `ContentEvictionPass` (the first run removes both of that kind).
     func testRun_budgetSpent_isMoreToDo_andTheNextRunFinishes() async throws {
-        let first = try makeMessage(daysOld: 300, attachment: false)
-        let second = try makeMessage(daysOld: 200, attachment: false)
+        let first = try makeMessage(daysOld: 300)
+        let second = try makeMessage(daysOld: 200)
         let pass = makePass(passDurationBudget: .zero, chunkSize: 1)
 
         let firstRun = await pass.runReporting(in: context)
@@ -517,10 +517,12 @@ final class ContentEvictionPassTests: XCTestCase {
         let thirdRun = await pass.runReporting(in: context)
 
         XCTAssertEqual(firstRun.result, .moreToDo)
-        XCTAssertEqual(firstRun.report.evictedBodies, 1)
+        XCTAssertEqual(firstRun.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
         XCTAssertFalse(exists(first.bodyURL))
-        XCTAssertEqual(secondRun.report.evictedBodies, 1)
+        XCTAssertFalse(exists(first.originalURL))
+        XCTAssertEqual(secondRun.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
         XCTAssertFalse(exists(second.bodyURL))
+        XCTAssertFalse(exists(second.originalURL))
         XCTAssertEqual(thirdRun.result, .done)
     }
 
