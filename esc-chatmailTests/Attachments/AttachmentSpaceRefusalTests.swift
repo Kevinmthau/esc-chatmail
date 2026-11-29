@@ -93,6 +93,30 @@ final class AttachmentSpaceRefusalTests: XCTestCase {
         XCTAssertTrue(downloader.isRefusedForSpace(messageId: fixture.messageID, attachmentId: fixture.attachmentID))
     }
 
+    // MARK: - An account transition
+
+    // A refusal belongs to the account it was made for, so an account transition's drain
+    // (`AuthSession`'s `cleanupDownloads`, which awaits `cancelAndAwaitAllDownloads` and so
+    // `cleanupAll`) clears it with the rest of the downloader's tracking. Left set, the next
+    // account's attachment under the same message and attachment IDs would show "Not enough
+    // storage" without having been asked.
+    // Revert-check: dropping `spaceRefusedKeys.removeAll()` from `AttachmentDownloader.cleanupAll`
+    // fails this test.
+    @MainActor
+    func testAccountTransition_clearsTheRefusals() async throws {
+        let fixture = try makeRow(state: .queued, byteSize: 100 * 1024 * 1024)
+        let downloader = makeDownloader(apiClient: MockGmailAPIClient(), space: SpaceBox(0))
+        await downloader.downloadAttachmentIfNeeded(for: fixture.attachment)
+        XCTAssertTrue(
+            downloader.isRefusedForSpace(messageId: fixture.messageID, attachmentId: fixture.attachmentID),
+            "Precondition: the download was refused for space"
+        )
+
+        await downloader.cancelAndAwaitAllDownloads()
+
+        XCTAssertFalse(downloader.isRefusedForSpace(messageId: fixture.messageID, attachmentId: fixture.attachmentID))
+    }
+
     // MARK: - Scenario C: what the views show
 
     // Revert-check: the `local_inline_` exclusion in `AttachmentDownloadIndicatorPolicy.indicator`.

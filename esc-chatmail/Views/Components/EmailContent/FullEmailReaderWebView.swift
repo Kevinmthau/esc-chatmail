@@ -309,6 +309,13 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         func loadContentIfReady(in webView: WKWebView) {
             guard !isInvalidated else { return }
+            if isLoading {
+                // The content changed while a load runs (a source the reader read again, an
+                // attachment that arrived): replay the latest after that navigation, unless it
+                // came back to the content already loading, as `BaseEmailWebView` does. Without
+                // it a load that failed left the old content in place until some later update.
+                shouldReloadAfterCurrentLoad = needsReload
+            }
             let windowPresent = webView.window != nil
             let width = webView.bounds.width
             let height = webView.bounds.height
@@ -724,6 +731,14 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         private func completePaintGate(in webView: WKWebView) {
             guard !hasConfirmedPaintForCurrentLoad else {
+                return
+            }
+            guard !needsReload else {
+                // What painted is the content as it was when this load began, and the reader has
+                // moved on since: the placeholder stays, and the current content loads now. Taken
+                // away here, the old content showed until the new load replaced it.
+                shouldReloadAfterCurrentLoad = false
+                loadContentIfReady(in: webView)
                 return
             }
 

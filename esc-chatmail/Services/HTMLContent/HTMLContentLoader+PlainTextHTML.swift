@@ -11,64 +11,11 @@ extension HTMLContentLoader {
     private static let linkDetector: NSDataDetector? = {
         try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     }()
-    private static let previewPaddingRegex: NSRegularExpression? = {
-        // Some providers insert long runs of zero-width/nbsp padding to control inbox preview text.
-        // Collapse these runs so fallback plain-text rendering does not appear as a blank page.
-        try? NSRegularExpression(
-            pattern: "[\\u200B\\u200C\\u200D\\uFEFF\\u00A0\\s]{40,}",
-            options: []
-        )
-    }()
 
-    private func normalizedPlainTextFallback(from text: String) -> String {
-        var normalized = RawEmailSourceSanitizer.extractDisplayText(from: text)
-        normalized = HTMLEntityDecoder.decode(normalized)
-
-        if looksQuotedPrintable(normalized) {
-            normalized = QuotedPrintableDecoder.decode(normalized)
-            normalized = HTMLEntityDecoder.decode(normalized)
-        }
-
-        normalized = normalized
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .replacingOccurrences(of: "\u{200B}", with: "")
-            .replacingOccurrences(of: "\u{200C}", with: "")
-            .replacingOccurrences(of: "\u{200D}", with: "")
-            .replacingOccurrences(of: "\u{FEFF}", with: "")
-
-        if let regex = Self.previewPaddingRegex {
-            let range = NSRange(location: 0, length: normalized.utf16.count)
-            normalized = regex.stringByReplacingMatches(in: normalized, options: [], range: range, withTemplate: " ")
-        }
-
-        normalized = normalized
-            .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\n[ \\t]+", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "[ \\t]+\\n", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
-
-        return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func hasMeaningfulPlainText(_ text: String) -> Bool {
-        guard !text.isEmpty else { return false }
-        let nonWhitespace = RegexSanitizer.replace(in: text, regex: RegexSanitizer.whitespaceRunRegex, with: "")
-        return !nonWhitespace.isEmpty
-    }
-
+    /// A stored plain-text body made ready to show (`PlainTextBodyNormalizer`, which the
+    /// reader's canonical content uses too), or nil where nothing but whitespace is left.
     func normalizedMeaningfulPlainText(from text: String?) -> String? {
-        guard let text, !text.isEmpty else { return nil }
-        let normalized = normalizedPlainTextFallback(from: text)
-        return hasMeaningfulPlainText(normalized) ? normalized : nil
-    }
-
-    private func looksQuotedPrintable(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return lower.contains("=\r\n") ||
-            lower.contains("=\n") ||
-            lower.contains("=3d") ||
-            lower.contains("=3c") ||
-            lower.contains("=3e")
+        PlainTextBodyNormalizer.normalizedMeaningfulPlainText(from: text)
     }
 
     func prepareHTMLForDisplay(_ html: String, cleanupMode: HTMLContentCleanupMode) -> String {
