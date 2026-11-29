@@ -75,6 +75,44 @@ final class ParticipantsListViewSourceTests: XCTestCase {
         XCTAssertGreaterThan(result, progress)
     }
 
+    /// A group's sheet draws its participants as they are resolved too, by the same rule, and
+    /// a cancelled load draws no batch (architecture review 2026-11,
+    /// gap-message-shape-extremes#2).
+    ///
+    /// Revert-check: deleting the `onProgress:` argument from the
+    /// `resolveParticipants(inConversation:…)` call in
+    /// `ParticipantsListView.updateFromParticipantRows`, or its `guard !Task.isCancelled`.
+    func testParticipantsSheet_participantsResolvedSoFar_areDrawnAsThePolicySays() throws {
+        let load = try functionLines("private func updateFromParticipantRows() async {")
+        let progress = try XCTUnwrap(
+            load.firstIndex(of: "onProgress: { participantsSoFar in"),
+            "The group sheet no longer takes the participants resolved so far"
+        )
+
+        XCTAssertEqual(Array(load[(progress + 1)...].prefix(8)), [
+            "guard !Task.isCancelled else { return }",
+            "cachedOtherParticipants = ParticipantsListPolicy.sendersToDraw(",
+            "resolvedSoFar: participantItems(participantsSoFar),",
+            "shown: cachedOtherParticipants,",
+            "id: { $0.id },",
+            "normalizedAddress: { EmailNormalizer.normalize($0.email) }",
+            ")",
+            "}"
+        ])
+    }
+
+    /// The lines of the function the `signature` line opens, trimmed, without its comment lines
+    /// and its empty ones.
+    private func functionLines(_ signature: String) throws -> [String] {
+        let code = try repositorySource("esc-chatmail/Views/Chat/ParticipantsListView.swift")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("//") }
+        let function = try XCTUnwrap(code.firstIndex(of: signature), "ParticipantsListView no longer has \(signature)")
+        let nextFunction = try XCTUnwrap(code[(function + 1)...].firstIndex { $0.contains("func ") })
+        return Array(code[(function + 1)..<nextFunction])
+    }
+
     /// The lines of `updateFromMessageSenders`, trimmed, without its comment lines and its
     /// empty ones.
     private func sendersLoad() throws -> [String] {

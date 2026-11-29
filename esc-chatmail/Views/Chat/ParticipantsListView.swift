@@ -128,6 +128,27 @@ struct ParticipantsListView: View {
             storedPersonsByNormalizedEmail[normalizedEmail] = (person.email, person.displayName)
         }
 
+        // A row for each resolved participant a stored Person names.
+        let storedPersons = storedPersonsByNormalizedEmail
+        let participantItems = { (resolved: [ParticipantLoader.ResolvedParticipant]) -> [ParticipantListItem] in
+            resolved.compactMap { participant in
+                guard let person = storedPersons[EmailNormalizer.normalize(participant.email)] else {
+                    return nil
+                }
+
+                return ParticipantListItem(
+                    displayName: participant.displayName,
+                    email: person.email,
+                    isExistingContact: participant.contactIdentifier != nil,
+                    contactIdentifier: participant.contactIdentifier,
+                    newContactPrefill: NewContactPrefillPolicy.prefill(
+                        for: participant,
+                        storedDisplayName: person.displayName
+                    )
+                )
+            }
+        }
+
         // Resolve from the snapshot the chat header uses (its alias-aware participant list plus
         // the conversation's header and stored names), so a sender the header names is not
         // "Unknown Contact" here and the user's own send-as aliases are not listed.
@@ -136,7 +157,20 @@ struct ParticipantsListView: View {
             resolvedParticipants = await participantLoader.resolveParticipants(
                 inConversation: conversation.objectID,
                 context: context,
-                currentUserEmail: currentUserEmail
+                currentUserEmail: currentUserEmail,
+                onProgress: { participantsSoFar in
+                    // A group with hundreds of participants is resolved a batch at a time, as
+                    // a list's senders are, in the same ascending order of address, and drawn
+                    // by the same rule. A load that was cancelled draws nothing: the rows on
+                    // screen are the next load's.
+                    guard !Task.isCancelled else { return }
+                    cachedOtherParticipants = ParticipantsListPolicy.sendersToDraw(
+                        resolvedSoFar: participantItems(participantsSoFar),
+                        shown: cachedOtherParticipants,
+                        id: { $0.id },
+                        normalizedAddress: { EmailNormalizer.normalize($0.email) }
+                    )
+                }
             )
         } else {
             resolvedParticipants = await participantLoader.resolveParticipants(
@@ -148,22 +182,7 @@ struct ParticipantsListView: View {
         }
         guard !Task.isCancelled else { return }
 
-        cachedOtherParticipants = resolvedParticipants.compactMap { participant in
-            guard let person = storedPersonsByNormalizedEmail[EmailNormalizer.normalize(participant.email)] else {
-                return nil
-            }
-
-            return ParticipantListItem(
-                displayName: participant.displayName,
-                email: person.email,
-                isExistingContact: participant.contactIdentifier != nil,
-                contactIdentifier: participant.contactIdentifier,
-                newContactPrefill: NewContactPrefillPolicy.prefill(
-                    for: participant,
-                    storedDisplayName: person.displayName
-                )
-            )
-        }
+        cachedOtherParticipants = participantItems(resolvedParticipants)
     }
 
     /// A mailing list's rows: the senders of its received messages. They are read from the

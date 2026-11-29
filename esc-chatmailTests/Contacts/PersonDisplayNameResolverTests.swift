@@ -404,4 +404,49 @@ final class PersonDisplayNameResolverTests: XCTestCase {
 
         XCTAssertEqual(result, "Ally & Daisy")
     }
+
+    // MARK: - Address-derived forms (gap-message-shape-extremes#2)
+
+    /// Asked of a whole participant set through its forms, a name is address-derived exactly
+    /// where asking each address apart says so: the row's fallback title and the hint checks
+    /// normalize the name once now, and must answer as the per-address loops did. The corpus
+    /// has a name that only an address's local part makes (`ßtraße`) and one that only its
+    /// formatted name makes (`Sstraße`, from `formatAsDisplayName`'s capitalized `ß`).
+    ///
+    /// Revert-check: either `forms.insert` in
+    /// `EmailNormalizer.addressDerivedDisplayNameForms(of:)` (the local part's or the
+    /// formatted name's).
+    func testAddressDerivedForms_answerAsAskingEachAddressApart() {
+        let emailSets: [[String]] = [
+            [],
+            ["jacob.laycock@example.com"],
+            ["jacob.laycock@example.com", "daisy_wong@corp.example", "ops@intranet"],
+            ["  Mixed.Case+tag@Gmail.com ", "first-last@x.example", "noatsign"],
+            ["ßtraße@example.de", "\"quoted\"@example.com"]
+        ]
+        let candidates: [String?] = [
+            nil, "", "   ", "Jacob Laycock", "jacob.laycock", "JACOB_LAYCOCK", "Jacob",
+            "Daisy Wong", "daisy_wong", "ops", "Ops", "\"ops\"", "ops@intranet",
+            "Mixed Case+tag", "mixed.case+tag", "First Last", "first-last", "noatsign",
+            "ßtraße", "Sstraße", "Quoted", "quoted", "Someone Else", "Ally & Daisy"
+        ]
+
+        for emails in emailSets {
+            let forms = EmailNormalizer.addressDerivedDisplayNameForms(of: emails)
+            for candidate in candidates {
+                XCTAssertEqual(
+                    EmailNormalizer.isAddressDerivedDisplayName(candidate, amongForms: forms),
+                    emails.contains { EmailNormalizer.isAddressDerivedDisplayName(candidate, forEmail: $0) },
+                    "\(String(describing: candidate)) among \(emails)"
+                )
+            }
+        }
+        // The corpus reaches both forms on their own.
+        XCTAssertTrue(EmailNormalizer.isAddressDerivedDisplayName("ßtraße", forEmail: "ßtraße@example.de"))
+        XCTAssertTrue(EmailNormalizer.isAddressDerivedDisplayName("Sstraße", forEmail: "ßtraße@example.de"))
+        XCTAssertNotEqual(
+            EmailNormalizer.formatAsDisplayName(email: "ßtraße@example.de").lowercased(),
+            "ßtraße"
+        )
+    }
 }

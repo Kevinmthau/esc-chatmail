@@ -47,7 +47,11 @@ final class ParticipantRollupCache {
 
     private struct CachedParticipantRollup {
         let token: ParticipantRollupCacheToken
-        let sourceEmails: [String]
+        /// Every address the entry was built from, the ones a capped walk did not resolve
+        /// included (a change to any of them evicts it), in the tracker's form
+        /// (`ParticipantRollupDependencyTracker.normalizedUniqueEmails(from:)`), worked out
+        /// once at the store for the fingerprint each lookup takes.
+        let normalizedSourceEmails: [String]
         let dependencyFingerprint: ParticipantRollupDependencyFingerprint
         let baseInfo: ParticipantLoader.ParticipantInfo
         var photoInfo: ParticipantLoader.ParticipantInfo?
@@ -164,7 +168,7 @@ final class ParticipantRollupCache {
         // invalidation during the upgrade then evicts it at the next lookup.
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: cachedRollup.token,
-            sourceEmails: cachedRollup.sourceEmails,
+            normalizedSourceEmails: cachedRollup.normalizedSourceEmails,
             dependencyFingerprint: cachedRollup.dependencyFingerprint,
             baseInfo: cachedRollup.baseInfo,
             photoInfo: cacheablePhotoInfo(from: upgradedInfo),
@@ -219,7 +223,7 @@ final class ParticipantRollupCache {
 
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: token,
-            sourceEmails: sourceEmails,
+            normalizedSourceEmails: ParticipantRollupDependencyTracker.normalizedUniqueEmails(from: sourceEmails),
             dependencyFingerprint: dependencyFingerprint,
             baseInfo: baseInfo,
             photoInfo: cacheablePhotoInfo(from: fullInfo),
@@ -265,7 +269,9 @@ final class ParticipantRollupCache {
             return nil
         }
 
-        let currentFingerprint = rollupDependencyTracker.fingerprint(for: entry.sourceEmails)
+        let currentFingerprint = rollupDependencyTracker.fingerprint(
+            forNormalizedUniqueEmails: entry.normalizedSourceEmails
+        )
         guard currentFingerprint == entry.dependencyFingerprint else {
             participantRollupCache.removeValue(forKey: cacheKey)
             return nil

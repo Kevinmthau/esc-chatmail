@@ -2358,6 +2358,298 @@ final class ParticipantLoaderTests: XCTestCase {
         )
     }
 
+    // MARK: - A large group's rollup and sheet (gap-message-shape-extremes#2)
+
+    /// Every group within the walk limit gets the rollup the whole resolve gave it: the same
+    /// avatars, names, title and count. Each group has address-only members (every third) and,
+    /// from eight members on, two addresses on one contact card, which the whole resolve counts
+    /// once.
+    ///
+    /// Revert-check: the `emails.count > Self.rollupWalkLimit` test in
+    /// `ParticipantInfoResolver.buildParticipantInfo` made `emails.count > 0` (the early stop
+    /// then counts the card's second address again from eight members on).
+    func testRollup_groupsWithinTheWalkLimit_matchTheWholeResolve() async {
+        for size in 1...ParticipantInfoResolver.rollupWalkLimit {
+            let group = Self.characterizationGroup(size: size)
+
+            let info = await makeGroupResolver(contactMap: group.contacts).buildParticipantInfo(
+                emails: group.emails,
+                storedDisplayNamesByEmail: group.storedNames,
+                headerDisplayNamesByEmail: [:],
+                fallbackDisplayName: "Stored Title",
+                maxParticipants: 4,
+                includePhotos: true
+            )
+            let expected = await wholeResolveRollup(of: group)
+
+            XCTAssertEqual(info.emails, expected.emails, "size \(size)")
+            XCTAssertEqual(info.displayNames, expected.displayNames, "size \(size)")
+            XCTAssertEqual(info.avatarDisplayNames, expected.avatarDisplayNames, "size \(size)")
+            XCTAssertEqual(info.avatarPhotos.map { $0?.url }, expected.avatarPhotoURLs, "size \(size)")
+            XCTAssertEqual(info.formattedDisplayName, expected.formattedDisplayName, "size \(size)")
+            XCTAssertEqual(info.totalUniqueParticipants, expected.totalUniqueParticipants, "size \(size)")
+        }
+    }
+
+    /// A group of 200 named members asks Contacts about the first four only: they are four
+    /// people with four real names. Its avatars and names are theirs, and the rest are counted.
+    ///
+    /// Revert-check: the walk's stop condition (`until:` in
+    /// `ParticipantInfoResolver.buildParticipantInfo` answering false: 25 lookups).
+    func testRollup_largeNamedGroup_asksOnlyForFourPeopleWithNames_andCountsTheRest() async {
+        let emails = (1...200).map { String(format: "member%03d@example.com", $0) }
+        let storedNames = Dictionary(uniqueKeysWithValues: emails.enumerated().map { index, email in
+            (email, String(format: "Member %03d", index + 1))
+        })
+        let contacts = CountingContactsResolving()
+
+        let info = await makeGroupResolver(contactsResolver: contacts).buildParticipantInfo(
+            emails: emails,
+            storedDisplayNamesByEmail: storedNames,
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: true
+        )
+
+        XCTAssertEqual(contacts.lookupCount, 4)
+        XCTAssertEqual(info.emails, Array(emails.prefix(4)))
+        XCTAssertEqual(info.displayNames, ["Member 001", "Member 002", "Member 003", "Member 004"])
+        XCTAssertEqual(info.totalUniqueParticipants, 200)
+        XCTAssertTrue(info.formattedDisplayName.hasSuffix(" +196"), info.formattedDisplayName)
+    }
+
+    /// A group of 200 whose first members have no name is walked on for names, past its first
+    /// four avatars, until it has four.
+    ///
+    /// Revert-check: the `realNameCount >= maxParticipants` term of the walk's stop condition
+    /// (the walk then stops at the first four people, and the title has no name).
+    func testRollup_largeGroup_walksPastNamelessMembersForFourNames() async {
+        let emails = (1...200).map { String(format: "member%03d@example.com", $0) }
+        var storedNames: [String: String] = [:]
+        for index in 4..<8 {
+            storedNames[emails[index]] = String(format: "Member %03d", index + 1)
+        }
+        let contacts = CountingContactsResolving()
+
+        let info = await makeGroupResolver(contactsResolver: contacts).buildParticipantInfo(
+            emails: emails,
+            storedDisplayNamesByEmail: storedNames,
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: false
+        )
+
+        XCTAssertEqual(contacts.lookupCount, 8)
+        XCTAssertEqual(info.emails, Array(emails.prefix(4)))
+        XCTAssertEqual(info.displayNames, ["Member 005", "Member 006", "Member 007", "Member 008"])
+        XCTAssertEqual(info.totalUniqueParticipants, 200)
+    }
+
+    /// A group of 200 with no names at all stops at the walk limit.
+    ///
+    /// Revert-check: the `prefix(Self.rollupWalkLimit)` in
+    /// `ParticipantInfoResolver.buildParticipantInfo` (every member is asked: 200 lookups).
+    func testRollup_largeGroupWithoutNames_stopsAtTheWalkLimit() async {
+        let emails = (1...200).map { String(format: "member%03d@example.com", $0) }
+        let contacts = CountingContactsResolving()
+
+        let info = await makeGroupResolver(contactsResolver: contacts).buildParticipantInfo(
+            emails: emails,
+            storedDisplayNamesByEmail: [:],
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: false
+        )
+
+        XCTAssertEqual(contacts.lookupCount, ParticipantInfoResolver.rollupWalkLimit)
+        XCTAssertEqual(info.emails, Array(emails.prefix(4)))
+        XCTAssertEqual(info.displayNames, [])
+        XCTAssertEqual(info.totalUniqueParticipants, 200)
+    }
+
+    /// The rollup cache keeps an entry's addresses in the tracker's form, worked out once at
+    /// the store, and each lookup's fingerprint reads them as they are: so an invalidation of
+    /// the normalized address of a participant stored as `Alice.Smith+news@Gmail.com` still
+    /// evicts the entry.
+    ///
+    /// Revert-check: the `normalizedUniqueEmails(from: sourceEmails)` at the store in
+    /// `ParticipantRollupCache.cacheParticipantInfo` replaced by `sourceEmails` (the lookup's
+    /// fingerprint then keys the raw address, which matches neither the fingerprint the store
+    /// recorded nor any invalidation, and the precondition's lookup misses).
+    func testRollupCache_entryAddresses_areNormalizedOnceAtTheStore() async throws {
+        let conversation = ConversationBuilder()
+            .withDisplayName("Stored Title")
+            .withParticipantHash(calculateParticipantHash(from: ["alicesmith@gmail.com"]))
+            .build(in: context)
+        let alice = PersonBuilder()
+            .withEmail("Alice.Smith+news@Gmail.com")
+            .withDisplayName("Alice Smith")
+            .build(in: context)
+        addConversationParticipant(person: alice, to: conversation)
+        try saveViewContext()
+        let tracker = ParticipantRollupDependencyTracker()
+        let loader = makeRenameLoader(contactsResolver: MockContactsResolving(), tracker: tracker)
+        func lookup() -> ParticipantLoader.ParticipantInfo? {
+            loader.cachedParticipantInfo(
+                conversationObjectID: conversation.objectID,
+                participantHash: conversation.participantHash,
+                currentUserEmail: "me@example.com",
+                maxParticipants: 4,
+                fallbackDisplayName: "Stored Title",
+                includePhotos: false
+            )
+        }
+        _ = await loader.loadParticipants(
+            from: conversation.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: conversation.participantHash,
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+        XCTAssertEqual(lookup()?.displayNames, ["Alice Smith"], "Precondition: the load was cached")
+
+        tracker.invalidate(email: "alicesmith@gmail.com")
+
+        XCTAssertNil(lookup())
+    }
+
+    /// The tracker's fingerprint of addresses already in its form is its fingerprint of them as
+    /// given.
+    ///
+    /// Revert-check: `fingerprint(for:)` keying the addresses as given (without
+    /// `normalizedUniqueEmails(from:)`).
+    func testDependencyTracker_fingerprintOfNormalizedAddresses_isTheFingerprintOfThemAsGiven() {
+        let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+        let raw = ["Bob@Example.com", "alice.smith+news@gmail.com", "bob@example.com", " "]
+        tracker.invalidate(email: "bob@example.com")
+
+        let normalized = ParticipantRollupDependencyTracker.normalizedUniqueEmails(from: raw)
+
+        XCTAssertEqual(normalized, ["alicesmith@gmail.com", "bob@example.com"])
+        XCTAssertEqual(tracker.fingerprint(forNormalizedUniqueEmails: normalized), tracker.fingerprint(for: raw))
+    }
+
+    /// The group sheet's resolve hands over its participants a batch at a time, as a list's
+    /// senders' does, in display order, and answers everyone.
+    ///
+    /// Revert-check: the `inBatchesOf:` resolve in
+    /// `ParticipantLoader.resolveParticipants(inConversation:…)` replaced by the whole one (no
+    /// batch is handed over).
+    func testResolveParticipantsInConversation_handsOverBatchesInDisplayOrder() async throws {
+        let conversation = ConversationBuilder()
+            .withDisplayName("Five")
+            .withParticipantHash("hash-five-participants")
+            .build(in: context)
+        let emails = (1...5).map { "person\($0)@example.com" }
+        for (index, email) in emails.enumerated() {
+            let person = PersonBuilder().withEmail(email).withDisplayName("Person \(index + 1)").build(in: context)
+            addConversationParticipant(person: person, to: conversation)
+        }
+        try saveViewContext()
+        let loader = makeRenameLoader(
+            contactsResolver: MockContactsResolving(),
+            tracker: ParticipantRollupDependencyTracker()
+        )
+        var handedOver: [[String]] = []
+
+        let resolved = await loader.resolveParticipants(
+            inConversation: conversation.objectID,
+            context: context,
+            currentUserEmail: "me@example.com",
+            batchSize: 2,
+            onProgress: { soFar in handedOver.append(soFar.map(\.email)) }
+        )
+
+        XCTAssertEqual(handedOver, [Array(emails.prefix(2)), Array(emails.prefix(4))])
+        XCTAssertEqual(resolved.map(\.email), emails)
+    }
+
+    /// One of `characterizationGroup`'s groups: `size` addresses in display order, a stored
+    /// name for each but every third, and (from eight on) the 7th and 8th on one contact card.
+    private static func characterizationGroup(
+        size: Int
+    ) -> (emails: [String], storedNames: [String: String], contacts: [String: ContactMatch]) {
+        let emails = (1...size).map { String(format: "p%02d@example.com", $0) }
+        var storedNames: [String: String] = [:]
+        for (index, email) in emails.enumerated() where (index + 1) % 3 != 0 {
+            storedNames[email] = String(format: "Person %02d", index + 1)
+        }
+        var contacts: [String: ContactMatch] = [:]
+        if size >= 8 {
+            for email in [emails[6], emails[7]] {
+                contacts[email] = ContactMatch(
+                    displayName: "Dual Card",
+                    email: email,
+                    imageData: nil,
+                    contactIdentifier: "card-seven-eight"
+                )
+            }
+        }
+        return (emails, storedNames, contacts)
+    }
+
+    /// The rollup as `buildParticipantInfo` made it before the walk was capped: the whole
+    /// resolve, its first four for the avatars, its first four real names, its count.
+    private func wholeResolveRollup(
+        of group: (emails: [String], storedNames: [String: String], contacts: [String: ContactMatch])
+    ) async -> (
+        emails: [String],
+        displayNames: [String],
+        avatarDisplayNames: [String],
+        avatarPhotoURLs: [String?],
+        formattedDisplayName: String,
+        totalUniqueParticipants: Int
+    ) {
+        let resolved = await makeGroupResolver(contactMap: group.contacts).resolveParticipants(
+            for: group.emails,
+            storedDisplayNamesByEmail: group.storedNames,
+            headerDisplayNamesByEmail: [:]
+        )
+        let top = Array(resolved.prefix(4))
+        let realNames = Array(resolved.compactMap { $0.isRealDisplayName ? $0.displayName : nil }.prefix(4))
+        return (
+            emails: top.map(\.email),
+            displayNames: realNames,
+            avatarDisplayNames: top.map(\.displayName),
+            avatarPhotoURLs: top.map { Self.groupPhotoURL(for: $0.email) },
+            formattedDisplayName: PersonDisplayNameResolver.rowDisplayName(
+                realNames: realNames,
+                totalParticipantCount: resolved.count,
+                fallback: "Stored Title",
+                participantEmails: group.emails
+            ),
+            totalUniqueParticipants: resolved.count
+        )
+    }
+
+    private func makeGroupResolver(contactMap: [String: ContactMatch]) -> ParticipantInfoResolver {
+        makeGroupResolver(contactsResolver: CountingContactsResolving(contactMap: contactMap))
+    }
+
+    /// A resolver that asks no shared cache: names come from the stored map and Contacts only,
+    /// and each address has a photo URL of its own.
+    private func makeGroupResolver(contactsResolver: any ContactsResolving) -> ParticipantInfoResolver {
+        ParticipantInfoResolver(
+            personCache: .shared,
+            photoResolver: .shared,
+            contactsResolver: contactsResolver,
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { emails in
+                emails.map { ProfilePhoto(source: .cached, imageData: nil, url: Self.groupPhotoURL(for: $0)) }
+            }
+        )
+    }
+
+    private nonisolated static func groupPhotoURL(for email: String) -> String {
+        "https://example.com/\(email).png"
+    }
+
     // MARK: - Helpers
 
     private func addConversationParticipant(person: Person, to conversation: Conversation) {
@@ -2454,6 +2746,11 @@ private final class InvalidatingAtStoreTracker: ParticipantRollupDependencyTrack
     func fingerprint(for emails: [String]) -> ParticipantRollupDependencyFingerprint {
         landPendingInvalidation()
         return base.fingerprint(for: emails)
+    }
+
+    /// A lookup's read, after the store: it lands nothing.
+    func fingerprint(forNormalizedUniqueEmails emails: [String]) -> ParticipantRollupDependencyFingerprint {
+        base.fingerprint(forNormalizedUniqueEmails: emails)
     }
 
     func mark() -> ParticipantRollupDependencyMark {

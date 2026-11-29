@@ -314,10 +314,19 @@ final class ParticipantLoader {
     /// jacob.laycock@…), so a sender the header named showed as "Unknown Contact" there. The
     /// sheet's own email list also excluded only the primary address, so it listed the user's
     /// send-as aliases, which the header leaves out.
+    ///
+    /// The participants are resolved `batchSize` at a time, as a list's senders are
+    /// (`resolveSenders`), and `onProgress` is given those resolved so far after each batch
+    /// but the last: a group of hundreds of To and Cc addresses opened a sheet that stayed
+    /// empty until the last of them was asked of Contacts (architecture review 2026-11,
+    /// gap-message-shape-extremes#2). Once the calling task is cancelled the rest is not
+    /// resolved, and the result is short: the caller checks before it uses it.
     func resolveParticipants(
         inConversation conversationObjectID: NSManagedObjectID,
         context: NSManagedObjectContext,
-        currentUserEmail: String
+        currentUserEmail: String,
+        batchSize: Int = ParticipantLoader.senderResolutionBatchSize,
+        onProgress: (([ResolvedParticipant]) -> Void)? = nil
     ) async -> [ResolvedParticipant] {
         let currentUserAliases = await loadCurrentUserAliases(
             currentUserEmail: currentUserEmail,
@@ -334,7 +343,9 @@ final class ParticipantLoader {
         return await resolver.resolveParticipants(
             for: snapshot.emails,
             storedDisplayNamesByEmail: snapshot.storedDisplayNamesByEmail,
-            headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail
+            headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail,
+            inBatchesOf: batchSize,
+            onProgress: { onProgress?($0) }
         )
     }
 
@@ -397,9 +408,11 @@ final class ParticipantLoader {
         )
     }
 
-    /// How many of a mailing list's senders `resolveSenders` resolves before it hands over
-    /// what it has. Small enough that the first rows come after a few Contacts queries, and
-    /// more than the senders of nearly every list, so those are still resolved in one go.
+    /// How many of a mailing list's senders (`resolveSenders`), or of a group's participants
+    /// (`resolveParticipants(inConversation:…)`), are resolved before what there is is handed
+    /// over. Small enough that the first rows come after a few Contacts queries, and more than
+    /// the senders of nearly every list and the people of nearly every group, so those are
+    /// still resolved in one go.
     nonisolated static let senderResolutionBatchSize = 25
 
     /// Extracts non-me participant emails from a conversation, deduplicated
