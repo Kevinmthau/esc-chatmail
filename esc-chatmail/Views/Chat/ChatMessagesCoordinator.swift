@@ -2,6 +2,7 @@ import Foundation
 import CoreData
 import CoreGraphics
 import Combine
+import SwiftUI
 
 @MainActor
 final class ChatMessagesCoordinator: ObservableObject {
@@ -40,6 +41,47 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
             return false
         }
+    }
+
+    /// How the transcript came to be revealed: each way `initialRevealState`
+    /// becomes `.ready`, reported through `onInitialReveal` once it has
+    /// (architecture review 2026-11, chat-transcript-ui#3). The reveal rests on
+    /// how the lazy stack realizes rows and where `scrollTo` lands, which the
+    /// hidden pass infers from geometry; only `.confirmed` is the pass seeing
+    /// the newest row realized and the bottom anchor on screen. The pass's
+    /// other ends here are the bounded ways out of a pass that did not, and the
+    /// last two are reveals with no pass. A pass that ends without a reveal
+    /// reports nothing: one the chat's leaving the screen abandons
+    /// (`handleDisappear` puts the state back to `.waitingForRows`), so counted
+    /// as chat opens these reports leave out the opens a reader backed out of.
+    enum InitialRevealOutcome: Equatable {
+        /// The hidden pass saw the bottom anchor on screen, the newest row's
+        /// view in the hierarchy, through its stabilization.
+        /// `realizationNudges` is how many out-and-back nudges it took to get
+        /// the newest row realized (`ChatTranscriptRealizationPolicy`): 0 is the
+        /// lazy stack realizing the tail at the content end by itself, and more
+        /// is a runtime that left it unrealized and was rescued.
+        case confirmed(realizationNudges: Int)
+        /// The pass's wall-clock deadline passed at a geometry report
+        /// (`initialAnchorRevealTimeLimit`).
+        case timeLimitReached
+        /// The probes' retry budget ran out (`maximumInitialScrollAttempts`)
+        /// with the anchor off screen or parked past the content end, or with
+        /// the newest row never realized, which nudges and then plain probes
+        /// spend the budget on.
+        case attemptsExhausted
+        /// The deadline passed with no geometry report to reveal at, and the
+        /// pass's watchdog revealed it (`armInitialRevealWatchdog`).
+        case watchdog
+        /// The reader moved the transcript during the pass, which reveals it
+        /// at once (`handleUserScrollInteraction`).
+        case userScroll
+        /// The conversation had no messages, so there was nothing to anchor.
+        /// A first message restarts a hidden pass, which reports again.
+        case emptyConversation
+        /// A top-anchored presentation, which reveals its rows without a
+        /// pass (`InitialPresentationAnchor.top`).
+        case revealedAtTop
     }
 
     private enum InitialRevealPhase: Equatable {
@@ -99,11 +141,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         /// fallback otherwise assumes, so that fallback still arms
         /// bottom-follow after one.
         var didObserveParkedPastEnd = false
-        /// The pass has logged its first realization nudge; the rest of its
-        /// nudges are the same event.
-        var didLogRealizationNudge = false
         /// Nudges the pass has issued, against
-        /// `maximumRealizationNudgesPerInitialPass`.
+        /// `maximumRealizationNudgesPerInitialPass`; also decides how each
+        /// is logged (`ChatTranscriptRealizationPolicy.nudgeLog`).
         var realizationNudgesIssued = 0
 
         init(revealDeadline: TimeInterval) {
@@ -293,15 +333,21 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// anchor can scroll without waiting for layout of a row it just loaded.
     private let isMessagePublished: MessagePublicationCheck
     private let markConversationAsReadIfNeeded: () -> Void
-    private let markUnreadInboxMessagesAsReadIfNeeded: ([NSManagedObjectID]) -> Void
+    /// Marks the arrivals it is handed read where they are unread INBOX messages, and returns
+    /// those it marked: the ones `announceArrivals` is told of.
+    private let markUnreadInboxMessagesAsReadIfNeeded: ([NSManagedObjectID]) -> [NSManagedObjectID]
+    /// Announces, to VoiceOver, the arrivals the chat has just marked read
+    /// (`ChatAnnouncer.announceArrivals`; architecture review 2026-11,
+    /// gap-accessibility-architecture#2). Told the IDs in the turn they are marked.
+    private let announceArrivals: ([NSManagedObjectID]) -> Void
+    /// Speaks the chat's announcements (queued, so none cuts another off).
+    private let announcer: ChatAnnouncer
     private let initializeReplyingTo: (Message?) -> Void
     private let updateReplyingToIfNewSubject: (Message?) -> Void
     private let loadResolvedDisplayName: () -> Void
     private let prefetchSenderContacts: ([String]) -> Void
     private let cancelPrefetch: () -> Void
     private let loadSenderGroupingKeys: SenderGroupingLoader
-    private let invalidateContactsCache: AsyncAction
-    private let clearPersonCache: AsyncAction
     private let sleep: Sleep
     /// Sleeps for the reveal watchdog and the post-reveal audit, the two
     /// long timers. Kept apart from `sleep`, which paces the short re-probes:
@@ -310,6 +356,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     private let watchdogSleep: Sleep
     private let now: Now
     private let initialPresentationAnchor: InitialPresentationAnchor
+    /// Told how each reveal happened, right after `isReadyToShow` became
+    /// true for it (`InitialRevealOutcome`). Once per reveal: an empty
+    /// conversation's reveal and the pass a first message restarts are two.
+    /// The app passes nothing; the hosted reveal test reads it.
+    private let onInitialReveal: @MainActor (InitialRevealOutcome) -> Void
     private let taskManager = ViewModelTaskManager()
     /// The one writer of `isReadyToShow`: the transcript is revealed exactly
     /// while this is `.ready`. The hidden pass's own state lives inside
@@ -334,6 +385,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     private var trackedContentMinY: CGFloat?
     private var trackedContentHeight: CGFloat?
     private var trackedViewportHeight: CGFloat?
+    /// The text size of the latest geometry update. A report under another
+    /// size is the first under the new one, and the reading before it is the
+    /// one `ChatTranscriptTextSizeFollowPolicy` decides from. Nil before the
+    /// first report.
+    private var trackedTextSize: DynamicTypeSize?
     /// The reader's finger is on the transcript, as of the latest geometry
     /// update (the view re-reports geometry when its drag state changes).
     private var isTrackedUserScrollInteractionActive = false
@@ -414,9 +470,11 @@ final class ChatMessagesCoordinator: ObservableObject {
         viewModel: ChatViewModel,
         chatDependencies: ChatDependencies,
         initialPresentationAnchor: InitialPresentationAnchor,
+        announcer: ChatAnnouncer? = nil,
         sleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep,
         now: @escaping Now = { ProcessInfo.processInfo.systemUptime },
-        watchdogSleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep
+        watchdogSleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep,
+        onInitialReveal: @escaping @MainActor (InitialRevealOutcome) -> Void = { _ in }
     ) {
         self.loadLatestWindowIfNeeded = { knownTotalCount in
             await scrollState.loadLatestWindowIfNeeded(knownTotalCount: knownTotalCount)
@@ -433,6 +491,16 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.markUnreadInboxMessagesAsReadIfNeeded = { messageObjectIDs in
             viewModel.markUnreadInboxMessagesAsReadIfNeeded(messageObjectIDs: messageObjectIDs)
         }
+        // Nil for the app's own: VoiceOver's (a default argument cannot make one, since it is
+        // evaluated off the main actor).
+        let announcer = announcer ?? ChatAnnouncer()
+        // The announcement is built from the published rows' values in this turn, the turn
+        // the arrivals are marked, never from a store read or a later task.
+        self.announceArrivals = { messageObjectIDs in
+            let marked = Set(messageObjectIDs)
+            announcer.announceArrivals(scrollState.visibleMessages.filter { marked.contains($0.objectID) })
+        }
+        self.announcer = announcer
         self.initializeReplyingTo = { lastMessage in
             viewModel.initializeReplyingTo(lastMessage: lastMessage)
         }
@@ -451,12 +519,11 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.loadSenderGroupingKeys = { senderEmails in
             await chatDependencies.contacts.participantLoader.senderGroupingKeys(for: senderEmails)
         }
-        self.invalidateContactsCache = chatDependencies.contacts.invalidateContactsCache
-        self.clearPersonCache = chatDependencies.contacts.clearPersonCache
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
         self.initialPresentationAnchor = initialPresentationAnchor
+        self.onInitialReveal = onInitialReveal
     }
 
     init(
@@ -464,37 +531,47 @@ final class ChatMessagesCoordinator: ObservableObject {
         loadLatestWindowIfNeeded: @escaping LatestWindowLoader,
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void = { _ in },
+        // The IDs the mark marked, of those it was handed; nil for all of them. A test that
+        // needs the app's answer (only unread INBOX messages, never the echo of a reply) gives
+        // a subset here.
+        markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
+        announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
+        announcer: ChatAnnouncer? = nil,
         initializeReplyingTo: @escaping (Message?) -> Void,
         updateReplyingToIfNewSubject: @escaping (Message?) -> Void,
         loadResolvedDisplayName: @escaping () -> Void,
         prefetchSenderContacts: @escaping ([String]) -> Void,
         cancelPrefetch: @escaping () -> Void,
         loadSenderGroupingKeys: @escaping SenderGroupingLoader,
-        invalidateContactsCache: @escaping AsyncAction,
-        clearPersonCache: @escaping AsyncAction,
         sleep: @escaping Sleep,
         now: @escaping Now = { ProcessInfo.processInfo.systemUptime },
         ensureVisibleMessage: @escaping MessageVisibilityEnsurer = { _ in true },
         isMessagePublished: @escaping MessagePublicationCheck = { _ in false },
-        watchdogSleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep
+        watchdogSleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep,
+        onInitialReveal: @escaping @MainActor (InitialRevealOutcome) -> Void = { _ in }
     ) {
         self.loadLatestWindowIfNeeded = loadLatestWindowIfNeeded
         self.ensureVisibleMessage = ensureVisibleMessage
         self.isMessagePublished = isMessagePublished
         self.markConversationAsReadIfNeeded = markConversationAsReadIfNeeded
-        self.markUnreadInboxMessagesAsReadIfNeeded = markUnreadInboxMessagesAsReadIfNeeded
+        self.markUnreadInboxMessagesAsReadIfNeeded = { messageObjectIDs in
+            markUnreadInboxMessagesAsReadIfNeeded(messageObjectIDs)
+            return markedUnreadInboxMessageIDs?(messageObjectIDs) ?? messageObjectIDs
+        }
+        self.announceArrivals = announceArrivals
+        // Nil for one that speaks nothing.
+        self.announcer = announcer ?? ChatAnnouncer(post: { _ in })
         self.initializeReplyingTo = initializeReplyingTo
         self.updateReplyingToIfNewSubject = updateReplyingToIfNewSubject
         self.loadResolvedDisplayName = loadResolvedDisplayName
         self.prefetchSenderContacts = prefetchSenderContacts
         self.cancelPrefetch = cancelPrefetch
         self.loadSenderGroupingKeys = loadSenderGroupingKeys
-        self.invalidateContactsCache = invalidateContactsCache
-        self.clearPersonCache = clearPersonCache
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
         self.initialPresentationAnchor = initialPresentationAnchor
+        self.onInitialReveal = onInitialReveal
     }
 
     func handleAppear(
@@ -556,7 +633,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         isVisible = false
         postRevealBottomFollowState = .inactive
         compensatedShiftHold = nil
-        isUserScrollTakeoverActive = false
+        if isUserScrollTakeoverActive {
+            isUserScrollTakeoverActive = false
+        }
         isTrackedUserScrollInteractionActive = false
         isTrackedScrollPhaseUserDriven = false
         consecutivePastContentEndCorrections = 0
@@ -676,7 +755,29 @@ final class ChatMessagesCoordinator: ObservableObject {
 
         var seenMessageIDs = Set<NSManagedObjectID>()
         let verifiedMessageIDs = pendingMessageIDs.filter { seenMessageIDs.insert($0).inserted }
-        markUnreadInboxMessagesAsReadIfNeeded(verifiedMessageIDs)
+        // What the mark marked, in the turn it was marked, as one announcement for this
+        // layout: a VoiceOver user hears of the mail Gmail is about to be told they read
+        // (architecture review 2026-11, gap-accessibility-architecture#2). The mark answers only
+        // unread INBOX messages, so the user's own echo, an arrival already read and one not in
+        // the INBOX are not announced.
+        let markedMessageIDs = markUnreadInboxMessagesAsReadIfNeeded(verifiedMessageIDs)
+        if !markedMessageIDs.isEmpty {
+            announceArrivals(markedMessageIDs)
+        }
+    }
+
+    /// The user's own rows' send statuses changed between two passes of the transcript
+    /// (`ChatTranscriptAnnouncementPolicy.ownSendStatuses`): announces each reply that left
+    /// `.sending` for Not sent, Delivery unknown or Send failed, while someone can be looking
+    /// at this chat. Send outcomes themselves are the send path's; this only speaks what the
+    /// rows already show.
+    func handleOwnSendStatusesChange(
+        old: [ChatMessageDisplayIdentity: MessageSendStatusPresentation],
+        new: [ChatMessageDisplayIdentity: MessageSendStatusPresentation],
+        isChatActiveAndUncovered: Bool
+    ) {
+        guard isReadyToShow, isVisible, isChatActiveAndUncovered else { return }
+        announcer.announceSendOutcomes(old: old, new: new)
     }
 
     /// Advances the initial reveal only from actual bottom-anchor geometry.
@@ -706,11 +807,18 @@ final class ChatMessagesCoordinator: ObservableObject {
         contentMinY: CGFloat? = nil,
         contentHeight: CGFloat? = nil,
         viewportHeight: CGFloat? = nil,
+        // Deliberately no default: the first report under a new text size is
+        // known by its size alone (`ChatTranscriptTextSizeFollowPolicy`).
+        // (Tests use a defaulted overload in their own target.)
+        textSize: DynamicTypeSize,
         scrollAction: @escaping BottomAnchorAction
     ) {
         let previousContentMinY = trackedContentMinY
         let previousContentHeight = trackedContentHeight
         let previousViewportHeight = trackedViewportHeight
+        let wasBottomAnchorVisible = isTrackedBottomAnchorVisible
+        let isFirstReportUnderNewTextSize = trackedTextSize.map { $0 != textSize } ?? false
+        trackedTextSize = textSize
         // Before any branch below, the ones that return early included: a
         // report an armed follow or a compensated shift swallows is still a
         // report this pass received.
@@ -774,6 +882,15 @@ final class ChatMessagesCoordinator: ObservableObject {
         // stays bounded. Not slid in .checkingAfterScroll: the in-flight
         // validation task matches on the exact deadline to detect staleness.
         let didObserveGrowth = contentHeightIncreased || viewportHeightDecreased
+
+        // Before the follow below reads its state, so this very report, which
+        // usually carries the growth, is the first the new follow answers.
+        if isFirstReportUnderNewTextSize {
+            armBottomFollowForTextSizeChangeIfDue(
+                wasBottomAnchorVisible: wasBottomAnchorVisible,
+                isUserScrollInteractionActive: isUserScrollInteractionActive
+            )
+        }
 
         if isHoldingForCompensatedShift {
             if didObserveGrowth {
@@ -897,7 +1014,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         if isBottomAnchorVisible && !isTrackedContentParkedPastEnd {
             if phase == .validatingVisibility {
                 if isNewestRowRealized {
-                    completeInitialReveal(wasVisiblyConfirmed: true)
+                    completeInitialReveal(
+                        outcome: .confirmed(realizationNudges: pass.realizationNudgesIssued)
+                    )
                     return
                 }
                 // The anchor reads at the content end, yet the newest row's
@@ -1000,7 +1119,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         // the signal cannot be trusted to drive further scrolls.
         if now() >= pass.revealDeadline {
             completeInitialReveal(
-                wasVisiblyConfirmed: false,
+                outcome: .timeLimitReached,
                 armsBottomFollowAfterFallback: pass.hasObservedBottomAnchorGeometry,
                 fallbackReason: "time limit reached"
             )
@@ -1029,7 +1148,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 // bubble growth that comes next
                 // (`InitialPass.didObserveParkedPastEnd`).
                 completeInitialReveal(
-                    wasVisiblyConfirmed: false,
+                    outcome: .attemptsExhausted,
                     armsBottomFollowAfterFallback: pass.didObserveParkedPastEnd,
                     fallbackReason: "attempts exhausted"
                 )
@@ -1042,22 +1161,33 @@ final class ChatMessagesCoordinator: ObservableObject {
             : chargedAttempts
         pass.scrollAttempts = nextAttempt
         pass.phase = .checkingAfterScroll
+        var nudgeLog: ChatTranscriptRealizationPolicy.NudgeLog?
         if probeKind == .realizationNudge {
             pass.realizationNudgesIssued += 1
-        }
-        let logsFirstRealizationNudge =
-            probeKind == .realizationNudge && !pass.didLogRealizationNudge
-        if logsFirstRealizationNudge {
-            pass.didLogRealizationNudge = true
+            nudgeLog = ChatTranscriptRealizationPolicy.nudgeLog(
+                nudgesIssued: pass.realizationNudgesIssued
+            )
         }
         initialRevealState = .pending(pass)
-        if logsFirstRealizationNudge {
-            // Always logged, like the fallback reveals: the one field signal
-            // that the lazy stack left the tail unrealized on this open.
-            Log.warning(
+        switch nudgeLog {
+        case .diagnostic:
+            // The usual path where it was measured, so not a warning
+            // (`ChatTranscriptRealizationPolicy.nudgeLog`).
+            Log.diagnostic(
+                .chatView,
+                level: .info,
                 "ChatView initial anchor: newest row not realized at the content end; nudging the transcript; \(trackedGeometryDescription)",
                 category: .ui
             )
+        case .warning:
+            // Always logged, like the fallback reveals: the field signal that
+            // one nudge did not realize the tail on this open.
+            Log.warning(
+                "ChatView initial anchor: newest row still not realized after a nudge; nudging the transcript again; \(trackedGeometryDescription)",
+                category: .ui
+            )
+        case nil:
+            break
         }
         taskManager.run(TaskKey.initialGeometryCheck) { [weak self, sleep] in
             guard !Task.isCancelled else { return }
@@ -1313,7 +1443,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// takes control of the scroll view.
     func handleUserScrollInteraction() {
         userScrollInteractionRevision &+= 1
-        isUserScrollTakeoverActive = true
+        // Assigned only on a change: it is published, the chat session forwards every publish
+        // to the transcript's body, and this runs at the start of every drag.
+        if !isUserScrollTakeoverActive {
+            isUserScrollTakeoverActive = true
+        }
         taskManager.cancel(TaskKey.scrollTakeoverRelease)
         handleUserScrollPhaseBegan()
         let wasFollowingPostRevealBottom: Bool
@@ -1352,6 +1486,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             "ChatView initial anchor cancelled by user scroll",
             category: .ui
         )
+        onInitialReveal(.userScroll)
     }
 
     func handleMessageCountChange(
@@ -1895,6 +2030,41 @@ final class ChatMessagesCoordinator: ObservableObject {
         // growth while a real user scroll still cancels the behavior. Fresh
         // also means over a follow scroll still being validated: replacing
         // that case cancels the validation and drops its growth latch.
+        armFreshPostRevealBottomFollow()
+    }
+
+    /// A report that is the first under a new text size, from a reader at
+    /// rest at the bottom of a revealed transcript, arms a fresh follow
+    /// (`ChatTranscriptTextSizeFollowPolicy`), which answers the growth the
+    /// new size brings as it answers a bubble's late load. Its state is the
+    /// follow's own case, like every follow's.
+    private func armBottomFollowForTextSizeChangeIfDue(
+        wasBottomAnchorVisible: Bool,
+        isUserScrollInteractionActive: Bool
+    ) {
+        guard ChatTranscriptTextSizeFollowPolicy.armsFollow(
+            wasBottomAnchorVisible: wasBottomAnchorVisible,
+            isTranscriptRevealed: isReadyToShow,
+            isChatVisible: isVisible,
+            isUserScrollTakeoverActive: isUserScrollTakeoverActive,
+            isUserScrollInteractionActive: isUserScrollInteractionActive,
+            isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
+        ) else {
+            return
+        }
+        armFreshPostRevealBottomFollow()
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "ChatView text size changed at the bottom -> fresh bottom follow",
+            category: .ui
+        )
+    }
+
+    /// A new post-reveal follow with its own arm time and the full grace,
+    /// over whatever follow was live: an old arm time would cap every slide
+    /// at a lifetime that may already have run out.
+    private func armFreshPostRevealBottomFollow() {
         let armedAt = now()
         postRevealBottomFollowState = .following(
             BottomFollow(
@@ -1930,19 +2100,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 #endif
-
-    func handleContactStoreDidChange(senderGroupingMessages: [ChatMessageRowModel]) {
-        taskManager.run("contactRefresh") { [invalidateContactsCache, clearPersonCache] in
-            await invalidateContactsCache()
-            await clearPersonCache()
-
-            guard !Task.isCancelled else { return }
-
-            self.contactRefreshToken &+= 1
-            self.loadResolvedDisplayName()
-            self.refreshSenderGroupingKeys(using: senderGroupingMessages)
-        }
-    }
 
     func handlePersonDisplayInfoDidChange(senderGroupingMessages: [ChatMessageRowModel]) {
         contactRefreshToken &+= 1
@@ -2031,6 +2188,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 "ChatView initial anchor skipped for empty conversation reason=\(reason)",
                 category: .ui
             )
+            onInitialReveal(.emptyConversation)
             return
         }
 
@@ -2062,6 +2220,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 "ChatView initial rows revealed at top reason=\(reason) messages=\(anchorMessageCount)",
                 category: .ui
             )
+            onInitialReveal(.revealedAtTop)
             return
         }
 
@@ -2146,7 +2305,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 String(format: "%.2fs ago", self.now() - $0)
             } ?? "never"
             self.completeInitialReveal(
-                wasVisiblyConfirmed: false,
+                outcome: .watchdog,
                 armsBottomFollowAfterFallback: pass.hasObservedBottomAnchorGeometry,
                 fallbackReason: "time limit passed with no geometry report revealing it (watchdog; last report \(lastReport))"
             )
@@ -2469,15 +2628,27 @@ final class ChatMessagesCoordinator: ObservableObject {
         return "anchorVisible=\(isTrackedBottomAnchorVisible) newestRowRealized=\(isTrackedNewestRowRealized) contentMaxY=\(describe(contentMaxY)) contentHeight=\(describe(trackedContentHeight)) viewportHeight=\(describe(trackedViewportHeight))"
     }
 
+    /// Ends the hidden pass with a reveal.
+    ///
+    /// - Parameter outcome: how the pass ended: `.confirmed(…)`, or one of its
+    ///   bounded fallbacks (`.timeLimitReached`, `.attemptsExhausted`,
+    ///   `.watchdog`). Reported through `onInitialReveal` once the reveal is
+    ///   published.
     /// - Parameter fallbackReason: why an unconfirmed reveal happened, for its
     ///   log line.
     private func completeInitialReveal(
-        wasVisiblyConfirmed: Bool,
+        outcome: InitialRevealOutcome,
         armsBottomFollowAfterFallback: Bool = false,
         fallbackReason: String? = nil
     ) {
         guard case .pending = initialRevealState else { return }
 
+        let wasVisiblyConfirmed: Bool
+        if case .confirmed = outcome {
+            wasVisiblyConfirmed = true
+        } else {
+            wasVisiblyConfirmed = false
+        }
         let armsBottomFollow = wasVisiblyConfirmed || armsBottomFollowAfterFallback
         if armsBottomFollow {
             let armedAt = now()
@@ -2515,6 +2686,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             Log.warning("\(logMessage); \(trackedGeometryDescription)", category: .ui)
         }
         schedulePostRevealAudit()
+        onInitialReveal(outcome)
     }
 
     /// Looks at the transcript once more `postRevealAuditDelay` after an
@@ -2531,8 +2703,9 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// Together with the reveal, correction and realization-nudge warnings,
     /// it splits the next device report of a blank open: a reveal or
     /// correction warning names a scroll position problem, a nudge warning
-    /// names a lazy stack that left the tail unrealized
-    /// (`ChatTranscriptRealizationPolicy`). No warning at all means the last
+    /// names a lazy stack that left the tail unrealized through a first
+    /// nudge (`ChatTranscriptRealizationPolicy.nudgeLog`: one nudge is the
+    /// usual path and is a diagnostic only). No warning at all means the last
     /// geometry the coordinator received read as correct, with the newest
     /// row in the hierarchy, while nothing showed, which points at drawing
     /// rather than position or realization, unless geometry deliveries

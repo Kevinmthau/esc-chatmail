@@ -78,10 +78,15 @@ final class ImageCacheCostTests: XCTestCase {
 
     // MARK: - Formula
 
-    func testEstimatedCacheCost_usesPixelDimensions() {
+    /// What the bitmap's rows hold: 10pt × 20pt at 2× is 20 × 40 pixels, 3,200 bytes at 4 a
+    /// pixel, and more where the renderer pads its rows (measured on the iOS 27.0 simulator:
+    /// 96 bytes a row, 3,840 in all).
+    func testEstimatedCacheCost_isWhatTheBitmapsRowsHold_atLeastFourBytesAPixel() throws {
         let image = makeImage(width: 10, height: 20, scale: 2)
-        // 10pt × 20pt at 2× scale → 4 bytes per pixel × scale² = 3200
-        XCTAssertEqual(image.estimatedCacheCost, 10 * 20 * 4 * 2 * 2)
+        let bitmap = try XCTUnwrap(image.cgImage)
+
+        XCTAssertEqual(image.estimatedCacheCost, bitmap.bytesPerRow * bitmap.height)
+        XCTAssertGreaterThanOrEqual(image.estimatedCacheCost, 10 * 20 * 4 * 2 * 2)
     }
 
     func testCachedPhotoCost_isCompressedDataSize() {
@@ -98,9 +103,22 @@ final class ImageCacheCostTests: XCTestCase {
 
     // MARK: - Wiring
 
+    /// An image cache over `memoryCache` and a disk cache of the test's own, removed after the
+    /// test. Defaulted, the disk cache is `DiskImageCache.shared`: the test host's real
+    /// `Caches/ImageCache`, which `set` writes into, with its hourly sweep started.
+    private func makeImageCache(memoryCache: NSCache<NSString, UIImage>) -> EnhancedImageCache {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ImageCacheCostTests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return EnhancedImageCache(
+            memoryCache: memoryCache,
+            diskCache: DiskImageCache(cacheDirectory: directory, startsPeriodicCleanup: false)
+        )
+    }
+
     func testEnhancedImageCache_setPassesPixelCost() async {
         let spy = CostRecordingImageCache()
-        let cache = EnhancedImageCache(memoryCache: spy)
+        let cache = makeImageCache(memoryCache: spy)
         let image = makeImage(width: 8, height: 8, scale: 1)
 
         await cache.set(image, for: "cost-test-\(UUID().uuidString)")
@@ -111,7 +129,7 @@ final class ImageCacheCostTests: XCTestCase {
 
     func testEnhancedImageCache_base64DecodePassesPixelCost() async {
         let spy = CostRecordingImageCache()
-        let cache = EnhancedImageCache(memoryCache: spy)
+        let cache = makeImageCache(memoryCache: spy)
         guard let pngData = makeImage(width: 4, height: 4).pngData() else {
             return XCTFail("could not encode fixture image")
         }

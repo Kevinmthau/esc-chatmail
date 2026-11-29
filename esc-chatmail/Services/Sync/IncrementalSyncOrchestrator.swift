@@ -24,6 +24,14 @@ struct IncrementalSyncResult: Sendable {
     /// frozen slice. False too on the initial-sync fallback, history recovery
     /// and the app refresh's deferrals, which have no continuation token.
     let hasDurableContinuation: Bool
+    /// What the history slice's message fetches say about a Gmail rate limit,
+    /// for `SyncEngine`'s wait before the next run (`SyncRateLimitBackoff`):
+    /// `.limited` when a GET was still refused for one when the fetches ended
+    /// (its last pass, or the pass an app refresh could not wait out), else
+    /// `.unlimited`. `.none` on every path that fetches no slice (history
+    /// recovery, the initial-sync fallback, the app refresh's deferrals), whose
+    /// GETs this does not read: they leave the wait as it was, never end it.
+    var rateLimitEvidence: SyncRateLimitBackoff.Evidence = .none
 }
 
 enum IncrementalSyncAccountError: LocalizedError, Equatable {
@@ -184,7 +192,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int? = nil,
         allowsExpensiveRecovery: Bool = true,
         allowsDeferrableWork: Bool = true,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         try await MessageFetchWaitBudget.$current.withValue(
@@ -206,7 +214,7 @@ final class IncrementalSyncOrchestrator {
         historyPageSize: Int?,
         allowsExpensiveRecovery: Bool,
         allowsDeferrableWork: Bool,
-        progressHandler: @escaping (Double, String) -> Void,
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void,
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         let syncStartTime = Date()
@@ -377,15 +385,32 @@ final class IncrementalSyncOrchestrator {
                 sourceHistoryId: historyId
             )
 
-            // Phase 2: Fetch new messages
+            // Phase 2: Fetch new messages. A replay of a held slice leaves out what the held
+            // run already stored (`HeldSliceReplayFilter`, sync-engine#3): those IDs are not
+            // attempted, so they are in no bucket of the result and not counted as persisted.
             let messageFetchTimer = timing.start("messageFetch")
+            let replayPartition = await HeldSliceReplayFilter.partition(
+                historyResult.newMessageIds,
+                isReplayOfHeldSlice: activeStrikes.count > 0,
+                lastFailingSetIsStaged: !(await failureTracker.hasUnstagedFailingSet),
+                in: context
+            )
+            if !replayPartition.skippedStoredIds.isEmpty {
+                log.info("Replaying a held history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
+                // Rolled up as if fetched: a held run that threw after a batch save rolled its
+                // tracker back, and its refetch was what tracked them again.
+                await ModificationTracker.shared.trackModifiedConversations(
+                    replayPartition.skippedConversationIDs,
+                    in: modificationTransaction
+                )
+            }
             let fetchResult = try await messageFetchPhase.execute(
-                input: historyResult.newMessageIds,
+                input: replayPartition.idsToFetch,
                 context: phaseContext
             )
             timing.finish(
                 messageFetchTimer,
-                detail: "success=\(fetchResult.successfulCount) failed=\(fetchResult.failedIds.count)"
+                detail: "success=\(fetchResult.successfulCount) failed=\(fetchResult.failedIds.count) skippedStored=\(replayPartition.skippedStoredIds.count)"
             )
 
             // Phase 2b: Retry previously abandoned messages. Their failures must not
@@ -423,12 +448,12 @@ final class IncrementalSyncOrchestrator {
             timing.finish(labelTimer, detail: "records=\(historyResult.records.count)")
             if phaseContext.allowsIntermediateContextSaves {
                 let flushTimer = timing.start("intermediateFlush")
-                let intermediateRollupConversationIDs = await ModificationTracker.shared
-                    .modifiedConversations(in: modificationTransaction)
-                let trackedIntermediateDisplayNameConversationIDs = await ModificationTracker.shared
-                    .displayNameOnlyConversations(in: modificationTransaction)
-                let intermediateDisplayNameConversationIDs = trackedIntermediateDisplayNameConversationIDs
-                    .subtracting(intermediateRollupConversationIDs)
+                // Claimed, not read: the final save rolls up and renames only
+                // what was tracked after this flush (`claimPendingConversationUpdates`).
+                let claimedUpdates = await ModificationTracker.shared
+                    .claimPendingConversationUpdates(in: modificationTransaction)
+                let intermediateRollupConversationIDs = claimedUpdates.rollupIDs
+                let intermediateDisplayNameConversationIDs = claimedUpdates.displayNameOnlyIDs
                 let intermediateAffectedConversationIDs = intermediateRollupConversationIDs
                     .union(intermediateDisplayNameConversationIDs)
                 let conversationManager = self.conversationManager
@@ -437,16 +462,32 @@ final class IncrementalSyncOrchestrator {
                     conversationIDs: intermediateAffectedConversationIDs,
                     in: context
                 ) {
-                    if !intermediateRollupConversationIDs.isEmpty {
-                        await conversationManager.updateRollupsForModifiedConversations(
-                            conversationIDs: intermediateRollupConversationIDs,
-                            in: context
+                    // A rollup or name refresh that could not read its
+                    // conversations applied nothing (it answers false), and
+                    // what it claimed is not handed out again: those are
+                    // tracked once more, so the final save tries them again.
+                    // Dropped, the conversation kept whatever the batch saves
+                    // and label processing left, a chat still in the inbox
+                    // with no INBOX message among them, behind an advancing
+                    // cursor.
+                    if !intermediateRollupConversationIDs.isEmpty,
+                       !(await conversationManager.updateRollupsForModifiedConversations(
+                           conversationIDs: intermediateRollupConversationIDs,
+                           in: context
+                       )) {
+                        await ModificationTracker.shared.trackModifiedConversations(
+                            intermediateRollupConversationIDs,
+                            in: modificationTransaction
                         )
                     }
-                    if !intermediateDisplayNameConversationIDs.isEmpty {
-                        await conversationManager.updateConversationDisplayNames(
-                            conversationIDs: intermediateDisplayNameConversationIDs,
-                            in: context
+                    if !intermediateDisplayNameConversationIDs.isEmpty,
+                       !(await conversationManager.updateConversationDisplayNames(
+                           conversationIDs: intermediateDisplayNameConversationIDs,
+                           in: context
+                       )) {
+                        await ModificationTracker.shared.trackDisplayNameOnlyConversations(
+                            intermediateDisplayNameConversationIDs,
+                            in: modificationTransaction
                         )
                     }
                     try await coreDataStack.saveAsync(context: context)
@@ -687,7 +728,8 @@ final class IncrementalSyncOrchestrator {
                 labelChangesProcessed: historyResult.records.count,
                 hadWarnings: fetchResult.hasFailures || historyResult.wasTruncated,
                 needsFollowUp: historyResult.wasTruncated || !advancePlan.shouldAdvance,
-                hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance
+                hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance,
+                rateLimitEvidence: fetchResult.rateLimitedFailedIds.isEmpty ? .unlimited : .limited
             )
 
         } catch let error as APIError {
@@ -867,7 +909,7 @@ final class IncrementalSyncOrchestrator {
     private func performHistoryRecoverySync(
         accountEmail: String,
         priorStrikes: SyncFailureStrikes,
-        progressHandler: @escaping (Double, String) -> Void
+        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> Bool {
         log.info("Starting history recovery sync")
 
@@ -928,12 +970,12 @@ final class IncrementalSyncOrchestrator {
                     startPageToken: prior?.nextPageToken
                 ) { checkpoint in
                     let progress = 0.1 + Self.streamingRecoveryProgressFraction(for: checkpoint) * 0.7
-                    await MainActor.run {
-                        progressHandler(
-                            progress,
-                            "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
-                        )
-                    }
+                    // The orchestrator is main-actor, and so is this closure, which is not
+                    // `@Sendable`: the handler is called directly, with no hop.
+                    progressHandler(
+                        progress,
+                        "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
+                    )
                 } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
                     // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
                     try await messagePersister.saveMessages(
@@ -967,10 +1009,17 @@ final class IncrementalSyncOrchestrator {
                         conversationIDs: pageConversationIDs,
                         in: context
                     ) {
-                        if !pageConversationIDs.isEmpty {
-                            await conversationManager.updateRollupsForModifiedConversations(
-                                conversationIDs: pageConversationIDs,
-                                in: context
+                        // A failed rollup applied nothing: track the page's
+                        // conversations again so a later page's claim, or the
+                        // recovery's final save, rolls them up.
+                        if !pageConversationIDs.isEmpty,
+                           !(await conversationManager.updateRollupsForModifiedConversations(
+                               conversationIDs: pageConversationIDs,
+                               in: context
+                           )) {
+                            await ModificationTracker.shared.trackModifiedConversations(
+                                pageConversationIDs,
+                                in: modificationTransaction
                             )
                         }
                         let pageObjects = try await SyncContextPageObjectRelease.capture(in: context)
@@ -1299,10 +1348,11 @@ final class IncrementalSyncOrchestrator {
         ttl: TimeInterval = SyncConfig.labelReconciliationTTL,
         forceInterval: TimeInterval = SyncConfig.reconciliationInterval
     ) -> Bool {
-        guard lastReconciliation > 0 else { return false }
-        let elapsed = now - lastReconciliation
-        let requiredInterval = noHistoryChanges ? forceInterval : ttl
-        return elapsed < requiredInterval
+        !WallClockCadence.isDue(
+            lastRun: lastReconciliation,
+            interval: noHistoryChanges ? forceInterval : ttl,
+            now: now
+        )
     }
 
     static func finalizePersistence(

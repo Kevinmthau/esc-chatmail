@@ -233,6 +233,23 @@ struct SyncFailureCounterCheckpointStore {
             )
     }
 
+    /// The count `load` would answer for `accountEmail`, read with nothing staged: 0 where no
+    /// row of this account holds a payload this build reads (which `load` would stage as 0). For
+    /// the diagnostics snapshot (`MailboxHealthSnapshotReader`), which never saves. Call it inside
+    /// `context`'s `perform`.
+    static func storedConsecutiveFailureCount(
+        accountEmail: String,
+        kind: String = SyncFailureCounterCheckpoint.kind,
+        in context: NSManagedObjectContext
+    ) throws -> Int {
+        for row in try fetchRows(kind: kind, in: context) where isCompatible(row, accountEmail: accountEmail) {
+            if let payload = decodePayload(from: row) {
+                return payload.consecutiveFailureCount
+            }
+        }
+        return 0
+    }
+
     private static func isCompatible(
         _ row: SyncCheckpoint,
         accountEmail: String

@@ -221,7 +221,7 @@ final class FullEmailReaderWebViewTests: XCTestCase {
     func testFullReaderLoadReadinessDoesNotRequirePreviewHeight() {
         let coordinator = FullEmailReaderWebView.Coordinator(makeReader(message: nil))
 
-        let readiness = coordinator.loadReadiness(windowPresent: true, width: 320, height: 0.5)
+        let readiness = coordinator.loadReadiness(windowPresent: true, width: 320, height: 0.5, networkRulesPermitLoading: true)
 
         XCTAssertEqual(readiness, .ready)
     }
@@ -230,11 +230,11 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         let coordinator = FullEmailReaderWebView.Coordinator(makeReader(message: nil))
 
         XCTAssertEqual(
-            coordinator.loadReadiness(windowPresent: false, width: 320, height: 0.5),
+            coordinator.loadReadiness(windowPresent: false, width: 320, height: 0.5, networkRulesPermitLoading: true),
             .deferred(reason: "missing-window")
         )
         XCTAssertEqual(
-            coordinator.loadReadiness(windowPresent: true, width: 0.5, height: 0.5),
+            coordinator.loadReadiness(windowPresent: true, width: 0.5, height: 0.5, networkRulesPermitLoading: true),
             .deferred(reason: "missing-width")
         )
     }
@@ -286,6 +286,59 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         paintConfirmer.completeNext()
 
         XCTAssertEqual(loadFinishedCount, 1)
+    }
+
+    /// The content changes while the reader's live load runs (a source read again, an attachment
+    /// that arrived). The first load's paint does not take the placeholder away, which showed the
+    /// old content until the new load replaced it: the current content loads as that paint lands,
+    /// and only its own paint takes the placeholder away.
+    ///
+    /// Revert-check: dropping the `needsReload` guard from `completePaintGate` fails this.
+    func testContentChangeDuringALiveLoad_keepsThePlaceholderUntilTheCurrentContentPaints() {
+        let paintConfirmer = DeferredPaintConfirmer()
+        var loadFinishedCount = 0
+        let onLoadFinished = { loadFinishedCount += 1 }
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, htmlContent: "<p>First</p>", onLoadFinished: onLoadFinished),
+            paintConfirmer: paintConfirmer
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.loadContentIfReady(in: webView)
+        coordinator.updateParent(makeReader(message: nil, htmlContent: "<p>Second</p>", onLoadFinished: onLoadFinished))
+        coordinator.loadContentIfReady(in: webView)
+        XCTAssertEqual(webView.loadedHTML, ["<p>First</p>"], "Precondition: deferred while the first load runs")
+
+        coordinator.webView(webView, didFinish: nil)
+        paintConfirmer.completeNext()
+
+        XCTAssertEqual(loadFinishedCount, 0, "The first content's paint keeps the placeholder")
+        XCTAssertEqual(webView.loadedHTML, ["<p>First</p>", "<p>Second</p>"])
+
+        coordinator.webView(webView, didFinish: nil)
+        paintConfirmer.completeNext()
+
+        XCTAssertEqual(loadFinishedCount, 1)
+        XCTAssertFalse(coordinator.needsReload)
+    }
+
+    /// A load the content moved past that then fails loads the current content at the failure,
+    /// instead of leaving the reader on the failure until some later update.
+    ///
+    /// Revert-check: dropping `shouldReloadAfterCurrentLoad = needsReload` from
+    /// `loadContentIfReady` fails this.
+    func testContentChangeDuringALiveLoadThatFails_loadsTheCurrentContentAtTheFailure() {
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, htmlContent: "<p>First</p>"),
+            paintConfirmer: DeferredPaintConfirmer()
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.loadContentIfReady(in: webView)
+        coordinator.updateParent(makeReader(message: nil, htmlContent: "<p>Second</p>"))
+        coordinator.loadContentIfReady(in: webView)
+
+        coordinator.webView(webView, didFail: nil, withError: URLError(.cannotConnectToHost))
+
+        XCTAssertEqual(webView.loadedHTML, ["<p>First</p>", "<p>Second</p>"])
     }
 
     func testFailedFinishPaintConfirmationRetriesOnce() {

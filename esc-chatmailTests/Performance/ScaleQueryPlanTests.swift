@@ -103,6 +103,68 @@ final class ScaleQueryPlanTests: XCTestCase {
         XCTAssertTrue(Self.isDrivenByTheConversation(plans.count), "\(plans.count)")
     }
 
+    /// The row just past a historical window, which the transcript's grouping
+    /// reads on every publish of that window (`VirtualScrollState.rowForGrouping`,
+    /// from `ChatMessagesView`'s body), is fetched by the ID the window's load
+    /// read beside its rows: one search of the primary key on the main
+    /// thread, where it was an OFFSET fetch that walked the chat's messages
+    /// to the window's depth, 10,000 of them here (architecture review
+    /// 2026-11, chat-transcript-ui#2).
+    ///
+    /// Revert-check: dropping the `neighborID` lookup in
+    /// `VirtualScrollState.rowForGrouping` sends the read to the OFFSET
+    /// fetch: `SELECT 0, t0.Z_PK … LIMIT 1 OFFSET 10040`, a
+    /// `SEARCH t0 USING INDEX Z_Message_byConversationAndDateIndex` that
+    /// steps through the chat's rows to that offset, then a load of the row it
+    /// found by its key (measured on the iOS 27.0 simulator, both statistics
+    /// states).
+    @MainActor
+    func testTranscriptGroupingRowPastAHistoricalWindow_isOneSearchOfThePrimaryKey() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, manifest) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let conversationID = manifest.largestConversationID.uuidString
+            let start = manifest.largestConversationMessageCount / 2
+            let end = start + 40
+            let expected = await VirtualScrollState.loadMessagePage(
+                conversationId: conversationID,
+                range: end..<(end + 1),
+                in: stack.newBackgroundContext()
+            )
+            let expectedID = try XCTUnwrap(expected.messageIDs.first, "\(statistics)")
+
+            let state = VirtualScrollState(
+                conversationId: conversationID,
+                viewContext: stack.makeMainQueueViewContext(),
+                makeBackgroundContext: { stack.newBackgroundContext() },
+                autoLoad: false
+            )
+            defer { state.cleanup() }
+            let loaded = await state.loadWindow(startIndex: start, endIndex: end)
+            XCTAssertEqual(loaded?.startIndex, start, "\(statistics)")
+            XCTAssertEqual(state.messageWindow?.range, start..<end, "\(statistics)")
+
+            var row: ChatMessageRowModel?
+            let plans = try SQLiteQueryPlanRecorder.record {
+                row = state.rowForGrouping(atAbsoluteIndex: end)
+            }
+
+            XCTAssertEqual(row?.objectID, expectedID, "\(statistics)")
+            let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
+            XCTAssertFalse(
+                messagePlans.contains { $0.sql.contains(" OFFSET ") },
+                "\(statistics):\n\(messagePlans)"
+            )
+            XCTAssertEqual(messagePlans.count, 1, "\(statistics):\n\(messagePlans)")
+            let plan = try XCTUnwrap(messagePlans.first, "\(statistics)")
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertEqual(plan.indexes(on: "ZMESSAGE"), [], "No walk of an index of the chat's rows. \(statistics): \(plan)")
+            XCTAssertTrue(
+                plan.steps.contains { $0.hasPrefix("SEARCH t0 USING INTEGER PRIMARY KEY") },
+                "\(statistics): \(plan)"
+            )
+        }
+    }
+
     /// The indexes that find a conversation's messages: the relationship's
     /// own and the model's (conversation, date) and, from model 8,
     /// (conversation, isUnread) fetch indexes.
@@ -117,6 +179,152 @@ final class ScaleQueryPlanTests: XCTestCase {
     private static func isDrivenByTheConversation(_ plan: Plan) -> Bool {
         let indexes = Set(plan.indexes(on: "ZMESSAGE"))
         return !indexes.isEmpty && indexes.isSubset(of: conversationIndexes)
+    }
+
+    // MARK: - Bounded rollup of a large chat
+
+    /// The run's rollup of a large chat reads it with bounded queries
+    /// (`ConversationRollupBoundedReader`): the stored count that routes it,
+    /// the visible walk's first page and a keyset page after it, the newest
+    /// INBOX row, the unread count, two existence probes, the grouped sender
+    /// query and the tied-date sender read. Each must find the chat's messages
+    /// through an index on the conversation and never walk ZMESSAGE, with and
+    /// without statistics, and with the overlay's exclusion empty and not:
+    /// in a sync run it almost never is, and `NOT (Z_PK IN …)` is a term
+    /// SQLite plans too (architecture review 2026-11, data-model#4).
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if
+    /// a reader query stops being driven by the conversation.
+    func testBoundedRollupReads_areDrivenByTheConversation() throws {
+        typealias Reader = ConversationRollupBoundedReader
+        for statistics in Self.bothStatistics {
+            let (stack, manifest) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let largestID = manifest.largestConversationID
+            let (conversationID, chatMessageIDs) = try context.performAndWait {
+                () throws -> (NSManagedObjectID, [NSManagedObjectID]) in
+                let request = NSFetchRequest<Conversation>(entityName: "Conversation")
+                request.predicate = NSPredicate(format: "id == %@", largestID as CVarArg)
+                let conversationID = try XCTUnwrap(try context.fetch(request).first).objectID
+                let messages = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                messages.resultType = .managedObjectIDResultType
+                messages.predicate = NSPredicate(format: "conversation == %@", conversationID)
+                messages.fetchLimit = 50
+                return (conversationID, try context.fetch(messages))
+            }
+            XCTAssertEqual(chatMessageIDs.count, 50)
+
+            var count = 0
+            let countPlan = try messagePlan("stored count", "\(statistics)") {
+                count = try context.performAndWait {
+                    try Reader.storedMessageCounts(of: [conversationID], in: context)[conversationID] ?? 0
+                }
+            }
+            XCTAssertEqual(count, manifest.largestConversationMessageCount, "\(statistics)")
+            assertDrivenByTheConversation(countPlan, statistics)
+
+            for excluded in [[], chatMessageIDs] {
+                let label = "\(statistics), \(excluded.count) excluded"
+
+                var firstPage: [ConversationRollupSnapshot.MessageInput] = []
+                let firstPagePlan = try messagePlan("first visible page", label) {
+                    firstPage = try context.performAndWait {
+                        try Reader.visiblePage(of: conversationID, after: nil, excluding: excluded, in: context)
+                            .map(ConversationRollupSnapshot.MessageInput.init)
+                    }
+                }
+                XCTAssertEqual(firstPage.count, Reader.previewPageSize, label)
+                let after = try XCTUnwrap(firstPage.last, label)
+
+                var secondPage: [ConversationRollupSnapshot.MessageInput] = []
+                let secondPagePlan = try messagePlan("keyset visible page", label) {
+                    secondPage = try context.performAndWait {
+                        try Reader.visiblePage(of: conversationID, after: after, excluding: excluded, in: context)
+                            .map(ConversationRollupSnapshot.MessageInput.init)
+                    }
+                }
+                XCTAssertEqual(secondPage.count, Reader.previewPageSize, label)
+                XCTAssertTrue(secondPage.allSatisfy { after.isNewer(than: $0) }, "The keyset page starts after the first: \(label)")
+
+                var newestInbox: String?
+                let inboxPlan = try messagePlan("newest INBOX row", label) {
+                    newestInbox = try context.performAndWait {
+                        try Reader.newestInboxMessage(of: conversationID, excluding: excluded, in: context)?.id
+                    }
+                }
+                XCTAssertNotNil(newestInbox, label)
+
+                var unread = 0
+                let unreadPlan = try messagePlan("unread count", label) {
+                    unread = try context.performAndWait {
+                        try Reader.unreadInboxCount(of: conversationID, excluding: excluded, in: context)
+                    }
+                }
+                XCTAssertGreaterThan(unread, 0, label)
+
+                var probes = (sent: false, received: false)
+                let sentPlan = try messagePlan("sent probe", label) {
+                    probes.sent = try context.performAndWait {
+                        try Reader.hasSentOrFromMeMessage(of: conversationID, excluding: excluded, in: context)
+                    }
+                }
+                let receivedPlan = try messagePlan("received probe", label) {
+                    probes.received = try context.performAndWait {
+                        try Reader.hasReceivedMessage(of: conversationID, excluding: excluded, in: context)
+                    }
+                }
+                XCTAssertTrue(probes.received, label)
+
+                var sender: (email: String, date: Date)?
+                let groupedPlan = try messagePlan("grouped senders", label) {
+                    sender = try context.performAndWait { () throws -> (email: String, date: Date)? in
+                        try Reader.groupedSenderRows(of: conversationID, excluding: excluded, in: context)
+                            .compactMap { row -> (email: String, date: Date)? in
+                                guard let email = row["senderEmail"] as? String,
+                                      let date = row["newestDate"] as? Date else { return nil }
+                                return (email, date)
+                            }
+                            .first
+                    }
+                }
+                let tiedSender = try XCTUnwrap(sender, label)
+                var tiedRows = 0
+                let tiedPlan = try messagePlan("tied-date senders", label) {
+                    tiedRows = try context.performAndWait {
+                        try Reader.tiedSenderRows(
+                            of: conversationID,
+                            senderEmails: [tiedSender.email],
+                            at: tiedSender.date,
+                            excluding: excluded,
+                            in: context
+                        ).count
+                    }
+                }
+                XCTAssertGreaterThan(tiedRows, 0, label)
+
+                for (name, plan) in [
+                    ("first visible page", firstPagePlan),
+                    ("keyset visible page", secondPagePlan),
+                    ("newest INBOX row", inboxPlan),
+                    ("unread count", unreadPlan),
+                    ("sent probe", sentPlan),
+                    ("received probe", receivedPlan),
+                    ("grouped senders", groupedPlan),
+                    ("tied-date senders", tiedPlan)
+                ] {
+                    XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(name), \(label): \(plan)")
+                    XCTAssertTrue(Self.isDrivenByTheConversation(plan), "\(name), \(label): \(plan)")
+                }
+            }
+        }
+    }
+
+    /// The one statement `body` ran on ZMESSAGE, unwrapped.
+    private func messagePlan(_ name: String, _ label: String, _ body: () throws -> Void) throws -> Plan {
+        let plans = try SQLiteQueryPlanRecorder.record(body)
+        let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
+        XCTAssertEqual(messagePlans.count, 1, "\(name), \(label): one statement on ZMESSAGE expected:\n\(plans)")
+        return try XCTUnwrap(messagePlans.first, "\(name), \(label):\n\(plans)")
     }
 
     // MARK: - Unread snapshot at chat open
@@ -453,6 +661,184 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// A page of the list (`ConversationWindowProvider.fetchPage`, the rows after the
+    /// window's last one) reads the store as the window does: the unarchived conversations
+    /// through an index, never ZCONVERSATION from one end, and the page's rows are the ones
+    /// a fetch of the longer window would put after the first. Like the window, it sorts
+    /// the unarchived rows in a temporary B-tree (an index for the order belongs in a model
+    /// version, review step 10), which is not asserted; what keyset paging removed is the
+    /// re-read and re-snapshot of every row above the page on the main thread.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts the plan. A keyset term the
+    /// archive index cannot serve beside, or a model version that drops that index, is
+    /// what it would catch.
+    @MainActor
+    func testConversationListPage_findsUnarchivedConversationsThroughAnIndex() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let provider = ConversationWindowProvider()
+            let longer = try provider.fetchWindow(
+                in: context,
+                limit: provider.initialLimit + provider.pageSize,
+                searchText: "",
+                filter: .all,
+                matchesVisibility: { _ in true }
+            )
+            XCTAssertEqual(longer.count, provider.initialLimit + provider.pageSize, "\(statistics)")
+            let edge = ConversationListItem.SortKey(conversation: longer[provider.initialLimit - 1])
+
+            var page: ConversationWindowProvider.Window?
+            let plans = try SQLiteQueryPlanRecorder.record {
+                page = try provider.fetchPage(
+                    in: context,
+                    after: edge,
+                    limit: provider.pageSize,
+                    filter: .all,
+                    matchesVisibility: { _ in true }
+                )
+            }
+
+            let fetched = try XCTUnwrap(page, "\(statistics)")
+            XCTAssertEqual(
+                fetched.rows.map(\.objectID),
+                longer.dropFirst(provider.initialLimit).map(\.objectID),
+                "\(statistics)"
+            )
+            XCTAssertFalse(fetched.isComplete, "\(statistics)")
+            let pagePlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") },
+                "\(statistics):\n\(plans)"
+            )
+            XCTAssertEqual(pagePlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(pagePlan)")
+            XCTAssertFalse(pagePlan.indexes(on: "ZCONVERSATION").isEmpty, "\(statistics): \(pagePlan)")
+        }
+    }
+
+    /// A search that also matches the conversations of the Contacts cards whose name
+    /// contains the text (architecture review 2026-11, contacts-person#4) finds them by key:
+    /// one read of the participant rows through the person's email index and the
+    /// participant's person index, then the window's own query matching their IDs by
+    /// primary key, with no join. As an `ANY participants.person.email IN %@` term in the window's
+    /// query, Core Data joined every unarchived conversation to all its participant rows
+    /// on every search (measured 2026-11-28). The text terms still read every unarchived
+    /// conversation, as the search always has; that is not asserted here.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this; putting the `ANY`
+    /// term back in the window's predicate, or a model version that drops `Person`'s email
+    /// index, is what it would catch.
+    @MainActor
+    func testConversationListSearch_matchesCardConversationsByKey() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let request = Person.fetchRequest()
+            request.predicate = NSPredicate(format: "email BEGINSWITH %@", "person")
+            request.sortDescriptors = [NSSortDescriptor(key: "email", ascending: true)]
+            request.fetchLimit = 3
+            let addresses = Set(try context.fetch(request).compactMap { $0.email })
+            XCTAssertEqual(addresses.count, 3, "\(statistics): precondition, three correspondents")
+            context.reset()
+            let provider = ConversationWindowProvider()
+
+            var window: [Conversation] = []
+            let plans = try SQLiteQueryPlanRecorder.record {
+                window = try provider.fetchWindow(
+                    in: context,
+                    limit: provider.initialLimit,
+                    searchText: "zzq-no-title-or-snippet-has-this",
+                    searchCardAddresses: addresses,
+                    filter: .all,
+                    matchesVisibility: { _ in true }
+                )
+            }
+
+            XCTAssertFalse(window.isEmpty, "\(statistics): the correspondents' conversations are found")
+            let participantPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATIONPARTICIPANT") && $0.reads("ZPERSON") },
+                "\(statistics):\n\(plans)"
+            )
+            XCTAssertEqual(participantPlan.scans(of: "ZPERSON"), [], "\(statistics): \(participantPlan)")
+            XCTAssertEqual(participantPlan.scans(of: "ZCONVERSATIONPARTICIPANT"), [], "\(statistics): \(participantPlan)")
+            XCTAssertFalse(participantPlan.indexes(on: "ZPERSON").isEmpty, "\(statistics): \(participantPlan)")
+            let windowPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && !$0.reads("ZCONVERSATIONPARTICIPANT") },
+                "\(statistics):\n\(plans)"
+            )
+            // By primary key, whichever way Core Data spells the list: inline `IN (?,…)`
+            // for a few IDs, a bound list for many (`bindsAnIDList`).
+            XCTAssertTrue(windowPlan.sql.contains("t0.Z_PK IN"), "\(statistics): \(windowPlan)")
+            XCTAssertEqual(windowPlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(windowPlan)")
+            XCTAssertFalse(
+                plans.contains { $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && $0.reads("ZCONVERSATIONPARTICIPANT") },
+                "\(statistics): the window's query joins no participant row"
+            )
+        }
+    }
+
+    /// A Person change the list's rows can show is answered with one fetch of the window
+    /// rows whose snapshots show the Person's address
+    /// (`ConversationListChangeFetch.storedWindowConversations`), with their participants
+    /// and persons prefetched for the snapshot build. Every read is by key: the rows by
+    /// their primary key, the participants through their conversation index. The review
+    /// asked for `ANY participants.person IN %@` in the predicate instead, and SQLite
+    /// answered that from the participant table's person index, which for the user's own
+    /// Person, in all 12,000 conversations of this store, read every one of its participant
+    /// rows with or without statistics (measured 2026-11-28).
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this, since the fetch has no
+    /// participant term to put back. A predicate the primary key cannot serve, or a model
+    /// version that drops the participant's conversation index, is what it would catch.
+    @MainActor
+    func testConversationListPersonChange_readsTheWindowRowsByKey() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.makeMainQueueViewContext()
+            let provider = ConversationWindowProvider()
+            let window = try provider.fetchWindow(
+                in: context,
+                limit: provider.initialLimit,
+                searchText: "",
+                filter: .all,
+                matchesVisibility: { _ in true }
+            )
+            XCTAssertEqual(window.count, provider.initialLimit, "\(statistics)")
+            let windowIDs = window.map(\.objectID)
+            context.reset()
+
+            var matched: [Conversation] = []
+            let plans = try SQLiteQueryPlanRecorder.record {
+                matched = try context.fetch(
+                    ConversationListChangeFetch.storedWindowConversations(withIDs: windowIDs)
+                )
+            }
+
+            XCTAssertEqual(Set(matched.map(\.objectID)), Set(windowIDs), "\(statistics)")
+            let rowsPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATION") && $0.bindsAnIDList },
+                "\(statistics):\n\(plans)"
+            )
+            XCTAssertEqual(rowsPlan.scans(of: "ZCONVERSATION"), [], "\(statistics): \(rowsPlan)")
+            XCTAssertTrue(
+                rowsPlan.steps.contains { $0.contains("INTEGER PRIMARY KEY") },
+                "\(statistics): \(rowsPlan)"
+            )
+            let participantPlan = try XCTUnwrap(
+                plans.first { $0.reads("ZCONVERSATIONPARTICIPANT") },
+                "\(statistics):\n\(plans)"
+            )
+            XCTAssertEqual(participantPlan.scans(of: "ZCONVERSATIONPARTICIPANT"), [], "\(statistics): \(participantPlan)")
+            XCTAssertEqual(
+                participantPlan.indexes(on: "ZCONVERSATIONPARTICIPANT"),
+                ["ZCONVERSATIONPARTICIPANT_ZCONVERSATION_INDEX"],
+                "\(statistics): \(participantPlan)"
+            )
+            if let personPlan = plans.first(where: { $0.reads("ZPERSON") }) {
+                XCTAssertEqual(personPlan.scans(of: "ZPERSON"), [], "\(statistics): \(personPlan)")
+            }
+        }
+    }
+
     // MARK: - Message by Gmail ID
 
     /// Every message a sync persists is first looked up by its Gmail ID, and
@@ -483,6 +869,95 @@ final class ScaleQueryPlanTests: XCTestCase {
             let plan = try XCTUnwrap(plans.first { $0.reads("ZMESSAGE") }, "\(statistics):\n\(plans)")
             XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
             XCTAssertFalse(plan.indexes(on: "ZMESSAGE").isEmpty, "\(statistics): \(plan)")
+        }
+    }
+
+    // MARK: - A person's message participations
+
+    /// The cleanup passes read a person's message participations by a fetch,
+    /// `person IN %@` (`DataCleanupService.messageParticipations(of:prefetchingMessages:in:)`),
+    /// and no longer through `Person.messageParticipations`, the inverse model 9
+    /// drops (architecture review 2026-11, data-model#3). A relationship read
+    /// went to the participant rows by their person; the fetch must too, and
+    /// never walk ZMESSAGEPARTICIPANT, which holds about two rows per message
+    /// of the mailbox.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if
+    /// the fetch stops being a match on `person`, or if a model version leaves
+    /// the participant rows' person column with no index.
+    func testPersonMessageParticipationsFetch_searchesAnIndex() throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let email = ScaleStoreSeeder.personEmail(at: 4_000)
+
+            var participationCount = 0
+            let plans = try SQLiteQueryPlanRecorder.record {
+                participationCount = try context.performAndWait {
+                    let request = NSFetchRequest<Person>(entityName: "Person")
+                    request.predicate = NSPredicate(format: "email == %@", email)
+                    let person = try XCTUnwrap(try context.fetch(request).first)
+                    return try DataCleanupService.messageParticipations(of: [person], prefetchingMessages: true, in: context)[person.objectID]?.count ?? 0
+                }
+            }
+
+            XCTAssertGreaterThan(participationCount, 0, "\(statistics)")
+            let plan = try XCTUnwrap(plans.first { $0.reads("ZMESSAGEPARTICIPANT") }, "\(statistics):\n\(plans)")
+            XCTAssertEqual(plan.scans(of: "ZMESSAGEPARTICIPANT"), [], "\(statistics): \(plan)")
+            XCTAssertFalse(plan.indexes(on: "ZMESSAGEPARTICIPANT").isEmpty, "\(statistics): \(plan)")
+        }
+    }
+
+    /// The merge asks which of a loser's messages the survivor is already on
+    /// (`DataCleanupService.messageParticipationKeys(of:among:in:)`). With the
+    /// survivor in the predicate (`person == %@ AND message IN %@`), SQLite
+    /// drove that fetch from the person index for the user's own Person, about
+    /// 120,000 rows at S2, in three of the four cases the review measured: no
+    /// statistics at 3 and at 300 messages, and analyzed at 300. That is a
+    /// SEARCH, so a "no scan" assertion cannot see it: this asserts the index.
+    /// Model 9 dropped the inverse, so moving the rows reads no hub, and this
+    /// fetch is the cost left in the merge.
+    ///
+    /// Revert-check: the `message IN %@` predicate in
+    /// `messageParticipationKeys(of:among:in:)`. Put the person back in it and
+    /// the plan uses ZMESSAGEPARTICIPANT_ZPERSON_INDEX in three of the four
+    /// cases (no statistics at 3 and at 300 messages, analyzed at 300; iOS 27.0
+    /// simulator, 2026-11-28). Analyzed at 3 SQLite still picks the message
+    /// index, so that case alone does not catch it.
+    func testSurvivorParticipationKeysFetch_searchesTheMessageIndex() throws {
+        for statistics in Self.bothStatistics {
+            for messageCount in [3, 300] {
+                let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+                let context = stack.newBackgroundContext()
+                let ids = (0..<messageCount).map { ScaleStoreSeeder.messageID(at: $0 * 400) }
+
+                // The person and message fetches read neither ZMESSAGEPARTICIPANT
+                // nor anything the plan below is picked by, so one closure does.
+                var counts = (messages: 0, keys: 0)
+                let plans = try SQLiteQueryPlanRecorder.record {
+                    counts = try context.performAndWait {
+                        let personRequest = NSFetchRequest<Person>(entityName: "Person")
+                        personRequest.predicate = NSPredicate(format: "email == %@", ScaleStorePlan.selfEmail)
+                        let me = try XCTUnwrap(try context.fetch(personRequest).first)
+                        let messageRequest = NSFetchRequest<Message>(entityName: "Message")
+                        messageRequest.predicate = NSPredicate(format: "id IN %@", ids)
+                        let messages = try context.fetch(messageRequest)
+                        let keys = try DataCleanupService.messageParticipationKeys(of: me, among: messages, in: context)
+                        return (messages.count, keys.count)
+                    }
+                }
+
+                let label = "\(statistics), \(messageCount) messages"
+                XCTAssertEqual(counts.messages, messageCount, label)
+                XCTAssertGreaterThanOrEqual(counts.keys, messageCount, "The user is on every seeded message: \(label)")
+                let plan = try XCTUnwrap(plans.first { $0.reads("ZMESSAGEPARTICIPANT") }, "\(label):\n\(plans)")
+                XCTAssertEqual(plan.scans(of: "ZMESSAGEPARTICIPANT"), [], "\(label): \(plan)")
+                XCTAssertEqual(
+                    plan.indexes(on: "ZMESSAGEPARTICIPANT"),
+                    ["ZMESSAGEPARTICIPANT_ZMESSAGE_INDEX"],
+                    "\(label): \(plan)"
+                )
+            }
         }
     }
 
@@ -544,6 +1019,159 @@ final class ScaleQueryPlanTests: XCTestCase {
             XCTAssertFalse(messagePlans.isEmpty, "\(statistics):\n\(plans)")
             for plan in messagePlans {
                 XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            }
+        }
+    }
+
+    // MARK: - Viewed-message stamp
+
+    /// A day of reading, 300 messages shown in chats and the reader, stamped as
+    /// `MessageLastViewedStampWrite` stamps them: one UPDATE of the message table, which
+    /// finds each row by its primary key and walks no table or index from one end, and which
+    /// registers nothing in its context. Core Data spells the statement
+    /// `UPDATE OR FAIL ZMESSAGE AS t0 SET ZLASTVIEWEDAT = ?, Z_OPT = (Z_OPT + 1) WHERE
+    /// (Z_PK IN carray(?) AND …)` (iOS 27.0 simulator, 2026-11-29), which is also where the
+    /// row's version is bumped, and the alias is read from it.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the update's
+    /// predicate stops leading with the ID list (an `OR` around it, say), or if the write
+    /// becomes a fetch and a save, which registers every row it stamps.
+    func testStampingADayOfViewedMessages_isOneUpdateByPrimaryKey_andRegistersNothing() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let reader = stack.newBackgroundContext()
+            let objectIDs: [NSManagedObjectID] = try await reader.perform {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                request.resultType = .managedObjectIDResultType
+                request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
+                request.fetchLimit = 300
+                return try reader.fetch(request)
+            }
+            XCTAssertEqual(objectIDs.count, 300, "\(statistics)")
+            let coordinator = SyncRunCoordinator()
+            let accountWorkRequest = await coordinator.makeAccountWorkRequest()
+            let context = stack.newBackgroundContext()
+
+            var outcome: MessageLastViewedStampWrite.Outcome?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                outcome = await MessageLastViewedStampWrite.stamp(
+                    objectIDs,
+                    viewedAt: Date(),
+                    request: accountWorkRequest,
+                    accountWorkCoordinator: coordinator,
+                    context: context
+                )
+            }
+            let registered = await context.perform { context.registeredObjects.count }
+
+            XCTAssertEqual(outcome, .stamped(count: 300), "\(statistics)")
+            XCTAssertEqual(registered, 0, "\(statistics)")
+            // Measured on the iOS 27.0 simulator only; CI runs this on iOS 26. The two ways it
+            // can fail there are told apart, because each needs a different fix.
+            let updateStatements = plans.filter { $0.sql.hasPrefix("UPDATE") }
+            guard !updateStatements.isEmpty else {
+                XCTFail("\(statistics): no plan of an UPDATE was recorded on this runtime (SQLiteQueryPlanRecorder keeps only statements Core Data printed a plan for). Recorded:\n\(plans)")
+                continue
+            }
+            let updates = updateStatements.filter { Self.updatedTableAlias(in: $0.sql, table: "ZMESSAGE") != nil }
+            XCTAssertEqual(
+                updates.count,
+                1,
+                "\(statistics): an UPDATE's plan was recorded, but not one spelled `UPDATE [OR …] ZMESSAGE AS tN` (`updatedTableAlias`). The UPDATEs recorded:\n\(updateStatements)"
+            )
+            let update = try XCTUnwrap(updates.first, "\(statistics):\n\(updateStatements)")
+            XCTAssertTrue(update.bindsAnIDList, "\(statistics): \(update)")
+            let alias = try XCTUnwrap(Self.updatedTableAlias(in: update.sql, table: "ZMESSAGE"))
+            XCTAssertEqual(
+                update.steps.filter { $0 == "SCAN \(alias)" || $0.hasPrefix("SCAN \(alias) ") },
+                [],
+                "\(statistics): \(update)"
+            )
+            XCTAssertTrue(
+                update.steps.contains { $0.hasPrefix("SEARCH \(alias) USING INTEGER PRIMARY KEY") },
+                "\(statistics): \(update)"
+            )
+        }
+    }
+
+    /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
+    /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
+    /// runtime's spelling of the same statement is still found.
+    private static func updatedTableAlias(in sql: String, table: String) -> String? {
+        let pattern = "^UPDATE (?:OR [A-Z]+ )?\(NSRegularExpression.escapedPattern(for: table)) AS (t[0-9]+)\\b"
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: sql, range: NSRange(sql.startIndex..., in: sql)),
+              let range = Range(match.range(at: 1), in: sql) else {
+            return nil
+        }
+        return String(sql[range])
+    }
+
+    // MARK: - Rich-content verdict backfill
+
+    /// The verdict backfill stamps only mail of its 90-day window
+    /// (`RichContentVerdictBackfill.recencyWindow`, architecture review 2026-11,
+    /// content-pipeline-cpu#3), newest first by date and then ID. Both its first batch and
+    /// the batch that drains the window, whose cursor has every older row below it, must
+    /// search the index on `internalDate` for the window's range and never walk ZMESSAGE.
+    /// The scan by ID it replaced drained with `SEARCH ... Z_Message_UNIQUE_id (ZID<?)`,
+    /// which reads every row older than the cursor (about 110k here) to find none inside the
+    /// window. The plans are matched by the index's name, never by how Core Data binds a
+    /// list (which differs on CI's iOS 26).
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the batch
+    /// stops being a range over `internalDate` in date order, or a model version drops that
+    /// index.
+    func testVerdictBackfillBatches_searchTheInternalDateIndexForTheWindowAlone() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var backfill = RichContentVerdictBackfill(htmlContentHandler: HTMLContentHandler(messagesDirectory: directory))
+        let now = ScaleStorePlan.referenceDate
+        backfill.now = { now }
+        // The oldest message inside the window: messages are evenly spaced over the
+        // mailbox, oldest first by index (`ScaleStorePlan`).
+        let shape = ScaleStoreShape.s2
+        let spacing = ScaleStorePlan.mailboxAge / Double(shape.messageCount - 1)
+        let oldestIndexInWindow = shape.messageCount - 1 - Int(RichContentVerdictBackfill.recencyWindow / spacing)
+        let drainingCursor = RichContentVerdictBackfill.Cursor(
+            internalDate: now.addingTimeInterval(-spacing * Double(shape.messageCount - 1 - oldestIndexInWindow)),
+            messageID: ScaleStoreSeeder.messageID(at: oldestIndexInWindow)
+        )
+
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+
+            var first: RichContentVerdictBackfill.Batch?
+            var draining: RichContentVerdictBackfill.Batch?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                first = try await backfill.prepareBatch(in: context, after: nil, limit: 10)
+                draining = try await backfill.prepareBatch(in: context, after: drainingCursor, limit: 10)
+            }
+
+            XCTAssertEqual(first?.didDrain, false, "\(statistics)")
+            XCTAssertEqual(first?.examinedCount, 10, "\(statistics)")
+            XCTAssertEqual(draining?.didDrain, true, "\(statistics)")
+            let batchPlans = plans.filter { $0.reads("ZMESSAGE") && $0.sql.contains("ZINTERNALDATE >=") }
+            XCTAssertEqual(batchPlans.count, 2, "\(statistics):\n\(plans)")
+            for plan in batchPlans {
+                XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+                XCTAssertTrue(
+                    plan.steps.contains { $0.hasPrefix("SEARCH") && $0.contains("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan)"
+                )
+            }
+            // The window's reference, the newest received row's date, read in date order
+            // off the same index, one row, before each batch.
+            let newestPlans = plans.filter {
+                $0.reads("ZMESSAGE") && $0.sql.contains("ORDER BY t0.ZINTERNALDATE DESC") && !$0.sql.contains("ZINTERNALDATE >=")
+            }
+            XCTAssertEqual(newestPlans.count, 2, "\(statistics):\n\(plans)")
+            for plan in newestPlans {
+                XCTAssertTrue(
+                    plan.indexes(on: "ZMESSAGE").contains { $0.hasPrefix("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan)"
+                )
             }
         }
     }

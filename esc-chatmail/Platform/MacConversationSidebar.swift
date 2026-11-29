@@ -168,10 +168,17 @@ struct MacConversationSidebar: View {
                         Button {
                             viewModel.toggleConversationReadState(withID: item.id)
                         } label: {
+                            // Named as the iPhone row's accessibility action for it is.
                             if item.snapshot.inboxUnreadCount > 0 {
-                                SwiftUI.Label("Read", systemImage: "envelope.open")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: true).name,
+                                    systemImage: "envelope.open"
+                                )
                             } else {
-                                SwiftUI.Label("Unread", systemImage: "envelope.badge")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: false).name,
+                                    systemImage: "envelope.badge"
+                                )
                             }
                         }
                         .tint(.blue)
@@ -179,6 +186,10 @@ struct MacConversationSidebar: View {
                 }
             }
         }
+        // The rows' timestamps redraw when the day changes (`CalendarDayClockModifier`): the
+        // sidebar stays on screen for the whole sign-in, often past midnight. Set on the list,
+        // not above the split view, where the open chat is.
+        .calendarDayClock()
         // The style that draws Messages' list on the Mac: an inset, rounded selection and
         // separators that start at the text. `.sidebar` draws neither (measured off screen on
         // macOS 27.2; `docs/mac-imessage-ui-plan.md`, "Spike results").

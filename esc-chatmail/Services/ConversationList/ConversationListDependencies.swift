@@ -11,9 +11,14 @@ struct ConversationListDependencies {
     let conversationManager: ConversationManager
     /// Source of `.syncCompleted` for the launch repair's re-arm.
     var notificationCenter: NotificationCenter = .default
-    /// Priority of the launch repair's store sweeps; see
+    /// Priority of the launch repair's leased passes; see
     /// `ConversationLaunchRepairCoordinator.init`'s `repairTaskPriority`.
-    var launchRepairTaskPriority: TaskPriority? = .background
+    var launchRepairTaskPriority: TaskPriority? = .utility
+    /// Whether a launch repair pass of a kind stops for now; see
+    /// `ConversationLaunchRepairCoordinator.init`'s `deviceIsConstrained`.
+    var launchRepairDeviceIsConstrained: @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool = {
+        LaunchPassPowerPolicy.currentDeviceShouldStop($0)
+    }
     let makeConversationSearchService: @MainActor () -> ConversationSearchService
     let makeConversationSelectionService: @MainActor () -> ConversationSelectionService
     let makeConversationFilterService: @MainActor () -> ConversationFilterService

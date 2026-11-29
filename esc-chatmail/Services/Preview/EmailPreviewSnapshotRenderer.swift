@@ -11,6 +11,9 @@ struct EmailPreviewSnapshotRequest {
     let isDarkMode: Bool
     let senderEmail: String?
     let message: Message?
+    /// The pipeline's values of `html` (`HTMLPreviewDerivedValues`); nil works them out here, on
+    /// the main actor, as before.
+    var derivedValues: HTMLPreviewDerivedValues? = nil
 }
 
 struct EmailPreviewSnapshotResult {
@@ -18,6 +21,14 @@ struct EmailPreviewSnapshotResult {
     let displayHeight: CGFloat
     let pixelScale: CGFloat
     let cacheKey: String
+    /// Every image in the capture loaded or could not load at any later render (blocked on
+    /// purpose, or not http(s)), and every `cid:` image in the capture was supplied or will never
+    /// be (`HTMLPreviewSnapshotImageOutcome`). An incomplete
+    /// snapshot is shown like any other and is never a failure, which would swap the card for a
+    /// live web view; it is only not kept on disk (`EmailPreviewSnapshotCache.store`), so a later
+    /// view, after images can load, renders it again (architecture review 2026-11,
+    /// `web-content-rendering#3`).
+    let isComplete: Bool
 }
 
 struct EmailPreviewSnapshotRenderAccountGeneration: Equatable, Sendable {
@@ -29,6 +40,9 @@ enum EmailPreviewSnapshotRenderError: Error {
     case navigationFailed(Error)
     case timeout
     case snapshotUnavailable
+    /// The private-network rule list was still compiling when the render's bounded wait for it
+    /// ended, so no session was built (`EmailWebContentNetworkRules`).
+    case networkRulesPending
 }
 
 enum EmailPreviewSnapshotAppearance {
@@ -364,9 +378,20 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
     static let shared = EmailPreviewSnapshotRenderer()
 
     private let scheduler: any EmailPreviewSnapshotRenderScheduling
+    private let networkRules: EmailWebContentNetworkRules
+    /// How long a render waits for the private-network rule list before it gives up with
+    /// `networkRulesPending`. The list compiles in milliseconds at launch; this bounds a render's
+    /// wait, which the scheduler's close awaits, should a compile not answer.
+    private let networkRulesWaitNanoseconds: UInt64
 
-    init(scheduler: (any EmailPreviewSnapshotRenderScheduling)? = nil) {
+    init(
+        scheduler: (any EmailPreviewSnapshotRenderScheduling)? = nil,
+        networkRules: EmailWebContentNetworkRules? = nil,
+        networkRulesWaitNanoseconds: UInt64 = 5_000_000_000
+    ) {
         self.scheduler = scheduler ?? EmailPreviewSnapshotRenderScheduler.shared
+        self.networkRules = networkRules ?? .shared
+        self.networkRulesWaitNanoseconds = networkRulesWaitNanoseconds
     }
 
     func render(request: EmailPreviewSnapshotRequest) async throws -> EmailPreviewSnapshotResult {
@@ -381,12 +406,26 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
         expectedAccountGeneration: EmailPreviewSnapshotRenderAccountGeneration?
     ) async throws -> EmailPreviewSnapshotResult {
         try Task.checkCancellation()
+        let networkRules = networkRules
+        let networkRulesWaitNanoseconds = networkRulesWaitNanoseconds
         return try await scheduler.render(
             request: request,
             expectedAccountGeneration: expectedAccountGeneration
         ) {
             try Task.checkCancellation()
-            let session = try EmailPreviewSnapshotRenderSession(request: request)
+            // Bounded and cancellation-aware: the scheduler's account-transition close cancels
+            // and awaits this operation, and must not wait on WebKit's compile.
+            guard await networkRules.waitUntilLoadingPermitted(
+                timeoutNanoseconds: networkRulesWaitNanoseconds
+            ) else {
+                try Task.checkCancellation()
+                throw EmailPreviewSnapshotRenderError.networkRulesPending
+            }
+            try Task.checkCancellation()
+            let session = try EmailPreviewSnapshotRenderSession(
+                request: request,
+                networkRules: networkRules
+            )
             return try await withTaskCancellationHandler {
                 try await session.render()
             } onCancel: {
@@ -428,19 +467,35 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private var didComplete = false
     private let scale: CGFloat
 
-    init(request: EmailPreviewSnapshotRequest) throws {
+    var scaleForTesting: CGFloat {
+        scale
+    }
+
+    init(
+        request: EmailPreviewSnapshotRequest,
+        networkRules: EmailWebContentNetworkRules? = nil
+    ) throws {
         guard request.containerWidth > 1 else {
             throw EmailPreviewSnapshotRenderError.invalidWidth
         }
 
         self.request = request
+        // The width estimate is three regex passes over the whole HTML; the pipeline made it off
+        // the main actor where it built the payload.
+        let estimatedLayoutWidth = request.derivedValues.map(\.estimatedLayoutWidth)
+            ?? HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: request.html)
         self.scale = HTMLPreviewScaleCalculator.previewScale(
             defaultScale: 0.5,
             containerWidth: request.containerWidth,
-            html: request.html
+            estimatedLayoutWidth: estimatedLayoutWidth
         )
 
         let configuration = WKWebViewConfiguration()
+        // A render never loads without the private-network rule list while it compiles; the
+        // renderer waits for it before building a session, so this refusal is the backstop.
+        guard (networkRules ?? .shared).attach(to: configuration.userContentController) else {
+            throw EmailPreviewSnapshotRenderError.networkRulesPending
+        }
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
 
         let cidHandler = CIDSchemeHandler(message: request.message)
@@ -556,6 +611,11 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             webView.layoutIfNeeded()
             guard !didComplete else { return }
 
+            // No wait for images: `didFinish` already waited for the ones the page loads eagerly,
+            // and a longer wait would only delay a card whose images will not come.
+            let imageOutcome = await readImageOutcome(displayHeight: displayHeight)
+            guard !didComplete else { return }
+
             let image = try await snapshot(displayHeight: displayHeight)
             guard !didComplete else { return }
 
@@ -570,12 +630,33 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
                         image: image,
                         displayHeight: displayHeight,
                         pixelScale: image.scale,
-                        cacheKey: request.cacheKey
+                        cacheKey: request.cacheKey,
+                        isComplete: imageOutcome?.isComplete(
+                            unavailableContentIDs: cidHandler.unavailableContentIDs
+                        ) ?? false
                     )
                 )
             )
         } catch {
             finish(.failure(error))
+        }
+    }
+
+    /// The images in the capture; nil when the probe fails, which reads as incomplete, so a render
+    /// whose outcome cannot be read is not stored.
+    private func readImageOutcome(displayHeight: CGFloat) async -> HTMLPreviewSnapshotImageOutcome? {
+        let script = HTMLPreviewSnapshotImageOutcomeScript.script(
+            captureWidth: request.containerWidth,
+            captureHeight: displayHeight
+        )
+        return await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(script) { result, error in
+                guard error == nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: HTMLPreviewSnapshotImageOutcome(scriptResult: result))
+            }
         }
     }
 
@@ -653,10 +734,10 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if navigationAction.navigationType == .other || navigationAction.navigationType == .reload {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
+        let allows = EmailPreviewNavigationPolicy.allows(
+            navigationType: navigationAction.navigationType,
+            url: navigationAction.request.url
+        )
+        decisionHandler(allows ? .allow : .cancel)
     }
 }

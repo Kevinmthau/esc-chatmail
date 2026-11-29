@@ -1,7 +1,7 @@
 import XCTest
 @testable import esc_chatmail
 
-/// `ExternalURLOpener.open(_:on:systemCanOpen:systemOpen:)` runs both platforms' scheme rules under
+/// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)` runs both platforms' scheme rules under
 /// the iOS test plan, with recording closures in place of `UIApplication.canOpenURL` and of
 /// `NSWorkspace.open` / `UIApplication.open`.
 ///
@@ -13,11 +13,15 @@ final class ExternalURLOpenerTests: XCTestCase {
     private var queried: [URL] = []
     private var opened: [URL] = []
 
+    /// The schemes these tests give the opener as the app's own, apart from the test host's bundle.
+    private let appURLSchemes: Set<String> = ["com.googleusercontent.apps.123-abc"]
+
     private func open(_ string: String, on platform: AppPlatform, systemCanOpen: Bool) throws {
         let url = try XCTUnwrap(URL(string: string))
         ExternalURLOpener.open(
             url,
             on: platform,
+            appURLSchemes: appURLSchemes,
             systemCanOpen: {
                 queried.append($0)
                 return systemCanOpen
@@ -29,7 +33,7 @@ final class ExternalURLOpenerTests: XCTestCase {
     /// The Mac never asks the system: even a query that would answer yes does not widen its list.
     ///
     /// Revert-check: removing the `.macOS` guard from
-    /// `ExternalURLOpener.open(_:on:systemCanOpen:systemOpen:)` makes this fail; the Mac then hands
+    /// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)` makes this fail; the Mac then hands
     /// `smb:` to `NSWorkspace.open`, which mounts the share.
     func testOpen_onMac_otherAppScheme_neverReachesSystem() throws {
         try open("smb://attacker.example/share", on: .macOS, systemCanOpen: true)
@@ -51,7 +55,7 @@ final class ExternalURLOpenerTests: XCTestCase {
     /// no Mail, Phone or FaceTime to claim them, so iOS must not ask it for the shared list.
     ///
     /// Revert-check: dropping `opensOnEveryPlatform ||` from the `.iOS` guard in
-    /// `ExternalURLOpener.open(_:on:systemCanOpen:systemOpen:)`, so every link waits on the query
+    /// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)`, so every link waits on the query
     /// again, makes this fail.
     func testOpen_oniOS_everyPlatformScheme_opensWithoutAskingSystem() throws {
         let links = [
@@ -73,7 +77,7 @@ final class ExternalURLOpenerTests: XCTestCase {
     }
 
     /// Revert-check: opening unconditionally on iOS (dropping the `.iOS` guard in
-    /// `ExternalURLOpener.open(_:on:systemCanOpen:systemOpen:)`) makes this fail.
+    /// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)`) makes this fail.
     func testOpen_oniOS_otherScheme_systemRefuses_neverReachesSystem() throws {
         try open("zoommtg://zoom.us/join?confno=123", on: .iOS, systemCanOpen: false)
 
@@ -85,10 +89,39 @@ final class ExternalURLOpenerTests: XCTestCase {
     /// Files app claims it), where the Mac refuses it.
     ///
     /// Revert-check: applying the Mac's rule on every platform in
-    /// `ExternalURLOpener.open(_:on:systemCanOpen:systemOpen:)` makes this fail.
+    /// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)` makes this fail.
     func testOpen_oniOS_otherScheme_systemAccepts_reachesSystem() throws {
         try open("smb://fileserver.example.com/share", on: .iOS, systemCanOpen: true)
 
         XCTAssertEqual(opened, [URL(string: "smb://fileserver.example.com/share")!])
+    }
+
+    /// iOS's `canOpenURL` accepts the app's own Google sign-in redirect scheme, so the opener
+    /// refuses it before asking (architecture review 2026-11, `security-privacy#6`): a link in an
+    /// email must not reach the app's sign-in redirect handling. Other schemes the query accepts
+    /// still open (`testOpen_oniOS_otherScheme_systemAccepts_reachesSystem`).
+    ///
+    /// Revert-check: removing the app-scheme guard from the `.iOS` case of
+    /// `ExternalURLOpener.open(_:on:appURLSchemes:systemCanOpen:systemOpen:)` fails this.
+    func testOpen_oniOS_appsOwnURLScheme_isRefusedBeforeAskingSystem() throws {
+        try open("com.googleusercontent.apps.123-abc:/oauth2redirect?code=stolen", on: .iOS, systemCanOpen: true)
+        try open("COM.GOOGLEUSERCONTENT.APPS.123-ABC:/oauth2redirect", on: .iOS, systemCanOpen: true)
+
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(queried, [])
+    }
+
+    /// The app's own schemes are read from its Info.plist, where the redirect scheme is a build
+    /// setting: the test host's bundle registers the resolved `GOOGLE_REDIRECT_URI`, and the
+    /// default the opener uses is that set.
+    ///
+    /// Revert-check: reading `CFBundleURLSchemes` from anything but `CFBundleURLTypes`' entries (an
+    /// empty set) fails this.
+    func testAppURLSchemes_areTheBundlesRegisteredSchemes() {
+        let schemes = EmailLinkSchemePolicy.appURLSchemes(in: .main)
+
+        XCTAssertFalse(schemes.isEmpty)
+        XCTAssertTrue(schemes.allSatisfy { $0.hasPrefix("com.googleusercontent.apps.") }, "\(schemes)")
+        XCTAssertEqual(EmailLinkSchemePolicy.appURLSchemes, schemes)
     }
 }

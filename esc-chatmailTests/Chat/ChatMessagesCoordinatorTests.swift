@@ -1,6 +1,7 @@
 import XCTest
 import CoreData
 import Combine
+import SwiftUI
 @testable import esc_chatmail
 
 /// Every fixture, save, and assertion goes through the suite's `viewContext`, a
@@ -55,8 +56,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -111,8 +110,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -172,8 +169,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -284,8 +279,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     }
                 )
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { nanoseconds in
                 sleepCalls.append(nanoseconds)
             }
@@ -426,8 +419,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 groupingRequests.append(senderEmails)
                 return [:]
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -914,6 +905,296 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
     }
 
+    // MARK: - Text size (architecture review 2026-11, gap-accessibility-architecture#4)
+
+    /// The reader is at rest at the bottom, the reveal's follow long expired, and changes the text
+    /// size: the first report under the new size carries the growth with the anchor pushed off,
+    /// and the follow that change arms answers it with one unanimated scroll to the bottom.
+    ///
+    /// Revert-check: deleting `armFreshPostRevealBottomFollow()` from
+    /// `ChatMessagesCoordinator.armBottomFollowForTextSizeChangeIfDue` fails this (no scroll).
+    func testTextSizeChange_atRestAtTheBottomAfterTheFollowExpired_scrollsToTheBottomOnce() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+    }
+
+    /// The same growth under an unchanged text size goes unanswered: an expired follow stays deaf
+    /// to ordinary growth, and only a change of size arms a new one.
+    ///
+    /// Revert-check: setting `isFirstReportUnderNewTextSize` to `true` for every report in
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` fails this.
+    func testGrowthUnderTheSameTextSize_afterTheFollowExpired_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .large
+        ) { _ in
+            XCTFail("Growth with no change of text size must not revive an expired follow")
+        }
+    }
+
+    /// The follow a change of size arms is an ordinary bounded one: it answers later growth (the
+    /// composer's, a row the lazy stack measures again) within its grace, and nothing after it.
+    ///
+    /// Revert-check: lengthening the grace in `ChatMessagesCoordinator.armFreshPostRevealBottomFollow`
+    /// (`postRevealBottomFollowGracePeriod` replaced by `maximumPostRevealBottomFollowLifetime`)
+    /// fails the last assertion.
+    func testTextSizeChange_armsABoundedFollow_thatAnswersLaterGrowthOnlyWithinItsGrace() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -400,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("The scroll landing at the bottom must not scroll again") }
+
+        clock.now += 1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -400,
+            contentHeight: 560,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll, Self.postRevealLayoutScroll])
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -460,
+            contentHeight: 560,
+            textSize: .accessibility2
+        ) { _ in XCTFail("The scroll landing at the bottom must not scroll again") }
+
+        clock.now += 3.1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -460,
+            contentHeight: 620,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+        XCTAssertEqual(anchorSteps.count, 2, "The follow must expire like any other: \(anchorSteps)")
+    }
+
+    /// A reader moved into history by a trackpad, a mouse wheel or VoiceOver has no takeover;
+    /// what keeps them there is that the anchor was not on screen before the change.
+    ///
+    /// Revert-check: dropping `wasBottomAnchorVisible` from
+    /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this.
+    func testTextSizeChange_withTheAnchorOffscreenBeforeTheChange_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300,
+            textSize: .large
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in
+            XCTFail("A reader in history must not be pulled to the bottom by a change of text size")
+        }
+    }
+
+    /// A change refused (the reader was in history) is still the size the coordinator knows from
+    /// then on: coming back to the bottom later, under that same size, arms nothing, and later
+    /// growth there goes unanswered like any growth after the follow expired.
+    ///
+    /// Revert-check: remembering the size only on a successful arm (`trackedTextSize` set where
+    /// the follow is armed in `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate`, not on
+    /// every report) fails this: the report back at the bottom is then "first" again, and the
+    /// growth after it scrolls.
+    func testRefusedTextSizeChange_isRemembered_soReturningToTheBottomLaterArmsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300,
+            textSize: .large
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A reader in history must not be pulled to the bottom by a change of text size") }
+
+        clock.now += 1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -400,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("Returning to the bottom must not scroll") }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -400,
+            contentHeight: 560,
+            textSize: .accessibility2
+        ) { _ in XCTFail("Growth under a size already known must not be answered after the follow expired") }
+    }
+
+    /// Revert-check: dropping `isUserScrollTakeoverActive` from
+    /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this.
+    func testTextSizeChange_duringAUserScrollTakeover_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleUserScrollInteraction()
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A takeover must keep the change of text size from scrolling") }
+    }
+
+    /// Revert-check: dropping `isUserScrollInteractionActive` from
+    /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this.
+    func testTextSizeChange_withAFingerOnTheTranscript_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            isUserScrollInteractionActive: true,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A finger on the transcript must keep the change of text size from scrolling") }
+    }
+
+    /// Revert-check: dropping `isScrollPhaseUserDriven` from
+    /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this.
+    func testTextSizeChange_inAUserDrivenScrollPhase_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleUserScrollPhaseChange(isUserDriven: true) { _ in
+            XCTFail("Entering a user-driven phase at the bottom must not scroll")
+        }
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A user-driven scroll phase must keep the change of text size from scrolling") }
+    }
+
+    /// Revert-check: dropping `isChatVisible` from `ChatTranscriptTextSizeFollowPolicy.armsFollow`
+    /// fails this (a disappeared chat keeps its reveal and its last anchor reading).
+    func testTextSizeChange_afterTheChatDisappeared_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleDisappear()
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { _ in XCTFail("A chat that is not on screen must not scroll for a change of text size") }
+    }
+
+    /// The hidden pass owns scrolling until the reveal: a change of size during it arms no
+    /// follow, which would take the pass's reports from it, and the pass answers the report itself.
+    ///
+    /// Revert-check: dropping `isTranscriptRevealed` from
+    /// `ChatTranscriptTextSizeFollowPolicy.armsFollow` fails this (the step is the follow's).
+    func testTextSizeChange_duringTheHiddenPass_leavesTheReportToThePass() async throws {
+        let (_, messages) = try makeConversationWithMessages(senderEmails: [
+            "first@example.com",
+            "second@example.com"
+        ])
+        let rows = messages.map { ChatMessageRowModelMapper.map($0) }
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in }
+        )
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        coordinator.handleAppear(
+            messageCount: messages.count,
+            lastMessage: messages.last,
+            visibleMessages: rows,
+            senderGroupingMessages: rows,
+            totalMessageCount: messages.count,
+            isInitialWindowLoaded: true
+        ) { anchorSteps.append($0) }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: 0,
+            contentHeight: 100,
+            viewportHeight: 100,
+            textSize: .large
+        ) { anchorSteps.append($0) }
+        XCTAssertFalse(coordinator.isReadyToShow)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: 0,
+            contentHeight: 300,
+            viewportHeight: 100,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+
+        XCTAssertFalse(
+            anchorSteps.contains(Self.postRevealLayoutScroll),
+            "A follow must not take the hidden pass's reports: \(anchorSteps)"
+        )
+    }
+
+    /// During a compensated shift the hold's settle check owns the anchor: the report carrying
+    /// the new size's growth starts no scroll of its own, follow armed or not.
+    ///
+    /// Revert-check: deleting `if isPostRevealBottomFollowArmed { return }` from the
+    /// compensated-shift branch of `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate`
+    /// fails this. HONEST SCOPE: it passes with the text-size arm deleted too; it pins only that
+    /// the arm starts no scroll mid-shift.
+    func testTextSizeChange_duringACompensatedShift_leavesTheAnchorToTheSettleCheck() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        coordinator.handleCompensatedInsetGrowth(settlingIn: 0.5) { anchorSteps.append($0) }
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            textSize: .accessibility2
+        ) { anchorSteps.append($0) }
+
+        XCTAssertFalse(
+            anchorSteps.contains(Self.postRevealLayoutScroll),
+            "Mid-shift the settle check owns the anchor: \(anchorSteps)"
+        )
+    }
+
     func testPostRevealBottomFollowStopsOnDisappear() async throws {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "first@example.com",
@@ -984,6 +1265,25 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         }
     }
 
+    /// Every drag start reports a user scroll, and the session forwards each coordinator
+    /// publish to the transcript's body. A takeover that is already on publishes nothing.
+    ///
+    /// Revert-check: assigning `isUserScrollTakeoverActive = true` unconditionally in
+    /// `ChatMessagesCoordinator.handleUserScrollInteraction` publishes once more.
+    func testUserScrollInteraction_takeoverAlreadyActive_publishesNothing() async throws {
+        let (coordinator, rows) = try makeParkedTestCoordinator()
+        await revealAtContentEnd(coordinator, rows: rows)
+        coordinator.handleUserScrollInteraction()
+        XCTAssertTrue(coordinator.isUserScrollTakeoverActive)
+
+        var publishes = 0
+        let cancellable = coordinator.objectWillChange.sink { publishes += 1 }
+        coordinator.handleUserScrollInteraction()
+
+        XCTAssertEqual(publishes, 0)
+        withExtendedLifetime(cancellable) {}
+    }
+
     func testUserScrollDuringInitialRevealCancelsLatestWindowLoads() async throws {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "first@example.com",
@@ -1033,8 +1333,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1233,6 +1531,130 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
 
         XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+    }
+
+    /// An arrival marked read at the bottom of the open chat is announced in the same turn
+    /// (architecture review 2026-11, gap-accessibility-architecture#2). Which of a layout's IDs
+    /// are announced is `testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked`'s.
+    ///
+    /// Revert-check: dropping the `announceArrivals(markedMessageIDs)` call in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` leaves the announcements empty.
+    func testArrivalAtLatestVisibleWindow_announcesTheArrivalInTheTurnItIsMarked() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        let arrivalID = makeMessageObjectID("announced-arrival")
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(coordinator, event: event, messageIDsInLatestWindow: [arrivalID])
+
+        XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+        XCTAssertEqual(announcedArrivalIDs, markedArrivalIDs)
+    }
+
+    /// Only what the mark actually marked is announced: of a layout's arrivals, the mark answers
+    /// the unread INBOX ones alone (`ChatViewModel.markUnreadInboxMessagesAsReadIfNeeded`), so the
+    /// echo of the user's reply and a message already read are left out.
+    ///
+    /// Revert-check: `announceArrivals(verifiedMessageIDs)` in place of
+    /// `announceArrivals(markedMessageIDs)` in `ChatMessagesCoordinator.handleLatestWindowLayout`
+    /// fails this.
+    func testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked() {
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let arrivalID = makeMessageObjectID("marked-arrival")
+        let echoID = makeMessageObjectID("reply-echo")
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            markedUnreadInboxMessageIDs: { ids in ids.filter { $0 == arrivalID } },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID, echoID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(coordinator, event: event, messageIDsInLatestWindow: [arrivalID, echoID])
+
+        XCTAssertEqual(announcedArrivalIDs, [[arrivalID]])
+    }
+
+    /// An arrival the chat does not mark read (the chat covered, or in the background) is not
+    /// announced either.
+    ///
+    /// Revert-check: announcing before the `isChatActiveAndUncovered` guard in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` fails this.
+    func testArrivalWhileCovered_announcesNothing() {
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        let arrivalID = makeMessageObjectID("covered-arrival")
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(
+            coordinator,
+            event: event,
+            messageIDsInLatestWindow: [arrivalID],
+            isChatActiveAtLayout: false
+        )
+
+        XCTAssertTrue(announcedArrivalIDs.isEmpty)
+    }
+
+    /// A reply of the user's that leaves `.sending` for Not sent is announced while someone
+    /// can be looking at the chat, and not while it is covered.
+    ///
+    /// Revert-check: dropping `isChatActiveAndUncovered` from the guard in
+    /// `ChatMessagesCoordinator.handleOwnSendStatusesChange` fails the second assertion;
+    /// dropping the `announcer.announceSendOutcomes` call fails the first.
+    func testOwnSendStatusChange_announcesAFailedReplyOnlyWhileUncovered() {
+        var spoken: [String] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            announcer: ChatAnnouncer(post: { spoken.append($0) })
+        )
+        handleEmptyAppear(coordinator)
+        let reply = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "reply-\(UUID().uuidString)")
+
+        coordinator.handleOwnSendStatusesChange(
+            old: [reply: .sending],
+            new: [reply: .notSent],
+            isChatActiveAndUncovered: true
+        )
+        XCTAssertEqual(spoken, ["Your message was not sent"])
+
+        coordinator.handleOwnSendStatusesChange(
+            old: [reply: .sending],
+            new: [reply: .deliveryUnknown],
+            isChatActiveAndUncovered: false
+        )
+        XCTAssertEqual(spoken, ["Your message was not sent"])
     }
 
     func testArrivalWhileScrolledUpDoesNotMarkUnreadAsRead() {
@@ -1552,8 +1974,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1602,8 +2022,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1669,8 +2087,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     "alice@example.com": "group:alice@example.com"
                 ]
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1733,12 +2149,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     }
                 )
             },
-            invalidateContactsCache: {
-                XCTFail("Internal person refresh should not clear the full contacts cache")
-            },
-            clearPersonCache: {
-                XCTFail("Internal person refresh should not clear the full person cache")
-            },
             sleep: { _ in }
         )
 
@@ -1779,8 +2189,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1850,8 +2258,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1923,8 +2329,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2022,8 +2426,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { delay in
                 guard isTrackingTakeoverReleaseSleeps else { return }
                 takeoverReleaseSleepDelays.append(delay)
@@ -2179,8 +2581,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2239,8 +2639,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2316,8 +2714,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in },
             ensureVisibleMessage: { messageObjectID in
                 ensuredMessageIDs.append(messageObjectID)
@@ -4135,8 +4531,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4228,8 +4622,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in },
             ensureVisibleMessage: { _ in
                 unexpectedPostDisappearEnsure.fulfill()
@@ -4282,8 +4674,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4399,8 +4789,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4507,8 +4895,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4564,8 +4950,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4643,8 +5027,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -5693,8 +6075,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { nanoseconds in
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
@@ -5768,67 +6148,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(
             anchorSteps.filter { $0.logMessage == "ChatView animated scroll -> bottom anchor" }.count,
             animatedScrollCount + 1
-        )
-    }
-
-    func testHandleContactStoreDidChange_refreshesCachesAndSenderGrouping() async throws {
-        let (_, messages) = try makeConversationWithMessages(senderEmails: [
-            "Alice@Example.com",
-            "alice@example.com",
-            "bob@example.com"
-        ])
-        let rows = messages.map { ChatMessageRowModelMapper.map($0) }
-
-        var invalidateContactsCacheCount = 0
-        var clearPersonCacheCount = 0
-        var loadResolvedDisplayNameCount = 0
-        var groupingRequests: [[String]] = []
-
-        let coordinator = ChatMessagesCoordinator(
-            loadLatestWindowIfNeeded: { _ in },
-            markConversationAsReadIfNeeded: {},
-            initializeReplyingTo: { _ in },
-            updateReplyingToIfNewSubject: { _ in },
-            loadResolvedDisplayName: {
-                loadResolvedDisplayNameCount += 1
-            },
-            prefetchSenderContacts: { _ in },
-            cancelPrefetch: {},
-            loadSenderGroupingKeys: { senderEmails in
-                groupingRequests.append(senderEmails)
-                return Dictionary(
-                    uniqueKeysWithValues: senderEmails.map { email in
-                        let normalizedEmail = EmailNormalizer.normalize(email)
-                        return (normalizedEmail, "group:\(normalizedEmail)")
-                    }
-                )
-            },
-            invalidateContactsCache: {
-                invalidateContactsCacheCount += 1
-            },
-            clearPersonCache: {
-                clearPersonCacheCount += 1
-            },
-            sleep: { _ in }
-        )
-
-        coordinator.handleContactStoreDidChange(senderGroupingMessages: rows)
-
-        await waitUntil {
-            coordinator.contactRefreshToken == 1 &&
-                groupingRequests.count == 1
-        }
-
-        XCTAssertEqual(invalidateContactsCacheCount, 1)
-        XCTAssertEqual(clearPersonCacheCount, 1)
-        XCTAssertEqual(loadResolvedDisplayNameCount, 1)
-        XCTAssertEqual(groupingRequests, [["Alice@Example.com", "bob@example.com"]])
-        XCTAssertEqual(
-            coordinator.senderRunKey(
-                for: rows[0],
-                isEffectivelyOneToOneConversation: true
-            ),
-            "group:alice@example.com"
         )
     }
 
@@ -5973,7 +6292,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             coordinator.handleBottomAnchorGeometryUpdate(
                 isBottomAnchorVisible: false,
                 hasBottomAnchorGeometry: false,
-                isNewestRowRealized: true
+                isNewestRowRealized: true,
+                textSize: .large
             ) { step in
                 anchorSteps.append(step)
             }
@@ -6575,7 +6895,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             coordinator.handleBottomAnchorGeometryUpdate(
                 isBottomAnchorVisible: false,
                 hasBottomAnchorGeometry: false,
-                isNewestRowRealized: true
+                isNewestRowRealized: true,
+                textSize: .large
             ) { step in
                 anchorSteps.append(step)
             }
@@ -6592,7 +6913,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         coordinator.handleBottomAnchorGeometryUpdate(
             isBottomAnchorVisible: false,
             hasBottomAnchorGeometry: false,
-            isNewestRowRealized: true
+            isNewestRowRealized: true,
+            textSize: .large
         ) { _ in
             XCTFail("The wall-clock fallback reveal must not issue an initial scroll")
         }
@@ -7314,7 +7636,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             coordinator.handleBottomAnchorGeometryUpdate(
                 isBottomAnchorVisible: false,
                 hasBottomAnchorGeometry: false,
-                isNewestRowRealized: false
+                isNewestRowRealized: false,
+                textSize: .large
             ) { anchorSteps.append($0) }
             XCTAssertEqual(anchorSteps.dropFirst(2 * probe).first, Self.realizationNudgeStep)
             XCTAssertFalse(
@@ -7360,7 +7683,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             coordinator.handleBottomAnchorGeometryUpdate(
                 isBottomAnchorVisible: false,
                 hasBottomAnchorGeometry: false,
-                isNewestRowRealized: false
+                isNewestRowRealized: false,
+                textSize: .large
             ) { anchorSteps.append($0) }
             await waitUntil {
                 coordinator.initialAnchorGeometryCheckID != geometryCheckID
@@ -7373,7 +7697,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         coordinator.handleBottomAnchorGeometryUpdate(
             isBottomAnchorVisible: false,
             hasBottomAnchorGeometry: false,
-            isNewestRowRealized: false
+            isNewestRowRealized: false,
+            textSize: .large
         ) { anchorSteps.append($0) }
         await waitUntil {
             coordinator.initialAnchorGeometryCheckID != geometryCheckID
@@ -8062,12 +8387,246 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(waits, [4_000_000_000, 500_000_000, 1_000_000_000])
     }
 
+    // MARK: - Reveal outcome
+
+    /// A pass that sees the anchor and the newest row through its
+    /// stabilization reports `.confirmed`, once, after it has revealed.
+    ///
+    /// Revert-check: reporting `.timeLimitReached` for every reveal in
+    /// `ChatMessagesCoordinator.completeInitialReveal` (in place of its
+    /// `outcome`) fails the comparison.
+    func testRevealOutcome_confirmedPass_reportsConfirmedOnceAfterTheReveal() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        var wasReadyAtReport: [Bool] = []
+        // Weak: the coordinator holds this closure, and a strong box would keep it alive past
+        // the test.
+        weak var coordinatorForReport: ChatMessagesCoordinator?
+        let (coordinator, rows) = try makeParkedTestCoordinator(onInitialReveal: { outcome in
+            outcomes.append(outcome)
+            wasReadyAtReport.append(coordinatorForReport?.isReadyToShow ?? false)
+        })
+        coordinatorForReport = coordinator
+
+        appear(coordinator, rows: rows) { _ in
+            XCTFail("A visible initial anchor must not request a scroll")
+        }
+        XCTAssertEqual(outcomes, [], "Nothing is reported before the reveal")
+        await confirmInitialBottomAnchor(coordinator)
+
+        XCTAssertEqual(outcomes, [.confirmed(realizationNudges: 0)])
+        XCTAssertEqual(wasReadyAtReport, [true], "Reported once `isReadyToShow` is published")
+    }
+
+    /// A pass that had to nudge the newest row into the hierarchy before it
+    /// confirmed says so: a runtime that leaves the tail unrealized and is
+    /// rescued by the nudge reads differently from one that realizes it.
+    ///
+    /// Revert-check: `.confirmed(realizationNudges: 0)` in place of
+    /// `pass.realizationNudgesIssued` at the confirming call in
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` fails the
+    /// comparison.
+    func testRevealOutcome_confirmedAfterANudge_reportsOneNudge() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(onInitialReveal: { outcomes.append($0) })
+        appear(coordinator, rows: rows) { _ in }
+
+        var geometryCheckID = coordinator.initialAnchorGeometryCheckID
+        reportParkedTestGeometry(coordinator, contentMinY: Self.contentEndMinY) { _ in }
+        await waitUntil { coordinator.initialAnchorGeometryCheckID != geometryCheckID }
+        geometryCheckID = coordinator.initialAnchorGeometryCheckID
+        reportParkedTestGeometry(
+            coordinator,
+            isNewestRowRealized: false,
+            contentMinY: Self.contentEndMinY
+        ) { _ in }
+        await waitUntil { coordinator.initialAnchorGeometryCheckID != geometryCheckID }
+        await confirmInitialBottomAnchor(
+            coordinator,
+            contentMinY: Self.contentEndMinY,
+            contentHeight: Self.parkedTestContentHeight,
+            viewportHeight: Self.parkedTestViewportHeight
+        )
+
+        XCTAssertEqual(outcomes, [.confirmed(realizationNudges: 1)])
+    }
+
+    /// Offscreen reports with no growth spend the retry budget, and the
+    /// reveal that ends it reports `.attemptsExhausted`.
+    ///
+    /// Revert-check: `outcome: .attemptsExhausted` in the budget branch of
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` replaced by
+    /// `.confirmed` fails the comparison.
+    func testRevealOutcome_retryBudgetSpent_reportsAttemptsExhausted() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(onInitialReveal: { outcomes.append($0) })
+        appear(coordinator, rows: rows) { _ in }
+
+        for _ in 0..<2 {
+            let geometryCheckID = coordinator.initialAnchorGeometryCheckID
+            coordinator.handleBottomAnchorGeometryUpdate(isBottomAnchorVisible: false) { _ in }
+            await waitUntil { coordinator.initialAnchorGeometryCheckID != geometryCheckID }
+        }
+        coordinator.handleBottomAnchorGeometryUpdate(isBottomAnchorVisible: false) { _ in }
+
+        XCTAssertTrue(coordinator.isReadyToShow)
+        XCTAssertEqual(outcomes, [.attemptsExhausted])
+    }
+
+    /// A geometry report after the pass's wall-clock deadline reveals it and
+    /// reports `.timeLimitReached`.
+    ///
+    /// Revert-check: `outcome: .timeLimitReached` in the deadline branch of
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` replaced by
+    /// `.attemptsExhausted` fails the comparison.
+    func testRevealOutcome_reportPastTheDeadline_reportsTimeLimitReached() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        var currentTime: TimeInterval = 1_000
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            now: { currentTime },
+            onInitialReveal: { outcomes.append($0) }
+        )
+        appear(coordinator, rows: rows) { _ in }
+
+        currentTime = 1_003.2
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: 0,
+            contentHeight: 100
+        ) { _ in
+            XCTFail("The time-limit reveal must not scroll")
+        }
+
+        XCTAssertTrue(coordinator.isReadyToShow)
+        XCTAssertEqual(outcomes, [.timeLimitReached])
+    }
+
+    /// A pass that no geometry report reaches by its deadline is revealed by
+    /// its watchdog, which reports `.watchdog`.
+    ///
+    /// Revert-check: `outcome: .watchdog` in
+    /// `ChatMessagesCoordinator.armInitialRevealWatchdog` replaced by
+    /// `.timeLimitReached` fails the comparison.
+    func testRevealOutcome_noGeometryByTheDeadline_reportsWatchdog() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let watchdogGate = ParkedSleepGate()
+        var currentTime: TimeInterval = 1_000
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            now: { currentTime },
+            watchdogSleep: { _ in
+                while await !watchdogGate.isReleased(), !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            },
+            onInitialReveal: { outcomes.append($0) }
+        )
+        appear(coordinator, rows: rows) { _ in
+            XCTFail("Without geometry nothing may scroll")
+        }
+
+        currentTime = 1_003.5
+        await watchdogGate.release()
+        await waitUntil { coordinator.isReadyToShow }
+
+        XCTAssertEqual(outcomes, [.watchdog])
+    }
+
+    /// A drag during the pass reveals the transcript at once and reports
+    /// `.userScroll`; a second drag, with the transcript revealed, reports
+    /// nothing.
+    ///
+    /// Revert-check: dropping `onInitialReveal(.userScroll)` from
+    /// `ChatMessagesCoordinator.handleUserScrollInteraction` fails the
+    /// comparison.
+    func testRevealOutcome_userScrollDuringThePass_reportsUserScrollOnce() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(onInitialReveal: { outcomes.append($0) })
+        appear(coordinator, rows: rows) { _ in }
+        XCTAssertFalse(coordinator.isReadyToShow)
+
+        coordinator.handleUserScrollInteraction()
+        coordinator.handleUserScrollInteraction()
+
+        XCTAssertTrue(coordinator.isReadyToShow)
+        XCTAssertEqual(outcomes, [.userScroll])
+    }
+
+    /// A conversation with no messages is revealed with nothing to anchor and
+    /// reports `.emptyConversation`; the pass its first message restarts
+    /// reports again when it reveals.
+    ///
+    /// Revert-check: dropping `onInitialReveal(.emptyConversation)` from
+    /// `ChatMessagesCoordinator.startInitialAnchorIfPossible` fails the first
+    /// comparison.
+    func testRevealOutcome_emptyConversationThenFirstMessage_reportsEachReveal() async throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(onInitialReveal: { outcomes.append($0) })
+        coordinator.handleAppear(
+            messageCount: 0,
+            lastMessage: nil,
+            visibleMessages: [],
+            senderGroupingMessages: [],
+            totalMessageCount: 0,
+            isInitialWindowLoaded: true
+        ) { _ in }
+        XCTAssertTrue(coordinator.isReadyToShow)
+        XCTAssertEqual(outcomes, [.emptyConversation])
+
+        coordinator.handleMessageCountChange(
+            oldCount: 0,
+            newCount: rows.count,
+            lastMessage: nil,
+            visibleMessages: rows,
+            totalMessageCount: rows.count,
+            stabilizeBottomAnchor: false,
+            isInitialWindowLoaded: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: false
+        ) { _ in }
+        XCTAssertFalse(coordinator.isReadyToShow, "The first message restarts a hidden pass")
+        await confirmInitialBottomAnchor(coordinator)
+
+        XCTAssertEqual(outcomes, [.emptyConversation, .confirmed(realizationNudges: 0)])
+    }
+
+    /// A top-anchored presentation reveals its rows without a pass and
+    /// reports `.revealedAtTop`.
+    ///
+    /// Revert-check: dropping `onInitialReveal(.revealedAtTop)` from
+    /// `ChatMessagesCoordinator.startInitialAnchorIfPossible` fails the
+    /// comparison.
+    func testRevealOutcome_topPresentation_reportsRevealedAtTop() throws {
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let (_, messages) = try makeConversationWithMessages(senderEmails: ["first@example.com"])
+        let rows = messages.map { ChatMessageRowModelMapper.map($0) }
+        let coordinator = ChatMessagesCoordinator(
+            initialPresentationAnchor: .top,
+            loadLatestWindowIfNeeded: { _ in },
+            markConversationAsReadIfNeeded: {},
+            initializeReplyingTo: { _ in },
+            updateReplyingToIfNewSubject: { _ in },
+            loadResolvedDisplayName: {},
+            prefetchSenderContacts: { _ in },
+            cancelPrefetch: {},
+            loadSenderGroupingKeys: { _ in [:] },
+            sleep: { _ in },
+            onInitialReveal: { outcomes.append($0) }
+        )
+
+        appear(coordinator, rows: rows) { _ in
+            XCTFail("A top-anchored reveal must not scroll")
+        }
+
+        XCTAssertTrue(coordinator.isReadyToShow)
+        XCTAssertEqual(outcomes, [.revealedAtTop])
+    }
+
     private func makeParkedTestCoordinator(
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         now: @escaping ChatMessagesCoordinator.Now = {
             ProcessInfo.processInfo.systemUptime
         },
-        watchdogSleep: @escaping ChatMessagesCoordinator.Sleep = ChatMessagesCoordinator.systemSleep
+        watchdogSleep: @escaping ChatMessagesCoordinator.Sleep = ChatMessagesCoordinator.systemSleep,
+        onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void = { _ in }
     ) throws -> (ChatMessagesCoordinator, [ChatMessageRowModel]) {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "first@example.com",
@@ -8078,7 +8637,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             markUnreadInboxMessagesAsReadIfNeeded: { _ in },
             sleep: sleep,
             now: now,
-            watchdogSleep: watchdogSleep
+            watchdogSleep: watchdogSleep,
+            onInitialReveal: onInitialReveal
         )
         return (coordinator, messages.map { ChatMessageRowModelMapper.map($0) })
     }
@@ -8178,9 +8738,65 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         return (conversation, messages)
     }
 
+    /// The text-size tests' clock, which the coordinator reads through its `now`.
+    private final class TextSizeTestClock {
+        var now: TimeInterval = 1_000
+    }
+
+    private static let postRevealLayoutScroll = ChatMessagesCoordinator.BottomAnchorStep(
+        delay: 0,
+        animated: false,
+        logMessage: "ChatView post-reveal layout scroll -> bottom anchor"
+    )
+
+    /// A revealed transcript whose reveal follow has expired, at rest with the bottom anchor on
+    /// screen under the default text size: content 300 points tall from -200 in a 100-point
+    /// viewport, so its end is the viewport's bottom.
+    private func makeRevealedCoordinatorAtRestWithExpiredFollow(
+        clock: TextSizeTestClock,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> ChatMessagesCoordinator {
+        let (_, messages) = try makeConversationWithMessages(senderEmails: [
+            "first@example.com",
+            "second@example.com"
+        ])
+        let rows = messages.map { ChatMessageRowModelMapper.map($0) }
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            now: { clock.now }
+        )
+        coordinator.handleAppear(
+            messageCount: messages.count,
+            lastMessage: messages.last,
+            visibleMessages: rows,
+            senderGroupingMessages: rows,
+            totalMessageCount: messages.count,
+            isInitialWindowLoaded: true
+        ) { _ in
+            XCTFail("A visible initial anchor must not request a scroll", file: file, line: line)
+        }
+        await confirmInitialBottomAnchor(coordinator, file: file, line: line)
+
+        clock.now += 3.1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -200,
+            contentHeight: 300,
+            textSize: .large
+        ) { _ in
+            XCTFail("An expired follow must not answer growth", file: file, line: line)
+        }
+        return coordinator
+    }
+
     private func makeUnreadCoordinator(
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void,
+        markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
+        announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
+        announcer: ChatAnnouncer? = nil,
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         now: @escaping ChatMessagesCoordinator.Now = {
             ProcessInfo.processInfo.systemUptime
@@ -8191,25 +8807,28 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         isMessagePublished: @escaping ChatMessagesCoordinator.MessagePublicationCheck = {
             _ in false
         },
-        watchdogSleep: @escaping ChatMessagesCoordinator.Sleep = ChatMessagesCoordinator.systemSleep
+        watchdogSleep: @escaping ChatMessagesCoordinator.Sleep = ChatMessagesCoordinator.systemSleep,
+        onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void = { _ in }
     ) -> ChatMessagesCoordinator {
         ChatMessagesCoordinator(
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: markConversationAsReadIfNeeded,
             markUnreadInboxMessagesAsReadIfNeeded: markUnreadInboxMessagesAsReadIfNeeded,
+            markedUnreadInboxMessageIDs: markedUnreadInboxMessageIDs,
+            announceArrivals: announceArrivals,
+            announcer: announcer,
             initializeReplyingTo: { _ in },
             updateReplyingToIfNewSubject: { _ in },
             loadResolvedDisplayName: {},
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: sleep,
             now: now,
             ensureVisibleMessage: ensureVisibleMessage,
             isMessagePublished: isMessagePublished,
-            watchdogSleep: watchdogSleep
+            watchdogSleep: watchdogSleep,
+            onInitialReveal: onInitialReveal
         )
     }
 
@@ -8421,6 +9040,9 @@ private extension ChatMessagesCoordinator {
     /// callers pass the view's realization evidence explicitly, while the
     /// vast majority of coordinator tests model a tail the lazy stack has
     /// realized (the state every test predating the evidence assumed).
+    /// `textSize` defaults to the default text size for the same reason
+    /// again: only the text-size tests change it (a test that calls the
+    /// production method for `hasBottomAnchorGeometry: false` passes it).
     func handleBottomAnchorGeometryUpdate(
         isBottomAnchorVisible: Bool,
         isNewestRowRealized: Bool = true,
@@ -8428,6 +9050,7 @@ private extension ChatMessagesCoordinator {
         contentMinY: CGFloat? = nil,
         contentHeight: CGFloat? = nil,
         viewportHeight: CGFloat? = nil,
+        textSize: DynamicTypeSize = .large,
         scrollAction: @escaping BottomAnchorAction
     ) {
         handleBottomAnchorGeometryUpdate(
@@ -8438,6 +9061,7 @@ private extension ChatMessagesCoordinator {
             contentMinY: contentMinY,
             contentHeight: contentHeight,
             viewportHeight: viewportHeight,
+            textSize: textSize,
             scrollAction: scrollAction
         )
     }

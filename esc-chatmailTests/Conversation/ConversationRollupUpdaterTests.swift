@@ -485,6 +485,38 @@ final class ConversationRollupUpdaterTests: XCTestCase {
         XCTAssertEqual(repairableConversation.snippet, "Older repair preview")
     }
 
+    // Revert-check: dropping `examinedCount < readLimit` from the loop of `repairMissingConversationPreviews` repairs all 250 in the first call.
+    func testRepairMissingConversationPreviews_readsAtMostReadLimitCandidates_andResumesAtNextOffset() async throws {
+        for index in 0..<250 {
+            let date = Date(timeIntervalSince1970: 1_000 + TimeInterval(index))
+            let conversation = ConversationBuilder().withLastMessageDate(date).visible().build(in: context)
+            MessageBuilder()
+                .withId("bounded-repair-\(index)")
+                .withDate(date)
+                .withSnippet("Preview \(index)")
+                .inConversation(conversation)
+                .build(in: context)
+        }
+        try context.save()
+
+        let first = await updater.repairMissingConversationPreviews(in: context, limit: 1_000, readLimit: 200)
+        XCTAssertEqual(first.examinedCount, 200)
+        XCTAssertEqual(first.repairedCount, 200)
+        XCTAssertFalse(first.didDrain)
+        // Every candidate read was repaired, so the next one is first in line again.
+        XCTAssertEqual(first.nextOffset, 0)
+        try context.save()
+
+        let second = await updater.repairMissingConversationPreviews(
+            in: context,
+            limit: 1_000,
+            startingAt: first.nextOffset,
+            readLimit: 200
+        )
+        XCTAssertEqual(second.repairedCount, 50)
+        XCTAssertTrue(second.didDrain)
+    }
+
     func testArchiveMessagelessConversationsArchivesStaleConversationShell() async throws {
         // No createdAt: a legacy row from before the attribute existed, shielded
         // only by the lastMessageDate cutoff.

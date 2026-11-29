@@ -31,12 +31,33 @@ protocol CanonicalEmailContentLoading: Sendable {
         messageId: String,
         bodyStorageURI: String?
     ) -> String?
+
+    /// The message file's signature (`HTMLContentHandler.messageFileSignature`): a stat, not a read.
+    func currentMessageFileSignature(messageId: String) -> String?
+
+    /// The same, within a caller's account generation: nil once that generation is retired. The
+    /// warm takes its token through this, under the generation it reads the body with.
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String?
 }
 
 extension CanonicalEmailContentLoading {
     func currentHTMLSourceSignature(
         messageId: String,
         bodyStorageURI: String?
+    ) -> String? {
+        nil
+    }
+
+    func currentMessageFileSignature(messageId: String) -> String? {
+        nil
+    }
+
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
     ) -> String? {
         nil
     }
@@ -48,13 +69,6 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
     private let contentHandler: HTMLContentHandler
     private let recoveryService: any HTMLContentRecovering
     private let richContentVerdictRefresher: any RichContentVerdictRefreshing
-    private static let previewPaddingRegex: NSRegularExpression? = {
-        try? NSRegularExpression(
-            pattern: "[\\u200B\\u200C\\u200D\\uFEFF\\u00A0\\s]{40,}",
-            options: []
-        )
-    }()
-
     init(
         contentHandler: HTMLContentHandler = .shared,
         recoveryService: any HTMLContentRecovering = HTMLContentRecoveryService.shared,
@@ -360,6 +374,23 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
         )
     }
 
+    func currentMessageFileSignature(messageId: String) -> String? {
+        guard let accountGeneration = contentHandler.captureAccountGeneration() else {
+            return nil
+        }
+        return contentHandler.messageFileSignature(for: messageId, expectedGeneration: accountGeneration)
+    }
+
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String? {
+        guard let expectedAccountGeneration else {
+            return nil
+        }
+        return contentHandler.messageFileSignature(for: messageId, expectedGeneration: expectedAccountGeneration)
+    }
+
     func currentHTMLSourceSignature(
         messageId: String,
         bodyStorageURI: String?
@@ -407,49 +438,9 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
         return trimmed
     }
 
-    private static func normalizedPlainTextFallback(from text: String) -> String {
-        var normalized = RawEmailSourceSanitizer.extractDisplayText(from: text)
-        normalized = HTMLEntityDecoder.decode(normalized)
-
-        if looksQuotedPrintable(normalized) {
-            normalized = QuotedPrintableDecoder.decode(normalized)
-            normalized = HTMLEntityDecoder.decode(normalized)
-        }
-
-        normalized = normalized
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .replacingOccurrences(of: "\u{200B}", with: "")
-            .replacingOccurrences(of: "\u{200C}", with: "")
-            .replacingOccurrences(of: "\u{200D}", with: "")
-            .replacingOccurrences(of: "\u{FEFF}", with: "")
-
-        if let regex = Self.previewPaddingRegex {
-            let range = NSRange(location: 0, length: normalized.utf16.count)
-            normalized = regex.stringByReplacingMatches(in: normalized, options: [], range: range, withTemplate: " ")
-        }
-
-        normalized = normalized
-            .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\n[ \\t]+", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "[ \\t]+\\n", with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
-
-        return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
+    /// A stored plain-text body made ready to show (`PlainTextBodyNormalizer`), or nil where
+    /// nothing but whitespace is left.
     static func normalizedMeaningfulPlainText(from text: String?) -> String? {
-        guard let text, !text.isEmpty else { return nil }
-        let normalized = normalizedPlainTextFallback(from: text)
-        let nonWhitespace = RegexSanitizer.replace(in: normalized, regex: RegexSanitizer.whitespaceRunRegex, with: "")
-        return nonWhitespace.isEmpty ? nil : normalized
-    }
-
-    private static func looksQuotedPrintable(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return lower.contains("=\r\n") ||
-            lower.contains("=\n") ||
-            lower.contains("=3d") ||
-            lower.contains("=3c") ||
-            lower.contains("=3e")
+        PlainTextBodyNormalizer.normalizedMeaningfulPlainText(from: text)
     }
 }

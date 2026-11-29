@@ -80,7 +80,7 @@ final class HistoryProcessorTests: XCTestCase {
         ]
 
         let result = processor.extractNewMessageIds(from: records)
-        XCTAssertEqual(result, Set(["m1", "m2"]))
+        XCTAssertEqual(result, ["m1", "m2"])
     }
 
     func testExtractNewMessageIds_excludesSpamMessages() {
@@ -93,7 +93,7 @@ final class HistoryProcessorTests: XCTestCase {
         ]
 
         let result = processor.extractNewMessageIds(from: records)
-        XCTAssertEqual(result, Set(["m2"]))
+        XCTAssertEqual(result, ["m2"])
     }
 
     func testExtractNewMessageIds_excludesDrafts() {
@@ -104,7 +104,7 @@ final class HistoryProcessorTests: XCTestCase {
                 HistoryMessageAdded(message: makeGmailMessage(id: "m2", labelIds: ["INBOX"]))
             ])
         ]
-        XCTAssertEqual(processor.extractNewMessageIds(from: records), Set(["m2"]))
+        XCTAssertEqual(processor.extractNewMessageIds(from: records), ["m2"])
     }
 
     func testExtractNewMessageIds_excludesTrash() {
@@ -115,7 +115,7 @@ final class HistoryProcessorTests: XCTestCase {
                 HistoryMessageAdded(message: makeGmailMessage(id: "m2", labelIds: ["INBOX"]))
             ])
         ]
-        XCTAssertEqual(processor.extractNewMessageIds(from: records), Set(["m2"]))
+        XCTAssertEqual(processor.extractNewMessageIds(from: records), ["m2"])
     }
 
     func testExtractNewMessageIds_messagesWithNoLabels_included() {
@@ -125,7 +125,7 @@ final class HistoryProcessorTests: XCTestCase {
                 HistoryMessageAdded(message: makeGmailMessage(id: "m1", labelIds: nil))
             ])
         ]
-        XCTAssertEqual(processor.extractNewMessageIds(from: records), Set(["m1"]))
+        XCTAssertEqual(processor.extractNewMessageIds(from: records), ["m1"])
     }
 
     func testExtractNewMessageIds_deduplicatesAcrossRecords() {
@@ -141,7 +141,7 @@ final class HistoryProcessorTests: XCTestCase {
         ]
 
         let result = processor.extractNewMessageIds(from: records)
-        XCTAssertEqual(result, Set(["m1", "m2"]))
+        XCTAssertEqual(result, ["m1", "m2"])
     }
 
     // MARK: - hasPendingLocalModification

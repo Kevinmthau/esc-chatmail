@@ -235,6 +235,45 @@ final class PersonFactoryTests: XCTestCase {
         }
     }
 
+    // MARK: - Display-name change announcement
+
+    /// A better name found for an existing Person is announced after the context's save, not
+    /// before it: a row that reloads on the announcement reads the store, which until the save
+    /// still holds the old name (architecture review 2026-11, gap-change-propagation-pipeline#4).
+    ///
+    /// Revert-check: `invalidatePersonCacheAndPostAfterContextSave` in
+    /// `PersonFactory.findOrCreate`, put back as `invalidatePersonCacheAndPostLater(emails:)`
+    /// (the announcement then arrives with no save).
+    ///
+    /// HONEST SCOPE: "not before the save" is half a second without the announcement, so a
+    /// revert whose task ran later than that would pass.
+    func testFindOrCreate_betterName_isAnnouncedOnlyAfterTheSave() throws {
+        let email = "renamed-\(UUID().uuidString.lowercased())@example.com"
+        try context.performAndWait {
+            PersonBuilder().withEmail(email).withDisplayName(nil).build(in: context)
+            try context.save()
+        }
+        func announcement() -> XCTestExpectation {
+            expectation(forNotification: .personDisplayInfoDidChange, object: nil) { notification in
+                PersonDisplayInfoChangeNotification.emails(from: notification).contains(email)
+            }
+        }
+
+        let announcementBeforeTheSave = announcement()
+        announcementBeforeTheSave.isInverted = true
+        try context.performAndWait {
+            let person = try PersonFactory.findOrCreate(email: email, displayName: "Renamed Person", in: context)
+            XCTAssertEqual(person.displayName, "Renamed Person")
+        }
+        wait(for: [announcementBeforeTheSave], timeout: 0.5)
+
+        let announcementAfterTheSave = announcement()
+        try context.performAndWait {
+            try context.save()
+        }
+        wait(for: [announcementAfterTheSave], timeout: 5)
+    }
+
     // MARK: - Store reset (sign-out)
 
     func testResetStore_thenFindOrCreate_returnsLivePersonNotDestroyedStoreZombie() async throws {

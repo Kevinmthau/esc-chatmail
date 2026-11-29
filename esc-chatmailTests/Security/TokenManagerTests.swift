@@ -65,36 +65,68 @@ final class TokenManagerTests: XCTestCase {
         )
     }
 
-    // MARK: - saveTokens
+    // MARK: - adoptTokens
 
-    func testSaveTokens_persistsAccessTokenToKeychain() async throws {
-        let expiration = Date().addingTimeInterval(3600)
-        try sut.saveTokens(access: "access-1", refresh: "refresh-1", expirationDate: expiration)
+    // Revert-check: fails if `adoptTokens(access:expirationDate:ifCacheEpochMatches:)`
+    // writes the token to the keychain again, as `saveTokens` did at every
+    // launch until 2026-11-28 (architecture review 2026-11, `account-boundary-auth#4`).
+    func testAdoptTokens_writesNothingToTheKeychain() async throws {
+        sut.adoptTokens(access: "access-1", expirationDate: Date().addingTimeInterval(3600))
 
-        let stored = try mockKeychain.loadCodable(
-            TokenInfo.self,
-            for: KeychainService.Key.googleAccessToken.rawValue
+        XCTAssertEqual(mockKeychain.saveCallCount, 0)
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: mockKeychain))
+        let token = try await sut.getCurrentToken()
+        XCTAssertEqual(token, "access-1", "The adopted token is the one requests are given")
+        XCTAssertEqual(mockRefresher.callCount, 0)
+    }
+
+    // Revert-check: fails if the ungated `adoptTokens` stops calling
+    // `removeLegacyTokenItemsIfNeeded()`: the items an earlier build wrote, the
+    // refresh token's copy among them, would stay in the keychain until a sign-out.
+    func testAdoptTokens_ungated_deletesTheItemsEarlierBuildsWrote() throws {
+        try LegacyTokenItems.seed(in: mockKeychain)
+
+        sut.adoptTokens(access: "access-1", expirationDate: Date().addingTimeInterval(3600))
+
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: mockKeychain))
+    }
+
+    // Revert-check: fails if `removeLegacyTokenItemsIfNeeded()` drops its
+    // `_legacyTokenItemsRemoved` guard: every restore and sign-in in the
+    // process would delete them again.
+    func testAdoptTokens_ungatedTwice_deletesTheLegacyItemsOnce() {
+        sut.adoptTokens(access: "a", expirationDate: Date().addingTimeInterval(3600))
+        let deletesAfterFirst = mockKeychain.deleteCallCount
+        sut.adoptTokens(access: "b", expirationDate: Date().addingTimeInterval(3600))
+
+        XCTAssertEqual(deletesAfterFirst, 2)
+        XCTAssertEqual(mockKeychain.deleteCallCount, 2, "The process deletes them once")
+    }
+
+    // Revert-check: fails if `removeLegacyTokenItemsIfNeeded()` sets
+    // `_legacyTokenItemsRemoved` before its deletes have succeeded: a failed
+    // delete would never be asked again in the process.
+    func testAdoptTokens_legacyDeleteFails_adoptsTheTokenAndDeletesNextTime() async throws {
+        struct DeleteFailure: Error {}
+        try LegacyTokenItems.seed(in: mockKeychain)
+        mockKeychain.failNextDelete(
+            for: KeychainService.Key.googleAccessToken.rawValue,
+            with: DeleteFailure()
         )
-        XCTAssertEqual(stored.accessToken, "access-1")
-        XCTAssertEqual(stored.refreshToken, "refresh-1")
-        XCTAssertEqual(stored.expirationDate.timeIntervalSince1970, expiration.timeIntervalSince1970, accuracy: 0.001)
+
+        sut.adoptTokens(access: "first", expirationDate: Date().addingTimeInterval(3600))
+
+        XCTAssertTrue(LegacyTokenItems.anyStored(in: mockKeychain))
+        let adopted = try await sut.getCurrentToken()
+        XCTAssertEqual(adopted, "first", "A failed cleanup does not fail the adoption")
+
+        sut.adoptTokens(access: "second", expirationDate: Date().addingTimeInterval(3600))
+
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: mockKeychain))
     }
 
-    func testSaveTokens_persistsRefreshTokenSeparately() throws {
-        try sut.saveTokens(access: "a", refresh: "refresh-xyz", expirationDate: Date().addingTimeInterval(3600))
-
-        let stored = try mockKeychain.loadString(for: KeychainService.Key.googleRefreshToken.rawValue)
-        XCTAssertEqual(stored, "refresh-xyz")
-    }
-
-    func testSaveTokens_nilRefreshToken_doesNotWriteRefreshEntry() throws {
-        try sut.saveTokens(access: "a", refresh: nil, expirationDate: Date().addingTimeInterval(3600))
-
-        XCTAssertFalse(mockKeychain.exists(for: KeychainService.Key.googleRefreshToken.rawValue))
-    }
-
-    func testSaveTokens_updatesInMemoryAuthSessionAccessToken() async throws {
-        try sut.saveTokens(access: "memory-cached", refresh: nil, expirationDate: Date().addingTimeInterval(3600))
+    func testAdoptTokens_updatesInMemoryAuthSessionAccessToken() async throws {
+        sut.adoptTokens(access: "memory-cached", expirationDate: Date().addingTimeInterval(3600))
 
         await waitForAccessToken("memory-cached")
         XCTAssertEqual(authSession.accessToken, "memory-cached")
@@ -102,18 +134,17 @@ final class TokenManagerTests: XCTestCase {
 
     // MARK: - clearTokens
 
-    func testClearTokens_removesAccessAndRefreshFromKeychain() throws {
-        try sut.saveTokens(access: "a", refresh: "r", expirationDate: Date().addingTimeInterval(3600))
+    func testClearTokens_deletesTheItemsEarlierBuildsWrote() throws {
+        try LegacyTokenItems.seed(in: mockKeychain)
 
         try sut.clearTokens()
 
-        XCTAssertFalse(mockKeychain.exists(for: KeychainService.Key.googleAccessToken.rawValue))
-        XCTAssertFalse(mockKeychain.exists(for: KeychainService.Key.googleRefreshToken.rawValue))
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: mockKeychain))
     }
 
     func testClearTokens_clearsInMemoryAuthSessionAccessToken() async throws {
         authSession.accessToken = "cached"
-        try sut.saveTokens(access: "cached", refresh: nil, expirationDate: Date().addingTimeInterval(3600))
+        sut.adoptTokens(access: "cached", expirationDate: Date().addingTimeInterval(3600))
         await waitForAccessToken("cached")
 
         try sut.clearTokens()
@@ -124,28 +155,32 @@ final class TokenManagerTests: XCTestCase {
 
     // MARK: - isAuthenticated
 
-    func testIsAuthenticated_noStoredToken_returnsFalse() {
+    func testIsAuthenticated_nothingAdopted_returnsFalse() {
+        XCTAssertFalse(sut.isAuthenticated())
+    }
+
+    // Revert-check: fails if `isAuthenticated()` reads the access-token item
+    // an earlier build wrote in place of the cache.
+    func testIsAuthenticated_onlyAnEarlierBuildsItem_returnsFalse() throws {
+        try LegacyTokenItems.seed(in: mockKeychain)
+
         XCTAssertFalse(sut.isAuthenticated())
     }
 
     func testIsAuthenticated_validToken_returnsTrue() throws {
-        try sut.saveTokens(access: "a", refresh: nil, expirationDate: Date().addingTimeInterval(3600))
+        sut.adoptTokens(access: "a", expirationDate: Date().addingTimeInterval(3600))
         XCTAssertTrue(sut.isAuthenticated())
     }
 
     func testIsAuthenticated_expiredToken_returnsFalse() throws {
-        try sut.saveTokens(access: "a", refresh: nil, expirationDate: Date().addingTimeInterval(-60))
+        sut.adoptTokens(access: "a", expirationDate: Date().addingTimeInterval(-60))
         XCTAssertFalse(sut.isAuthenticated())
     }
 
     // MARK: - getCurrentToken
 
-    func testGetCurrentToken_freshKeychainToken_returnsItWithoutRefresh() async throws {
-        try sut.saveTokens(access: "stored", refresh: nil, expirationDate: Date().addingTimeInterval(3600))
-        await waitForAccessToken("stored")
-
-        // Clear in-memory cache so getCurrentToken has to read keychain
-        authSession.accessToken = nil
+    func testGetCurrentToken_adoptedToken_returnsItWithoutRefresh() async throws {
+        sut.adoptTokens(access: "stored", expirationDate: Date().addingTimeInterval(3600))
 
         let token = try await sut.getCurrentToken()
 
@@ -153,7 +188,7 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(mockRefresher.callCount, 0)
     }
 
-    func testGetCurrentToken_noStoredToken_triggersRefresh() async throws {
+    func testGetCurrentToken_nothingAdopted_triggersRefresh() async throws {
         mockRefresher.accessToken = "fresh-after-refresh"
         mockRefresher.expirationDate = Date().addingTimeInterval(3600)
 
@@ -163,10 +198,25 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(mockRefresher.callCount, 1)
     }
 
+    // Revert-check: fails if `getCurrentToken` reads the access-token item an
+    // earlier build wrote before it refreshes: a process that adopted nothing
+    // would be handed a token GoogleSignIn did not give it.
+    func testGetCurrentToken_nothingAdoptedBesideAnEarlierBuildsItem_refreshesWithoutReadingIt() async throws {
+        try LegacyTokenItems.seed(in: mockKeychain, accessToken: "legacy-access")
+        mockRefresher.accessToken = "from-google-sign-in"
+        mockRefresher.expirationDate = Date().addingTimeInterval(3600)
+        let loadsBefore = mockKeychain.loadCallCount
+
+        let token = try await sut.getCurrentToken()
+
+        XCTAssertEqual(token, "from-google-sign-in")
+        XCTAssertEqual(mockRefresher.callCount, 1)
+        XCTAssertEqual(mockKeychain.loadCallCount, loadsBefore, "No keychain read")
+    }
+
     func testGetCurrentToken_expiringSoonToken_triggersRefresh() async throws {
         // Token expires in 1 minute — inside the 5-minute "expiring soon" window.
-        try sut.saveTokens(access: "soon-expiring", refresh: nil, expirationDate: Date().addingTimeInterval(60))
-        authSession.accessToken = nil
+        sut.adoptTokens(access: "soon-expiring", expirationDate: Date().addingTimeInterval(60))
 
         mockRefresher.accessToken = "refreshed"
         mockRefresher.expirationDate = Date().addingTimeInterval(3600)
@@ -196,18 +246,18 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(mockRefresher.callCount, 1, "Three concurrent callers must share one refresh")
     }
 
-    func testRefreshToken_persistsNewTokenToKeychain() async throws {
+    func testRefreshToken_adoptsTheNewTokenAndWritesNothingToTheKeychain() async throws {
         mockRefresher.accessToken = "brand-new"
         mockRefresher.refreshToken = "new-refresh"
         mockRefresher.expirationDate = Date().addingTimeInterval(3600)
 
         _ = try await sut.refreshToken()
 
-        let stored = try mockKeychain.loadCodable(
-            TokenInfo.self,
-            for: KeychainService.Key.googleAccessToken.rawValue
-        )
-        XCTAssertEqual(stored.accessToken, "brand-new")
+        XCTAssertEqual(mockKeychain.saveCallCount, 0)
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: mockKeychain))
+        let current = try await sut.getCurrentToken()
+        XCTAssertEqual(current, "brand-new")
+        XCTAssertEqual(mockRefresher.callCount, 1, "The refreshed token is served from the cache")
     }
 
     // MARK: - refreshToken error classification
@@ -292,7 +342,7 @@ final class TokenManagerTests: XCTestCase {
         }
     }
 
-    // Revert-check: fails if saveTokens drops the ungated-save epoch bump
+    // Revert-check: fails if adoptTokens drops the ungated-adoption epoch bump
     // (`if epoch == nil { _cacheEpoch &+= 1 }`) that retires refreshes begun
     // under the previous credentials — the retired refresh's invalid_grant
     // verdict is then published into the replacement session, parking a
@@ -316,10 +366,9 @@ final class TokenManagerTests: XCTestCase {
         }
         await staleRefresher.waitUntilStarted()
 
-        // A direct save establishes the replacement sign-in generation.
-        try manager.saveTokens(
+        // A direct adoption establishes the replacement sign-in generation.
+        manager.adoptTokens(
             access: "replacement-access",
-            refresh: "replacement-refresh",
             expirationDate: Date().addingTimeInterval(3_600)
         )
         await staleRefresher.resumeWithFailure()
@@ -363,9 +412,8 @@ final class TokenManagerTests: XCTestCase {
             try await manager.refreshToken()
         }
         await refresher.waitUntilStarted()
-        try manager.saveTokens(
+        manager.adoptTokens(
             access: "replacement-access",
-            refresh: "replacement-refresh",
             expirationDate: Date().addingTimeInterval(3_600)
         )
 
@@ -477,7 +525,7 @@ final class TokenManagerTests: XCTestCase {
     // as `performTokenRefresh` starts, and either call alone answers this, so
     // removing just one of them still passes.
     func testRefreshTokenRejecting_cacheHoldsAnotherFreshToken_returnsItWithoutRefreshing() async throws {
-        try sut.saveTokens(access: "replacement", refresh: nil, expirationDate: Date().addingTimeInterval(3_600))
+        sut.adoptTokens(access: "replacement", expirationDate: Date().addingTimeInterval(3_600))
 
         let token = try await sut.refreshToken(rejecting: "rejected")
 
@@ -492,9 +540,8 @@ final class TokenManagerTests: XCTestCase {
     // the replacement session's token instead of a `CancellationError`.
     func testPerformTokenRefreshRejecting_retiredGeneration_isCancelledNotHandedTheReplacementToken() async throws {
         let retiredEpoch = sut.cacheEpoch()
-        try sut.saveTokens(
+        sut.adoptTokens(
             access: "replacement-access",
-            refresh: "replacement-refresh",
             expirationDate: Date().addingTimeInterval(3_600)
         )
 
@@ -521,7 +568,7 @@ final class TokenManagerTests: XCTestCase {
     // slow run can pass with the second look removed. The join rule itself is
     // pinned deterministically by the coordinator test above.
     func testRefreshTokenRejecting_joinsAPlainRefreshThatHandsBackTheRejectedToken_forcesANewOne() async throws {
-        try sut.saveTokens(access: "rejected", refresh: nil, expirationDate: Date().addingTimeInterval(3_600))
+        sut.adoptTokens(access: "rejected", expirationDate: Date().addingTimeInterval(3_600))
         mockRefresher.accessToken = "rejected"
         mockRefresher.forcedAccessToken = "forced"
         mockRefresher.artificialDelay = 0.3
@@ -641,6 +688,109 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertTrue(sut.isAuthError(error))
     }
 
+    /// A caller cancelled while a refresh is in flight stops waiting at once, and the refresh,
+    /// which other callers share, goes on: the waiter that came before the cancellation and the
+    /// one that came after it, while the refresh was still held, both get its token, from one
+    /// refresh (architecture review 2026-11, networking#4).
+    ///
+    /// Revert-check: `awaitRefresh` waiting on `handle.task.value` alone again holds the cancelled
+    /// caller until the refresh ends, which here is the five-second fallback release, and it then
+    /// returns the token instead of throwing. Cancelling the shared task on the early-leave path
+    /// (`handle.task.cancel()` beside `clearWhenFinished(handle)` in `awaitRefresh`) fails the
+    /// refresher's `wasCancelledAfterRelease`: the refresh would stop for every other waiter, at
+    /// its backoff sleep or its next cancellation check. Clearing the entry in `clearWhenFinished`
+    /// without first awaiting `handle.task.value` lets the third caller, which arrives after the
+    /// cancelled one has left, start a second refresh.
+    func testGetCurrentToken_cancelledWhileARefreshRuns_throwsAtOnce_andTheOtherWaiterGetsTheToken() async throws {
+        let refresher = HeldTokenRefresher(token: "held-access-token")
+        let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
+        let cancelled = Task { try await sut.getCurrentToken() }
+        await refresher.waitUntilHolding()
+        let other = Task { try await sut.getCurrentToken() }
+        // Bounds a regression: nothing else releases the refresh before the assertions below.
+        let fallbackRelease = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await refresher.releaseFirstRefresh()
+        }
+        defer { fallbackRelease.cancel() }
+
+        cancelled.cancel()
+        let cancelledResult = await cancelled.result
+        let releasedBeforeItReturned = await refresher.isReleased
+
+        XCTAssertThrowsError(try cancelledResult.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertFalse(releasedBeforeItReturned, "It returned while the refresh was still held")
+
+        // A caller that comes after the cancelled one has left, while the refresh is still held,
+        // joins the refresh too: the early leave did not clear the entry before the refresh ended.
+        // Each wait is a bound for a condition only a regression makes true, so in a passing run
+        // it lasts its whole quarter second: it gives an early clear time to land before the third
+        // caller starts, and that caller time to start a second refresh before the release.
+        await pollBriefly { !sut.isRefreshing }
+        let third = Task { try await sut.getCurrentToken() }
+        await pollBriefly { await refresher.refreshCount >= 2 }
+
+        await refresher.releaseFirstRefresh()
+        let token = try await other.value
+        let thirdToken = try await third.value
+        XCTAssertEqual(token, "held-access-token")
+        XCTAssertEqual(thirdToken, "held-access-token")
+        let refreshCount = await refresher.refreshCount
+        XCTAssertEqual(refreshCount, 1, "The cancelled caller cancelled nothing: one refresh served all three")
+        let cancelledInside = await refresher.wasCancelledAfterRelease
+        XCTAssertEqual(cancelledInside, false, "The refresh the others share was cancelled with the caller that left")
+    }
+
+    /// Every waiter cancelled, and the refresh then fails: its entry is still cleared, so a later
+    /// caller starts a refresh of its own rather than being handed the old one's error.
+    ///
+    /// Revert-check: dropping `clearWhenFinished(handle)` from `awaitRefresh`'s cancelled path
+    /// leaves the failed refresh in the coordinator, and the later call throws its error. And
+    /// `awaitRefresh` waiting on `handle.task.value` alone again holds the cancelled caller until
+    /// the five-second fallback release, after which it throws the refresh's error, not
+    /// `CancellationError`, so a revert fails within seconds rather than leaving the run stuck.
+    func testGetCurrentToken_everyWaiterCancelledThenTheRefreshFails_aLaterCallRefreshesAgain() async throws {
+        let refresher = HeldTokenRefresher(token: "second-access-token", firstError: TokenManagerError.invalidCredentials)
+        let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
+        let cancelled = Task { try await sut.getCurrentToken() }
+        await refresher.waitUntilHolding()
+        // Bounds a regression: nothing else releases the refresh before the cancelled call returns.
+        let fallbackRelease = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await refresher.releaseFirstRefresh()
+        }
+        defer { fallbackRelease.cancel() }
+        cancelled.cancel()
+        let cancelledResult = await cancelled.result
+        let releasedBeforeItReturned = await refresher.isReleased
+        XCTAssertThrowsError(try cancelledResult.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertFalse(releasedBeforeItReturned, "It returned while the refresh was still held")
+
+        await refresher.releaseFirstRefresh()
+        let deadline = Date().addingTimeInterval(5)
+        while sut.isRefreshing, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let token = try await sut.getCurrentToken()
+        XCTAssertEqual(token, "second-access-token")
+        let refreshCount = await refresher.refreshCount
+        XCTAssertEqual(refreshCount, 2)
+    }
+
+    /// Polls `condition` for at most a quarter second, on a wall-clock bound (house rule), for a
+    /// condition that only a regression makes true.
+    private func pollBriefly(_ condition: () async -> Bool) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        while !(await condition()), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
     func testIsAuthError_500_returnsFalse() {
         let error = NSError(domain: "HTTP", code: 500)
         XCTAssertFalse(sut.isAuthError(error))
@@ -649,6 +799,64 @@ final class TokenManagerTests: XCTestCase {
     func testIsAuthError_urlErrorUserAuthRequired_returnsTrue() {
         let error = URLError(.userAuthenticationRequired)
         XCTAssertTrue(sut.isAuthError(error))
+    }
+}
+
+/// A refresher whose refresh is held until the test releases it, so a test can cancel one waiter
+/// while the refresh is in flight. Its first refresh throws `firstError` on release, or answers
+/// `token`; any later one answers `token` at once.
+private actor HeldTokenRefresher: TokenRefresherProtocol {
+    private let token: String
+    private let firstError: Error?
+    private var callCount = 0
+    private var isHolding = false
+    private(set) var isReleased = false
+    /// Whether the task running the first refresh was cancelled by the time it was released:
+    /// nil until then. Read here, where the refresh resumes, because nothing in
+    /// `performTokenRefresh` after the refresher's answer checks for cancellation, so a
+    /// cancelled refresh would otherwise still hand every waiter its token.
+    private(set) var wasCancelledAfterRelease: Bool?
+    private var release: CheckedContinuation<Void, Never>?
+
+    init(token: String, firstError: Error? = nil) {
+        self.token = token
+        self.firstError = firstError
+    }
+
+    func refreshTokens() async throws -> (accessToken: String, refreshToken: String?, expirationDate: Date) {
+        callCount += 1
+        if callCount == 1 {
+            isHolding = true
+            if !isReleased {
+                await withCheckedContinuation { release = $0 }
+            }
+            wasCancelledAfterRelease = Task.isCancelled
+            if let firstError {
+                throw firstError
+            }
+        }
+        return (accessToken: token, refreshToken: nil, expirationDate: Date().addingTimeInterval(3_600))
+    }
+
+    func forceRefreshTokens() async throws -> (accessToken: String, refreshToken: String?, expirationDate: Date) {
+        XCTFail("HeldTokenRefresher is not asked for a forced refresh")
+        throw TokenManagerError.noValidToken
+    }
+
+    func releaseFirstRefresh() {
+        isReleased = true
+        release?.resume()
+        release = nil
+    }
+
+    var refreshCount: Int { callCount }
+
+    /// Deadline-bounded (house rule).
+    func waitUntilHolding() async {
+        let deadline = Date().addingTimeInterval(5)
+        while !isHolding, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 }
 

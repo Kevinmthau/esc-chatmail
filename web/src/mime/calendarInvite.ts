@@ -187,6 +187,11 @@ export function collectCalendarParts(payload: GmailPart | undefined): CalendarPa
       if (data !== undefined) {
         const decoded = base64UrlDecodeToString(data)
         if (decoded !== null) {
+          // Quoted-printable is decoded only where the part's header names it
+          // (decodeTransferEncoding), as for every body part: a calendar part
+          // with no Content-Transfer-Encoding is read as 7bit, where a `=3D`
+          // in it was once guessed to be QP. iCalendar text rarely holds one,
+          // and the event's fields are parsed from the text either way.
           result.documents.push(decodeTransferEncoding(decoded, part.headers))
         }
       }

@@ -45,7 +45,24 @@ final class ForegroundSyncCoordinator {
     private var usablePathTask: Task<Void, Never>?
     private var deferredSyncTask: Task<Void, Never>?
     private var deferredSyncTaskID: UUID?
-    private var lastSyncTriggerAt: Date?
+    /// Whether the request queued behind the current run is forced. A request that replaces it
+    /// keeps that force (`triggerSyncAfterCurrent`). Read only while `deferredSyncTask` is set:
+    /// once the request has run, or the session stopped, it is no longer queued, and what it
+    /// held says nothing.
+    private var deferredSyncForce = false
+    /// The queued request's budget of immediate continuations. A request that replaces it keeps
+    /// the smaller of the two, as it keeps the force.
+    private var deferredSyncRemainingFollowUps = 0
+    /// Bumped by every `stop`. A trigger takes it when it is heard and its task starts nothing
+    /// once it has moved (`triggerSync(reason:force:remainingImmediateFollowUps:)`).
+    private var sessionStopCount: UInt64 = 0
+    /// When the last sync was started, on a monotonic clock. A wall-clock stamp read a clock set
+    /// back as time in the future, so every unforced request was throttled for as long as the
+    /// clock was set back: on the Mac, whose session runs across activations, no periodic poll for
+    /// that long (architecture review 2026-11, gap-wall-clock-time#3). In memory only, and never
+    /// persisted, so a monotonic instant is enough.
+    private var lastSyncTriggerAt: ContinuousClock.Instant?
+    private let monotonicNow: @MainActor () -> ContinuousClock.Instant
 
     init(
         syncEngine: (any ForegroundSyncPerforming)? = nil,
@@ -53,7 +70,8 @@ final class ForegroundSyncCoordinator {
         networkPath: (any SyncNetworkPathMonitoring)? = nil,
         periodicInterval: TimeInterval = 60,
         minimumSyncGap: TimeInterval = 30,
-        maxImmediateFollowUpRuns: Int = 3
+        maxImmediateFollowUpRuns: Int = 3,
+        monotonicNow: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.syncEngine = syncEngine ?? SyncEngine.shared
         self.authSession = authSession ?? AuthSession.shared
@@ -61,6 +79,14 @@ final class ForegroundSyncCoordinator {
         self.periodicInterval = periodicInterval
         self.minimumSyncGap = minimumSyncGap
         self.maxImmediateFollowUpRuns = max(0, maxImmediateFollowUpRuns)
+        self.monotonicNow = monotonicNow
+    }
+
+    /// Whether an unforced request made now would be throttled: one started less than
+    /// `minimumSyncGap` ago, measured on the monotonic clock.
+    var isThrottlingUnforcedRequests: Bool {
+        guard let lastSyncTriggerAt else { return false }
+        return monotonicNow() - lastSyncTriggerAt < .seconds(minimumSyncGap)
     }
 
     @discardableResult
@@ -85,6 +111,7 @@ final class ForegroundSyncCoordinator {
     }
 
     func stop(reason: String) {
+        sessionStopCount &+= 1
         periodicTask?.cancel()
         periodicTask = nil
         usablePathTask?.cancel()
@@ -120,19 +147,31 @@ final class ForegroundSyncCoordinator {
         }
     }
 
+    /// The request runs in a task of its own, which starts nothing if the session has stopped
+    /// since the trigger was heard. Every check of the session (the network path's, the
+    /// continuation's) is made where the trigger is heard, and a trigger heard in the same turn
+    /// the iOS scene went to the background asked the engine after `stop()`, and started a sync
+    /// there. A trigger heard while no session runs (the exhausted-messages banner's Retry) asks
+    /// as before.
     private func triggerSync(
         reason: String,
         force: Bool,
         remainingImmediateFollowUps: Int
     ) {
+        let stopsWhenHeard = sessionStopCount
         Task { @MainActor [weak self] in
             guard let self else { return }
+            guard self.sessionStopCount == stopsWhenHeard else {
+                self.log.debug("Not starting foreground sync (\(reason)): the session stopped since the trigger")
+                return
+            }
             let outcome = await self.requestSyncIfNeeded(
                 reason: reason,
                 force: force,
                 remainingImmediateFollowUps: remainingImmediateFollowUps
             )
-            if outcome == .alreadyInProgress {
+            // Asked again: the session can have stopped while the engine answered.
+            if outcome == .alreadyInProgress, self.sessionStopCount == stopsWhenHeard {
                 // Account transitions deliberately hold the shared boundary
                 // until store validation/repair finishes. Preserve the
                 // immediate auth/scene trigger across that short boundary (or
@@ -154,12 +193,31 @@ final class ForegroundSyncCoordinator {
         )
     }
 
+    /// Queues one request behind the current run, in place of any queued already. One that
+    /// replaces a forced request is forced too: a sent reply's sync queues forced
+    /// (`performIncrementalSync`), and a plain request heard during the same run (the periodic
+    /// tick, the network path's return) replaced it, so once the run had ended within the
+    /// minimum gap of its start the replacement was throttled to nothing and the reply's echo
+    /// waited for the next tick. It also keeps the smaller budget of immediate continuations:
+    /// with its own, a plain request replacing a queued continuation gave a chain that had spent
+    /// its budget a whole new one.
+    ///
+    /// A request replaced while it is already asking the engine is not taken back: the run it
+    /// asked for starts, and the replacement, forced, waits for it and starts one more. That
+    /// extra sync is accepted.
     private func triggerSyncAfterCurrent(
         reason: String,
         force: Bool,
         remainingImmediateFollowUps: Int
     ) {
+        let replacesAQueuedRequest = deferredSyncTask != nil
+        let force = force || (replacesAQueuedRequest && deferredSyncForce)
+        let remainingImmediateFollowUps = replacesAQueuedRequest
+            ? min(remainingImmediateFollowUps, deferredSyncRemainingFollowUps)
+            : remainingImmediateFollowUps
         deferredSyncTask?.cancel()
+        deferredSyncForce = force
+        deferredSyncRemainingFollowUps = remainingImmediateFollowUps
         let taskID = UUID()
         deferredSyncTaskID = taskID
         deferredSyncTask = Task { @MainActor [weak self] in
@@ -281,9 +339,7 @@ final class ForegroundSyncCoordinator {
             return .skipped
         }
 
-        if !force,
-           let lastSyncTriggerAt,
-           Date().timeIntervalSince(lastSyncTriggerAt) < minimumSyncGap {
+        if !force, isThrottlingUnforcedRequests {
             log.debug("Skipping foreground sync (\(reason)): throttled")
             return .skipped
         }
@@ -298,7 +354,7 @@ final class ForegroundSyncCoordinator {
             }
         ) {
         case .started:
-            lastSyncTriggerAt = Date()
+            lastSyncTriggerAt = monotonicNow()
             return .started
         case .alreadyInProgress:
             log.debug("Skipping foreground sync (\(reason)): sync already in progress")
@@ -310,6 +366,10 @@ final class ForegroundSyncCoordinator {
             // The engine owns the storage backoff, so the periodic loop can keep its cadence:
             // a refused run fetches nothing, and the engine admits one once space is freed.
             log.debug("Skipping foreground sync (\(reason)): not enough storage")
+            return .skipped
+        case .skippedRateLimitBackoff:
+            // The engine owns the wait after a limited run, as it owns the storage backoff.
+            log.debug("Skipping foreground sync (\(reason)): waiting out a Gmail limit")
             return .skipped
         }
     }

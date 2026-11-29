@@ -43,7 +43,9 @@ final class AttachmentOrphanSweepTests: XCTestCase {
             throw NSError(domain: NSSQLiteErrorDomain, code: 10)
         }
 
-        await downloader.cleanupOrphanedFiles()
+        let outcome = await downloader.cleanupOrphanedFiles()
+
+        XCTAssertEqual(outcome, .storeUnreadable)
 
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: original.path),
@@ -70,7 +72,9 @@ final class AttachmentOrphanSweepTests: XCTestCase {
             [["localURL": referencedPath] as NSDictionary]
         }
 
-        await downloader.cleanupOrphanedFiles()
+        let outcome = await downloader.cleanupOrphanedFiles()
+
+        XCTAssertEqual(outcome, .completed)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: referenced.path))
         XCTAssertTrue(
@@ -98,7 +102,9 @@ final class AttachmentOrphanSweepTests: XCTestCase {
             [["localURL": downloadedPath] as NSDictionary, ["localURL": originalPath] as NSDictionary]
         }
 
-        await downloader.cleanupOrphanedFiles()
+        let outcome = await downloader.cleanupOrphanedFiles()
+
+        XCTAssertEqual(outcome, .completed)
 
         XCTAssertTrue(BackupExclusion.isExcluded(downloaded))
         XCTAssertFalse(
@@ -127,13 +133,56 @@ final class AttachmentOrphanSweepTests: XCTestCase {
             coreDataStack: CoreDataStack(persistentContainerForTesting: container)
         )
 
-        await downloader.cleanupOrphanedFiles()
+        let outcome = await downloader.cleanupOrphanedFiles()
+
+        XCTAssertEqual(outcome, .storeUnreadable)
 
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: original.path),
             "With no store attached nothing proves a file is an orphan; this original cannot be downloaded again"
         )
         XCTAssertTrue(FileManager.default.fileExists(atPath: preview.path))
+    }
+
+    /// A sweep asked for by a task already cancelled (an expired background task) starts
+    /// nothing and says so, so the daily cleanup does not record it as run.
+    ///
+    /// Revert-check: answering `.accountChanged` where `startDownloadOperation` refused a
+    /// cancelled caller in `AttachmentDownloader.cleanupOrphanedFiles` (the cancellation is
+    /// then misreported as an account change).
+    func testCleanupOrphanedFiles_cancelledCaller_isCancelled_andRemovesNothing() async throws {
+        let orphan = try makeFile(
+            at: AttachmentPaths.originalPath(idOrUUID: "cancelled-\(UUID().uuidString)", ext: "pdf"),
+            age: 2 * 24 * 60 * 60
+        )
+        let downloader = makeDownloader { _ in [] }
+
+        let outcome = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await downloader.cleanupOrphanedFiles()
+        }.value
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    /// A downloader closed for an account transition sweeps nothing and says the account
+    /// changed.
+    ///
+    /// Revert-check: the `else` of the `startDownloadOperation` guard in
+    /// `AttachmentDownloader.cleanupOrphanedFiles` answering `.completed`.
+    func testCleanupOrphanedFiles_downloaderClosed_isAccountChanged_andRemovesNothing() async throws {
+        let orphan = try makeFile(
+            at: AttachmentPaths.originalPath(idOrUUID: "closed-\(UUID().uuidString)", ext: "pdf"),
+            age: 2 * 24 * 60 * 60
+        )
+        let downloader = makeDownloader { _ in [] }
+        await downloader.cancelAndAwaitAllDownloads()
+
+        let outcome = await downloader.cleanupOrphanedFiles()
+
+        XCTAssertEqual(outcome, .accountChanged)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
     }
 
     func testIsOldEnoughToSweep_missingFile_isKept() {

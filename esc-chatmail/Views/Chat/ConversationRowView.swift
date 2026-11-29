@@ -132,6 +132,8 @@ struct ConversationRowView: View {
                     }
                 }
                 .frame(width: metrics.unreadIndicatorDiameter, height: metrics.unreadIndicatorDiameter)
+                // Said in the row's value (`ConversationRowAccessibilityPolicy`).
+                .accessibilityHidden(true)
 
                 // Avatar stack
                 AvatarStackView(
@@ -143,6 +145,8 @@ struct ConversationRowView: View {
                     groupColors: palette.groupAvatar
                 )
                     .frame(width: metrics.avatarDiameter, height: metrics.avatarDiameter)
+                    // Initials or a photo; the name beside it says who it is.
+                    .accessibilityHidden(true)
             }
 
             VStack(alignment: .leading, spacing: metrics.titleToPreviewSpacing) {
@@ -153,6 +157,8 @@ struct ConversationRowView: View {
                             Image(systemName: "pin.fill")
                                 .font(.footnote)
                                 .foregroundColor(palette.pin)
+                                // Said in the row's value.
+                                .accessibilityHidden(true)
                         }
 
                         Text(displayName)
@@ -167,7 +173,7 @@ struct ConversationRowView: View {
 
                     HStack(spacing: metrics.timestampToChevronSpacing) {
                         if let date = snapshot.lastMessageDate {
-                            Text(formatDate(date))
+                            ConversationRowTimestamp(date: date)
                                 .font(metrics.secondaryTextFont)
                                 .foregroundColor(palette.secondaryText)
                                 // One line, so the timestamp never makes its row
@@ -184,6 +190,7 @@ struct ConversationRowView: View {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(palette.chevron)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -206,6 +213,20 @@ struct ConversationRowView: View {
         .alignmentGuide(.listRowSeparatorLeading) { $0[Self.textColumnLeading] }
 
         rowContent
+            // One element for VoiceOver: the name, the date and the preview, as drawn, and
+            // the unread and pinned state the dot and the pin show
+            // (`ConversationRowAccessibilityPolicy`; architecture review 2026-11,
+            // gap-accessibility-architecture#1). Modifiers only, always applied: they change
+            // neither the row's layout nor its structure. The iOS list adds its traits at its
+            // call site; the Mac sidebar's table row is selectable by itself.
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(ConversationRowAccessibilityPolicy.value(
+                isUnread: snapshot.inboxUnreadCount > 0,
+                isPinned: snapshot.pinned
+            ))
+            // Voice Control matches what is said to the element's label, which is now the
+            // whole row (name, date and preview): "Tap Swift Evolution" needs the name alone.
+            .accessibilityInputLabels([Text(displayName)])
             .task(id: participantLoadKey) {
                 guard let participantLoadKey else { return }
                 await loadContactInfo(for: participantLoadKey)
@@ -240,7 +261,10 @@ struct ConversationRowView: View {
     }
 
     /// The rollup-cache lookup every reader of a row's participants makes: the row's body,
-    /// and `displayedName` for the lists that ask about a row.
+    /// and `displayedName` for the lists that ask about a row. It names the snapshot's
+    /// display-name fingerprint, so an entry a load made from the participants' names before
+    /// a merge changed one misses once the merge has rebuilt the snapshot (architecture review
+    /// 2026-11, gap-change-propagation-pipeline#4).
     @MainActor
     private static func cachedParticipantInfo(
         snapshot: ConversationSnapshot,
@@ -255,7 +279,8 @@ struct ConversationRowView: View {
             currentUserEmail: currentUserEmail,
             maxParticipants: maxDisplayedParticipants,
             fallbackDisplayName: snapshot.displayNameHint,
-            includePhotos: includePhotos
+            includePhotos: includePhotos,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
     }
 
@@ -265,9 +290,18 @@ struct ConversationRowView: View {
     /// lists' questions about a row (`ConversationRowSwipePolicy.SpamReportRequest`), so the
     /// question names what the row says.
     ///
-    /// HONEST SCOPE: a row whose conversation has no participant hash keeps its loaded names in
-    /// its own state, not the cache; for it this is the fallback, which is what the row shows
-    /// until its load lands.
+    /// HONEST SCOPE: this is the fallback wherever the cache holds nothing, while the row shows
+    /// the names its load kept in its own state (`uncachedLoad`). That is a row whose
+    /// conversation has no participant hash, and any row whose load the cache refused: one
+    /// whose participants were invalidated after it began. Every load that begins before
+    /// `AliasManager` has its aliases is one, as is every load that begins before its first
+    /// load after an `AliasManager.invalidate()`: that load of the aliases invalidates
+    /// everything (`cacheAliases`, the aliases having gone from none to some) from inside the
+    /// alias read a participant load makes after its mark. The refusal
+    /// stays, because an entry built before the aliases loaded could name the user. So the
+    /// first rows a launch draws ask the spam-report question with the stored title or the
+    /// addresses until a later load caches, and the Mac header's avatar reads nothing from the
+    /// cache before its own load lands (`ChatViewModel.cachedParticipantInfo()`).
     @MainActor
     static func displayedName(
         snapshot: ConversationSnapshot,
@@ -373,7 +407,8 @@ struct ConversationRowView: View {
             currentUserEmail: currentUserEmail,
             maxParticipants: Self.maxDisplayedParticipants,
             participantHash: snapshot.participantHash,
-            fallbackDisplayName: snapshot.displayNameHint
+            fallbackDisplayName: snapshot.displayNameHint,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
 
         guard participantInfoKey == self.participantInfoKey else { return }
@@ -395,9 +430,5 @@ struct ConversationRowView: View {
 
         uncachedLoad = nil
         participantRefreshToken &+= 1
-    }
-
-    private func formatDate(_ date: Date) -> String {
-        return TimestampFormatter.format(date)
     }
 }

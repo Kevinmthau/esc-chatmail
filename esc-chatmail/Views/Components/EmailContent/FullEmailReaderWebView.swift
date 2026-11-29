@@ -88,7 +88,13 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 
     static func dismantleWebView(_ webView: WKWebView, coordinator: Coordinator) {
-        let wasRehosted = coordinator.reclaimPrerenderedWebViewIfNeeded(webView)
+        // An adopted view goes back to the pool by its checkin and by nothing else: one the pool no
+        // longer takes is scrubbed, never offered as a live render, which it was not. A view this
+        // reader rendered live is offered to the pool, so the next open of the email adopts what
+        // the user just saw instead of rendering again.
+        let wasRehosted = coordinator.showsAdoptedPrerenderedWebView
+            ? coordinator.reclaimPrerenderedWebViewIfNeeded(webView)
+            : coordinator.handOverLiveWebViewIfPossible(webView)
         if wasRehosted {
             coordinator.detachAfterSuccessfulCheckin()
         } else {
@@ -129,6 +135,15 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private var cachedReferencedInlineCIDs: Set<String>?
         private var cachedReferencedInlineCIDsHTML: String?
         private var isInvalidated = false
+        private let networkRules: EmailWebContentNetworkRules
+        /// A load is deferred until the private-network rule list compiles, and a callback to load
+        /// then is registered once (`loadWhenNetworkRulesPermit`).
+        private var isAwaitingNetworkRules = false
+        /// Set once the rule list is attached to this coordinator's web view, so later updates do
+        /// not ask again: `WKWebView.configuration` makes a copy on every read, and `updateWebView`
+        /// runs on every SwiftUI update. A view allowed to load without the list (it could not be
+        /// compiled) is not marked, so it asks again and takes the list once a retry compiles it.
+        private var hasNetworkRulesAttached = false
         /// Holds strong reference to the cid: scheme handler.
         var cidHandler: CIDSchemeHandler?
         /// Set when this coordinator adopted a pre-rendered WebView from `FullEmailWebViewManager`,
@@ -137,10 +152,12 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         init(
             _ parent: FullEmailReaderWebView,
-            paintConfirmer: FullEmailReaderPaintConfirming = FullEmailReaderSnapshotPaintConfirmer()
+            paintConfirmer: FullEmailReaderPaintConfirming = FullEmailReaderSnapshotPaintConfirmer(),
+            networkRules: EmailWebContentNetworkRules? = nil
         ) {
             self.parent = parent
             self.paintConfirmer = paintConfirmer
+            self.networkRules = networkRules ?? .shared
         }
 
         deinit {
@@ -157,6 +174,11 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         var needsReload: Bool {
             coordination.needsReload(content: parent.htmlContent, reloadSignature: reloadSignature())
+        }
+
+        /// The reader shows a view it adopted from the pool, not one it rendered.
+        var showsAdoptedPrerenderedWebView: Bool {
+            adoptedPrerenderedMessageId != nil
         }
 
         var hasAdoptedPrerenderedWebViewForTesting: Bool {
@@ -267,6 +289,16 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         func loadContent(in webView: WKWebView) {
             guard !isInvalidated, !isLoading else { return }
+            // A view adopted from the pool that loads other content (a changed source, an
+            // attachment that arrived) is no longer the pool's pre-render of its key: the pool
+            // drops the entry, the reader keeps the view, as after a WebContent termination, and
+            // at its close the view is offered as a live render, which the hand-over checks
+            // against the current payload, instead of being checked in under the key of content
+            // it no longer shows.
+            if let messageId = adoptedPrerenderedMessageId {
+                adoptedPrerenderedMessageId = nil
+                parent.webViewAdoptionProvider?.discard(messageId: messageId, webView: webView)
+            }
             isLoading = true
             shouldReloadAfterCurrentLoad = false
             recordLoadedSignature()
@@ -277,14 +309,39 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         func loadContentIfReady(in webView: WKWebView) {
             guard !isInvalidated else { return }
+            if isLoading {
+                // The content changed while a load runs (a source the reader read again, an
+                // attachment that arrived): replay the latest after that navigation, unless it
+                // came back to the content already loading, as `BaseEmailWebView` does. Without
+                // it a load that failed left the old content in place until some later update.
+                shouldReloadAfterCurrentLoad = needsReload
+            }
             let windowPresent = webView.window != nil
             let width = webView.bounds.width
             let height = webView.bounds.height
+            // Attached before the first load, the rule list blocks that load's private-network
+            // subresources; a view made before it compiled gets it here.
+            let networkRulesPermitLoading: Bool
+            if hasNetworkRulesAttached {
+                networkRulesPermitLoading = true
+            } else {
+                let controller = webView.configuration.userContentController
+                networkRulesPermitLoading = networkRules.attach(to: controller)
+                hasNetworkRulesAttached = networkRules.isAttached(to: controller)
+            }
 
-            switch loadReadiness(windowPresent: windowPresent, width: width, height: height) {
+            switch loadReadiness(
+                windowPresent: windowPresent,
+                width: width,
+                height: height,
+                networkRulesPermitLoading: networkRulesPermitLoading
+            ) {
             case .ready:
                 loadContent(in: webView)
             case .deferred(let reason):
+                if reason == EmailWebViewLoadCoordination.networkRulesPendingReason {
+                    loadWhenNetworkRulesPermit(webView)
+                }
                 logDeferredLoad(
                     reason: reason,
                     windowPresent: windowPresent,
@@ -295,14 +352,33 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             }
         }
 
-        func loadReadiness(windowPresent: Bool, width: CGFloat, height: CGFloat) -> LoadReadiness {
+        func loadReadiness(
+            windowPresent: Bool,
+            width: CGFloat,
+            height: CGFloat,
+            networkRulesPermitLoading: Bool
+        ) -> LoadReadiness {
             coordination.loadReadiness(
                 needsReload: needsReload,
                 isLoading: isLoading,
+                networkRulesPermitLoading: networkRulesPermitLoading,
                 windowPresent: windowPresent,
                 width: width,
                 height: height
             )
+        }
+
+        /// Loads once the rule list has compiled. The callback holds this coordinator and the view
+        /// weakly, and an invalidated coordinator loads nothing (`loadContentIfReady`).
+        private func loadWhenNetworkRulesPermit(_ webView: WKWebView) {
+            guard !isAwaitingNetworkRules else { return }
+            isAwaitingNetworkRules = true
+            networkRules.notifyWhenLoadingPermitted { [weak self, weak webView] in
+                guard let self else { return }
+                self.isAwaitingNetworkRules = false
+                guard let webView else { return }
+                self.loadContentIfReady(in: webView)
+            }
         }
 
         private func logDeferredLoad(
@@ -345,7 +421,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         }
 
         /// Returns an adopted pre-rendered WebView to the pool when the reader is dismantled, so a
-        /// re-open stays instant. No-op for freshly-created (non-adopted) WebViews.
+        /// re-open stays instant. No-op for freshly-created (non-adopted) WebViews. It clears the
+        /// adoption marker before the checkin, so after a refused checkin the view reads as not
+        /// adopted; `dismantleWebView` therefore decides from `showsAdoptedPrerenderedWebView`
+        /// before calling this and never offers such a view as a live one.
         @discardableResult
         func reclaimPrerenderedWebViewIfNeeded(_ webView: WKWebView) -> Bool {
             guard let messageId = adoptedPrerenderedMessageId else {
@@ -353,6 +432,38 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             }
             adoptedPrerenderedMessageId = nil
             return parent.webViewAdoptionProvider?.checkin(messageId: messageId, webView: webView) == true
+        }
+
+        /// Offers this reader's own web view to the pool as the reader closes
+        /// (`FullEmailWebViewAdopting.adoptClosedReaderWebView`). Only a view this reader rendered
+        /// live, whose current content's paint was confirmed and which needs no reload (an
+        /// attachment that arrived after the load would change its key), and only with the
+        /// reader's width, message and source signature known. True when the pool took it: the
+        /// caller then detaches this coordinator without scrubbing the view, which is the pool's.
+        @discardableResult
+        func handOverLiveWebViewIfPossible(_ webView: WKWebView) -> Bool {
+            guard !isInvalidated,
+                  adoptedPrerenderedMessageId == nil,
+                  hasConfirmedPaintForCurrentLoad,
+                  !isLoading,
+                  !needsReload,
+                  let layoutAwareWebView = webView as? LayoutAwareWKWebView,
+                  let message = parent.message,
+                  let sourceSignature = parent.sourceSignature,
+                  parent.readerWidth > 1,
+                  let cidHandler,
+                  let provider = parent.webViewAdoptionProvider else {
+                return false
+            }
+            return provider.adoptClosedReaderWebView(
+                messageId: message.id,
+                sourceSignature: sourceSignature,
+                wrappedHTML: parent.htmlContent,
+                message: message,
+                width: parent.readerWidth,
+                webView: layoutAwareWebView,
+                cidHandler: cidHandler
+            )
         }
 
         func completeAdoptionCallbacksIfActive() {
@@ -622,6 +733,14 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !hasConfirmedPaintForCurrentLoad else {
                 return
             }
+            guard !needsReload else {
+                // What painted is the content as it was when this load began, and the reader has
+                // moved on since: the placeholder stays, and the current content loads now. Taken
+                // away here, the old content showed until the new load replaced it.
+                shouldReloadAfterCurrentLoad = false
+                loadContentIfReady(in: webView)
+                return
+            }
 
             hasConfirmedPaintForCurrentLoad = true
             parent.onLoadFinished?()
@@ -693,7 +812,22 @@ enum InlineCIDAttachmentAvailabilityFingerprint {
     }
 
     static func referencedInlineContentIDs(in html: String) -> Set<String> {
-        EmailDocument.referencedContentIDs(in: html, terminators: EmailDocument.CIDScanTerminators.cssAndWhitespace)
+        countMainThreadScanForTesting()
+        return EmailDocument.referencedContentIDs(in: html, terminators: EmailDocument.CIDScanTerminators.cssAndWhitespace)
+    }
+
+    private static let mainThreadScanLock = NSLock()
+    private static var mainThreadScans = 0
+
+    /// How many whole-HTML `cid:` scans ran on the main thread, for the test that pins an open and
+    /// a checkout of a warmed email scanning nothing there.
+    static var mainThreadScanCountForTesting: Int {
+        mainThreadScanLock.withLock { mainThreadScans }
+    }
+
+    private static func countMainThreadScanForTesting() {
+        guard Thread.isMainThread else { return }
+        mainThreadScanLock.withLock { mainThreadScans += 1 }
     }
 
     private static func matchingAttachments(for contentID: String, in attachments: [Attachment]) -> [Attachment] {

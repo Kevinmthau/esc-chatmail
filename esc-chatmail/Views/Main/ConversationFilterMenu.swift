@@ -7,7 +7,8 @@ struct ConversationFilterMenu: View {
     let currentFilter: ConversationFilter
     /// Adds Share Diagnostics… below the filters (`DiagnosticsReportFile`). The iOS list
     /// asks for it, because iOS has no other screen of the app's own to put it on; the Mac
-    /// sidebar does not, and keeps no MetricKit records.
+    /// sidebar does not: the Mac shares the same report from its Settings window
+    /// (`MacSettingsView`), and keeps no MetricKit records.
     var showsDiagnosticsShare = false
     /// Called with the chosen filter. The caller applies it, and does whatever else a choice
     /// needs there (the iOS list resigns its search field's focus first).

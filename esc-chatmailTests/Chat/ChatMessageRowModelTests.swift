@@ -105,7 +105,7 @@ final class ChatMessageRowModelTests: XCTestCase {
             return MessageBubbleLoadContext(
                 messageID: row.id,
                 contentSignature: row.loadSignatureComponents.signature(
-                    htmlSourceSignature: "unchanged", contactRefreshToken: 0
+                    sourceRevision: 0, contactRefreshToken: 0
                 ),
                 prefetchedSenderName: nil, senderRequest: nil,
                 contentRequest: row.makeContentRequest()
@@ -178,7 +178,6 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(row.senderGroupingKeyInput, "participant@example.com")
         XCTAssertEqual(row.senderInfoEmail, "participant@example.com")
         XCTAssertEqual(row.senderInfoDisplayName, "Participant Person")
-        XCTAssertEqual(row.senderInfoAvatarURL, "file:///avatar.png")
         XCTAssertEqual(row.fallbackPreviewText, "Cleaned Snippet")
         XCTAssertEqual(row.chatPreviewText, "Chat preview\n\nText")
         XCTAssertEqual(row.attachments.count, 1)
@@ -962,10 +961,10 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(richRow.loadSignatureComponents, notRichRow.loadSignatureComponents)
         XCTAssertEqual(
             richRow.loadSignatureComponents.signature(
-                htmlSourceSignature: "unchanged", contactRefreshToken: 0
+                sourceRevision: 0, contactRefreshToken: 0
             ),
             notRichRow.loadSignatureComponents.signature(
-                htmlSourceSignature: "unchanged", contactRefreshToken: 0
+                sourceRevision: 0, contactRefreshToken: 0
             )
         )
     }
@@ -990,7 +989,7 @@ final class ChatMessageRowModelTests: XCTestCase {
             return MessageBubbleLoadContext(
                 messageID: row.id,
                 contentSignature: row.loadSignatureComponents.signature(
-                    htmlSourceSignature: "unchanged", contactRefreshToken: 0
+                    sourceRevision: 0, contactRefreshToken: 0
                 ),
                 prefetchedSenderName: nil, senderRequest: nil,
                 contentRequest: row.makeContentRequest()

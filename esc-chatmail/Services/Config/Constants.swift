@@ -228,10 +228,25 @@ struct SyncConfig {
     /// mail from before it (less a clock-drift buffer). The stored name is the
     /// key's first meaning, the app's first launch, which `FreshInstallHandler`
     /// still writes. `AuthSession` moves it to now whenever it wipes the local
-    /// mailbox and whenever an interactive sign-in lands on an empty store, so
-    /// a sign-out followed by a sign-in starts from the sign-in and brings no
-    /// earlier mail back (Kevin, 2026-11-16).
+    /// mailbox and whenever an interactive sign-in lands on an empty store that
+    /// was emptied on purpose (`mailboxStartsAtNextSignInKey`), so a sign-out
+    /// followed by a sign-in starts from the sign-in and brings no earlier mail
+    /// back (Kevin, 2026-11-16), while a store lost to a restore or a recovery
+    /// reset keeps its start.
     static let mailboxStartTimestampKey = "installTimestamp"
+
+    /// Whether an interactive sign-in that finds the store empty moves the mailbox's start to
+    /// now (`AuthSession.prepareLocalStoreForAuthenticatedAccount`). Three states, each read
+    /// apart: `true`, written where a mailbox is emptied on purpose (a sign-out's or an account
+    /// reset's `performDurableLocalCleanup`, a fresh install's `setupNewInstallation`), and
+    /// absent, a device an earlier build signed out, both move it; `false`, written at every
+    /// successful preparation and at the launch restore of an install upgraded from a build
+    /// before this key while the keychain names an account
+    /// (`AuthSession.recordMailboxStartForASessionFromAnEarlierBuild`), keeps it. So a mailbox the device lost while signed in (a restore
+    /// from a backup that leaves the store out, a recovery reset) keeps its start and re-lists up
+    /// to `initialSyncMaxWindow`. Never removed by `clearAccountScopedSyncDefaults` or
+    /// `clearFailedGoogleSession`.
+    static let mailboxStartsAtNextSignInKey = "mailboxStartsAtNextSignIn"
 
     /// Interval between forced label reconciliations even when history is empty (in seconds)
     /// Running reconciliation hourly ensures label drift is caught even without history changes
@@ -314,6 +329,17 @@ struct NetworkConfig {
     /// send, and the sign-out that drains it, can take about 420 s
     /// (`GmailAPIClient.createSendSession`).
     static let sendResourceTimeout: TimeInterval = 300.0
+
+    /// The idle timer of a received attachment's transfer (`GmailAPIClient.transferSession`):
+    /// how long it may go with no byte arriving before it fails.
+    static let attachmentTransferIdleTimeout: TimeInterval = 60.0
+
+    /// The whole-transfer cap of a received attachment (`GmailAPIClient.transferSession`), in
+    /// place of the read session's 60 s, which no attachment of more than about 5 MB could meet
+    /// on a 1 Mbit/s link. 20 minutes moves about 25 MB of response at 200 kbit/s. It stays
+    /// under the orphan sweep's grace period (`AttachmentDownloader.orphanSweepRecentFileGracePeriod`,
+    /// one hour), so a transfer's staging files are never swept while it runs.
+    static let attachmentTransferResourceTimeout: TimeInterval = 20 * 60
 
     /// Maximum retry attempts for API requests
     static let maxRetries = 3

@@ -4,6 +4,11 @@ import CoreData
 struct ConversationPreviewRepairResult: Sendable {
     let repairedCount: Int
     let didDrain: Bool
+    /// The candidates this call read and examined.
+    var examinedCount = 0
+    /// Where the next call starts once this call's repairs are saved: a repaired
+    /// conversation leaves the candidate set and an unrepairable one stays in it.
+    var nextOffset = 0
 }
 
 /// Handles updating conversation rollup data (lastMessageDate, snippet, hasInbox, etc.)
@@ -11,9 +16,17 @@ struct ConversationPreviewRepairResult: Sendable {
 /// Struct is naturally Sendable since it only holds immutable references.
 struct ConversationRollupUpdater: Sendable {
     private let coreDataStack: CoreDataStack
+    /// A conversation with more stored messages than this is rolled up from
+    /// bounded queries (`ConversationRollupBoundedReader`). A test passes 0
+    /// to send every stored conversation that way.
+    private let boundedRollupThreshold: Int
 
-    init(coreDataStack: CoreDataStack = .shared) {
+    init(
+        coreDataStack: CoreDataStack = .shared,
+        boundedRollupThreshold: Int = ConversationRollupBoundedReader.messageCountThreshold
+    ) {
         self.coreDataStack = coreDataStack
+        self.boundedRollupThreshold = boundedRollupThreshold
     }
 
     // MARK: - Single Conversation Rollup
@@ -63,8 +76,183 @@ struct ConversationRollupUpdater: Sendable {
         updateDisplayNameOnly(
             for: conversation,
             myEmail: myEmail,
-            normalizedSelfAddresses: normalizedSelfAddresses
+            normalizedSelfAddresses: normalizedSelfAddresses,
+            senders: { .walking(messages) }
         )
+    }
+
+    /// The rollup of a large conversation, read with bounded queries and the
+    /// context's unsaved messages (`ConversationRollupBoundedReader`). A read
+    /// that fails walks the conversation as `updateRollups` does: a partial
+    /// answer is never applied.
+    private func updateBoundedRollups(
+        for conversation: Conversation,
+        overlay: ConversationRollupBoundedReader.Overlay?,
+        storedMessageCount: Int,
+        myEmail: String,
+        normalizedSelfAddresses: Set<String>,
+        in context: NSManagedObjectContext
+    ) {
+        let snapshot: ConversationRollupSnapshot
+        do {
+            snapshot = try ConversationRollupBoundedReader.snapshot(of: conversation, overlay: overlay, in: context)
+        } catch {
+            Log.error("Bounded rollup read failed; walking the conversation", category: .conversation, error: error)
+            Self.prefetchMessagesForWalk(of: conversation, labels: true, in: context)
+            updateRollups(for: conversation, myEmail: myEmail, normalizedSelfAddresses: normalizedSelfAddresses)
+            return
+        }
+        logRollupSnapshot(snapshot, for: conversation, totalCount: storedMessageCount)
+        snapshot.apply(to: conversation)
+
+        updateDisplayNameOnly(
+            for: conversation,
+            myEmail: myEmail,
+            normalizedSelfAddresses: normalizedSelfAddresses,
+            senders: { Self.boundedSenders(of: conversation, overlay: overlay, in: context) }
+        )
+    }
+
+    /// The bounded reader's senders, or a walk of the messages when its read
+    /// failed.
+    private static func boundedSenders(
+        of conversation: Conversation,
+        overlay: ConversationRollupBoundedReader.Overlay?,
+        in context: NSManagedObjectContext
+    ) -> ConversationSenderSummary {
+        do {
+            return try ConversationRollupBoundedReader.senders(of: conversation, overlay: overlay, in: context)
+        } catch {
+            Log.error("Bounded sender read failed; walking the conversation", category: .conversation, error: error)
+            prefetchMessagesForWalk(of: conversation, labels: false, in: context)
+            return .walking(conversation.messages ?? [])
+        }
+    }
+
+    /// Loads a bounded-route conversation's messages (and their labels, for a
+    /// rollup) in one fetch before a fallback walk: that conversation was
+    /// fetched without them, and walked bare it took a fault per message, one
+    /// more per message's labels, on a chat of thousands. A prefetch that
+    /// fails leaves the faults to the walk.
+    private static func prefetchMessagesForWalk(
+        of conversation: Conversation,
+        labels: Bool,
+        in context: NSManagedObjectContext
+    ) {
+        let request = Conversation.fetchRequest()
+        request.predicate = NSPredicate(format: "SELF == %@", conversation.objectID)
+        request.relationshipKeyPathsForPrefetching = labels ? ["messages", "messages.labels"] : ["messages"]
+        do {
+            _ = try context.fetch(request)
+        } catch {
+            Log.error("Failed to prefetch messages for a fallback rollup walk", category: .conversation, error: error)
+        }
+    }
+
+    // MARK: - Inline Snapshots
+
+    /// The rollup snapshot alone, without the title, for the conversations a
+    /// sync write rolls up inline: the two rollups CLAUDE.md sanctions, a
+    /// consumed send echo's other conversations
+    /// (`MessagePersister.consumeRemoteCommittedSendMutation`) and a re-homed
+    /// message's source (`MessagePersisterReroutedSourceRollupBuffer` and the
+    /// single-message path's inline repair). Routed as
+    /// `updateRollupsForModified` routes: a conversation over
+    /// `boundedRollupThreshold` stored messages is read with bounded queries
+    /// and the context's unsaved messages, and walks only where a read fails;
+    /// the rest are fetched with their messages and labels and walked. Until
+    /// 2026-11-28 each was walked in full, every row of a 20,000-message chat
+    /// loaded with its labels (architecture review 2026-11, sync-persist-path#2,
+    /// PR 538 review). A conversation whose batched fetch fails is resolved
+    /// alone, as the re-home buffer did before. Call on `context`'s queue.
+    func applyRollupSnapshots(
+        toConversationsWithIDs conversationIDs: Set<NSManagedObjectID>,
+        in context: NSManagedObjectContext
+    ) {
+        guard !conversationIDs.isEmpty else { return }
+        let (walkedIDs, boundedCounts) = partitionForRollup(conversationIDs, in: context)
+        var conversations: [Conversation] = []
+        for (ids, prefetching) in [
+            (Array(walkedIDs), ["messages", "messages.labels"]),
+            (Array(boundedCounts.keys), [])
+        ] where !ids.isEmpty {
+            let request = Conversation.fetchRequest()
+            request.predicate = NSPredicate(format: "SELF IN %@", ids)
+            request.relationshipKeyPathsForPrefetching = prefetching
+            do {
+                conversations += try context.fetch(request)
+            } catch {
+                Log.error(
+                    "Failed to fetch conversations for an inline rollup; resolving each",
+                    category: .conversation,
+                    error: error
+                )
+                conversations += ids.compactMap { try? context.existingObject(with: $0) as? Conversation }
+            }
+        }
+        applyRollupSnapshots(to: conversations, boundedCounts: boundedCounts, in: context)
+    }
+
+    /// `applyRollupSnapshots(toConversationsWithIDs:in:)` for conversations
+    /// the caller already holds. A walked one is walked as it is, with no
+    /// prefetch of its own. Call on `context`'s queue.
+    func applyRollupSnapshots(
+        to conversations: [Conversation],
+        in context: NSManagedObjectContext
+    ) {
+        guard !conversations.isEmpty else { return }
+        let (_, boundedCounts) = partitionForRollup(Set(conversations.map(\.objectID)), in: context)
+        applyRollupSnapshots(to: conversations, boundedCounts: boundedCounts, in: context)
+    }
+
+    private func applyRollupSnapshots(
+        to conversations: [Conversation],
+        boundedCounts: [NSManagedObjectID: Int],
+        in context: NSManagedObjectContext
+    ) {
+        let overlays = boundedCounts.isEmpty ? [:] : ConversationRollupBoundedReader.overlays(in: context)
+        for conversation in conversations where !conversation.isDeleted {
+            if boundedCounts[conversation.objectID] != nil {
+                do {
+                    try ConversationRollupBoundedReader.snapshot(
+                        of: conversation,
+                        overlay: overlays[conversation.objectID],
+                        in: context
+                    ).apply(to: conversation)
+                    continue
+                } catch {
+                    Log.error("Bounded inline rollup read failed; walking the conversation", category: .conversation, error: error)
+                    Self.prefetchMessagesForWalk(of: conversation, labels: true, in: context)
+                }
+            }
+            ConversationRollupSnapshot.make(
+                from: (conversation.messages ?? []).filter { !$0.isDeleted }
+            ).apply(to: conversation)
+        }
+    }
+
+    /// Splits `conversationIDs` into the conversations to walk and those the
+    /// bounded reader rolls up, with their stored message counts. A
+    /// conversation with no stored row (a temporary ID) has all its messages
+    /// in memory and is walked; a failed count walks every one. Call on the
+    /// context's queue.
+    private func partitionForRollup(
+        _ conversationIDs: Set<NSManagedObjectID>,
+        in context: NSManagedObjectContext
+    ) -> (walked: Set<NSManagedObjectID>, bounded: [NSManagedObjectID: Int]) {
+        let permanentIDs = conversationIDs.filter { !$0.isTemporaryID }
+        guard !permanentIDs.isEmpty, ConversationRollupBoundedReader.supportsBoundedReads(in: context) else {
+            return (conversationIDs, [:])
+        }
+        let counts: [NSManagedObjectID: Int]
+        do {
+            counts = try ConversationRollupBoundedReader.storedMessageCounts(of: Array(permanentIDs), in: context)
+        } catch {
+            Log.error("Failed to count conversation messages for rollups; walking each", category: .conversation, error: error)
+            return (conversationIDs, [:])
+        }
+        let bounded = counts.filter { $0.value > boundedRollupThreshold }
+        return (conversationIDs.subtracting(bounded.keys), bounded)
     }
 
     /// The signed-in account's own addresses, normalized: `myEmail`, and the
@@ -145,28 +333,49 @@ struct ConversationRollupUpdater: Sendable {
         guard !conversationIDs.isEmpty else { return true }
 
         return await context.perform {
-            // Use batch fetch with prefetching instead of individual existingObject calls
-            // This avoids N+1 queries when accessing messages/labels/participants
-            let request = Conversation.fetchRequest()
-            request.predicate = NSPredicate(format: "SELF IN %@", conversationIDs)
-            request.relationshipKeyPathsForPrefetching = [
+            // A conversation over the threshold is rolled up from bounded
+            // queries (`ConversationRollupBoundedReader`); the rest are walked
+            // with their messages and labels prefetched, as before. Until
+            // 2026-11-28 every touched conversation was walked, every row and
+            // its body text loaded (architecture review 2026-11, data-model#4).
+            let (walkedIDs, boundedCounts) = self.partitionForRollup(conversationIDs, in: context)
+
+            let walkedRequest = Conversation.fetchRequest()
+            walkedRequest.predicate = NSPredicate(format: "SELF IN %@", walkedIDs)
+            walkedRequest.relationshipKeyPathsForPrefetching = [
                 "messages",
                 "messages.labels",
                 "participants",
                 "participants.person"
             ]
+            let boundedRequest = Conversation.fetchRequest()
+            boundedRequest.predicate = NSPredicate(format: "SELF IN %@", Array(boundedCounts.keys))
+            boundedRequest.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
 
-            let conversations: [Conversation]
+            let walked: [Conversation]
+            let bounded: [Conversation]
             do {
-                conversations = try context.fetch(request)
+                walked = walkedIDs.isEmpty ? [] : try context.fetch(walkedRequest)
+                bounded = boundedCounts.isEmpty ? [] : try context.fetch(boundedRequest)
             } catch {
                 Log.error("Failed to batch fetch conversations for rollup update", category: .conversation, error: error)
                 return false
             }
 
             let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
+            for conversation in walked {
                 self.updateRollups(for: conversation, myEmail: myEmail, normalizedSelfAddresses: selfAddresses)
+            }
+            let overlays = bounded.isEmpty ? [:] : ConversationRollupBoundedReader.overlays(in: context)
+            for conversation in bounded {
+                self.updateBoundedRollups(
+                    for: conversation,
+                    overlay: overlays[conversation.objectID],
+                    storedMessageCount: boundedCounts[conversation.objectID] ?? 0,
+                    myEmail: myEmail,
+                    normalizedSelfAddresses: selfAddresses,
+                    in: context
+                )
             }
             return true
         }
@@ -283,35 +492,55 @@ struct ConversationRollupUpdater: Sendable {
 
     /// Repairs active conversations that have a last-message date but no stored
     /// row preview by deriving the preview from their current visible messages.
+    ///
+    /// Reads at most `readLimit` candidates from `offset`, newest first, and
+    /// repairs at most `limit` of them, so one call is a bounded batch: the
+    /// launch pass runs each call under an account-work lease, which a sign-out
+    /// waits for. Until 2026-11-29 a call paged on until it had repaired `limit`
+    /// or run out, and a store of unrepairable candidates was read whole under
+    /// one lease. Resume at `nextOffset` after saving.
     @MainActor
     func repairMissingConversationPreviews(
         in context: NSManagedObjectContext,
-        limit: Int = 200
+        limit: Int = 200,
+        startingAt offset: Int = 0,
+        readLimit: Int = 200
     ) async -> ConversationPreviewRepairResult {
-        guard limit > 0 else {
-            return ConversationPreviewRepairResult(repairedCount: 0, didDrain: false)
+        guard limit > 0, readLimit > 0 else {
+            return ConversationPreviewRepairResult(repairedCount: 0, didDrain: false, nextOffset: offset)
         }
 
         return await context.perform {
             var repairedCount = 0
+            var examinedCount = 0
             let chunkSize = 50
-            var fetchOffset = 0
+            // The store's own order: this call's repairs are unsaved, and the
+            // candidate fetch reads no pending changes.
+            var fetchOffset = max(0, offset)
+            func result(didDrain: Bool) -> ConversationPreviewRepairResult {
+                ConversationPreviewRepairResult(
+                    repairedCount: repairedCount,
+                    didDrain: didDrain,
+                    examinedCount: examinedCount,
+                    nextOffset: max(0, offset) + examinedCount - repairedCount
+                )
+            }
 
-            while repairedCount < limit {
+            while repairedCount < limit, examinedCount < readLimit {
                 let candidateIDs: [NSManagedObjectID]
                 do {
                     candidateIDs = try self.fetchConversationPreviewRepairCandidateIDs(
                         in: context,
-                        fetchLimit: chunkSize,
+                        fetchLimit: min(chunkSize, readLimit - examinedCount),
                         fetchOffset: fetchOffset
                     )
                 } catch {
                     Log.error("Failed to fetch conversations for preview repair", category: .conversation, error: error)
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+                    return result(didDrain: false)
                 }
 
                 guard !candidateIDs.isEmpty else {
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: true)
+                    return result(didDrain: true)
                 }
                 fetchOffset += candidateIDs.count
 
@@ -323,12 +552,13 @@ struct ConversationRollupUpdater: Sendable {
                     )
                 } catch {
                     Log.error("Failed to fetch conversation repair chunk", category: .conversation, error: error)
-                    return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+                    return result(didDrain: false)
                 }
 
                 let conversationsByID = Dictionary(uniqueKeysWithValues: conversations.map { ($0.objectID, $0) })
                 for objectID in candidateIDs {
                     guard repairedCount < limit else { break }
+                    examinedCount += 1
                     guard let conversation = conversationsByID[objectID] else { continue }
                     context.refresh(conversation, mergeChanges: false)
 
@@ -348,7 +578,7 @@ struct ConversationRollupUpdater: Sendable {
                 }
             }
 
-            return ConversationPreviewRepairResult(repairedCount: repairedCount, didDrain: false)
+            return result(didDrain: false)
         }
     }
 
@@ -408,40 +638,6 @@ struct ConversationRollupUpdater: Sendable {
         return try context.fetch(request)
     }
 
-    /// Refreshes stored conversation display names without recomputing any other rollup fields.
-    @MainActor
-    func updateDisplayNamesForAllConversations(
-        in context: NSManagedObjectContext,
-        myEmail: String
-    ) async {
-        await context.perform {
-            let request = Conversation.fetchRequest()
-            request.fetchBatchSize = 50
-            request.relationshipKeyPathsForPrefetching = [
-                "messages",
-                "participants",
-                "participants.person"
-            ]
-
-            let conversations: [Conversation]
-            do {
-                conversations = try context.fetch(request)
-            } catch {
-                Log.error("Failed to fetch conversations for display-name refresh", category: .conversation, error: error)
-                return
-            }
-
-            let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
-                self.updateDisplayNameOnly(
-                    for: conversation,
-                    myEmail: myEmail,
-                    normalizedSelfAddresses: selfAddresses
-                )
-            }
-        }
-    }
-
     /// Refreshes stored display names for selected conversations without recomputing rollups.
     /// - Returns: false when the conversation fetch failed, so a caller that
     ///   latches a one-shot flag can leave it clear instead of reading the
@@ -456,28 +652,47 @@ struct ConversationRollupUpdater: Sendable {
         guard !conversationIDs.isEmpty else { return true }
 
         return await context.perform {
-            let request = Conversation.fetchRequest()
-            request.predicate = NSPredicate(format: "SELF IN %@", conversationIDs)
-            request.relationshipKeyPathsForPrefetching = [
+            // A large conversation's senders come from a grouped query, as for
+            // its rollup; the rest walk their prefetched messages.
+            let (walkedIDs, boundedCounts) = self.partitionForRollup(conversationIDs, in: context)
+            let walkedRequest = Conversation.fetchRequest()
+            walkedRequest.predicate = NSPredicate(format: "SELF IN %@", walkedIDs)
+            walkedRequest.relationshipKeyPathsForPrefetching = [
                 "messages",
                 "participants",
                 "participants.person"
             ]
+            let boundedRequest = Conversation.fetchRequest()
+            boundedRequest.predicate = NSPredicate(format: "SELF IN %@", Array(boundedCounts.keys))
+            boundedRequest.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
 
-            let conversations: [Conversation]
+            let walked: [Conversation]
+            let bounded: [Conversation]
             do {
-                conversations = try context.fetch(request)
+                walked = walkedIDs.isEmpty ? [] : try context.fetch(walkedRequest)
+                bounded = boundedCounts.isEmpty ? [] : try context.fetch(boundedRequest)
             } catch {
                 Log.error("Failed to fetch conversations for display-name update", category: .conversation, error: error)
                 return false
             }
 
             let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
+            for conversation in walked {
                 self.updateDisplayNameOnly(
                     for: conversation,
                     myEmail: myEmail,
-                    normalizedSelfAddresses: selfAddresses
+                    normalizedSelfAddresses: selfAddresses,
+                    senders: { .walking(conversation.messages ?? []) }
+                )
+            }
+            let overlays = bounded.isEmpty ? [:] : ConversationRollupBoundedReader.overlays(in: context)
+            for conversation in bounded {
+                let overlay = overlays[conversation.objectID]
+                self.updateDisplayNameOnly(
+                    for: conversation,
+                    myEmail: myEmail,
+                    normalizedSelfAddresses: selfAddresses,
+                    senders: { Self.boundedSenders(of: conversation, overlay: overlay, in: context) }
                 )
             }
             return true
@@ -555,7 +770,8 @@ struct ConversationRollupUpdater: Sendable {
                 self.updateDisplayNameOnly(
                     for: conversation,
                     myEmail: myEmail,
-                    normalizedSelfAddresses: selfAddresses
+                    normalizedSelfAddresses: selfAddresses,
+                    senders: { .walking(conversation.messages ?? []) }
                 )
                 if conversation.displayName != titleBefore {
                     repairedCount += 1
@@ -586,14 +802,21 @@ struct ConversationRollupUpdater: Sendable {
             myEmail: myEmail,
             normalizedSelfAddresses: conversation.managedObjectContext.map {
                 Self.storedSelfAddresses(in: $0, myEmail: myEmail)
-            } ?? ConversationParticipantExtractor.normalizedAliasSet(from: [myEmail])
+            } ?? ConversationParticipantExtractor.normalizedAliasSet(from: [myEmail]),
+            senders: { .walking(conversation.messages ?? []) }
         )
     }
 
+    /// `senders` is asked at most once, and only where the title needs the
+    /// messages' From names, so on the bounded route a list conversation that
+    /// keeps its stored title reads no sender at all (a walk has read the
+    /// messages already). A walk passes `.walking(messages)`, a large
+    /// conversation the bounded reader's grouped query.
     private func updateDisplayNameOnly(
         for conversation: Conversation,
         myEmail: String,
-        normalizedSelfAddresses: Set<String>
+        normalizedSelfAddresses: Set<String>,
+        senders: () -> ConversationSenderSummary
     ) {
         guard let participants = conversation.participants else { return }
 
@@ -658,7 +881,7 @@ struct ConversationRollupUpdater: Sendable {
         var seenEmails = Set<String>()
         var names: [String] = []
         var participantEmails: [String] = []
-        let headerDisplayNamesByEmail = headerDisplayNamesByEmail(from: conversation)
+        var titled: [(person: Person, normalizedEmail: String)] = []
 
         for (person, normalizedEmail) in titleCandidates {
             let email = person.email
@@ -673,23 +896,18 @@ struct ConversationRollupUpdater: Sendable {
             guard !seenEmails.contains(normalizedEmail) else { continue }
             seenEmails.insert(normalizedEmail)
             participantEmails.append(email)
+            titled.append((person, normalizedEmail))
+        }
 
-            let resolvedName = PersonDisplayNameResolver.participantDisplayName(
-                email: email,
-                contactDisplayName: nil,
-                headerDisplayName: headerDisplayNamesByEmail[normalizedEmail],
-                storedDisplayName: person.displayName
-            )
-            guard resolvedName.isReal else {
-                Log.diagnostic(
-                    .conversationRollups,
-                    "Including unresolved participant placeholder for: \(email)",
-                    category: .conversation
-                )
-                continue
-            }
-            Log.diagnostic(.conversationRollups, "Including participant: \(resolvedName.name)", category: .conversation)
-            names.append(resolvedName.name)
+        // The messages' senders, read once and only when the title needs them
+        // (after the list conversation's early return below, which reads
+        // none: architecture review 2026-11, sync-persist-path#2 stage 3).
+        var readSenders: ConversationSenderSummary?
+        func senderSummary() -> ConversationSenderSummary {
+            if let readSenders { return readSenders }
+            let summary = senders()
+            readSenders = summary
+            return summary
         }
 
         // A list conversation's title comes from its List-Id display phrase at
@@ -719,7 +937,7 @@ struct ConversationRollupUpdater: Sendable {
                 if let senderName = singleSenderDisplayName(
                     for: conversation,
                     normalizedSelfAddresses: allSelfAddresses,
-                    headerDisplayNamesByEmail: headerDisplayNamesByEmail
+                    senders: senderSummary()
                 ) {
                     if conversation.displayName != senderName {
                         conversation.displayName = senderName
@@ -731,6 +949,27 @@ struct ConversationRollupUpdater: Sendable {
                 // placeholder rather than a participant-derived join.
                 return
             }
+        }
+
+        let headerDisplayNamesByEmail = senderSummary().headerDisplayNamesByEmail
+        for (person, normalizedEmail) in titled {
+            let email = person.email
+            let resolvedName = PersonDisplayNameResolver.participantDisplayName(
+                email: email,
+                contactDisplayName: nil,
+                headerDisplayName: headerDisplayNamesByEmail[normalizedEmail],
+                storedDisplayName: person.displayName
+            )
+            guard resolvedName.isReal else {
+                Log.diagnostic(
+                    .conversationRollups,
+                    "Including unresolved participant placeholder for: \(email)",
+                    category: .conversation
+                )
+                continue
+            }
+            Log.diagnostic(.conversationRollups, "Including participant: \(resolvedName.name)", category: .conversation)
+            names.append(resolvedName.name)
         }
 
         let finalDisplayName = PersonDisplayNameResolver.conversationDisplayName(
@@ -757,18 +996,9 @@ struct ConversationRollupUpdater: Sendable {
     private func singleSenderDisplayName(
         for conversation: Conversation,
         normalizedSelfAddresses: Set<String>,
-        headerDisplayNamesByEmail: [String: String]
+        senders: ConversationSenderSummary
     ) -> String? {
-        guard let messages = conversation.messages else { return nil }
-
-        var distinctSenderEmails = Set<String>()
-        for message in messages {
-            guard let senderEmail = message.senderEmail else { continue }
-            let normalizedEmail = EmailNormalizer.normalize(senderEmail)
-            guard !normalizedEmail.isEmpty,
-                  !normalizedSelfAddresses.contains(normalizedEmail) else { continue }
-            distinctSenderEmails.insert(normalizedEmail)
-        }
+        let distinctSenderEmails = senders.senderEmails.subtracting(normalizedSelfAddresses)
 
         guard distinctSenderEmails.count == 1,
               let senderEmail = distinctSenderEmails.first else {
@@ -785,55 +1015,9 @@ struct ConversationRollupUpdater: Sendable {
         let resolved = PersonDisplayNameResolver.participantDisplayName(
             email: senderEmail,
             contactDisplayName: nil,
-            headerDisplayName: headerDisplayNamesByEmail[senderEmail],
+            headerDisplayName: senders.headerDisplayNamesByEmail[senderEmail],
             storedDisplayName: storedDisplayName
         )
         return resolved.isReal ? resolved.name : nil
-    }
-
-    private func headerDisplayNamesByEmail(from conversation: Conversation) -> [String: String] {
-        guard let messages = conversation.messages else { return [:] }
-
-        // Newest-first so the most recent From header wins; an older, fuller
-        // variant of the same name may still upgrade it (see
-        // EmailNormalizer.mergeNewestFirstHeaderDisplayName). One unordered
-        // pass records each distinct sanitized name's newest occurrence;
-        // ranking those candidates reproduces a full newest-first scan
-        // without sorting a large thread's entire message set.
-        var candidatesByEmail: [String: [String: (date: Date, id: String)]] = [:]
-        for message in messages {
-            guard let senderEmail = message.senderEmail else { continue }
-            let normalizedEmail = EmailNormalizer.normalize(senderEmail)
-            guard !normalizedEmail.isEmpty,
-                  let displayName = PersonDisplayNameResolver.sanitizedExplicitDisplayName(
-                    message.senderName,
-                    forEmail: normalizedEmail
-                  ) else {
-                continue
-            }
-
-            let newest = candidatesByEmail[normalizedEmail]?[displayName]
-            if newest == nil
-                || message.internalDate > newest!.date
-                || (message.internalDate == newest!.date && message.id > newest!.id) {
-                candidatesByEmail[normalizedEmail, default: [:]][displayName] = (message.internalDate, message.id)
-            }
-        }
-
-        var displayNames: [String: String] = [:]
-        for (email, candidates) in candidatesByEmail {
-            let ranked = candidates.map { name, newest in
-                EmailNormalizer.HeaderDisplayNameCandidate(
-                    displayName: name,
-                    newestInternalDate: newest.date,
-                    newestMessageID: newest.id
-                )
-            }
-            if let winner = EmailNormalizer.resolveNewestFirstHeaderDisplayName(from: ranked, forEmail: email) {
-                displayNames[email] = winner
-            }
-        }
-
-        return displayNames
     }
 }

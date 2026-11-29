@@ -491,6 +491,31 @@ final class MessagePersisterDispositionTests: XCTestCase {
         XCTAssertNil(persistedRow.bodyText)
     }
 
+    /// The persister twin of the probe's budget: a message whose probe stops at its budget is
+    /// persisted with the body the main walk took, never failed or abandoned.
+    ///
+    /// HONEST SCOPE: this also passes with the budget removed (the probe then fetches all 200
+    /// parts and still finds nothing); `MessageProcessorLargeBodyFetchTests` pins the budget.
+    /// This pins that a spent budget is no failure.
+    @MainActor
+    func testSaveMessages_messageWhoseProbeSpendsItsBudget_reportsPersisted() async throws {
+        let persister = makePersister(
+            messageProcessor: MessageProcessor(fetchAttachmentData: { _, attachmentId in
+                Data("Body of \(attachmentId)".utf8)
+            })
+        )
+        let context = coreDataStack.newBackgroundContext()
+
+        let report = try await persister.saveMessages(
+            [ManyUnnamedTextPartsMessage.make(id: "m-many-parts", partCount: 200, to: Self.myEmail)],
+            myAliases: [Self.myEmail],
+            in: context
+        )
+
+        XCTAssertEqual(report.persistedIds, ["m-many-parts"])
+        XCTAssertTrue(report.failedIds.isEmpty)
+    }
+
     @MainActor
     func testSuccessfulCreateReportsPersisted() async throws {
         let persister = makePersister()

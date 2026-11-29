@@ -129,13 +129,29 @@ final class MessageFetchPacerTests: XCTestCase {
     /// After a pass's GETs are refused with 429, the retry pass has fewer in
     /// flight at once.
     ///
+    /// The whole first pass is refused, so no success raises the halved limit
+    /// before the retry pass (AIMD: one more after as many successes as the
+    /// limit), and the retry pass's 15 successes raise it once before its last
+    /// ID has started. So the retry pass never has more than half the
+    /// concurrency plus one in flight, however the runner schedules it. The
+    /// GETs of each pass are held together (`RateLimitedThenHeld`), so the
+    /// passing outcome rests on counts alone. Until 2026-11-28 the first pass also fetched 15 IDs
+    /// and overlapped its GETs with a 20 ms sleep: where only one 429 halved
+    /// the limit, those 15 successes raised it from 7 to 9 before the retry
+    /// pass (whether a second halving came first depended on timing), and
+    /// the retry pass ran 9 at once under CI load. That is the pacer working,
+    /// never more than its limit in flight.
+    ///
     /// Revert-check: start tasks up to `SyncConfig.maxConcurrentMessageFetches`
     /// in place of `pacer.concurrencyLimit` in
     /// `MessageFetcher.fetchWithBoundedConcurrency` and the retry pass runs
     /// 15 at once.
     func testFetchBatch_sustained429_reducesInFlightConcurrency() async throws {
-        let ids = (0..<30).map { "m\($0)" }
-        let gate = RateLimitedThenSlow(refusals: 15)
+        let ids = (0..<SyncConfig.maxConcurrentMessageFetches).map { "m\($0)" }
+        let gate = RateLimitedThenHeld(
+            refusals: SyncConfig.maxConcurrentMessageFetches,
+            retryBound: SyncConfig.maxConcurrentMessageFetches / 2 + 1
+        )
         let mockAPI = MockGmailAPIClient()
         mockAPI.getMessageOperation = { id, _ in
             try await gate.fetch(id)
@@ -148,6 +164,10 @@ final class MessageFetchPacerTests: XCTestCase {
         let firstPassPeak = await gate.peakWhileRefusing
         let retryPeak = await gate.peakAfterRefusing
         XCTAssertEqual(firstPassPeak, SyncConfig.maxConcurrentMessageFetches)
+        XCTAssertGreaterThanOrEqual(
+            retryPeak, SyncConfig.maxConcurrentMessageFetches / 2,
+            "Positive control: the retry pass runs at the halved concurrency"
+        )
         XCTAssertLessThanOrEqual(
             retryPeak, SyncConfig.maxConcurrentMessageFetches / 2 + 1,
             "The retry pass must not fan out at the full concurrency into the same limit"
@@ -213,6 +233,9 @@ final class MessageFetchPacerTests: XCTestCase {
         }
 
         XCTAssertEqual(outcome.fetchFailedIds, ["limited"])
+        // The run waits before its next one (`SyncRateLimitBackoff`). Revert-check: the
+        // `rateLimitedFailures.append` beside the early `break` in `MessageFetcher.fetchBatch`.
+        XCTAssertEqual(outcome.rateLimitedFetchFailedIds, ["limited"])
         XCTAssertEqual(outcome.persistence.persistedIds, ["ok"])
         XCTAssertTrue(clock.sleeps.isEmpty, "Nothing is waited out")
         XCTAssertEqual(mockAPI.getMessageCalledIds.filter { $0 == "limited" }.count, 1)
@@ -319,34 +342,93 @@ final class MessageFetchPacerTests: XCTestCase {
 
 /// Refuses the first `refusals` GETs with a 429, then answers each after a
 /// short real wait, recording the peak number in flight in each phase.
-private actor RateLimitedThenSlow {
+/// Refuses the first `refusals` GETs with 429 and answers every GET after
+/// them, holding each pass's GETs so that they overlap.
+///
+/// A refused GET is held until all `refusals` are in flight: the first pass
+/// starts that many at once.
+///
+/// A GET after them is held until one more than `retryBound` has arrived, the
+/// first count the test's bound forbids, or until `quietWindow` passes with no
+/// new arrival, then every GET runs unheld. Correct code cannot reach that
+/// count: it starts a GET only after one has answered, and none answers while
+/// held. So for it the window only ends the hold, and the outcome rests on
+/// counts. A fetcher that fans the retry pass out at the full concurrency
+/// starts its GETs without waiting for answers, so they arrive within the
+/// window and are held together. Released at the halved count instead, they
+/// finished before the next arrivals reached the gate, through the pacer, and
+/// the over-wide fan-out never showed.
+private actor RateLimitedThenHeld {
     private let refusals: Int
+    private let retryBound: Int
+    private let quietWindow: UInt64
     private var started = 0
     private var inFlight = 0
+    private var retryArrivals = 0
+    private var holdsRetries = true
+    private var watchdogGeneration = 0
+    private var refusedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var retryWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var peakWhileRefusing = 0
     private(set) var peakAfterRefusing = 0
 
-    init(refusals: Int) {
+    init(refusals: Int, retryBound: Int, quietWindowNanoseconds: UInt64 = 200_000_000) {
         self.refusals = refusals
+        self.retryBound = retryBound
+        self.quietWindow = quietWindowNanoseconds
     }
 
     func fetch(_ id: String) async throws -> GmailMessage {
         started += 1
-        let refusing = started <= refusals
         inFlight += 1
-        if refusing {
+        if started <= refusals {
             peakWhileRefusing = max(peakWhileRefusing, inFlight)
-        } else {
-            peakAfterRefusing = max(peakAfterRefusing, inFlight)
-        }
-        // A real wait so the GETs of a pass overlap: the first pass's are
-        // all started before any answers.
-        try await Task.sleep(nanoseconds: 20_000_000)
-        inFlight -= 1
-        if refusing {
+            if started == refusals {
+                releaseAll(&refusedWaiters)
+            } else {
+                await withCheckedContinuation { refusedWaiters.append($0) }
+            }
+            inFlight -= 1
             throw APIError.rateLimited(retryAfter: nil)
         }
+        peakAfterRefusing = max(peakAfterRefusing, inFlight)
+        retryArrivals += 1
+        if holdsRetries {
+            if retryArrivals > retryBound {
+                endRetryHold()
+            } else {
+                armWatchdog()
+                await withCheckedContinuation { retryWaiters.append($0) }
+            }
+        }
+        inFlight -= 1
         return GmailMessageBuilder().withId(id).build()
+    }
+
+    private func armWatchdog() {
+        watchdogGeneration += 1
+        let generation = watchdogGeneration
+        let window = quietWindow
+        Task {
+            try? await Task.sleep(nanoseconds: window)
+            self.endRetryHoldIfQuiet(since: generation)
+        }
+    }
+
+    private func endRetryHoldIfQuiet(since generation: Int) {
+        guard generation == watchdogGeneration else { return }
+        endRetryHold()
+    }
+
+    private func endRetryHold() {
+        holdsRetries = false
+        releaseAll(&retryWaiters)
+    }
+
+    private func releaseAll(_ waiters: inout [CheckedContinuation<Void, Never>]) {
+        let released = waiters
+        waiters = []
+        released.forEach { $0.resume() }
     }
 }
 

@@ -88,11 +88,14 @@ final class DuplicatePersonMergeTests: XCTestCase {
         XCTAssertEqual(rows.first?.displayName, "Alice Smith", "The richer identity must survive")
     }
 
-    /// Both Person relationships delete-cascade, so the merge must end with
-    /// every participation still present and pointing at the survivor rather
-    /// than stranding a participant-less conversation. Note this pins the
-    /// outcome, not the repoint-before-delete ordering: Core Data defers
-    /// cascades to processPendingChanges, so reversing that order still passes.
+    /// A Person's conversation participations delete-cascade, so the merge
+    /// must end with every participation still present and pointing at the
+    /// survivor rather than stranding a participant-less conversation.
+    ///
+    /// Revert-check: the repoint-before-delete order in
+    /// `DataCleanupService.mergeDuplicatePersons`. Delete the loser before its
+    /// repoint and the repoint's first fetch processes the delete, whose
+    /// cascade takes the loser's participant row: 1 participant instead of 2.
     func testRepointsParticipationsInsteadOfCascadingThemAway() async throws {
         let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
         let loser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
@@ -147,7 +150,16 @@ final class DuplicatePersonMergeTests: XCTestCase {
     }
 
     /// Message participations move too, and a same-message/same-role row is
-    /// likewise collapsed rather than duplicated.
+    /// likewise collapsed rather than duplicated. Since model 9 a row left on
+    /// the loser is not cascaded away with it: it keeps naming the deleted
+    /// Person, so the move is all that keeps it right.
+    ///
+    /// Revert-check: the message loop's `participation.person = survivor` in
+    /// `DataCleanupService.repointParticipations`. Leave the row on the loser
+    /// and `msg-loser-only`'s participation does not point at the survivor.
+    /// (Until model 9 this test pinned the repoint-before-delete order too,
+    /// through the cascade; with the order reverted on model 9 it passes,
+    /// measured, and the order is pinned by the conversation test above.)
     func testMovesMessageParticipationsAndCollapsesRedundantOnes() async throws {
         let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
         let loser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
@@ -176,6 +188,151 @@ final class DuplicatePersonMergeTests: XCTestCase {
         )
     }
 
+    /// The participations are read by fetches
+    /// (`DataCleanupService.messageParticipations(of:prefetchingMessages:in:)`), not through
+    /// `Person.messageParticipations`, which model 9 drops, and a fetch can
+    /// fail. A loser whose participations could not be read must not be
+    /// deleted: its participations would be left naming a deleted row, which
+    /// model 9 neither cascades nor nullifies. Both rows stay for the next
+    /// cleanup.
+    ///
+    /// Revert-check: the `continue` in `mergeDuplicatePersons`' catch. Fall
+    /// through to the delete and the loser row is gone, and the participation
+    /// that named it reads no person.
+    func testParticipationFetchFails_keepsTheLoserAndItsParticipations() async throws {
+        let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        let loser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
+        let conversation = ConversationBuilder().withParticipantHash("hash-fetch-fails").visible().build(in: context)
+        let message = MessageBuilder().withId("msg-fetch-fails").inConversation(conversation).build(in: context)
+        addMessageParticipant(person: survivor, to: message, kind: "to")
+        addMessageParticipant(person: loser, to: message, kind: "from")
+        try context.save()
+        let loserID = loser.objectID
+        let failingContext = EntityFetchFailingContext(
+            failingEntityName: "MessageParticipant",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+
+        await makeService().mergeDuplicatePersons(in: failingContext)
+
+        XCTAssertEqual(failingContext.failedFetches, 1)
+        context.refreshAllObjects()
+        XCTAssertEqual(try personRows(forEmail: Self.alice).count, 2)
+        let participations = try context.fetch(MessageParticipant.fetchRequest())
+        XCTAssertEqual(participations.count, 2, "Every participation is kept")
+        XCTAssertEqual(
+            participations.first { $0.kind == "from" }?.person?.objectID,
+            loserID,
+            "Nothing is moved when the reads fail"
+        )
+    }
+
+    /// Three rows for one address, and both losers are the sender of the same
+    /// message: the first loser's row moves onto the survivor, and the second
+    /// loser's check must see that unsaved move and drop its own row, or the
+    /// message lists the sender twice. The survivor's participations are read
+    /// as this context has them (`DataCleanupService.messageParticipationKeys`).
+    ///
+    /// Revert-check: the in-memory `participation.person` filter in
+    /// `messageParticipationKeys(of:among:in:)`. Filter on the stored person
+    /// (`committedValues(forKeys: ["person"])`) and the second loser's row is
+    /// moved too: two `from` rows on the message.
+    func testTwoLosersOnOneMessage_collapseToOneRowOnTheSurvivor() async throws {
+        let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        let firstLoser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
+        let secondLoser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
+        let conversation = ConversationBuilder().withParticipantHash("hash-two-losers").visible().build(in: context)
+        let message = MessageBuilder().withId("msg-two-losers").inConversation(conversation).build(in: context)
+        addMessageParticipant(person: firstLoser, to: message, kind: "from")
+        addMessageParticipant(person: secondLoser, to: message, kind: "from")
+        try context.save()
+
+        await makeService().mergeDuplicatePersons(in: context)
+
+        let rows = try personRows(forEmail: Self.alice)
+        XCTAssertEqual(rows.map(\.objectID), [survivor.objectID])
+        let participations = try context.fetch(MessageParticipant.fetchRequest())
+        XCTAssertEqual(participations.count, 1, "The sender is listed once on the message")
+        XCTAssertEqual(participations.first?.person?.objectID, survivor.objectID)
+        XCTAssertEqual(participations.first?.kind, "from")
+    }
+
+    /// The survivor's participations are the merge's second read. When it
+    /// fails, nothing has moved yet: both rows stay, every participation stays
+    /// where it was, and the context is left with no changes for a later save
+    /// to commit.
+    ///
+    /// Revert-check: the survivor read ahead of the conversation repoint in
+    /// `repointParticipations`. Read it after the loser's conversation
+    /// participation was moved and the failure leaves that move in the
+    /// context.
+    func testSurvivorParticipationFetchFails_keepsBothRowsAndChangesNothing() async throws {
+        let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        let loser = PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
+        let conversation = ConversationBuilder().withParticipantHash("hash-second-read").visible().build(in: context)
+        let message = MessageBuilder().withId("msg-second-read").inConversation(conversation).build(in: context)
+        addParticipant(person: loser, to: conversation)
+        addMessageParticipant(person: survivor, to: message, kind: "to")
+        addMessageParticipant(person: loser, to: message, kind: "from")
+        let otherMessage = MessageBuilder().withId("msg-second-read-2").inConversation(conversation).build(in: context)
+        addMessageParticipant(person: loser, to: otherMessage, kind: "from")
+        try context.save()
+        let loserID = loser.objectID
+        let failingContext = EntityFetchFailingContext(
+            failingEntityName: "MessageParticipant",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType,
+            succeedingFirst: 1
+        )
+
+        await makeService().mergeDuplicatePersons(in: failingContext)
+
+        XCTAssertEqual(failingContext.failedFetches, 1)
+        XCTAssertFalse(failingContext.hasChanges, "A failed read left a partial merge in the context")
+        context.refreshAllObjects()
+        XCTAssertEqual(try personRows(forEmail: Self.alice).count, 2)
+        let participations = try context.fetch(MessageParticipant.fetchRequest())
+        XCTAssertEqual(participations.count, 3)
+        XCTAssertEqual(
+            Set(participations.filter { $0.kind == "from" }.compactMap { $0.person?.objectID }),
+            [loserID]
+        )
+        let conversationParticipants = try context.fetch(ConversationParticipant.fetchRequest())
+        XCTAssertEqual(conversationParticipants.map { $0.person?.objectID }, [loserID])
+    }
+
+    /// The survivor's participations are read a chunk of messages at a time
+    /// (`DataCleanupService.messageParticipationKeys`), and every chunk is
+    /// asked, the last, partial one included; another person's rows on the
+    /// same messages are not the survivor's.
+    ///
+    /// Revert-check: the partial last chunk in `messageParticipationKeys`
+    /// (`min(start + chunkSize, messages.count)`). Ask only whole chunks and
+    /// the fifth message's row is missed.
+    ///
+    /// HONEST SCOPE: what the chunks are for, a bounded peak for a heavy
+    /// Person's duplicate, is not measured here.
+    func testSurvivorParticipationKeys_askEveryChunk() throws {
+        let survivor = PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        let other = PersonBuilder().withEmail("bob@example.com").withDisplayName("Bob").build(in: context)
+        let conversation = ConversationBuilder().withParticipantHash("hash-chunks").visible().build(in: context)
+        let messages = (0..<5).map { index in
+            MessageBuilder().withId("msg-chunk-\(index)").inConversation(conversation).build(in: context)
+        }
+        for message in messages {
+            addMessageParticipant(person: survivor, to: message, kind: "to")
+            addMessageParticipant(person: other, to: message, kind: "from")
+        }
+        try context.save()
+
+        let chunked = try DataCleanupService.messageParticipationKeys(of: survivor, among: messages, chunkSize: 2, in: context)
+        let whole = try DataCleanupService.messageParticipationKeys(of: survivor, among: messages, chunkSize: 300, in: context)
+
+        XCTAssertEqual(chunked.count, 5)
+        XCTAssertEqual(chunked, whole)
+    }
+
     /// Rows written before PersonFactory normalized its input differ only by
     /// case. They must merge, and the survivor must end up normalized —
     /// otherwise the `email == %@` lookup still misses it and immediately
@@ -193,17 +350,17 @@ final class DuplicatePersonMergeTests: XCTestCase {
     }
 
     /// The survivor keeps identity the loser held: a name-less winner would
-    /// regress display back to a raw address.
+    /// regress display back to a raw address. `avatarURL` is not carried: nothing
+    /// reads it (contacts-person#4).
     func testSurvivorAdoptsIdentityFieldsFromTheLoser() async throws {
-        PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").withAvatarURL(nil).build(in: context)
-        PersonBuilder().withEmail(Self.alice).noDisplayName().withAvatarURL("https://example.com/a.png").build(in: context)
+        PersonBuilder().withEmail(Self.alice).withDisplayName("Alice Smith").build(in: context)
+        PersonBuilder().withEmail(Self.alice).noDisplayName().build(in: context)
         try context.save()
 
         await makeService().mergeDuplicatePersons(in: context)
 
         let merged = try XCTUnwrap(try personRows(forEmail: Self.alice).first)
         XCTAssertEqual(merged.displayName, "Alice Smith")
-        XCTAssertEqual(merged.avatarURL, "https://example.com/a.png", "An avatar only the loser had must carry across")
     }
 
     /// Of a named row and a duplicate holding the address as its name, the

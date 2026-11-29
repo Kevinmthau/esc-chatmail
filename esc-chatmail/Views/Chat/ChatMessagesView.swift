@@ -17,7 +17,8 @@ private final class ChatMessagesSession: ObservableObject {
     init(
         conversation: Conversation,
         viewModel: ChatViewModel,
-        chatDependencies: ChatDependencies
+        chatDependencies: ChatDependencies,
+        onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void
     ) {
         let scrollState = VirtualScrollState(
             conversationId: conversation.id.uuidString,
@@ -31,7 +32,8 @@ private final class ChatMessagesSession: ObservableObject {
             scrollState: scrollState,
             viewModel: viewModel,
             chatDependencies: chatDependencies,
-            initialPresentationAnchor: .bottom
+            initialPresentationAnchor: .bottom,
+            onInitialReveal: onInitialReveal
         )
 
         scrollState.objectWillChange
@@ -61,6 +63,8 @@ struct ChatMessagesView: View {
     let onOpenFullMessage: (NSManagedObjectID, EmailReaderOpenSource) -> Void
 
     @StateObject private var session: ChatMessagesSession
+    /// What the rows' closures call (`ChatTranscriptRowActions`): made once, with the session.
+    @StateObject private var rowActions: ChatTranscriptRowActions
     @State private var replyBarHeight: CGFloat = 0
     /// Height of the transcript's trailing spacer. Follows
     /// `ChatBottomInsetPolicy.Components.inset` through
@@ -76,6 +80,11 @@ struct ChatMessagesView: View {
     @State private var isBottomAnchorVisible = false
     @GestureState private var isScrollGestureActive = false
     @ObservedObject private var keyboard = KeyboardResponder.shared
+    /// Carried in every geometry report (`ChatScrollGeometry`), so the
+    /// coordinator knows the first report under a new text size by the report
+    /// itself (`ChatTranscriptTextSizeFollowPolicy`). Read on the Mac too, where
+    /// no change of it was tried.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Namespace private var bottomID
 
     @MainActor
@@ -88,7 +97,8 @@ struct ChatMessagesView: View {
         bubbleStyle: MessageBubbleStyle,
         composerStyle: ChatComposerStyle,
         isTextFieldFocused: ChatComposerFocus,
-        onOpenFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void
+        onOpenFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void,
+        onInitialReveal: (@MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void)? = nil
     ) {
         self.conversation = conversation
         self.viewModel = viewModel
@@ -100,11 +110,24 @@ struct ChatMessagesView: View {
         self.isTextFieldFocused = isTextFieldFocused
         self.onOpenFullMessage = onOpenFullMessage
 
+        // `onInitialReveal` is taken with the session, once for the chat's
+        // life, like the rest of the session's inputs: how the transcript was
+        // revealed (`ChatMessagesCoordinator.InitialRevealOutcome`). The app
+        // passes none; the hosted reveal test does
+        // (`ChatTranscriptRevealHostedTests`).
         _session = StateObject(
             wrappedValue: ChatMessagesSession(
                 conversation: conversation,
                 viewModel: viewModel,
-                chatDependencies: chatDependencies
+                chatDependencies: chatDependencies,
+                onInitialReveal: onInitialReveal ?? { _ in }
+            )
+        )
+        _rowActions = StateObject(
+            wrappedValue: ChatTranscriptRowActions(
+                viewModel: viewModel,
+                focus: isTextFieldFocused,
+                openFullMessage: onOpenFullMessage
             )
         )
     }
@@ -123,6 +146,9 @@ struct ChatMessagesView: View {
             let displayedMessageIDs = displayedMessages.map(\.objectID)
             let groupingMessages = senderGroupingMessages(for: displayedMessages)
             let groupingMessageIDs = groupingMessages.map(\.objectID)
+            // The user's own rows' send states, keyed by display identity, for the
+            // announcement of a reply that failed (`ChatTranscriptAnnouncementPolicy`).
+            let ownSendStatuses = ChatTranscriptAnnouncementPolicy.ownSendStatuses(rows: displayedMessages)
             let keyboardOffset = keyboardAvoidanceOffset()
             let bottomInsetComponents = ChatBottomInsetPolicy.Components(
                 replyBarHeight: replyBarHeight,
@@ -208,6 +234,13 @@ struct ChatMessagesView: View {
             .onChange(of: displayedMessageIDs) { _, _ in
                 validateReplyTargetAfterMessageCollectionChange()
             }
+            .onChange(of: ownSendStatuses) { oldStatuses, newStatuses in
+                coordinator.handleOwnSendStatusesChange(
+                    old: oldStatuses,
+                    new: newStatuses,
+                    isChatActiveAndUncovered: isChatActiveAndUncovered
+                )
+            }
             .onChange(of: scrollState.isInitialLoadComplete) { _, isComplete in
                 handleInitialWindowLoaded(isComplete: isComplete, proxy: proxy)
             }
@@ -284,9 +317,6 @@ struct ChatMessagesView: View {
                     messageCount: totalMessageCountForCoordinator(),
                     isInitialWindowLoaded: scrollState.isInitialLoadComplete
                 ) { performBottomAnchor($0, proxy: proxy) }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
-                coordinator.handleContactStoreDidChange(senderGroupingMessages: senderGroupingMessages(for: scrollState.visibleMessages))
             }
             .onReceive(NotificationCenter.default.publisher(for: .personDisplayInfoDidChange).receive(on: DispatchQueue.main)) { notification in
                 let groupingMessages = senderGroupingMessages(for: scrollState.visibleMessages)
@@ -365,7 +395,6 @@ struct ChatMessagesView: View {
                     MessageBubble(
                         message: message,
                         messageBubbleLoader: session.messageBubbleLoader,
-                        htmlContentHandler: chatDependencies.content.htmlContentHandler,
                         fullEmailOpener: chatDependencies.fullEmailOpener,
                         originalEmailSourceWarmer: chatDependencies.content.originalEmailSourceWarmer,
                         isEffectivelyOneToOneConversation: isEffectivelyOneToOneConversation,
@@ -374,11 +403,22 @@ struct ChatMessagesView: View {
                         transcriptWidth: viewportWidth,
                         isNewestInTranscript: index == newestRowIndex,
                         style: bubbleStyle,
-                        onOpenFullMessage: onOpenFullMessage,
-                        onSendRecoveryAction: { action in
-                            performSendRecovery(action, messageObjectID: message.messageObjectID)
+                        // Both closures capture the chat's row actions and this row's own ID,
+                        // and nothing else of this pass: a row whose inputs are unchanged is not
+                        // rebuilt (`.equatable()` below) and keeps them.
+                        onOpenFullMessage: { [rowActions] messageObjectID, source in
+                            rowActions.openFullMessage(messageObjectID, source: source)
+                        },
+                        onSendRecoveryAction: { [rowActions, messageObjectID = message.messageObjectID] action in
+                            rowActions.performSendRecovery(action, messageObjectID: messageObjectID)
                         }
                     )
+                    // A pass of this body re-runs only the rows whose inputs changed
+                    // (`MessageBubbleInputs`): the session forwards every scroll-state and
+                    // coordinator publish here, and a drag, the keyboard or one row's change
+                    // re-ran every realized row's body (architecture review 2026-11,
+                    // chat-transcript-ui#4).
+                    .equatable()
                     .modifier(
                         ChatRowEntranceEffect(
                             animatesEntrance: localSendAppendedMessageIDs.contains(message.objectID)
@@ -403,6 +443,10 @@ struct ChatMessagesView: View {
                         // does not remount for. Not gated by the anchor hold,
                         // which only parks window moves.
                         scrollState.markRowRealized(row.id)
+                        // Stamped later in one batch update, which no
+                        // context hears of, so it re-maps no row
+                        // (`MessageLastViewedStampWrite`).
+                        rowActions.noteRowShown(message.messageObjectID)
                         if index == displayedMessages.count - 1 {
                             coordinator.handleNewestRowRealized()
                         }
@@ -490,7 +534,8 @@ struct ChatMessagesView: View {
                     bottomAnchorFrame: frame,
                     contentFrame: contentFrame,
                     viewportSize: geometryProxy.size,
-                    isNewestRowRealized: scrollState.isNewestVisibleRowRealized
+                    isNewestRowRealized: scrollState.isNewestVisibleRowRealized,
+                    dynamicTypeSize: dynamicTypeSize
                 )
                 Color.clear
                     .id(scrollState.latestWindowLayoutID)
@@ -892,7 +937,8 @@ struct ChatMessagesView: View {
             contentHeight: geometry.contentFrame.isNull
                 ? nil
                 : geometry.contentFrame.height,
-            viewportHeight: geometry.viewportSize.height
+            viewportHeight: geometry.viewportSize.height,
+            textSize: geometry.dynamicTypeSize
         ) { performBottomAnchor($0, proxy: scrollProxy) }
 
         // Read after the coordinator handled this report: a reveal happens
@@ -999,14 +1045,14 @@ struct ChatMessagesView: View {
     private func messageContextMenu(for message: ChatMessageRowModel) -> some View {
         if message.outboundSendDeliveryState == .notSent {
             Button("Edit and resend", systemImage: "square.and.pencil") {
-                performSendRecovery(.editAndResend, messageObjectID: message.messageObjectID)
+                rowActions.performSendRecovery(.editAndResend, messageObjectID: message.messageObjectID)
             }
             Button("View send error", systemImage: "exclamationmark.circle") {
                 viewModel.showReplyFailure(messageObjectID: message.messageObjectID)
             }
         } else if message.outboundSendDeliveryState == .deliveryUnknown {
             Button("Check delivery", systemImage: "arrow.clockwise") {
-                performSendRecovery(.checkDelivery, messageObjectID: message.messageObjectID)
+                rowActions.performSendRecovery(.checkDelivery, messageObjectID: message.messageObjectID)
             }
         }
         // A just-sent bubble awaiting its echo is refused as a reply target
@@ -1024,23 +1070,6 @@ struct ChatMessagesView: View {
             Button(action: { onOpenFullMessage(message.messageObjectID, .contextMenu) }) {
                 SwiftUI.Label("View original email", systemImage: "doc.richtext")
             }
-        }
-    }
-
-    /// The one route from a failed-send affordance (long-press menu, or the bubble's recovery
-    /// dialog) into the view model's existing recovery paths. Neither adds a send path: Edit and
-    /// Resend only refills the composer, and Check Delivery only re-reads Gmail.
-    private func performSendRecovery(
-        _ action: FailedSendRecoveryPolicy.Action,
-        messageObjectID: NSManagedObjectID
-    ) {
-        switch action {
-        case .editAndResend:
-            if viewModel.editFailedReply(messageObjectID: messageObjectID), viewModel.destination == nil {
-                isTextFieldFocused.wrappedValue = true
-            }
-        case .checkDelivery:
-            viewModel.checkReplyDelivery(messageObjectID: messageObjectID)
         }
     }
 
@@ -1231,6 +1260,11 @@ private struct ChatScrollGeometry: Equatable {
     /// (`VirtualScrollState.isNewestVisibleRowRealized`). Part of the
     /// geometry so its change re-reports through the same `onChange`.
     let isNewestRowRealized: Bool
+    /// The text size the report was laid out under. In the report itself,
+    /// not read from `onChange(of: dynamicTypeSize)`: the report carrying a
+    /// new size's growth ran before that `onChange` in the same update
+    /// (`ChatTranscriptTextSizeFollowPolicy`).
+    let dynamicTypeSize: DynamicTypeSize
 }
 
 private struct ChatScrollGeometryPreferenceKey: PreferenceKey {

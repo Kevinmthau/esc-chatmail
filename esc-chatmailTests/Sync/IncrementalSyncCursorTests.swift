@@ -1052,6 +1052,339 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertNil(lastSuccess)
     }
 
+    /// A run whose slice admits the intermediate flush rolls each touched
+    /// conversation up there, and the final save rolls up only what was
+    /// tracked after the flush (architecture review 2026-11, data-model#4).
+    /// Until 2026-11-28 the flush read the tracker without claiming, and the
+    /// final save fetched the same conversations again with every message and
+    /// its labels prefetched.
+    ///
+    /// Revert-check: `claimPendingConversationUpdates` at the intermediate
+    /// flush in `IncrementalSyncOrchestrator.performSync`. Put back the reads
+    /// (`modifiedConversations`, `displayNameOnlyConversations`) and the
+    /// conversation is fetched for a rollup twice.
+    @MainActor
+    func testIntermediateFlush_rollsEachConversationUpOnce_notAgainAtTheFinalSave() async throws {
+        apiClient.setHistoryResponsesByPageToken([
+            (
+                pageToken: nil,
+                response: HistoryResponse(
+                    history: [Self.flushRecord(adding: "m-flush")],
+                    nextPageToken: nil,
+                    historyId: "2000"
+                )
+            )
+        ])
+        apiClient.getMessageResponses["m-flush"] = makeFullMessage(id: "m-flush")
+        XCTAssertTrue(
+            IncrementalSyncOrchestrator.allowsIntermediateContextSaves(for: [Self.flushRecord(adding: "m-flush")]),
+            "The fixture's slice no longer admits the flush, so the count below proves nothing"
+        )
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let conversationID = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id("m-flush")
+            return try XCTUnwrap(try context.fetch(request).first?.conversation?.objectID)
+        }
+        XCTAssertEqual(
+            context.rollupFetchCount(naming: conversationID),
+            1,
+            "The conversation was rolled up at the flush and again at the final save"
+        )
+        XCTAssertGreaterThanOrEqual(context.saveCount, 2, "The flush's save and the final save")
+    }
+
+    private static func flushRecord(adding messageID: String) -> HistoryRecord {
+        HistoryRecord(
+            id: "5000",
+            messages: nil,
+            messagesAdded: [HistoryMessageAdded(message: GmailMessage(
+                id: messageID,
+                threadId: "t-\(messageID)",
+                labelIds: ["INBOX"],
+                snippet: nil,
+                historyId: nil,
+                internalDate: nil,
+                payload: nil,
+                sizeEstimate: nil
+            ))],
+            messagesDeleted: nil,
+            labelsAdded: nil,
+            labelsRemoved: nil
+        )
+    }
+
+    /// A rollup at the flush that cannot read its conversations applies
+    /// nothing, and what the flush claimed is tracked again, so the final save
+    /// rolls it up. Here Gmail archived a chat's only INBOX message elsewhere:
+    /// label processing moves only the unread count, so without the final
+    /// save's rollup the chat stayed in the inbox with no INBOX message.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateRollupsForModifiedConversations` at the intermediate flush in
+    /// `IncrementalSyncOrchestrator.performSync`. Without it the final save
+    /// skips the conversation and `hasInbox` stays true.
+    @MainActor
+    func testIntermediateFlush_rollupReadFails_theFinalSaveRollsTheConversationUp() async throws {
+        let conversationID = try await seedInboxConversation(messageID: "m-archived-elsewhere")
+        let record = HistoryRecord(
+            id: "5000",
+            messages: nil,
+            messagesAdded: nil,
+            messagesDeleted: nil,
+            labelsAdded: nil,
+            labelsRemoved: [HistoryLabelRemoved(
+                message: MessageListItem(id: "m-archived-elsewhere", threadId: nil),
+                labelIds: ["INBOX"]
+            )]
+        )
+        XCTAssertTrue(IncrementalSyncOrchestrator.allowsIntermediateContextSaves(for: [record]))
+        apiClient.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [record], nextPageToken: nil, historyId: "2000"))
+        ])
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstRollupFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(context.failedRollupFetchCount, 1, "The flush's rollup read did not fail")
+        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let readContext = coreDataStack.newBackgroundContext()
+        let hasInbox = try await readContext.perform {
+            try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation).hasInbox
+        }
+        XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
+    }
+
+    /// A name refresh at the flush that cannot read its conversations applies
+    /// nothing, and what the flush claimed is tracked again, so the final save
+    /// renames it. Here a refetch names Bob, whose stored Person had no name,
+    /// and the group he is in is a name refresh of its own.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateConversationDisplayNames` at the intermediate flush in
+    /// `IncrementalSyncOrchestrator.performSync`
+    /// (`trackDisplayNameOnlyConversations`). Without it the final save
+    /// skips the group and its title stays stale.
+    @MainActor
+    func testIntermediateFlush_nameRefreshReadFails_theFinalSaveRenamesTheConversation() async throws {
+        let groupID = try await seedGroupWithAnUnnamedMember()
+        let record = Self.flushRecord(adding: "m-from-bob")
+        XCTAssertTrue(IncrementalSyncOrchestrator.allowsIntermediateContextSaves(for: [record]))
+        apiClient.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [record], nextPageToken: nil, historyId: "2000"))
+        ])
+        apiClient.getMessageResponses["m-from-bob"] = GmailMessageBuilder()
+            .withId("m-from-bob")
+            .withThreadId("t-m-from-bob")
+            .withLabels(["INBOX"])
+            .withFrom("bob@example.com", name: "Bob Jones")
+            .withTo([Self.myEmail])
+            .withSubject("Subject m-from-bob")
+            .withSnippet("Snippet m-from-bob")
+            .build()
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstNameRefreshFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(context.failedNameRefreshFetchCount, 1, "The flush's name refresh did not fail")
+        XCTAssertEqual(context.nameRefreshFetchCount(naming: groupID), 1, "The final save did not rename it")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let readContext = coreDataStack.newBackgroundContext()
+        let title = try await readContext.perform {
+            try XCTUnwrap(readContext.existingObject(with: groupID) as? Conversation).displayName
+        }
+        XCTAssertNotEqual(title, Self.staleGroupTitle, "The group kept its stale title")
+        XCTAssertTrue(title?.contains("Bob") == true, "The group's title does not name Bob: \(title ?? "nil")")
+    }
+
+    private static let staleGroupTitle = "A stale group title"
+
+    /// A stored message from Bob in a chat of its own, Bob's Person with no
+    /// name, and a group of Bob and Carol with a stale stored title. A refetch
+    /// of the message that names Bob makes the group a name refresh of its
+    /// own. The message has no participant rows, so the refetch does not
+    /// re-home it. Returns the group's objectID.
+    private func seedGroupWithAnUnnamedMember() async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let groupID = try await context.perform {
+            let inbox = LabelBuilder.inboxLabel(in: context)
+            let bob = PersonBuilder().withEmail("bob@example.com").noDisplayName().build(in: context)
+            let carol = PersonBuilder().withEmail("carol@example.com").withDisplayName("Carol King").build(in: context)
+            let direct = ConversationBuilder()
+                .withParticipantHash("p|bob-direct")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId("m-from-bob")
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .withSender(email: "bob@example.com")
+                .inConversation(direct)
+                .build(in: context)
+            message.labels = [inbox]
+            let group = ConversationBuilder().withParticipantHash("p|bob-carol").visible().build(in: context)
+            for person in [bob, carol] {
+                let participant = context.insertTestObject(ConversationParticipant.self)
+                participant.id = UUID()
+                participant.participantRole = .normal
+                participant.person = person
+                participant.conversation = group
+            }
+            // A message keeps the group from the cleanup of empty
+            // conversations.
+            let groupMessage = MessageBuilder()
+                .withId("m-in-group")
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .withSender(email: "carol@example.com", name: "Carol King")
+                .inConversation(group)
+                .build(in: context)
+            groupMessage.labels = [inbox]
+            group.displayName = Self.staleGroupTitle
+            try context.obtainPermanentIDs(for: [group])
+            return group.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return groupID
+    }
+
+    /// A history recovery whose page rollup cannot read its conversations
+    /// applies nothing, and what the page claimed is tracked again, so the
+    /// recovery's final save rolls it up. Here the recovery refetches a stored
+    /// INBOX message that Gmail now has archived: the update path moves only
+    /// the unread count, so without the final save's rollup the chat stayed in
+    /// the inbox with no INBOX message.
+    ///
+    /// Revert-check: the re-tracking after a failed
+    /// `updateRollupsForModifiedConversations` in the recovery's
+    /// `pageCompletion` (`IncrementalSyncOrchestrator.performHistoryRecoverySync`).
+    /// Without it the final save skips the conversation and `hasInbox` stays
+    /// true.
+    @MainActor
+    func testRecoveryPageRollupReadFails_theFinalSaveRollsTheConversationUp() async throws {
+        let conversationID = try await seedInboxConversation(messageID: "m-rec")
+        apiClient.listHistoryError = APIError.historyIdExpired
+        apiClient.listMessagesResponse = MessagesListResponse(
+            messages: [MessageListItem(id: "m-rec", threadId: "t-m-rec")],
+            nextPageToken: nil,
+            resultSizeEstimate: 1
+        )
+        apiClient.getMessageResponses["m-rec"] = GmailMessageBuilder()
+            .withId("m-rec")
+            .withThreadId("t-m-rec")
+            .withLabels([])
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Subject m-rec")
+            .withSnippet("Snippet m-rec")
+            .build()
+        apiClient.profileResponse = GmailProfile(
+            emailAddress: Self.myEmail,
+            messagesTotal: 1,
+            threadsTotal: 1,
+            historyId: "7777"
+        )
+        let context = RollupFetchRecordingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            failsFirstRollupFetch: true
+        )
+
+        _ = try await makeOrchestrator(makeSyncContext: { context }).performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "7777")
+        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        let readContext = coreDataStack.newBackgroundContext()
+        let (hasInbox, messageConversationID) = try await readContext.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id("m-rec")
+            let message = try XCTUnwrap(try readContext.fetch(request).first)
+            let conversation = try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation)
+            return (conversation.hasInbox, message.conversation?.objectID)
+        }
+        XCTAssertEqual(messageConversationID, conversationID, "The refetch moved the message")
+        XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
+    }
+
+    /// A stored conversation whose rollup still says it is in the inbox though its only message
+    /// carries no INBOX label: what a held run that threw after its batch save leaves.
+    private func seedConversationLeftInTheInbox(messageID: String) async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let conversationID = try await context.perform {
+            let conversation = ConversationBuilder()
+                .withParticipantHash("p|left-in-the-inbox")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId(messageID)
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .inConversation(conversation)
+                .build(in: context)
+            message.labels = []
+            conversation.lastMessageDate = message.internalDate
+            conversation.latestInboxDate = message.internalDate
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return conversationID
+    }
+
+    /// A stored conversation in the inbox whose only message carries INBOX,
+    /// dated well before any reconciliation window.
+    private func seedInboxConversation(messageID: String) async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let conversationID = try await context.perform {
+            let inbox = LabelBuilder.inboxLabel(in: context)
+            let conversation = ConversationBuilder()
+                .withParticipantHash("p|archived-elsewhere")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId(messageID)
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .inConversation(conversation)
+                .build(in: context)
+            message.labels = [inbox]
+            conversation.lastMessageDate = message.internalDate
+            conversation.latestInboxDate = message.internalDate
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return conversationID
+    }
+
     @MainActor
     func testFailedContinuationSaveRetainsPriorTokenCounterAndCursor() async throws {
         try await seedHistoryCheckpoint(pageToken: "p-old")
@@ -3464,6 +3797,259 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(historyId, "2000")
     }
 
+    // MARK: - Rate limits and held replays (sync-engine#3)
+
+    /// A run whose message GET was still refused for a rate limit when its fetches ended
+    /// says so, and `SyncEngine` waits before the next run (`SyncRateLimitBackoff`). A run
+    /// held by a timeout does not.
+    ///
+    /// Revert-check: the `rateLimitEvidence:` argument of the slice path's result in
+    /// `IncrementalSyncOrchestrator` (the first run reports `.none`).
+    @MainActor
+    func testHeldRun_rateLimitedToTheEnd_reportsItsFetchesEndedRateLimited() async throws {
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageId: "m-stuck"))
+        apiClient.getMessageErrors["m-stuck"] = APIError.rateLimited(retryAfter: nil)
+
+        let limited = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(limited.needsFollowUp)
+        XCTAssertEqual(limited.rateLimitEvidence, .limited)
+
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+        let timedOut = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(timedOut.needsFollowUp)
+        XCTAssertEqual(timedOut.rateLimitEvidence, .unlimited)
+    }
+
+    /// A replay of a held slice does not fetch again what the held run already stored
+    /// (`HeldSliceReplayFilter`): it fetches the rest, and the stored ID is not counted as
+    /// persisted, so it ends no storage backoff.
+    ///
+    /// Revert-check: pass `historyResult.newMessageIds` to the fetch phase in place of
+    /// `replayPartition.idsToFetch` (`m-stored` is fetched again).
+    @MainActor
+    func testReplayOfAHeldSlice_doesNotFetchWhatTheHeldRunStored() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-stuck"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-stored"))
+        XCTAssertTrue(apiClient.getMessageCalledIds.contains("m-stuck"))
+        XCTAssertEqual(result.newMessagesCount, 0)
+        XCTAssertTrue(result.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, Self.startingHistoryId)
+        let rows = await fetchLedgerRows()
+        XCTAssertEqual(rows.map(\.gmailMessageId), ["m-stuck"], "Only the failure is deferred")
+    }
+
+    /// Once the rest of a held slice succeeds the cursor advances: the stored ID it did not
+    /// fetch is stored, not a message passed unfetched, and is still not counted.
+    ///
+    /// HONEST SCOPE: pins the advance with an ID skipped; the skip itself is the test above's.
+    @MainActor
+    func testReplayOfAHeldSlice_whoseRestSucceeds_advancesTheCursor() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-late"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+        apiClient.getMessageResponses["m-late"] = makeFullMessage(id: "m-late")
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-late"])
+        XCTAssertEqual(result.newMessagesCount, 1, "Only the message this run stored is counted")
+        XCTAssertFalse(result.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let strikes = try await fetchFailureStrikes()
+        XCTAssertEqual(strikes?.count, 0)
+    }
+
+    /// A slice's first run fetches every ID, stored or not, as before: only a replay of a
+    /// held slice leaves stored ones out.
+    ///
+    /// Revert-check: `isReplayOfHeldSlice: activeStrikes.count > 0` in
+    /// `IncrementalSyncOrchestrator` set to `true` (`m-stored` is not fetched).
+    @MainActor
+    func testFirstRunOnASlice_fetchesAStoredMessage() async throws {
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A stored row a sync ledger row names is fetched again on a replay: a deferred row can
+    /// stand beside a stored row whose body write failed.
+    ///
+    /// Revert-check: drop `ledgerIds` from `HeldSliceReplayFilter.storedIdsSafeToSkip`'s
+    /// candidates (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_fetchesAStoredMessageTheLedgerNames() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        try await seedLedgerRow(id: "m-stored", state: .deferred)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A stored row an abandoned or an exhausted ledger row names is fetched again on a replay,
+    /// as a deferred one's is: the ledger is read in any state.
+    ///
+    /// Revert-check: `gmailMessageId IN %@` in `HeldSliceReplayFilter`'s ledger read narrowed
+    /// with `AND state == "deferred"` (neither is fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_fetchesStoredMessagesAbandonedOrExhaustedRowsName() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        for id in ["m-abandoned", "m-exhausted"] {
+            try await seedStoredMessage(id: id, internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+            apiClient.getMessageResponses[id] = makeFullMessage(id: id)
+        }
+        // Not due for the drain, which would fetch it whatever the replay does.
+        try await seedLedgerRow(id: "m-abandoned", state: .abandoned, nextRetryAt: Date(timeIntervalSinceNow: 86_400))
+        try await seedLedgerRow(
+            id: "m-exhausted",
+            state: .exhausted,
+            retryCount: Int16(SyncConfig.maxAbandonedMessageRetries)
+        )
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-abandoned", "m-exhausted"]))
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(Set(apiClient.getMessageCalledIds.filter { $0.hasPrefix("m-") }), ["m-abandoned", "m-exhausted"])
+    }
+
+    /// While the failure tracker holds its staging latch (the last failing set never reached
+    /// the ledger) a replay fetches everything: a stored row whose update failed then has no
+    /// ledger row to say so, and skipped it would be dropped without a trace.
+    ///
+    /// Revert-check: `lastFailingSetIsStaged:` passed `true` in `IncrementalSyncOrchestrator`
+    /// (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_whileTheStagingLatchIsSet_fetchesEverything() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        await failureTracker.recordFailure(fetchFailedIds: ["m-stored"], in: try FailingReadStore.makeFailingContext())
+        let latched = await failureTracker.hasUnstagedFailingSet
+        XCTAssertTrue(latched, "The failing set was not staged")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A replay rolls up the conversations of the rows it does not fetch. A held run that threw
+    /// after a batch save rolled its tracker back, so what that batch saved was never rolled up;
+    /// the replay's refetch used to track those conversations again, and a skipped row does not.
+    ///
+    /// Revert-check: the `trackModifiedConversations(replayPartition.skippedConversationIDs…)`
+    /// in `IncrementalSyncOrchestrator` (the conversation stays in the inbox with no INBOX
+    /// message).
+    @MainActor
+    func testReplayOfAHeldSlice_rollsUpTheConversationsOfTheRowsItSkips() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        let conversationID = try await seedConversationLeftInTheInbox(messageID: "m-stored")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-stuck"]))
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-stored"))
+        let readContext = coreDataStack.newBackgroundContext()
+        let hasInbox = try await readContext.perform {
+            let conversation = try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation)
+            return conversation.hasInbox
+        }
+        XCTAssertFalse(hasInbox, "The skipped row's conversation was rolled up")
+    }
+
+    /// A history recovery's result says nothing about a rate limit, so it cannot end a wait
+    /// Gmail may still hold the account to: only a slice's fetches are read for it.
+    ///
+    /// Revert-check: `rateLimitEvidence`'s default in `IncrementalSyncResult` set to
+    /// `.unlimited`.
+    @MainActor
+    func testHistoryRecovery_reportsNoRateLimitEvidence() async throws {
+        configureCleanRecoveryListing()
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(result.rateLimitEvidence, .none)
+    }
+
+    /// While any outbound send record exists the replay fetches everything: a record whose
+    /// message ID is still a marker is matched to its echo by the RFC Message-ID in the full
+    /// payload, which only a fetch reads.
+    ///
+    /// Revert-check: the record count's `guard` in `HeldSliceReplayFilter.storedIdsSafeToSkip`
+    /// (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_whileASendRecordExists_fetchesEverything() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let record = OutboundSendMutationRecord(context: context)
+            record.id = "local-send"
+            record.createdAt = Date(timeIntervalSince1970: 1_699_000_000)
+            record.remoteCommittedMessageId = OutboundSendRemoteState.notSentMessageID
+            try context.save()
+        }
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
     // MARK: - Fixture
 
     private func seedStoredMessage(id: String, internalDate: Date, isFromMe: Bool) async throws {
@@ -3756,6 +4342,29 @@ final class IncrementalSyncCursorTests: XCTestCase {
         }
     }
 
+    /// One history page adding each of `messageIds`, in order, with latestHistoryId "2000".
+    private func makeSinglePageHistory(messageIds: [String]) -> [(pageToken: String?, response: HistoryResponse)] {
+        [
+            (
+                pageToken: nil,
+                response: HistoryResponse(
+                    history: [
+                        HistoryRecord(
+                            id: "5000",
+                            messages: nil,
+                            messagesAdded: messageIds.map { HistoryMessageAdded(message: makeHistoryStub(id: $0)) },
+                            messagesDeleted: nil,
+                            labelsAdded: nil,
+                            labelsRemoved: nil
+                        )
+                    ],
+                    nextPageToken: nil,
+                    historyId: "2000"
+                )
+            )
+        ]
+    }
+
     /// One history page delivering a single new message and latestHistoryId "2000".
     private func makeSinglePageHistory(messageId: String) -> [(pageToken: String?, response: HistoryResponse)] {
         [
@@ -3810,7 +4419,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     private func seedLedgerRow(
         id: String,
         state: AbandonedSyncMessage.State,
-        retryCount: Int16 = 0
+        retryCount: Int16 = 0,
+        nextRetryAt: Date? = nil
     ) async throws {
         let context = coreDataStack.newBackgroundContext()
         try await context.perform {
@@ -3820,6 +4430,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             record.setValue(Date(timeIntervalSinceNow: -3600), forKey: "abandonedAt")
             record.setValue(retryCount, forKey: "retryCount")
             record.setValue(state.rawValue, forKey: "state")
+            record.setValue(nextRetryAt, forKey: "nextRetryAt")
             try context.save()
         }
     }

@@ -83,7 +83,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
 
     init(
         gmailAPIClientProvider: @escaping @Sendable () async -> any GmailAPIClientProtocol = {
-            await MainActor.run { GmailAPIClient.shared }
+            await SharedGmailAPIClient.client()
         },
         contentHandler: HTMLContentHandler = .shared,
         noHTMLMissCacheTTL: TimeInterval = 300,
@@ -674,7 +674,10 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     }
 
     /// Fetches large body content via the attachment API
-    /// Gmail returns body parts larger than ~25KB with attachmentId instead of inline data
+    /// Gmail serves some body parts by attachmentId instead of inline data; where it starts
+    /// is not measured here (an outside measurement put it near 3 MB, with a 300 KB body still
+    /// inline). The bytes are the sender's own and are read by the part's charset
+    /// (`TransferEncodingDecoder.fetchedBodyText`).
     private func fetchLargeBodyContent(
         attachmentId: String,
         messageId: String,
@@ -683,56 +686,20 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     ) async -> String? {
         do {
             let attachmentData = try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
-            let text = String(decoding: attachmentData, as: UTF8.self)
-            return decodeTransferEncoding(text, headers: headers)
+            return TransferEncodingDecoder.fetchedBodyText(attachmentData, headers: headers)
         } catch {
             Log.warning("Failed to fetch large body \(attachmentId) for message \(messageId): \(error)", category: .ui)
             return nil
         }
     }
 
-    /// Decodes Gmail's URL-safe Base64 encoding
+    /// An inline `body.data` as text, by the decoder sync uses (`TransferEncodingDecoder`).
     private func decodeBody(_ data: String, headers: [MessageHeader]?) -> String? {
-        guard let decodedData = decodeBase64Data(data) else {
-            return nil
-        }
-        let text = String(decoding: decodedData, as: UTF8.self)
-        return decodeTransferEncoding(text, headers: headers)
-    }
-
-    private func decodeBase64Data(_ data: String) -> Data? {
-        // Gmail uses URL-safe base64 (RFC 4648) and may include incidental whitespace/newlines.
-        // Be permissive here; decode failures would prevent HTML recovery and leave emails blank.
-        let base64String = data
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\t", with: "")
-            .replacingOccurrences(of: " ", with: "")
-
-        var paddedBase64 = base64String
-        let remainder = base64String.count % 4
-        if remainder > 0 {
-            paddedBase64 = base64String + String(repeating: "=", count: 4 - remainder)
-        }
-
-        guard let decodedData = Data(base64Encoded: paddedBase64, options: [.ignoreUnknownCharacters]) else {
-            return nil
-        }
-
-        return decodedData
+        TransferEncodingDecoder.inlineBodyText(data, headers: headers)
     }
 
     private func canContainEmbeddedRawSourceHTML(_ mimeType: String?) -> Bool {
-        guard let mimeType = mimeType?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !mimeType.isEmpty else {
-            return true
-        }
-
-        return mimeType.hasPrefix("text/") || mimeType.hasPrefix("message/")
+        MIMEBodyExtractor.canHoldEmbeddedRawSource(mimeType: mimeType)
     }
 
     private func bestMeaningfulHTMLCandidate(from candidates: [HTMLRecoveryCandidate]) -> String? {
@@ -815,27 +782,5 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
         let normalized = RegexSanitizer.replace(in: text, regex: RegexSanitizer.whitespaceRunRegex, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return normalized.count
-    }
-
-    private func decodeTransferEncoding(_ text: String, headers: [MessageHeader]?) -> String {
-        let encoding = headers?.first { $0.name.lowercased() == "content-transfer-encoding" }?.value.lowercased()
-        if encoding?.contains("quoted-printable") == true {
-            return QuotedPrintableDecoder.decode(text)
-        }
-        if encoding == nil, looksQuotedPrintable(text) {
-            return QuotedPrintableDecoder.decode(text)
-        }
-        return text
-    }
-
-    private func looksQuotedPrintable(_ text: String) -> Bool {
-        if text.contains("=\r\n") || text.contains("=\n") {
-            return true
-        }
-        let lower = text.lowercased()
-        if lower.contains("=3d") || lower.contains("=3c") || lower.contains("=3e") {
-            return true
-        }
-        return false
     }
 }

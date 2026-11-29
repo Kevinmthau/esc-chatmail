@@ -14,13 +14,15 @@ import CoreData
 /// recovery's re-list meets, read every INBOX member into the run's fresh
 /// context: 99,877 objects for one unchanged row of the S2 store
 /// (`ScaleHubFaultTests`, iOS 27.0 simulator, 2026-11-28). A label that did
-/// change still pays that read until model 9 takes the system labels off the
-/// relationship.
+/// change still pays that read: model 9 kept `Label.messages`, because a
+/// to-many with no inverse is stored as a one-to-many, and taking the system
+/// labels off the relationship needs the denormalized label flags, which no
+/// model has yet.
 ///
 /// Three rules hold it, and each fails silently when broken.
 /// - A stored label stays while Gmail still reports its ID, whichever row of
 ///   that ID it is: duplicate Label rows are legal until the merge pass
-///   repairs them (`LabelPersister.fetchLabelsByIds`), and trading one
+///   repairs them (`LabelPersister.fetchLabelsByIdsOrThrow`), and trading one
 ///   duplicate for another would write on every refetch.
 /// - An incoming ID with no Label row is not a difference: nothing can be
 ///   added for it, and counting it would make every refetch of that message
@@ -44,7 +46,8 @@ struct ExistingMessageLabelDiff {
     ///     on the create path: an empty set is a prefetch that failed, and
     ///     narrows nothing.
     ///   - fetchLabels: reads the rows for a set of label IDs; it is called
-    ///     once, and never with IDs the row already has.
+    ///     at most once, not at all where the row already has every reported
+    ///     ID, and never with IDs the row already has.
     static func plan(
         storedLabels: Set<Label>,
         incomingLabelIds: [String],

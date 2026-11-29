@@ -275,7 +275,10 @@ final class AuthSessionTests: XCTestCase {
         )
     }
 
-    func testPersistSessionForBackgroundAccess_migratesLegacyTokensToBackgroundReadableAccess() throws {
+    // Revert-check: fails if `persistSessionForBackgroundAccess` stops writing
+    // an address that differs from the stored one (its marked branch skipped),
+    // or if the adoption writes token items again.
+    func testPersistSessionForBackgroundAccess_newAddress_writesItInTheMarkedTransactionAndNoTokens() async throws {
         let defaults = makeDefaults()
         let keychain = MockKeychainService()
         try keychain.save(
@@ -290,66 +293,20 @@ final class AuthSessionTests: XCTestCase {
                 forKey: AuthSession.credentialCleanupRequiredKey
             )
         }
-        let tokenManagerProvider = TokenManagerProvider()
-        let session = makeAuthSession(
-            tokenManagerProvider: { tokenManagerProvider.tokenManager },
-            keychainService: keychain,
-            userDefaults: defaults
+        let refresher = MockTokenRefresher()
+        let (session, tokenManager) = makeSessionWithRealTokenManager(
+            keychain: keychain,
+            defaults: defaults,
+            refresher: refresher
         )
-        tokenManagerProvider.tokenManager = TokenManager(
-            keychainService: keychain,
-            authSession: session,
-            tokenRefresher: MockTokenRefresher()
-        )
+        try LegacyTokenItems.seed(in: keychain)
 
-        let legacyExpiration = Date().addingTimeInterval(300)
-        try keychain.saveCodable(
-            TokenInfo(
-                accessToken: "legacy-access",
-                refreshToken: "legacy-refresh",
-                expirationDate: legacyExpiration,
-                scope: GoogleConfig.scopes.joined(separator: " ")
-            ),
-            for: KeychainService.Key.googleAccessToken.rawValue,
-            withAccess: .whenUnlockedThisDeviceOnly
-        )
-        try keychain.saveString(
-            "legacy-refresh",
-            for: KeychainService.Key.googleRefreshToken.rawValue,
-            withAccess: .whenUnlockedThisDeviceOnly
-        )
-
-        let migratedExpiration = Date().addingTimeInterval(3600)
         try session.persistSessionForBackgroundAccess(
             accessToken: "restored-access",
-            refreshToken: "restored-refresh",
-            expirationDate: migratedExpiration,
+            expirationDate: Date().addingTimeInterval(3600),
             email: "stored@example.com"
         )
 
-        let storedToken = try keychain.loadCodable(
-            TokenInfo.self,
-            for: KeychainService.Key.googleAccessToken.rawValue
-        )
-        XCTAssertEqual(storedToken.accessToken, "restored-access")
-        XCTAssertEqual(storedToken.refreshToken, "restored-refresh")
-        XCTAssertEqual(
-            storedToken.expirationDate.timeIntervalSince1970,
-            migratedExpiration.timeIntervalSince1970,
-            accuracy: 0.001
-        )
-        XCTAssertEqual(
-            keychain.accessLevel(for: KeychainService.Key.googleAccessToken.rawValue),
-            .afterFirstUnlockThisDeviceOnly
-        )
-        XCTAssertEqual(
-            try keychain.loadString(for: KeychainService.Key.googleRefreshToken.rawValue),
-            "restored-refresh"
-        )
-        XCTAssertEqual(
-            keychain.accessLevel(for: KeychainService.Key.googleRefreshToken.rawValue),
-            .afterFirstUnlockThisDeviceOnly
-        )
         XCTAssertEqual(
             try keychain.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
             "stored@example.com"
@@ -358,16 +315,237 @@ final class AuthSessionTests: XCTestCase {
             keychain.accessLevel(for: KeychainService.Key.googleUserEmail.rawValue),
             .afterFirstUnlockThisDeviceOnly
         )
-        XCTAssertTrue(defaultsMarkerWasClearedBeforeKeychainDelete)
+        XCTAssertTrue(
+            defaultsMarkerWasClearedBeforeKeychainDelete,
+            "The address is written inside the cleanup marker's transaction"
+        )
         XCTAssertFalse(defaults.bool(forKey: AuthSession.credentialCleanupRequiredKey))
+        XCTAssertFalse(keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
         XCTAssertFalse(
             keychain.exists(for: KeychainService.Key.durableSignedOut.rawValue),
             "A fully persisted replacement session must consume the signed-out verdict"
         )
+        XCTAssertFalse(
+            LegacyTokenItems.anyStored(in: keychain),
+            "No token item is written, and an earlier build's are deleted"
+        )
+        XCTAssertTrue(defaults.bool(forKey: AuthSession.userEmailWrittenForBackgroundAccessKey))
+        let token = try await tokenManager.getCurrentToken()
+        XCTAssertEqual(token, "restored-access")
+        XCTAssertEqual(refresher.callCount, 0)
     }
 
-    func testCredentialPersistenceFailureLeavesMarkerAndLaunchCleanupDeletesPartialTokens() async throws {
-        struct EmailPersistenceFailure: Error {}
+    // An ordinary launch: the stored address is the session's, no cleanup marker
+    // is set, and this install has written the address once already. Until
+    // 2026-11-28 this was about nine keychain calls on the main actor, five of
+    // them writes, inside the cleanup marker's transaction (architecture review
+    // 2026-11, `account-boundary-auth#4`).
+    // Revert-check: fails if `persistSessionForBackgroundAccess` writes the
+    // address, or runs the marker's transaction, where the stored address is
+    // already the session's, or if that branch stops removing the signed-out
+    // verdict, which a launch that could not delete the address after finding
+    // the verdict leaves beside it with no marker (`resumeDurableSignedOutStateIfNeeded`).
+    func testPersistSessionForBackgroundAccess_sameAddress_onlyReadsItAndRemovesTheVerdict() async throws {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AuthSession.userEmailWrittenForBackgroundAccessKey)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "stored@example.com"])
+        try keychain.save(
+            Data([1]),
+            for: KeychainService.Key.durableSignedOut.rawValue,
+            withAccess: .afterFirstUnlockThisDeviceOnly
+        )
+        let (session, tokenManager) = makeSessionWithRealTokenManager(keychain: keychain, defaults: defaults)
+        let savesBefore = keychain.saveCallCount
+        let loadsBefore = keychain.loadCallCount
+        let deletesBefore = keychain.deleteCallCount
+
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-access",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.saveCallCount - savesBefore, 0, "Nothing is written: no address, no marker, no token")
+        XCTAssertEqual(keychain.loadCallCount - loadsBefore, 2, "The cleanup marker and the stored address are read")
+        XCTAssertEqual(
+            keychain.deleteCallCount - deletesBefore,
+            3,
+            "The verdict's removal, and once a process the two items earlier builds wrote"
+        )
+        XCTAssertFalse(keychain.exists(for: KeychainService.Key.durableSignedOut.rawValue))
+        XCTAssertFalse(defaults.bool(forKey: AuthSession.credentialCleanupRequiredKey))
+        let token = try await tokenManager.getCurrentToken()
+        XCTAssertEqual(token, "restored-access")
+
+        let deletesAfterFirst = keychain.deleteCallCount
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-again",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.deleteCallCount - deletesAfterFirst, 1, "The next restore in the process removes the verdict alone")
+        XCTAssertEqual(keychain.saveCallCount - savesBefore, 0)
+    }
+
+    // Revert-check: fails if `persistedUserEmailMatches` answers true where the
+    // stored address cannot be read: the address would not be written again.
+    func testPersistSessionForBackgroundAccess_unreadableAddress_writesItAgain() throws {
+        struct ReadFailure: Error {}
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AuthSession.userEmailWrittenForBackgroundAccessKey)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "stored@example.com"])
+        let (session, _) = makeSessionWithRealTokenManager(keychain: keychain, defaults: defaults)
+        keychain.failNextLoad(for: KeychainService.Key.googleUserEmail.rawValue, with: ReadFailure())
+        let savesBefore = keychain.saveCallCount
+
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-access",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.saveCallCount - savesBefore, 2, "The marker, then the address")
+        XCTAssertEqual(
+            try keychain.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
+            "stored@example.com"
+        )
+        XCTAssertFalse(keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
+    }
+
+    // Revert-check: fails if `persistSessionForBackgroundAccess` adopts the
+    // token before its keychain work: the session its caller then rejects
+    // would have its token handed to the next request.
+    func testPersistSessionForBackgroundAccess_verdictRemovalFails_throwsAndAdoptsNothing() throws {
+        struct DeleteFailure: Error {}
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AuthSession.userEmailWrittenForBackgroundAccessKey)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "stored@example.com"])
+        let (session, tokenManager) = makeSessionWithRealTokenManager(keychain: keychain, defaults: defaults)
+        keychain.failNextDelete(for: KeychainService.Key.durableSignedOut.rawValue, with: DeleteFailure())
+
+        XCTAssertThrowsError(
+            try session.persistSessionForBackgroundAccess(
+                accessToken: "rejected-access",
+                expirationDate: Date().addingTimeInterval(3600),
+                email: "stored@example.com"
+            )
+        )
+
+        XCTAssertFalse(tokenManager.isAuthenticated(), "A rejected session's token is not adopted")
+    }
+
+    // The state `clearFailedGoogleSession` leaves when its delete of the address
+    // fails: the credential-cleanup marker (in the keychain and its defaults
+    // mirror) and the signed-out verdict, beside the address it could not delete.
+    // A sign-in as the same account in that process must consume the marker: left
+    // in place, the next launch finishes that cleanup and signs the new session out.
+    // Revert-check: fails if `needsMarkedCredentialWrite` drops its
+    // `hasPersistedCredentialCleanupRequirement()` term.
+    func testPersistSessionForBackgroundAccess_cleanupMarkerLeftBesideTheSameAddress_consumesItAndTheNextLaunchKeepsTheSession() async throws {
+        let restore = RestorePreparationFixture()
+        try restore.keychain.save(
+            Data([1]),
+            for: KeychainService.Key.credentialCleanupRequired.rawValue,
+            withAccess: .afterFirstUnlockThisDeviceOnly
+        )
+        restore.defaults.set(true, forKey: AuthSession.credentialCleanupRequiredKey)
+        try restore.keychain.save(
+            Data([1]),
+            for: KeychainService.Key.durableSignedOut.rawValue,
+            withAccess: .afterFirstUnlockThisDeviceOnly
+        )
+        let signingIn = makeRestoringSession(restore)
+
+        try signingIn.persistSessionForBackgroundAccess(
+            accessToken: "signed-in-access",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: RestorePreparationFixture.accountEmail
+        )
+
+        XCTAssertFalse(restore.keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
+        XCTAssertFalse(restore.defaults.bool(forKey: AuthSession.credentialCleanupRequiredKey))
+        XCTAssertFalse(restore.keychain.exists(for: KeychainService.Key.durableSignedOut.rawValue))
+        XCTAssertEqual(
+            try restore.keychain.loadString(for: KeychainService.Key.googleUserEmail.rawValue),
+            RestorePreparationFixture.accountEmail
+        )
+
+        let nextLaunch = makeRestoringSession(restore)
+        let outcome = await nextLaunch.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .authenticated)
+        XCTAssertEqual(restore.events.events, [], "Nothing signs Google out")
+    }
+
+    // Revert-check: fails if `needsMarkedCredentialWrite` takes a credential-cleanup
+    // marker that cannot be read for one that is not set (`== true` in place of
+    // `!= false`): a marker that is there would be left for the next launch.
+    func testPersistSessionForBackgroundAccess_cleanupMarkerUnreadable_writesInTheMarkedTransaction() throws {
+        struct ReadFailure: Error {}
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: AuthSession.userEmailWrittenForBackgroundAccessKey)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "stored@example.com"])
+        let (session, _) = makeSessionWithRealTokenManager(keychain: keychain, defaults: defaults)
+        keychain.failNextLoad(for: KeychainService.Key.credentialCleanupRequired.rawValue, with: ReadFailure())
+        let savesBefore = keychain.saveCallCount
+
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-access",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.saveCallCount - savesBefore, 2, "The marker, then the address")
+        XCTAssertFalse(keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
+    }
+
+    // The first launch of this build on an install whose address a build before
+    // April 2026 stored readable only while the device is unlocked: every launch of
+    // the builds since rewrote it, and from this build on only this one does.
+    // Revert-check: fails if `needsMarkedCredentialWrite` drops its
+    // `userEmailWrittenForBackgroundAccessKey` term: the address would keep its old
+    // accessibility, which a locked background launch cannot read.
+    func testPersistSessionForBackgroundAccess_firstWriteOnTheInstall_rewritesAnUnchangedAddressOnce() throws {
+        let defaults = makeDefaults()
+        let keychain = MockKeychainService()
+        try keychain.saveString(
+            "stored@example.com",
+            for: KeychainService.Key.googleUserEmail.rawValue,
+            withAccess: .whenUnlockedThisDeviceOnly
+        )
+        let (session, _) = makeSessionWithRealTokenManager(keychain: keychain, defaults: defaults)
+        let savesBefore = keychain.saveCallCount
+
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-access",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.saveCallCount - savesBefore, 2, "The marker, then the address")
+        XCTAssertEqual(
+            keychain.accessLevel(for: KeychainService.Key.googleUserEmail.rawValue),
+            .afterFirstUnlockThisDeviceOnly
+        )
+        XCTAssertTrue(defaults.bool(forKey: AuthSession.userEmailWrittenForBackgroundAccessKey))
+
+        let savesAfterFirst = keychain.saveCallCount
+        try session.persistSessionForBackgroundAccess(
+            accessToken: "restored-again",
+            expirationDate: Date().addingTimeInterval(3600),
+            email: "stored@example.com"
+        )
+
+        XCTAssertEqual(keychain.saveCallCount - savesAfterFirst, 0, "Once an install")
+    }
+
+    func testCredentialPersistenceFailureLeavesMarkerAndLaunchCleanupDeletesThePartialAddress() async throws {
+        struct VerdictRemovalFailure: Error {}
         let defaults = makeDefaults()
         let keychain = MockKeychainService()
         let tokenManagerProvider = TokenManagerProvider()
@@ -386,29 +564,26 @@ final class AuthSessionTests: XCTestCase {
             authSession: session,
             tokenRefresher: MockTokenRefresher()
         )
-        keychain.failNextSave(
-            for: KeychainService.Key.googleUserEmail.rawValue,
-            with: EmailPersistenceFailure()
+        keychain.failNextDelete(
+            for: KeychainService.Key.durableSignedOut.rawValue,
+            with: VerdictRemovalFailure()
         )
 
         XCTAssertThrowsError(
             try session.persistSessionForBackgroundAccess(
                 accessToken: "partially-saved-access",
-                refreshToken: "partially-saved-refresh",
                 expirationDate: Date().addingTimeInterval(3600),
                 email: "partial@example.com"
             )
         )
-        XCTAssertTrue(keychain.exists(for: KeychainService.Key.googleAccessToken.rawValue))
-        XCTAssertTrue(keychain.exists(for: KeychainService.Key.googleRefreshToken.rawValue))
+        XCTAssertTrue(keychain.exists(for: KeychainService.Key.googleUserEmail.rawValue), "The address was written")
+        XCTAssertFalse(LegacyTokenItems.anyStored(in: keychain), "No token item is written")
         XCTAssertTrue(keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
         XCTAssertTrue(defaults.bool(forKey: AuthSession.credentialCleanupRequiredKey))
 
         let outcome = await session.restorePreviousSignIn()
 
         XCTAssertEqual(outcome, .terminalNoSession)
-        XCTAssertFalse(keychain.exists(for: KeychainService.Key.googleAccessToken.rawValue))
-        XCTAssertFalse(keychain.exists(for: KeychainService.Key.googleRefreshToken.rawValue))
         XCTAssertFalse(keychain.exists(for: KeychainService.Key.googleUserEmail.rawValue))
         XCTAssertFalse(keychain.exists(for: KeychainService.Key.credentialCleanupRequired.rawValue))
         XCTAssertFalse(defaults.bool(forKey: AuthSession.credentialCleanupRequiredKey))
@@ -416,6 +591,28 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertTrue(cleanup.downloadsCleared)
         XCTAssertFalse(cleanup.storeReset, "Credential recovery must preserve an already-isolated local store")
         XCTAssertFalse(cleanup.attachmentFilesCleared)
+    }
+
+    /// A session over `keychain` whose token manager is a real `TokenManager`
+    /// on the same keychain, as the app's is.
+    private func makeSessionWithRealTokenManager(
+        keychain: MockKeychainService,
+        defaults: UserDefaults,
+        refresher: MockTokenRefresher = MockTokenRefresher()
+    ) -> (AuthSession, TokenManager) {
+        let tokenManagerProvider = TokenManagerProvider()
+        let session = makeAuthSession(
+            tokenManagerProvider: { tokenManagerProvider.tokenManager },
+            keychainService: keychain,
+            userDefaults: defaults
+        )
+        let tokenManager = TokenManager(
+            keychainService: keychain,
+            authSession: session,
+            tokenRefresher: refresher
+        )
+        tokenManagerProvider.tokenManager = tokenManager
+        return (session, tokenManager)
     }
 
     func testRestoreDurableSignedOutStateRejectsSurvivingSDKSession() async throws {
@@ -920,7 +1117,7 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(outboundTaskRegistry.reopenAdmission(after: interactiveTransition), .reopened)
         session.isAuthenticated = true
 
-        let backgroundResult = await bootstrap.prepareForBackgroundSync()
+        let backgroundResult = await bootstrap.prepareForBackgroundSync() == .ready
 
         XCTAssertTrue(backgroundResult)
         XCTAssertEqual(
@@ -990,7 +1187,7 @@ final class AuthSessionTests: XCTestCase {
         let eventStart = cleanup.events.count
 
         let backgroundRestoreTask = Task {
-            await bootstrap.prepareForBackgroundSync()
+            await bootstrap.prepareForBackgroundSync() == .ready
         }
         // Deterministic: the restore has genuinely parked on the auth-transition
         // gate (owned by the interactive sign-in) before the rollback begins.
@@ -2041,15 +2238,20 @@ final class AuthSessionTests: XCTestCase {
     // Revert-check: fails if the persistence catch in the restore callback stops calling
     // `clearFailedGoogleSession()`.
     func testRestore_credentialPersistenceFails_clearsGoogleSession() async {
-        struct TokenSaveFailure: Error {}
+        struct VerdictRemovalFailure: Error {}
         let restore = RestorePreparationFixture()
-        restore.tokenManager.saveError = TokenSaveFailure()
+        // The stored address is the session's, so the verdict's removal is the
+        // persistence's one write.
+        restore.keychain.failNextDelete(
+            for: KeychainService.Key.durableSignedOut.rawValue,
+            with: VerdictRemovalFailure()
+        )
         let session = makeRestoringSession(restore)
 
         let outcome = await session.restorePreviousSignIn()
 
         XCTAssertEqual(outcome, .retryableFailure)
-        XCTAssertEqual(restore.tokenManager.saveTokensCallCount, 1)
+        XCTAssertEqual(restore.tokenManager.adoptTokensCallCount, 0, "A rejected session's token is not adopted")
         assertRestoreClearedGoogleSession(session, restore)
     }
 
@@ -2589,6 +2791,206 @@ final class AuthSessionTests: XCTestCase {
         )
     }
 
+    // The absent marker: a device an earlier build signed out, or one no build has prepared,
+    // keeps today's rule and moves the start (`SyncConfig.mailboxStartsAtNextSignInKey`).
+    func testAccountPreparation_interactiveSignInFindsEmptyStore_withNoMarker_restartsMailboxStartTime() async throws {
+        let defaults = makeDefaults()
+        defaults.set(Date().timeIntervalSince1970 - 3 * 86_400, forKey: SyncConfig.mailboxStartTimestampKey)
+        XCTAssertNil(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey))
+        let session = makeAuthSession(userDefaults: defaults, fetchStoredAccountEmails: { [] })
+        let signInTime = Date().timeIntervalSince1970
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com", entry: .interactiveSignIn)
+
+        XCTAssertGreaterThanOrEqual(defaults.double(forKey: SyncConfig.mailboxStartTimestampKey), signInTime)
+    }
+
+    // Revert-check: the `signInMovesMailboxStart` condition in
+    // `prepareLocalStoreForAuthenticatedAccount`. Without it a store lost to a restore that left
+    // it out of the backup, with a sign-in after the restore could not publish, has its start
+    // moved to now and keeps five minutes of mail where 30 days were Kevin's rule.
+    func testAccountPreparation_interactiveSignInFindsAStoreLostWhileSignedIn_keepsMailboxStartTime() async throws {
+        let defaults = makeDefaults()
+        let mailboxStart = Date().timeIntervalSince1970 - 60 * 86_400
+        defaults.set(mailboxStart, forKey: SyncConfig.mailboxStartTimestampKey)
+        defaults.set(false, forKey: SyncConfig.mailboxStartsAtNextSignInKey)
+        let session = makeAuthSession(userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com", entry: .interactiveSignIn)
+
+        XCTAssertEqual(defaults.double(forKey: SyncConfig.mailboxStartTimestampKey), mailboxStart)
+    }
+
+    // Revert-check: the `recordMailboxStart(movesAtNextSignIn: true)` in
+    // `performDurableLocalCleanup`. Without it the marker a prepared session wrote stays false,
+    // and the sign-in after a sign-out brings back mail from before it.
+    func testSignOut_thenInteractiveSignIn_movesTheStartPastAMarkerThatSaidKeep() async throws {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: SyncConfig.mailboxStartsAtNextSignInKey)
+        let session = makeAuthSession(userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        await session.signOut()
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, true)
+        defaults.set(Date().timeIntervalSince1970 - 3 * 86_400, forKey: SyncConfig.mailboxStartTimestampKey)
+        let signInTime = Date().timeIntervalSince1970
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com", entry: .interactiveSignIn)
+
+        XCTAssertGreaterThanOrEqual(defaults.double(forKey: SyncConfig.mailboxStartTimestampKey), signInTime)
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // An empty store prepared for an account the keychain does not name (another account's, or
+    // none) holds the previous session's sync defaults, which are cleared (532's re-review, P3-3).
+    // Revert-check: the `clearAccountScopedSyncDefaults()` for an empty store in the
+    // `guard resetRequired` branch of `prepareLocalStoreForAuthenticatedAccount`.
+    func testAccountPreparation_emptyStoreForAnAccountTheKeychainDoesNotName_clearsTheSyncDefaults() async throws {
+        for keychainEmail in ["first@example.com", nil] {
+            let defaults = makeDefaults()
+            Self.storePreviousSessionsSyncDefaults(in: defaults)
+            let keychain = MockKeychainService()
+            if let keychainEmail {
+                keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: keychainEmail])
+            }
+            let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+            try await session.prepareLocalStoreForAuthenticatedAccount("second@example.com", entry: .interactiveSignIn)
+
+            for key in Self.previousSessionsSyncDefaultKeys {
+                XCTAssertNil(defaults.object(forKey: key), "\(key), keychain naming \(keychainEmail ?? "no account")")
+            }
+        }
+    }
+
+    // The account the keychain names keeps its own: its store was lost, not handed over.
+    // Revert-check: clearing for every empty store (dropping the `keychainNamesAccount` condition
+    // there) fails this test.
+    func testAccountPreparation_emptyStoreForTheKeychainsAccount_keepsItsSyncDefaults() async throws {
+        let defaults = makeDefaults()
+        Self.storePreviousSessionsSyncDefaults(in: defaults)
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "person@example.com"])
+        let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("Person@Example.com", entry: .interactiveSignIn)
+
+        for key in Self.previousSessionsSyncDefaultKeys {
+            XCTAssertNotNil(defaults.object(forKey: key), key)
+        }
+    }
+
+    private static let previousSessionsSyncDefaultKeys = [
+        SyncConfig.deferredMissedMessageIdsKey,
+        SyncConfig.missedMessageReconciliationCursorKey,
+        SyncConfig.lastSuccessfulSyncTimeKey,
+        SyncConfig.lastReconciliationTimeKey
+    ]
+
+    private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
+        defaults.set(["previous-account-message"], forKey: SyncConfig.deferredMissedMessageIdsKey)
+        defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
+        defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastReconciliationTimeKey)
+    }
+
+    // An install upgraded from a build before the marker, signed in, has its store left out of
+    // backups from its first load on this build; the launch restore records the marker there,
+    // before anything can fail (532's re-review, P3-2). Here the restore then finds the
+    // credentials revoked, the case the marker is for.
+    // Revert-check: the `recordMailboxStartForASessionFromAnEarlierBuild()` call in
+    // `restorePreviousSignIn` fails this test.
+    func testLaunchRestore_ofASessionFromAnEarlierBuild_recordsThatALostStoreKeepsItsStart() async {
+        let defaults = makeDefaults()
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "person@example.com"])
+        let session = makeAuthSession(
+            keychainService: keychain,
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        _ = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // A signed-out device from an earlier build keeps its absent marker, which moves the start.
+    // Revert-check: dropping the keychain condition from
+    // `AuthSession.recordMailboxStartForASessionFromAnEarlierBuild` fails this test.
+    func testLaunchRestore_withNoAccountInTheKeychain_leavesAnAbsentMarkerAbsent() async {
+        let defaults = makeDefaults()
+        let session = makeAuthSession(userDefaults: defaults)
+
+        _ = await session.restorePreviousSignIn()
+
+        XCTAssertNil(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey))
+    }
+
+    // Revert-check: the `recordMailboxStart(movesAtNextSignIn: false)` in the `guard resetRequired`
+    // branch of `prepareLocalStoreForAuthenticatedAccount`. Without it a restore leaves the
+    // marker absent, and the next lost store moves its start.
+    func testAccountPreparation_restore_recordsThatALostStoreKeepsItsStart() async throws {
+        let defaults = makeDefaults()
+        let session = makeAuthSession(userDefaults: defaults, fetchStoredAccountEmails: { ["person@example.com"] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com")
+
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // Revert-check: the `recordMailboxStart(movesAtNextSignIn: false)` after the reset in
+    // `prepareLocalStoreForAuthenticatedAccount`. Without it the cleanup's `true` stays, and a
+    // store this account later loses has its start moved.
+    func testAccountPreparation_afterAResetForAnotherAccount_recordsThatALostStoreKeepsItsStart() async throws {
+        let defaults = makeDefaults()
+        let resetScript = AuthSessionStoreResetScript()
+        let session = makeAuthSession(
+            userDefaults: defaults,
+            resetCoreDataStore: { try resetScript.reset() },
+            fetchStoredAccountEmails: { ["first@example.com"] }
+        )
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("second@example.com")
+
+        XCTAssertEqual(resetScript.attemptCount, 1)
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // HONEST SCOPE: nothing in `clearFailedGoogleSession` or `clearAccountScopedSyncDefaults`
+    // touches the marker, so nothing can be removed to make this fail; it pins that neither ever
+    // will. A restore rejected with revoked credentials is the case the marker is for: the
+    // sign-in after it must keep the start of the store the device lost.
+    func testRestoreWithRevokedCredentials_leavesTheMarkerAsItWas() async {
+        let defaults = makeDefaults()
+        defaults.set(false, forKey: SyncConfig.mailboxStartsAtNextSignInKey)
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        let outcome = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .terminalNoSession)
+        XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    // HONEST SCOPE: from source. `FreshInstallHandler`'s tests inject its fresh-install seam,
+    // because the real cleanup empties `UserDefaults.standard`, so this pins the write instead.
+    func testFreshInstall_recordsThatItsFirstSignInMovesTheStart() throws {
+        let source = try repositorySource("esc-chatmail/App/FreshInstallHandler.swift")
+        let start = try XCTUnwrap(source.range(of: "private func setupNewInstallation()"))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        XCTAssertTrue(
+            source[start.lowerBound..<end.upperBound]
+                .contains("userDefaults.set(true, forKey: SyncConfig.mailboxStartsAtNextSignInKey)")
+        )
+    }
+
     // Revert-check: fails if the `entry == .interactiveSignIn` condition is
     // dropped from `prepareLocalStoreForAuthenticatedAccount`. A launch after
     // a sign-in whose first sync saved nothing finds the store empty too, and
@@ -2679,6 +3081,22 @@ final class AuthSessionTests: XCTestCase {
             "person@example.com",
             "The account's credentials are not part of the cleanup"
         )
+    }
+
+    // Revert-check: the `recordMailboxStart(movesAtNextSignIn: false)` after
+    // `removeMailboxFilesLeftByStoreRecovery` in `prepareLocalStoreForAuthenticatedAccount`.
+    // Without it the marker is left as it was, here absent, and a store this account later loses
+    // has its start moved.
+    func testAccountPreparation_afterRemovingFilesLeftByStoreRecovery_recordsThatALostStoreKeepsItsStart() async throws {
+        let fixture = RecoveryResetFixture(markerSet: true, keychainEmail: "person@example.com")
+        XCTAssertNil(fixture.defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey))
+        let session = fixture.makeSession(in: self)
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("person@example.com")
+
+        XCTAssertEqual(fixture.fileCleanup.attemptCount, 1, "Precondition: the recovery branch ran")
+        XCTAssertEqual(fixture.storeReset.attemptCount, 0, "Precondition: not the full cleanup")
+        XCTAssertEqual(fixture.defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
     }
 
     // Revert-check: the `StoreRecoveryResetMarker.isMarked` condition of
@@ -3600,7 +4018,7 @@ final class AuthSessionTests: XCTestCase {
     // if `performDurableLocalCleanup(removalRequest:)` drops its `pendingAccountRemoval
     // Requests.count == 1 && contains(removalRequest)` gate — the first removal would
     // consume the marker the still-queued final removal depends on. The
-    // `invocationCount`/`saveTokensCallCount` assertions fail if `signIn(presenting:)`
+    // `invocationCount`/`adoptTokensCallCount` assertions fail if `signIn(presenting:)`
     // loses its leading `guard !isAccountRemovalRequested else { throw CancellationError() }`,
     // letting the intervening sign-in reach Google UI and persist a session between two
     // removals. Both depend on `endAuthenticationTransition()` resuming waiters FIFO
@@ -3665,7 +4083,7 @@ final class AuthSessionTests: XCTestCase {
 
         XCTAssertTrue(firstRemovalResult)
         XCTAssertEqual(interactiveSignIn.invocationCount, 1)
-        XCTAssertEqual(tokenManager.saveTokensCallCount, 0)
+        XCTAssertEqual(tokenManager.adoptTokensCallCount, 0)
         XCTAssertTrue(
             keychain.exists(for: KeychainService.Key.localStoreResetRequired.rawValue),
             "The first removal must retain the marker while the final removal is pending"
@@ -4016,7 +4434,7 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(restore.events.events, [], "The SDK session stays", file: file, line: line)
         XCTAssertEqual(restore.tokenManager.clearTokensCallCount, 0, file: file, line: line)
         XCTAssertEqual(
-            restore.tokenManager.saveTokensCallCount,
+            restore.tokenManager.adoptTokensCallCount,
             0,
             "Nothing of the restored session is persisted before its mailbox is checked",
             file: file,
@@ -4093,6 +4511,9 @@ private final class RestorePreparationFixture {
     init() {
         keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: Self.accountEmail])
         defaults.set(lastSuccessfulSyncTime, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        // A launch after this install first wrote the address, so an unchanged one
+        // is not rewritten (`AuthSession.needsMarkedCredentialWrite`).
+        defaults.set(true, forKey: AuthSession.userEmailWrittenForBackgroundAccessKey)
     }
 }
 
@@ -4241,7 +4662,7 @@ private final class RecordingTokenManager: TokenManagerProtocol, @unchecked Send
         self.onClear = onClear
     }
 
-    func saveTokens(access: String, refresh: String?, expirationDate: Date) throws {}
+    func adoptTokens(access: String, expirationDate: Date) {}
     func getCurrentToken() async throws -> String { "token" }
     func refreshToken() async throws -> String { "token" }
     func refreshToken(rejecting rejectedAccessToken: String) async throws -> String { "token" }

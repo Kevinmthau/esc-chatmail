@@ -46,6 +46,21 @@ describe('ConversationRow', () => {
   // Auto-cleanup is off (no vitest globals); unmount between tests explicitly.
   afterEach(cleanup)
 
+  // A title stored before bidi controls were stripped: drawn with them,
+  // `security\u202Emoc.esahc@\u202C` reads as `security@chase.com` (review P3-4).
+  // Revert-check: drawing `conversation.displayName` in place of
+  // `displayedName(...)` in `ConversationRow` fails this test.
+  it('draws a stored title without its bidi controls', async () => {
+    renderWithRouter(
+      <ConversationRow
+        conversation={record({ displayName: 'security\u202Emoc.esahc@\u202C' })}
+        filter="unread"
+      />,
+    )
+    expect(await screen.findByRole('link', { name: 'securitymoc.esahc@, 2 unread' })).toBeTruthy()
+    expect(screen.getByText('securitymoc.esahc@')).toBeTruthy()
+  })
+
   it('renders dot, pin, name, snippet, and timestamp for an unread pinned row', async () => {
     const convo = record()
     const { container } = renderWithRouter(<ConversationRow conversation={convo} filter="unread" />)

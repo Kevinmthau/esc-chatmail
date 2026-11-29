@@ -105,14 +105,55 @@ struct ConversationListView: View {
                     }
                     conversationRow(for: item)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            if viewModel.isSelecting {
-                                viewModel.toggleSelection(for: item.id)
-                            } else {
-                                isSearchFieldFocused = false
-                                selectedConversation = resolveConversation(with: item.id)
+                        .onTapGesture { activateRow(item.id) }
+                }
+                // One element for VoiceOver and Voice Control: the row's own (its texts, and
+                // its unread and pinned state as its value), a button that does what a tap does,
+                // selected while it is in the selection; the checkbox is hidden, since the row
+                // says the same (architecture review 2026-11, gap-accessibility-architecture#5).
+                // Values passed to modifiers that are always applied, as the selection mode is,
+                // never a Button around the row: its tint would recolor the name, whose standard
+                // color is left to the row's surroundings.
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(ConversationRowAccessibilityPolicy.listRowTraits(
+                    isSelecting: viewModel.isSelecting,
+                    isSelected: viewModel.selectedConversationIDs.contains(item.id)
+                ))
+                .accessibilityAction { activateRow(item.id) }
+                // The swipes' commands as the row's own actions, through the swipes' own calls
+                // (`ConversationRowAccessibilityPolicy.rowActions`): SwiftUI does not give a
+                // combined row its swipe actions on every iOS. Where it does (iOS 27.0), an
+                // action of the same name is merged with the swipe's, so none is doubled.
+                // Reversed because SwiftUI hands these to VoiceOver last first: reversed, they
+                // come in the policy's order (both measured in the test host on iOS 27.0,
+                // 2026-11-28; the order iOS 26 gives is not measured).
+                .accessibilityActions {
+                    ForEach(
+                        ConversationRowAccessibilityPolicy.rowActions(
+                            offersSwipes: offersSwipes,
+                            isUnread: item.snapshot.inboxUnreadCount > 0
+                        ).reversed(),
+                        id: \.self
+                    ) { action in
+                        Button(action.name) {
+                            switch action {
+                            case .readState:
+                                viewModel.toggleConversationReadState(withID: item.id)
+                            case .reportSpam:
+                                spamReportAwaitingAnswer = .init(
+                                    conversationID: item.id,
+                                    shownName: ConversationRowView.displayedName(
+                                        snapshot: item.snapshot,
+                                        conversationObjectID: item.id,
+                                        currentUserEmail: authSession.userEmail ?? "",
+                                        participantLoader: deps.participantLoader
+                                    )
+                                )
+                            case .archive:
+                                viewModel.archiveConversation(withID: item.id)
                             }
                         }
+                    }
                 }
                 // A row whose archive or report is running stays until its save lands; dimmed,
                 // it shows the action was taken (`conversationIDsLeavingList`).
@@ -141,10 +182,17 @@ struct ConversationListView: View {
                         Button {
                             viewModel.toggleConversationReadState(withID: item.id)
                         } label: {
+                            // Named as the row's accessibility action for it is.
                             if item.snapshot.inboxUnreadCount > 0 {
-                                SwiftUI.Label("Read", systemImage: "envelope.open")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: true).name,
+                                    systemImage: "envelope.open"
+                                )
                             } else {
-                                SwiftUI.Label("Unread", systemImage: "envelope.badge")
+                                SwiftUI.Label(
+                                    ConversationRowAccessibilityPolicy.RowAction.readState(isUnread: false).name,
+                                    systemImage: "envelope.badge"
+                                )
                             }
                         }
                         .tint(.blue)
@@ -152,6 +200,10 @@ struct ConversationListView: View {
                 }
             }
         }
+        // The rows' timestamps redraw when the day changes; the clock is the modifier's, so a
+        // new day re-runs no body of this view, whose `navigationDestination` holds the open
+        // chat (`CalendarDayClockModifier`).
+        .calendarDayClock()
         .listStyle(.plain)
         .animation(nil, value: viewModel.filteredConversationItems.count)
         .scrollDismissesKeyboard(.immediately)
@@ -219,6 +271,17 @@ struct ConversationListView: View {
         }
     }
 
+    /// What a tap on a row does, and its accessibility default action: toggles its selection
+    /// while the list is selecting, else opens its chat.
+    private func activateRow(_ objectID: NSManagedObjectID) {
+        if viewModel.isSelecting {
+            viewModel.toggleSelection(for: objectID)
+        } else {
+            isSearchFieldFocused = false
+            selectedConversation = resolveConversation(with: objectID)
+        }
+    }
+
     private func selectionButton(for objectID: NSManagedObjectID) -> some View {
         Button {
             viewModel.toggleSelection(for: objectID)
@@ -230,6 +293,9 @@ struct ConversationListView: View {
         .buttonStyle(.plain)
         .padding(.leading, 16)
         .padding(.trailing, 8)
+        // The row it sits in is a button that toggles the same selection and says whether it
+        // is selected (`ConversationRowAccessibilityPolicy.listRowTraits`).
+        .accessibilityHidden(true)
     }
 
     // MARK: - Toolbar
@@ -287,7 +353,9 @@ struct ConversationListView: View {
 
     // MARK: - Bottom Bar
 
-    /// Search field and compose button share one height, as in Messages.
+    /// The compose button's height, and the search field's at the default text size, as in
+    /// Messages. The field grows past it with Dynamic Type (about 84 points at the largest
+    /// accessibility size) while the button stays this height.
     private static let bottomBarControlHeight: CGFloat = 48
     private static let bottomBarHorizontalPadding: CGFloat = 20
     private static let bottomBarBottomPadding: CGFloat = 8
@@ -361,7 +429,9 @@ struct ConversationListView: View {
 
             TextField("Search", text: $viewModel.searchText, prompt: Text("Search").foregroundColor(.secondary))
                 .textFieldStyle(.plain)
-                .font(.system(size: 17, weight: .regular))
+                // 17 points at the default text size, as it was, and with Dynamic Type beyond
+                // it (architecture review 2026-11, gap-accessibility-architecture#3).
+                .font(.body)
                 .focused($isSearchFieldFocused)
 
             if !viewModel.searchText.isEmpty {

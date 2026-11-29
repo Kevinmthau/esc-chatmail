@@ -161,18 +161,6 @@ final class FullEmailRemoteImageFallbackBookkeepingTests: XCTestCase {
 }
 
 final class FullEmailPreparedOpenPayloadBookkeepingTests: XCTestCase {
-    private func makeKey(
-        messageId: String = "message-1",
-        sourceSignature: String = "sha256:source",
-        html: String = "<html>body</html>"
-    ) -> FullEmailPreparedArtifactKey {
-        FullEmailPreparedArtifactKey.make(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            wrappedHTML: html
-        )
-    }
-
     private func makeRequest(
         messageId: String = "message-1",
         subject: String = "Subject"
@@ -205,16 +193,14 @@ final class FullEmailPreparedOpenPayloadBookkeepingTests: XCTestCase {
 
     func testStoreAndReadPreparedPayload() {
         var bookkeeping = FullEmailPreparedOpenPayloadBookkeeping()
-        let key = makeKey()
         let request = makeRequest()
         let payload = makePayload()
 
-        bookkeeping.store(key: key, request: request, payload: payload)
+        bookkeeping.store(request: request, payload: payload)
 
         XCTAssertEqual(
             bookkeeping.entry(for: "message-1"),
             FullEmailPreparedOpenPayloadBookkeeping.Entry(
-                key: key,
                 request: request,
                 payload: payload
             )
@@ -225,20 +211,17 @@ final class FullEmailPreparedOpenPayloadBookkeepingTests: XCTestCase {
     func testStoreReplacesExistingPayloadForMessage() {
         var bookkeeping = FullEmailPreparedOpenPayloadBookkeeping()
         bookkeeping.store(
-            key: makeKey(html: "<html>old</html>"),
             request: makeRequest(subject: "Old"),
             payload: makePayload(html: "<html>old</html>")
         )
 
-        let newKey = makeKey(sourceSignature: "sha256:new", html: "<html>new</html>")
         let newRequest = makeRequest(subject: "New")
         let newPayload = makePayload(sourceSignature: "sha256:new", html: "<html>new</html>")
-        bookkeeping.store(key: newKey, request: newRequest, payload: newPayload)
+        bookkeeping.store(request: newRequest, payload: newPayload)
 
         XCTAssertEqual(
             bookkeeping.entry(for: "message-1"),
             FullEmailPreparedOpenPayloadBookkeeping.Entry(
-                key: newKey,
                 request: newRequest,
                 payload: newPayload
             )
@@ -249,12 +232,10 @@ final class FullEmailPreparedOpenPayloadBookkeepingTests: XCTestCase {
     func testRemoveAndRemoveAllDropPreparedPayloads() {
         var bookkeeping = FullEmailPreparedOpenPayloadBookkeeping()
         bookkeeping.store(
-            key: makeKey(messageId: "message-1"),
             request: makeRequest(messageId: "message-1"),
             payload: makePayload(messageId: "message-1")
         )
         bookkeeping.store(
-            key: makeKey(messageId: "message-2"),
             request: makeRequest(messageId: "message-2"),
             payload: makePayload(messageId: "message-2")
         )
@@ -400,6 +381,53 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         )
 
         manager.clear()
+    }
+
+    /// A row on screen warms the prepared HTML and builds no off-screen WebView, which would load the
+    /// original's remote images and open pixels for mail the user has not opened
+    /// (architecture review 2026-11, `security-privacy#3`). The second warm, of another message at
+    /// a width, is the control: with adoption on, the same manager does build an entry for it.
+    ///
+    /// Revert-check: giving `FullEmailOpening.warmVisibleRow` a width (`warm(…, width: 390)`) fails
+    /// this.
+    /// HONEST SCOPE: no network request is observed here; what is pinned is that no WebView exists.
+    func testWarmVisibleRow_adoptionEnabled_storesPreparedPayloadAndBuildsNoWebView() async throws {
+        let previousDisable = getenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey).map { String(cString: $0) }
+        _ = unsetenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey)
+        defer {
+            if let previousDisable {
+                _ = setenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey, previousDisable, 1)
+            }
+        }
+        XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
+
+        let messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "FullEmailWebViewManagerTests-\(UUID().uuidString)"
+        )
+        let contentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
+        defer {
+            try? FileManager.default.removeItem(at: messagesDirectory)
+        }
+        let rowMessageId = "visible-row-\(UUID().uuidString)"
+        let controlMessageId = "visible-row-control-\(UUID().uuidString)"
+        _ = contentHandler.saveHTML(simpleHTML(title: "Visible row"), for: rowMessageId)
+        _ = contentHandler.saveHTML(simpleHTML(title: "Control"), for: controlMessageId)
+
+        let manager = FullEmailWebViewManager(loader: makeLoader(contentHandler: contentHandler))
+        defer { manager.clear() }
+
+        await manager.warmVisibleRow(request: makeRequest(messageId: rowMessageId), message: nil)
+
+        XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: rowMessageId))
+        XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
+
+        await manager.warm(request: makeRequest(messageId: controlMessageId), message: nil, width: 390)
+
+        XCTAssertTrue(
+            manager.hasPrerenderedWebViewEntryForTesting(messageId: controlMessageId),
+            "Control: a warm given a width does build a WebView in this host"
+        )
+        XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
     }
 
     func testPrepaintAfterExplicitOpenCreatesWebViewEntryByDefault() {
@@ -757,7 +785,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
         manager.reopenAccountWork()
         session.retry()
-        session.prepareForMeasuredReaderWidth(390)
         XCTAssertEqual(session.readerState, .invalidated)
         XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: message.id))
     }
@@ -1165,27 +1192,6 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
         }
     }
 
-    func testVisibleRowWarmWidthEstimateIsNilWhenAdoptionDisabled() {
-        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertNil(
-                    EmailReaderRenderingConfiguration.visibleRowWarmWidthEstimate(readerWidthEstimate: 390)
-                )
-            }
-        }
-    }
-
-    func testVisibleRowWarmWidthEstimateUsesSceneWidthWhenAdoptionEnabled() {
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertEqual(
-                    EmailReaderRenderingConfiguration.visibleRowWarmWidthEstimate(readerWidthEstimate: 390),
-                    390
-                )
-            }
-        }
-    }
-
     func testRenderingConfigurationDisableOverrideWins() {
         withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
             withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
@@ -1388,17 +1394,6 @@ final class FullEmailWebViewPreRenderKeyTests: XCTestCase {
 }
 
 final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
-    private func makeKey(
-        sourceSignature: String = "sha256:source",
-        html: String = "<html>body</html>"
-    ) -> FullEmailPreparedArtifactKey {
-        FullEmailPreparedArtifactKey.make(
-            messageId: "message-1",
-            sourceSignature: sourceSignature,
-            wrappedHTML: html
-        )
-    }
-
     private func makePayload(
         sourceSignature: String = "sha256:source",
         html: String = "<html>body</html>"
@@ -1431,12 +1426,9 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     }
 
     func testSameHTMLSourceAndWrapperInputsAreReusable() {
-        let key = makeKey()
         let request = makeRequest()
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: key,
-                expectedKey: key,
                 entryRequest: request,
                 currentRequest: request,
                 payload: makePayload(),
@@ -1447,11 +1439,8 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     }
 
     func testChangedBodyStorageURIDoesNotMissReuseWhenSourceAndWrapperInputsMatch() {
-        let key = makeKey()
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: key,
-                expectedKey: key,
                 entryRequest: makeRequest(bodyStorageURI: nil),
                 currentRequest: makeRequest(bodyStorageURI: "file:///tmp/message-1.html"),
                 payload: makePayload(),
@@ -1462,11 +1451,8 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     }
 
     func testWhitespaceOnlyWrapperInputChangesAreReusable() {
-        let key = makeKey()
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: key,
-                expectedKey: key,
                 entryRequest: makeRequest(senderEmail: " sender@example.com ", subject: " Subject "),
                 currentRequest: makeRequest(senderEmail: "sender@example.com", subject: "Subject"),
                 payload: makePayload(),
@@ -1476,13 +1462,14 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
         )
     }
 
+    /// Entity and whitespace differences normalize away (`PlainTextBodyNormalizer`). A stored
+    /// body's `=26` or `=3C` is no longer one of them: stored text is already transfer-decoded,
+    /// and the display-time quoted-printable pass that made `=3C` equal `<` is gone
+    /// (architecture review 2026-11, gap-mime-decoding-i18n#3).
     func testCanonicalEquivalentBodyTextChangesAreReusable() {
-        let key = makeKey()
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: key,
-                expectedKey: key,
-                entryRequest: makeRequest(bodyText: "Hello&nbsp;=26&nbsp;team=3Cok=3E\n\n\nThanks"),
+                entryRequest: makeRequest(bodyText: "Hello&nbsp;&amp;&nbsp;team&lt;ok&gt;\n\n\nThanks"),
                 currentRequest: makeRequest(bodyText: "Hello & team<ok>\n\nThanks"),
                 payload: makePayload(),
                 currentSourceSignature: "sha256:source"
@@ -1494,8 +1481,6 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     func testChangedSourceSignatureMissesReuse() {
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: makeKey(),
-                expectedKey: makeKey(),
                 entryRequest: makeRequest(),
                 currentRequest: makeRequest(),
                 payload: makePayload(),
@@ -1506,12 +1491,9 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     }
 
     func testMissingCurrentHTMLSourceMissesReuse() {
-        let key = makeKey()
         let request = makeRequest()
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: key,
-                expectedKey: key,
                 entryRequest: request,
                 currentRequest: request,
                 payload: makePayload(),
@@ -1521,25 +1503,9 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
         )
     }
 
-    func testChangedHTMLMissesReuse() {
-        XCTAssertEqual(
-            FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: makeKey(html: "<html>old</html>"),
-                expectedKey: makeKey(html: "<html>new</html>"),
-                entryRequest: makeRequest(),
-                currentRequest: makeRequest(),
-                payload: makePayload(html: "<html>old</html>"),
-                currentSourceSignature: "sha256:source"
-            ),
-            .keyMismatch
-        )
-    }
-
     func testPreparedReuseIgnoresWidthDependentAdoptionIdentity() {
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: makeKey(),
-                expectedKey: makeKey(),
                 entryRequest: makeRequest(),
                 currentRequest: makeRequest(),
                 payload: makePayload(),
@@ -1552,8 +1518,6 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     func testChangedBodyTextMissesReuse() {
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: makeKey(),
-                expectedKey: makeKey(),
                 entryRequest: makeRequest(bodyText: "Old body"),
                 currentRequest: makeRequest(bodyText: "New body"),
                 payload: makePayload(),
@@ -1566,8 +1530,6 @@ final class FullEmailOpenPayloadReuseValidatorTests: XCTestCase {
     func testChangedWrapperInputsMissReuse() {
         XCTAssertEqual(
             FullEmailOpenPayloadReuseValidator.decision(
-                entryKey: makeKey(),
-                expectedKey: makeKey(),
                 entryRequest: makeRequest(subject: "Old subject"),
                 currentRequest: makeRequest(subject: "New subject"),
                 payload: makePayload(),
