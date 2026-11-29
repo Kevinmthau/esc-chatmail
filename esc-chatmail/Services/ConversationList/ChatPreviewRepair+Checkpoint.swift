@@ -7,7 +7,7 @@ extension ChatPreviewRepair {
         var id: UUID
         /// The conversation's participant hash when it was deferred. Locates
         /// its rows if a duplicate merge deletes the conversation before the
-        /// retry; see `prepareDeferredRetryBatch`.
+        /// retry; see `deriveDeferredRetryBatch`.
         var participantHash: String?
 
         init(id: UUID, participantHash: String? = nil) {

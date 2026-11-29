@@ -857,13 +857,222 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // MARK: - Derived with no gate held, applied under it (content-pipeline-cpu#3)
+
+    // Revert-check: running `deriveChatPreviewBatch` inside `performThrowingCleanupSensitiveMutation` in `runChatPreviewPass` (the derivation under the gate, as before 2026-11-29) holds the send's mutation behind the parked derivation; an empty pending set in `applyMainScan` in place of its own read rewrites the row the send now anchors.
+    func testCoordinatorDerivesWithNoGateHeld_andASendThatLandsMeanwhileDefersItsConversation() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let conversationID = try XCTUnwrap(row.conversation?.id)
+        let serializer = ConversationRollupMutationSerializer()
+        let probe = MidBatchProbe()
+        let send = PendingSendRecorder(stack: stack)
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        // The derivation is parked on its row. A cleanup-sensitive mutation, here
+        // what an optimistic send's creation writes, must not wait for it.
+        let mutation = Task {
+            await serializer.performCleanupSensitiveMutation { send.record(conversationID: conversationID) }
+        }
+        let landed = await waitBriefly { send.didRecord }
+        probe.resumeBatch()
+        await mutation.value
+        await repair.waitForChatPreviewRepairCompletion()
+
+        XCTAssertTrue(landed, "The send's mutation waited for the derivation")
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "The row of a conversation a send now anchors was rewritten")
+        let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+            flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        )
+        XCTAssertEqual(checkpoint.deferredConversations.map(\.id), [conversationID])
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: dropping `message.chatPreviewText == row.seenPreview` from `ChatPreviewRepair.write` overwrites the preview ingest wrote while the batch was derived.
+    func testCoordinatorApply_keepsAPreviewWrittenWhileTheBatchWasDerived() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        // What a sync's refetch of the row writes, with no gate, while the
+        // derivation holds the preview it read.
+        row.chatPreviewText = "Written by ingest"
+        try viewContext.save()
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Written by ingest")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: the `isAccountGenerationCurrent` guard in `ChatPreviewRepair.derivedRow` advances the checkpoint past the row whose read the closed boundary refused.
+    func testCoordinatorRepair_htmlBoundaryClosedMidBatch_advancesNothing_andDerivesOnceReopened() async throws {
+        let rows = try ["001", "002"].map { try message($0) }
+        try viewContext.save()
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        // The boundary closes between the batch's two reads, as a sign-out's
+        // teardown or a failed reopen closes it.
+        handler.closeAccountWork()
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(rows.map(\.chatPreviewText), ["Old preview", "Old preview"])
+        XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+
+        try handler.reopenAccountWork()
+        repair.chatPreviewRepairDidDeriveRow = nil
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(rows.map(\.chatPreviewText), ["Keep this reply.\n\nBest,\n\nAlex", "Keep this reply.\n\nBest,\n\nAlex"])
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: dropping `row.wasDeferred ||` from the deferral in `ChatPreviewRepair.applyMainScan` passes the row the derive step skipped for a send that cleared before the apply: the scan moves past it, nothing defers it, and it keeps its old preview for good while the pass latches.
+    func testCoordinatorMainScan_aSendThatClearsWhileTheBatchIsDerived_stillHasItsRowRepaired() async throws {
+        let pendingRow = try message("001")
+        let other = try message("002")
+        try viewContext.save()
+        let conversationID = try XCTUnwrap(pendingRow.conversation?.id)
+        let send = PendingSendRecorder(stack: stack)
+        send.record(conversationID: conversationID)
+        XCTAssertTrue(send.didRecord, "Precondition: the send is pending")
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        // "001" was deferred without a derivation; the batch is parked on "002".
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        XCTAssertEqual(probe.derivedMessageIDs, ["002"])
+        send.clear(conversationID: conversationID)
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        // The apply step deferred "001"'s conversation, and the retry sweep that
+        // followed the scan, with the send gone, derived it.
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(pendingRow.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertEqual(other.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: an empty pending set in place of the read in `ChatPreviewRepair.applyDeferredRetry` rewrites the row of the conversation a send anchors since the batch was derived, and drops its entry from the deferred list.
+    func testCoordinatorRetry_aSendThatLandsWhileTheBatchIsDerived_leavesTheConversationDeferred() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let conversation = try XCTUnwrap(row.conversation)
+        let conversationID = conversation.id
+        flags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(conversation)],
+                isMainScanComplete: true
+            ).encoded,
+            forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        let send = PendingSendRecorder(stack: stack)
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        // The retry sweep found no send and derived the row; it is parked there.
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        send.record(conversationID: conversationID)
+        XCTAssertTrue(send.didRecord, "Precondition: the send landed")
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "The row of a conversation a send now anchors was rewritten")
+        let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+            flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        )
+        XCTAssertEqual(checkpoint.deferredConversations.map(\.id), [conversationID])
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: dropping the check of the row's current conversation from the `.rows` case of `ChatPreviewRepair.applyDeferredRetry` rewrites a row that moved into a conversation a send anchors while the batch was derived.
+    func testCoordinatorRetry_aRowMovedIntoAPendingConversationWhileDerived_isNotRewritten() async throws {
+        let row = try message("001")
+        let pendingHome = try message("900")
+        try viewContext.save()
+        let retried = try XCTUnwrap(row.conversation)
+        let pendingConversation = try XCTUnwrap(pendingHome.conversation)
+        flags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(retried)],
+                isMainScanComplete: true
+            ).encoded,
+            forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        let send = PendingSendRecorder(stack: stack)
+        send.record(conversationID: pendingConversation.id)
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        // What a sync's re-home does: the row now belongs to the pending conversation.
+        row.conversation = pendingConversation
+        try viewContext.save()
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "A row of a conversation a send anchors was rewritten")
+        let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+            flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        )
+        XCTAssertEqual(checkpoint.deferredConversations.map(\.id), [retried.id], "The entry stays deferred")
+        withExtendedLifetime(repair) {}
+    }
+
+    /// Polls `condition` for up to `seconds`; true once it holds. For a positive the test
+    /// must see before it releases something that would make it true anyway.
+    private func waitBriefly(
+        seconds: TimeInterval = 10,
+        _ condition: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return true
+    }
+
     // MARK: - A batch refused once a transition starts (concurrency-model#2)
 
-    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` at the start of `prepareAndSaveChatPreviewBatch` derives and saves the batch that was queued on the gate when the transition began.
-    // HONEST SCOPE: the repair's lease is taken and queued on the gate within the 300 ms the
-    // test gives it after its sync wait; the precondition below fails, rather than passing
-    // for the wrong reason, if it was not.
-    func testCoordinatorBatchQueuedOnTheGate_whenATransitionBegins_derivesNothingAndLetsItFinish() async throws {
+    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` at the start of `applyAndSaveChatPreviewBatch` applies the batch that was queued on the gate when the transition began (its save is still refused, by the check before it).
+    // HONEST SCOPE: the derive step runs before the gate and is not what this pins; a
+    // transition that lands between a lease and its derivation is refused by the derive
+    // step's own check, which no test here reaches. The repair's lease is taken and its
+    // apply queued on the gate within the 300 ms the test gives it after its sync wait; the
+    // precondition below fails, rather than passing for the wrong reason, if it was not.
+    func testCoordinatorBatchQueuedOnTheGate_whenATransitionBegins_appliesNothingAndLetsItFinish() async throws {
         let row = try message("001")
         try viewContext.save()
         let serializer = ConversationRollupMutationSerializer()
@@ -876,9 +1085,9 @@ final class ChatPreviewRepairTests: XCTestCase {
             }
         }
         await waitUntil { holderStarted.isSet }
-        let derived = DerivedRowLog()
+        let applied = DerivedRowLog()
         let repair = coordinator(serializer: serializer)
-        repair.chatPreviewRepairDidDeriveRow = { derived.append($0) }
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
 
         repair.repairPersistedChatPreviews()
         await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls == 1 }
@@ -890,7 +1099,7 @@ final class ChatPreviewRepairTests: XCTestCase {
             quiesced.set()
         }
         try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertFalse(quiesced.isSet, "Precondition: the repair's lease is held, queued on the gate")
+        XCTAssertFalse(quiesced.isSet, "Precondition: the repair's lease is held, its apply queued on the gate")
 
         await holderRelease.open()
         await holder.value
@@ -899,7 +1108,7 @@ final class ChatPreviewRepairTests: XCTestCase {
         await repair.waitForChatPreviewRepairCompletion()
         await accountWork.endQuiescence()
 
-        XCTAssertEqual(derived.messageIDs, [], "The queued batch derived rows after the transition began")
+        XCTAssertEqual(applied.messageIDs, [], "The queued batch applied rows after the transition began")
         viewContext.refreshAllObjects()
         XCTAssertEqual(row.chatPreviewText, "Old preview")
         XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
@@ -907,16 +1116,16 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
-    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` before the save in `prepareAndSaveChatPreviewBatch` saves and checkpoints the batch the transition overtook.
-    func testCoordinatorBatch_transitionBetweenItsStartAndItsSave_savesNothing_andARerunRepairs() async throws {
+    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` before the save in `applyAndSaveChatPreviewBatch` saves and checkpoints the batch the transition overtook.
+    func testCoordinatorBatch_transitionBetweenItsApplyAndItsSave_savesNothing_andARerunRepairs() async throws {
         let row = try message("001")
         try viewContext.save()
+        // Parks the apply step after its row, inside the gate, before the save.
         let probe = MidBatchProbe()
         let repair = coordinator()
-        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+        repair.chatPreviewRepairDidApplyRow = { probe.didDeriveRow($0) }
 
         repair.repairPersistedChatPreviews()
-        // The batch has passed its start's check and is parked on its row.
         await waitUntil { probe.derivedMessageIDs.count == 1 }
         let quiesced = TestFlag()
         let accountWork: SyncRunCoordinator = self.accountWork
@@ -939,7 +1148,7 @@ final class ChatPreviewRepairTests: XCTestCase {
         XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
 
         // Nothing was advanced, so the next run (the next account's) repairs the row.
-        repair.chatPreviewRepairDidDeriveRow = nil
+        repair.chatPreviewRepairDidApplyRow = nil
         repair.repairPersistedChatPreviews()
         await repair.waitForChatPreviewRepairCompletion()
         viewContext.refreshAllObjects()
@@ -987,7 +1196,7 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime((failing, resumed)) {}
     }
 
-    // Revert-check: `storage.saveIfNeeded(context)` for `saveOffMainActor` at the batch's save in `prepareAndSaveChatPreviewBatch` fails the main-thread count; moving `persistChatPreviewCheckpoint` out of the gate, to after `performThrowingCleanupSensitiveMutation` returns in `runChatPreviewPass`, has the mutation queued behind the batch read no checkpoint.
+    // Revert-check: `storage.saveIfNeeded(context)` for `saveOffMainActor` at the batch's save in `applyAndSaveChatPreviewBatch` fails the main-thread count; moving `persistChatPreviewCheckpoint` out of the gate, to after `performThrowingCleanupSensitiveMutation` returns in `runChatPreviewPass`, has the mutation queued behind the batch read no checkpoint.
     // HONEST SCOPE: under that second revert the queued mutation and the coordinator's write
     // after the gate race, so the failure is not guaranteed; it failed in 13 of 13 runs on the
     // iOS 27.0 simulator. With the checkpoint written inside the gate there is no race.
@@ -1243,7 +1452,7 @@ final class ChatPreviewRepairTests: XCTestCase {
     }
 
     // Revert-check: `cancellation.check()` in the row loop of
-    // `ChatPreviewRepair.prepareBatch`, and the `withTaskCancellationHandler`
+    // `ChatPreviewRepair.deriveMainScanBatch`, and the `withTaskCancellationHandler`
     // in `ChatPreviewRepair.performBatch` that sets the flag it reads. A
     // `Task.checkCancellation()` in that loop never throws (`context.perform`
     // runs its block with no current task), so the batch derives "002" and
@@ -1261,11 +1470,13 @@ final class ChatPreviewRepairTests: XCTestCase {
         await assertThrowsCancellation(task)
         XCTAssertEqual(probe.derivedMessageIDs, ["001"])
         let rewritten = await rewrittenMessageIDs(in: background)
-        XCTAssertEqual(rewritten, ["001"], "Rows after the cancellation must not be rewritten")
+        // The derive step writes nothing, and the apply step never runs for a
+        // cancelled derivation, so not even the row derived first is rewritten.
+        XCTAssertEqual(rewritten, [], "A batch cancelled while it derived wrote a row")
     }
 
     // Revert-check: `cancellation.check()` in the row loop of
-    // `ChatPreviewRepair.prepareDeferredRetryBatch`. The conversation is the
+    // `ChatPreviewRepair.deriveDeferredRetryBatch`. The conversation is the
     // only deferred one, so nothing but that row check can stop the batch
     // before it derives "002" and "003".
     func testDeferredRetry_cancellationLandsMidBatch_stopsDerivingFurtherRows() async throws {
@@ -1285,7 +1496,9 @@ final class ChatPreviewRepairTests: XCTestCase {
         await assertThrowsCancellation(task)
         XCTAssertEqual(probe.derivedMessageIDs, ["001"])
         let rewritten = await rewrittenMessageIDs(in: background)
-        XCTAssertEqual(rewritten, ["001"], "Rows after the cancellation must not be rewritten")
+        // The derive step writes nothing, and the apply step never runs for a
+        // cancelled derivation, so not even the row derived first is rewritten.
+        XCTAssertEqual(rewritten, [], "A batch cancelled while it derived wrote a row")
     }
 
     // Revert-check: the per-conversation `cancellation.check()` in
@@ -1345,18 +1558,17 @@ final class ChatPreviewRepairTests: XCTestCase {
         })
     }
 
-    // Revert-check: `performThrowingCleanupSensitiveMutation` in
-    // `ConversationLaunchRepairCoordinator.runChatPreviewPass`. The
-    // non-throwing `performCleanupSensitiveMutation` runs the batch in an
-    // unstructured task that `cancel()` never reaches: the cancellation
-    // handler in `ChatPreviewRepair.performBatch` does not fire and
-    // `Task.isCancelled` stays false in `prepareAndSaveChatPreviewBatch`, so
-    // the batch derives "002" and "003", saves all three rows, and persists
-    // its checkpoint.
-    // HONEST SCOPE: the `catch is CancellationError` in
-    // `prepareAndSaveChatPreviewBatch` is not pinned. Without it the generic
-    // catch rolls back the same way and differs only by logging an error,
-    // which no test here can observe.
+    // Revert-check: the cancellation handler in `ChatPreviewRepair.performBatch`
+    // (`cancellation.cancel()` in its `onCancel`). The derive step runs on the
+    // context's queue, where `Task.isCancelled` is always false, so without it
+    // the batch derives "002" and "003" after `cancel()`.
+    // HONEST SCOPE: since the derive step left the gate (content-pipeline-cpu#3),
+    // the throwing gate's part (`performThrowingCleanupSensitiveMutation` in
+    // `runChatPreviewPass`, which lets `cancel()` reach an apply step) is not
+    // pinned here: the coordinator's `Task.isCancelled` guards stop a cancelled
+    // batch before its apply either way. Nor is the `catch is CancellationError`
+    // in `deriveChatPreviewBatch`: without it the generic catch returns nil the
+    // same way and differs only by logging an error, which no test can observe.
     func testCoordinatorCancel_landsMidBatch_stopsDerivingAndSavesNothing() async throws {
         let rows = try ["001", "002", "003"].map { try message($0) }
         try viewContext.save()
@@ -1674,6 +1886,54 @@ private final class CheckpointOrderProbe: @unchecked Sendable {
     }
 }
 
+/// Writes an `OutboundSendMutationRecord` for a conversation, as an optimistic send's
+/// creation does inside the cleanup-sensitive gate.
+///
+/// `@unchecked Sendable`: `stack` saves on its contexts' own queues, and `recorded` is read
+/// and written under `lock`.
+private final class PendingSendRecorder: @unchecked Sendable {
+    private let stack: TestCoreDataStack
+    private let lock = NSLock()
+    private var recorded = false
+
+    init(stack: TestCoreDataStack) {
+        self.stack = stack
+    }
+
+    var didRecord: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func record(conversationID: UUID) {
+        let context = stack.newBackgroundContext()
+        context.performAndWait {
+            let record = context.insertTestObject(OutboundSendMutationRecord.self)
+            record.id = "pending-send-\(conversationID.uuidString)"
+            record.createdAt = Date()
+            record.conversationId = conversationID
+        }
+        let saved = stack.saveIfNeeded(context: context)
+        lock.lock()
+        recorded = saved
+        lock.unlock()
+    }
+
+    /// Deletes the conversation's records, as a send's conclusion does.
+    func clear(conversationID: UUID) {
+        let context = stack.newBackgroundContext()
+        context.performAndWait {
+            let request = OutboundSendMutationRecord.fetchRequest()
+            request.predicate = NSPredicate(format: "conversationId == %@", conversationID as CVarArg)
+            for record in (try? context.fetch(request)) ?? [] {
+                context.delete(record)
+            }
+        }
+        _ = stack.saveIfNeeded(context: context)
+    }
+}
+
 /// A flag set once, from any thread.
 private final class TestFlag: Sendable {
     private let value = OSAllocatedUnfairLock(initialState: false)
@@ -1687,7 +1947,8 @@ private final class TestFlag: Sendable {
     }
 }
 
-/// The rows a batch derived, through `chatPreviewRepairDidDeriveRow`, without parking any.
+/// The rows a batch derived or applied, through `chatPreviewRepairDidDeriveRow` or
+/// `chatPreviewRepairDidApplyRow`, without parking any.
 private final class DerivedRowLog: Sendable {
     private let ids = OSAllocatedUnfairLock(initialState: [String]())
 
