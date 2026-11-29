@@ -16,13 +16,17 @@ import CoreData
 /// that found no card (`missCache`), stamped with the Contacts generation read before
 /// the search and taken only while that generation is current. The generation is bumped
 /// by the resolver's own `CNContactStoreDidChange` observer, at once on the posting
-/// thread, by an authorization change and by both invalidations. Until 2026-11-28 no miss
+/// thread, by an authorization change and by `invalidateAllCache`; an edit's
+/// `invalidateCache(for:)` and a settled change's `invalidateMatchesAfterStoreChange`
+/// leave it, the post having moved it already. Until 2026-11-28 no miss
 /// was cached, and a Gmail address on no card (the predicate cannot match it once dots
 /// and +tags are stripped) walked the whole address book with thumbnails on every bubble
 /// load, rollup rebuild and prewarm (architecture review 2026-11, contacts-person#2,
 /// scalability step 13). A search that failed is no miss and is never cached, and a miss
 /// is cached only with full access: under limited access a card the user did not share
-/// can still list the address.
+/// can still list the address. What Contacts answer before the device's first unlock
+/// has not been measured: a read that answers empty there without throwing is cached as
+/// a miss until the next change in Contacts or authorization.
 actor ContactsResolver: ContactsResolving {
     static let shared = ContactsResolver()
 
@@ -42,6 +46,11 @@ actor ContactsResolver: ContactsResolving {
     private let contactsGeneration: ContactsReadGeneration
     private let notificationCenter: NotificationCenter
     private let storeChangeObserver: NSObjectProtocol
+
+    /// The Contacts generation now, for tests of what moves it.
+    var currentContactsGeneration: UInt64 {
+        contactsGeneration.current
+    }
     private var authorizationStatus: CNAuthorizationStatus
     private let authorizationStatusProvider: () -> CNAuthorizationStatus
     private let accessRequester: () async throws -> Bool
@@ -152,6 +161,10 @@ actor ContactsResolver: ContactsResolving {
         }
 
         let status = authorizationStatusProvider()
+        if status != authorizationStatus {
+            // As in `ensureAuthorization`: what a search can see changed.
+            contactsGeneration.bump()
+        }
         authorizationStatus = status
         guard status == .notDetermined else {
             return status
@@ -290,12 +303,26 @@ actor ContactsResolver: ContactsResolving {
 
     /// Invalidates cached contact data for a specific email.
     /// Call this after adding or editing a contact.
+    ///
+    /// Removes that address's entries only. The Contacts change the edit makes is
+    /// posted, and the resolver's observer moves the generation for it; a bump here as
+    /// well dropped every cached miss of the process once per edited address.
     public func invalidateCache(for email: String) {
         let normalizedEmail = EmailNormalizer.normalize(email)
         cache.removeObject(forKey: normalizedEmail as NSString)
         missCache.removeObject(forKey: normalizedEmail as NSString)
-        contactsGeneration.bump()
         ParticipantRollupDependencyTracker.shared.invalidate(email: normalizedEmail)
+    }
+
+    /// What a settled change in Contacts clears (`ContactsAuthorizationCoordinator`'s
+    /// store-change reaction): the matches, then the rollups that hold them. Not the
+    /// misses and not the generation: the resolver's own observer moved the generation
+    /// when the change was posted, which made every miss read before it no answer, and a
+    /// second move here dropped the misses cached since, read after the change, and
+    /// walked the address book again for them.
+    public func invalidateMatchesAfterStoreChange() {
+        cache.removeAllObjects()
+        ParticipantRollupDependencyTracker.shared.invalidateAll()
     }
 
     /// Invalidates all cached contact data.
