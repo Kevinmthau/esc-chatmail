@@ -62,4 +62,49 @@ final class SandboxTripwirePolicyTests: XCTestCase {
     func testContainerIdentifierEnvironmentKey_matchesTheVariableMacOSSets() {
         XCTAssertEqual(SandboxTripwirePolicy.containerIdentifierEnvironmentKey, "APP_SANDBOX_CONTAINER_ID")
     }
+
+    // MARK: - The signed entitlement (mac-platform#6)
+
+    private let sandboxEnvironment = [SandboxTripwirePolicy.containerIdentifierEnvironmentKey: "com.esc.inboxchat"]
+
+    // Revert-check: fails if `destructiveCleanupVerdict(evidence:)` asks the environment where the
+    // entitlement reads present: a sandboxed process that lacked the variable would refuse every
+    // cleanup, and a sign-out would keep its reset marker for good.
+    func testVerdict_entitlementPresent_permitsWithoutTheVariable() {
+        XCTAssertEqual(
+            SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: SandboxEvidence(entitlement: .present, environment: [:])),
+            .permitted
+        )
+    }
+
+    // Revert-check: fails if `destructiveCleanupVerdict(evidence:)` asks the environment where the
+    // entitlement reads absent: a variable a scheme sets in an unsigned process would open it.
+    func testVerdict_entitlementAbsent_refusesEvenWithTheVariableSet() {
+        XCTAssertEqual(
+            SandboxTripwirePolicy.destructiveCleanupVerdict(
+                evidence: SandboxEvidence(entitlement: .absent, environment: sandboxEnvironment)
+            ),
+            .refusedOutsideAppSandbox
+        )
+    }
+
+    // Revert-check: fails if an unreadable entitlement stops falling back to the variable, as the
+    // tripwire read it before.
+    func testVerdict_entitlementUnreadable_followsTheVariable() {
+        XCTAssertEqual(
+            SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: .environmentOnly(sandboxEnvironment)),
+            .permitted
+        )
+        XCTAssertEqual(
+            SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: .environmentOnly([:])),
+            .refusedOutsideAppSandbox
+        )
+    }
+
+    /// iOS reads no entitlement here: every iOS app is sandboxed, and no iOS call site asks.
+    func testCurrentEvidence_onIOS_isUnreadable() {
+        #if os(iOS)
+        XCTAssertEqual(SandboxEvidence.current.entitlement, .unreadable)
+        #endif
+    }
 }

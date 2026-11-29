@@ -60,35 +60,54 @@ enum SandboxTripwire {
     }
 
     /// Returns when `operation` may delete files, and otherwise logs the
-    /// refusal and throws `SandboxTripwireError.refusedOutsideAppSandbox`.
+    /// refusal and throws `SandboxTripwireError.refusedOutsideAppSandbox`. The evidence is this
+    /// process's (`SandboxEvidence.current`): its signed entitlement, and its environment where
+    /// the entitlement could not be read.
     static func ensureDestructiveCleanupPermitted(
         _ operation: Operation,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        evidence: SandboxEvidence = .current
     ) throws {
-        switch SandboxTripwirePolicy.destructiveCleanupVerdict(environment: environment) {
+        switch SandboxTripwirePolicy.destructiveCleanupVerdict(evidence: evidence) {
         case .permitted:
             return
         case .refusedOutsideAppSandbox:
             Log.error(
-                "Sandbox tripwire: \(operation.rawValue) refused to delete files. This process has no \(SandboxTripwirePolicy.containerIdentifierEnvironmentKey), so it is not in an App Sandbox container and its Documents and Application Support folders are the user's own. Nothing was deleted.",
+                "Sandbox tripwire: \(operation.rawValue) refused to delete files. This process is not signed into an App Sandbox (entitlement \(evidence.entitlement), \(SandboxTripwirePolicy.containerIdentifierEnvironmentKey) \(evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? "absent" : "set")), so its Documents and Application Support folders are the user's own. Nothing was deleted.",
                 category: operation.logCategory
             )
             throw SandboxTripwireError.refusedOutsideAppSandbox(operation)
         }
     }
 
-    /// `ensureDestructiveCleanupPermitted(_:environment:)` for callers that
+    /// The rule for an environment alone, as if the entitlement could not be read
+    /// (`SandboxEvidence.environmentOnly`). For tests, which inject one.
+    static func ensureDestructiveCleanupPermitted(
+        _ operation: Operation,
+        environment: [String: String]
+    ) throws {
+        try ensureDestructiveCleanupPermitted(operation, evidence: .environmentOnly(environment))
+    }
+
+    /// `ensureDestructiveCleanupPermitted(_:evidence:)` for callers that
     /// can't throw: `false` means the refusal is logged and the caller must
     /// return without deleting anything.
     static func permitsDestructiveCleanup(
         _ operation: Operation,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        evidence: SandboxEvidence = .current
     ) -> Bool {
         do {
-            try ensureDestructiveCleanupPermitted(operation, environment: environment)
+            try ensureDestructiveCleanupPermitted(operation, evidence: evidence)
             return true
         } catch {
             return false
         }
+    }
+
+    /// `permitsDestructiveCleanup(_:evidence:)` for an environment alone. For tests.
+    static func permitsDestructiveCleanup(
+        _ operation: Operation,
+        environment: [String: String]
+    ) -> Bool {
+        permitsDestructiveCleanup(operation, evidence: .environmentOnly(environment))
     }
 }
