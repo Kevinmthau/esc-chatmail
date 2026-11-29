@@ -117,6 +117,17 @@ final class InitialSyncOrchestrator {
             // any mail is routed, for this account's addresses: the Account row
             // is not saved yet, so they are passed (`adoptContactsBeforeRouting`).
             let accountAddresses = Set([profile.emailAddress] + aliases)
+            // The account's addresses are set first, because the pass hashes
+            // with what `AliasManager` holds and records `accountAddresses` as
+            // the ones the stored conversations carry
+            // (`AppliedAccountAddresses`). Set after it, a resumed initial sync
+            // over a store whose conversations name a send-as address Gmail
+            // added between attempts hashed them with the old list and
+            // recorded the new one, so no later pass took them up again
+            // (architecture review 2026-11, data-model#6). They are set again
+            // after the adoption for the set routing uses, which includes what
+            // Contacts were adopted for.
+            _ = await AliasManager.shared.setAliases(accountAddresses)
             await dataCleanupService.adoptContactsBeforeRouting(knownAddresses: accountAddresses)
             myAliases = await AliasManager.shared.setAliases(accountAddresses)
             await SendAsAliasManager.shared.setAliases(validSendAsAliases)

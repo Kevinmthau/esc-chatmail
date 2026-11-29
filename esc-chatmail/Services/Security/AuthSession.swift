@@ -2441,6 +2441,13 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// before the sign-in, back in a mailbox that was wiped. Dropping it on a
     /// store-preserving path costs the rest of one capped window, which the
     /// next reconciliation lists again from its start.
+    ///
+    /// So does the record of the account addresses the stored conversations'
+    /// hashes were made with (`AppliedAccountAddresses`), which holds the
+    /// account's addresses. With none, the next sign-in's first contact pass
+    /// gives every conversation that names one of its addresses its hash
+    /// again, once; over a retained store that is a few conversations, and it
+    /// changes only a hash that was wrong.
     private func clearAccountScopedSyncDefaults() {
         userDefaults.removeObject(forKey: SyncConfig.consecutiveFailuresKey)
         userDefaults.removeObject(forKey: SyncConfig.persistentFailedIdsKey)
@@ -2449,6 +2456,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         userDefaults.removeObject(forKey: SyncConfig.missedMessageReconciliationCursorKey)
         userDefaults.removeObject(forKey: SyncConfig.deferredMissedMessageIdsKey)
         SendAsAliasRefreshPolicy.forgetAllAccounts(in: userDefaults)
+        AppliedAccountAddresses.forget(in: userDefaults)
     }
 
     /// Moves the mailbox's start to now (`SyncConfig.mailboxStartTimestampKey`).

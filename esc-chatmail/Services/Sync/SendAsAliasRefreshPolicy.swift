@@ -2,9 +2,13 @@ import Foundation
 
 /// Decides whether the incremental-sync send-as alias refresh should hit the
 /// network. Aliases change rarely; a 24h TTL keeps the steady-state sync path
-/// off the sendAs endpoint. The timestamp is recorded only after a successful
-/// refresh and is keyed per account email so a stale entry can never suppress
-/// a different account's first refresh after account switch.
+/// off the sendAs endpoint. The timestamp is recorded only once the save that
+/// carries a refreshed list has succeeded (`IncrementalSyncOrchestrator`'s
+/// commit), never at the refresh itself: the list is only staged in the run's
+/// context there, and a run that failed after it lost the list and kept the
+/// time for 24 hours (architecture review 2026-11, data-model#6). It is keyed
+/// per account email so a stale entry can never suppress a different
+/// account's first refresh after account switch.
 struct SendAsAliasRefreshPolicy {
 
     static let ttl: TimeInterval = 24 * 60 * 60
