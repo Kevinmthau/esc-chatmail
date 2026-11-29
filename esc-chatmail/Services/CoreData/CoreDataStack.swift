@@ -60,6 +60,11 @@ final class CoreDataStack: @unchecked Sendable {
     /// (`StoreRecoveryResetMarker`), so the restore that follows can tell the
     /// store's own account's orphaned files from another account's.
     private let markStoreRemovedByRecovery: @Sendable () -> Void
+    /// Where a deterministic load failure is kept across launches, and removed
+    /// by a load that attaches the store (`StoreLoadFailureRecord`), so a
+    /// background launch declines a store that already failed with this build.
+    /// Nil for a stack a test injects a container into, unless it passes one.
+    private let loadFailureRecord: StoreLoadFailureRecord?
 
     init() {
         self.injectedContainerForTesting = nil
@@ -67,6 +72,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.availableStorageBytes = { StoreVolumeFreeSpace.availableBytes() }
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = { StoreRecoveryResetMarker.mark(in: .standard) }
+        self.loadFailureRecord = .shared
     }
 
     /// Creates a stack backed by an existing, already-loaded container so that
@@ -81,6 +87,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.availableStorageBytes = { StoreVolumeFreeSpace.availableBytes() }
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = {}
+        self.loadFailureRecord = nil
         self._isStoreLoaded = true
         self._isContainerCreated = true
     }
@@ -93,13 +100,15 @@ final class CoreDataStack: @unchecked Sendable {
         unloadedPersistentContainerForTesting container: NSPersistentContainer,
         availableStorageBytes: @escaping @Sendable () -> Int64? = { StoreVolumeFreeSpace.availableBytes() },
         currentModelOrdinal: @escaping @Sendable () -> Int? = { StoreModelCompatibility.currentModelOrdinal() },
-        markStoreRemovedByRecovery: @escaping @Sendable () -> Void = {}
+        markStoreRemovedByRecovery: @escaping @Sendable () -> Void = {},
+        loadFailureRecord: StoreLoadFailureRecord? = nil
     ) {
         self.injectedContainerForTesting = container
         self.injectedContainerNeedsLoading = true
         self.availableStorageBytes = availableStorageBytes
         self.currentModelOrdinal = currentModelOrdinal
         self.markStoreRemovedByRecovery = markStoreRemovedByRecovery
+        self.loadFailureRecord = loadFailureRecord
     }
 #endif
 
@@ -237,6 +246,12 @@ final class CoreDataStack: @unchecked Sendable {
 
     func debugReleaseStoreLoadClaimForTesting() {
         releaseStoreLoadClaim()
+    }
+
+    /// Test-only: whether `persistentContainer` has been created (which starts
+    /// its first load).
+    var debugIsContainerCreated: Bool {
+        isolationQueue.sync { _isContainerCreated }
     }
 
     /// Test-only: how many `waitForStoreToLoad` callers are still waiting.
@@ -415,6 +430,7 @@ final class CoreDataStack: @unchecked Sendable {
                 self.stampCurrentModelOrdinal(on: container, storeURL: storeDescription.url)
                 Self.leaveStoreFilesOutOfBackups(for: storeDescription)
                 self.loadAttempts = 0
+                self.loadFailureRecord?.clear()
                 self.setStoreLoaded(true)
                 Log.info("Core Data store loaded successfully: \(storeDescription)", category: .coreData)
                 if let storeURL = storeDescription.url {
@@ -458,11 +474,16 @@ final class CoreDataStack: @unchecked Sendable {
         case .migrationFailed:
             // Kept, foreground or background: never backed up and deleted
             // here (`CoreDataErrorClassifier.RecoveryAction.migrationFailed`).
-            setStoreLoadError(StoreModelCompatibility.loadError(
+            let storeURL = container.persistentStoreDescriptions.first?.url
+            let loadError = StoreModelCompatibility.loadError(
                 forMigrationFailure: error,
-                storeAt: container.persistentStoreDescriptions.first?.url,
+                storeAt: storeURL,
                 currentModelOrdinal: currentModelOrdinal()
-            ))
+            )
+            // Before the latch, which answers the waiters: a launch that
+            // resumes on it finds the record written.
+            recordDeterministicLoadFailure(loadError, underlyingError: error, storeURL: storeURL)
+            setStoreLoadError(loadError)
 
         case .storeReset:
             attemptStoreReset(for: container, originalError: error)
@@ -623,6 +644,42 @@ final class CoreDataStack: @unchecked Sendable {
         dispatchPrecondition(condition: .notOnQueue(isolationQueue))
         #endif
         isolationQueue.sync { _deterministicReloadPermitted = true }
+    }
+
+    /// Keeps a deterministic load failure for later launches
+    /// (`StoreLoadFailureRecord`), under the store's own identifier read from
+    /// its header. A store whose header cannot be read, or that names no
+    /// identifier, is not recorded: `.unavailable` was latched instead, or
+    /// there is nothing to key the record by.
+    private func recordDeterministicLoadFailure(
+        _ loadError: PersistentStoreLoadError,
+        underlyingError: Error,
+        storeURL: URL?
+    ) {
+        guard let loadFailureRecord, let storeURL else { return }
+        let kind: StoreLoadFailureRecord.Kind
+        switch loadError {
+        case .migrationFailed:
+            kind = .migrationFailed
+        case .storeFromNewerVersion:
+            kind = .storeFromNewerVersion
+        case .insufficientStorage, .unavailable:
+            return
+        }
+        guard let metadata = try? NSPersistentStoreCoordinator.metadataForPersistentStore(
+            ofType: NSSQLiteStoreType,
+            at: storeURL,
+            options: nil
+        ), let storeIdentifier = metadata[NSStoreUUIDKey] as? String else {
+            return
+        }
+        loadFailureRecord.recordFailure(
+            storeIdentifier: storeIdentifier,
+            kind: kind,
+            storeModelOrdinal: (metadata[StoreModelCompatibility.modelOrdinalMetadataKey] as? NSNumber)?.intValue,
+            buildModelOrdinal: currentModelOrdinal(),
+            error: underlyingError
+        )
     }
 
     /// Latched load errors that reloading the same store cannot change.

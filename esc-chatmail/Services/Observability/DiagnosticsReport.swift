@@ -44,6 +44,13 @@ import Foundation
 /// that runs it (`storeMaintenance`, the 6-hour run after a sync; `dailyTask`, the daily
 /// background task), the seconds since it last succeeded, or null where it never has. The
 /// device's, not the account's, so it is given whatever `health`'s availability.
+///
+/// `storeLoad` is the store's last deterministic load failure (`StoreLoadFailureRecord`),
+/// absent when there is none: `kind` (`migrationFailed` or `storeFromNewerVersion`),
+/// `storeModelOrdinal` and `buildModelOrdinal` (null where unknown), `writtenByThisBuild`,
+/// the underlying error's `errorDomain` and `errorCode`, `count`, and
+/// `secondsSinceFirstFailure` and `secondsSinceLastFailure`. Ordinals, codes, counts and
+/// ages only: not the store's identifier, not a build number, not a date.
 enum DiagnosticsReport {
     static let formatVersion = 1
 
@@ -55,7 +62,8 @@ enum DiagnosticsReport {
         generatedAt: Date,
         backgroundRuns: [Any],
         health: [String: Any]? = nil,
-        storeHygiene: [String: Any]? = nil
+        storeHygiene: [String: Any]? = nil,
+        storeLoad: [String: Any]? = nil
     ) -> Data {
         let records: [[String: Any]] = recordContents.map { name, data in
             var record: [String: Any] = ["file": name]
@@ -77,6 +85,7 @@ enum DiagnosticsReport {
         ]
         report["health"] = health
         report["storeHygiene"] = storeHygiene
+        report["storeLoad"] = storeLoad
         return (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]))
             ?? Data("{}".utf8)
     }
@@ -101,7 +110,8 @@ enum DiagnosticsReport {
             generatedAt: now,
             backgroundRuns: backgroundRunsForReport(),
             health: health,
-            storeHygiene: storeHygieneRecord.jsonObject(now: now)
+            storeHygiene: storeHygieneRecord.jsonObject(now: now),
+            storeLoad: StoreLoadFailureRecord.shared.jsonObject(now: now)
         )
         let parent = temporaryDirectory.appendingPathComponent("DiagnosticsReport", isDirectory: true)
         removeStaleReports(in: parent, now: now)
