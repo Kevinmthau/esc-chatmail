@@ -1841,6 +1841,15 @@ final class GoldenCorpusReplayTests: XCTestCase {
             }
         }
 
+        XCTAssertFalse(corpus.htmlTagDetectionCases.isEmpty, "htmlTagDetectionCases is empty")
+        for scenario in corpus.htmlTagDetectionCases {
+            XCTAssertEqual(
+                ChatBubbleTextProcessor.containsHTMLTags(scenario.input),
+                scenario.expectedContainsHTMLTags,
+                scenario.notes ?? "HTML tag detection mismatch for scenario \(scenario.id)"
+            )
+        }
+
         for scenario in corpus.displayPolicyCases {
             XCTContext.runActivity(named: "displayPolicy:\(scenario.id)") { _ in
                 let shouldShowPreview = MessageDisplayPolicy.shouldShowHTMLPreview(.init(
@@ -1983,6 +1992,46 @@ final class GoldenCorpusReplayTests: XCTestCase {
         }
     }
 
+    /// A display name shaped like an address is never shown as the sender's
+    /// name. Replayed on web by `normalizeEmail.test.ts`, which reads the same
+    /// cases (`web/src/identity/addressShapedName.ts` ports the rules).
+    ///
+    /// Revert-check: dropping `foldedTextHasAddressShape` from
+    /// `EmailNormalizer.embedsBareOrBracketedAddress` fails `dotless_domain`
+    /// and `cyrillic_letter_in_last_label`; dropping the NFKC fold in
+    /// `EmailNormalizer.addressShapeFolded` fails `fullwidth_at_sign`; and
+    /// making `hasAddressShape` refuse a spaced @ fails
+    /// `spaced_at_before_dotted_domain`.
+    func testAddressShapedDisplayNameCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.addressShapedDisplayNameCases.isEmpty)
+        for scenario in corpus.addressShapedDisplayNameCases {
+            let shaped = scenario.email.map {
+                EmailNormalizer.isEmailAddressShapedDisplayName(scenario.displayName, forEmail: $0)
+            } ?? EmailNormalizer.isEmailAddressShapedDisplayName(scenario.displayName)
+            XCTAssertEqual(shaped, scenario.expected, "\(scenario.id): \(scenario.notes ?? "")")
+        }
+    }
+
+    /// A display name is stored and shown as it is written: the bidi embeddings, overrides
+    /// and isolates are stripped when it is sanitized. Replayed on web by
+    /// `normalizeEmail.test.ts`. Compared scalar for scalar.
+    ///
+    /// Revert-check: dropping `strippingBidiControls` from
+    /// `EmailNormalizer.sanitizeDisplayName` fails the `bidi_` cases.
+    func testSanitizedDisplayNameCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.sanitizedDisplayNameCases.isEmpty)
+        for scenario in corpus.sanitizedDisplayNameCases {
+            let sanitized = EmailNormalizer.sanitizeDisplayName(scenario.input)
+            XCTAssertEqual(
+                Array(sanitized.unicodeScalars),
+                Array(scenario.expected.unicodeScalars),
+                "\(scenario.id): \(scenario.notes ?? "")"
+            )
+        }
+    }
+
     /// A body part fetched by attachmentId is read by its label as WHATWG reads it, on both
     /// platforms. Replayed on web by `fetchedBody.test.ts`; big5 and euc-kr are left to
     /// `MessageProcessorTransferDecodingTests`, because Node's ICU and browsers differ there.
@@ -2032,11 +2081,14 @@ private struct GoldenCorpus: Decodable {
     let htmlToBubbleTextCases: [HTMLToBubbleTextCase]
     let rawSourceHTMLRecoveryCases: [RawSourceHTMLRecoveryCase]
     let richHTMLDetectionCases: [RichHTMLDetectionCase]
+    let htmlTagDetectionCases: [HTMLTagDetectionCase]
     let displayPolicyCases: [DisplayPolicyCase]
     let conversationListSnippetCases: [ConversationListSnippetCase]
     let cleanedSnippetCases: [CleanedSnippetCase]
     let newsletterDetectionCases: [NewsletterDetectionCase]
     let rfc2047DecodingCases: [RFC2047DecodingCase]
+    let addressShapedDisplayNameCases: [AddressShapedDisplayNameCase]
+    let sanitizedDisplayNameCases: [SanitizedDisplayNameCase]
     let bodyCharsetCases: [BodyCharsetCase]
 
     enum CodingKeys: String, CodingKey {
@@ -2044,11 +2096,14 @@ private struct GoldenCorpus: Decodable {
         case htmlToBubbleTextCases
         case rawSourceHTMLRecoveryCases
         case richHTMLDetectionCases
+        case htmlTagDetectionCases
         case displayPolicyCases
         case conversationListSnippetCases
         case cleanedSnippetCases
         case newsletterDetectionCases
         case rfc2047DecodingCases
+        case addressShapedDisplayNameCases
+        case sanitizedDisplayNameCases
         case bodyCharsetCases
     }
 
@@ -2058,11 +2113,20 @@ private struct GoldenCorpus: Decodable {
         htmlToBubbleTextCases = try container.decodeIfPresent([HTMLToBubbleTextCase].self, forKey: .htmlToBubbleTextCases) ?? []
         rawSourceHTMLRecoveryCases = try container.decodeIfPresent([RawSourceHTMLRecoveryCase].self, forKey: .rawSourceHTMLRecoveryCases) ?? []
         richHTMLDetectionCases = try container.decodeIfPresent([RichHTMLDetectionCase].self, forKey: .richHTMLDetectionCases) ?? []
+        htmlTagDetectionCases = try container.decodeIfPresent([HTMLTagDetectionCase].self, forKey: .htmlTagDetectionCases) ?? []
         displayPolicyCases = try container.decodeIfPresent([DisplayPolicyCase].self, forKey: .displayPolicyCases) ?? []
         conversationListSnippetCases = try container.decodeIfPresent([ConversationListSnippetCase].self, forKey: .conversationListSnippetCases) ?? []
         cleanedSnippetCases = try container.decode([CleanedSnippetCase].self, forKey: .cleanedSnippetCases)
         newsletterDetectionCases = try container.decodeIfPresent([NewsletterDetectionCase].self, forKey: .newsletterDetectionCases) ?? []
         rfc2047DecodingCases = try container.decode([RFC2047DecodingCase].self, forKey: .rfc2047DecodingCases)
+        addressShapedDisplayNameCases = try container.decode(
+            [AddressShapedDisplayNameCase].self,
+            forKey: .addressShapedDisplayNameCases
+        )
+        sanitizedDisplayNameCases = try container.decode(
+            [SanitizedDisplayNameCase].self,
+            forKey: .sanitizedDisplayNameCases
+        )
         bodyCharsetCases = try container.decode([BodyCharsetCase].self, forKey: .bodyCharsetCases)
     }
 }
@@ -2094,6 +2158,15 @@ private struct RichHTMLDetectionCase: Decodable {
     let id: String
     let inputHTML: String
     let expectedHasRichHTMLContent: Bool
+    let notes: String?
+}
+
+/// `ChatBubbleTextProcessor.containsHTMLTags`, and web's port of it, on inputs where the web
+/// app's old JavaScript regex answered other than ICU's.
+private struct HTMLTagDetectionCase: Decodable {
+    let id: String
+    let input: String
+    let expectedContainsHTMLTags: Bool
     let notes: String?
 }
 
@@ -2189,11 +2262,27 @@ private struct RFC2047DecodingCase: Decodable {
     let notes: String?
 }
 
+private struct SanitizedDisplayNameCase: Decodable {
+    let id: String
+    let input: String
+    let expected: String
+    let notes: String?
+}
+
 private struct BodyCharsetCase: Decodable {
     let id: String
     let label: String
     let bytesHex: String
     let expected: String
+    let notes: String?
+}
+
+private struct AddressShapedDisplayNameCase: Decodable {
+    let id: String
+    let displayName: String
+    /// The participant's own address, for the `forEmail:` overload; nil for the one-argument form.
+    let email: String?
+    let expected: Bool
     let notes: String?
 }
 

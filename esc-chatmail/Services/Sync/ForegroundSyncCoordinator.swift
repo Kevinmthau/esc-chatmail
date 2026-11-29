@@ -45,7 +45,13 @@ final class ForegroundSyncCoordinator {
     private var usablePathTask: Task<Void, Never>?
     private var deferredSyncTask: Task<Void, Never>?
     private var deferredSyncTaskID: UUID?
-    private var lastSyncTriggerAt: Date?
+    /// When the last sync was started, on a monotonic clock. A wall-clock stamp read a clock set
+    /// back as time in the future, so every unforced request was throttled for as long as the
+    /// clock was set back: on the Mac, whose session runs across activations, no periodic poll for
+    /// that long (architecture review 2026-11, gap-wall-clock-time#3). In memory only, and never
+    /// persisted, so a monotonic instant is enough.
+    private var lastSyncTriggerAt: ContinuousClock.Instant?
+    private let monotonicNow: @MainActor () -> ContinuousClock.Instant
 
     init(
         syncEngine: (any ForegroundSyncPerforming)? = nil,
@@ -53,7 +59,8 @@ final class ForegroundSyncCoordinator {
         networkPath: (any SyncNetworkPathMonitoring)? = nil,
         periodicInterval: TimeInterval = 60,
         minimumSyncGap: TimeInterval = 30,
-        maxImmediateFollowUpRuns: Int = 3
+        maxImmediateFollowUpRuns: Int = 3,
+        monotonicNow: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.syncEngine = syncEngine ?? SyncEngine.shared
         self.authSession = authSession ?? AuthSession.shared
@@ -61,6 +68,14 @@ final class ForegroundSyncCoordinator {
         self.periodicInterval = periodicInterval
         self.minimumSyncGap = minimumSyncGap
         self.maxImmediateFollowUpRuns = max(0, maxImmediateFollowUpRuns)
+        self.monotonicNow = monotonicNow
+    }
+
+    /// Whether an unforced request made now would be throttled: one started less than
+    /// `minimumSyncGap` ago, measured on the monotonic clock.
+    var isThrottlingUnforcedRequests: Bool {
+        guard let lastSyncTriggerAt else { return false }
+        return monotonicNow() - lastSyncTriggerAt < .seconds(minimumSyncGap)
     }
 
     @discardableResult
@@ -281,9 +296,7 @@ final class ForegroundSyncCoordinator {
             return .skipped
         }
 
-        if !force,
-           let lastSyncTriggerAt,
-           Date().timeIntervalSince(lastSyncTriggerAt) < minimumSyncGap {
+        if !force, isThrottlingUnforcedRequests {
             log.debug("Skipping foreground sync (\(reason)): throttled")
             return .skipped
         }
@@ -298,7 +311,7 @@ final class ForegroundSyncCoordinator {
             }
         ) {
         case .started:
-            lastSyncTriggerAt = Date()
+            lastSyncTriggerAt = monotonicNow()
             return .started
         case .alreadyInProgress:
             log.debug("Skipping foreground sync (\(reason)): sync already in progress")

@@ -1,5 +1,8 @@
 import Foundation
 
+/// Address and display-name reading for headers and names. Split across:
+/// - `EmailNormalizer.swift`: normalization, header mailboxes, display names
+/// - `EmailNormalizer+AddressShapedName.swift`: whether a display name reads as an address
 class EmailNormalizer {
     static func normalize(_ email: String) -> String {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -578,11 +581,38 @@ class EmailNormalizer {
     /// stays. The pairs are not matched, so a name that merely starts and ends
     /// with a quoted part (`'Ann' & 'Bob'`) loses its outer two quotes; such
     /// header names are rare enough not to justify parsing quote nesting.
+    ///
+    /// The bidi embeddings, overrides and isolates go too
+    /// (`strippingBidiControls(_:)`), so what is stored and shown is the name
+    /// in the order it is written.
     static func sanitizeDisplayName(_ name: String) -> String {
         strippingWrappingQuotes(
-            RFC2047Decoder.decode(name)
+            strippingBidiControls(RFC2047Decoder.decode(name))
                 .replacingOccurrences(of: "\"", with: "")
         )
+    }
+
+    /// The bidi embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069).
+    private static let bidiControlScalars: ClosedRange<UInt32> = 0x202A...0x202E
+    private static let bidiIsolateScalars: ClosedRange<UInt32> = 0x2066...0x2069
+
+    /// `name` without the bidi embeddings, overrides and isolates, which redraw a name in an
+    /// order other than the one it is written in: `security\u{202E}moc.esahc@\u{202C}` is
+    /// drawn as `security@chase.com` and read, by every test of it, as `securitymoc.esahc@`.
+    /// Stripped, the name is drawn as it is read. The direction marks (U+200E, U+200F) stay:
+    /// they change no letter's order and a name in a right-to-left script can need them. As
+    /// `AttachmentExportPolicy` does for a file name. `web/src/identity/normalizeEmail.ts` ports it.
+    static func strippingBidiControls(_ name: String) -> String {
+        guard name.unicodeScalars.contains(where: isBidiControl) else { return name }
+        var kept = String.UnicodeScalarView()
+        for scalar in name.unicodeScalars where !isBidiControl(scalar) {
+            kept.append(scalar)
+        }
+        return String(kept)
+    }
+
+    private static func isBidiControl(_ scalar: Unicode.Scalar) -> Bool {
+        bidiControlScalars.contains(scalar.value) || bidiIsolateScalars.contains(scalar.value)
     }
 
     /// Converts an email username to a formatted display name
@@ -787,9 +817,12 @@ class EmailNormalizer {
     }
 
     /// True when a display name is, or embeds, an email address rather than a
-    /// name. `PersonDisplayNameResolver` never shows such a name. Only an
-    /// address the bare-address pattern matches counts: a dotted domain ending
-    /// in an ASCII label of two or more letters.
+    /// name. `PersonDisplayNameResolver` never shows such a name. The name is
+    /// folded first (NFKC, less format characters), and then any address the
+    /// bracketed or bare pattern finds anywhere counts, and so does any
+    /// `local@domain` with no space around its @, whatever the domain, and a
+    /// spaced @ followed by a dotted domain
+    /// (`EmailNormalizer+AddressShapedName.swift` has the rules and why).
     ///
     /// Outlook and Exchange write a recipient that has no name as
     /// `"'jacob.laycock@studs.com'" <jacob.laycock@studs.com>`. Header
@@ -800,26 +833,36 @@ class EmailNormalizer {
     /// rows stored before it still hold `'addr'`, so wrapping quotes
     /// (`strippingWrappingQuotes(_:)`) are still peeled before matching.
     static func isEmailAddressShapedDisplayName(_ displayName: String) -> Bool {
-        embedsBareOrBracketedAddress(strippingWrappingQuotes(displayName))
+        // The name is read by scalar first: most names hold no at sign, and this runs per
+        // conversation row on the main thread, where the fold doubled the cost.
+        guard mayBeAddressShaped(displayName) else { return false }
+        return embedsBareOrBracketedAddress(strippingWrappingQuotes(addressShapeFolded(displayName)))
     }
 
     /// `isEmailAddressShapedDisplayName(_:)`, or the name, less its wrapping
-    /// quotes, is `email` itself. Header extraction takes any address inside
-    /// angle brackets, so a header that repeats a dotless, internationalized
-    /// or domain-literal address (`"ops@intranet" <ops@intranet>`) yields a
-    /// name the bare pattern does not match; comparing with the participant's
-    /// own address still catches it. `isBetterDisplayName(_:than:forEmail:)`
-    /// never lets such a name replace a name.
+    /// quotes and the spaces around its @, is `email` itself. A dotless,
+    /// internationalized or domain-literal address written with no space
+    /// (`"ops@intranet" <ops@intranet>`) is caught without it; what this adds
+    /// is the participant's own such address written with spaces
+    /// (`ops @ intranet`), which the spaced rule leaves to names because its
+    /// domain has no dot. `isBetterDisplayName(_:than:forEmail:)` never lets
+    /// such a name replace a name.
     static func isEmailAddressShapedDisplayName(_ displayName: String, forEmail email: String) -> Bool {
-        let candidate = strippingWrappingQuotes(displayName)
-        return embedsBareOrBracketedAddress(candidate)
-            || (candidate.contains("@") && normalize(candidate) == normalize(email))
+        guard mayBeAddressShaped(displayName) else { return false }
+        // Folded before the peel, so a full-width quote pair is peeled like any other.
+        let folded = strippingWrappingQuotes(addressShapeFolded(displayName))
+        return embedsBareOrBracketedAddress(folded)
+            || normalize(foldedTextWithoutSpacesAroundAt(folded)) == normalize(email)
     }
 
     /// The match both `isEmailAddressShapedDisplayName` overloads share, on a
-    /// value whose wrapping quotes are already peeled.
-    private static func embedsBareOrBracketedAddress(_ candidate: String) -> Bool {
-        candidate.contains("@") && firstAddressAnywhere(in: candidate) != nil
+    /// value that is already folded (`addressShapeFolded`) and whose wrapping
+    /// quotes are peeled. Asked by scalar, never by `Character`: `@` followed
+    /// by a combining mark or a variation selector is one grapheme that is not
+    /// "@" (`String.contains` missed it), and it is still drawn as an @.
+    private static func embedsBareOrBracketedAddress(_ folded: String) -> Bool {
+        folded.unicodeScalars.contains("@")
+            && (firstAddressAnywhere(in: folded) != nil || foldedTextHasAddressShape(folded))
     }
 
     private static let wrappingQuotePairs: [(open: Character, close: Character)] = [

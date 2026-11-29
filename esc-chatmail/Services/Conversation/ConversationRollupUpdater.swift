@@ -144,6 +144,88 @@ struct ConversationRollupUpdater: Sendable {
         }
     }
 
+    // MARK: - Inline Snapshots
+
+    /// The rollup snapshot alone, without the title, for the conversations a
+    /// sync write rolls up inline: the two rollups CLAUDE.md sanctions, a
+    /// consumed send echo's other conversations
+    /// (`MessagePersister.consumeRemoteCommittedSendMutation`) and a re-homed
+    /// message's source (`MessagePersisterReroutedSourceRollupBuffer` and the
+    /// single-message path's inline repair). Routed as
+    /// `updateRollupsForModified` routes: a conversation over
+    /// `boundedRollupThreshold` stored messages is read with bounded queries
+    /// and the context's unsaved messages, and walks only where a read fails;
+    /// the rest are fetched with their messages and labels and walked. Until
+    /// 2026-11-28 each was walked in full, every row of a 20,000-message chat
+    /// loaded with its labels (architecture review 2026-11, sync-persist-path#2,
+    /// PR 538 review). A conversation whose batched fetch fails is resolved
+    /// alone, as the re-home buffer did before. Call on `context`'s queue.
+    func applyRollupSnapshots(
+        toConversationsWithIDs conversationIDs: Set<NSManagedObjectID>,
+        in context: NSManagedObjectContext
+    ) {
+        guard !conversationIDs.isEmpty else { return }
+        let (walkedIDs, boundedCounts) = partitionForRollup(conversationIDs, in: context)
+        var conversations: [Conversation] = []
+        for (ids, prefetching) in [
+            (Array(walkedIDs), ["messages", "messages.labels"]),
+            (Array(boundedCounts.keys), [])
+        ] where !ids.isEmpty {
+            let request = Conversation.fetchRequest()
+            request.predicate = NSPredicate(format: "SELF IN %@", ids)
+            request.relationshipKeyPathsForPrefetching = prefetching
+            do {
+                conversations += try context.fetch(request)
+            } catch {
+                Log.error(
+                    "Failed to fetch conversations for an inline rollup; resolving each",
+                    category: .conversation,
+                    error: error
+                )
+                conversations += ids.compactMap { try? context.existingObject(with: $0) as? Conversation }
+            }
+        }
+        applyRollupSnapshots(to: conversations, boundedCounts: boundedCounts, in: context)
+    }
+
+    /// `applyRollupSnapshots(toConversationsWithIDs:in:)` for conversations
+    /// the caller already holds. A walked one is walked as it is, with no
+    /// prefetch of its own. Call on `context`'s queue.
+    func applyRollupSnapshots(
+        to conversations: [Conversation],
+        in context: NSManagedObjectContext
+    ) {
+        guard !conversations.isEmpty else { return }
+        let (_, boundedCounts) = partitionForRollup(Set(conversations.map(\.objectID)), in: context)
+        applyRollupSnapshots(to: conversations, boundedCounts: boundedCounts, in: context)
+    }
+
+    private func applyRollupSnapshots(
+        to conversations: [Conversation],
+        boundedCounts: [NSManagedObjectID: Int],
+        in context: NSManagedObjectContext
+    ) {
+        let overlays = boundedCounts.isEmpty ? [:] : ConversationRollupBoundedReader.overlays(in: context)
+        for conversation in conversations where !conversation.isDeleted {
+            if boundedCounts[conversation.objectID] != nil {
+                do {
+                    try ConversationRollupBoundedReader.snapshot(
+                        of: conversation,
+                        overlay: overlays[conversation.objectID],
+                        in: context
+                    ).apply(to: conversation)
+                    continue
+                } catch {
+                    Log.error("Bounded inline rollup read failed; walking the conversation", category: .conversation, error: error)
+                    Self.prefetchMessagesForWalk(of: conversation, labels: true, in: context)
+                }
+            }
+            ConversationRollupSnapshot.make(
+                from: (conversation.messages ?? []).filter { !$0.isDeleted }
+            ).apply(to: conversation)
+        }
+    }
+
     /// Splits `conversationIDs` into the conversations to walk and those the
     /// bounded reader rolls up, with their stored message counts. A
     /// conversation with no stored row (a temporary ID) has all its messages

@@ -4,6 +4,7 @@ import { AvatarStack } from '@/components/ui/AvatarStack'
 import { ContextMenu } from '@/components/ui/ContextMenu'
 import { UnreadDot } from '@/components/ui/UnreadDot'
 import type { ConversationRow as ConversationRecord } from '@/db/types'
+import { displayedName } from '@/identity/normalizeEmail'
 import { cn } from '@/lib/cn'
 import { formatTimestamp } from '@/lib/formatTimestamp'
 import { CheckCircleIcon, CircleIcon, PinIcon } from './icons'
@@ -53,14 +54,16 @@ export function ConversationRow({
   onToggleSelect,
 }: ConversationRowProps) {
   const unread = conversation.inboxUnreadCount > 0
-  const names = conversation.displayName
+  // A title stored before bidi controls were stripped is drawn without them.
+  const title = displayedName(conversation.displayName)
+  const names = title
     .split(',')
     .map((name) => name.trim())
     .filter((name) => name !== '')
   const timeLabel =
     conversation.lastMessageDate > 0 ? formatTimestamp(conversation.lastMessageDate) : ''
   const unreadLabel = unread ? `${conversation.inboxUnreadCount} unread` : 'read'
-  const rowLabel = `${conversation.displayName}, ${unreadLabel}`
+  const rowLabel = `${title}, ${unreadLabel}`
 
   const body = (
     <>
@@ -68,12 +71,12 @@ export function ConversationRow({
       {conversation.type === 'group' && names.length > 1 ? (
         <AvatarStack names={names} />
       ) : (
-        <Avatar name={names[0] ?? conversation.displayName} />
+        <Avatar name={names[0] ?? title} />
       )}
       <span className="min-w-0 flex-1 pr-1">
         <span className="flex items-center gap-1.5">
           {conversation.pinned === 1 && <PinIcon className="text-fg-muted size-3 shrink-0" />}
-          <span className="min-w-0 truncate font-semibold">{conversation.displayName}</span>
+          <span className="min-w-0 truncate font-semibold">{title}</span>
           <span className="text-fg-muted ml-auto shrink-0 pl-2 text-xs">{timeLabel}</span>
         </span>
         <span className="text-fg-muted mt-0.5 line-clamp-2 text-sm">{conversation.snippet}</span>

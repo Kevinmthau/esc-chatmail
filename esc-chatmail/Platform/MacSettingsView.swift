@@ -90,6 +90,14 @@ struct MacSettingsView: View {
             }
             Section {
                 LabeledContent("Version", value: version)
+                // The same report and words as the iOS list's menu (`DiagnosticsReportFile`):
+                // nothing leaves the Mac unless the user sends it.
+                ShareLink(
+                    item: DiagnosticsReportFile(),
+                    preview: SharePreview("MushMail Diagnostics")
+                ) {
+                    SwiftUI.Label("Share Diagnostics…", systemImage: "stethoscope")
+                }
             }
         }
         .formStyle(.grouped)
