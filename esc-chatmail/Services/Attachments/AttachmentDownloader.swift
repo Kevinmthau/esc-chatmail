@@ -1083,7 +1083,7 @@ final class AttachmentDownloader: ObservableObject {
                         try context.save()
                         return true
                     } catch {
-                        Log.error("Failed to save the restored original of \(attachmentId)", category: .attachment, error: error)
+                        Log.error("Failed to save the restored original of \(Log.hashIdentifier(attachmentId))", category: .attachment, error: error)
                         return false
                     }
                 }
