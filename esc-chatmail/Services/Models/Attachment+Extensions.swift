@@ -14,6 +14,17 @@ extension Attachment {
     @NSManaged public var localURL: String?
     @NSManaged public var previewURL: String?
     @NSManaged public var lastDownloadFailedAt: Date?
+    /// True once a retention pass has removed this attachment's downloaded
+    /// original from disk to save space while keeping its preview (model 9;
+    /// scalability review step 12). Nothing sets it yet. When the eviction
+    /// lands, an evicted original is fetched again only for a use that needs
+    /// the full file (opening, saving, sharing, forwarding), never because its
+    /// chat was drawn: `needsRedownload`, which the attachment views ask as
+    /// they appear, must read it, or every evicted original is downloaded
+    /// again as soon as its chat is shown. Never set for a `local_` original,
+    /// which cannot be downloaded again. Not optional, default NO: model 9's
+    /// migration gives every existing row NO (`InverselessSelfEdgeV9MigrationTests`).
+    @NSManaged public var originalEvicted: Bool
     @NSManaged public var byteSize: Int64
     @NSManaged public var pageCount: Int16
     @NSManaged public var width: Int16

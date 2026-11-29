@@ -9,7 +9,7 @@ extension ChatPreviewRepair {
     /// Deferral is per conversation (`DeferredConversation`): the retry finds
     /// rows by the deferred conversation's ID while it exists, and through its
     /// recorded participant hash once a same-hash duplicate merge has deleted
-    /// it (`prepareDeferredRetryBatch`). A move that changes a row's hash, the
+    /// it (`deriveDeferredRetryBatch`). A move that changes a row's hash, the
     /// participant-set split or the hash-correcting merge, takes the row out
     /// of both scopes; the retry then re-derives only what stayed behind and
     /// drops the entry, and the moved row keeps the previous derivation for

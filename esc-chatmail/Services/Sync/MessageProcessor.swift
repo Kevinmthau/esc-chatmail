@@ -32,7 +32,7 @@ class MessageProcessor: @unchecked Sendable {
         fetchAttachmentData: (@Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data)? = nil
     ) {
         self.fetchAttachmentData = fetchAttachmentData ?? { messageId, attachmentId in
-            let apiClient = await MainActor.run { GmailAPIClient.shared }
+            let apiClient = await SharedGmailAPIClient.client()
             return try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
         }
     }

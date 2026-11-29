@@ -80,8 +80,12 @@ final class ParsedEmailProviderTests: XCTestCase {
         XCTAssertEqual(imageParsed.previewImages?.first?.descriptor, "hero artwork")
         XCTAssertEqual(imageParsed.previewImages, EmailPreviewImageExtractor().extractImages(from: html))
         XCTAssertNil(imageParsed.renderQuality)
+        // The upgrade extracts the images from the stored HTML and keeps the other facts: no
+        // second document parse (Revert-check: the images-only branch of
+        // `ParsedEmailProvider.startParse`, without which this reads 2).
+        XCTAssertEqual(imageParsed.plainText, previewParsed.plainText)
         let parseAttemptCountAfterUpgrade = await provider.debugParseAttemptCount()
-        XCTAssertEqual(parseAttemptCountAfterUpgrade, 2)
+        XCTAssertEqual(parseAttemptCountAfterUpgrade, 1)
 
         _ = await provider.parsedEmail(
             messageId: "message-1",
@@ -91,7 +95,7 @@ final class ParsedEmailProviderTests: XCTestCase {
             includePreviewImages: true
         )
         let parseAttemptCountAfterImageCacheHit = await provider.debugParseAttemptCount()
-        XCTAssertEqual(parseAttemptCountAfterImageCacheHit, 2)
+        XCTAssertEqual(parseAttemptCountAfterImageCacheHit, 1)
     }
 
     func testProviderDefersRenderQualityUntilRequested() async throws {

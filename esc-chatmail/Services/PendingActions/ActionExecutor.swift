@@ -28,7 +28,7 @@ actor GmailActionExecutor: ActionExecutorProtocol {
     private let apiClientProvider: @Sendable () async -> any GmailAPIClientProtocol
 
     init(apiClientProvider: @escaping @Sendable () async -> any GmailAPIClientProtocol = {
-        await MainActor.run { GmailAPIClient.shared }
+        await SharedGmailAPIClient.client()
     }) {
         self.apiClientProvider = apiClientProvider
     }

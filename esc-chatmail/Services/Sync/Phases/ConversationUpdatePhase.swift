@@ -31,7 +31,7 @@ struct ConversationUpdatePhase: SyncPhase {
         input modifiedIDs: Set<NSManagedObjectID>,
         context: SyncPhaseContext
     ) async throws {
-        context.reportProgress(0, status: "Updating conversations...", phase: self)
+        await context.reportProgress(0, status: "Updating conversations...", phase: self)
 
         log.debug("Updating rollups for \(modifiedIDs.count) modified conversations")
 
@@ -39,6 +39,6 @@ struct ConversationUpdatePhase: SyncPhase {
             await updateRollups(modifiedIDs, context.coreDataContext)
         }
 
-        context.reportProgress(1.0, status: "Conversations updated", phase: self)
+        await context.reportProgress(1.0, status: "Conversations updated", phase: self)
     }
 }
