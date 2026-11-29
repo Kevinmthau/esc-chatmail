@@ -857,6 +857,97 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // MARK: - A batch refused once a transition starts (concurrency-model#2)
+
+    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` at the start of `prepareAndSaveChatPreviewBatch` derives and saves the batch that was queued on the gate when the transition began.
+    // HONEST SCOPE: the repair's lease is taken and queued on the gate within the 300 ms the
+    // test gives it after its sync wait; the precondition below fails, rather than passing
+    // for the wrong reason, if it was not.
+    func testCoordinatorBatchQueuedOnTheGate_whenATransitionBegins_derivesNothingAndLetsItFinish() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performCleanupSensitiveMutation {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let derived = DerivedRowLog()
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidDeriveRow = { derived.append($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls == 1 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let quiesced = TestFlag()
+        let accountWork: SyncRunCoordinator = self.accountWork
+        let quiescence = Task {
+            await accountWork.beginQuiescence()
+            quiesced.set()
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(quiesced.isSet, "Precondition: the repair's lease is held, queued on the gate")
+
+        await holderRelease.open()
+        await holder.value
+        await waitUntil { quiesced.isSet }
+        await quiescence.value
+        await repair.waitForChatPreviewRepairCompletion()
+        await accountWork.endQuiescence()
+
+        XCTAssertEqual(derived.messageIDs, [], "The queued batch derived rows after the transition began")
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview")
+        XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: `await accountWorkCoordinator.isActiveRun(lease)` in place of `batchMayWrite(lease, for: request)` before the save in `prepareAndSaveChatPreviewBatch` saves and checkpoints the batch the transition overtook.
+    func testCoordinatorBatch_transitionBetweenItsStartAndItsSave_savesNothing_andARerunRepairs() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        // The batch has passed its start's check and is parked on its row.
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        let quiesced = TestFlag()
+        let accountWork: SyncRunCoordinator = self.accountWork
+        let quiescence = Task {
+            await accountWork.beginQuiescence()
+            quiesced.set()
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(quiesced.isSet, "Precondition: quiescence waits for the batch's lease")
+
+        probe.resumeBatch()
+        await waitUntil { quiesced.isSet }
+        await quiescence.value
+        await repair.waitForChatPreviewRepairCompletion()
+        await accountWork.endQuiescence()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "The batch saved after the transition began")
+        XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+
+        // Nothing was advanced, so the next run (the next account's) repairs the row.
+        repair.chatPreviewRepairDidDeriveRow = nil
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: empty derivations never replace a non-empty saved preview.
     func testEmptyHTMLPreservesSavedPreview() async throws {
         let empty = try message("001")
@@ -873,11 +964,14 @@ final class ChatPreviewRepairTests: XCTestCase {
     func testFailedSaveDoesNotAdvanceCursorAndNextCoordinatorResumes() async throws {
         let received = try message("001")
         try viewContext.save()
-        var attemptedSave = false
-        let failing = coordinator(save: { _ in attemptedSave = true; return false })
+        // The save is made off the main actor, so the failing seam is a locked
+        // type rather than a closure of this suite, which would be the main actor's.
+        let failingSave = LockedSaveSeam(stack: stack)
+        failingSave.failSaves(fromAttempt: 1)
+        let failing = coordinator(saveSeam: failingSave)
         failing.repairPersistedChatPreviews()
         await failing.waitForChatPreviewRepairCompletion()
-        XCTAssertTrue(attemptedSave)
+        XCTAssertGreaterThan(failingSave.attemptCount, 0)
         viewContext.refreshAllObjects()
         XCTAssertEqual(received.chatPreviewText, "Old preview")
         XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
@@ -891,6 +985,40 @@ final class ChatPreviewRepairTests: XCTestCase {
         XCTAssertEqual(received.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
         XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
         withExtendedLifetime((failing, resumed)) {}
+    }
+
+    // Revert-check: `storage.saveIfNeeded(context)` for `saveOffMainActor` at the batch's save in `prepareAndSaveChatPreviewBatch` fails the main-thread count; moving `persistChatPreviewCheckpoint` out of the gate, to after `performThrowingCleanupSensitiveMutation` returns in `runChatPreviewPass`, has the mutation queued behind the batch read no checkpoint.
+    // HONEST SCOPE: under that second revert the queued mutation and the coordinator's write
+    // after the gate race, so the failure is not guaranteed; it failed in 13 of 13 runs on the
+    // iOS 27.0 simulator. With the checkpoint written inside the gate there is no race.
+    func testBatchSave_isOffMain_andItsCheckpointIsWrittenBeforeTheGateIsReleased() async throws {
+        // One row more than a batch, so the first batch leaves a checkpoint.
+        for index in 1...(ConversationLaunchRepairCoordinator.chatPreviewRepairBatchSize + 1) {
+            _ = try message(String(format: "%03d", index))
+        }
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let seam = LockedSaveSeam(stack: stack)
+        let probe = CheckpointOrderProbe(
+            flags: flags,
+            serializer: serializer,
+            key: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        seam.setBeforeSave { probe.observeFirstSave() }
+        let repair = coordinator(saveSeam: seam, serializer: serializer)
+
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        await waitUntil { probe.queuedMutationReading != nil }
+
+        XCTAssertEqual(seam.mainThreadAttemptCount, 0, "A batch was saved on the main thread")
+        XCTAssertEqual(probe.saveReading, .some(nil), "A checkpoint was written before the first batch's save")
+        XCTAssertNotNil(
+            probe.queuedMutationReading.flatMap { $0 },
+            "The mutation queued behind the first batch ran before that batch's checkpoint was written"
+        )
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
     }
 
     // Revert-check: a persisted cursor survives coordinator recreation and completed versions are skipped.
@@ -1385,13 +1513,20 @@ final class ChatPreviewRepairTests: XCTestCase {
         )
     }
 
-    private func coordinator(save: ((NSManagedObjectContext) -> Bool)? = nil) -> ConversationLaunchRepairCoordinator {
+    /// - Parameters:
+    ///   - saveSeam: The passes' saves, which are made off the main actor; nil saves
+    ///     through the stack.
+    ///   - serializer: The cleanup-sensitive gate; nil for one of the coordinator's own.
+    private func coordinator(
+        saveSeam: LockedSaveSeam? = nil,
+        serializer: ConversationRollupMutationSerializer? = nil
+    ) -> ConversationLaunchRepairCoordinator {
         let stack = self.stack!
         return ConversationLaunchRepairCoordinator(
             storage: StorageDependencies(
                 viewContext: viewContext,
                 makeBackgroundContext: { stack.newBackgroundContext() },
-                saveIfNeeded: save ?? { stack.saveIfNeeded(context: $0) },
+                saveIfNeeded: (saveSeam ?? LockedSaveSeam(stack: stack)).makeSave(),
                 migrationFlags: flags,
                 personCache: Dependencies.shared.personCache,
                 profilePhotoResolver: Dependencies.shared.profilePhotoResolver
@@ -1399,7 +1534,7 @@ final class ChatPreviewRepairTests: XCTestCase {
             conversationManager: ConversationManager(currentUserEmail: { "me@example.com" }),
             syncWaiter: syncWaiter,
             notificationCenter: NotificationCenter(),
-            conversationMutationSerializer: ConversationRollupMutationSerializer(),
+            conversationMutationSerializer: serializer ?? ConversationRollupMutationSerializer(),
             accountWorkCoordinator: accountWork,
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
@@ -1472,4 +1607,95 @@ private final class NoContactsResolver: ContactsResolving, @unchecked Sendable {
     func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
+}
+
+/// Reads the chat-preview checkpoint as the first batch saves, then again from a
+/// cleanup-sensitive mutation queued behind that batch while it saves, which runs as soon as
+/// the batch releases the gate.
+///
+/// `@unchecked Sendable`: the readings are written and read under `lock`; `flags` is the
+/// suite's locked store and `serializer` an actor.
+private final class CheckpointOrderProbe: @unchecked Sendable {
+    private let flags: InMemoryMigrationFlagStore
+    private let serializer: ConversationRollupMutationSerializer
+    private let key: String
+    private let lock = NSLock()
+    private var hasObservedSave = false
+    private var atSave: String??
+    private var atQueuedMutation: String??
+
+    init(flags: InMemoryMigrationFlagStore, serializer: ConversationRollupMutationSerializer, key: String) {
+        self.flags = flags
+        self.serializer = serializer
+        self.key = key
+    }
+
+    /// The checkpoint at the first save: `.some(nil)` when there was none, nil before it.
+    var saveReading: String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        return atSave
+    }
+
+    /// The checkpoint the queued mutation read, in the same form.
+    var queuedMutationReading: String?? {
+        lock.lock()
+        defer { lock.unlock() }
+        return atQueuedMutation
+    }
+
+    /// Called on the saving thread, before each save. The first one is held until the
+    /// mutation is queued behind the batch, whose gate is held for the whole save.
+    func observeFirstSave() {
+        lock.lock()
+        let isFirst = !hasObservedSave
+        hasObservedSave = true
+        lock.unlock()
+        guard isFirst else { return }
+
+        let reading = flags.string(forKey: key)
+        lock.lock()
+        atSave = .some(reading)
+        lock.unlock()
+        let enqueued = DispatchSemaphore(value: 0)
+        Task {
+            await self.serializer.performCleanupSensitiveMutation(onEnqueued: { enqueued.signal() }) {
+                self.recordQueuedMutationReading()
+            }
+        }
+        _ = enqueued.wait(timeout: .now() + LockedSaveSeam.holdTimeout)
+    }
+
+    private func recordQueuedMutationReading() {
+        let reading = flags.string(forKey: key)
+        lock.lock()
+        atQueuedMutation = .some(reading)
+        lock.unlock()
+    }
+}
+
+/// A flag set once, from any thread.
+private final class TestFlag: Sendable {
+    private let value = OSAllocatedUnfairLock(initialState: false)
+
+    var isSet: Bool {
+        value.withLock { $0 }
+    }
+
+    func set() {
+        value.withLock { $0 = true }
+    }
+}
+
+/// The rows a batch derived, through `chatPreviewRepairDidDeriveRow`, without parking any.
+private final class DerivedRowLog: Sendable {
+    private let ids = OSAllocatedUnfairLock(initialState: [String]())
+
+    var messageIDs: [String] {
+        ids.withLock { $0 }
+    }
+
+    func append(_ messageID: String) {
+        ids.withLock { $0.append(messageID) }
+    }
 }

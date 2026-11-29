@@ -13,9 +13,19 @@ final class ConversationFilterService: ObservableObject {
     @Published var currentFilter: ConversationFilter = .all {
         didSet {
             guard currentFilter != oldValue else { return }
-            if currentFilter.requiresContactCache && !hasLoadedContactsCache && !isLoadingContactsCache {
-                loadContactsCache(requestAccessIfNeeded: true)
+            if currentFilter.requiresContactCache && !hasLoadedContactsCache {
+                // The set is read first and the list switches once it is
+                // (`finishContactsLoad`): switched at once, Contacts showed an empty list
+                // and Other every row, then shrank, for one walk of the address book, now
+                // that nothing reads the set ahead of the switch (architecture review
+                // 2026-11, contacts-person#5).
+                filterChangeAwaitsContactSet = true
+                if !isLoadingContactsCache {
+                    loadContactsCache(requestAccessIfNeeded: true)
+                }
+                return
             }
+            filterChangeAwaitsContactSet = false
             onFilterStateChange?()
         }
     }
@@ -25,6 +35,8 @@ final class ConversationFilterService: ObservableObject {
             onFilterStateChange?()
         }
     }
+    /// A switch to a filter that reads the contact set, held until the set is read.
+    private var filterChangeAwaitsContactSet = false
 
     // MARK: - Dependencies
 
@@ -164,6 +176,12 @@ final class ConversationFilterService: ObservableObject {
         }
     }
 
+    /// Marks the set stale and reads it again only for a filter that reads it
+    /// (`requiresContactCache`); the switch to such a filter reads it then. Until
+    /// 2026-11-28 every change in Contacts walked the whole address book again and
+    /// re-filtered the list, under All too (architecture review 2026-11,
+    /// contacts-person#5). A load in flight is still read again when it ends, so
+    /// its answer, read before the change, is never taken as current.
     private func handleContactStoreDidChange() {
         hasLoadedContactsCache = false
 
@@ -172,6 +190,7 @@ final class ConversationFilterService: ObservableObject {
             return
         }
 
+        guard currentFilter.requiresContactCache else { return }
         loadContactsCache()
     }
 
@@ -181,13 +200,37 @@ final class ConversationFilterService: ObservableObject {
 
         if pendingContactsCacheInvalidation {
             pendingContactsCacheInvalidation = false
-            loadContactsCache()
+            // Stale either way, so it is not kept; it is read again now only for a
+            // filter that reads it.
+            if currentFilter.requiresContactCache {
+                loadContactsCache()
+                return
+            }
+            releaseFilterChangeAwaitingContactSet()
             return
         }
 
-        guard let loadedEmails else { return }
+        guard let loadedEmails else {
+            // A failed read: the held switch shows what there is rather than waiting.
+            releaseFilterChangeAwaitingContactSet()
+            return
+        }
 
+        let setChanged = contactEmailsCache != loadedEmails
         contactEmailsCache = loadedEmails
         hasLoadedContactsCache = true
+        // A set that changed has announced the filter state already (its didSet).
+        if setChanged {
+            filterChangeAwaitsContactSet = false
+        } else {
+            releaseFilterChangeAwaitingContactSet()
+        }
+    }
+
+    /// Lets a switch held for the contact set reach the list.
+    private func releaseFilterChangeAwaitingContactSet() {
+        guard filterChangeAwaitsContactSet else { return }
+        filterChangeAwaitsContactSet = false
+        onFilterStateChange?()
     }
 }

@@ -25,7 +25,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     private var notificationCenter: NotificationCenter!
     private var syncWaiter: MockForegroundSyncEngine!
     private var accountWork: SyncRunCoordinator!
-    private var saveSeam: VerdictBackfillSaveSeam!
+    private var saveSeam: LockedSaveSeam!
 
     /// Classifies as rich: `<section>` is one of `RichContentClassifier`'s always-rich signals.
     private let richHTML = """
@@ -66,7 +66,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         notificationCenter = NotificationCenter()
         syncWaiter = MockForegroundSyncEngine()
         accountWork = SyncRunCoordinator()
-        saveSeam = VerdictBackfillSaveSeam(stack: stack)
+        saveSeam = LockedSaveSeam(stack: stack)
     }
 
     override func tearDown() {
@@ -641,13 +641,14 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         try viewContext.save()
         // Stands in for sync or the refresher: by the time the seam runs, the batch has
         // fetched "001" unknown and classified it as text.
-        saveSeam.stampBeforeNextSave(messageID: "001", verdict: .rich)
+        let competing = CompetingVerdictStamp(stack: stack, messageID: "001", verdict: .rich)
+        saveSeam.runBeforeNextSave { competing.commit() }
         let repair = makeCoordinator()
 
         repair.backfillRichContentVerdicts()
         await joinBackfill(repair)
 
-        XCTAssertEqual(saveSeam.competingStampCount, 1, "Precondition: the competing write committed")
+        XCTAssertTrue(competing.didCommit, "Precondition: the competing write committed")
         let stored = try await storedVerdicts()
         // "002" proves the same save carried the batch's own stamps.
         let expected: [String: RichContentVerdict] = ["002": .notRich, "001": .rich]
@@ -657,8 +658,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     }
 
     // Revert-check: `saveOffMainActor` in `ConversationLaunchRepairCoordinator`. Calling
-    // `storage.saveIfNeeded(context)` directly, as the preview passes do, runs this pass's
-    // save (one per batch, mailbox-wide) on the main thread.
+    // `storage.saveIfNeeded(context)` directly, as the other passes did until 2026-11-29,
+    // runs this pass's save (one per batch, mailbox-wide) on the main thread.
     func testCoordinatorBackfill_savesOffTheMainThread() async throws {
         try row("001")
         try viewContext.save()
@@ -995,101 +996,47 @@ private final class VerdictBackfillLatch: @unchecked Sendable {
     }
 }
 
-/// The suite's `storage.saveIfNeeded`: counts saves, can fail them, and can commit a
-/// competing verdict from another context just before the next save.
+/// A verdict another context stamps on a message and commits, run by the suite's save seam
+/// just before the backfill's next save (`LockedSaveSeam.runBeforeNextSave`).
 ///
-/// The coordinator calls this seam off the main actor for the backfill (`saveOffMainActor`),
-/// so the closure is formed here, in a type with no actor isolation, rather than in the
-/// `@MainActor` suite.
-///
-/// `@unchecked Sendable`: every access to the mutable state takes `lock`; `stack` is
-/// immutable and performs its own work on the context's queue.
-private final class VerdictBackfillSaveSeam: @unchecked Sendable {
-    private struct CompetingStamp {
-        let messageID: String
-        let verdict: RichContentVerdict
-    }
-
+/// `@unchecked Sendable`: `committed` is read and written under `lock`; `stack` saves on its
+/// contexts' own queues.
+private final class CompetingVerdictStamp: @unchecked Sendable {
     private let stack: TestCoreDataStack
+    private let messageID: String
+    private let verdict: RichContentVerdict
     private let lock = NSLock()
-    private var failsSaves = false
-    private var attempts = 0
-    private var mainThreadAttempts = 0
-    private var pendingStamp: CompetingStamp?
-    private var committedStamps = 0
+    private var committed = false
 
-    init(stack: TestCoreDataStack) {
+    init(stack: TestCoreDataStack, messageID: String, verdict: RichContentVerdict) {
         self.stack = stack
+        self.messageID = messageID
+        self.verdict = verdict
     }
 
-    var attemptCount: Int {
+    var didCommit: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return attempts
+        return committed
     }
 
-    var mainThreadAttemptCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return mainThreadAttempts
-    }
-
-    var competingStampCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return committedStamps
-    }
-
-    func setFailsSaves(_ fails: Bool) {
-        lock.lock()
-        failsSaves = fails
-        lock.unlock()
-    }
-
-    /// Before the next save, another context stamps `verdict` on the message and commits.
-    func stampBeforeNextSave(messageID: String, verdict: RichContentVerdict) {
-        lock.lock()
-        pendingStamp = CompetingStamp(messageID: messageID, verdict: verdict)
-        lock.unlock()
-    }
-
-    func makeSave() -> (NSManagedObjectContext) -> Bool {
-        return { [self] context in
-            let isMainThread = Thread.isMainThread
-            lock.lock()
-            attempts += 1
-            if isMainThread {
-                mainThreadAttempts += 1
-            }
-            let fails = failsSaves
-            let stamp = pendingStamp
-            pendingStamp = nil
-            lock.unlock()
-
-            if let stamp, VerdictBackfillSaveSeam.commit(stamp, in: stack) {
-                lock.lock()
-                committedStamps += 1
-                lock.unlock()
-            }
-            return fails ? false : stack.saveIfNeeded(context: context)
-        }
-    }
-
-    private static func commit(_ stamp: CompetingStamp, in stack: TestCoreDataStack) -> Bool {
+    func commit() {
         let context = stack.newBackgroundContext()
-        var committed = false
+        var saved = false
         context.performAndWait {
             let request = Message.fetchRequest()
-            request.predicate = NSPredicate(format: "id == %@", stamp.messageID)
+            request.predicate = NSPredicate(format: "id == %@", messageID)
             do {
                 guard let message = try context.fetch(request).first else { return }
-                message.storedRichContentVerdict = stamp.verdict
+                message.storedRichContentVerdict = verdict
                 try context.save()
-                committed = true
+                saved = true
             } catch {
-                committed = false
+                saved = false
             }
         }
-        return committed
+        lock.lock()
+        committed = saved
+        lock.unlock()
     }
 }

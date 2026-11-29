@@ -41,13 +41,28 @@ enum MacUnitTestHostPolicy {
     /// Permits a Mac test run only in the App Sandbox and only for
     /// `Mac.xctestplan`. Anything unclear refuses: not running tests is always
     /// safe.
-    static func verdict(environment: [String: String]) -> Verdict {
-        guard SandboxTripwirePolicy.destructiveCleanupVerdict(environment: environment) == .permitted else {
+    ///
+    /// The container's variable is still required here, as the loud canary: a macOS that
+    /// dropped it would stop every Mac test run, not only the tripwire. And an entitlement the
+    /// signature reads as absent refuses as well (`SandboxEvidence`): an unsigned host whose
+    /// scheme sets the variable and the plan's marker by hand passed this guard before.
+    static func verdict(
+        environment: [String: String],
+        entitlement: SandboxEvidence.Entitlement
+    ) -> Verdict {
+        guard entitlement != .absent,
+              SandboxTripwirePolicy.destructiveCleanupVerdict(environment: environment) == .permitted else {
             return .refusedOutsideAppSandbox
         }
         guard environment[macTestPlanEnvironmentKey] == macTestPlanEnvironmentValue else {
             return .refusedOutsideMacTestPlan
         }
         return .permitted
+    }
+
+    /// `verdict(environment:entitlement:)` for an environment alone, as if the entitlement could
+    /// not be read. For tests.
+    static func verdict(environment: [String: String]) -> Verdict {
+        verdict(environment: environment, entitlement: .unreadable)
     }
 }
