@@ -65,6 +65,7 @@ enum RenderedMessageInvalidationReason: String, Sendable {
     case sourceSignatureChanged
     case explicit
     case memoryWarning
+    case backgroundTrim
     case capacity
 }
 
@@ -606,15 +607,27 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// alone, which changes nothing a card shows; such a card answers nil once and loads again
     /// at its next mount.
     func handleMemoryWarning() async {
+        removeStoredEntries(reason: .memoryWarning)
+        Log.info("RenderedMessageCache cleared due to memory warning", category: .ui)
+    }
+
+    /// The app's entry into the background, on iOS (`BackgroundMemoryTrim`): what a memory
+    /// warning does, for the same reason. Reused for every app switch, the warning's old clear
+    /// would have dropped the bubble loads in flight at each one; this one leaves them to answer
+    /// their callers, and stores nothing they produce, so the suspended process keeps no entry.
+    func trimForBackground() {
+        removeStoredEntries(reason: .backgroundTrim)
+    }
+
+    private func removeStoredEntries(reason: RenderedMessageInvalidationReason) {
         let keys = Set(entries.keys)
-        remove(keys, reason: .memoryWarning)
+        remove(keys, reason: reason)
         memoryPurgeGeneration &+= 1
         if snapshotHolderCount == 0 {
             advanceGlobalInvalidationGeneration()
         } else {
             isCompactionOwed = true
         }
-        Log.info("RenderedMessageCache cleared due to memory warning", category: .ui)
     }
 
 #if DEBUG
