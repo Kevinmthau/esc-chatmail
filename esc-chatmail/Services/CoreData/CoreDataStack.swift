@@ -646,6 +646,23 @@ final class CoreDataStack: @unchecked Sendable {
         isolationQueue.sync { _deterministicReloadPermitted = true }
     }
 
+    /// Takes back a permit no retry spent. The foreground's space refusal calls it
+    /// (`ForegroundStoreLoader`): the user's Try Again was answered by a refusal, which loads
+    /// nothing, and the permit must not wait for the timed retry that later has the room.
+    func revokeReloadPermitAfterDeterministicFailure() {
+        #if DEBUG
+        dispatchPrecondition(condition: .notOnQueue(isolationQueue))
+        #endif
+        isolationQueue.sync { _deterministicReloadPermitted = false }
+    }
+
+#if DEBUG
+    /// Test-only: whether a permit is waiting for a retry.
+    var debugIsReloadPermitted: Bool {
+        isolationQueue.sync { _deterministicReloadPermitted }
+    }
+#endif
+
     /// Keeps a deterministic load failure for later launches
     /// (`StoreLoadFailureRecord`), under the store's own identifier read from
     /// its header. A store whose header cannot be read, or that names no

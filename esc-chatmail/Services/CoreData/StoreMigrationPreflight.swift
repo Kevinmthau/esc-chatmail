@@ -33,6 +33,16 @@ enum StoreMigrationPreflight {
         /// The header or this build's model hashes could not be read. Never taken as
         /// compatible.
         case unreadable
+
+        /// The store's `NSStoreUUIDKey`, where the header named one.
+        var storeIdentifier: String? {
+            switch self {
+            case .compatible(let storeIdentifier), .needsMigration(_, let storeIdentifier), .newer(_, let storeIdentifier):
+                return storeIdentifier
+            case .noStore, .unreadable:
+                return nil
+            }
+        }
     }
 
     /// The current model version's entity hashes, from the compiled model's

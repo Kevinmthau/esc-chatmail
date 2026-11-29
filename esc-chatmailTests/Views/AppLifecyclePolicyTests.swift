@@ -219,7 +219,7 @@ final class AppLifecyclePolicyTests: XCTestCase {
 
     func testTerminationDecision_noOutstandingSendsOrDraftWrites_terminatesNow() {
         XCTAssertEqual(
-            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: false, hasOutstandingDraftWrites: false),
+            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: false, hasOutstandingDraftWrites: false, hasStoreUpdateInFlight: false),
             .terminateNow
         )
     }
@@ -228,7 +228,7 @@ final class AppLifecyclePolicyTests: XCTestCase {
     // holding the quit for a send in flight, or drops the bound on the wait.
     func testTerminationDecision_outstandingSends_waitsAtMostTenSeconds() {
         XCTAssertEqual(
-            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: true, hasOutstandingDraftWrites: false),
+            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: true, hasOutstandingDraftWrites: false, hasStoreUpdateInFlight: false),
             .terminateAfterOutstandingWork(timeout: 10)
         )
     }
@@ -239,14 +239,24 @@ final class AppLifecyclePolicyTests: XCTestCase {
     // typed since the last save are gone at the next launch.
     func testTerminationDecision_outstandingDraftWritesOnly_waitsAtMostTenSeconds() {
         XCTAssertEqual(
-            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: false, hasOutstandingDraftWrites: true),
+            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: false, hasOutstandingDraftWrites: true, hasStoreUpdateInFlight: false),
+            .terminateAfterOutstandingWork(timeout: 10)
+        )
+    }
+
+    // Revert-check: fails if `AppLifecyclePolicy.terminationDecision` ignores
+    // `hasStoreUpdateInFlight`: a Cmd-Q during the launch's migration then stops it
+    // part-way, and the next launch runs it again.
+    func testTerminationDecision_storeUpdateInFlightOnly_waitsAtMostTenSeconds() {
+        XCTAssertEqual(
+            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: false, hasOutstandingDraftWrites: false, hasStoreUpdateInFlight: true),
             .terminateAfterOutstandingWork(timeout: 10)
         )
     }
 
     func testTerminationDecision_outstandingSendsAndDraftWrites_waitsOnceUnderOneDeadline() {
         XCTAssertEqual(
-            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: true, hasOutstandingDraftWrites: true),
+            AppLifecyclePolicy.terminationDecision(hasOutstandingSends: true, hasOutstandingDraftWrites: true, hasStoreUpdateInFlight: false),
             .terminateAfterOutstandingWork(timeout: 10)
         )
     }

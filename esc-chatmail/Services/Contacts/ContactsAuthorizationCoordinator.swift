@@ -39,10 +39,10 @@ import UIKit
 /// is the one that runs there.
 ///
 /// This adopts nothing: the linked addresses and the self set are adopted only
-/// in the sync run's cleanup (`ContactLinkedAddressStore.refreshIfNeeded`), which
-/// observes the change on its own; and the rollup tracker's own observer, which
-/// is also `AliasManager`'s validity bump on a background launch with no list,
-/// stays where it is.
+/// in the sync run's cleanup (`ContactLinkedAddressStore.adopt(_:knownAddresses:)`,
+/// from what `readIfNeeded` read before the gate), which observes the change on
+/// its own; and the rollup tracker's own observer, which is also `AliasManager`'s
+/// validity bump on a background launch with no list, stays where it is.
 @MainActor
 final class ContactsAuthorizationCoordinator {
     static let shared = ContactsAuthorizationCoordinator()
