@@ -103,6 +103,7 @@
         "MessageBubbleInputsTests",
         "MessageBubbleRowPolicyTests",
         "MessageBubbleStyleTests",
+        "MessageRowAccessibilityPolicyTests",
         "MessageSendStatusLinePolicyTests",
         "MessageTextWidthCapLayoutTests",
         "PastedImageEncoderTests",

@@ -29,5 +29,27 @@ final class HostedAccessibilityRuntimeTests: XCTestCase {
         XCTAssertTrue(button.activate())
         XCTAssertEqual(presses, 1)
     }
+
+    /// The helper sees custom actions above an element: on its accessibility container, and on
+    /// the container's superviews. A row's test asks for there to be none
+    /// (`ConversationListAccessibilityHostedTests`); on iOS 27.0 there are none, so only this
+    /// shows that the assertion could fail.
+    ///
+    /// Revert-check: returning `[]` from `HostedAccessibilityElement.ancestorCustomActionNames`
+    /// fails this.
+    func testAncestorCustomActionNames_readsTheContainerChainAndItsSuperviews() {
+        let cell = UIView()
+        cell.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Archive") { _ in true }]
+        let content = UIView()
+        cell.addSubview(content)
+        content.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Report Spam") { _ in true }]
+        let row = UIAccessibilityElement(accessibilityContainer: content)
+        row.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Read") { _ in true }]
+
+        let element = HostedAccessibilityElement(object: row)
+
+        XCTAssertEqual(element.customActionNames, ["Read"])
+        XCTAssertEqual(element.ancestorCustomActionNames, ["Report Spam", "Archive"], element.descriptionWithAncestry)
+    }
 }
 #endif

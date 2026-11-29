@@ -38,6 +38,11 @@ struct MessageContentView: View {
     /// The widest the text content draws, nil for the width of the row's column
     /// (`MessageBubbleStyle.textContentMaxWidth`). Cards and images keep their own caps.
     var textMaxWidth: CGFloat?
+    /// The row's prefix where this content leads the row (`MessageRowAccessibilityPolicy`),
+    /// said before the label of its first element: the bubble, the forwarded card, the HTML
+    /// preview, the loading or empty placeholder, or the first shared-document card where
+    /// there is no text. Nil where the row's first attachment leads.
+    var accessibilityPrefix: String?
 
     var body: some View {
         if showHTMLPreview {
@@ -61,24 +66,42 @@ struct MessageContentView: View {
                 fullEmailOpener: fullEmailOpener,
                 sourceRevision: sourceRevision
             )
+            .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
 
             if !sharedDocumentLinks.isEmpty {
-                sharedDocumentCards
+                sharedDocumentCards(prefix: nil)
             }
         }
+    }
+
+    /// Whether this content draws an element at all: every branch of `body` but the last one,
+    /// where the row's attachments are its whole content. `MessageBubble` asks it to know whether
+    /// the row has a lead element (`MessageRowAccessibilityPolicy`).
+    var drawsAnElement: Bool {
+        showHTMLPreview
+            || resolvedForwardedDisplayContent != nil
+            || showsLoadingPlaceholder
+            || resolvedVisibleText.map { !$0.isEmpty } == true
+            || !sharedDocumentLinks.isEmpty
+            || !hasDisplayableAttachments
+    }
+
+    private var showsLoadingPlaceholder: Bool {
+        MessageDisplayPolicy.showsTextLoadingPlaceholder(
+            hasLoadedContent: hasLoadedContent,
+            routing: displayInput,
+            richVerdictIsKnown: richVerdictIsKnown,
+            chatPreviewText: message.chatPreviewText,
+            hasDisplayableAttachments: hasDisplayableAttachments
+        )
     }
 
     @ViewBuilder
     private var textContent: some View {
         if let forwardedDisplay = resolvedForwardedDisplayContent {
             forwardedTextContent(for: forwardedDisplay)
-        } else if MessageDisplayPolicy.showsTextLoadingPlaceholder(
-            hasLoadedContent: hasLoadedContent,
-            routing: displayInput,
-            richVerdictIsKnown: richVerdictIsKnown,
-            chatPreviewText: message.chatPreviewText,
-            hasDisplayableAttachments: hasDisplayableAttachments
-        ) {
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+        } else if showsLoadingPlaceholder {
             // Avoid flashing raw/partial HTML-derived text while async content detection is still
             // running. Rows whose stored preview is their final text are exempt (see the policy):
             // the user's own rows, whose pill flickered on every reply's echo remount, and
@@ -89,11 +112,12 @@ struct MessageContentView: View {
             // its text would be shown and then replaced by the card. That now takes a row with
             // no known rich-content verdict; with one, the load's routing is already known.
             loadingPlaceholder
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
         } else {
             if let text = resolvedVisibleText, !text.isEmpty {
                 textAndSharedDocumentContent(text: text)
             } else if !sharedDocumentLinks.isEmpty {
-                sharedDocumentCards
+                sharedDocumentCards(prefix: accessibilityPrefix)
             } else if !hasDisplayableAttachments {
                 // Nothing else is visible - show a placeholder that opens the original on tap.
                 // An HTML body with no extractable text lands here too, deliberately: no
@@ -101,6 +125,7 @@ struct MessageContentView: View {
                 // `message.attachments`: a message whose only attachments are filtered out
                 // (e.g. signature images) would otherwise show nothing to see or tap.
                 noContentPlaceholder
+                    .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
             }
             // If attachments are displayed but there is no text, show nothing (attachments are the
             // content; any original stays reachable from the long-press menu)
@@ -111,18 +136,24 @@ struct MessageContentView: View {
     private func textAndSharedDocumentContent(text: String) -> some View {
         if sharedDocumentLinks.isEmpty {
             textBubble(text: text)
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
         } else {
             VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 8) {
                 textBubble(text: text)
-                sharedDocumentCards
+                    .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+                sharedDocumentCards(prefix: nil)
             }
         }
     }
 
-    private var sharedDocumentCards: some View {
+    /// Each card its own element; `prefix` goes on the first, where the cards lead the row.
+    private func sharedDocumentCards(prefix: String?) -> some View {
         VStack(spacing: 10) {
             ForEach(sharedDocumentLinks) { link in
                 SharedDocumentLinkCard(link: link)
+                    .modifier(MessageRowAccessibilityLabel(
+                        prefix: link.id == sharedDocumentLinks.first?.id ? prefix : nil
+                    ))
             }
         }
         .frame(maxWidth: style.maxBubbleWidth, alignment: message.isFromMe ? .trailing : .leading)
