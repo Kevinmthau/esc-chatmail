@@ -115,6 +115,77 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
         XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
     }
 
+    /// A purge cancelled after its first step (a background task's expiration, a sign-out's
+    /// quiescence) stops there: the history after that step is kept, the newest included,
+    /// and the step is due again at the next run, with nothing recorded.
+    ///
+    /// Revert-check: the `guard !Task.isCancelled` inside the step loop of
+    /// `PersistentHistoryPurger.purgeInSteps` (the pass then purges to the cutoff and the
+    /// step is marked done).
+    func testRunStoreHygieneSteps_cancelledAfterThePurgesFirstStep_stopsThere_andMarksNothing() async throws {
+        let context = testStack.newBackgroundContext()
+        try purgeEverything(in: context)
+        try saveMessages(["a", "b", "c", "d", "e", "f"], in: context)
+        let written = try transactionTimestamps(in: context).sorted()
+        clock.set(Date().addingTimeInterval(PersistentHistoryPurger.retention + 60))
+        let service = makeService(purgeHistoryInSteps: { cutoff, context in
+            await PersistentHistoryPurger.purgeInSteps(
+                olderThan: cutoff,
+                in: context,
+                maximumTransactionsPerStep: 2,
+                afterEachStep: { steps in
+                    if steps == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            )
+        })
+
+        let results = await Task { await service.runStoreHygieneSteps(in: context) }.value
+
+        XCTAssertEqual(results[.historyPurge], .stopped)
+        let left = try transactionTimestamps(in: context).sorted()
+        XCTAssertEqual(left, Array(written.dropFirst(2)), "One step of two went, and the four newest stayed")
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .storeMaintenance))
+    }
+
+    /// A purge that reaches its step limit has more to do: the cadence stays due and nothing
+    /// is recorded, so the next 6-hour run goes on from where it stopped, and the run that
+    /// catches up is the one that marks and records it.
+    ///
+    /// Revert-check: the `.stepLimitReached` arm of the purge step in
+    /// `DataCleanupService.storeHygieneSteps()` (answer `.done` there), and the `case .done:`
+    /// condition in `runStoreHygieneSteps(in:)` (stamping the cadence on `.moreToDo` too).
+    func testRunStoreHygieneSteps_purgeAtItsStepLimit_hasMoreToDo_andTheNextRunCatchesUp() async throws {
+        let context = testStack.newBackgroundContext()
+        try purgeEverything(in: context)
+        try saveMessages(["a", "b", "c", "d"], in: context)
+        clock.set(Date().addingTimeInterval(PersistentHistoryPurger.retention + 60))
+        let service = makeService(purgeHistoryInSteps: { cutoff, context in
+            await PersistentHistoryPurger.purgeInSteps(
+                olderThan: cutoff,
+                in: context,
+                maximumSteps: 1,
+                maximumTransactionsPerStep: 2
+            )
+        })
+        let cadenceKey = DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)
+
+        let first = await service.runStoreHygieneSteps(in: context)
+
+        XCTAssertEqual(first[.historyPurge], .moreToDo)
+        XCTAssertEqual(try transactionTimestamps(in: context).count, 2)
+        XCTAssertEqual(scheduleDefaults.double(forKey: cadenceKey), 0)
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .storeMaintenance))
+
+        // Still due: its one step takes the last two, and it has caught up.
+        let second = await service.runStoreHygieneSteps(in: context)
+
+        XCTAssertEqual(second[.historyPurge], .done)
+        XCTAssertEqual(try transactionTimestamps(in: context).count, 0)
+        XCTAssertGreaterThan(scheduleDefaults.double(forKey: cadenceKey), 0)
+        XCTAssertNotNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .storeMaintenance))
+    }
+
     /// The passes' own success is recorded by the 6-hour path too.
     ///
     /// Revert-check: `storeHygieneRecord.recordSuccess(.maintenancePasses, by: .storeMaintenance)`
@@ -145,7 +216,10 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeService(maintenanceEnabled: Bool = true) -> DataCleanupService {
+    private func makeService(
+        maintenanceEnabled: Bool = true,
+        purgeHistoryInSteps: (@Sendable (Date, NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome)? = nil
+    ) -> DataCleanupService {
         let coreDataStack = CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
         let me = Self.me
         let flags = InMemoryMigrationFlagStore()
@@ -163,7 +237,12 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
             // Not the shared provider: a flag turned off there would make every test here
             // pass without reaching a step.
             remoteConfig: StaticRemoteConfigProvider(flags: [.databaseMaintenanceEnabled: maintenanceEnabled]),
-            storeHygieneNow: { clock.now }
+            storeHygieneNow: { clock.now },
+            // A record of the test's own: `.shared` is one for every suite in the process.
+            storeHygieneRecord: StoreHygieneRecord(defaults: scheduleDefaults),
+            purgeHistoryInSteps: purgeHistoryInSteps ?? { cutoff, context in
+                await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context)
+            }
         )
     }
 
@@ -175,6 +254,14 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
             }
             Thread.sleep(forTimeInterval: 0.005)
         }
+    }
+
+    /// Whatever the stack's setup recorded, so a test counts its own transactions alone.
+    private func purgeEverything(in context: NSManagedObjectContext) throws {
+        try context.performAndWait {
+            _ = try context.execute(NSPersistentHistoryChangeRequest.deleteHistory(before: Date().addingTimeInterval(60)))
+        }
+        XCTAssertEqual(try transactionTimestamps(in: context).count, 0)
     }
 
     private func transactionTimestamps(in context: NSManagedObjectContext) throws -> [Date] {

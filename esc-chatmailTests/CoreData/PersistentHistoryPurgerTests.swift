@@ -120,6 +120,32 @@ final class PersistentHistoryPurgerTests: XCTestCase {
         XCTAssertEqual(try transactionCount(), before)
     }
 
+    /// Cancelled between two steps, the pass stops there: the first step's transactions are
+    /// gone and every later one, the newest included, is kept.
+    ///
+    /// Revert-check: the `guard !Task.isCancelled` inside the step loop of
+    /// `PersistentHistoryPurger.purgeInSteps`. Without it the pass goes on to the cutoff.
+    func testPurgeInSteps_cancelledAfterTheFirstStep_stopsThere_andKeepsTheNewestHistory() async throws {
+        try purgeEverything()
+        try saveMessages(count: 6, prefix: "between")
+        let written = try transactionTimestamps()
+        let context = self.context!
+
+        let outcome = await Task {
+            await PersistentHistoryPurger.purgeInSteps(
+                olderThan: Date().addingTimeInterval(60),
+                in: context,
+                maximumTransactionsPerStep: 2,
+                afterEachStep: { steps in
+                    if steps == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            )
+        }.value
+
+        XCTAssertEqual(outcome, .cancelled(steps: 1))
+        XCTAssertEqual(try transactionTimestamps(), Array(written.dropFirst(2)))
+    }
+
     /// Revert-check: the `hasAttachedStore` guard in `PersistentHistoryPurger.transactionTimestamps`.
     /// Without it the read finds nothing on a coordinator with no store, which reads as
     /// caught up.
@@ -212,6 +238,15 @@ final class PersistentHistoryPurgerTests: XCTestCase {
                 try context.save()
             }
             Thread.sleep(forTimeInterval: 0.005)
+        }
+    }
+
+    private func transactionTimestamps() throws -> [Date] {
+        try context.performAndWait {
+            let request = NSPersistentHistoryChangeRequest.fetchHistory(after: .distantPast)
+            request.resultType = .transactionsOnly
+            let result = try context.execute(request) as? NSPersistentHistoryResult
+            return ((result?.result as? [NSPersistentHistoryTransaction]) ?? []).map(\.timestamp).sorted()
         }
     }
 

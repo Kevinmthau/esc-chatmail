@@ -78,8 +78,33 @@ struct StoreHygieneRecord: Sendable {
         return object
     }
 
-    /// One line for the launch log: each job's age by each path, in hours, or "never".
-    func launchSummary(now: Date = Date()) -> String {
+    /// How long a job may go with no success by any path before the launch log warns of it:
+    /// three times the daily path's interval, which runs every job every day. The 6-hour path
+    /// runs the passes more often, but only after a foreground or processing-task sync, so a
+    /// device the user leaves for a day has not missed anything by it.
+    static let overdueAge: TimeInterval = 3 * 24 * 60 * 60
+
+    /// Set by the first launch summary: where a job that has never succeeded is measured from,
+    /// so a new install's first launches do not warn of jobs it has had no chance to run.
+    static let firstLaunchSummaryKey = "storeHygiene.firstLaunchSummaryAt"
+
+    struct LaunchSummary: Equatable, Sendable {
+        /// Each job's age by each path, in hours, or "never", and the overdue jobs.
+        let text: String
+        /// The jobs with no success by any path in more than `overdueAge`.
+        let overdueJobs: [Job]
+    }
+
+    /// The launch log's line, and the jobs it warns of. Its first call stamps
+    /// `firstLaunchSummaryKey`.
+    func launchSummary(now: Date = Date()) -> LaunchSummary {
+        let firstSummary: Date
+        if let stamp = defaults.object(forKey: Self.firstLaunchSummaryKey) as? Double, stamp > 0 {
+            firstSummary = Date(timeIntervalSince1970: stamp)
+        } else {
+            defaults.set(now.timeIntervalSince1970, forKey: Self.firstLaunchSummaryKey)
+            firstSummary = now
+        }
         let parts = Job.allCases.map { job in
             let byPath = Path.allCases.map { path in
                 let age = lastSuccess(of: job, by: path).map {
@@ -89,6 +114,14 @@ struct StoreHygieneRecord: Sendable {
             }
             return "\(job.rawValue): \(byPath.joined(separator: ", "))"
         }
-        return "Store hygiene last succeeded: " + parts.joined(separator: "; ")
+        let overdue = Job.allCases.filter { job in
+            let latest = Path.allCases.compactMap { lastSuccess(of: job, by: $0) }.max() ?? firstSummary
+            return now.timeIntervalSince(latest) > Self.overdueAge
+        }
+        var text = "Store hygiene last succeeded: " + parts.joined(separator: "; ")
+        if !overdue.isEmpty {
+            text += ". Overdue: " + overdue.map(\.rawValue).joined(separator: ", ")
+        }
+        return LaunchSummary(text: text, overdueJobs: overdue)
     }
 }

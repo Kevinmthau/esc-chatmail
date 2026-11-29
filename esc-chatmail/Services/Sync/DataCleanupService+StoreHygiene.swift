@@ -17,12 +17,6 @@ import Foundation
 /// generation checks between chunks. A step takes the cleanup-sensitive gate itself if it
 /// changes anything a send or a draft anchors to; the history purge changes no row.
 extension DataCleanupService {
-    /// What this path records into: the maintenance defaults, so tests that inject a suite
-    /// read their own record.
-    var storeHygieneRecord: StoreHygieneRecord {
-        StoreHygieneRecord(defaults: maintenanceScheduleDefaults)
-    }
-
     /// The key a step's cadence is stamped under, in `maintenanceScheduleDefaults`.
     static func storeHygieneCadenceKey(for job: StoreHygieneRecord.Job) -> String {
         "dataCleanupService.storeHygiene.lastRunAt.\(job.rawValue)"
@@ -33,9 +27,9 @@ extension DataCleanupService {
         [
             // Day-sized steps up to a day ago, at most `maximumStepsPerPass` of them a run:
             // a device that has never purged catches up over a few runs.
-            StoreHygieneStep(job: .historyPurge, interval: 24 * 60 * 60) { [storeHygieneNow] context in
+            StoreHygieneStep(job: .historyPurge, interval: 24 * 60 * 60) { [storeHygieneNow, purgeHistoryInSteps] context in
                 let cutoff = storeHygieneNow().addingTimeInterval(-PersistentHistoryPurger.retention)
-                switch await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context) {
+                switch await purgeHistoryInSteps(cutoff, context) {
                 case .caughtUp:
                     return .done
                 case .stepLimitReached:

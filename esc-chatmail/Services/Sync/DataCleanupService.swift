@@ -169,6 +169,14 @@ struct DataCleanupService: Sendable {
     /// The store-hygiene steps' clock: their cadences and the history purge's cutoff. Injected
     /// so a test can make the history it just wrote older than the retention.
     let storeHygieneNow: @Sendable () -> Date
+    /// Where the 6-hour path records each job's success: `.shared` in the app, the record the
+    /// daily path writes too (`DatabaseMaintenanceService` hands its own to the cleanup it
+    /// builds), so the two paths' successes are one record.
+    let storeHygieneRecord: StoreHygieneRecord
+    /// The history purge step's purge (`PersistentHistoryPurger.purgeInSteps` with its bounds).
+    /// Injected so a test can reach a step limit or a cancellation between steps through the
+    /// steps' runner.
+    let purgeHistoryInSteps: @Sendable (_ cutoff: Date, _ context: NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome
 
     // MARK: - Initialization
 
@@ -192,7 +200,11 @@ struct DataCleanupService: Sendable {
             NotificationCenter.default.post(name: .conversationCleanupFinished, object: nil)
         },
         remoteConfig: any RemoteConfigProvider = StaticRemoteConfigProvider.shared,
-        storeHygieneNow: @escaping @Sendable () -> Date = { Date() }
+        storeHygieneNow: @escaping @Sendable () -> Date = { Date() },
+        storeHygieneRecord: StoreHygieneRecord = .shared,
+        purgeHistoryInSteps: @escaping @Sendable (Date, NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome = { cutoff, context in
+            await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context)
+        }
     ) {
         self.coreDataStack = coreDataStack
         self.conversationManager = conversationManager
@@ -205,6 +217,8 @@ struct DataCleanupService: Sendable {
         self.announceCleanupFinished = announceCleanupFinished
         self.remoteConfig = remoteConfig
         self.storeHygieneNow = storeHygieneNow
+        self.storeHygieneRecord = storeHygieneRecord
+        self.purgeHistoryInSteps = purgeHistoryInSteps
     }
 
     // MARK: - Orchestration

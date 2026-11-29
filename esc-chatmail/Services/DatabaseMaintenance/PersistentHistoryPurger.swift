@@ -7,7 +7,7 @@ import CoreData
 /// has opened with it logs a fault) and nothing consumes history, so every save leaves rows
 /// that only this removes. It runs from both store-hygiene paths: the daily cleanup task
 /// (`DatabaseMaintenanceService.performCleanup`) and the 6-hour store maintenance's hygiene
-/// steps (`StoreHygieneSteps`), so a device whose background processing tasks never run still
+/// steps (`DataCleanupService.storeHygieneSteps()`), so a device whose background processing tasks never run still
 /// has its history purged (architecture review 2026-11, coredata-stack#5).
 ///
 /// In steps because one `deleteHistory(before:)` over all of it holds SQLite's write lock
@@ -65,12 +65,16 @@ enum PersistentHistoryPurger {
     /// Purges the history recorded before `cutoff`, in steps. Call it outside the context's
     /// queue: the read and each step are a `perform` of their own, so other work on the context
     /// and the store's other connections get their turns between steps.
+    ///
+    /// `afterEachStep` is told the count of steps done after each one, outside the context's
+    /// queue; it is for a test to cancel the pass between two steps, and does nothing otherwise.
     static func purgeInSteps(
         olderThan cutoff: Date,
         in context: NSManagedObjectContext,
         maximumSteps: Int = maximumStepsPerPass,
         maximumTransactionsPerStep: Int = maximumTransactionsPerStep,
-        stepSpan: TimeInterval = stepSpan
+        stepSpan: TimeInterval = stepSpan,
+        afterEachStep: @Sendable (Int) async -> Void = { _ in }
     ) async -> PassOutcome {
         guard !Task.isCancelled else { return .cancelled(steps: 0) }
         let read = await context.perform { transactionTimestamps(olderThan: cutoff, in: context) }
@@ -99,6 +103,7 @@ enum PersistentHistoryPurger {
             switch deleted {
             case .deleted, .timestamps:
                 steps += 1
+                await afterEachStep(steps)
             case .failed:
                 return .failed(steps: steps)
             case .storeNotAttached:
