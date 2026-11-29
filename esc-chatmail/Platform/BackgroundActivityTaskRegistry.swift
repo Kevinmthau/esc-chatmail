@@ -39,6 +39,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     private let defaults: UserDefaults
     private let now: @Sendable () -> Date
+    private let runner: DeferrableActivityRunner
     private var registrations: [String: Registration] = [:]
     /// The activity waiting for each identifier. Activities exist only in this
     /// process, so this map is what "pending" means here; the persisted due
@@ -48,10 +49,12 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     init(
         defaults: UserDefaults = .standard,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        runner: DeferrableActivityRunner = DeferrableActivityRunner()
     ) {
         self.defaults = defaults
         self.now = now
+        self.runner = runner
     }
 
     func register(
@@ -131,11 +134,16 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
             return
         }
 
-        if BackgroundActivitySchedulePolicy.shouldDefer(
-            systemRequestsDeferral: activity.scheduler.shouldDefer,
-            requiresExternalPower: registration.config.requiresExternalPower,
-            isOnExternalPower: Self.isOnExternalPower()
-        ) {
+        let scheduler = activity.scheduler
+        let requiresExternalPower = registration.config.requiresExternalPower
+        let shouldDefer = {
+            BackgroundActivitySchedulePolicy.shouldDefer(
+                systemRequestsDeferral: scheduler.shouldDefer,
+                requiresExternalPower: requiresExternalPower,
+                isOnExternalPower: Self.isOnExternalPower()
+            )
+        }
+        if shouldDefer() {
             // The system calls the block again later; the activity stays
             // pending, so a launch-time schedule still skips it.
             completion(.deferred)
@@ -144,8 +152,28 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
         scheduledActivities[identifier] = nil
         runningIdentifiers.insert(identifier)
-        let outcome = await registration.handler()
+        // Asked again while the handler runs, which is cancelled the first time
+        // the answer is yes (`DeferrableActivityRunner`); until 2026-11-29 it was
+        // asked once, before the start, and a run the system wanted back went on
+        // to its end (architecture review 2026-11, mac-platform#4). The runner
+        // takes what the system would be told: a run that left the store closed
+        // for the foreground (`.storeMigrationDeferred`) is a success, and the
+        // bootstrap's warning is where it is said (the Mac keeps no journal).
+        let handler = registration.handler
+        let outcome = await runner.run(handler: { await handler().reportsSuccess }, shouldDefer: shouldDefer)
         runningIdentifiers.remove(identifier)
+        guard case .finished(let success) = outcome else {
+            // Completed once, as `.deferred`, after the cancelled handler has
+            // returned: earlier, the block the system calls again would find no
+            // pending activity and finish it a second time, or run into the
+            // maintenance run still in flight, fail, and move the job a full
+            // interval out. The activity is pending again and the due date is
+            // kept, so the next call runs the job.
+            scheduledActivities[identifier] = activity
+            completion(.deferred)
+            Log.debug("Background activity \(identifier) deferred while it ran", category: .background)
+            return
+        }
         storeDueDate(
             BackgroundActivitySchedulePolicy.dueDate(
                 afterRunFinishedAt: now(),
@@ -154,7 +182,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
             for: identifier
         )
         completion(.finished)
-        Log.debug("Background activity \(identifier) finished (\(outcome))", category: .background)
+        Log.debug("Background activity \(identifier) finished (success: \(success))", category: .background)
 
         schedule(identifier)
     }
