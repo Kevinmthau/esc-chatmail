@@ -254,6 +254,233 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(statistics.invalidations, 1)
     }
 
+    // MARK: - Memory warning (architecture review 2026-11, caching-memory#3)
+
+    /// A memory warning while a producer runs: the producer's caller and a caller that joined it
+    /// both get its value, and nothing is stored, so the cache is still empty after the warning.
+    ///
+    /// Revert-check: `cancelAllInFlight()` in `handleMemoryWarning`, or an advance of the global
+    /// generation there with a caller holding a snapshot (dropping the `snapshotHolderCount == 0`
+    /// guard), fails the callers' assertions; storing regardless of `memoryPurgeGeneration` in
+    /// `produceOrJoin` fails the later request's (each run alone).
+    func testMemoryWarning_duringAProducer_givesItsValueToItsCallers_andStoresNothing() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let runs = Counter()
+        let owner = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await runs.increment()
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "text"
+            }
+        }
+        await gate.waitForStart()
+        let joined = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await runs.increment()
+                return "not run"
+            }
+        }
+        await waitUntil { await cache.getStatistics().duplicateWorkAvoided == 1 }
+
+        await cache.handleMemoryWarning()
+        await gate.release()
+
+        let ownerValue = await owner.value
+        let joinedValue = await joined.value
+        XCTAssertEqual(ownerValue, "text")
+        XCTAssertEqual(joinedValue, "text")
+        let later = await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+            await runs.increment()
+            return "later"
+        }
+        XCTAssertEqual(later, "later", "Nothing begun before the warning was stored")
+        let runCount = await runs.value()
+        XCTAssertEqual(runCount, 2)
+    }
+
+    /// The per-message and per-source generation maps are emptied by a warning while no caller
+    /// holds a snapshot, by advancing the global generation, the only safe way to empty them.
+    ///
+    /// Revert-check: dropping the advance from `handleMemoryWarning` fails this.
+    func testMemoryWarning_withNoProducerRunning_compactsTheGenerationMaps() async {
+        let cache = RenderedMessageCache()
+        await cache.invalidate(messageId: "message-1")
+        await cache.invalidate(messageId: "message-2", sourceSignature: "source-2")
+        let before = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(before.messages, 1)
+        XCTAssertEqual(before.sources, 1)
+
+        await cache.handleMemoryWarning()
+
+        let after = await cache.debugInvalidationMapCounts()
+        XCTAssertEqual(after.messages, 0)
+        XCTAssertEqual(after.sources, 0)
+    }
+
+    // MARK: - Producers follow their callers (architecture review 2026-11, chat-transcript-ui#5)
+
+    /// A producer whose only caller is cancelled (a row that left the screen) is cancelled, and
+    /// what it built then is neither returned nor stored; a new request runs a new producer.
+    ///
+    /// Revert-check: not cancelling the producer in `waiterLeft` (moving it to `retired` without
+    /// `task.cancel()`) fails the producer's ending: it then runs to the end of its work, and its
+    /// caller still answers nothing only because the work is no longer registered. HONEST SCOPE:
+    /// the gate opens by itself after two seconds, so the reverted run ends rather than hangs.
+    func testProducer_whoseOnlyCallerIsCancelled_isCancelledAndAnswersNothing() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let runs = Counter()
+        let ending = Ending()
+        let caller = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await runs.increment()
+                let value = await Self.valueUnlessCancelled(gate, value: "text")
+                await ending.record(value)
+                return value
+            }
+        }
+        await gate.waitForStart()
+        let watchdog = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await gate.release()
+        }
+
+        caller.cancel()
+        let answered = await caller.value
+        watchdog.cancel()
+
+        XCTAssertNil(answered)
+        let producerEnded = await ending.value
+        XCTAssertEqual(producerEnded, "degraded", "The producer saw its cancellation and stopped")
+        let fresh = await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+            await runs.increment()
+            return "fresh"
+        }
+        XCTAssertEqual(fresh, "fresh", "The cancelled producer stored nothing and was not joined")
+        let runCount = await runs.value()
+        XCTAssertEqual(runCount, 2)
+        let registered = await cache.debugRegisteredProducerCount()
+        XCTAssertEqual(registered, 0)
+    }
+
+    /// One of two callers cancelled leaves the producer running for the other.
+    ///
+    /// Revert-check: cancelling the producer whenever a caller leaves (dropping the
+    /// `waiterCount <= 0` guard in `waiterLeft`) fails this.
+    func testProducer_withOneOfTwoCallersCancelled_keepsRunningForTheOther() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let first = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await Self.valueUnlessCancelled(gate, value: "text")
+            }
+        }
+        await gate.waitForStart()
+        let second = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                "not run"
+            }
+        }
+        await waitUntil { await cache.getStatistics().duplicateWorkAvoided == 1 }
+
+        first.cancel()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await gate.release()
+
+        let secondValue = await second.value
+        _ = await first.value
+        XCTAssertEqual(secondValue, "text")
+    }
+
+    /// Close awaits a producer an invalidation took out of the registry: it still holds the
+    /// account's content. Until 2026-11-28 close awaited only the registered ones.
+    ///
+    /// Revert-check: leaving `retired` out of the tasks `closeAccountWorkAndClear` awaits fails
+    /// this. HONEST SCOPE: that close waits is read over a bounded window.
+    func testClose_awaitsAProducerAnInvalidationRemoved() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let request = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "text"
+            }
+        }
+        await gate.waitForStart()
+        await cache.invalidate(messageId: "message-1")
+
+        let closed = Flag()
+        let close = Task {
+            await cache.closeAccountWorkAndClear()
+            await closed.set()
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let closedEarly = await closed.value
+        XCTAssertFalse(closedEarly, "Close waits for the invalidated producer")
+
+        await gate.release()
+        await close.value
+        _ = await request.value
+        await cache.reopenAccountWork()
+    }
+
+    /// Close awaits a producer whose callers all left, which is cancelled and kept until it
+    /// unwinds (one that does not watch for cancellation unwinds only when its work ends).
+    ///
+    /// Revert-check: dropping the producer in `waiterLeft` instead of retiring it
+    /// (`retire(work)`) fails this. HONEST SCOPE: read over a bounded window.
+    func testClose_awaitsAProducerWhoseCallersLeft() async {
+        let cache = RenderedMessageCache()
+        let gate = AsyncGate()
+        let caller = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
+                await gate.markStarted()
+                await gate.waitForRelease()
+                return "text"
+            }
+        }
+        await gate.waitForStart()
+        caller.cancel()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let closed = Flag()
+        let close = Task {
+            await cache.closeAccountWorkAndClear()
+            await closed.set()
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let closedEarly = await closed.value
+        XCTAssertFalse(closedEarly, "Close waits for the producer its callers left")
+
+        await gate.release()
+        await close.value
+        _ = await caller.value
+        await cache.reopenAccountWork()
+    }
+
+    /// Waits for the gate's release or for its task's cancellation; answers "degraded" for the
+    /// latter, as a real producer cancelled mid-run answers a placeholder.
+    private static func valueUnlessCancelled(_ gate: AsyncGate, value: String) async -> String {
+        await gate.markStarted()
+        while !(await gate.isReleased) {
+            if Task.isCancelled { return "degraded" }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return Task.isCancelled ? "degraded" : value
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: () async -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTFail("Timed out waiting for the condition")
+    }
+
     /// `enforceLimits()` reads a running size total that `storeValue`
     /// maintains (subtract the replaced entry, add the new one) and `remove`
     /// maintains (subtract). Either sign wrong evicts here: counting the
@@ -427,6 +654,23 @@ private actor Counter {
     }
 }
 
+/// What a producer ended with, recorded by the producer.
+private actor Ending {
+    private(set) var value: String?
+
+    func record(_ value: String) {
+        self.value = value
+    }
+}
+
+private actor Flag {
+    private(set) var value = false
+
+    func set() {
+        value = true
+    }
+}
+
 private actor AsyncGate {
     private var started = false
     private var released = false
@@ -459,6 +703,10 @@ private actor AsyncGate {
         for waiter in waiters {
             waiter.resume()
         }
+    }
+
+    var isReleased: Bool {
+        released
     }
 
     func waitForRelease() async {
