@@ -66,7 +66,6 @@ final class MessageBubbleSourceRevisionHostedTests: XCTestCase {
             MessageBubble(
                 message: row,
                 messageBubbleLoader: loader,
-                htmlContentHandler: htmlContentHandler,
                 fullEmailOpener: FullEmailWebViewManager.shared,
                 originalEmailSourceWarmer: OriginalEmailSourceLoader.shared,
                 isEffectivelyOneToOneConversation: true,

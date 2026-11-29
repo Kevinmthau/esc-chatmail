@@ -23,7 +23,9 @@ struct MessageContentView: View {
     let forwardedDisplayContent: ForwardedMessageDisplayContent?
     let fullEmailOpener: any FullEmailOpening
     let originalEmailSourceWarmer: any OriginalEmailSourceWarming
-    let htmlSourceSignaturer: any HTMLSourceSignaturing
+    /// The bubble's count of changes to the message's HTML source on disk
+    /// (`MessageBubbleViewModel.sourceRevision`), which the card keys its loads on.
+    let sourceRevision: Int
     let onOpenFullMessage: (EmailReaderOpenSource) -> Void
     /// Non-nil for an outgoing row `FailedSendRecoveryPolicy` offers recovery for ("Not sent",
     /// "Delivery unknown"): tapping the bubble then calls `onSendRecoveryTap`, which presents that
@@ -57,7 +59,7 @@ struct MessageContentView: View {
                 onOpenFullMessage: openOriginalEmail(source:),
                 originalEmailSourceWarmer: originalEmailSourceWarmer,
                 fullEmailOpener: fullEmailOpener,
-                htmlSourceSignaturer: htmlSourceSignaturer
+                sourceRevision: sourceRevision
             )
 
             if !sharedDocumentLinks.isEmpty {
