@@ -336,12 +336,16 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             if let statusCode {
                 switch statusCode {
                 case 403:
+                    // The status where it is thrown: the error's message is not logged, and its
+                    // case alone does not say which 4xx it was (observability-errors#4).
+                    Log.warning("Gmail API returned HTTP 403", category: .api)
                     throw self.classify403(from: data)
 
                 case 404:
                     throw APIError.notFound(self.gmailErrorMessage(from: data) ?? "resource")
 
                 case 400...499:
+                    Log.warning("Gmail API returned HTTP \(statusCode)", category: .api)
                     let errorMessage = self.gmailErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
                     throw APIError.invalidData("Gmail API \(statusCode): \(errorMessage)")
 
