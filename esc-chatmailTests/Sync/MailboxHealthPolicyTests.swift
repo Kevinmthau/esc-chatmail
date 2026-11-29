@@ -51,7 +51,7 @@ final class MailboxHealthPolicyTests: XCTestCase {
     func testVerdict_yieldsToTheStorageBannerAndTheReconnectScreen() {
         let serverFailures = failing(.server, runs: 3, every: 300)
         XCTAssertEqual(
-            MailboxHealthPolicy.verdict(for: serverFailures, now: start.addingTimeInterval(900), isBlockedByInsufficientStorage: true),
+            MailboxHealthPolicy.verdict(for: serverFailures, isBlockedByInsufficientStorage: true),
             .healthy
         )
 
@@ -71,13 +71,53 @@ final class MailboxHealthPolicyTests: XCTestCase {
         XCTAssertEqual(MailboxHealthPolicy.failureClass(of: CoreDataError.stackDestroyed), .other)
     }
 
+    /// A held run neither ends a streak of run-level failures nor adds to it.
+    ///
+    /// Revert-check: `recordHeldRun` resetting the streak as `recordFinishedRun` does fails this.
+    func testVerdict_aHeldRunInTheStreak_neitherResetsNorCounts() {
+        var health = MailboxHealth()
+        health.recordFailedRun(.server, at: start)
+        health.recordHeldRun()
+        health.recordFailedRun(.server, at: start.addingTimeInterval(300))
+        health.recordFailedRun(.server, at: start.addingTimeInterval(600))
+
+        XCTAssertEqual(health.consecutiveFailedRuns, 3)
+        XCTAssertEqual(verdict(health, at: start.addingTimeInterval(600)), .syncFailing(.server))
+
+        health.recordFinishedRun(at: start.addingTimeInterval(660))
+        XCTAssertEqual(health.consecutiveFailedRuns, 0, "An advanced run resets it")
+        XCTAssertEqual(verdict(health, at: start.addingTimeInterval(660)), .healthy)
+    }
+
+    /// The span is from the first failure to the latest, so the same health reads the same
+    /// whenever it is asked.
+    ///
+    /// Revert-check: measuring the span to the device's now in place of the latest failure
+    /// fails this (a burst read long after is no longer a burst).
+    func testVerdict_theSpan_isBetweenTheFirstAndTheLatestFailure() {
+        let burst = failing(.server, runs: 3, every: 30)
+
+        XCTAssertEqual(burst.latestConsecutiveFailureAt, start.addingTimeInterval(60))
+        XCTAssertEqual(verdict(burst, at: start.addingTimeInterval(86_400)), .healthy)
+    }
+
+    /// A cancelled in-flight `URLSession` call throws `URLError(.cancelled)`, not
+    /// `CancellationError`.
+    func testIsCancellation_readsAURLSessionCancellationInAnyWrapper() {
+        XCTAssertTrue(MailboxHealthPolicy.isCancellation(URLError(.cancelled)))
+        XCTAssertTrue(MailboxHealthPolicy.isCancellation(APIError.networkError(URLError(.cancelled))))
+        XCTAssertTrue(MailboxHealthPolicy.isCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+        XCTAssertFalse(MailboxHealthPolicy.isCancellation(URLError(.timedOut)))
+        XCTAssertFalse(MailboxHealthPolicy.isCancellation(APIError.serverError(503)))
+    }
+
     func testAbandonedMessages_areCountedOnly() {
         var health = MailboxHealth()
-        health.recordAbandonedMessages(3)
-        health.recordAbandonedMessages(0)
-        health.recordAbandonedMessages(2)
+        health.recordAbandonments(3)
+        health.recordAbandonments(0)
+        health.recordAbandonments(2)
 
-        XCTAssertEqual(health.abandonedMessageCount, 5)
+        XCTAssertEqual(health.abandonmentCount, 5)
         XCTAssertEqual(verdict(health, at: start), .healthy, "Abandonment changes no verdict")
     }
 
@@ -91,7 +131,10 @@ final class MailboxHealthPolicyTests: XCTestCase {
         return health
     }
 
+    /// `now` is when the verdict is asked, which must not matter (`MailboxHealthPolicy` reads the
+    /// recorded span alone).
     private func verdict(_ health: MailboxHealth, at now: Date) -> MailboxHealthPolicy.Verdict {
-        MailboxHealthPolicy.verdict(for: health, now: now, isBlockedByInsufficientStorage: false)
+        _ = now
+        return MailboxHealthPolicy.verdict(for: health, isBlockedByInsufficientStorage: false)
     }
 }

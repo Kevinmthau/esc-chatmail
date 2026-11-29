@@ -25,35 +25,48 @@ struct MailboxHealth: Equatable, Sendable {
         case other
     }
 
-    /// Failed runs since the last run that finished, cancelled and full-disk runs not counted.
+    /// Failed runs since the last run that advanced. Cancelled, full-disk and held runs are not
+    /// counted, and a held run does not end the streak either (`recordHeldRun`).
     private(set) var consecutiveFailedRuns = 0
-    /// When the first of those failed, on the engine's clock.
+    /// When the first and the latest of those failed, on the engine's clock: the streak's span is
+    /// between them, so a verdict worked out later reads the same span.
     private(set) var firstConsecutiveFailureAt: Date?
+    private(set) var latestConsecutiveFailureAt: Date?
     /// What the last of them failed on.
     private(set) var lastFailureClass: FailureClass?
     /// When a run last finished, on the engine's clock.
     private(set) var lastFinishedRunAt: Date?
-    /// Messages the escape hatch gave up on in this account's runs and handed to the drain
-    /// (`.syncMessagesAbandoned`, posted after the save that abandoned them). A count only.
-    private(set) var abandonedMessageCount = 0
+    /// Abandonments to the drain in this account's runs (`.syncMessagesAbandoned`, posted after
+    /// the save that abandoned them): a count of abandonments, not of messages, because a message
+    /// a re-scan makes deferred again and the escape hatch abandons again is counted again.
+    private(set) var abandonmentCount = 0
 
+    /// A run that advanced: a clean run, or a truncated slice whose plan advanced.
     mutating func recordFinishedRun(at now: Date) {
         consecutiveFailedRuns = 0
         firstConsecutiveFailureAt = nil
+        latestConsecutiveFailureAt = nil
         lastFailureClass = nil
         lastFinishedRunAt = now
     }
+
+    /// A run that returned with its cursor held. It neither ends the streak nor adds to it: a held
+    /// slice still saves what it fetched, and a message that keeps failing goes to the escape
+    /// hatch and then the exhausted-messages banner, so held runs alone must not read as "sync is
+    /// failing", but they must not hide the run-level failures around them either.
+    mutating func recordHeldRun() {}
 
     mutating func recordFailedRun(_ failureClass: FailureClass, at now: Date) {
         if consecutiveFailedRuns == 0 {
             firstConsecutiveFailureAt = now
         }
+        latestConsecutiveFailureAt = now
         consecutiveFailedRuns += 1
         lastFailureClass = failureClass
     }
 
-    mutating func recordAbandonedMessages(_ count: Int) {
+    mutating func recordAbandonments(_ count: Int) {
         guard count > 0 else { return }
-        abandonedMessageCount += count
+        abandonmentCount += count
     }
 }

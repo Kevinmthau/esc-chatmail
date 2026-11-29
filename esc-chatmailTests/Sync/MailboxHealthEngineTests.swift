@@ -92,6 +92,71 @@ final class MailboxHealthEngineTests: XCTestCase {
         XCTAssertEqual(engine.mailboxHealthVerdict, .healthy)
     }
 
+    /// A run whose request was cancelled in flight fails with `URLError(.cancelled)`, not
+    /// `CancellationError`; it is no failure of the mailbox, as an expired background grant's
+    /// cancellation is not.
+    ///
+    /// Revert-check: dropping `!MailboxHealthPolicy.isCancellation(error)` from `runSyncTask`'s
+    /// failure arm records it as a network failure.
+    /// HONEST SCOPE: the arm's `syncRunTask.task.isCancelled` term is not reached here: a run
+    /// whose task was cancelled reaches the mock as `CancellationError`.
+    func testARunCancelledInFlight_isNoFailure() async {
+        let engine = makeEngine()
+        apiClient.getProfileError = APIError.networkError(URLError(.cancelled))
+
+        _ = await engine.performIncrementalSyncForBackground(budget: .processing)
+
+        XCTAssertEqual(engine.mailboxHealth.consecutiveFailedRuns, 0)
+        XCTAssertNil(engine.mailboxHealth.lastFailureClass)
+    }
+
+    /// Held runs between failures neither reset the streak nor count: failing, held, failing,
+    /// failing over ten minutes is failing; a run that advanced resets it.
+    func testHeldRuns_neitherResetNorCount_anAdvancedRunResets() {
+        let engine = makeEngine()
+        engine.recordRunFailed(APIError.serverError(500))
+        clock.advance(by: 300)
+        engine.recordRunFinished(wasHeld: true)
+        engine.recordRunFailed(APIError.serverError(500))
+        clock.advance(by: 300)
+        engine.recordRunFailed(APIError.serverError(500))
+
+        XCTAssertEqual(engine.mailboxHealthVerdict, .syncFailing(.server))
+
+        engine.recordRunFinished()
+        XCTAssertEqual(engine.mailboxHealthVerdict, .healthy)
+    }
+
+    /// A held run asks for a follow-up with no continuation staged; a truncated slice whose plan
+    /// advanced (a continuation staged) and a run that needs nothing more both advanced.
+    ///
+    /// Revert-check: `SyncEngine.wasHeld` reading `needsFollowUp` alone fails this.
+    func testWasHeld_isAFollowUpWithNoContinuation() {
+        func result(needsFollowUp: Bool, continuation: Bool) -> IncrementalSyncResult {
+            IncrementalSyncResult(
+                newMessagesCount: 0,
+                labelChangesProcessed: 0,
+                hadWarnings: false,
+                needsFollowUp: needsFollowUp,
+                hasDurableContinuation: continuation
+            )
+        }
+
+        XCTAssertTrue(SyncEngine.wasHeld(result(needsFollowUp: true, continuation: false)))
+        XCTAssertFalse(SyncEngine.wasHeld(result(needsFollowUp: true, continuation: true)))
+        XCTAssertFalse(SyncEngine.wasHeld(result(needsFollowUp: false, continuation: false)))
+    }
+
+    /// The success arm asks the run's result whether it was held before it records.
+    ///
+    /// HONEST SCOPE: from source; no test here drives a real held run through the engine, which
+    /// needs a scripted Gmail account. Revert-check: the arm calling `recordRunFinished()` with no
+    /// argument fails this.
+    func testSuccessArm_recordsAHeldRunAsHeld() throws {
+        let engine = try repositorySource("esc-chatmail/Services/Sync/SyncEngine.swift")
+        XCTAssertTrue(engine.contains("recordRunFinished(wasHeld: result.map(Self.wasHeld) ?? false)"))
+    }
+
     /// Abandoned messages are counted from `.syncMessagesAbandoned`, which the failure tracker
     /// posts after the save that abandoned them.
     ///
@@ -101,7 +166,7 @@ final class MailboxHealthEngineTests: XCTestCase {
 
         NotificationCenter.default.post(name: .syncMessagesAbandoned, object: nil, userInfo: ["count": 4])
 
-        XCTAssertGreaterThanOrEqual(engine.mailboxHealth.abandonedMessageCount, 4)
+        XCTAssertGreaterThanOrEqual(engine.mailboxHealth.abandonmentCount, 4)
     }
 
     // MARK: - Helpers

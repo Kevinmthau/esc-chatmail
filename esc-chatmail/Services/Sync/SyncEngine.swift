@@ -99,7 +99,9 @@ final class SyncEngine: ObservableObject, Sendable {
     @Published private(set) var mailboxHealthVerdict: MailboxHealthPolicy.Verdict = .healthy
 
     /// `.syncMessagesAbandoned`, posted after the save that abandoned the messages, inside the
-    /// run and so before its `endRun`.
+    /// run and so before its `endRun`. Observed from any sender: the post carries none, and every
+    /// engine's orchestrators use the shared `SyncFailureTracker`, so in the unit-test host every
+    /// engine counts every post. The app has one engine.
     private var abandonedMessagesObservation: (any NSObjectProtocol)?
 
     // MARK: - Dependencies
@@ -229,7 +231,7 @@ final class SyncEngine: ObservableObject, Sendable {
         ) { [weak self] notification in
             let count = notification.userInfo?["count"] as? Int ?? 0
             MainActor.assumeIsolated {
-                self?.mailboxHealth.recordAbandonedMessages(count)
+                self?.mailboxHealth.recordAbandonments(count)
             }
         }
     }
@@ -270,7 +272,7 @@ final class SyncEngine: ObservableObject, Sendable {
             return
         }
 
-        await runSyncTask(syncRunTask, syncType: "Initial")
+        await runSyncTask(syncRunTask, syncType: "Initial", resultRecorder: nil)
     }
 
     /// Starts a foreground-entry incremental run, if the boundary is free, and
@@ -298,7 +300,8 @@ final class SyncEngine: ObservableObject, Sendable {
                 guard let self else { return }
                 let outcome = await self.runSyncTask(
                     syncRunTask,
-                    syncType: "Incremental"
+                    syncType: "Incremental",
+                    resultRecorder: resultRecorder
                 )
                 guard outcome == .succeeded,
                       let result = await resultRecorder.recordedResult() else {
@@ -366,7 +369,7 @@ final class SyncEngine: ObservableObject, Sendable {
         ) {
         case .started(let syncRunTask):
             let outcome = await withTaskCancellationHandler {
-                await runSyncTask(syncRunTask, syncType: "Background incremental")
+                await runSyncTask(syncRunTask, syncType: "Background incremental", resultRecorder: resultRecorder)
             } onCancel: {
                 syncRunTask.task.cancel()
             }
@@ -410,14 +413,24 @@ final class SyncEngine: ObservableObject, Sendable {
     /// Executes a sync task with unified error handling
     /// Note: Task is already set atomically by the shared sync-run coordinator.
     @discardableResult
-    private func runSyncTask(_ syncRunTask: SyncRunTask, syncType: String) async -> SyncRunTaskOutcome {
+    ///
+    /// - Parameter resultRecorder: the incremental run's result, which says whether its cursor
+    ///   was held; nil for the initial sync, whose return is an advance.
+    private func runSyncTask(
+        _ syncRunTask: SyncRunTask,
+        syncType: String,
+        resultRecorder: IncrementalSyncResultRecorder?
+    ) async -> SyncRunTaskOutcome {
 
         do {
             try await syncRunTask.task.value
+            // The run's task has returned, so its result is recorded. The read suspends, which
+            // is safe here: an account transition's reset waits for this run's `endRun`.
+            let result = await resultRecorder?.recordedResult()
             // Before `endRun`, like the full-disk arm below: an account transition's
             // `beginQuiescence()` waits for this run to end, then resets the storage state, so
             // a write after `endRun` could land in the next account.
-            recordRunFinished()
+            recordRunFinished(wasHeld: result.map(Self.wasHeld) ?? false)
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .succeeded
         } catch is CancellationError {
@@ -438,8 +451,12 @@ final class SyncEngine: ObservableObject, Sendable {
             return .insufficientStorage
         } catch {
             // Before `endRun`, like the other arms: written after it, a failure of the previous
-            // account's last run could land in the next account's health.
-            recordRunFailed(error)
+            // account's last run could land in the next account's health. A run cancelled while
+            // its request was in flight fails with `URLError(.cancelled)`, not
+            // `CancellationError`, and is recorded no more than the cancellation arm records.
+            if !syncRunTask.task.isCancelled && !MailboxHealthPolicy.isCancellation(error) {
+                recordRunFailed(error)
+            }
             log.error("\(syncType) sync failed", error: error)
             uiState.update(isSyncing: false, status: "Sync failed: \(formatSyncError(error))")
             await syncRunCoordinator.endRun(syncRunTask.run)
@@ -451,12 +468,25 @@ final class SyncEngine: ObservableObject, Sendable {
     /// reported how much mail it stored (`recordSuccessfulRun(storedMessageCount:)`); the banner
     /// lifts only on the evidence that ends the backoff, so a run with no new mail on a disk still
     /// too full for message bodies leaves it up.
-    func recordRunFinished() {
+    ///
+    /// `wasHeld`: the run returned with its cursor held, which the health neither resets nor
+    /// counts (`MailboxHealth.recordHeldRun`).
+    func recordRunFinished(wasHeld: Bool = false) {
         if storageBackoff.liftsInsufficientStorageBanner(availableBytes: availableStorageBytes()) {
             setBlockedByInsufficientStorage(false)
         }
-        mailboxHealth.recordFinishedRun(at: clock.now())
+        if wasHeld {
+            mailboxHealth.recordHeldRun()
+        } else {
+            mailboxHealth.recordFinishedRun(at: clock.now())
+        }
         publishMailboxHealthVerdict()
+    }
+
+    /// A run whose cursor was held: it asks for a follow-up with no continuation staged
+    /// (`IncrementalSyncResult.needsFollowUp` without `hasDurableContinuation`).
+    static func wasHeld(_ result: IncrementalSyncResult) -> Bool {
+        result.needsFollowUp && !result.hasDurableContinuation
     }
 
     /// A started run failed on something other than cancellation or a full disk.
@@ -491,7 +521,6 @@ final class SyncEngine: ObservableObject, Sendable {
     private func publishMailboxHealthVerdict() {
         let verdict = MailboxHealthPolicy.verdict(
             for: mailboxHealth,
-            now: clock.now(),
             isBlockedByInsufficientStorage: isBlockedByInsufficientStorage
         )
         guard mailboxHealthVerdict != verdict else { return }
