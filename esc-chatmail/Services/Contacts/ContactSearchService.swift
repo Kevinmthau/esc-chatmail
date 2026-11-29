@@ -7,11 +7,18 @@ import Contacts
 /// All methods run synchronously within the actor's isolation.
 extension ContactsResolver {
 
+    /// What one search of the address book answered. A failed read is not a miss: only
+    /// `.notFound` may be cached as one.
+    enum ContactSearchResult {
+        case found(ContactMatch)
+        case notFound
+        case failed
+    }
+
     /// Searches for a contact by email address.
     /// Runs synchronously within actor isolation.
     /// - Parameter email: The normalized email to search for
-    /// - Returns: A ContactMatch if found
-    func searchContact(for email: String) -> ContactMatch? {
+    func searchContactResult(for email: String) -> ContactSearchResult {
         let keysToFetch: [CNKeyDescriptor] = [
             CNContactGivenNameKey as CNKeyDescriptor,
             CNContactFamilyNameKey as CNKeyDescriptor,
@@ -26,11 +33,10 @@ extension ContactsResolver {
 
         do {
             // Try predicate search first (fast path)
-            let predicate = CNContact.predicateForContacts(matchingEmailAddress: email)
-            let contacts = try contactStore.unifiedContacts(matching: predicate, keysToFetch: keysToFetch)
+            let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: keysToFetch)
 
             if let contact = findBestContact(from: contacts, for: email) {
-                return createMatch(from: contact, email: email)
+                return .found(createMatch(from: contact, email: email))
             }
 
             // For Gmail addresses, fall back to enumeration with normalized comparison
@@ -41,39 +47,39 @@ extension ContactsResolver {
             }
         } catch {
             Log.error("Error fetching contacts", category: .general, error: error)
+            return .failed
         }
 
-        return nil
+        return .notFound
     }
 
     /// Searches contacts by enumerating all and comparing normalized emails.
     /// Used as fallback for Gmail addresses when predicate search fails due to dot-insensitivity.
-    private func searchContactByEnumeration(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactMatch? {
+    private func searchContactByEnumeration(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
         let normalizedTarget = EmailNormalizer.normalize(email)
 
-        let request = CNContactFetchRequest(keysToFetch: keysToFetch)
         var matchedContact: CNContact?
 
         do {
-            try contactStore.enumerateContacts(with: request) { contact, stop in
+            try contactReader.enumerateContacts(keysToFetch: keysToFetch) { contact in
                 for emailAddress in contact.emailAddresses {
                     let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
                     if contactEmail == normalizedTarget {
                         matchedContact = contact
-                        stop.pointee = true
-                        return
+                        return true
                     }
                 }
+                return false
             }
         } catch {
             Log.error("Contact enumeration failed", category: .general, error: error)
-            return nil
+            return .failed
         }
 
         if let contact = matchedContact {
-            return createMatch(from: contact, email: email)
+            return .found(createMatch(from: contact, email: email))
         }
-        return nil
+        return .notFound
     }
 
     /// Finds the best matching contact from a list.
@@ -146,11 +152,10 @@ extension ContactsResolver {
         // For large batches, enumerate all contacts once (more efficient than N predicates)
         // For small batches, use individual predicates
         if normalizedEmails.count > 10 {
-            let request = CNContactFetchRequest(keysToFetch: keysToFetch)
             do {
-                try contactStore.enumerateContacts(with: request) { contact, _ in
+                try contactReader.enumerateContacts(keysToFetch: keysToFetch) { contact in
                     guard contact.imageDataAvailable,
-                          let imageData = contact.thumbnailImageData else { return }
+                          let imageData = contact.thumbnailImageData else { return false }
 
                     for emailAddress in contact.emailAddresses {
                         let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
@@ -158,6 +163,7 @@ extension ContactsResolver {
                             results[contactEmail] = imageData
                         }
                     }
+                    return false
                 }
             } catch {
                 Log.error("Batch contact enumeration failed", category: .general, error: error)
@@ -166,8 +172,7 @@ extension ContactsResolver {
             // For smaller batches, use individual predicates (avoids full scan)
             for email in normalizedEmails {
                 do {
-                    let predicate = CNContact.predicateForContacts(matchingEmailAddress: email)
-                    let contacts = try contactStore.unifiedContacts(matching: predicate, keysToFetch: keysToFetch)
+                    let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: keysToFetch)
                     if let contact = contacts.first,
                        contact.imageDataAvailable,
                        let imageData = contact.thumbnailImageData {

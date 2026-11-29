@@ -479,8 +479,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/PendingActions/ActionExecutor.swift|Log.diagnostic(.pendingActions, \"Executed unstar for message: \\(messageId)\", category: .sync)",
         "esc-chatmail/Services/PendingActions/PendingActionProcessor.swift|Log.diagnostic( .pendingActions, level: .info, \"Processed action: \\(type.rawValue) for message: \\(messageId ?? \"N/A\")\", category: .sync )",
         "esc-chatmail/Services/PendingActions/PendingActionProcessor.swift|Log.error(\"Failed to process action: \\(error)\", category: .sync)",
-        "esc-chatmail/Services/PendingActions/PendingActionQueries.swift|Log.error(\"Failed to cancel pending action for message \\(messageId)\", category: .sync, error: error)",
-        "esc-chatmail/Services/PendingActions/PendingActionsManager.swift|Log.error(\"Failed to save pending action \\(type.rawValue) for message \\(messageId) - action will not be queued\", category: .sync)",
         "esc-chatmail/Services/Preview/EmailPreviewPipeline.swift|Log.diagnostic( .htmlPreview, level: .info, \"EmailPreviewPipeline message \\(request.messageId): no HTML preview source\", category: .ui )",
         "esc-chatmail/Services/Preview/EmailPreviewPipeline.swift|Log.diagnostic( .htmlPreview, level: .info, \"EmailPreviewPipeline message \\(request.messageId): sourceKind=\\(previewSource.sourceKind.rawValue) \\(classification.diagnosticSummary)\", category: .ui )",
         "esc-chatmail/Services/Preview/EmailPreviewPipeline.swift|Log.diagnostic( .htmlPreview, level: .info, \"EmailPreviewPipeline message \\(request.messageId): using fallback preview source=\\(fallback.source)\", category: .ui )",
