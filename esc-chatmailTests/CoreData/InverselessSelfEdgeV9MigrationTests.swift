@@ -25,7 +25,17 @@ import XCTest
 ///
 /// Model 9's migration from 8, measured on the S2 scale store: an
 /// `ALTER TABLE ZMESSAGE ADD COLUMN` and a copy of `ZPERSON` alone, about
-/// 0.23 s; `ZMESSAGEPARTICIPANT` is not rebuilt.
+/// 0.23 s; `ZMESSAGEPARTICIPANT` is not rebuilt. So the store's Person rows
+/// are checked whole: their names and avatars, and the conversation
+/// participant that names one, as well as the message participants.
+///
+/// Revert-check: none in the app's code, since the mapping is Core Data's
+/// inferred one. Measured by changing model 9 instead: with
+/// `Person.displayName` and `Person.avatarURL` made transient, the migrated
+/// Person reads nil for both. HONEST SCOPE: nothing in a model change breaks
+/// what the participant assertions guard (that the copy of `ZPERSON` keeps
+/// every primary key the participant tables name); they are asserted because
+/// a table copy is where that would go wrong.
 @MainActor
 final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
     func testCurrentModel_dropsOnlyThePersonInverse_andDeclaresLastViewedAt() throws {
@@ -81,6 +91,22 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             neverViewed.predicate = NSPredicate(format: "lastViewedAt == nil")
             XCTAssertEqual(try context.count(for: neverViewed), 2)
 
+            // The copied Person table keeps its values, and the conversation
+            // participant still names Alice through her kept inverse.
+            let aliceRequest = NSFetchRequest<Person>(entityName: "Person")
+            aliceRequest.predicate = NSPredicate(format: "email == %@", "alice@example.com")
+            let alice = try XCTUnwrap(try context.fetch(aliceRequest).first)
+            XCTAssertEqual(alice.displayName, "Alice Smith")
+            XCTAssertEqual(alice.avatarURL, "https://example.com/alice.png")
+            let conversationParticipants = try context.fetch(
+                NSFetchRequest<ConversationParticipant>(entityName: "ConversationParticipant")
+            )
+            XCTAssertEqual(conversationParticipants.count, 1)
+            let conversationParticipant = try XCTUnwrap(conversationParticipants.first)
+            XCTAssertEqual(conversationParticipant.person?.objectID, alice.objectID)
+            XCTAssertEqual(conversationParticipant.conversation?.objectID, messages.first?.conversation?.objectID)
+            XCTAssertEqual(alice.conversationParticipations?.count, 1)
+
             // The user's Person is still named by both messages' rows, found
             // by a fetch now that the inverse is gone.
             let mine = NSFetchRequest<MessageParticipant>(entityName: "MessageParticipant")
@@ -108,7 +134,8 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
     // MARK: - Helpers
 
     /// Two messages of one conversation, from Alice to the user, each labeled
-    /// INBOX and UNREAD: one Person and one Label on two messages each.
+    /// INBOX and UNREAD: one Person and one Label on two messages each. Alice
+    /// has a name and an avatar and is the conversation's participant.
     private func writeV8Store(in context: NSManagedObjectContext) throws {
         let date = Date(timeIntervalSince1970: 1_790_000_000)
         let conversation = NSEntityDescription.insertNewObject(forEntityName: "Conversation", into: context)
@@ -130,6 +157,16 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             person.setValue(email, forKey: "email")
             persons[email] = person
         }
+        persons["alice@example.com"]?.setValue("Alice Smith", forKey: "displayName")
+        persons["alice@example.com"]?.setValue("https://example.com/alice.png", forKey: "avatarURL")
+        let conversationParticipant = NSEntityDescription.insertNewObject(
+            forEntityName: "ConversationParticipant",
+            into: context
+        )
+        conversationParticipant.setValue(UUID(), forKey: "id")
+        conversationParticipant.setValue(ParticipantRole.normal.rawValue, forKey: "role")
+        conversationParticipant.setValue(persons["alice@example.com"], forKey: "person")
+        conversationParticipant.setValue(conversation, forKey: "conversation")
 
         for id in ["v8-first", "v8-second"] {
             let message = NSEntityDescription.insertNewObject(forEntityName: "Message", into: context)

@@ -164,10 +164,13 @@ extension Message {
     /// `== nil` disjunct.
     @NSManaged public var richContentVerdict: Int16
     @NSManaged public var localModifiedAt: Date?
-    /// When the message was last shown to the user, at most once a day
-    /// (model 9). The attachments-disk line's eviction pass writes and reads
-    /// it; nothing in the UI reads it, and it stays out of every load
-    /// signature. Nil on every row from before model 9.
+    /// When the message was last shown to the user (model 9), for the
+    /// attachments-disk line's eviction pass. Nothing writes it yet, so it is
+    /// nil on every row: its writer (a message shown in an open chat or in
+    /// the reader, stamped at most once a day) is still to be built, and until
+    /// it has run an eviction pass that reads nil as never viewed would evict
+    /// mail the user has opened. Nothing in the UI reads it, and it stays out
+    /// of every load signature.
     @NSManaged public var lastViewedAt: Date?
     @NSManaged public var conversation: Conversation?
     @NSManaged public var labels: Set<Label>?

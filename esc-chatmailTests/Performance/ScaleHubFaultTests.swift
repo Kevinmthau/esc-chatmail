@@ -12,10 +12,11 @@ import CoreData
 /// read the whole of it into the writing context, and every sync run, every
 /// background task and every cleanup pass starts with a context that has not
 /// read it yet (review item `inverse-tomany-hub-fault-tax`). So these tests
-/// ask two things of the context after the write and its save: are the two
-/// relationships still faults, and how many objects did the context register.
-/// Neither is a timing, and neither can be seen on an in-memory store or on a
-/// store of a few hundred rows.
+/// ask three things of the context after the write and its save: is the
+/// INBOX label's `messages` still a fault, how many participant rows did the
+/// context register (model 9 left the user's Person no inverse to ask), and
+/// how many objects did it register in all. None is a timing, and none can be
+/// seen on an in-memory store or on a store of a few hundred rows.
 ///
 /// The context under test keeps what it registers (`makeContextUnderTest`).
 /// A context holds a row it has not changed weakly, so after the save a row
@@ -45,11 +46,12 @@ import CoreData
 final class ScaleHubFaultTests: XCTestCase {
     private static let selfEmail = ScaleStorePlan.selfEmail
 
-    /// Far above what one message needs and far below either hub (97,031
-    /// and 120,000 members), so the bound says "in proportion to the write"
-    /// without pinning a count that moves with every rollup change. Of the
-    /// 217,062 objects the new-message write registers today, 29 are not a
-    /// hub's members.
+    /// Far above what one message needs and far below the INBOX label's
+    /// 97,031 members (and the user's 120,000 participations, a hub until
+    /// model 9), so the bound says "in proportion to the write" without
+    /// pinning a count that moves with every rollup change. Of the 97,039
+    /// objects the new-message write registers today, 8 are not INBOX
+    /// members.
     private static let registeredObjectBound = 1_000
 
     /// Someone who writes to the user now and then, not one of the 25 people
@@ -262,7 +264,7 @@ final class ScaleHubFaultTests: XCTestCase {
         // model 8 current (the build rewrites `.xccurrentversion` alone back
         // to 9): the new message registers 120,025 participant rows.
         XCTAssertTrue(state.selfParticipationsAreUnread, "\(state.registeredParticipantCount) participant rows")
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: one new message registers 217,062 objects") {
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: one new message registers 97,039 objects") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
     }
@@ -451,11 +453,12 @@ final class ScaleHubFaultTests: XCTestCase {
         // participant rows (the deletion cascaded to the participants, whose
         // person's set was read to nullify them).
         XCTAssertTrue(state.selfParticipationsAreUnread, "\(state.registeredParticipantCount) participant rows")
-        // 2,885 of them are members of neither hub: 2,841 messages and the
-        // rows of the message's other people. Which read brings those
-        // messages in was not looked into; the count before this context
-        // kept its rows (217,031) could not see them.
-        XCTExpectFailure("inverse-tomany-hub-fault-tax: one deletion registers 219,916 objects") {
+        // 2,847 of them are not INBOX members (2,885 before model 9, of
+        // 219,916, when the rows of the message's other people were read
+        // too). Which read brings in the 2,841 messages among them in model
+        // 8 was not looked into, nor what the rest are now; the count before
+        // this context kept its rows (217,031) could not see them.
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: one deletion registers 99,878 objects") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
     }
