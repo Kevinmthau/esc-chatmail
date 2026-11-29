@@ -39,11 +39,11 @@ extension ContactsResolver {
                 return .found(createMatch(from: contact, email: email))
             }
 
-            // For Gmail addresses, fall back to enumeration with normalized comparison
-            // This handles cases where contact is stored with different dot placement
-            // (e.g., contact has firstname.lastname@gmail.com but we're searching for firstnamelastname@gmail.com)
+            // A Gmail address is normalized without its dots and +tags, which the
+            // predicate cannot match (a card has firstname.lastname@gmail.com, the search
+            // is for firstnamelastname@gmail.com), so it is looked up in the email index.
             if EmailNormalizer.isGmailAddress(email) {
-                return searchContactByEnumeration(for: email, keysToFetch: keysToFetch)
+                return searchContactByIndex(for: email, keysToFetch: keysToFetch)
             }
         } catch {
             Log.error("Error fetching contacts", category: .general, error: error)
@@ -53,33 +53,26 @@ extension ContactsResolver {
         return .notFound
     }
 
-    /// Searches contacts by enumerating all and comparing normalized emails.
-    /// Used as fallback for Gmail addresses when predicate search fails due to dot-insensitivity.
-    private func searchContactByEnumeration(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
+    /// Looks the address up in the email index (`ContactEmailIndex`), one walk of the
+    /// address book per Contacts generation, and reads the card by its identifier: the
+    /// first card in the store's order that lists the address, which the walk this
+    /// replaced took. Used for Gmail addresses, which the predicate cannot match once
+    /// their dots are stripped.
+    private func searchContactByIndex(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
         let normalizedTarget = EmailNormalizer.normalize(email)
-
-        var matchedContact: CNContact?
-
         do {
-            try contactReader.enumerateContacts(keysToFetch: keysToFetch) { contact in
-                for emailAddress in contact.emailAddresses {
-                    let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
-                    if contactEmail == normalizedTarget {
-                        matchedContact = contact
-                        return true
-                    }
-                }
-                return false
+            guard let identifier = try currentEmailIndex().identifiers(listing: normalizedTarget).first else {
+                return .notFound
             }
+            guard let contact = try contactReader.contacts(withIdentifiers: [identifier], keysToFetch: keysToFetch).first else {
+                // The card left after the index was walked: no answer, and no miss either.
+                return .failed
+            }
+            return .found(createMatch(from: contact, email: email))
         } catch {
-            Log.error("Contact enumeration failed", category: .general, error: error)
+            Log.error("Contact index read failed", category: .general, error: error)
             return .failed
         }
-
-        if let contact = matchedContact {
-            return .found(createMatch(from: contact, email: email))
-        }
-        return .notFound
     }
 
     /// Finds the best matching contact from a list.
@@ -149,24 +142,35 @@ extension ContactsResolver {
             CNContactThumbnailImageDataKey as CNKeyDescriptor
         ]
 
-        // For large batches, enumerate all contacts once (more efficient than N predicates)
-        // For small batches, use individual predicates
+        // For large batches, find the cards in the email index and read only their
+        // photos, by identifier: each address takes the last of its cards, in the
+        // store's order, that has a photo, as the walk of the whole address book with
+        // thumbnails that this replaced did. For small batches, use individual predicates.
         if normalizedEmails.count > 10 {
             do {
-                try contactReader.enumerateContacts(keysToFetch: keysToFetch) { contact in
-                    guard contact.imageDataAvailable,
-                          let imageData = contact.thumbnailImageData else { return false }
-
-                    for emailAddress in contact.emailAddresses {
-                        let contactEmail = EmailNormalizer.normalize(emailAddress.value as String)
-                        if normalizedEmails.contains(contactEmail) {
-                            results[contactEmail] = imageData
-                        }
+                let index = try currentEmailIndex()
+                var cardsByEmail: [String: [String]] = [:]
+                for email in normalizedEmails {
+                    let identifiers = index.identifiers(listing: email)
+                    if !identifiers.isEmpty {
+                        cardsByEmail[email] = identifiers
                     }
-                    return false
+                }
+                let identifiers = Array(Set(cardsByEmail.values.joined()))
+                guard !identifiers.isEmpty else { return results }
+                var photosByIdentifier: [String: Data] = [:]
+                for contact in try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: keysToFetch) {
+                    if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
+                        photosByIdentifier[contact.identifier] = imageData
+                    }
+                }
+                for (email, cards) in cardsByEmail {
+                    if let card = cards.last(where: { photosByIdentifier[$0] != nil }) {
+                        results[email] = photosByIdentifier[card]
+                    }
                 }
             } catch {
-                Log.error("Batch contact enumeration failed", category: .general, error: error)
+                Log.error("Batch contact photo read failed", category: .general, error: error)
             }
         } else {
             // For smaller batches, use individual predicates (avoids full scan)

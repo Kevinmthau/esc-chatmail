@@ -117,9 +117,12 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.predicateSearchCount, 1)
     }
 
-    /// A change in Contacts makes a cached miss no answer: the card added since is found.
+    /// A change in Contacts makes a cached miss no answer, and the email index walked
+    /// before it too: the card added since is found.
     // Revert-check: `generation.bump()` in the resolver's `CNContactStoreDidChange`
-    // observer (the miss stays current and the new card is never asked for).
+    // observer (the miss stays current and the new card is never asked for), and the
+    // `emailIndex.generation == generation` check in `currentEmailIndex` (the stale index
+    // answers that no card lists the address).
     func testLookup_storeChangeOnTheInjectedCenter_asksAgainAndFindsTheNewCard() async throws {
         let center = NotificationCenter()
         let store = CountingContactStore(contacts: [])
@@ -205,10 +208,12 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.enumerationCount, 2)
     }
 
-    /// A miss is cached only with full access: under limited access a card the user did
-    /// not share can list the address.
+    /// A miss is cached only with full access, and so is the email index: under limited
+    /// access a card the user did not share can list the address, and the user can share
+    /// it with nothing to say so.
     // Revert-check: `authorizationStatus == .authorized` in `searchAndRecordMiss`
-    // (under limited access the second lookup walks nothing).
+    // (under limited access the second lookup walks nothing), and the same term in
+    // `currentEmailIndex` (the second lookup is answered from the kept index).
     func testLookup_limitedAccess_cachesNoMiss() async throws {
         guard #available(iOS 18.0, macOS 15.0, *) else {
             throw XCTSkip("Limited Contacts access exists from iOS 18")
@@ -254,8 +259,9 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.predicateSearchCount, 1)
     }
 
-    /// The walk's fallback keeps the card it took before the seam: the first one, in the
+    /// The email index keeps the card the walk it replaced took: the first one, in the
     /// store's order, that lists the address in any dotted form.
+    // Revert-check: `.first` in `searchContactByIndex` (with `.last`, the second card).
     func testLookup_dottedGmailCards_resolveToTheFirstWalkedCard() async throws {
         let first = Self.card("First Card", "f.ir.st@gmail.com")
         let second = Self.card("Second Card", "fi.rst@gmail.com")
@@ -266,6 +272,57 @@ final class ContactsResolverTests: XCTestCase {
 
         XCTAssertEqual(match?.contactIdentifier, first.identifier)
         XCTAssertEqual(match?.displayName, "First Card")
+    }
+
+    // MARK: - The email index (contacts-person#2, scalability step 13)
+
+    /// Two Gmail addresses on no card: the predicate matches neither, and one walk of the
+    /// address book answers both. Until 2026-11-28 each miss walked it again.
+    // Revert-check: the `emailIndex.generation == generation` return in
+    // `currentEmailIndex` (each miss walks the address book: two walks).
+    func testLookup_twoGmailMisses_walkTheAddressBookOnce() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    /// The walk fetches identifiers and addresses alone: no thumbnail, name or formatter
+    /// keys, which the walks it replaced fetched for every card.
+    // Revert-check: `ContactEmailIndex.keysToFetch` (with `CNContactThumbnailImageDataKey`
+    // added, the walk fetches every card's thumbnail).
+    func testEmailIndex_walkFetchesOnlyIdentifiersAndAddresses() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey]])
+    }
+
+    /// A batch of more than ten photos reads the cards the email index names, by
+    /// identifier, and walks no thumbnails. Each address takes the last of its cards with a
+    /// photo, as the walk with thumbnails it replaced did.
+    // Revert-check: `.last(where:)` in `performBatchLookup` (with `.first(where:)`, the
+    // first card's photo).
+    func testAvatarBatch_largeBatch_readsPhotosByIdentifier_andTheLastCardWithAPhotoWins() async throws {
+        let shared = "shared@example.com"
+        let firstCard = Self.photoCard("First", shared, photo: Data([0x01]))
+        let secondCard = Self.photoCard("Second", shared, photo: Data([0x02]))
+        let others = (0..<10).map { Self.card("Other \($0)", "other\($0)@example.com") }
+        let store = CountingContactStore(contacts: [firstCard, secondCard] + others)
+        let (resolver, _) = try makeResolver(store: store)
+
+        let photos = await resolver.resolveAvatarDataBatch(
+            for: [shared] + (0..<10).map { "other\($0)@example.com" }
+        )
+
+        XCTAssertEqual(photos, [shared: Data([0x02])])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey]])
+        XCTAssertEqual(store.identifierReadCount, 1)
     }
 
     // MARK: - Fixture
@@ -288,6 +345,15 @@ final class ContactsResolverTests: XCTestCase {
         return (resolver, testStack)
     }
 
+    /// A card that has a photo: Contacts gives a card its thumbnail when it saves it, so a
+    /// card made in memory has none, and the fake's stands in for it.
+    private static func photoCard(_ givenName: String, _ email: String, photo: Data) -> CNContact {
+        let contact = PhotoCard(photo: photo)
+        contact.givenName = givenName
+        contact.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: email as NSString)]
+        return contact
+    }
+
     private static func card(_ givenName: String, _ email: String) -> CNContact {
         let contact = CNMutableContact()
         contact.givenName = givenName
@@ -306,6 +372,8 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
     private var contacts: [CNContact]
     private var _predicateSearchCount = 0
     private var _enumerationCount = 0
+    private var _enumeratedKeys: [[String]] = []
+    private var _identifierReadCount = 0
     private var _failsEnumeration = false
     private var _onEnumerate: (() -> Void)?
 
@@ -315,6 +383,9 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
 
     var predicateSearchCount: Int { lock.withLock { _predicateSearchCount } }
     var enumerationCount: Int { lock.withLock { _enumerationCount } }
+    /// The plain keys each walk asked for, in order.
+    var enumeratedKeys: [[String]] { lock.withLock { _enumeratedKeys } }
+    var identifierReadCount: Int { lock.withLock { _identifierReadCount } }
     var failsEnumeration: Bool {
         get { lock.withLock { _failsEnumeration } }
         set { lock.withLock { _failsEnumeration = newValue } }
@@ -342,6 +413,7 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
     func enumerateContacts(keysToFetch: [CNKeyDescriptor], _ body: (CNContact) -> Bool) throws {
         let (all, fails, hook) = lock.withLock { () -> ([CNContact], Bool, (() -> Void)?) in
             _enumerationCount += 1
+            _enumeratedKeys.append(keysToFetch.compactMap { $0 as? String })
             return (contacts, _failsEnumeration, _onEnumerate)
         }
         hook?()
@@ -352,6 +424,32 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
             return
         }
     }
+
+    func contacts(withIdentifiers identifiers: [String], keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
+        let all = lock.withLock { () -> [CNContact] in
+            _identifierReadCount += 1
+            return contacts
+        }
+        let wanted = Set(identifiers)
+        return all.filter { wanted.contains($0.identifier) }
+    }
+}
+
+/// A card with a photo, as Contacts gives one when it saves the card.
+private final class PhotoCard: CNMutableContact {
+    private let photo: Data
+
+    init(photo: Data) {
+        self.photo = photo
+        super.init()
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var imageDataAvailable: Bool { true }
+    override var thumbnailImageData: Data? { photo }
 }
 
 /// Synchronous authorization-state holder for the resolver's testing seams

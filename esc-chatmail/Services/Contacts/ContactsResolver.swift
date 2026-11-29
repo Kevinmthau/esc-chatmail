@@ -40,6 +40,10 @@ actor ContactsResolver: ContactsResolving {
     /// generation is no answer.
     private let missCache = NSCache<NSString, NSNumber>()
     private let contactsGeneration: ContactsReadGeneration
+    /// The address book's addresses, walked once per Contacts generation
+    /// (`ContactEmailIndex`); nil until a Gmail miss or a large photo batch needs it,
+    /// and after the caches were cleared.
+    private var emailIndex: ContactEmailIndex?
     private let notificationCenter: NotificationCenter
     private let storeChangeObserver: NSObjectProtocol
     private var authorizationStatus: CNAuthorizationStatus
@@ -279,6 +283,24 @@ actor ContactsResolver: ContactsResolving {
         }
     }
 
+    /// The email index for the current Contacts generation, walking the address book
+    /// when there is none (`ContactEmailIndex`). Throws when the walk failed. Only from an
+    /// admitted account operation (lookup, prewarm, a photo batch).
+    ///
+    /// Kept only with full access, as a miss is: under limited access the user can share
+    /// more cards, and nothing says when, so a kept index would hide them as a cached miss
+    /// would. There each answer walks, as before the index.
+    func currentEmailIndex() throws -> ContactEmailIndex {
+        // Read before the walk: a change reported during it leaves this index stale.
+        let generation = contactsGeneration.current
+        if let emailIndex, emailIndex.generation == generation {
+            return emailIndex
+        }
+        let index = try ContactEmailIndex(generation: generation, reading: contactReader)
+        emailIndex = authorizationStatus == .authorized ? index : nil
+        return index
+    }
+
     /// Whether a search under the current Contacts generation found no card for the
     /// address.
     private func isKnownMiss(_ normalizedEmail: String) -> Bool {
@@ -303,6 +325,7 @@ actor ContactsResolver: ContactsResolving {
     public func invalidateAllCache() {
         cache.removeAllObjects()
         missCache.removeAllObjects()
+        emailIndex = nil
         contactsGeneration.bump()
         ParticipantRollupDependencyTracker.shared.invalidateAll()
     }
