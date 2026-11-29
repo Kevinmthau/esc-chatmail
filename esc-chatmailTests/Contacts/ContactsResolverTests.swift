@@ -95,6 +95,45 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(status, .denied)
         XCTAssertEqual(authState.requestCount, 0)
     }
+
+    // MARK: - A lookup only reads (architecture review 2026-11, contacts-person#4)
+
+    /// After an edit of a contact, the edit's own invalidation tells the rows that show
+    /// the address. That post was the cold lookup's, after it wrote the card's name into
+    /// the Person row; a lookup writes nothing now.
+    // Revert-check: `invalidatePersonCacheAndPost(emails:)` in `invalidateCache(for:)`
+    // (no `.personDisplayInfoDidChange` names the address).
+    func testInvalidateCache_postsTheAddressToTheRowsThatShowIt() async {
+        let resolver = ContactsResolver(authorizationStatusProvider: { .authorized })
+        let posted = expectation(forNotification: .personDisplayInfoDidChange, object: nil) { notification in
+            PersonDisplayInfoChangeNotification.emails(from: notification).contains("edited.friend@example.com")
+        }
+
+        await resolver.invalidateCache(for: "Edited.Friend@example.com")
+
+        await fulfillment(of: [posted], timeout: 2.0)
+    }
+
+    /// A lookup writes no Person row and no avatar file: no file of the resolver reaches
+    /// Core Data. Until 2026-11-28 a cold match overwrote `Person.displayName` with the
+    /// card's name, against the header ranking the sync writers apply, and wrote the
+    /// card's photo to a file named in `Person.avatarURL`.
+    // Revert-check: putting back `ContactPersistenceService.swift` (its `import CoreData`
+    // and `updatePerson`) and its call in `lookup`.
+    func testResolverFiles_reachNoCoreData() throws {
+        let resolverFiles = try repositorySwiftFilePaths(under: "esc-chatmail/Services/Contacts")
+            .filter { path in
+                let text = (try? repositorySource(path)) ?? ""
+                return text.contains("actor ContactsResolver") || text.contains("extension ContactsResolver")
+            }
+        XCTAssertTrue(resolverFiles.contains("esc-chatmail/Services/Contacts/ContactsResolver.swift"))
+        for path in resolverFiles {
+            let text = try repositorySource(path)
+            XCTAssertFalse(text.contains("import CoreData"), path)
+            XCTAssertFalse(text.contains("updatePerson("), path)
+            XCTAssertFalse(text.contains("newBackgroundContext"), path)
+        }
+    }
 }
 
 /// Synchronous authorization-state holder for the resolver's testing seams

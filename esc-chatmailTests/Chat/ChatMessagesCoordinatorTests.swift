@@ -5914,6 +5914,10 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
     }
 
+    // Revert-check: `PersonDisplayInfoChangeNotification.postAllChanged()` in
+    // `handleContactStoreDidChange` (the screens outside the chat hear nothing: the
+    // broadcast was the cold lookup's write, which a lookup no longer makes;
+    // contacts-person#4).
     func testHandleContactStoreDidChange_refreshesCachesAndSenderGrouping() async throws {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "Alice@Example.com",
@@ -5955,12 +5959,16 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             sleep: { _ in }
         )
 
+        let broadcast = expectation(forNotification: .personDisplayInfoDidChange, object: nil) { notification in
+            PersonDisplayInfoChangeNotification.emails(from: notification).isEmpty
+        }
         coordinator.handleContactStoreDidChange(senderGroupingMessages: rows)
 
         await waitUntil {
             coordinator.contactRefreshToken == 1 &&
                 groupingRequests.count == 1
         }
+        await fulfillment(of: [broadcast], timeout: 2.0)
 
         XCTAssertEqual(invalidateContactsCacheCount, 1)
         XCTAssertEqual(clearPersonCacheCount, 1)

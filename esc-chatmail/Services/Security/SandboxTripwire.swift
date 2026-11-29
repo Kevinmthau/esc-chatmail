@@ -45,13 +45,17 @@ enum SandboxTripwire {
         /// left beside `Documents/Messages`, the attachment folders and the legacy
         /// attachment cache (`RetiredAccountDirectory`).
         case retiredAccountDirectorySweep = "RetiredAccountDirectory.sweepLeftovers"
+        /// The one launch's removal of the contact photos earlier builds wrote to
+        /// `Documents/Avatars` (`RetiredContactAvatarFiles`).
+        case retiredContactAvatarFiles = "RetiredContactAvatarFiles.removeIfNeeded"
 
         /// The category of the subsystem that owns the files.
         var logCategory: LogCategory {
             switch self {
             case .freshInstallAttachmentFiles, .accountRemovalAttachmentFiles, .orphanedAttachmentFileSweep:
                 return .attachment
-            case .accountRemovalMessageBodies, .orphanedMessageBodySweep, .accountRemovalMailDerivedCaches:
+            case .accountRemovalMessageBodies, .orphanedMessageBodySweep, .accountRemovalMailDerivedCaches,
+                 .retiredContactAvatarFiles:
                 return .general
             case .retiredAccountDirectorySweep:
                 return .auth

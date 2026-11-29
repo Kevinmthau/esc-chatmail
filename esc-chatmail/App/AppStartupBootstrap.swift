@@ -64,6 +64,10 @@ private func startProductionProcessServices() {
     guard !RuntimeEnvironment.isRunningUnitTests else { return }
     RetiredAccountDirectory.sweepLeftovers()
     CacheCoordinator.shared.start()
+    // Once per install, in the background, waited for by nothing.
+    Task.detached(priority: .background) {
+        await RetiredContactAvatarFiles.removeIfNeeded()
+    }
 }
 
 @MainActor

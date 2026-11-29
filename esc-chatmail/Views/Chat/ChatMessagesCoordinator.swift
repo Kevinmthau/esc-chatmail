@@ -2062,6 +2062,11 @@ final class ChatMessagesCoordinator: ObservableObject {
             self.contactRefreshToken &+= 1
             self.loadResolvedDisplayName()
             self.refreshSenderGroupingKeys(using: senderGroupingMessages)
+            // The rows outside this chat (the list, the sidebar) read the cards again too.
+            // That post was the cold lookup's, after it wrote the card's name into the
+            // Person row; a lookup writes nothing now (architecture review 2026-11,
+            // contacts-person#4).
+            PersonDisplayInfoChangeNotification.postAllChanged()
         }
     }
 

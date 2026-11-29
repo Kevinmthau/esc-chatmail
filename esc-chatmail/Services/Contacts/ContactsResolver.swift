@@ -1,6 +1,5 @@
 import Foundation
 import Contacts
-import CoreData
 
 // MARK: - ContactsResolver
 
@@ -10,15 +9,22 @@ import CoreData
 /// The implementation is split across multiple files:
 /// - `Contacts/ContactMatch.swift`: ContactMatch class, protocol, errors
 /// - `Contacts/ContactSearchService.swift`: CNContact search and matching
-/// - `Contacts/ContactPersistenceService.swift`: Person Core Data updates
+///
+/// A lookup only reads: it writes no `Person` row and no avatar file. Until 2026-11-28 a
+/// cold match overwrote `Person.displayName` with the card's name ("address book name
+/// always takes precedence") and wrote the card's photo to a file, while the sync writers
+/// put back any header name that ranks better, so a nickname card flipped the stored name
+/// at most once per launch and the next message flipped it back, each time with a save,
+/// a file write and a reload of the rows; and with access withdrawn the card's name and
+/// photo stayed (architecture review 2026-11, contacts-person#4). The display ranks the
+/// live contact name first wherever it shows one (`PersonDisplayNameResolver`), so the
+/// stored name is the header ranking's alone, and the photo is the live match's.
 actor ContactsResolver: ContactsResolving {
     static let shared = ContactsResolver()
 
     // MARK: - Dependencies (internal for extensions)
 
     let contactStore: CNContactStore
-    let coreDataStack: CoreDataStack
-    let saveAvatar: @Sendable (String, Data) async -> String?
 
     // MARK: - State
 
@@ -46,17 +52,11 @@ actor ContactsResolver: ContactsResolving {
             CNContactStore.authorizationStatus(for: .contacts)
         },
         accessRequester: (() async throws -> Bool)? = nil,
-        coreDataStack: CoreDataStack = .shared,
-        contactLookup: ((String) -> ContactMatch?)? = nil,
-        saveAvatar: @escaping @Sendable (String, Data) async -> String? = { email, data in
-            AvatarStorage.shared.saveAvatar(for: email, imageData: data)
-        }
+        contactLookup: ((String) -> ContactMatch?)? = nil
     ) {
         let store = CNContactStore()
         self.contactStore = store
-        self.coreDataStack = coreDataStack
         self.contactLookup = contactLookup
-        self.saveAvatar = saveAvatar
         self.cache.countLimit = 500
         self.authorizationStatusProvider = authorizationStatusProvider
         self.accessRequester = accessRequester ?? { try await store.requestAccess(for: .contacts) }
@@ -171,13 +171,6 @@ actor ContactsResolver: ContactsResolving {
         // Cache the result
         if let match = match {
             cache.setObject(match, forKey: normalizedEmail as NSString)
-
-            // Update Person in Core Data (uses extension method)
-            await updatePerson(
-                email: normalizedEmail,
-                match: match,
-                accountGeneration: generation
-            )
         }
 
         return isCurrentAccountGeneration(generation) ? match : nil
@@ -214,12 +207,16 @@ actor ContactsResolver: ContactsResolving {
 
     // MARK: - Cache Management
 
-    /// Invalidates cached contact data for a specific email.
-    /// Call this after adding or editing a contact.
-    public func invalidateCache(for email: String) {
+    /// Invalidates cached contact data for a specific email, and tells the rows that show
+    /// it (`PersonCache` cleared, then `.personDisplayInfoDidChange` for the address).
+    /// Call this after adding or editing a contact. The post was the lookup's, after it
+    /// wrote the card's name into the Person row; a lookup writes nothing now, so the
+    /// edit's own invalidation is what makes the rows read the card again.
+    public func invalidateCache(for email: String) async {
         let normalizedEmail = EmailNormalizer.normalize(email)
         cache.removeObject(forKey: normalizedEmail as NSString)
         ParticipantRollupDependencyTracker.shared.invalidate(email: normalizedEmail)
+        await PersonDisplayInfoChangeNotification.invalidatePersonCacheAndPost(emails: [normalizedEmail])
     }
 
     /// Invalidates all cached contact data.
@@ -231,10 +228,10 @@ actor ContactsResolver: ContactsResolving {
 
     // MARK: - Account Lifecycle
 
-    /// Drains direct lookup writers as well as clearing contact memory. A
-    /// `lookup` can await avatar storage and then save a Person independently
-    /// of PersonCache/ProfilePhotoResolver, so AuthSession must include this
-    /// actor in the participant boundary before resetting the store.
+    /// Drains the lookups in flight as well as clearing contact memory. A lookup writes
+    /// nothing, but its cache holds matches made for the account being closed, and a
+    /// lookup in flight would cache one after the clear, so AuthSession keeps this actor in
+    /// the participant boundary.
     func closeAccountWorkAndClear() async {
         let closingGeneration = accountGeneration
         if acceptsAccountWork {

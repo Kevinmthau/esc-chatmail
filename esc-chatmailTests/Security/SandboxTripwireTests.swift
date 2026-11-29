@@ -32,7 +32,9 @@ final class SandboxTripwireTests: XCTestCase {
         .orphanedAttachmentFileSweep:
             "guard SandboxTripwire.permitsDestructiveCleanup(.orphanedAttachmentFileSweep) else {",
         .retiredAccountDirectorySweep:
-            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredAccountDirectorySweep) else {"
+            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredAccountDirectorySweep) else {",
+        .retiredContactAvatarFiles:
+            "guard SandboxTripwire.permitsDestructiveCleanup(.retiredContactAvatarFiles) else {"
     ]
 
     // Revert-check: fails if SandboxTripwire.ensureDestructiveCleanupPermitted(_:environment:)
@@ -115,8 +117,9 @@ final class SandboxTripwireTests: XCTestCase {
     // AuthSession.clearMailDerivedCaches,
     // HTMLContentHandler.deleteAllHTMLFromClosedAccount,
     // HTMLContentHandler.cleanupOrphanedFiles,
-    // AttachmentDownloader.cleanupOrphanedFiles or
-    // RetiredAccountDirectory.sweepLeftovers, moved below the function's
+    // AttachmentDownloader.cleanupOrphanedFiles,
+    // RetiredAccountDirectory.sweepLeftovers or
+    // RetiredContactAvatarFiles.removeIfNeeded, moved below the function's
     // first statement, taken out of its `#if os(macOS)` branch, or switched to
     // the non-throwing form in a throwing cleanup.
     // HONEST SCOPE: this reads source text. It proves each guard is present,
