@@ -173,7 +173,12 @@ final class ComposeViewModel: ObservableObject {
     init(
         mode: Mode = .newMessage,
         dependencies: ComposeDependencies? = nil,
-        forwardedPreviewBuilder: @escaping ForwardedPreviewBuilder = ComposeViewModel.buildForwardedPreviewHTML
+        // A closure literal, not a bare reference to the static function: converted to a
+        // `@Sendable` type, the reference draws a warning (a non-Sendable function value) that
+        // CI's Swift 6.2 may promote under warnings-as-errors.
+        forwardedPreviewBuilder: @escaping ForwardedPreviewBuilder = { html, isDarkMode in
+            ComposeViewModel.buildForwardedPreviewHTML(html, isDarkMode: isDarkMode)
+        }
     ) {
         let resolvedDependencies = dependencies ?? Dependencies.shared.makeComposeDependencies()
         self.mode = mode
@@ -248,7 +253,7 @@ final class ComposeViewModel: ObservableObject {
     /// and the tracking and CSS regex passes), which ran here on the main actor as the
     /// sheet appeared and again at each change of appearance. Returns the build's task, for
     /// tests, or nil where nothing was started: a preview for that appearance is already
-    /// shown or being built, or there is no stored HTML.
+    /// shown or being built, there is no stored HTML, or the sheet has been discarded.
     ///
     /// While the first build runs the sheet shows `.preparing`. At a change of appearance
     /// the preview shown stays until the new one is ready, and it is drawn with its own

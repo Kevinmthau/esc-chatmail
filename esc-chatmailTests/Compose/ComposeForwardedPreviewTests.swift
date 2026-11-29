@@ -50,7 +50,7 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: `Task.detached` in `updateForwardedPreviewHTML` (a plain `Task` there
     // inherits the main actor, and the build is recorded on the main thread).
     func testUpdateForwardedPreviewHTML_buildsOffTheMainActor_andShowsPreparingUntilBuilt() async throws {
-        let gate = GatedForwardedPreviewBuilder()
+        let gate = GatedForwardedPreviewBuilder(holding: [false])
         let viewModel = makeViewModel(builder: gate.builder)
         XCTAssertEqual(viewModel.forwardedPreview, .preparing)
 
@@ -67,13 +67,13 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: the `forwardedPreviewRequestedDarkMode == isDarkMode` check in
     // `finishForwardedPreviewBuild` (the light build, finishing last, is published).
     func testUpdateForwardedPreviewHTML_lightThenDark_darkFinishingFirst_endsDark() async throws {
-        let gate = GatedForwardedPreviewBuilder()
+        // The light build is held, so the dark one, which is not, finishes first.
+        let gate = GatedForwardedPreviewBuilder(holding: [false])
         let viewModel = makeViewModel(builder: gate.builder)
 
         let light = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
         let dark = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: true))
 
-        gate.release(isDarkMode: true)
         await dark.value
         XCTAssertEqual(viewModel.forwardedPreview, .html(Self.built(true), isDarkMode: true))
 
@@ -85,10 +85,9 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: the `if case .html = forwardedPreview` branch that keeps the shown
     // preview (a change of appearance then shows the placeholder while it builds).
     func testUpdateForwardedPreviewHTML_atAChangeOfAppearance_keepsTheShownPreviewUntilTheNewOneIsBuilt() async throws {
-        let gate = GatedForwardedPreviewBuilder()
+        let gate = GatedForwardedPreviewBuilder(holding: [true])
         let viewModel = makeViewModel(builder: gate.builder)
         let light = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
-        gate.release(isDarkMode: false)
         await light.value
 
         let dark = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: true))
@@ -102,7 +101,7 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: the `forwardedPreviewBuildsInFlight` guard (asking again starts a second
     // build of the same appearance).
     func testUpdateForwardedPreviewHTML_askedAgainForAnAppearanceBeingBuilt_startsNoSecondBuild() async throws {
-        let gate = GatedForwardedPreviewBuilder()
+        let gate = GatedForwardedPreviewBuilder(holding: [false])
         let viewModel = makeViewModel(builder: gate.builder)
 
         let light = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
@@ -111,7 +110,7 @@ final class ComposeForwardedPreviewTests: XCTestCase {
         // Back to light while its first build still runs: that build answers it.
         XCTAssertNil(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
 
-        gate.release(isDarkMode: true)
+        // The dark build is not held; it finishes, for an appearance no longer asked for.
         await dark.value
         XCTAssertEqual(viewModel.forwardedPreview, .preparing)
 
@@ -124,7 +123,7 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: `!hasDiscarded` in `finishForwardedPreviewBuild` (a build that finishes
     // after the sheet was discarded is published).
     func testUpdateForwardedPreviewHTML_buildFinishingAfterDiscard_publishesNothing() async throws {
-        let gate = GatedForwardedPreviewBuilder()
+        let gate = GatedForwardedPreviewBuilder(holding: [false])
         let viewModel = makeViewModel(builder: gate.builder)
 
         let light = try XCTUnwrap(viewModel.updateForwardedPreviewHTML(isDarkMode: false))
@@ -139,7 +138,7 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     // Revert-check: the initial state taken from the mode in `ComposeViewModel.init` (a
     // forward with stored HTML then opens on the 160-point plain-text box).
     func testForwardedPreview_opensOnThePlaceholderOnlyWhereThereIsStoredHTML() {
-        let gate = GatedForwardedPreviewBuilder()
+        let gate = GatedForwardedPreviewBuilder(holding: [])
         XCTAssertEqual(makeViewModel(builder: gate.builder).forwardedPreview, .preparing)
 
         let withoutHTML = makeViewModel(builder: gate.builder, forwardedHTMLBody: nil)
@@ -179,8 +178,12 @@ final class ComposeForwardedPreviewTests: XCTestCase {
     }
 }
 
-/// A preview builder that waits for a test to release each appearance's build, and records
-/// each call. `@unchecked Sendable`: `lock` guards `calls`; the semaphores are thread-safe.
+/// A preview builder that records each call and, for the appearances it holds, waits for the test
+/// to release the build; the others return at once. A held build blocks the cooperative-pool
+/// thread it runs on, and each test holds one appearance at most, so one thread is enough: two
+/// held at once needed a pool two wide, and with one the first build's wait timed out.
+/// `@unchecked Sendable`: `lock` guards `calls`; the semaphores are thread-safe and `held` is
+/// immutable.
 private final class GatedForwardedPreviewBuilder: @unchecked Sendable {
     struct Call: Equatable {
         let isDarkMode: Bool
@@ -191,6 +194,12 @@ private final class GatedForwardedPreviewBuilder: @unchecked Sendable {
     private var calls: [Call] = []
     private let lightGate = DispatchSemaphore(value: 0)
     private let darkGate = DispatchSemaphore(value: 0)
+    private let held: Set<Bool>
+
+    init(holding held: Set<Bool>) {
+        precondition(held.count <= 1, "Hold one appearance at most: a held build blocks a pool thread")
+        self.held = held
+    }
 
     var recordedCalls: [Call] {
         lock.withLock { calls }
@@ -206,9 +215,11 @@ private final class GatedForwardedPreviewBuilder: @unchecked Sendable {
             lock.withLock {
                 calls.append(Call(isDarkMode: isDarkMode, ranOnMainThread: ranOnMainThread))
             }
-            // Bounded, so a build that ran on the main thread ends the test instead of
-            // hanging it.
-            _ = (isDarkMode ? darkGate : lightGate).wait(timeout: .now() + 5)
+            if held.contains(isDarkMode) {
+                // Bounded, so a build that ran on the main thread ends the test instead of
+                // hanging it.
+                _ = (isDarkMode ? darkGate : lightGate).wait(timeout: .now() + 5)
+            }
             return "\(isDarkMode ? "dark" : "light"):\(html)"
         }
     }
