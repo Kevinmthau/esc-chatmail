@@ -148,18 +148,14 @@ final class RedactedErrorChainTests: XCTestCase {
         XCTAssertEqual(lines.last, "2 more failures")
         XCTAssertFalse(lines.joined().contains("example.com"))
     }
-}
-
-/// An error whose bridged user info names itself as its underlying error.
-private final class SelfCausedError: Error, CustomNSError {
-    var errorUserInfo: [String: Any] { [NSUnderlyingErrorKey: self] }
 
     /// A token refresh AppAuth refused for its ID token's time (-15) is what a clock set off by
     /// hand looks like; it was logged as the wrapper's ordinal with AppAuth's code gone. A send's
     /// two wrappers keep what they wrap too.
     ///
     /// Revert-check: dropping the `TokenManagerError` case from `RedactedErrorChain.describeLink`
-    /// prints `esc_chatmail.TokenManagerError#6` and fails this test; dropping the
+    /// prints `esc_chatmail.TokenManagerError#1` and fails this test (Swift numbers the cases
+    /// with a payload first); dropping the
     /// `GmailMessageSendError` case fails it as well.
     func testRedact_tokenAndSendWrappers_printTheirCaseAndWhatTheyWrap() {
         let appAuth = NSError(domain: "org.openid.appauth.general", code: -15, userInfo: [
@@ -205,10 +201,10 @@ private final class SelfCausedError: Error, CustomNSError {
     /// `classifyAndLog403` call, fails this test.
     func testErrorLogWiring_isInPlace() throws {
         let save = try repositorySource("esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift")
-        XCTAssertTrue(save.contains("""
-                    Self.logSaveFailure(error)
-                    continuation.resume(throwing: CoreDataError.saveFailed(error))
-        """))
+        XCTAssertNotNil(save.range(
+            of: #"Self\.logSaveFailure\(error\)\s*\n\s*continuation\.resume\(throwing: CoreDataError\.saveFailed\(error\)\)"#,
+            options: .regularExpression
+        ))
         for path in [
             "esc-chatmail/Services/API/GmailAPIClient.swift",
             "esc-chatmail/Services/API/GmailAPIClient+Attachments.swift",
@@ -220,4 +216,9 @@ private final class SelfCausedError: Error, CustomNSError {
             XCTAssertFalse(source.contains("throw self.classify403(from: data)"), path)
         }
     }
+}
+
+/// An error whose bridged user info names itself as its underlying error.
+private final class SelfCausedError: Error, CustomNSError {
+    var errorUserInfo: [String: Any] { [NSUnderlyingErrorKey: self] }
 }

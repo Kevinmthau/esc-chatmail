@@ -14,9 +14,9 @@ import Foundation
 ///   body's prefix, never are;
 /// - any other error as its bridged `domain#code`, with ` sqlite=N` where Core Data put SQLite's
 ///   code in its user info, and its detailed errors collapsed to a count and their distinct
-///   `domain#code`. An app enum not listed above bridges as `esc_chatmail.Type#ordinal` (the
-///   case's position) with nothing under it, whatever error it wraps: listing one here is how its
-///   cause gets into the log.
+///   `domain#code`. An app enum not listed above bridges as `esc_chatmail.Type#n`, the number
+///   Swift gives its case (cases with a payload first, so not its position), with nothing under
+///   it, whatever error it wraps: listing one here is how its cause gets into the log.
 ///
 /// It reads nothing of an error but domains, codes, the SQLite number and the errors themselves:
 /// never a localized description, a user-info string or a value (a validation error's object is a
