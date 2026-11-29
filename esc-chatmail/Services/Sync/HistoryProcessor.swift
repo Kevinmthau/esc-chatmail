@@ -47,11 +47,16 @@ actor HistoryProcessor {
     /// Extracts message IDs that need to be fetched from history records
     /// - Parameter records: Array of history records
     /// - Returns: Set of unique message IDs (excluding spam), deduplicated across records
+    /// The new messages' IDs in history order, each once (the first time it is added). An order, not
+    /// a set: the fetch phase chunks these by 50, and a chunk decides, among other things, which
+    /// conversation epoch a participant set's new mail joins, so hash order made that choice
+    /// differ from process to process (architecture review 2026-11, sync-persist-path#5).
     nonisolated func extractNewMessageIds(
         from records: [HistoryRecord],
         includingExcludedMessageIDs: Set<String> = []
-    ) -> Set<String> {
-        var messageIds: Set<String> = []
+    ) -> [String] {
+        var messageIds: [String] = []
+        var seen: Set<String> = []
 
         for record in records {
             if let messagesAdded = record.messagesAdded {
@@ -69,7 +74,9 @@ actor HistoryProcessor {
                         continue
                     }
                     Log.debug("Will fetch: \(added.message.id)", category: .sync)
-                    messageIds.insert(added.message.id)
+                    if seen.insert(added.message.id).inserted {
+                        messageIds.append(added.message.id)
+                    }
                 }
             }
         }

@@ -45,6 +45,59 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
         XCTAssertEqual(mockAPI.listHistoryLastMaxResults, SyncConfig.maxHistoryResultsPerRequest)
     }
 
+    /// New IDs keep history order, each once, across pages: a `Set` handed them out in hash
+    /// order, and the fetch phase's 50-ID chunks then picked a conversation epoch by hash order
+    /// (architecture review 2026-11, sync-persist-path#5). Sixty IDs in an order no `Set` keeps,
+    /// with one repeated on the second page.
+    ///
+    /// Revert-check: collecting into a `Set` again (`formUnion`, `Array(set)`) fails this.
+    func testExecute_newMessageIds_keepHistoryOrderAcrossPages_eachOnce() async throws {
+        let firstPage = (0..<30).map { "id-\((30 - $0) * 7 % 61)" }
+        let secondPage = (0..<30).map { "id-\((60 - $0) * 11 % 97)" } + [firstPage[3]]
+        func record(_ ids: [String], id: String) -> HistoryRecord {
+            HistoryRecord(
+                id: id,
+                messages: nil,
+                messagesAdded: ids.map { messageID in
+                    HistoryMessageAdded(message: GmailMessage(
+                        id: messageID,
+                        threadId: "thread-\(messageID)",
+                        labelIds: ["INBOX"],
+                        snippet: nil,
+                        historyId: nil,
+                        internalDate: nil,
+                        payload: nil,
+                        sizeEstimate: nil
+                    ))
+                },
+                messagesDeleted: nil,
+                labelsAdded: nil,
+                labelsRemoved: nil
+            )
+        }
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [record(firstPage, id: "h1")], nextPageToken: "p1", historyId: "5000")),
+            (pageToken: "p1", response: HistoryResponse(history: [record(secondPage, id: "h2")], nextPageToken: nil, historyId: "5001")),
+        ])
+        let phase = HistoryCollectionPhase(
+            messageFetcher: MessageFetcher(apiClient: mockAPI),
+            historyProcessor: HistoryProcessor()
+        )
+
+        let result = try await phase.execute(
+            input: HistoryCollectionRequest(startHistoryId: "1000", pageToken: nil),
+            context: makePhaseContext()
+        )
+
+        var expected: [String] = []
+        for id in firstPage + secondPage where !expected.contains(id) {
+            expected.append(id)
+        }
+        XCTAssertEqual(result.newMessageIds, expected)
+        XCTAssertEqual(result.newMessageIds.count, Set(firstPage + secondPage).count)
+    }
+
     func testExecute_propagatesHistoryIdExpiredForRecoveryHandling() async {
         let mockAPI = MockGmailAPIClient()
         mockAPI.listHistoryError = APIError.historyIdExpired
