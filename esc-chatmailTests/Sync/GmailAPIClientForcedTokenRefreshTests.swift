@@ -25,8 +25,8 @@ private final class CountingTokenManager: TokenManagerProtocol, @unchecked Senda
         return try await base.refreshToken(rejecting: rejectedAccessToken)
     }
 
-    func saveTokens(access: String, refresh: String?, expirationDate: Date) throws {
-        try base.saveTokens(access: access, refresh: refresh, expirationDate: expirationDate)
+    func adoptTokens(access: String, expirationDate: Date) {
+        base.adoptTokens(access: access, expirationDate: expirationDate)
     }
 
     func clearTokens() throws { try base.clearTokens() }
@@ -137,9 +137,8 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
 
         // The token Gmail will reject, held as fresh by the device's clock
         // (a clock set back), and what GoogleSignIn's plain refresh hands back.
-        try tokenManager.saveTokens(
+        tokenManager.adoptTokens(
             access: Self.rejectedToken,
-            refresh: "refresh-token",
             expirationDate: Date().addingTimeInterval(3_600)
         )
         refresher.accessToken = Self.rejectedToken
@@ -205,13 +204,9 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         )
         XCTAssertEqual(refresher.callCount, 1, "GoogleSignIn's own refresh is asked first")
         XCTAssertEqual(refresher.forcedCallCount, 1, "Exactly one forced refresh")
-        let stored = try keychain.loadCodable(
-            TokenInfo.self,
-            for: KeychainService.Key.googleAccessToken.rawValue
-        )
-        XCTAssertEqual(stored.accessToken, Self.forcedToken, "The forced token is saved")
         let current = try await tokenManager.getCurrentToken()
         XCTAssertEqual(current, Self.forcedToken)
+        XCTAssertEqual(refresher.callCount, 1, "The forced token was adopted: asking again refreshes nothing")
     }
 
     // Revert-check: fails if `performTokenRefresh` forces a refresh whenever
@@ -272,9 +267,8 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
             )]
         )
         let manager = TokenManager(keychainService: keychain, authSession: authSession, tokenRefresher: stepped)
-        try manager.saveTokens(
+        manager.adoptTokens(
             access: Self.rejectedToken,
-            refresh: "refresh-token",
             expirationDate: Date().addingTimeInterval(3_600)
         )
         StubURLProtocol.script = [.status(401), .data(200, Self.messageBody)]
@@ -290,8 +284,8 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         XCTAssertEqual(stepped.sendCount, 2, "The transport failure is retried, once")
     }
 
-    // Revert-check: fails if `GoogleForcedTokenRefresh.refreshError(for:)`
-    // maps AppAuth's -15 to `refreshFailed`: `TokenManager` would retry it,
+    // Revert-check: fails if `GoogleTokenRefreshFailure.error(for:)` maps
+    // AppAuth's -15 to `refreshFailed`: `TokenManager` would retry it,
     // and the 401 would cost three token requests instead of one.
     // HONEST SCOPE: the forced refresh helps only while the device's clock is
     // less than about ten minutes off; past that this is the outcome, the
@@ -309,9 +303,8 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
             sendOutcomes: [skewRefusal, skewRefusal, skewRefusal]
         )
         let manager = TokenManager(keychainService: keychain, authSession: authSession, tokenRefresher: stepped)
-        try manager.saveTokens(
+        manager.adoptTokens(
             access: Self.rejectedToken,
-            refresh: "refresh-token",
             expirationDate: Date().addingTimeInterval(3_600)
         )
         StubURLProtocol.script = [.status(401), .data(200, Self.messageBody)]
@@ -332,11 +325,69 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
         XCTAssertFalse(authSession.requiresReauthentication, "Nobody is asked to sign in again")
         XCTAssertTrue(authSession.canAccessMailbox)
-        let stored = try keychain.loadCodable(
-            TokenInfo.self,
-            for: KeychainService.Key.googleAccessToken.rawValue
+        let kept = try await manager.getCurrentToken()
+        XCTAssertEqual(kept, Self.rejectedToken, "The credentials are kept")
+        XCTAssertEqual(stepped.sendCount, 1, "The kept token is served from the cache, with no further request")
+    }
+
+    // Revert-check: fails if `GoogleTokenRefresher.refreshTokens()` wraps
+    // GoogleSignIn's error as `refreshFailed` again instead of asking
+    // `GoogleTokenRefreshFailure.error(for:)`, or if
+    // `TokenManager.isRetryableError` counts `.refreshedIDTokenRefused` as
+    // retryable (three token requests either way, the preflight's cost before
+    // this change), or if `GmailAPIClient.apiError(forTokenAcquisitionFailure:)`
+    // maps it to `credentialsRevoked` (the user asked to sign in again over a
+    // clock).
+    // HONEST SCOPE: the real `GoogleTokenRefresher` asks a `StubGoogleUser`,
+    // whose `refreshTokensIfNeeded` answers with AppAuth's -15 in place of
+    // GoogleSignIn's own, which makes the token request. That GoogleSignIn
+    // hands the -15 on unchanged was read from its source, not run.
+    func testGetMessage_plainRefreshRefusedForTheDeviceClock_costsOneTokenRequestAndSendsNothing() async throws {
+        authSession.isAuthenticated = true
+        let user = StubGoogleUser(
+            email: "user@example.com",
+            refreshError: NSError(
+                domain: "org.openid.appauth.general",
+                code: -15,
+                userInfo: [NSLocalizedDescriptionKey: "Issued at time is more than 600 seconds before or after the current time"]
+            )
         )
-        XCTAssertEqual(stored.accessToken, Self.rejectedToken, "The credentials are kept")
+        authSession.currentUser = user
+        let manager = TokenManager(
+            keychainService: keychain,
+            authSession: authSession,
+            tokenRefresher: GoogleTokenRefresher(authSession: authSession)
+        )
+        // A clock set ahead past the token's expiry: `TokenManager` reads the
+        // token as expired, and so does GoogleSignIn, which asks Google.
+        manager.adoptTokens(
+            access: Self.rejectedToken,
+            expirationDate: Date().addingTimeInterval(-60)
+        )
+        let generation = manager.cacheEpoch()
+        StubURLProtocol.script = [.data(200, Self.messageBody)]
+        let client = makeClient(tokenManager: manager)
+
+        do {
+            _ = try await client.getMessage(id: "m1")
+            XCTFail("Expected authenticationError")
+        } catch let error as APIError {
+            guard case .authenticationError = error else {
+                return XCTFail("Expected authenticationError, never credentialsRevoked; got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(user.refreshCallCount, 1, "One token request: the refusal is not retried")
+        XCTAssertEqual(StubURLProtocol.requestCount, 0, "No request is sent without a token")
+        XCTAssertFalse(authSession.requiresReauthentication, "Nobody is asked to sign in again")
+        XCTAssertTrue(authSession.canAccessMailbox)
+        XCTAssertEqual(
+            manager.cacheEpoch(),
+            generation,
+            "The credentials are kept: nothing cleared the tokens or retired the sign-in"
+        )
     }
 
     // MARK: - Concurrent 401s on one token
@@ -384,11 +435,11 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
 
     // MARK: - Sign-out during the forced refresh
 
-    // Revert-check: fails if `performTokenRefresh` saves its tokens ungated
+    // Revert-check: fails if `performTokenRefresh` adopts its token ungated
     // (`ifCacheEpochMatches: nil` in place of `epochAtStart`): the forced
-    // token would be saved for the signed-out account and the request sent
+    // token would be adopted for the signed-out account and the request sent
     // again with it.
-    func testGetMessage_signOutDuringTheForcedRefresh_savesNothingAndSendsNothingMore() async throws {
+    func testGetMessage_signOutDuringTheForcedRefresh_adoptsNothingAndSendsNothingMore() async throws {
         let manager = tokenManager!
         refresher.onForcedRefresh = {
             try? manager.clearTokens()
@@ -410,8 +461,8 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
         XCTAssertEqual(refresher.forcedCallCount, 1)
         XCTAssertFalse(
-            keychain.exists(for: KeychainService.Key.googleAccessToken.rawValue),
-            "The forced token of a retired generation is never saved"
+            tokenManager.isAuthenticated(),
+            "The forced token of a retired generation is never adopted"
         )
         let deadline = Date().addingTimeInterval(5)
         while authSession.accessToken != nil, Date() < deadline {
