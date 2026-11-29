@@ -2390,9 +2390,10 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertFalse(messageReads.contains(true), "and not on the main thread")
     }
 
-    /// A conversation the passed context holds unsaved changes to is read there: an
-    /// optimistic send's conversation has a permanent ID before any save, and the store
-    /// would give its saved participants without the new one.
+    /// A conversation the passed context holds unsaved changes to is read there, where the
+    /// store would give its saved participants without the new one. The routing is
+    /// defensive: no caller is known to reach it, since an optimistic send obtains permanent
+    /// IDs and saves the view context in one synchronous main-actor stretch.
     // Revert-check: the `hasUnsavedChanges` routing in `snapshotReadContext` (read on the
     // private context, Bob is missing).
     func testSnapshot_conversationWithUnsavedChanges_isReadOnThePassedContext() async throws {
@@ -2497,6 +2498,257 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertFalse(messageReads.contains(true))
     }
 
+    /// A read that began before a change is not handed to a load that asked after it. The
+    /// first load's read has fetched the old From name and is held; a newer message with
+    /// another From name is saved and its sender invalidated, as the persister and
+    /// `CacheCoordinator` do; a second, identical load then reads for itself, answering with
+    /// the new name while the first read is still held, and the cache keeps no old name.
+    // Revert-check: the `inFlight.mark == mark` term in `fetchConversationParticipantSnapshot`
+    // (the second load joins the held read and, once it is let go, answers "Zed Corp", which
+    // it then stores under its own mark, after the invalidation).
+    func testSnapshot_loadAskingAfterAnInvalidation_doesNotJoinAReadFromBeforeIt() async throws {
+        let sender = "news@quantum.example"
+        let conversation = ConversationBuilder()
+            .withDisplayName("Zed Corp")
+            .withParticipantHash(calculateParticipantHash(from: [sender]))
+            .build(in: context)
+        let person = PersonBuilder().withEmail(sender).withDisplayName("Zed Corp").build(in: context)
+        addConversationParticipant(person: person, to: conversation)
+        _ = MessageBuilder()
+            .withId("snapshot-join-older")
+            .withSender(email: sender, name: "Zed Corp")
+            .withDate(Date(timeIntervalSince1970: 100))
+            .inConversation(conversation)
+            .build(in: context)
+        try context.save()
+
+        let gate = SnapshotReadGate()
+        let factory = SnapshotContextFactory(gateOnFirstContext: gate)
+        let tracker = ParticipantRollupDependencyTracker()
+        let loader = makeLoader(factory: factory, tracker: tracker)
+        let objectID = conversation.objectID
+        let participantHash = conversation.participantHash
+        let context = try XCTUnwrap(self.context)
+
+        let first = Task { @MainActor in
+            await loader.loadParticipants(
+                from: objectID, in: context, currentUserEmail: "me@example.com",
+                participantHash: participantHash, fallbackDisplayName: "Zed Corp", includePhotos: false
+            )
+        }
+        let firstReadFetched = await waitUntilOrDeadline { gate.hasHeldARead }
+        XCTAssertTrue(firstReadFetched, "Precondition: the first read fetched and is held")
+
+        _ = MessageBuilder()
+            .withId("snapshot-join-newer")
+            .withSender(email: sender, name: "Quantum Weekly")
+            .withDate(Date(timeIntervalSince1970: 200))
+            .inConversation(conversation)
+            .build(in: context)
+        try context.save()
+        tracker.invalidate(email: sender)
+
+        let secondFinished = Counter()
+        let second = Task { @MainActor () -> ParticipantLoader.ParticipantInfo in
+            let info = await loader.loadParticipants(
+                from: objectID, in: context, currentUserEmail: "me@example.com",
+                participantHash: participantHash, fallbackDisplayName: "Zed Corp", includePhotos: false
+            )
+            secondFinished.increment()
+            return info
+        }
+        let finishedWhileHeld = await waitUntilOrDeadline { secondFinished.count == 1 }
+        gate.open()
+        let secondInfo = await second.value
+        _ = await first.value
+
+        XCTAssertTrue(finishedWhileHeld, "The second load waited for the read from before the change")
+        XCTAssertEqual(secondInfo.formattedDisplayName, "Quantum Weekly")
+        // The first load, ending last with the old From name, evicts the second's entry on
+        // the token's mismatch and has its own store refused, so the cache holds nothing.
+        XCTAssertNotEqual(
+            loader.cachedParticipantInfo(
+                conversationObjectID: objectID,
+                participantHash: participantHash,
+                currentUserEmail: "me@example.com",
+                fallbackDisplayName: "Zed Corp",
+                includePhotos: false
+            )?.formattedDisplayName,
+            "Zed Corp",
+            "The cache keeps no name from before the change"
+        )
+    }
+
+    /// A load that knows another set of the user's aliases does not take a read made with the
+    /// old set, which leaves out other addresses: the first load's read is held, and the second,
+    /// whose alias read now answers one more address, reads for itself meanwhile.
+    // Revert-check: `currentUserAliases` in `SnapshotKey` (the second load joins the held read
+    // and waits for it).
+    func testSnapshot_loadWithOtherAliases_doesNotJoinAReadMadeWithTheOldOnes() async throws {
+        let conversation = try makeRebrandedSenderConversation()
+        let gate = SnapshotReadGate()
+        let factory = SnapshotContextFactory(gateOnFirstContext: gate)
+        let aliasReads = Counter()
+        let loader = ParticipantLoader(
+            contactsResolver: MockContactsResolving(contactMap: [:]),
+            currentUserAliasesProvider: { _, _ in
+                aliasReads.increment()
+                return aliasReads.count == 1
+                    ? ["me@example.com"]
+                    : ["me@example.com", "me.alias@example.com"]
+            },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { _ in [] },
+            rollupDependencyTracker: ParticipantRollupDependencyTracker(),
+            makeSnapshotContext: { factory.make(on: $0) }
+        )
+        let objectID = conversation.objectID
+        let participantHash = conversation.participantHash
+        let fallback = conversation.displayName
+        let context = try XCTUnwrap(self.context)
+
+        let first = Task { @MainActor in
+            await loader.loadParticipants(
+                from: objectID, in: context, currentUserEmail: "me@example.com",
+                participantHash: participantHash, fallbackDisplayName: fallback, includePhotos: false
+            )
+        }
+        let firstReadFetched = await waitUntilOrDeadline { gate.hasHeldARead }
+        XCTAssertTrue(firstReadFetched, "Precondition: the first read fetched and is held")
+
+        let secondFinished = Counter()
+        let second = Task { @MainActor () -> ParticipantLoader.ParticipantInfo in
+            let info = await loader.loadParticipants(
+                from: objectID, in: context, currentUserEmail: "me@example.com",
+                participantHash: participantHash, fallbackDisplayName: fallback, includePhotos: false
+            )
+            secondFinished.increment()
+            return info
+        }
+        let finishedWhileHeld = await waitUntilOrDeadline { secondFinished.count == 1 }
+        gate.open()
+        _ = await second.value
+        _ = await first.value
+
+        XCTAssertTrue(finishedWhileHeld, "The second load waited for a read made with the old aliases")
+        XCTAssertEqual(factory.contexts.count, 2)
+    }
+
+    /// The default factory, which production uses (`Dependencies` builds the loader with it): a
+    /// private-queue context of its own on the passed context's coordinator, with the app's
+    /// merge policy. The routing tests here inject factories of their own, so none of them
+    /// would see this one answer nil and put every read back on the main thread.
+    // Revert-check: `makePrivateSnapshotContext(on:)` returning nil.
+    func testDefaultSnapshotContextFactory_makesAPrivateQueueContextOnTheSameCoordinator() throws {
+        let made = try XCTUnwrap(ParticipantLoader.makePrivateSnapshotContext(on: context))
+        let coordinator = try XCTUnwrap(context.persistentStoreCoordinator)
+        let setup = Self.snapshotContextSetup(of: made)
+
+        XCTAssertFalse(made === context)
+        XCTAssertEqual(setup.concurrencyType, .privateQueueConcurrencyType)
+        XCTAssertEqual(setup.coordinator, ObjectIdentifier(coordinator))
+        XCTAssertFalse(setup.hasParent)
+        XCTAssertEqual(setup.mergeType, .mergeByPropertyObjectTrumpMergePolicyType)
+    }
+
+    private struct SnapshotContextSetup {
+        let concurrencyType: NSManagedObjectContextConcurrencyType
+        let coordinator: ObjectIdentifier?
+        let hasParent: Bool
+        let mergeType: NSMergePolicyType?
+    }
+
+    /// Read on the context's own queue: a private-queue context's properties read from the
+    /// main thread trap under `-com.apple.CoreData.ConcurrencyDebug 1`.
+    private nonisolated static func snapshotContextSetup(
+        of context: NSManagedObjectContext
+    ) -> SnapshotContextSetup {
+        context.performAndWait {
+            SnapshotContextSetup(
+                concurrencyType: context.concurrencyType,
+                coordinator: context.persistentStoreCoordinator.map(ObjectIdentifier.init),
+                hasParent: context.parent != nil,
+                mergeType: (context.mergePolicy as? NSMergePolicy)?.mergeType
+            )
+        }
+    }
+
+    /// A loader built as `Dependencies` builds it, with the default factory, reads a saved
+    /// conversation's snapshot from the store and not on the passed context: an unsaved edit of
+    /// a Person's name, which leaves the conversation unchanged, is not in the answer, as a
+    /// sync's edit is not until its save.
+    // HONEST SCOPE: where the read ran is seen by what it answered, not by its thread; the
+    // default factory's queue is pinned by the test above.
+    // Revert-check: the default `makeSnapshotContext:` argument of `ParticipantLoader.init` set
+    // to `{ _ in nil }` (the read is then on the passed context and answers "Alice Unsaved").
+    func testLoader_withTheDefaultFactory_readsASavedConversationFromTheStore() async throws {
+        let (conversation, alice) = try makeConversationWithAlice(named: "Alice Saved")
+        alice.displayName = "Alice Unsaved"
+        XCTAssertFalse(conversation.hasChanges, "Precondition: a Person's edit leaves the conversation unchanged")
+        let loader = ParticipantLoader(
+            contactsResolver: MockContactsResolving(),
+            currentUserAliasesProvider: { _, _ in ["me@example.com"] },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { _ in [] },
+            rollupDependencyTracker: ParticipantRollupDependencyTracker()
+        )
+
+        let info = await loader.loadParticipants(
+            from: conversation.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: conversation.participantHash,
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+
+        XCTAssertEqual(info.displayNames, ["Alice Saved"])
+    }
+
+    /// A child context passed in is read on itself. Its coordinator is the root's, so a context
+    /// of its own would read the store, and miss what the child's parent holds unsaved, which
+    /// the child sees.
+    // Revert-check: the `context.parent == nil` term in `snapshotReadContext` (Bob, unsaved
+    // in the parent, is missing).
+    func testSnapshot_childContext_isReadOnTheChild() async throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice")
+        let bob = PersonBuilder().withEmail("bob@example.com").withDisplayName("Bob").build(in: context)
+        addConversationParticipant(person: bob, to: conversation)
+        let child = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+        child.parent = context
+        let factory = SnapshotContextFactory()
+
+        let info = await makeLoader(factory: factory).loadParticipants(
+            from: conversation.objectID,
+            in: child,
+            currentUserEmail: "me@example.com",
+            participantHash: "hash-child-context",
+            fallbackDisplayName: "Stored Title",
+            includePhotos: false
+        )
+
+        XCTAssertEqual(Set(info.emails), ["alice@example.com", "bob@example.com"])
+        XCTAssertTrue(factory.contexts.isEmpty, "No context of the loader's own was made")
+    }
+
+    /// Polls `condition` until it holds or `timeout` passes, and says which. For a wait whose
+    /// timing out is itself what a test asserts on, so it records no failure of its own.
+    private func waitUntilOrDeadline(
+        timeout: TimeInterval = 5.0,
+        pollIntervalNanoseconds: UInt64 = 20_000_000,
+        condition: @escaping () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        return true
+    }
+
     /// The rebranded sender of `testLoadParticipants_latestFromHeaderNameWinsOverOlderMultiWordName`:
     /// an older, fuller From name and a newer short one, saved.
     private func makeRebrandedSenderConversation() throws -> Conversation {
@@ -2525,14 +2777,17 @@ final class ParticipantLoaderTests: XCTestCase {
         return conversation
     }
 
-    private func makeLoader(factory: SnapshotContextFactory) -> ParticipantLoader {
+    private func makeLoader(
+        factory: SnapshotContextFactory,
+        tracker: ParticipantRollupDependencyTracker = ParticipantRollupDependencyTracker()
+    ) -> ParticipantLoader {
         ParticipantLoader(
             contactsResolver: MockContactsResolving(contactMap: [:]),
             currentUserAliasesProvider: { _, _ in ["me@example.com"] },
             prefetchDisplayNames: { _ in },
             cachedDisplayNameProvider: { _ in nil },
             photoLoader: { _ in [] },
-            rollupDependencyTracker: ParticipantRollupDependencyTracker(),
+            rollupDependencyTracker: tracker,
             makeSnapshotContext: { factory.make(on: $0) }
         )
     }
@@ -2554,14 +2809,20 @@ final class ParticipantLoaderTests: XCTestCase {
 private final class SnapshotContextFactory {
     private(set) var contexts: [ReadRecordingContext] = []
     private let readDelay: TimeInterval
+    /// Holds the first context the factory makes after its first fetch of messages.
+    private let gateOnFirstContext: SnapshotReadGate?
 
-    init(readDelay: TimeInterval = 0) {
+    init(readDelay: TimeInterval = 0, gateOnFirstContext: SnapshotReadGate? = nil) {
         self.readDelay = readDelay
+        self.gateOnFirstContext = gateOnFirstContext
     }
 
     func make(on context: NSManagedObjectContext) -> NSManagedObjectContext? {
         guard let coordinator = context.persistentStoreCoordinator else { return nil }
-        let made = ReadRecordingContext(readDelay: readDelay)
+        let made = ReadRecordingContext(
+            readDelay: readDelay,
+            gate: contexts.isEmpty ? gateOnFirstContext : nil
+        )
         made.persistentStoreCoordinator = coordinator
         made.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         contexts.append(made)
@@ -2570,17 +2831,20 @@ private final class SnapshotContextFactory {
 }
 
 /// A private-queue context that records, for each fetch it executes, the entity and
-/// whether it ran on the main thread, and can hold each fetch open for `readDelay`.
+/// whether it ran on the main thread, and can hold each fetch open for `readDelay`, or its
+/// queue after its first fetch of messages until `gate` is opened.
 ///
-/// `@unchecked Sendable`: `recorded` is guarded by `lock`; Core Data's own state stays on
-/// the context's private queue.
+/// `@unchecked Sendable`: `recorded` and `gate` are guarded by `lock`; Core Data's own state
+/// stays on the context's private queue.
 private final class ReadRecordingContext: NSManagedObjectContext, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [(entity: String, onMainThread: Bool)] = []
     private let readDelay: TimeInterval
+    private var gate: SnapshotReadGate?
 
-    init(readDelay: TimeInterval) {
+    init(readDelay: TimeInterval, gate: SnapshotReadGate? = nil) {
         self.readDelay = readDelay
+        self.gate = gate
         super.init(concurrencyType: .privateQueueConcurrencyType)
     }
 
@@ -2602,7 +2866,40 @@ private final class ReadRecordingContext: NSManagedObjectContext, @unchecked Sen
         if readDelay > 0 {
             Thread.sleep(forTimeInterval: readDelay)
         }
-        return try super.__execute(request)
+        let result = try super.__execute(request)
+        if request.entityName == "Message" {
+            let heldBy = lock.withLock { () -> SnapshotReadGate? in
+                defer { gate = nil }
+                return gate
+            }
+            heldBy?.hold()
+        }
+        return result
+    }
+}
+
+/// Holds a snapshot context's queue, once it has fetched, until the test opens it: the read
+/// has what the store held then and has not returned it.
+///
+/// `@unchecked Sendable`: `held` is guarded by `lock`, and the semaphore is thread-safe.
+private final class SnapshotReadGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let opened = DispatchSemaphore(value: 0)
+    private var held = false
+
+    /// Whether a read is held, or was.
+    var hasHeldARead: Bool {
+        lock.withLock { held }
+    }
+
+    /// Called on the context's queue: blocks it until `open()`.
+    func hold() {
+        lock.withLock { held = true }
+        opened.wait()
+    }
+
+    func open() {
+        opened.signal()
     }
 }
 

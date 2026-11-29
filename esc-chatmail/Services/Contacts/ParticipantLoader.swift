@@ -27,12 +27,25 @@ final class ParticipantLoader {
     private let makeSnapshotContext: (NSManagedObjectContext) -> NSManagedObjectContext?
     /// The snapshot read under way for each conversation, so a row and a chat header
     /// asking at once read it once (`fetchConversationParticipantSnapshot`).
-    private var snapshotsInFlight: [SnapshotKey: Task<ConversationParticipantSnapshot, Never>] = [:]
+    private var snapshotsInFlight: [SnapshotKey: InFlightSnapshotRead] = [:]
 
     private struct SnapshotKey: Hashable {
         let conversationObjectID: NSManagedObjectID
         let currentUserEmail: String
+        /// The aliases the read leaves out: a caller that knows a newer set does not take a
+        /// read made with the old one.
+        let currentUserAliases: Set<String>
         let fallbackDisplayName: String?
+    }
+
+    /// A snapshot read under way, and the rollup tracker's mark when it was asked for. A
+    /// later caller joins it only while the tracker's mark is still that one: a read that
+    /// began before an invalidation handed its result to a load that asked after it, which
+    /// then stored it under its own, later mark, so the rollup cache took a name from before
+    /// the change as current (architecture review 2026-11, conversation-list-ui#1's review).
+    private struct InFlightSnapshotRead {
+        let mark: ParticipantRollupDependencyMark
+        let task: Task<ConversationParticipantSnapshot, Never>
     }
 
     init(
@@ -451,7 +464,8 @@ final class ParticipantLoader {
     /// The context the private-queue snapshot read is made on by default: a context of
     /// its own on the passed context's coordinator, with the app's merge policy (a context
     /// built by hand must set it; this one is never saved). Nil where the passed context
-    /// has no coordinator (a child context), which then reads on itself.
+    /// has no coordinator, which then reads on itself. A child context is not that case: its
+    /// `persistentStoreCoordinator` is the root's, and `snapshotReadContext` keeps it on itself.
     nonisolated static func makePrivateSnapshotContext(on context: NSManagedObjectContext) -> NSManagedObjectContext? {
         guard let coordinator = context.persistentStoreCoordinator else { return nil }
         let snapshotContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
@@ -468,16 +482,21 @@ final class ParticipantLoader {
     /// that missed the rollup cache and every chat opened (architecture review 2026-11,
     /// conversation-list-ui#1; scalability `row-header-distinct-sender-scan`).
     ///
-    /// The passed context reads it where the store cannot answer: a temporary ID, and a
-    /// conversation the passed context holds unsaved changes to. An optimistic send's
-    /// conversation is the second kind with a permanent ID: the send obtains one before the
-    /// list or the chat first sees it (`GmailSendService.createOptimisticMessage`), and a
-    /// private context would find nothing, or the saved participants without the new ones.
+    /// The passed context reads it where the store cannot answer: a temporary ID, a child
+    /// context (its parent's unsaved changes are not in the store, and `hasChanges` below
+    /// asks the child alone), and a conversation the passed context holds unsaved changes
+    /// to. That last routing is defensive: no caller is known to reach it. An optimistic
+    /// send obtains permanent IDs and saves the view context in one synchronous main-actor
+    /// stretch (`GmailSendService.createOptimisticMessage`), so the list and the chat never
+    /// see its conversation unsaved; and an edit of an existing Person's name does not mark
+    /// the conversation changed, so such an edit is not read until it is saved, as a sync's
+    /// is not.
     private func snapshotReadContext(
         for conversationObjectID: NSManagedObjectID,
         passed context: NSManagedObjectContext
     ) async -> NSManagedObjectContext {
         guard !conversationObjectID.isTemporaryID,
+              context.parent == nil,
               let snapshotContext = makeSnapshotContext(context) else {
             return context
         }
@@ -488,7 +507,8 @@ final class ParticipantLoader {
     }
 
     /// The snapshot of one conversation, read once for concurrent callers: a row and the
-    /// chat header asking for the same conversation share the read in flight.
+    /// chat header asking for the same conversation share the read in flight, while the
+    /// rollup tracker has not moved since it was asked for (`InFlightSnapshotRead`).
     private func fetchConversationParticipantSnapshot(
         conversationObjectID: NSManagedObjectID,
         in context: NSManagedObjectContext,
@@ -499,10 +519,12 @@ final class ParticipantLoader {
         let key = SnapshotKey(
             conversationObjectID: conversationObjectID,
             currentUserEmail: EmailNormalizer.normalize(currentUserEmail),
+            currentUserAliases: currentUserAliases,
             fallbackDisplayName: fallbackDisplayName
         )
-        if let inFlight = snapshotsInFlight[key] {
-            return await inFlight.value
+        let mark = rollupCache.dependencyMark()
+        if let inFlight = snapshotsInFlight[key], inFlight.mark == mark {
+            return await inFlight.task.value
         }
         let read = Task { @MainActor [self] in
             let readContext = await snapshotReadContext(for: conversationObjectID, passed: context)
@@ -514,9 +536,12 @@ final class ParticipantLoader {
                 fallbackDisplayName: fallbackDisplayName
             )
         }
-        snapshotsInFlight[key] = read
+        snapshotsInFlight[key] = InFlightSnapshotRead(mark: mark, task: read)
         let snapshot = await read.value
-        snapshotsInFlight[key] = nil
+        // Only this read's own entry: a newer read for the key may have replaced it.
+        if snapshotsInFlight[key]?.task == read {
+            snapshotsInFlight[key] = nil
+        }
         return snapshot
     }
 
