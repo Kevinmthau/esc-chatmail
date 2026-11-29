@@ -1021,6 +1021,60 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertEqual(journal.entries().first?.reportedSuccess, true)
     }
 
+    // A store left closed for the next foreground launch (`BackgroundStoreAdmission`) is a
+    // deliberate "nothing to do": success is reported, as for a signed-out device, the
+    // journal keeps the truth, and no retry or backoff is scheduled.
+    // Revert-check: the `.storeMigrationDeferred` arm of `performAuthoritativeSyncOutcome`
+    // (send it down the `.notReady` arm and the run reports failure and schedules the
+    // readiness backoff), and `.storeMigrationDeferred` in `BackgroundRunOutcome.reportsSuccess`.
+    func testTaskRunner_storeLeftClosedForTheForeground_reportsSuccessAndIsJournaledAsDeferred() async {
+        let executor = await MainActor.run { BackgroundMailboxSyncExecutorSpy(result: .completed) }
+        let journal = BackgroundRunJournal(defaults: defaults)
+        let completion = BackgroundTaskCompletionProbe()
+        let manager = makeManager(
+            authoritativeSyncExecutor: executor,
+            launchReadiness: { .storeMigrationDeferred },
+            runJournal: journal
+        )
+
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { completion.record($0) }
+        )
+        await waitUntil { completion.outcomes.count == 1 }
+
+        XCTAssertEqual(completion.outcomes, [true])
+        XCTAssertEqual(journal.entries().map(\.outcome), [.storeMigrationDeferred])
+        XCTAssertEqual(journal.entries().first?.reportedSuccess, true)
+        XCTAssertEqual(taskScheduler.retryBackoffs, [], "No backoff and no catch-up")
+        XCTAssertEqual(taskScheduler.cancelPendingTaskRequestsCount, 0, "A signed-in device keeps its cadence")
+        let callCount = await MainActor.run { executor.callCount }
+        XCTAssertEqual(callCount, 0)
+    }
+
+    // Revert-check: the `cancelPendingRequestsIfDurablySignedOut()` call in the
+    // `.storeMigrationDeferred` arm of `performAuthoritativeSyncOutcome` (without it a
+    // signed-out device's re-armed requests decline at every wake, for good).
+    func testStoreLeftClosed_durablySignedOutDevice_sweepsItsRequests() async {
+        let manager = makeManager(
+            launchReadiness: { .storeMigrationDeferred },
+            authoritativeSyncIsAuthenticated: { false },
+            authoritativeSyncIsDurablySignedOut: { true }
+        )
+
+        let outcome = await manager.performAuthoritativeSyncOutcome(budget: .processing)
+
+        XCTAssertEqual(outcome, .storeMigrationDeferred)
+        XCTAssertEqual(taskScheduler.cancelPendingTaskRequestsCount, 1)
+    }
+
+    func testStoreMigrationDeferred_reportsSuccess_andIsNotAbnormal() {
+        XCTAssertTrue(BackgroundRunOutcome.storeMigrationDeferred.reportsSuccess)
+        XCTAssertFalse(BackgroundRunOutcome.storeMigrationDeferred.isAbnormal, "The bootstrap's warning names the ordinals")
+    }
+
     // `BGTaskScheduler.getPendingTaskRequests` is callback-based and the system
     // does not promise when that callback arrives. Expiration must still unwind
     // a refresh worker that is waiting to decide whether processing escalation
@@ -1361,7 +1415,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
             startProcessServicesOperation: { await recorder.record("services") }
         )
 
-        let ready = await bootstrap.prepareForBackgroundSync()
+        let ready = await bootstrap.prepareForBackgroundSync() == .ready
 
         XCTAssertTrue(ready)
         let steps = await recorder.steps
@@ -1403,7 +1457,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
             },
             startProcessServicesOperation: { await recorder.record("services") }
         )
-        let background = Task { await bootstrap.prepareForBackgroundSync() }
+        let background = Task { await bootstrap.prepareForBackgroundSync() == .ready }
         await readinessGate.waitUntilStarted()
         let foreground = Task { await bootstrap.preparePersistenceIfNeeded() }
 
@@ -1567,7 +1621,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
                 return .authenticated
             }
         )
-        let background = Task { await bootstrap.prepareForBackgroundSync() }
+        let background = Task { await bootstrap.prepareForBackgroundSync() == .ready }
         await authenticationGate.waitUntilStarted()
         let foreground = Task { await bootstrap.restoreAuthenticationIfNeeded() }
 
@@ -1595,7 +1649,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
                 return .authenticated
             }
         )
-        let background = Task { await bootstrap.prepareForBackgroundSync() }
+        let background = Task { await bootstrap.prepareForBackgroundSync() == .ready }
         await authenticationGate.waitUntilStarted()
 
         background.cancel()
@@ -1638,7 +1692,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
             }
         )
 
-        let backgroundResult = await bootstrap.prepareForBackgroundSync()
+        let backgroundResult = await bootstrap.prepareForBackgroundSync() == .ready
 
         XCTAssertTrue(
             backgroundResult,
@@ -1830,19 +1884,25 @@ final class BackgroundSyncManagerTests: XCTestCase {
         taskSchedulerOverride: (any BackgroundTaskScheduling)? = nil,
         authoritativeSyncExecutor: (any BackgroundMailboxSyncExecuting)? = nil,
         authoritativeSyncReadiness: @escaping @Sendable () async -> Bool = { true },
+        launchReadiness: (@Sendable () async -> BackgroundLaunchReadiness)? = nil,
         authoritativeSyncIsAuthenticated: @escaping @MainActor @Sendable () -> Bool = { true },
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = { false },
         runJournal: BackgroundRunJournal? = nil
     ) -> BackgroundSyncManager {
         let executor = authoritativeSyncExecutor
         let assertions = sceneAssertions!
+        // Most tests say only ready or not; a test of the store's decline passes the
+        // three-way answer itself.
+        let readiness: @Sendable () async -> BackgroundLaunchReadiness = launchReadiness ?? {
+            await authoritativeSyncReadiness() ? .ready : .notReady
+        }
         return BackgroundSyncManager(
             taskScheduler: taskSchedulerOverride ?? taskScheduler,
             defaults: defaults,
             authoritativeSyncExecutorProvider: {
                 executor ?? SyncEngine.shared
             },
-            authoritativeSyncReadiness: authoritativeSyncReadiness,
+            authoritativeSyncReadiness: readiness,
             authoritativeSyncIsAuthenticated: authoritativeSyncIsAuthenticated,
             authoritativeSyncIsDurablySignedOut: authoritativeSyncIsDurablySignedOut,
             beginSceneBackgroundAssertion: { onExpiration in

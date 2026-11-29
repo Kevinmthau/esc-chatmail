@@ -18,7 +18,7 @@ final class BackgroundSyncManager {
     private let stateManager: BackgroundSyncStateManager
     private let defaults: UserDefaults
     private let authoritativeSyncExecutorProvider: @MainActor @Sendable () -> any BackgroundMailboxSyncExecuting
-    private let authoritativeSyncReadiness: @Sendable () async -> Bool
+    private let authoritativeSyncReadiness: @Sendable () async -> BackgroundLaunchReadiness
     private let authoritativeSyncIsAuthenticated: @MainActor @Sendable () -> Bool
     private let authoritativeSyncIsDurablySignedOut: @MainActor @Sendable () -> Bool
     /// Where each run's outcome is recorded (`BackgroundRunJournal`).
@@ -42,7 +42,7 @@ final class BackgroundSyncManager {
         authoritativeSyncExecutorProvider: @escaping @MainActor @Sendable () -> any BackgroundMailboxSyncExecuting = {
             SyncEngine.shared
         },
-        authoritativeSyncReadiness: @escaping @Sendable () async -> Bool = {
+        authoritativeSyncReadiness: @escaping @Sendable () async -> BackgroundLaunchReadiness = {
             await AppStartupBootstrap.shared.prepareForBackgroundSync()
         },
         authoritativeSyncIsAuthenticated: @escaping @MainActor @Sendable () -> Bool = {
@@ -309,7 +309,18 @@ final class BackgroundSyncManager {
             await cancelPendingRequestsIfDurablySignedOut()
             return .cancelled
         }
-        guard await authoritativeSyncReadiness() else {
+        switch await authoritativeSyncReadiness() {
+        case .ready:
+            break
+        case .storeMigrationDeferred:
+            // The store was left closed for the next foreground launch
+            // (`BackgroundStoreAdmission`). Not a failure: no backoff, and the
+            // handler already queued the ordinary cadence. A definitively
+            // signed-out device still sweeps the request its handler re-armed,
+            // as a cancelled run does, or its wakes would decline for good.
+            await cancelPendingRequestsIfDurablySignedOut()
+            return .storeMigrationDeferred
+        case .notReady:
             // Bootstrap failure is a real failure, not a verdict on the mailbox,
             // so it takes the same bounded backoff as any other failed run. An
             // expired or definitively signed-out task must not queue more work.

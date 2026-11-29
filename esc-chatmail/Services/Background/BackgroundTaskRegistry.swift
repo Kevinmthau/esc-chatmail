@@ -12,7 +12,7 @@ final class BackgroundTaskRegistry {
     static let shared = BackgroundTaskRegistry()
 
     /// Stored task handlers and configurations
-    private var taskHandlers: [String: () async -> Bool] = [:]
+    private var taskHandlers: [String: () async -> BackgroundTaskHandlerOutcome] = [:]
     private var taskConfigurations: [String: BackgroundTaskConfiguration] = [:]
 
     /// `BGTaskScheduler` seams. Injectable because the real scheduler cannot
@@ -81,10 +81,11 @@ final class BackgroundTaskRegistry {
     /// Registers a background task with its configuration and handler
     /// - Parameters:
     ///   - config: The task configuration
-    ///   - handler: Async handler that returns success/failure
+    ///   - handler: Async handler that says how the job ended; iOS is told its
+    ///     `reportsSuccess`
     func register(
         config: BackgroundTaskConfiguration,
-        handler: @escaping () async -> Bool
+        handler: @escaping () async -> BackgroundTaskHandlerOutcome
     ) {
         taskConfigurations[config.identifier] = config
         taskHandlers[config.identifier] = handler
@@ -240,7 +241,7 @@ final class BackgroundTaskRegistry {
     /// is, because `BGTask` has no public initializer for a test to use.
     func runTaskOperation(
         identifier: String,
-        handler: @escaping () async -> Bool,
+        handler: @escaping () async -> BackgroundTaskHandlerOutcome,
         installExpirationHandler: (@escaping () -> Void) -> Void,
         onComplete: @escaping (Bool) -> Void
     ) {
@@ -266,20 +267,30 @@ final class BackgroundTaskRegistry {
         }
 
         Task {
-            let success = await worker.value
+            let handlerOutcome = await worker.value
             // Reschedule for next time
             self.schedule(identifier)
-            completionLatch.complete(success: success) { reported, didExpire in
+            completionLatch.complete(success: handlerOutcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
                 journal.record(
                     task: Self.journalName(for: identifier),
                     startedAt: startedAt,
                     endedAt: now(),
-                    outcome: success ? .maintenanceSucceeded : .maintenanceFailed,
+                    outcome: Self.journalOutcome(for: handlerOutcome),
                     reported: reported,
                     expired: didExpire
                 )
             }
+        }
+    }
+
+    /// The journal's word for a handler's outcome: a run that left the store closed is
+    /// `storeMigrationDeferred`, though iOS is told success.
+    static func journalOutcome(for handlerOutcome: BackgroundTaskHandlerOutcome) -> BackgroundRunOutcome {
+        switch handlerOutcome {
+        case .succeeded: return .maintenanceSucceeded
+        case .failed: return .maintenanceFailed
+        case .storeMigrationDeferred: return .storeMigrationDeferred
         }
     }
 

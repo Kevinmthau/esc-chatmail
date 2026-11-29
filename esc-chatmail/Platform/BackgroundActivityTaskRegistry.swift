@@ -25,7 +25,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     private struct Registration {
         let config: BackgroundTaskConfiguration
-        let handler: () async -> Bool
+        let handler: () async -> BackgroundTaskHandlerOutcome
     }
 
     /// `token` tells the activity's own block which schedule it belongs to,
@@ -56,7 +56,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     func register(
         config: BackgroundTaskConfiguration,
-        handler: @escaping () async -> Bool
+        handler: @escaping () async -> BackgroundTaskHandlerOutcome
     ) {
         registrations[config.identifier] = Registration(config: config, handler: handler)
         Log.debug("Registered background activity: \(config.identifier)", category: .background)
@@ -144,7 +144,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
         scheduledActivities[identifier] = nil
         runningIdentifiers.insert(identifier)
-        let success = await registration.handler()
+        let outcome = await registration.handler()
         runningIdentifiers.remove(identifier)
         storeDueDate(
             BackgroundActivitySchedulePolicy.dueDate(
@@ -154,7 +154,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
             for: identifier
         )
         completion(.finished)
-        Log.debug("Background activity \(identifier) finished (success: \(success))", category: .background)
+        Log.debug("Background activity \(identifier) finished (\(outcome))", category: .background)
 
         schedule(identifier)
     }

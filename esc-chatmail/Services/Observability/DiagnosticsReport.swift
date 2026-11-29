@@ -38,6 +38,13 @@ import Foundation
 /// `Messages` and `Attachments` are left out on purpose: on a large mailbox they are a walk of
 /// up to 150,000 files while the user waits for the share sheet. Eviction adds its own counts
 /// here when it lands (rows with `bodyEvicted`, attachments with `originalEvicted`).
+///
+/// `storeLoad` is the store's last deterministic load failure (`StoreLoadFailureRecord`),
+/// absent when there is none: `kind` (`migrationFailed` or `storeFromNewerVersion`),
+/// `storeModelOrdinal` and `buildModelOrdinal` (null where unknown), `writtenByThisBuild`,
+/// the underlying error's `errorDomain` and `errorCode`, `count`, and
+/// `secondsSinceFirstFailure` and `secondsSinceLastFailure`. Ordinals, codes, counts and
+/// ages only: not the store's identifier, not a build number, not a date.
 enum DiagnosticsReport {
     static let formatVersion = 1
 
@@ -48,7 +55,8 @@ enum DiagnosticsReport {
         osVersion: String,
         generatedAt: Date,
         backgroundRuns: [Any],
-        health: [String: Any]? = nil
+        health: [String: Any]? = nil,
+        storeLoad: [String: Any]? = nil
     ) -> Data {
         let records: [[String: Any]] = recordContents.map { name, data in
             var record: [String: Any] = ["file": name]
@@ -69,6 +77,7 @@ enum DiagnosticsReport {
             "backgroundRuns": backgroundRuns
         ]
         report["health"] = health
+        report["storeLoad"] = storeLoad
         return (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]))
             ?? Data("{}".utf8)
     }
@@ -91,7 +100,8 @@ enum DiagnosticsReport {
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             generatedAt: now,
             backgroundRuns: backgroundRunsForReport(),
-            health: health
+            health: health,
+            storeLoad: StoreLoadFailureRecord.shared.jsonObject(now: now)
         )
         let parent = temporaryDirectory.appendingPathComponent("DiagnosticsReport", isDirectory: true)
         removeStaleReports(in: parent, now: now)

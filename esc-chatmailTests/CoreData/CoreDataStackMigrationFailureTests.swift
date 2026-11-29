@@ -234,14 +234,87 @@ final class CoreDataStackMigrationFailureTests: XCTestCase {
         XCTAssertEqual(CoreDataBackupManager.listBackups(for: storeURL).count, 1)
     }
 
+    // A failed migration is kept across launches, under the store's own identifier, so a
+    // background launch declines it instead of running it again at every wake.
+    // Revert-check: the `recordDeterministicLoadFailure` call in the `.migrationFailed` case
+    // of `CoreDataStack.handleStoreLoadError`.
+    func testLoad_failedMigration_isRecordedForLaterLaunches() async throws {
+        let storeURL = try makeStore(labelCount: 1)
+        try stampWithBundledVersion("ESCChatmail 5", storeAt: storeURL)
+        let storeIdentifier = try XCTUnwrap(
+            try NSPersistentStoreCoordinator.metadataForPersistentStore(
+                ofType: NSSQLiteStoreType,
+                at: storeURL,
+                options: [NSSQLitePragmasOption: Self.rollbackJournal]
+            )[NSStoreUUIDKey] as? String
+        )
+        let record = try makeLoadFailureRecord()
+        let stack = makeStack(storeURL: storeURL, marker: MarkerProbe(), loadFailureRecord: record)
+        _ = stack.persistentContainer
+
+        _ = try await latchedLoadError(of: stack)
+
+        let entry = try XCTUnwrap(record.matchingEntry(storeIdentifier: storeIdentifier))
+        XCTAssertEqual(entry.kind, .migrationFailed)
+        XCTAssertEqual(entry.count, 1)
+        XCTAssertEqual(entry.buildModelOrdinal, StoreModelCompatibility.currentModelOrdinal())
+    }
+
+    func testLoad_storeFromNewerModel_isRecordedAsSuch() async throws {
+        let storeURL = try makeStore(labelCount: 1)
+        try stampAsWrittenByANewerBuild(storeAt: storeURL)
+        let record = try makeLoadFailureRecord()
+        let stack = makeStack(storeURL: storeURL, marker: MarkerProbe(), loadFailureRecord: record)
+        _ = stack.persistentContainer
+
+        _ = try await latchedLoadError(of: stack)
+
+        let entry = try XCTUnwrap(record.entry())
+        XCTAssertEqual(entry.kind, .storeFromNewerVersion)
+        XCTAssertEqual(entry.storeModelOrdinal, StoreModelCompatibility.currentModelOrdinal().map { $0 + 1 })
+    }
+
+    // Revert-check: the `loadFailureRecord?.clear()` call in the success branch of
+    // `CoreDataStack.startClaimedStoreLoad` (a store that loads keeps the record, and every
+    // later background launch with this build declines a store that now opens).
+    func testLoad_success_clearsARecordedFailure() async throws {
+        let storeURL = try makeStore(labelCount: 0)
+        let record = try makeLoadFailureRecord()
+        record.recordFailure(
+            storeIdentifier: "an-earlier-store",
+            kind: .migrationFailed,
+            storeModelOrdinal: 8,
+            buildModelOrdinal: 9,
+            error: CocoaError(.migration)
+        )
+        let stack = makeStack(storeURL: storeURL, marker: MarkerProbe(), loadFailureRecord: record)
+        _ = stack.persistentContainer
+
+        try await stack.waitForStoreToLoad(timeout: 5)
+
+        XCTAssertNil(record.entry())
+    }
+
     // MARK: - Helpers
 
-    private func makeStack(storeURL: URL, marker: MarkerProbe) -> CoreDataStack {
+    private func makeStack(
+        storeURL: URL,
+        marker: MarkerProbe,
+        loadFailureRecord: StoreLoadFailureRecord? = nil
+    ) -> CoreDataStack {
         CoreDataStack(
             unloadedPersistentContainerForTesting: TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL),
             availableStorageBytes: { Self.plentyOfSpace },
-            markStoreRemovedByRecovery: { marker.record() }
+            markStoreRemovedByRecovery: { marker.record() },
+            loadFailureRecord: loadFailureRecord
         )
+    }
+
+    private func makeLoadFailureRecord() throws -> StoreLoadFailureRecord {
+        let suiteName = "CoreDataStackMigrationFailureTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        return StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
     }
 
     private func latchedLoadError(

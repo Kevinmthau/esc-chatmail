@@ -33,7 +33,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let (container, storeURL) = TestCoreDataStack.makeStorelessContainer()
         directoriesToRemove.append(storeURL.deletingLastPathComponent())
         let stack = CoreDataStack(unloadedPersistentContainerForTesting: container)
-        let readiness = ReadinessProbe(answer: false)
+        let readiness = ReadinessProbe(answer: .notReady)
         let registry = CapturingTaskRegistry()
         let sweep = SweepRecorder()
         let service = makeService(
@@ -46,14 +46,47 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
         let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
 
-        XCTAssertFalse(analyzed)
-        XCTAssertFalse(cleaned)
+        XCTAssertEqual(analyzed, .failed)
+        XCTAssertEqual(cleaned, .failed)
         let askCount = await readiness.askCount
         XCTAssertEqual(askCount, 2, "Each handler asks for persistence before anything else")
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: storeURL.path),
             "A handler whose persistence is not ready must not start the store's load"
         )
+        XCTAssertEqual(sweep.count, 0)
+        withExtendedLifetime(service) {}
+    }
+
+    // Revert-check: the `.storeMigrationDeferred` arm of
+    // `DatabaseMaintenanceService.runOnceReady` (answer `.failed` there and both handlers
+    // report failure). A store left closed for the foreground runs neither job, and the
+    // task says so apart from a success while reporting success.
+    func testHandlers_storeLeftClosedForTheForeground_runNothingAndSaySo() async throws {
+        let (container, storeURL) = TestCoreDataStack.makeStorelessContainer()
+        directoriesToRemove.append(storeURL.deletingLastPathComponent())
+        let stack = CoreDataStack(unloadedPersistentContainerForTesting: container)
+        let readiness = ReadinessProbe(answer: .storeMigrationDeferred)
+        let registry = CapturingTaskRegistry()
+        let sweep = SweepRecorder()
+        let service = makeService(
+            registry: registry,
+            stack: stack,
+            readiness: { await readiness.ask() },
+            sweep: sweep
+        )
+
+        let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertEqual(analyzed, .storeMigrationDeferred)
+        XCTAssertEqual(cleaned, .storeMigrationDeferred)
+        XCTAssertTrue(analyzed.reportsSuccess)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: storeURL.path),
+            "A store left closed is not opened by the job either"
+        )
+        XCTAssertFalse(stack.isStoreLoadInFlight)
         XCTAssertEqual(sweep.count, 0)
         withExtendedLifetime(service) {}
     }
@@ -71,14 +104,14 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         )
         let registry = CapturingTaskRegistry()
         let sweep = SweepRecorder()
-        let service = makeService(registry: registry, stack: stack, readiness: { true }, sweep: sweep)
+        let service = makeService(registry: registry, stack: stack, readiness: { .ready }, sweep: sweep)
 
         let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
-        XCTAssertFalse(analyzed)
+        XCTAssertEqual(analyzed, .failed)
         try await assertNoLoadWasAttempted(stack)
 
         let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
-        XCTAssertFalse(cleaned)
+        XCTAssertEqual(cleaned, .failed)
         try await assertNoLoadWasAttempted(stack)
         XCTAssertEqual(sweep.count, 0)
         withExtendedLifetime(service) {}
@@ -95,7 +128,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let sweep = SweepRecorder()
         let service = makeService(
             stack: CoreDataStack(persistentContainerForTesting: container),
-            readiness: { true },
+            readiness: { .ready },
             sweep: sweep
         )
 
@@ -116,7 +149,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let service = makeService(
             registry: registry,
             stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
-            readiness: { true },
+            readiness: { .ready },
             sweep: sweep
         )
         let orphanBody = try XCTUnwrap(service.htmlContentHandler().saveHTML("<p>orphan</p>", for: "orphan"))
@@ -124,8 +157,8 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
         let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
 
-        XCTAssertTrue(analyzed)
-        XCTAssertTrue(cleaned)
+        XCTAssertEqual(analyzed, .succeeded)
+        XCTAssertEqual(cleaned, .succeeded)
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanBody.path))
         XCTAssertEqual(sweep.count, 1)
         withExtendedLifetime(service) {}
@@ -136,7 +169,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
     private func makeService(
         registry: CapturingTaskRegistry? = nil,
         stack: CoreDataStack,
-        readiness: @escaping @Sendable () async -> Bool,
+        readiness: @escaping @Sendable () async -> BackgroundLaunchReadiness,
         sweep: SweepRecorder
     ) -> DatabaseMaintenanceService {
         let messagesDirectory = FileManager.default.temporaryDirectory
@@ -213,14 +246,14 @@ private final class SweepRecorder: @unchecked Sendable {
 
 /// Counts the readiness asks and gives one answer.
 private actor ReadinessProbe {
-    private let answer: Bool
+    private let answer: BackgroundLaunchReadiness
     private(set) var askCount = 0
 
-    init(answer: Bool) {
+    init(answer: BackgroundLaunchReadiness) {
         self.answer = answer
     }
 
-    func ask() -> Bool {
+    func ask() -> BackgroundLaunchReadiness {
         askCount += 1
         return answer
     }
@@ -228,9 +261,9 @@ private actor ReadinessProbe {
 
 /// Keeps the handlers it is given, so a test can run one as the system would.
 private final class CapturingTaskRegistry: BackgroundTaskRegistering {
-    private var handlers: [String: () async -> Bool] = [:]
+    private var handlers: [String: () async -> BackgroundTaskHandlerOutcome] = [:]
 
-    func register(config: BackgroundTaskConfiguration, handler: @escaping () async -> Bool) {
+    func register(config: BackgroundTaskConfiguration, handler: @escaping () async -> BackgroundTaskHandlerOutcome) {
         handlers[config.identifier] = handler
     }
 
@@ -238,7 +271,7 @@ private final class CapturingTaskRegistry: BackgroundTaskRegistering {
 
     func retire(_ identifier: String) {}
 
-    func run(_ identifier: String) async throws -> Bool {
+    func run(_ identifier: String) async throws -> BackgroundTaskHandlerOutcome {
         let handler = try XCTUnwrap(handlers[identifier], "No handler registered for \(identifier)")
         return await handler()
     }

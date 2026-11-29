@@ -62,7 +62,7 @@ final class BackgroundRunJournalTests: XCTestCase {
     /// `BackgroundSyncManagerTests` (`testOutcome_eachExecutorResult_mapsToItsOwnOutcome`).
     func testOutcomes_reportedAsSuccess() {
         let succeeding: Set<BackgroundRunOutcome> = [
-            .completed, .blockedNoRetry, .signedOut, .noSessionYet, .maintenanceSucceeded
+            .completed, .blockedNoRetry, .signedOut, .noSessionYet, .storeMigrationDeferred, .maintenanceSucceeded
         ]
         for outcome in BackgroundRunOutcome.allCases {
             XCTAssertEqual(outcome.reportsSuccess, succeeding.contains(outcome), outcome.rawValue)
@@ -144,7 +144,7 @@ final class BackgroundRunJournalTests: XCTestCase {
             identifier: "com.esc.inboxchat.database.analyze",
             handler: {
                 while !Task.isCancelled { try? await Task.sleep(nanoseconds: 2_000_000) }
-                return true
+                return .succeeded
             },
             installExpirationHandler: { expire = $0 },
             onComplete: { reported in
@@ -161,6 +161,38 @@ final class BackgroundRunJournalTests: XCTestCase {
         XCTAssertEqual(seen.entries.first?.outcome, .maintenanceSucceeded)
         XCTAssertEqual(seen.entries.first?.expired, true)
         XCTAssertEqual(seen.entries.first?.reportedSuccess, false)
+    }
+
+    // Revert-check: `BackgroundTaskRegistry.journalOutcome(for:)` answering
+    // `.maintenanceSucceeded` for `.storeMigrationDeferred` (the journal then hides that the
+    // job ran nothing), and `BackgroundTaskHandlerOutcome.reportsSuccess` answering false
+    // for it.
+    func testMaintenanceRunner_storeLeftClosed_reportsSuccess_andIsJournaledAsDeferred() async {
+        let journal = BackgroundRunJournal(defaults: makeDefaults())
+        let registry = BackgroundTaskRegistry(
+            registerLaunchHandler: { _, _ in },
+            submitTaskRequest: { _ in },
+            pendingTaskIdentifiers: { [] },
+            cancelPendingTaskRequest: { _ in },
+            runJournal: journal
+        )
+        let completed = expectation(description: "completed")
+        let seen = JournalAtReportProbe()
+
+        registry.runTaskOperation(
+            identifier: "com.esc.inboxchat.database.cleanup",
+            handler: { .storeMigrationDeferred },
+            installExpirationHandler: { _ in },
+            onComplete: { reported in
+                seen.record(journal.entries(), reported: reported)
+                completed.fulfill()
+            }
+        )
+        await fulfillment(of: [completed], timeout: 4)
+
+        XCTAssertEqual(seen.reported, true)
+        XCTAssertEqual(seen.entries.map(\.outcome), [.storeMigrationDeferred])
+        XCTAssertEqual(seen.entries.first?.reportedSuccess, true)
     }
 
     func testMaintenanceJournalName_dropsTheBundlePrefix() {
