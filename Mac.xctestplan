@@ -50,6 +50,7 @@
         "ChatTranscriptTextSizeFollowPolicyTests",
         "ChatViewExitTests",
         "ContactsAppLinkTests",
+        "ConversationRowAccessibilityPolicyTests",
         "ConversationRowMetricsTests",
         "ConversationRowTrailingSwipeActionsMacTests",
         "DraftFileDropPolicyTests",

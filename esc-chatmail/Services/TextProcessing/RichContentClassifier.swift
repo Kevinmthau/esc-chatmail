@@ -256,43 +256,76 @@ enum RichContentClassifier {
     ///
     /// Apple Mail inserts a `<div class="apple-rich-link" ...>` container with nested tables/links and `role="button"`.
     /// This is common in personal messages that include a URL and should not trigger HTML preview cards.
-    private static func stripAppleRichLinkPreviews(from html: String) -> String {
-        var result = html
-        var searchStart = result.startIndex
+    ///
+    /// One pass over the original text (architecture review 2026-11, content-pipeline-cpu#1). For
+    /// each marker, the nearest `<div` before it since the last removed block is the block's
+    /// opening, and the block runs to its matching `</div>` (`findMatchingClosingDiv`); the kept
+    /// text is joined once at the end. Until 2026-11-28 each block was removed from the string in
+    /// place and the search resumed in what was left, and that loop was super-linear twice over:
+    /// each removal moved the rest of the text (12,000 blocks of 816 KB took 6.5 s), and after a
+    /// removal a marker's backward search ran on into the text before it, so a marker in plain
+    /// text after a run of `<div>…</div>` blocks removed them one by one, every one of them,
+    /// rescanning the text between at each.
+    ///
+    /// Its answer is the old one wherever each marker's block opens after the previous removal,
+    /// as every block Apple Mail writes does, and where no `<div` comes before the first marker
+    /// it stops, as the old loop did. It differs only on malformed input: a marker whose nearest
+    /// `<div` closed before it is in no block, and is passed over rather than taking that `<div`
+    /// with it, as is a marker after a removal with no `<div` of its own since. The verdict epoch
+    /// was bumped for it (`CacheVersioning.richContentVerdictEpoch`, 5).
+    static func stripAppleRichLinkPreviews(from html: String) -> String {
+        var kept: [Substring] = []
+        var keptStart = html.startIndex
+        // No later marker's block can open before here: everything earlier was removed, or was
+        // searched for a `<div` and found none that holds a marker.
+        var floor = html.startIndex
+        var searchStart = html.startIndex
+        // A `<div` was found before `floor` (removed, or closed before a marker), so a marker
+        // with no `<div` since then is in no block of its own and is passed over.
+        var passedADiv = false
 
-        // Remove every `<div ... class="apple-rich-link" ...>...</div>` block
-        // (including nested divs). Each scan resumes from the removal point —
-        // restarting from index 0 made k blocks cost k full passes over the
-        // document (quadratic on crafted input). No REAL block's marker can
-        // remain before the resume point (its enclosing div starts at or
-        // before it and was just removed); the one thing not re-scanned is a
-        // marker string fabricated by the removal joining surrounding text —
-        // deliberately left alone, since it is inert text for this analysis
-        // and the old restart-from-zero behavior would have deleted an
-        // unrelated legitimate block for it.
-        while searchStart < result.endIndex,
-              let markerRange = result.range(
+        while searchStart < html.endIndex,
+              let marker = html.range(
                 of: "apple-rich-link",
                 options: .caseInsensitive,
-                range: searchStart..<result.endIndex
+                range: searchStart..<html.endIndex
               ) {
-            // Find the opening `<div` tag that contains the marker (class attribute is inside the tag).
-            guard let divStart = result[..<markerRange.lowerBound]
-                .range(of: "<div", options: [.caseInsensitive, .backwards])?
-                .lowerBound else {
+            guard let divStart = html.range(
+                of: "<div",
+                options: [.caseInsensitive, .backwards],
+                range: floor..<marker.lowerBound
+            )?.lowerBound else {
+                // No `<div` anywhere before the first marker ends the pass, as it always did.
+                guard passedADiv else { break }
+                floor = marker.lowerBound
+                searchStart = marker.upperBound
+                continue
+            }
+            guard let blockEnd = findMatchingClosingDiv(in: html, from: divStart) else {
                 break
             }
-            guard let endIndex = findMatchingClosingDiv(in: result, from: divStart) else {
-                break
+            passedADiv = true
+            if blockEnd > marker.lowerBound {
+                kept.append(html[keptStart..<divStart])
+                keptStart = blockEnd
+                floor = blockEnd
+                searchStart = blockEnd
+            } else {
+                // The nearest `<div` closed before the marker, so the marker is not in a block's
+                // opening tag, where Apple Mail writes it (nothing comes between its `<div` and
+                // its class). It is text, or the attribute of another element, and is passed
+                // over: the old loop removed that `<div` and searched again, until every block
+                // before such a marker was gone, an outer wrapper of the whole email included.
+                // No `<div` between that one and the marker opens a block, and none can start
+                // inside the marker, so the next marker's search starts at this one.
+                floor = marker.lowerBound
+                searchStart = marker.upperBound
             }
-            // String indices are invalidated by mutation; carry the resume
-            // point across the removal as an offset.
-            let resumeOffset = result.distance(from: result.startIndex, to: divStart)
-            result.removeSubrange(divStart..<endIndex)
-            searchStart = result.index(result.startIndex, offsetBy: resumeOffset)
         }
 
-        return result
+        guard !kept.isEmpty else { return html }
+        kept.append(html[keptStart...])
+        return kept.joined()
     }
 
     /// Finds the end index (exclusive) of the closing `</div>` that matches the opening `<div` at `start`.
