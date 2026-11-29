@@ -20,12 +20,16 @@ import Foundation
 /// and a reply it gives back is merged into the stored draft
 /// (`handOffUnsentReply`). It does not go the other way: no draft write
 /// starts a send.
+///
+/// A migration of the store at launch (`StoreUpdateBackgroundTime`) is waited
+/// for under the same deadline. It runs before the mailbox opens, so it has no
+/// sends or drafts beside it; a quit at its deadline ends it part-way.
 enum AppTerminationWait {
     enum Outcome: Equatable, Sendable {
         /// Nothing was outstanding, or the last of it finished in time.
         case finished
         /// Something was still outstanding at the deadline.
-        case timedOut(sendsOutstanding: Bool, draftWritesOutstanding: Bool)
+        case timedOut(sendsOutstanding: Bool, draftWritesOutstanding: Bool, storeUpdateOutstanding: Bool = false)
     }
 
     private enum FirstToFinish: Sendable {
@@ -37,10 +41,13 @@ enum AppTerminationWait {
     static func waitForOutstandingWork(
         sends registry: OutboundTaskRegistry,
         draftWrites tracker: ReplyDraftWriteTracker,
+        storeUpdates: StoreUpdateBackgroundTime,
         timeout: TimeInterval,
         clock: any SyncClock
     ) async -> Outcome {
-        guard registry.hasOutstandingSends || tracker.hasOutstandingWrites else { return .finished }
+        guard registry.hasOutstandingSends || tracker.hasOutstandingWrites || storeUpdates.isUpdating else {
+            return .finished
+        }
 
         let timeoutNanoseconds = UInt64(max(0, timeout) * 1_000_000_000)
         let first = await withTaskGroup(of: FirstToFinish.self) { group in
@@ -48,9 +55,10 @@ enum AppTerminationWait {
                 // Each wait returns at once when its side is idle, and early
                 // when this child is cancelled.
                 while !Task.isCancelled,
-                      registry.hasOutstandingSends || tracker.hasOutstandingWrites {
+                      registry.hasOutstandingSends || tracker.hasOutstandingWrites || storeUpdates.isUpdating {
                     await registry.waitUntilOutstandingSendsFinish()
                     await tracker.waitUntilIdle()
+                    await storeUpdates.waitUntilIdle()
                 }
                 return .work
             }
@@ -72,11 +80,13 @@ enum AppTerminationWait {
         case .deadline:
             let sendsOutstanding = registry.hasOutstandingSends
             let draftWritesOutstanding = tracker.hasOutstandingWrites
+            let storeUpdateOutstanding = storeUpdates.isUpdating
             // The last of it may have finished as the deadline passed.
-            guard sendsOutstanding || draftWritesOutstanding else { return .finished }
+            guard sendsOutstanding || draftWritesOutstanding || storeUpdateOutstanding else { return .finished }
             return .timedOut(
                 sendsOutstanding: sendsOutstanding,
-                draftWritesOutstanding: draftWritesOutstanding
+                draftWritesOutstanding: draftWritesOutstanding,
+                storeUpdateOutstanding: storeUpdateOutstanding
             )
         }
     }

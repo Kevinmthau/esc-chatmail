@@ -93,6 +93,14 @@ actor AvatarStorage {
         Self.createDirectoryIfNeeded(at: avatarsDirectory)
     }
 
+    /// Removes the folder of cached avatars and does not make it again, answering whether
+    /// it is gone: nothing writes an avatar file any more (`RetiredContactAvatarFiles`).
+    /// The same removal as `deleteAllAvatars`, which a sign-out runs.
+    func removeAvatarsDirectory() -> Bool {
+        FileSystemErrorHandler.removeItem(at: avatarsDirectory, category: .general)
+        return !fileManager.fileExists(atPath: avatarsDirectory.path)
+    }
+
     /// Calculates total storage used by avatars
     func calculateStorageSize() -> Int64 {
         var totalSize: Int64 = 0

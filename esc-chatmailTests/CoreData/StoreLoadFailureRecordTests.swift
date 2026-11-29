@@ -114,7 +114,8 @@ final class StoreLoadFailureRecordTests: XCTestCase {
 
         XCTAssertEqual(Set(storeLoad.keys), [
             "kind", "storeModelOrdinal", "buildModelOrdinal", "writtenByThisBuild", "errorDomain",
-            "errorCode", "count", "secondsSinceFirstFailure", "secondsSinceLastFailure"
+            "errorCode", "count", "secondsSinceFirstFailure", "secondsSinceLastFailure",
+            "spaceRefusals", "secondsSinceLastSpaceRefusal"
         ])
         XCTAssertEqual(storeLoad["kind"] as? String, "migrationFailed")
         XCTAssertEqual(storeLoad["storeModelOrdinal"] as? Int, 8)

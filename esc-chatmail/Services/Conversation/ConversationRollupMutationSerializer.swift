@@ -43,9 +43,40 @@ actor ConversationRollupMutationSerializer {
     private var tailsByConversationKey: [String: Task<Void, Never>] = [:]
     private var tokensByConversationKey: [String: UUID] = [:]
 
+    /// Where a mutation was asked for, which a stall report names: the file and line of the
+    /// call, taken by each entry point's `fileID:` and `line:` defaults, so every call site has
+    /// a label of its own and none has to write one. Kept as the literal and the number, and
+    /// made into text only when a report is made: every mutation records one.
+    struct CallSite: Sendable, CustomStringConvertible {
+        let fileID: StaticString
+        let line: UInt
+
+        var description: String { "\(fileID):\(line)" }
+    }
+
+    private struct QueuedMutation: Sendable {
+        let token: UUID
+        let site: CallSite
+        let queuedAt: ContinuousClock.Instant
+    }
+
+    /// Reports a mutation that has waited for its keys' turns longer than the watch's threshold
+    /// (architecture review 2026-11, concurrency-model#2, step 3). It only logs.
+    private let stallWatch: GateStallWatch
+    /// Every mutation queued or running for a key, oldest first: the first holds the key's
+    /// turn and the rest wait behind it. For the stall report alone; the order the mutations
+    /// run in is `tailsByConversationKey`'s.
+    private var queuesByConversationKey: [String: [QueuedMutation]] = [:]
+
+    init(stallWatch: GateStallWatch = .standard) {
+        self.stallWatch = stallWatch
+    }
+
     func perform<Value: Sendable>(
         conversationKeys: Set<String>,
         onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async -> Value
     ) async -> Value {
         guard !conversationKeys.isEmpty else {
@@ -54,10 +85,17 @@ actor ConversationRollupMutationSerializer {
 
         let previousTasks = conversationKeys.compactMap { tailsByConversationKey[$0] }
         let token = UUID()
+        let watch = enqueue(
+            token: token,
+            site: CallSite(fileID: fileID, line: line),
+            keys: conversationKeys,
+            waits: !previousTasks.isEmpty
+        )
         let task = Task<Value, Never> {
             for previousTask in previousTasks {
                 await previousTask.value
             }
+            watch?.cancel()
             return await operation()
         }
         let completionTask = Task<Void, Never> {
@@ -76,6 +114,7 @@ actor ConversationRollupMutationSerializer {
             tailsByConversationKey[key] = nil
             tokensByConversationKey[key] = nil
         }
+        dequeue(token: token, keys: conversationKeys)
 
         return value
     }
@@ -83,6 +122,8 @@ actor ConversationRollupMutationSerializer {
     func performThrowing<Value: Sendable>(
         conversationKeys: Set<String>,
         onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         guard !conversationKeys.isEmpty else {
@@ -92,6 +133,12 @@ actor ConversationRollupMutationSerializer {
 
         let previousTasks = conversationKeys.compactMap { tailsByConversationKey[$0] }
         let token = UUID()
+        let watch = enqueue(
+            token: token,
+            site: CallSite(fileID: fileID, line: line),
+            keys: conversationKeys,
+            waits: !previousTasks.isEmpty
+        )
         let completionGate = CompletionGate()
         let completionTask = Task<Void, Never> {
             await completionGate.wait()
@@ -107,12 +154,14 @@ actor ConversationRollupMutationSerializer {
             for previousTask in previousTasks {
                 await previousTask.value
             }
+            watch?.cancel()
             try Task.checkCancellation()
             let value = try await operation()
             await completionGate.open()
             releaseTails(for: conversationKeys, token: token)
             return value
         } catch {
+            watch?.cancel()
             await completionGate.open()
             releaseTails(for: conversationKeys, token: token)
             throw error
@@ -121,22 +170,30 @@ actor ConversationRollupMutationSerializer {
 
     func performCleanupSensitiveMutation<Value: Sendable>(
         onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async -> Value
     ) async -> Value {
         await perform(
             conversationKeys: [Self.cleanupSensitiveMutationKey],
             onEnqueued: onEnqueued,
+            fileID: fileID,
+            line: line,
             operation: operation
         )
     }
 
     func performThrowingCleanupSensitiveMutation<Value: Sendable>(
         onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         try await performThrowing(
             conversationKeys: [Self.cleanupSensitiveMutationKey],
             onEnqueued: onEnqueued,
+            fileID: fileID,
+            line: line,
             operation: operation
         )
     }
@@ -162,11 +219,15 @@ actor ConversationRollupMutationSerializer {
     func performThrowingAnchoredSendMutation<Value: Sendable>(
         conversationIDs: Set<NSManagedObjectID>,
         onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         try await performThrowing(
             conversationKeys: Self.conversationKeys(for: conversationIDs),
             onEnqueued: onEnqueued,
+            fileID: fileID,
+            line: line,
             operation: operation
         )
     }
@@ -174,9 +235,11 @@ actor ConversationRollupMutationSerializer {
     func performSyncMutation<Value: Sendable>(
         conversationIDs: Set<NSManagedObjectID>,
         in context: NSManagedObjectContext,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async -> Value
     ) async -> Value {
-        await perform(conversationKeys: Self.conversationKeys(for: conversationIDs)) {
+        await perform(conversationKeys: Self.conversationKeys(for: conversationIDs), fileID: fileID, line: line) {
             await Self.preserveNewerLocalReadState(
                 for: conversationIDs,
                 in: context
@@ -188,9 +251,15 @@ actor ConversationRollupMutationSerializer {
     func performThrowingSyncMutation<Value: Sendable>(
         conversationIDs: Set<NSManagedObjectID>,
         in context: NSManagedObjectContext,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await performThrowing(conversationKeys: Self.conversationKeys(for: conversationIDs)) {
+        try await performThrowing(
+            conversationKeys: Self.conversationKeys(for: conversationIDs),
+            fileID: fileID,
+            line: line
+        ) {
             await Self.preserveNewerLocalReadState(
                 for: conversationIDs,
                 in: context
@@ -210,6 +279,55 @@ actor ConversationRollupMutationSerializer {
             tailsByConversationKey[key] = nil
             tokensByConversationKey[key] = nil
         }
+        dequeue(token: token, keys: conversationKeys)
+    }
+
+    /// Records a mutation in its keys' queues and, where it has to wait for an earlier one,
+    /// starts the watch that reports the wait if it outlasts the threshold. The caller cancels
+    /// the watch once its wait is over; the watch never ends the wait itself.
+    private func enqueue(
+        token: UUID,
+        site: CallSite,
+        keys: Set<String>,
+        waits: Bool
+    ) -> Task<Void, Never>? {
+        let entry = QueuedMutation(token: token, site: site, queuedAt: stallWatch.now())
+        for key in keys {
+            queuesByConversationKey[key, default: []].append(entry)
+        }
+        guard waits else { return nil }
+        return stallWatch.watch { [weak self] in
+            await self?.stallReport(for: entry, keys: keys)
+        }
+    }
+
+    private func dequeue(token: UUID, keys: Set<String>) {
+        for key in keys {
+            queuesByConversationKey[key]?.removeAll { $0.token == token }
+            if queuesByConversationKey[key]?.isEmpty == true {
+                queuesByConversationKey[key] = nil
+            }
+        }
+    }
+
+    /// Names the call site holding a turn this mutation waits for, the oldest of them where it
+    /// waits for several, and how long each has been queued. Nil once it is first in every
+    /// queue: it is no longer waiting. Names no key: a key is a conversation's URI. A holder is
+    /// taken out of its queues only when its call resumes after its operation, so one starved of
+    /// the scheduler can be named after its work is done (`GateStallWatch`).
+    private func stallReport(for entry: QueuedMutation, keys: Set<String>) -> String? {
+        var holders: [UUID: QueuedMutation] = [:]
+        for key in keys {
+            guard let queue = queuesByConversationKey[key],
+                  let index = queue.firstIndex(where: { $0.token == entry.token }),
+                  index > 0 else { continue }
+            holders[queue[0].token] = queue[0]
+        }
+        guard let holder = holders.values.min(by: { $0.queuedAt < $1.queuedAt }) else { return nil }
+        let others = holders.count - 1
+        return "Conversation mutation at \(entry.site) has waited \(stallWatch.secondsSince(entry.queuedAt)) s "
+            + "behind \(holder.site), queued \(stallWatch.secondsSince(holder.queuedAt)) s ago"
+            + (others > 0 ? ", and \(others) other holder(s)" : "")
     }
 
     /// A sync context can prepare mailbox state before a serialized local read

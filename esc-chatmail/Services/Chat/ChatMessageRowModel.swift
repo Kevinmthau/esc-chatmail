@@ -234,7 +234,6 @@ struct ChatMessageRowModel: Equatable {
     let senderGroupingKeyInput: String?
     let senderInfoEmail: String?
     let senderInfoDisplayName: String?
-    let senderInfoAvatarURL: String?
     let isNewsletter: Bool
     let hasHTMLSource: Bool
     let isForwardedEmail: Bool
@@ -320,7 +319,6 @@ struct ChatMessageRowModel: Equatable {
         return MessageBubbleSenderRequest(
             email: senderInfoEmail,
             personDisplayName: senderInfoDisplayName,
-            personAvatarURL: senderInfoAvatarURL,
             headerDisplayName: senderName
         )
     }
@@ -452,7 +450,6 @@ enum ChatMessageRowModelMapper {
             senderGroupingKeyInput: effectiveSenderEmail,
             senderInfoEmail: effectiveSenderEmail,
             senderInfoDisplayName: effectiveSenderPerson?.displayName,
-            senderInfoAvatarURL: effectiveSenderPerson?.avatarURL,
             isNewsletter: message.isNewsletter,
             hasHTMLSource: message.hasHTMLSource,
             isForwardedEmail: message.isForwardedEmail,
@@ -485,7 +482,6 @@ enum ChatMessageRowModelMapper {
                 senderEmail: effectiveSenderEmail,
                 senderDisplayName: effectiveSenderPerson?.displayName,
                 senderHeaderDisplayName: message.senderName,
-                senderAvatarURL: effectiveSenderPerson?.avatarURL,
                 attachmentSnapshots: attachments.map(\.bubbleSnapshot)
             ),
             displayIdentity: ChatMessageDisplayIdentity.resolve(

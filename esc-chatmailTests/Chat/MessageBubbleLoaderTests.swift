@@ -19,7 +19,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
                         from: MessageBubbleSenderRequest(
                             email: "sender\(index)@example.com",
                             personDisplayName: nil,
-                            personAvatarURL: nil,
                             headerDisplayName: "Sender \(index)"
                         )
                     )
@@ -45,8 +44,7 @@ final class MessageBubbleLoaderTests: XCTestCase {
         let result = await loader.loadSenderInfo(
             from: MessageBubbleSenderRequest(
                 email: "john.smith@example.com",
-                personDisplayName: nil,
-                personAvatarURL: nil
+                personDisplayName: nil
             )
         )
 
@@ -62,7 +60,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
             from: MessageBubbleSenderRequest(
                 email: "john.smith@example.com",
                 personDisplayName: nil,
-                personAvatarURL: nil,
                 headerDisplayName: "John Smith"
             )
         )
@@ -79,7 +76,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
             from: MessageBubbleSenderRequest(
                 email: "a16z@substack.com",
                 personDisplayName: nil,
-                personAvatarURL: nil,
                 headerDisplayName: "a16z"
             )
         )
@@ -96,7 +92,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
             from: MessageBubbleSenderRequest(
                 email: "john@example.com",
                 personDisplayName: "John Appleseed",
-                personAvatarURL: nil,
                 headerDisplayName: "john"
             )
         )
@@ -104,7 +99,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
             from: MessageBubbleSenderRequest(
                 email: "noreply@example.com",
                 personDisplayName: nil,
-                personAvatarURL: nil,
                 headerDisplayName: "noreply"
             )
         )
@@ -128,8 +122,7 @@ final class MessageBubbleLoaderTests: XCTestCase {
         let result = await loader.loadSenderInfo(
             from: MessageBubbleSenderRequest(
                 email: "john.smith@example.com",
-                personDisplayName: nil,
-                personAvatarURL: nil
+                personDisplayName: nil
             )
         )
 
@@ -152,7 +145,6 @@ final class MessageBubbleLoaderTests: XCTestCase {
             from: MessageBubbleSenderRequest(
                 email: "bubble-priority@example.com",
                 personDisplayName: nil,
-                personAvatarURL: nil,
                 headerDisplayName: "Header Alias"
             )
         )

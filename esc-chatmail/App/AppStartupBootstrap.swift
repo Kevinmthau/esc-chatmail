@@ -5,12 +5,6 @@ import Foundation
 @MainActor
 private var hasHandledFreshInstallThisProcess = false
 
-/// Set once an attempt has touched the lazy persistent container. Later
-/// attempts (this loop's, or a foreground launch joining after a cold BGTask
-/// attempt failed) must reload explicitly: the container loads only once.
-@MainActor
-private var hasStartedStoreLoadThisProcess = false
-
 @MainActor
 private func prepareProductionAppPersistence() async -> Bool {
     if !hasHandledFreshInstallThisProcess {
@@ -26,24 +20,9 @@ private func prepareProductionAppPersistence() async -> Bool {
         SettingsAppAccountPublisher.shared.publishAppVersion()
     }
 
-    // Start loading only after fresh-install cleanup has had a chance to reset
-    // persistent state, then wait before exposing the store to either
-    // foreground services or background sync.
-    if hasStartedStoreLoadThisProcess {
-        CoreDataStack.shared.retryLoadAfterFailure()
-    } else {
-        hasStartedStoreLoadThisProcess = true
-        _ = CoreDataStack.shared.persistentContainer
-    }
-    do {
-        try await CoreDataStack.shared.waitForStoreToLoad(timeout: .infinity)
-        AppLoadingModel.shared.clearStoreLoadFailure()
-        return true
-    } catch {
-        Log.error("Core Data store failed to load", category: .coreData, error: error)
-        AppLoadingModel.shared.showStoreLoadFailure(error)
-        return false
-    }
+    // The attempt itself, and the guard a migration needs before the store is
+    // touched or reloaded (`ForegroundStoreLoader`).
+    return await ForegroundStoreLoader.shared.attempt()
 }
 
 /// The process-wide services every entry into the app starts once persistence is ready
@@ -64,6 +43,10 @@ private func startProductionProcessServices() {
     guard !RuntimeEnvironment.isRunningUnitTests else { return }
     RetiredAccountDirectory.sweepLeftovers()
     CacheCoordinator.shared.start()
+    // Once per install, in the background, waited for by nothing.
+    Task.detached(priority: .background) {
+        await RetiredContactAvatarFiles.removeIfNeeded()
+    }
 }
 
 @MainActor
