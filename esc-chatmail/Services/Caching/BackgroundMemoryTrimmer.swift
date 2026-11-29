@@ -9,6 +9,15 @@ import Foundation
 /// once the app has started back to the foreground (or entered the background again, which starts
 /// a trim of its own): the system can suspend the process part-way, and a trim left to finish at
 /// the next resume would empty the caches the returning screens are filling.
+///
+/// The skip is checked between steps, not inside one. The attachment step's
+/// `clearCache(level: .aggressive)` awaits three caches in turn, and `AttachmentCacheActor` takes
+/// other calls during those awaits, so a preview a returning screen stores after the foreground
+/// has arrived can still be cleared by that step: the cost is one more decode of that preview,
+/// accepted. And no background time is asked of iOS around the trim (no
+/// `beginBackgroundTask`): it is milliseconds of work inside the seconds iOS gives after
+/// `didEnterBackground`, and where the system suspends a trim before it ends, the steps it had
+/// not begun are skipped at the resume by design.
 @MainActor
 final class BackgroundMemoryTrimmer {
     static let shared = BackgroundMemoryTrimmer()

@@ -111,7 +111,13 @@ final class BackgroundMemoryTrimTests: XCTestCase {
             return imageData
         })
         let imageMemory = NSCache<NSString, PlatformImage>()
-        let imageCache = EnhancedImageCache(memoryCache: imageMemory)
+        let diskDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BackgroundMemoryTrimTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: diskDirectory) }
+        let imageCache = EnhancedImageCache(
+            memoryCache: imageMemory,
+            diskCache: DiskImageCache(cacheDirectory: diskDirectory, startsPeriodicCleanup: false)
+        )
         let parses = ParseCounter()
         let parsedEmails = ParsedEmailProvider(parser: { html in
             parses.increment()
@@ -120,10 +126,10 @@ final class BackgroundMemoryTrimTests: XCTestCase {
         let renderedMessages = RenderedMessageCache()
         let produced = LoadCounter()
         let trim = BackgroundMemoryTrim(
-            attachmentCache: attachmentCache,
-            imageCache: imageCache,
-            parsedEmails: parsedEmails,
-            renderedMessages: renderedMessages
+            attachmentCache: { attachmentCache },
+            imageCache: { imageCache },
+            parsedEmails: { parsedEmails },
+            renderedMessages: { renderedMessages }
         )
 
         let previewPath = AttachmentPaths.previewPath(messageId: "message-1", attachmentId: "attachment-1")
@@ -169,6 +175,37 @@ final class BackgroundMemoryTrimTests: XCTestCase {
         XCTAssertTrue(attachmentCurrent)
         XCTAssertTrue(parsedCurrent)
         XCTAssertTrue(renderedCurrent)
+    }
+
+    /// Making the trim asks for no cache: each step asks for its own as it runs, so starting the
+    /// trimmer at launch (a background task's cold launch included) creates none of the shared
+    /// caches, `DiskImageCache.shared`'s directory and sweep among them.
+    ///
+    /// Revert-check: resolving a cache in `BackgroundMemoryTrim.init` (`let cache =
+    /// attachmentCache()` ahead of the steps) fails the first assertion.
+    func testTrim_asksForEachCacheOnlyWhenItsStepRuns() async {
+        let asked = AskRecord()
+        let attachmentCache = AttachmentCacheActor(loadAttachmentData: { _ in nil })
+        let diskDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BackgroundMemoryTrimTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: diskDirectory) }
+        let imageCache = EnhancedImageCache(
+            diskCache: DiskImageCache(cacheDirectory: diskDirectory, startsPeriodicCleanup: false)
+        )
+        let parsedEmails = ParsedEmailProvider()
+        let renderedMessages = RenderedMessageCache()
+
+        let trim = BackgroundMemoryTrim(
+            attachmentCache: { asked.append("attachments"); return attachmentCache },
+            imageCache: { asked.append("images"); return imageCache },
+            parsedEmails: { asked.append("parsed"); return parsedEmails },
+            renderedMessages: { asked.append("rendered"); return renderedMessages }
+        )
+        XCTAssertEqual(asked.values, [], "Making the trim asked for no cache")
+
+        await trim.run()
+
+        XCTAssertEqual(asked.values, ["attachments", "images", "parsed", "rendered"])
     }
 
     /// A rendered-message producer running at the trim still answers its caller, and what it
@@ -297,6 +334,26 @@ private final class ParseCounter: @unchecked Sendable {
     func increment() {
         lock.lock()
         count += 1
+        lock.unlock()
+    }
+}
+
+/// Appended to by the trim's cache providers, which are synchronous.
+///
+/// `@unchecked Sendable`: `lock` guards `names`.
+private final class AskRecord: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [String] = []
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return names
+    }
+
+    func append(_ name: String) {
+        lock.lock()
+        names.append(name)
         lock.unlock()
     }
 }

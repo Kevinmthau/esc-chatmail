@@ -89,8 +89,10 @@ struct esc_chatmailApp: App {
             // MetricKit's crash, hang and exit payloads, kept on the device for Share
             // Diagnostics. Its file work is on a utility queue and never awaited.
             MetricKitDiagnosticsRecorder.shared.start()
-            // The in-memory caches, emptied each time the app enters the background, so a
-            // suspended process and a background task's wake in it keep none of them.
+            // Four in-memory caches (`BackgroundMemoryTrim`) emptied each time the app enters
+            // the background, so a suspended process and a background task's wake in it start
+            // without what they held; a parse or a preview decode under way then still stores
+            // its result. Starting it creates none of the caches.
             BackgroundMemoryTrimmer.shared.start()
             #endif
             #if os(macOS)

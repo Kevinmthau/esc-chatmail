@@ -109,10 +109,12 @@ private struct RenderedMessageInFlightWork: Sendable {
     let task: Task<AnyRenderedArtifactBox, Never>
     let invalidationSnapshot: RenderedMessageInvalidationSnapshot
     /// `RenderedMessageCache.memoryPurgeGeneration` when the work began: work begun before a
-    /// memory warning hands its value to its callers and stores nothing.
+    /// memory warning or a background trim hands its value to its callers and stores nothing.
     let memoryPurgeGeneration: UInt64
     /// Whether the producer is cancelled once none of its callers is left. A warm's is not: it
-    /// exists to have the original ready for a tap, so it finishes and stores without a caller.
+    /// exists to have the original ready for a tap, so it finishes without a caller, and stores
+    /// what it made unless a memory warning or a background trim came while it ran (an app
+    /// switch during the warm leaves the tap to make the original again).
     let cancelsWithItsCallers: Bool
     /// The callers awaiting the work.
     var waiterCount: Int
@@ -123,7 +125,7 @@ private struct RenderedMessageInFlightWork: Sendable {
 
 /// A producer's value for one caller, and whether that caller may store it: only the caller that
 /// started the work, while the work is still registered for its key and began after the last
-/// memory warning.
+/// memory warning or background trim.
 private struct RenderedMessageProducedArtifact: Sendable {
     let box: AnyRenderedArtifactBox
     let mayStore: Bool
@@ -149,14 +151,15 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// leaving) and cancelled, kept until they return so that close can await them: a producer
     /// holds the account's HTML whether or not its value is stored.
     private var retired: [UUID: Task<AnyRenderedArtifactBox, Never>] = [:]
-    /// Bumped by each memory warning (`handleMemoryWarning`).
+    /// Bumped by each memory warning (`handleMemoryWarning`) and each background trim
+    /// (`trimForBackground`), through `removeStoredEntries`.
     private var memoryPurgeGeneration: UInt64 = 0
     /// Callers that hold an invalidation snapshot across an await, from registering or joining a
     /// work to checking its snapshot. The generation maps are compacted only while there is none.
     private var snapshotHolderCount = 0
-    /// A memory warning found a snapshot held and left the compaction to the moment the last
-    /// one is released (`releaseSnapshotHold`); left for the next warning, the maps grew until a
-    /// warning found none.
+    /// A memory warning (or a background trim) found a snapshot held and left the compaction to
+    /// the moment the last one is released (`releaseSnapshotHold`); left for the next warning,
+    /// the maps grew until a warning found none.
     private var isCompactionOwed = false
     /// How long a producer whose callers have all left runs on before it is cancelled. A caller
     /// for the same key that comes within it takes the producer back with its full value: a
@@ -591,7 +594,20 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// nil, which the preview pipeline read as no content: the generic snapshot or "Preview
     /// unavailable" until the row was mounted again. Work begun before the warning now hands its
     /// value to its callers and stores nothing (`memoryPurgeGeneration`), so the cache stays
-    /// empty after it.
+    /// empty after it, but for the preview snapshot records.
+    ///
+    /// A message's preview snapshot records (`snapshotMetadataByVariant`, a few hundred bytes
+    /// each) are kept, each entry that has some cut down to them (`snapshotRecordsOnly`): they
+    /// are the reader's only way to its placeholder bitmap (`snapshotMetadataNewestFirst`), and
+    /// the card's snapshot task, which alone records them, does not run again for a card still
+    /// mounted, so after a purge that took them a tap on the card showed "Loading full email…"
+    /// instead of the bitmap, and on a failed load "Unavailable" instead of the bitmap with
+    /// Reload. A memory warning keeps them as the trim does: it comes with the app in front and
+    /// the cards mounted, which is that case exactly, and the bitmaps they name are
+    /// `EmailPreviewSnapshotCache`'s, which handles memory pressure itself; a record whose bitmap
+    /// is gone is skipped by the reader (`FullEmailReaderSnapshotPlaceholderLookup`). They stay
+    /// within the cache's count and byte limits, which evict them least recently used, and an
+    /// account transition's `clear` takes them with everything else.
     ///
     /// The generation maps grow with every per-message invalidation, and advancing the global
     /// generation is the only safe way to empty them (pruning one key can let an old snapshot
@@ -614,14 +630,30 @@ actor RenderedMessageCache: MemoryWarningHandler {
     /// The app's entry into the background, on iOS (`BackgroundMemoryTrim`): what a memory
     /// warning does, for the same reason. Reused for every app switch, the warning's old clear
     /// would have dropped the bubble loads in flight at each one; this one leaves them to answer
-    /// their callers, and stores nothing they produce, so the suspended process keeps no entry.
+    /// their callers, and stores nothing they produce, so the suspended process keeps no entry
+    /// but the preview snapshot records, which every app switch would otherwise take from the
+    /// reader of a card still on screen (see `handleMemoryWarning`).
     func trimForBackground() {
         removeStoredEntries(reason: .backgroundTrim)
     }
 
     private func removeStoredEntries(reason: RenderedMessageInvalidationReason) {
-        let keys = Set(entries.keys)
-        remove(keys, reason: reason)
+        var keysToRemove: [RenderedMessageKey] = []
+        var keptEntries: [(key: RenderedMessageKey, entry: RenderedMessageCacheEntry)] = []
+        for (key, entry) in entries {
+            if let kept = Self.snapshotRecordsOnly(of: entry) {
+                keptEntries.append((key, kept))
+            } else {
+                keysToRemove.append(key)
+            }
+        }
+        remove(keysToRemove, reason: reason)
+        for (key, kept) in keptEntries {
+            if let replaced = entries.updateValue(kept, forKey: key) {
+                totalEstimatedSizeBytes -= replaced.estimatedSizeBytes
+            }
+            totalEstimatedSizeBytes += kept.estimatedSizeBytes
+        }
         memoryPurgeGeneration &+= 1
         if snapshotHolderCount == 0 {
             advanceGlobalInvalidationGeneration()
@@ -1059,6 +1091,19 @@ actor RenderedMessageCache: MemoryWarningHandler {
 
     private func currentEstimatedSizeBytes() -> Int {
         totalEstimatedSizeBytes
+    }
+
+    /// `entry` with its preview snapshot records and nothing else, at the same recency, or nil
+    /// where it has none (`removeStoredEntries`).
+    private static func snapshotRecordsOnly(of entry: RenderedMessageCacheEntry) -> RenderedMessageCacheEntry? {
+        guard !entry.artifacts.snapshotMetadataByVariant.isEmpty else { return nil }
+        var artifacts = RenderedMessageArtifacts(sourceSignature: entry.artifacts.sourceSignature)
+        artifacts.snapshotMetadataByVariant = entry.artifacts.snapshotMetadataByVariant
+        return RenderedMessageCacheEntry(
+            artifacts: artifacts,
+            accessSequence: entry.accessSequence,
+            estimatedSizeBytes: estimatedSizeBytes(for: artifacts)
+        )
     }
 
     private static func estimatedSizeBytes(for artifacts: RenderedMessageArtifacts) -> Int {

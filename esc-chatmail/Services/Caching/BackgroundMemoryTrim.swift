@@ -13,33 +13,44 @@ import Foundation
 /// and no step may be one of the close methods, which advance the generation and cancel work
 /// (`ParsedEmailProvider.closeAccountWorkAndClear`, `RenderedMessageCache.closeAccountWorkAndClear`).
 ///
-/// The web-view pool is left out on purpose: it releases its idle views at the same notification
-/// by itself (`FullEmailWebViewManager.releaseIdleWebViews`), and keeps its prepared payloads so
-/// that a reopen skips the HTML preparation, which its `clear()` would drop. A ceiling read from
-/// `os_proc_available_memory` is not built: nothing has been measured.
+/// What a load in flight at the trim does is each cache's own rule, and two of them still store:
+/// a parse running at `clearAll` stores its result when it ends (it is still the key's work), and
+/// so does an attachment preview's decode, whose generation the clear leaves current. Only the
+/// rendered message cache stores nothing begun before it (`memoryPurgeGeneration`). So the
+/// suspended process can still hold what was being made at the moment it left the foreground.
+///
+/// It empties the four caches below and no other: `HTMLContentResultCache`, `HTMLContentHandler`'s cache,
+/// `ProfilePhotoResolver`, `PersonCache`, `MessageBubbleHTMLAnalysisCache` and the memory tier of
+/// `EmailPreviewSnapshotCache` are left as they are, as are the rendered message cache's preview
+/// snapshot records (`RenderedMessageCache.trimForBackground`). The web-view pool is left out on
+/// purpose: it releases its idle views at the same notification by itself
+/// (`FullEmailWebViewManager.releaseIdleWebViews`), and keeps its prepared payloads (at most four)
+/// so that a reopen skips the HTML preparation, which its `clear()` would drop. A ceiling read
+/// from `os_proc_available_memory` is not built: nothing has been measured.
 struct BackgroundMemoryTrim: Sendable {
-    static let shared = BackgroundMemoryTrim(
-        attachmentCache: .shared,
-        imageCache: .shared,
-        parsedEmails: .shared,
-        renderedMessages: .shared
-    )
+    /// Creates no cache: each step asks for its cache when it runs. The trimmer is started at
+    /// every iOS launch, a background task's cold launch included, and `EnhancedImageCache.shared`
+    /// alone makes `DiskImageCache.shared`, which creates `Caches/ImageCache` and starts its
+    /// hourly sweep with an immediate pass over every file, which a sync-only wake never did.
+    static let shared = BackgroundMemoryTrim()
 
     /// In the order they run: the attachment previews and downsampled images, the remote images'
     /// memory tier (their disk tier stays), the parsed emails, and the rendered message artifacts.
     let steps: [@Sendable () async -> Void]
 
+    /// Each cache is asked for by its step as the step runs, the shared one by default (tests pass
+    /// their own instances).
     init(
-        attachmentCache: AttachmentCacheActor,
-        imageCache: EnhancedImageCache,
-        parsedEmails: ParsedEmailProvider,
-        renderedMessages: RenderedMessageCache
+        attachmentCache: @escaping @Sendable () -> AttachmentCacheActor = { .shared },
+        imageCache: @escaping @Sendable () -> EnhancedImageCache = { .shared },
+        parsedEmails: @escaping @Sendable () -> ParsedEmailProvider = { .shared },
+        renderedMessages: @escaping @Sendable () -> RenderedMessageCache = { .shared }
     ) {
         steps = [
-            { await attachmentCache.clearCache(level: .aggressive) },
-            { await imageCache.clearMemory() },
-            { await parsedEmails.clearAll() },
-            { await renderedMessages.trimForBackground() }
+            { await attachmentCache().clearCache(level: .aggressive) },
+            { await imageCache().clearMemory() },
+            { await parsedEmails().clearAll() },
+            { await renderedMessages().trimForBackground() }
         ]
     }
 
