@@ -336,12 +336,13 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             if let statusCode {
                 switch statusCode {
                 case 403:
-                    throw self.classify403(from: data)
+                    throw self.classifyAndLog403(from: data)
 
                 case 404:
                     throw APIError.notFound(self.gmailErrorMessage(from: data) ?? "resource")
 
                 case 400...499:
+                    self.logClientErrorStatus(statusCode)
                     let errorMessage = self.gmailErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
                     throw APIError.invalidData("Gmail API \(statusCode): \(errorMessage)")
 
@@ -759,6 +760,26 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// Gmail uses 403 for both retryable rate limiting and terminal
     /// policy/scope failures; the nested `errors[].reason` disambiguates.
     /// See https://developers.google.com/workspace/gmail/api/guides/handle-errors
+    /// `classify403(from:)`, and the status logged where it is thrown: the thrown error's message
+    /// is never logged, and its case alone does not say which 4xx it was (architecture review
+    /// 2026-11, observability-errors#4). A 403 Gmail names a rate limit is not logged here:
+    /// the retry engine retries it, and logs each attempt with its case, so a line here would
+    /// be one per attempt. Every other 403 is thrown once per request.
+    nonisolated func classifyAndLog403(from data: Data) -> APIError {
+        let error = classify403(from: data)
+        if case .rateLimited = error {
+            return error
+        }
+        logClientErrorStatus(403)
+        return error
+    }
+
+    /// The status of a 4xx thrown as an error that carries it only in its message, which is
+    /// never logged. Called once per request: these statuses are not retried.
+    nonisolated func logClientErrorStatus(_ statusCode: Int) {
+        Log.warning("Gmail API returned HTTP \(statusCode)", category: .api)
+    }
+
     nonisolated func classify403(from data: Data) -> APIError {
         let message = gmailErrorMessage(from: data) ?? "Missing required OAuth permissions"
         switch gmailErrorDetail(from: data)?.primaryReason {
