@@ -1274,21 +1274,34 @@ final class IncrementalSyncCursorTests: XCTestCase {
 
     /// A history recovery whose page rollup cannot read its conversations
     /// applies nothing, and what the page claimed is tracked again, so the
-    /// recovery's final save rolls it up.
+    /// recovery's final save rolls it up. Here the recovery refetches a stored
+    /// INBOX message that Gmail now has archived: the update path moves only
+    /// the unread count, so without the final save's rollup the chat stayed in
+    /// the inbox with no INBOX message.
     ///
     /// Revert-check: the re-tracking after a failed
     /// `updateRollupsForModifiedConversations` in the recovery's
     /// `pageCompletion` (`IncrementalSyncOrchestrator.performHistoryRecoverySync`).
-    /// Without it the final save skips the conversation.
+    /// Without it the final save skips the conversation and `hasInbox` stays
+    /// true.
     @MainActor
     func testRecoveryPageRollupReadFails_theFinalSaveRollsTheConversationUp() async throws {
+        let conversationID = try await seedInboxConversation(messageID: "m-rec")
         apiClient.listHistoryError = APIError.historyIdExpired
         apiClient.listMessagesResponse = MessagesListResponse(
             messages: [MessageListItem(id: "m-rec", threadId: "t-m-rec")],
             nextPageToken: nil,
             resultSizeEstimate: 1
         )
-        apiClient.getMessageResponses["m-rec"] = makeFullMessage(id: "m-rec")
+        apiClient.getMessageResponses["m-rec"] = GmailMessageBuilder()
+            .withId("m-rec")
+            .withThreadId("t-m-rec")
+            .withLabels([])
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Subject m-rec")
+            .withSnippet("Snippet m-rec")
+            .build()
         apiClient.profileResponse = GmailProfile(
             emailAddress: Self.myEmail,
             messagesTotal: 1,
@@ -1308,12 +1321,17 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(context.failedRollupFetchCount, 1, "The page's rollup read did not fail")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "7777")
-        let conversationID = try await context.perform {
+        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        let readContext = coreDataStack.newBackgroundContext()
+        let (hasInbox, messageConversationID) = try await readContext.perform {
             let request = Message.fetchRequest()
             request.predicate = MessagePredicates.id("m-rec")
-            return try XCTUnwrap(try context.fetch(request).first?.conversation?.objectID)
+            let message = try XCTUnwrap(try readContext.fetch(request).first)
+            let conversation = try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation)
+            return (conversation.hasInbox, message.conversation?.objectID)
         }
-        XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
+        XCTAssertEqual(messageConversationID, conversationID, "The refetch moved the message")
+        XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
     }
 
     /// A stored conversation in the inbox whose only message carries INBOX,

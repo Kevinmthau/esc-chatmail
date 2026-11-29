@@ -119,14 +119,28 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
 
     /// A page rollup that cannot read its conversations applies nothing, and
     /// what the page claimed is tracked again, so the final save rolls it up.
+    /// Here the page refetches a stored INBOX message that Gmail now has
+    /// archived: the update path moves only the unread count, so without the
+    /// final save's rollup its chat stayed in the inbox with no INBOX message.
     ///
     /// Revert-check: the re-tracking after a failed
     /// `updateRollupsForModifiedConversations` in the page completion of
     /// `InitialSyncOrchestrator.fetchAndProcessMessages`. Without it the final
-    /// save skips the page's conversations.
+    /// save skips the page's conversations and the archived chat's `hasInbox`
+    /// stays true.
     @MainActor
     func testPageRollupReadFails_theFinalSaveRollsThePagesConversationsUp() async throws {
         configureOnePageMailbox()
+        apiClient.getMessageResponses["m1"] = GmailMessageBuilder()
+            .withId("m1")
+            .withThreadId("t1")
+            .withLabels([])
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Lunch plans")
+            .withSnippet("See you at noon")
+            .build()
+        let archivedConversationID = try await seedInboxConversation(messageID: "m1")
         let context = RollupFetchRecordingContext(
             coordinator: testStack.persistentContainer.persistentStoreCoordinator,
             failsFirstRollupFetch: true
@@ -140,11 +154,42 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
         for conversationID in conversationIDs {
             XCTAssertEqual(context.rollupFetchCount(naming: conversationID), 1, "The final save did not roll it up")
         }
+        XCTAssertTrue(conversationIDs.contains(archivedConversationID), "The refetch moved the message")
+        let readContext = coreDataStack.newBackgroundContext()
+        let hasInbox = try await readContext.perform {
+            try XCTUnwrap(readContext.existingObject(with: archivedConversationID) as? Conversation).hasInbox
+        }
+        XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "history-500")
     }
 
     // MARK: - Fixture
+
+    /// A stored conversation in the inbox whose only message carries INBOX.
+    private func seedInboxConversation(messageID: String) async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let conversationID = try await context.perform {
+            let inbox = LabelBuilder.inboxLabel(in: context)
+            let conversation = ConversationBuilder()
+                .withParticipantHash("p|archived-elsewhere")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId(messageID)
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .inConversation(conversation)
+                .build(in: context)
+            message.labels = [inbox]
+            conversation.lastMessageDate = message.internalDate
+            conversation.latestInboxDate = message.internalDate
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return conversationID
+    }
 
     /// The two-page mailbox's first page alone, with no page after it.
     private func configureOnePageMailbox() {

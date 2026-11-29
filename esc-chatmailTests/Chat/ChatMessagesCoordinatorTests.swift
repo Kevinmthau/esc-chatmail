@@ -984,6 +984,25 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         }
     }
 
+    /// Every drag start reports a user scroll, and the session forwards each coordinator
+    /// publish to the transcript's body. A takeover that is already on publishes nothing.
+    ///
+    /// Revert-check: assigning `isUserScrollTakeoverActive = true` unconditionally in
+    /// `ChatMessagesCoordinator.handleUserScrollInteraction` publishes once more.
+    func testUserScrollInteraction_takeoverAlreadyActive_publishesNothing() async throws {
+        let (coordinator, rows) = try makeParkedTestCoordinator()
+        await revealAtContentEnd(coordinator, rows: rows)
+        coordinator.handleUserScrollInteraction()
+        XCTAssertTrue(coordinator.isUserScrollTakeoverActive)
+
+        var publishes = 0
+        let cancellable = coordinator.objectWillChange.sink { publishes += 1 }
+        coordinator.handleUserScrollInteraction()
+
+        XCTAssertEqual(publishes, 0)
+        withExtendedLifetime(cancellable) {}
+    }
+
     func testUserScrollDuringInitialRevealCancelsLatestWindowLoads() async throws {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "first@example.com",
@@ -1233,6 +1252,130 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
 
         XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+    }
+
+    /// An arrival marked read at the bottom of the open chat is announced in the same turn
+    /// (architecture review 2026-11, gap-accessibility-architecture#2). Which of a layout's IDs
+    /// are announced is `testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked`'s.
+    ///
+    /// Revert-check: dropping the `announceArrivals(markedMessageIDs)` call in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` leaves the announcements empty.
+    func testArrivalAtLatestVisibleWindow_announcesTheArrivalInTheTurnItIsMarked() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        let arrivalID = makeMessageObjectID("announced-arrival")
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(coordinator, event: event, messageIDsInLatestWindow: [arrivalID])
+
+        XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+        XCTAssertEqual(announcedArrivalIDs, markedArrivalIDs)
+    }
+
+    /// Only what the mark actually marked is announced: of a layout's arrivals, the mark answers
+    /// the unread INBOX ones alone (`ChatViewModel.markUnreadInboxMessagesAsReadIfNeeded`), so the
+    /// echo of the user's reply and a message already read are left out.
+    ///
+    /// Revert-check: `announceArrivals(verifiedMessageIDs)` in place of
+    /// `announceArrivals(markedMessageIDs)` in `ChatMessagesCoordinator.handleLatestWindowLayout`
+    /// fails this.
+    func testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked() {
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let arrivalID = makeMessageObjectID("marked-arrival")
+        let echoID = makeMessageObjectID("reply-echo")
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            markedUnreadInboxMessageIDs: { ids in ids.filter { $0 == arrivalID } },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID, echoID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(coordinator, event: event, messageIDsInLatestWindow: [arrivalID, echoID])
+
+        XCTAssertEqual(announcedArrivalIDs, [[arrivalID]])
+    }
+
+    /// An arrival the chat does not mark read (the chat covered, or in the background) is not
+    /// announced either.
+    ///
+    /// Revert-check: announcing before the `isChatActiveAndUncovered` guard in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` fails this.
+    func testArrivalWhileCovered_announcesNothing() {
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        let arrivalID = makeMessageObjectID("covered-arrival")
+        handleEmptyAppear(coordinator)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        handleRefreshAndLayout(
+            coordinator,
+            event: event,
+            messageIDsInLatestWindow: [arrivalID],
+            isChatActiveAtLayout: false
+        )
+
+        XCTAssertTrue(announcedArrivalIDs.isEmpty)
+    }
+
+    /// A reply of the user's that leaves `.sending` for Not sent is announced while someone
+    /// can be looking at the chat, and not while it is covered.
+    ///
+    /// Revert-check: dropping `isChatActiveAndUncovered` from the guard in
+    /// `ChatMessagesCoordinator.handleOwnSendStatusesChange` fails the second assertion;
+    /// dropping the `announcer.announceSendOutcomes` call fails the first.
+    func testOwnSendStatusChange_announcesAFailedReplyOnlyWhileUncovered() {
+        var spoken: [String] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            announcer: ChatAnnouncer(post: { spoken.append($0) })
+        )
+        handleEmptyAppear(coordinator)
+        let reply = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "reply-\(UUID().uuidString)")
+
+        coordinator.handleOwnSendStatusesChange(
+            old: [reply: .sending],
+            new: [reply: .notSent],
+            isChatActiveAndUncovered: true
+        )
+        XCTAssertEqual(spoken, ["Your message was not sent"])
+
+        coordinator.handleOwnSendStatusesChange(
+            old: [reply: .sending],
+            new: [reply: .deliveryUnknown],
+            isChatActiveAndUncovered: false
+        )
+        XCTAssertEqual(spoken, ["Your message was not sent"])
     }
 
     func testArrivalWhileScrolledUpDoesNotMarkUnreadAsRead() {
@@ -8418,6 +8561,9 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     private func makeUnreadCoordinator(
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void,
+        markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
+        announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
+        announcer: ChatAnnouncer? = nil,
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         now: @escaping ChatMessagesCoordinator.Now = {
             ProcessInfo.processInfo.systemUptime
@@ -8435,6 +8581,9 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: markConversationAsReadIfNeeded,
             markUnreadInboxMessagesAsReadIfNeeded: markUnreadInboxMessagesAsReadIfNeeded,
+            markedUnreadInboxMessageIDs: markedUnreadInboxMessageIDs,
+            announceArrivals: announceArrivals,
+            announcer: announcer,
             initializeReplyingTo: { _ in },
             updateReplyingToIfNewSubject: { _ in },
             loadResolvedDisplayName: {},
