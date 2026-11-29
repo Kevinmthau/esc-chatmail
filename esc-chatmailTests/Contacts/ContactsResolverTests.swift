@@ -259,6 +259,88 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.predicateSearchCount, 1)
     }
 
+    /// A predicate search that failed is no miss either.
+    // Revert-check: `return .failed` in `searchContactResult`'s catch (answered as
+    // `.notFound`, the failure is cached as a miss and the second lookup asks nothing).
+    func testLookup_failedPredicateSearch_isNotCachedAsAMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        store.failsPredicateSearch = true
+        let (resolver, _) = try makeResolver(store: store)
+
+        _ = await resolver.lookup(email: "someone@example.com")
+        store.failsPredicateSearch = false
+        _ = await resolver.lookup(email: "someone@example.com")
+
+        XCTAssertEqual(store.predicateSearchCount, 2)
+    }
+
+    /// A settled change in Contacts clears the matches, so a renamed card is read again,
+    /// and keeps the misses cached since the change was posted: the observer already moved
+    /// the generation for it, and a second move walked the address book again for them.
+    // Revert-check: `cache.removeAllObjects()` in `invalidateMatchesAfterStoreChange`
+    // (the old name is answered), and no generation move there (with
+    // `contactsGeneration.bump()` added, the miss is walked for again: two walks).
+    func testSettledStoreChange_clearsMatches_andKeepsMissesReadSinceThePost() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.card("Bob", "bob@example.com")])
+        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let before = await resolver.lookup(email: "bob@example.com")
+        XCTAssertEqual(before?.displayName, "Bob")
+
+        store.replaceAll(with: [Self.card("Robert", "bob@example.com")])
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+        await resolver.invalidateMatchesAfterStoreChange()
+        let renamed = await resolver.lookup(email: "bob@example.com")
+        _ = await resolver.lookup(email: "nobody.here@gmail.com")
+
+        XCTAssertEqual(renamed?.displayName, "Robert")
+        XCTAssertEqual(store.enumerationCount, 1, "The miss read after the post is still an answer")
+    }
+
+    /// An edit's invalidation removes that address's entries only, not every miss. Counted
+    /// in predicate searches: a miss that is still an answer asks nothing, and the email
+    /// index answers the walk for both.
+    // Revert-check: no generation move in `invalidateCache(for:)` (with
+    // `contactsGeneration.bump()` there, the other address's miss is searched for again).
+    func testInvalidateCacheForAnAddress_keepsTheOtherMisses() async throws {
+        let store = CountingContactStore(contacts: [])
+        let (resolver, _) = try makeResolver(store: store)
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 2)
+
+        await resolver.invalidateCache(for: "first.miss@gmail.com")
+        _ = await resolver.lookup(email: "second.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 2, "The other address's miss is still an answer")
+        _ = await resolver.lookup(email: "first.miss@gmail.com")
+        XCTAssertEqual(store.predicateSearchCount, 3, "The edited address is asked again")
+    }
+
+    /// A status the access request is the first to see moves the generation, as a status
+    /// `ensureAuthorization` is the first to see does.
+    // Revert-check: the `contactsGeneration.bump()` before the first assignment of
+    // `authorizationStatus` in `requestAccessIfNeeded`.
+    // HONEST SCOPE: no lookup's answer differs today (a status seen first here is seen
+    // again by the next `ensureAuthorization` only if it changes once more), so this asks
+    // the generation itself.
+    func testRequestAccessIfNeeded_aStatusSeenFirstThere_movesTheGeneration() async {
+        let authState = AuthorizationStateBox(.authorized)
+        let resolver = ContactsResolver(
+            authorizationStatusProvider: { authState.status },
+            accessRequester: { true },
+            contactReader: CountingContactStore(contacts: []),
+            notificationCenter: NotificationCenter()
+        )
+        let before = await resolver.currentContactsGeneration
+
+        authState.set(.denied)
+        _ = await resolver.requestAccessIfNeeded()
+        let after = await resolver.currentContactsGeneration
+
+        XCTAssertNotEqual(after, before)
+    }
+
     /// The email index keeps the card the walk it replaced took: the first one, in the
     /// store's order, that lists the address in any dotted form.
     // Revert-check: `.first` in `searchContactByIndex` (with `.last`, the second card).
@@ -416,6 +498,7 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
     private var _enumeratedKeys: [[String]] = []
     private var _identifierReadCount = 0
     private var _failsEnumeration = false
+    private var _failsPredicateSearch = false
     private var _onEnumerate: (() -> Void)?
 
     init(contacts: [CNContact]) {
@@ -431,6 +514,10 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
         get { lock.withLock { _failsEnumeration } }
         set { lock.withLock { _failsEnumeration = newValue } }
     }
+    var failsPredicateSearch: Bool {
+        get { lock.withLock { _failsPredicateSearch } }
+        set { lock.withLock { _failsPredicateSearch = newValue } }
+    }
     /// Run inside each walk, before it visits any card.
     var onEnumerate: (() -> Void)? {
         get { lock.withLock { _onEnumerate } }
@@ -441,10 +528,17 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
         lock.withLock { contacts.append(contact) }
     }
 
+    func replaceAll(with contacts: [CNContact]) {
+        lock.withLock { self.contacts = contacts }
+    }
+
     func contacts(matchingEmailAddress email: String, keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
-        let all = lock.withLock { () -> [CNContact] in
+        let (all, fails) = lock.withLock { () -> ([CNContact], Bool) in
             _predicateSearchCount += 1
-            return contacts
+            return (contacts, _failsPredicateSearch)
+        }
+        if fails {
+            throw NSError(domain: "CountingContactStore", code: 2)
         }
         return all.filter { contact in
             contact.emailAddresses.contains { ($0.value as String).caseInsensitiveCompare(email) == .orderedSame }
