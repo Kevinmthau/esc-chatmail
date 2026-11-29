@@ -1,0 +1,218 @@
+import XCTest
+import CoreData
+@testable import esc_chatmail
+
+/// The store-hygiene steps that end the 6-hour store maintenance
+/// (`DataCleanupService.runStoreMaintenanceIfDue(in:)`, `runStoreHygieneSteps(in:)`; architecture
+/// review 2026-11, coredata-stack#5), on a SQLite test stack (an in-memory store records no
+/// history), with a schedule suite of its own and a hygiene clock the test moves: history can
+/// only be written now, so the clock is put a retention ahead to make it old.
+final class StoreHygieneMaintenanceTests: XCTestCase {
+    private var testStack: TestCoreDataStack!
+    private var scheduleDefaults: UserDefaults!
+    private var scheduleSuiteName: String!
+    private var clock: HygieneClock!
+
+    private static let me = "me@example.com"
+
+    override func setUp() {
+        super.setUp()
+        testStack = TestCoreDataStack(storeKind: .sqlite)
+        scheduleSuiteName = "StoreHygieneMaintenanceTests.\(UUID().uuidString)"
+        scheduleDefaults = UserDefaults(suiteName: scheduleSuiteName)
+        clock = HygieneClock(Date())
+    }
+
+    override func tearDown() {
+        scheduleDefaults.removePersistentDomain(forName: scheduleSuiteName)
+        scheduleDefaults = nil
+        scheduleSuiteName = nil
+        clock = nil
+        testStack = nil
+        super.tearDown()
+    }
+
+    /// The step purges the history older than the retention and keeps the rest, and records
+    /// its success by the 6-hour path.
+    ///
+    /// Revert-check: the `runStoreHygieneSteps(in:)` call in
+    /// `DataCleanupService.runStoreMaintenanceIfDue(in:)`. Without it nothing is purged.
+    func testRunStoreMaintenanceIfDue_purgesHistoryOlderThanTheRetention_andKeepsTheRest() async throws {
+        let context = testStack.newBackgroundContext()
+        try saveMessages(["old-a", "old-b"], in: context)
+        let boundary = Date()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try saveMessages(["new-a", "new-b"], in: context)
+        clock.set(boundary.addingTimeInterval(PersistentHistoryPurger.retention))
+        let service = makeService()
+
+        let outcome = await service.runStoreMaintenanceIfDue(in: context)
+
+        XCTAssertEqual(outcome, .finished(.completed))
+        let left = try transactionTimestamps(in: context)
+        XCTAssertFalse(left.contains { $0 < boundary }, "History older than the retention is left")
+        XCTAssertGreaterThanOrEqual(left.filter { $0 >= boundary }.count, 2, "Newer history was purged")
+        XCTAssertNotNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .storeMaintenance))
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .dailyTask))
+    }
+
+    /// A second 6-hour run within the step's 24 hours purges nothing, though its passes run.
+    ///
+    /// Revert-check: the `WallClockCadence.isDue` guard in `runStoreHygieneSteps(in:)`. Without
+    /// it the second run purges the history written between the two.
+    func testRunStoreMaintenanceIfDue_secondRunWithin24Hours_purgesNothing() async throws {
+        let context = testStack.newBackgroundContext()
+        let service = makeService()
+        clock.set(Date().addingTimeInterval(PersistentHistoryPurger.retention))
+        _ = await service.runStoreMaintenanceIfDue(in: context)
+        try saveMessages(["between"], in: context)
+        let before = try transactionTimestamps(in: context).count
+        // The passes are due again after 6 hours; the purge step is not, for 24.
+        scheduleDefaults.removeObject(forKey: DataCleanupService.IncrementalCleanupSchedule.lastRunTimeKey)
+        // Seven hours on: the history written between the runs is now older than the
+        // retention (the clock was already a retention ahead), so a purge would take it.
+        clock.advance(by: 7 * 3_600)
+
+        let outcome = await service.runStoreMaintenanceIfDue(in: context)
+
+        XCTAssertEqual(outcome, .finished(.completed))
+        XCTAssertGreaterThanOrEqual(try transactionTimestamps(in: context).count, before)
+    }
+
+    /// A step that stops (here: no store attached to the context it was given) marks nothing
+    /// and records nothing, so it is due again at the next run.
+    ///
+    /// Revert-check: the `case .done:` condition in `runStoreHygieneSteps(in:)` (marking and
+    /// recording whatever the step answered).
+    func testRunStoreHygieneSteps_stepStopped_leavesTheCadenceUnmarkedAndRecordsNothing() async throws {
+        let detached = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        detached.persistentStoreCoordinator = NSPersistentStoreCoordinator(
+            managedObjectModel: testStack.persistentContainer.managedObjectModel
+        )
+        let service = makeService()
+
+        let results = await service.runStoreHygieneSteps(in: detached)
+
+        XCTAssertEqual(results[.historyPurge], .stopped)
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .historyPurge, by: .storeMaintenance))
+    }
+
+    /// A cancelled run starts no step.
+    ///
+    /// Revert-check: the `Task.isCancelled` guard in `runStoreHygieneSteps(in:)`. Without it the
+    /// step starts and answers `.stopped`.
+    func testRunStoreHygieneSteps_cancelled_startsNoStep() async throws {
+        let context = testStack.newBackgroundContext()
+        let service = makeService()
+
+        let results = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await service.runStoreHygieneSteps(in: context)
+        }.value
+
+        XCTAssertEqual(results, [:])
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+    }
+
+    /// The passes' own success is recorded by the 6-hour path too.
+    ///
+    /// Revert-check: `storeHygieneRecord.recordSuccess(.maintenancePasses, by: .storeMaintenance)`
+    /// in `runStoreMaintenanceIfDue(in:)`.
+    func testRunStoreMaintenanceIfDue_completed_recordsThePassesSuccessByThe6HourPath() async throws {
+        let context = testStack.newBackgroundContext()
+        let service = makeService()
+
+        _ = await service.runStoreMaintenanceIfDue(in: context)
+
+        XCTAssertNotNil(service.storeHygieneRecord.lastSuccess(of: .maintenancePasses, by: .storeMaintenance))
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .maintenancePasses, by: .dailyTask))
+    }
+
+    /// Revert-check: the `.databaseMaintenanceEnabled` guard in `runStoreHygieneSteps(in:)`.
+    func testRunStoreHygieneSteps_maintenanceDisabledByRemoteConfig_runsNoStep() async throws {
+        let context = testStack.newBackgroundContext()
+        try saveMessages(["old"], in: context)
+        let before = try transactionTimestamps(in: context).count
+        clock.set(Date().addingTimeInterval(PersistentHistoryPurger.retention + 60))
+        let service = makeService(maintenanceEnabled: false)
+
+        let results = await service.runStoreHygieneSteps(in: context)
+
+        XCTAssertEqual(results, [:])
+        XCTAssertEqual(try transactionTimestamps(in: context).count, before)
+    }
+
+    // MARK: - Helpers
+
+    private func makeService(maintenanceEnabled: Bool = true) -> DataCleanupService {
+        let coreDataStack = CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        let me = Self.me
+        let flags = InMemoryMigrationFlagStore()
+        flags.set(true, forKey: DataCleanupService.participantSetSplitMigrationKey)
+        flags.set(true, forKey: DataCleanupService.rfc2047HeaderTextRepairKey)
+        let clock = self.clock!
+        return DataCleanupService(
+            coreDataStack: coreDataStack,
+            conversationManager: ConversationManager(currentUserEmail: { me }),
+            conversationMutationSerializer: ConversationRollupMutationSerializer(),
+            migrationFlags: flags,
+            identityAliasProvider: { _ in [me] },
+            maintenanceScheduleDefaults: scheduleDefaults,
+            announceCleanupFinished: {},
+            // Not the shared provider: a flag turned off there would make every test here
+            // pass without reaching a step.
+            remoteConfig: StaticRemoteConfigProvider(flags: [.databaseMaintenanceEnabled: maintenanceEnabled]),
+            storeHygieneNow: { clock.now }
+        )
+    }
+
+    private func saveMessages(_ ids: [String], in context: NSManagedObjectContext) throws {
+        for id in ids {
+            try context.performAndWait {
+                _ = MessageBuilder().withId(id).build(in: context)
+                try context.save()
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+    }
+
+    private func transactionTimestamps(in context: NSManagedObjectContext) throws -> [Date] {
+        try context.performAndWait {
+            let request = NSPersistentHistoryChangeRequest.fetchHistory(after: .distantPast)
+            request.resultType = .transactionsOnly
+            let result = try context.execute(request) as? NSPersistentHistoryResult
+            return ((result?.result as? [NSPersistentHistoryTransaction]) ?? []).map(\.timestamp)
+        }
+    }
+}
+
+/// The hygiene steps' clock, moved by the test.
+///
+/// `@unchecked Sendable`: `date` is read and written only under `lock`.
+private final class HygieneClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date: Date
+
+    init(_ date: Date) {
+        self.date = date
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return date
+    }
+
+    func set(_ newDate: Date) {
+        lock.lock()
+        date = newDate
+        lock.unlock()
+    }
+
+    func advance(by interval: TimeInterval) {
+        lock.lock()
+        date = date.addingTimeInterval(interval)
+        lock.unlock()
+    }
+}

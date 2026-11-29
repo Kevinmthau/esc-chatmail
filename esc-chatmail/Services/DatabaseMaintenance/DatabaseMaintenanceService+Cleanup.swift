@@ -38,10 +38,17 @@ extension DatabaseMaintenanceService {
             return false
         }
 
-        // Best-effort, isolated from the rest of cleanup: a purge failure must
-        // not abort attachment cleanup below (which bails on the first false).
-        await context.perform {
-            _ = PersistentHistoryPurger.purgeHistory(in: context)
+        // Best-effort, isolated from the rest of cleanup: a purge that failed
+        // or stopped at its step limit must not abort attachment cleanup below
+        // (which bails on the first false). In steps, as the 6-hour hygiene
+        // step purges, so that no one delete holds the store's write lock for
+        // all of it.
+        let purge = await PersistentHistoryPurger.purgeInSteps(
+            olderThan: Date().addingTimeInterval(-PersistentHistoryPurger.retention),
+            in: context
+        )
+        if purge.isCaughtUp {
+            storeHygieneRecord.recordSuccess(.historyPurge, by: .dailyTask)
         }
 
         let succeeded = await context.perform {
@@ -72,7 +79,7 @@ extension DatabaseMaintenanceService {
         // that completes.
         switch await cleanupService.runMaintenanceCleanup(in: context) {
         case .completed:
-            break
+            storeHygieneRecord.recordSuccess(.maintenancePasses, by: .dailyTask)
         case .cancelled:
             Log.info("Database cleanup cancelled before its last maintenance pass", category: .coreData)
             return false
@@ -111,6 +118,7 @@ extension DatabaseMaintenanceService {
             Log.info("Database cleanup's orphaned body sweep did not complete", category: .coreData)
             return false
         }
+        storeHygieneRecord.recordSuccess(.orphanFileSweeps, by: .dailyTask)
         return true
     }
 

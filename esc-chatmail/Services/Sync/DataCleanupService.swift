@@ -31,6 +31,7 @@ extension Notification.Name {
 /// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
 /// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
+/// - `DataCleanupService+StoreHygiene.swift` - The steps that end the 6-hour store maintenance
 struct DataCleanupService: Sendable {
 
     enum IncrementalCleanupSchedule {
@@ -162,6 +163,12 @@ struct DataCleanupService: Sendable {
     /// calls without listening on the default center, which every other
     /// suite's cleanup posts to.
     let announceCleanupFinished: @Sendable () -> Void
+    /// Read before the store-hygiene steps (`.databaseMaintenanceEnabled`), as the daily
+    /// analyze task reads it.
+    let remoteConfig: any RemoteConfigProvider
+    /// The store-hygiene steps' clock: their cadences and the history purge's cutoff. Injected
+    /// so a test can make the history it just wrote older than the retention.
+    let storeHygieneNow: @Sendable () -> Date
 
     // MARK: - Initialization
 
@@ -183,7 +190,9 @@ struct DataCleanupService: Sendable {
         },
         announceCleanupFinished: @escaping @Sendable () -> Void = {
             NotificationCenter.default.post(name: .conversationCleanupFinished, object: nil)
-        }
+        },
+        remoteConfig: any RemoteConfigProvider = StaticRemoteConfigProvider.shared,
+        storeHygieneNow: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.coreDataStack = coreDataStack
         self.conversationManager = conversationManager
@@ -194,6 +203,8 @@ struct DataCleanupService: Sendable {
         self.maintenanceScheduleDefaults = maintenanceScheduleDefaults
         self.saveCleanupHold = saveCleanupHold
         self.announceCleanupFinished = announceCleanupFinished
+        self.remoteConfig = remoteConfig
+        self.storeHygieneNow = storeHygieneNow
     }
 
     // MARK: - Orchestration
@@ -311,6 +322,11 @@ struct DataCleanupService: Sendable {
     /// until all of them finished. The cadence is marked only after the last
     /// pass, so a run interrupted between passes, or one in which a pass's
     /// save failed, is due again at the next sync.
+    ///
+    /// The store-hygiene steps follow the passes, each on a cadence of its
+    /// own (`runStoreHygieneSteps(in:)`), unless the run was cancelled: they
+    /// are independent of the passes, so a pass whose save failed does not
+    /// hold them back.
     func runStoreMaintenanceIfDue(in context: NSManagedObjectContext) async -> DueStoreMaintenanceOutcome {
         guard IncrementalCleanupSchedule.isDue(defaults: maintenanceScheduleDefaults) else {
             Log.debug("Skipping store maintenance; cadence not due", category: .coreData)
@@ -321,10 +337,14 @@ struct DataCleanupService: Sendable {
         switch outcome {
         case .completed:
             IncrementalCleanupSchedule.markRun(defaults: maintenanceScheduleDefaults)
+            storeHygieneRecord.recordSuccess(.maintenancePasses, by: .storeMaintenance)
         case .cancelled:
             Log.debug("Store maintenance stopped between passes; will retry after the next sync", category: .coreData)
         case .saveFailed:
             Log.warning("Store maintenance rolled back a failed pass; will retry after the next sync", category: .coreData)
+        }
+        if outcome != .cancelled {
+            await runStoreHygieneSteps(in: context)
         }
         return .finished(outcome)
     }
