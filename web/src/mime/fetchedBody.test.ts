@@ -311,9 +311,11 @@ describe('parseGmailMessage: the embedded-HTML probe budget', () => {
     expect(fetched).toEqual(['att-body'])
   })
 
-  // A container with a filename is a file (a forwarded message, say), so the
-  // probe neither reads it nor walks into it, as iOS's does not
-  // (testSalvageProbe_doesNotWalkIntoANamedContainer).
+  // A container with a filename is a file, so the probe neither reads it nor
+  // walks into it, as iOS's does not (testSalvageProbe_doesNotWalkIntoANamedContainer).
+  // The fixture is a named multipart/mixed, which no mainstream client is
+  // known to write; a forwarded message comes as message/rfc822, which both
+  // platforms already skip as a file.
   // Revert-check: leaving containers out of the `isProbeFilePart` check in
   // `extractEmbeddedHtmlFromTextualBodies`, as `isAttachmentPart` does, fails
   // this test.

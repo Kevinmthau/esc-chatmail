@@ -700,9 +700,10 @@ final class MessageProcessorLargeBodyFetchTests: XCTestCase {
         XCTAssertEqual(fetched.count, 1, "Only the body part is fetched")
     }
 
-    /// A container with a filename is a file (a forwarded message, say), so the probe neither
-    /// reads it nor walks into it, as web's probe does not: the raw source inside it is not the
-    /// message's body.
+    /// A container with a filename is a file, so the probe neither reads it nor walks into it, as
+    /// web's probe does not: the raw source inside it is not the message's body. The fixture is a
+    /// named `multipart/mixed`, which no mainstream client is known to write; a forwarded message
+    /// comes as `message/rfc822`, which both platforms already skip as a file.
     ///
     /// Revert-check: dropping the `isAttachmentContentPart` guard at the top of
     /// `MessageProcessor.extractEmbeddedHTMLFromTextualBodies` fails this test.
