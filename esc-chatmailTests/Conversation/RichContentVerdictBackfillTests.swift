@@ -263,6 +263,30 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         XCTAssertEqual(stored, expected)
     }
 
+    // Revert-check: `now` alone, in place of `min` of it and `newestReceivedDate`, as the
+    // window's reference in `RichContentVerdictBackfill.prepareBatch`: with the clock 200 days
+    // ahead the cutoff is after every row, the first batch drains, and nothing is stamped.
+    func testPrepareBatch_deviceClockSetAhead_stillStampsTheNewestMail() async throws {
+        try row("003", html: richHTML)
+        try row("002", html: plainHTML)
+        let old = try row("001", html: richHTML)
+        old.internalDate = rowDate.addingTimeInterval(-(RichContentVerdictBackfill.recencyWindow + 86_400))
+        try viewContext.save()
+        var backfill = makeBackfill()
+        let ahead = Date().addingTimeInterval(200 * 86_400)
+        backfill.now = { ahead }
+        let background = stack.newBackgroundContext()
+
+        let batch = try await backfill.prepareBatch(in: background, after: nil, limit: 10)
+        XCTAssertTrue(stack.saveIfNeeded(context: background))
+
+        // The window spans the 90 days before the newest received row, not before the clock.
+        assertBatch(batch, last: "002", stamped: 2, drained: true)
+        let stored = try await storedVerdicts()
+        let expected: [String: RichContentVerdict] = ["003": .rich, "002": .notRich, "001": .unknown]
+        XCTAssertEqual(stored, expected)
+    }
+
     // Revert-check: `ClassifierCandidate.undetermined` for a file that exists but does not
     // load, in `RichContentVerdictResolver.classifierCandidate` (falling through to the next
     // candidate stamps "002" not rich from its plain body), and `batch.cursor =
@@ -574,10 +598,13 @@ final class RichContentVerdictBackfillTests: XCTestCase {
 
     // Revert-check: dropping the `internalDate >= %@` term from `RichContentVerdictBackfill.prepareBatch` stamps the row older than the window.
     func testCoordinatorBackfill_stampsOnlyTheRecencyWindow_andLatchesWhenItDrains() async throws {
+        // Measured back from the newest received row, an hour old here.
         let old = try row("001", html: richHTML)
         old.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow + 86_400))
-        let recent = try row("002", html: richHTML)
-        recent.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow - 86_400))
+        let edge = try row("002", html: richHTML)
+        edge.internalDate = Date(timeIntervalSinceNow: -(RichContentVerdictBackfill.recencyWindow - 86_400))
+        let newest = try row("003", html: richHTML)
+        newest.internalDate = Date(timeIntervalSinceNow: -3_600)
         try viewContext.save()
         latchEarlierLaunchPasses()
         let repair = makeCoordinator()
@@ -588,7 +615,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         XCTAssertTrue(flags.bool(forKey: migrationKey))
         let stored = try await storedVerdicts()
         // The old row stays unknown, never guessed, until a bubble load stamps it.
-        let expected: [String: RichContentVerdict] = ["001": .unknown, "002": .rich]
+        let expected: [String: RichContentVerdict] = ["001": .unknown, "002": .rich, "003": .rich]
         XCTAssertEqual(stored, expected)
         withExtendedLifetime(repair) {}
     }
@@ -849,8 +876,8 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     // Revert-check: `NSSortDescriptor(key: "id", ascending: false, selector:
     // #selector(NSString.localizedStandardCompare(_:)))` in place of the plain ID sort in
     // `RichContentVerdictBackfill.prepareBatch`. The keyset's `id < %@` compares the stored
-    // strings byte by byte on SQLite, and a sort that compares them otherwise reads a row of
-    // the shared date twice at a batch's edge.
+    // strings byte by byte on SQLite, and a sort that compares them otherwise skips a row of
+    // the shared date (`a1`) at a batch's edge.
     func testPrepareBatch_rowsOfOneDate_onASQLiteStore_areEachReadOnceAcrossBatchBoundaries() async throws {
         let sqlite = TestCoreDataStack(storeKind: .sqlite)
         let context = sqlite.makeMainQueueViewContext()

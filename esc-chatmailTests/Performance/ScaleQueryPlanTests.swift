@@ -1015,6 +1015,18 @@ final class ScaleQueryPlanTests: XCTestCase {
                     "\(statistics): \(plan)"
                 )
             }
+            // The window's reference, the newest received row's date, read in date order
+            // off the same index, one row, before each batch.
+            let newestPlans = plans.filter {
+                $0.reads("ZMESSAGE") && $0.sql.contains("ORDER BY t0.ZINTERNALDATE DESC") && !$0.sql.contains("ZINTERNALDATE >=")
+            }
+            XCTAssertEqual(newestPlans.count, 2, "\(statistics):\n\(plans)")
+            for plan in newestPlans {
+                XCTAssertTrue(
+                    plan.indexes(on: "ZMESSAGE").contains { $0.hasPrefix("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan)"
+                )
+            }
         }
     }
 }

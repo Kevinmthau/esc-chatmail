@@ -949,6 +949,109 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: dropping `row.wasDeferred ||` from the deferral in `ChatPreviewRepair.applyMainScan` passes the row the derive step skipped for a send that cleared before the apply: the scan moves past it, nothing defers it, and it keeps its old preview for good while the pass latches.
+    func testCoordinatorMainScan_aSendThatClearsWhileTheBatchIsDerived_stillHasItsRowRepaired() async throws {
+        let pendingRow = try message("001")
+        let other = try message("002")
+        try viewContext.save()
+        let conversationID = try XCTUnwrap(pendingRow.conversation?.id)
+        let send = PendingSendRecorder(stack: stack)
+        send.record(conversationID: conversationID)
+        XCTAssertTrue(send.didRecord, "Precondition: the send is pending")
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        // "001" was deferred without a derivation; the batch is parked on "002".
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        XCTAssertEqual(probe.derivedMessageIDs, ["002"])
+        send.clear(conversationID: conversationID)
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        // The apply step deferred "001"'s conversation, and the retry sweep that
+        // followed the scan, with the send gone, derived it.
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(pendingRow.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertEqual(other.chatPreviewText, "Keep this reply.\n\nBest,\n\nAlex")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: an empty pending set in place of the read in `ChatPreviewRepair.applyDeferredRetry` rewrites the row of the conversation a send anchors since the batch was derived, and drops its entry from the deferred list.
+    func testCoordinatorRetry_aSendThatLandsWhileTheBatchIsDerived_leavesTheConversationDeferred() async throws {
+        let row = try message("001")
+        try viewContext.save()
+        let conversation = try XCTUnwrap(row.conversation)
+        let conversationID = conversation.id
+        flags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(conversation)],
+                isMainScanComplete: true
+            ).encoded,
+            forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        let send = PendingSendRecorder(stack: stack)
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        // The retry sweep found no send and derived the row; it is parked there.
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        send.record(conversationID: conversationID)
+        XCTAssertTrue(send.didRecord, "Precondition: the send landed")
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "The row of a conversation a send now anchors was rewritten")
+        let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+            flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        )
+        XCTAssertEqual(checkpoint.deferredConversations.map(\.id), [conversationID])
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: dropping the check of the row's current conversation from the `.rows` case of `ChatPreviewRepair.applyDeferredRetry` rewrites a row that moved into a conversation a send anchors while the batch was derived.
+    func testCoordinatorRetry_aRowMovedIntoAPendingConversationWhileDerived_isNotRewritten() async throws {
+        let row = try message("001")
+        let pendingHome = try message("900")
+        try viewContext.save()
+        let retried = try XCTUnwrap(row.conversation)
+        let pendingConversation = try XCTUnwrap(pendingHome.conversation)
+        flags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(retried)],
+                isMainScanComplete: true
+            ).encoded,
+            forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        )
+        let send = PendingSendRecorder(stack: stack)
+        send.record(conversationID: pendingConversation.id)
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        // What a sync's re-home does: the row now belongs to the pending conversation.
+        row.conversation = pendingConversation
+        try viewContext.save()
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.chatPreviewText, "Old preview", "A row of a conversation a send anchors was rewritten")
+        let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+            flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        )
+        XCTAssertEqual(checkpoint.deferredConversations.map(\.id), [retried.id], "The entry stays deferred")
+        withExtendedLifetime(repair) {}
+    }
+
     /// Polls `condition` for up to `seconds`; true once it holds. For a positive the test
     /// must see before it releases something that would make it true anyway.
     private func waitBriefly(
@@ -1846,6 +1949,19 @@ private final class PendingSendRecorder: @unchecked Sendable {
         lock.lock()
         recorded = saved
         lock.unlock()
+    }
+
+    /// Deletes the conversation's records, as a send's conclusion does.
+    func clear(conversationID: UUID) {
+        let context = stack.newBackgroundContext()
+        context.performAndWait {
+            let request = OutboundSendMutationRecord.fetchRequest()
+            request.predicate = NSPredicate(format: "conversationId == %@", conversationID as CVarArg)
+            for record in (try? context.fetch(request)) ?? [] {
+                context.delete(record)
+            }
+        }
+        _ = stack.saveIfNeeded(context: context)
     }
 }
 
