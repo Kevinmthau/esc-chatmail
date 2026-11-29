@@ -293,11 +293,18 @@ struct HTMLPreviewSnapshotImageOutcome: Equatable, Sendable {
     /// Whether an image that did not load was on a host an email's web content is not to reach: a
     /// private, loopback, link-local, single-label or otherwise reserved one, as
     /// `PrivateNetworkAddressDetector` reads it (the same predicate a rule list refusing such
-    /// loads is built from). Such an image does not load at a later render either, so counting it
-    /// kept the card off disk for good and rendered it again every ten minutes: a NAS or router
-    /// notification, or any mail with an image on such a host. Any blocking of image loads in the
-    /// snapshot web view (a rule list, an image-consent gate) must be answered here too, or every
-    /// card it blocks is incomplete.
+    /// loads is built from), or any IPv6 literal, which the rule list refuses whole
+    /// (`EmailWebContentNetworkRuleSource.ipv6LiteralFilter`) where the detector refuses only the
+    /// private ones: counted, `https://[2606:4700::1111]/` kept its card off disk for good. Such an
+    /// image does not load at a later render either, so counting it kept the card off disk for
+    /// good and rendered it again every ten minutes: a NAS or router notification, or any mail with
+    /// an image on such a host. Any blocking of image loads in the snapshot web view (a rule list,
+    /// an image-consent gate) must be answered here too, or every card it blocks is incomplete.
+    ///
+    /// Not covered: a public image that redirects to a blocked host. The probe sees the URL the
+    /// page asked for, never where it was redirected, so such an image is counted and its card is
+    /// rendered again whenever its memory-only entry lapses. Only a sender, or a host the sender
+    /// chose, makes one.
     static func isBlockedOnPurpose(_ source: String) -> Bool {
         guard let url = URL(string: source),
               let scheme = url.scheme?.lowercased(),
@@ -305,15 +312,32 @@ struct HTMLPreviewSnapshotImageOutcome: Equatable, Sendable {
               let host = url.host, !host.isEmpty else {
             return false
         }
+        // The script reports `scheme://host/`, with no user info, so a bracket right after the
+        // scheme's slashes is an IPv6 literal, as it is for the rule list's filter.
+        if source.dropFirst(scheme.count).hasPrefix("://[") {
+            return true
+        }
         return PrivateNetworkAddressDetector.isPrivateOrReserved(url)
     }
 
-    /// Complete when every image in the capture that did not load was blocked on purpose and no
-    /// `cid:` image in the capture is one the scheme handler could not supply for now
-    /// (`CIDSchemeHandler.unavailableContentIDs`).
+    /// Whether a later render could load an image that did not load in this one, so that it keeps
+    /// the card incomplete: an http(s) image on a host the web content may reach. A `data:` image
+    /// is its own bytes, which do not decode at a later render either, and the web view loads no
+    /// other scheme from the network; a `cid:` image is counted by `capturedCIDSources` and the
+    /// scheme handler's record, never here. Counted, a corrupt `data:` image kept its card off
+    /// disk for good.
+    static func couldLoadAtALaterRender(_ source: String) -> Bool {
+        let scheme = source.prefix { $0 != ":" }.lowercased()
+        guard scheme == "http" || scheme == "https" else { return false }
+        return !isBlockedOnPurpose(source)
+    }
+
+    /// Complete when no image in the capture that did not load could load at a later render
+    /// (`couldLoadAtALaterRender`) and no `cid:` image in the capture is one the scheme handler
+    /// could not supply for now (`CIDSchemeHandler.unavailableContentIDs`).
     func isComplete(unavailableContentIDs: Set<String>) -> Bool {
         guard !isTruncated else { return false }
-        if incompleteSources.contains(where: { !Self.isBlockedOnPurpose($0) }) {
+        if incompleteSources.contains(where: Self.couldLoadAtALaterRender) {
             return false
         }
         return !capturedCIDSources.contains { source in

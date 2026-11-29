@@ -49,9 +49,10 @@ struct ConversationListItem: Identifiable, Equatable {
     /// (pinned desc, lastMessageDate desc, conversation-UUID asc) order.
     /// Every Swift comparator on the list delegates to `<`; do not duplicate
     /// the comparison. The `NSSortDescriptor`s in
-    /// `ConversationWindowProvider.fetchWindow` are this key's SQL mirror
-    /// (SQLite cannot call a Swift comparator) and must stay in exact
-    /// agreement with it.
+    /// `ConversationWindowProvider.windowRequest` are this key's SQL mirror
+    /// (SQLite cannot call a Swift comparator), and
+    /// `storePredicateForRowsAfter` below is its keyset predicate; both must
+    /// stay in exact agreement with it.
     struct SortKey: Equatable, Comparable {
         let pinned: Bool
         let lastMessageDate: Date?
@@ -85,6 +86,42 @@ struct ConversationListItem: Identifiable, Equatable {
                 lastMessageDate: conversation.lastMessageDate,
                 stableID: conversation.id
             )
+        }
+
+        /// The store predicate for the rows that sort after this key: the SQL mirror of
+        /// `<`, as the window's `NSSortDescriptor`s are of its order, and evaluated by Core
+        /// Data in memory for a context's pending rows (`includesPendingChanges`), so it must
+        /// give the same answer in both places. Built here, beside `<`, so the two cannot
+        /// drift (architecture review 2026-11, conversation-list-ui#3: keyset paging).
+        ///
+        /// A row sorts after the key when it is unpinned and the key is pinned, or when it
+        /// shares the key's pin and is older, or has no date (nil sorts as `.distantPast`,
+        /// last, which is where SQLite's `DESC` puts NULL too), or has the same date and a
+        /// UUID that compares after the key's. The UUID term is a BLOB comparison in SQLite
+        /// and `-[NSUUID compare:]` in memory, the same pair the window's tie-break sort
+        /// already relies on agreeing. A comparison with a nil date is false in both, so the
+        /// nil disjunct is spelled out.
+        var storePredicateForRowsAfter: NSPredicate {
+            let pinnedValue = NSNumber(value: pinned)
+            let uuid = stableID as NSUUID
+            let samePin: NSPredicate
+            if let lastMessageDate {
+                let date = lastMessageDate as NSDate
+                samePin = NSPredicate(
+                    format: "pinned == %@ AND (lastMessageDate < %@ OR lastMessageDate == nil OR (lastMessageDate == %@ AND id > %@))",
+                    pinnedValue, date, date, uuid
+                )
+            } else {
+                samePin = NSPredicate(
+                    format: "pinned == %@ AND lastMessageDate == nil AND id > %@",
+                    pinnedValue, uuid
+                )
+            }
+            guard pinned else { return samePin }
+            return NSCompoundPredicate(orPredicateWithSubpredicates: [
+                samePin,
+                NSPredicate(format: "pinned == NO")
+            ])
         }
 
         /// "Sorts before" as `<`: pinned rows first, then later
