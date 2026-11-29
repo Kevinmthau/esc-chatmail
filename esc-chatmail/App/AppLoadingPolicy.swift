@@ -20,7 +20,7 @@ import Foundation
 enum AppLoadingPolicy {
     struct StoreLoadFailureNotice: Equatable {
         let title: String
-        let message: String
+        var message: String
         /// Shows Reset Mailbox beside Try Again.
         let offersMailboxReset: Bool
         /// What the confirmation behind Reset Mailbox says.
@@ -210,6 +210,24 @@ enum AppLoadingPolicy {
                 offersMailboxReset: false
             )
         }
+    }
+
+    /// The notice for a migration that has failed before with this build, on an earlier attempt
+    /// or launch (`StoreLoadFailureRecord`, whose count includes the failure on screen): it
+    /// says how many times, so a user who keeps getting this screen knows trying again has
+    /// not helped. Only the migration's own failure says so; a store a newer version saved
+    /// fails every time by design, and the full-disk notices already say what would help.
+    static func notice(
+        _ notice: StoreLoadFailureNotice,
+        for kind: StoreLoadFailureKind,
+        recordedFailureCount: Int?
+    ) -> StoreLoadFailureNotice {
+        guard case .migrationFailed = kind, let recordedFailureCount, recordedFailureCount >= 2 else {
+            return notice
+        }
+        var amended = notice
+        amended.message += " The update has failed \(recordedFailureCount) times on this device."
+        return amended
     }
 
     /// The kinds Reset Mailbox is offered for once

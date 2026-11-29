@@ -20,6 +20,9 @@ final class AppLoadingModel: ObservableObject {
     private let resetStore: @MainActor () -> CoreDataStack.StoreResetOutcome
     private let availableCapacityBytes: @Sendable () -> Int64?
     private let isProtectedDataAvailable: @MainActor () -> Bool
+    /// How many times the store's migration has failed with this build, the failure on screen
+    /// included (`StoreLoadFailureRecord`); read when a failure is shown.
+    private let recordedFailureCount: @Sendable () -> Int?
     /// Consecutive failures toward offering Reset Mailbox
     /// (`AppLoadingPolicy.resetEligibleFailureCount`).
     private var resetEligibleFailureCount = 0
@@ -40,6 +43,9 @@ final class AppLoadingModel: ObservableObject {
         },
         isProtectedDataAvailable: @escaping @MainActor () -> Bool = {
             ProtectedDataAvailability.isAvailable
+        },
+        recordedFailureCount: @escaping @Sendable () -> Int? = {
+            StoreLoadFailureRecord.shared.failureCountForThisBuild()
         }
     ) {
         self.requestRetry = requestRetry ?? {
@@ -49,6 +55,7 @@ final class AppLoadingModel: ObservableObject {
         self.permitReloadAfterDeterministicFailure = permitReloadAfterDeterministicFailure
         self.availableCapacityBytes = availableCapacityBytes
         self.isProtectedDataAvailable = isProtectedDataAvailable
+        self.recordedFailureCount = recordedFailureCount
     }
 
     func showStoreLoadFailure(_ error: Error) {
@@ -64,10 +71,14 @@ final class AppLoadingModel: ObservableObject {
             isProtectedDataAvailable: isProtectedDataAvailable(),
             isFreeSpaceKnown: isFreeSpaceKnown
         )
-        storeLoadFailure = AppLoadingPolicy.storeLoadFailureNotice(
+        storeLoadFailure = AppLoadingPolicy.notice(
+            AppLoadingPolicy.storeLoadFailureNotice(
+                for: kind,
+                resetEligibleFailureCount: resetEligibleFailureCount,
+                isFreeSpaceKnown: isFreeSpaceKnown
+            ),
             for: kind,
-            resetEligibleFailureCount: resetEligibleFailureCount,
-            isFreeSpaceKnown: isFreeSpaceKnown
+            recordedFailureCount: recordedFailureCount()
         )
     }
 

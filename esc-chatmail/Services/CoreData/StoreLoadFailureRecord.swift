@@ -78,6 +78,16 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         lock.withLock { entryLocked() }
     }
 
+    /// How many times the stored entry's store has failed with this build, or nil when the
+    /// entry is another build's or there is none. For the launch screen, which knows the
+    /// failure but not the store's identifier; there is one store, and one entry.
+    func failureCountForThisBuild() -> Int? {
+        lock.withLock {
+            guard let entry = entryLocked(), entry.buildVersion == buildVersion else { return nil }
+            return entry.count
+        }
+    }
+
     /// The stored entry when it is for this store and this build, else nil.
     func matchingEntry(storeIdentifier: String?) -> Entry? {
         guard let storeIdentifier else { return nil }

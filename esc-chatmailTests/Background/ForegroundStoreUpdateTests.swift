@@ -102,6 +102,60 @@ final class ForegroundStoreUpdateTests: XCTestCase {
         XCTAssertFalse(AppLoadingPolicy.offersResetPastThreshold(kind))
     }
 
+    // Revert-check: the `>= 2` in `AppLoadingPolicy.notice(_:for:recordedFailureCount:)`
+    // (the first failure then says it has failed once before), and the `.migrationFailed`
+    // guard (a newer version's store, which fails every time by design, would count too).
+    func testNotice_migrationThatFailedBefore_saysHowManyTimes_andNothingElseDoes() {
+        let migrationFailed = AppLoadingPolicy.storeLoadFailureNotice(
+            for: .migrationFailed,
+            resetEligibleFailureCount: 1,
+            isFreeSpaceKnown: true
+        )
+        let newer = AppLoadingPolicy.storeLoadFailureNotice(
+            for: .storeFromNewerVersion,
+            resetEligibleFailureCount: 1,
+            isFreeSpaceKnown: true
+        )
+
+        XCTAssertTrue(
+            AppLoadingPolicy.notice(migrationFailed, for: .migrationFailed, recordedFailureCount: 3).message
+                .hasSuffix(" The update has failed 3 times on this device.")
+        )
+        XCTAssertEqual(AppLoadingPolicy.notice(migrationFailed, for: .migrationFailed, recordedFailureCount: 1), migrationFailed)
+        XCTAssertEqual(AppLoadingPolicy.notice(migrationFailed, for: .migrationFailed, recordedFailureCount: nil), migrationFailed)
+        XCTAssertEqual(AppLoadingPolicy.notice(newer, for: .storeFromNewerVersion, recordedFailureCount: 5), newer)
+    }
+
+    // Revert-check: the `AppLoadingPolicy.notice(_:for:recordedFailureCount:)` call in
+    // `AppLoadingModel.showStoreLoadFailure` (the screen then never reads the record).
+    func testLoadingModel_failedMigration_readsTheRecordsCount() {
+        let model = AppLoadingModel(
+            requestRetry: {},
+            availableCapacityBytes: { 50 * 1024 * 1024 * 1024 },
+            isProtectedDataAvailable: { true },
+            recordedFailureCount: { 2 }
+        )
+
+        model.showStoreLoadFailure(PersistentStoreLoadError.migrationFailed(CocoaError(.migration)))
+
+        XCTAssertTrue(model.storeLoadFailure?.message.contains("failed 2 times") == true, model.storeLoadFailure?.message ?? "nil")
+    }
+
+    // Revert-check: the build comparison in `StoreLoadFailureRecord.failureCountForThisBuild`
+    // (another build's count, which a fixed migration makes stale, would be shown).
+    func testRecord_failureCountForThisBuild_isThisBuildsOnly() throws {
+        let suiteName = "ForegroundStoreUpdateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let thisBuild = StoreLoadFailureRecord(defaults: defaults, buildVersion: "200")
+        XCTAssertNil(thisBuild.failureCountForThisBuild())
+        thisBuild.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+        thisBuild.recordFailure(storeIdentifier: "store", kind: .migrationFailed, storeModelOrdinal: 8, buildModelOrdinal: 9, error: CocoaError(.migration))
+
+        XCTAssertEqual(thisBuild.failureCountForThisBuild(), 2)
+        XCTAssertNil(StoreLoadFailureRecord(defaults: defaults, buildVersion: "201").failureCountForThisBuild())
+    }
+
     func testLoadingModel_updatingState_isSetAndCleared() {
         let model = AppLoadingModel(requestRetry: {})
 
