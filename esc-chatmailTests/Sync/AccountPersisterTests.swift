@@ -90,6 +90,49 @@ final class AccountPersisterTests: XCTestCase {
         XCTAssertEqual(savedHistoryId, "history-old")
     }
 
+    /// The run records a send-as refresh only for a list it staged, so the stager says
+    /// whether it staged one: not where the account's row is not there.
+    ///
+    /// Revert-check: the `return false` in `MessagePersister.updateSendAsAliases`'s
+    /// missing-row branch (answering true, a run would record a refresh it never saved).
+    func testUpdateSendAsAliases_withNoAccountRow_answersThatNothingWasStaged() async {
+        let context = stack.newBackgroundContext()
+
+        let staged = await sut.updateSendAsAliases(
+            accountEmail: "test@example.com",
+            sendAsAliases: [SendAsAlias(emailAddress: "alias@example.com", verificationStatus: "accepted")],
+            in: context
+        )
+
+        XCTAssertFalse(staged)
+        let hasChanges = await context.perform { context.hasChanges }
+        XCTAssertFalse(hasChanges)
+    }
+
+    func testUpdateSendAsAliases_withAccountRow_stagesTheListWithoutSaving() async throws {
+        let seedContext = stack.makeMainQueueViewContext()
+        _ = AccountBuilder().withEmail("test@example.com").build(in: seedContext)
+        try seedContext.save()
+        let context = stack.newBackgroundContext()
+
+        let staged = await sut.updateSendAsAliases(
+            accountEmail: "test@example.com",
+            sendAsAliases: [SendAsAlias(emailAddress: "alias@example.com", verificationStatus: "accepted")],
+            in: context
+        )
+
+        XCTAssertTrue(staged)
+        let stagedAliases = await context.perform {
+            (try? context.fetch(Account.fetchRequest()).first)?.aliasesArray ?? []
+        }
+        XCTAssertEqual(stagedAliases, ["alias@example.com"])
+        let readContext = stack.newBackgroundContext()
+        let storedAliases = await readContext.perform {
+            (try? readContext.fetch(Account.fetchRequest()).first)?.aliasesArray ?? []
+        }
+        XCTAssertEqual(storedAliases, [], "The list commits with the run's save, never with the stager")
+    }
+
     // Revert-check: `AccountPersister.setAccountHistoryId` throwing
     // `AccountPersisterError.accountMissing`. With the earlier body, which logged
     // "No account found" and returned, nothing is thrown and this test fails.

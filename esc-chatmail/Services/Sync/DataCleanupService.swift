@@ -28,7 +28,7 @@ extension Notification.Name {
 /// The service is split across multiple files for organization:
 /// - `DataCleanupService.swift` - Core structure and orchestration
 /// - `DataCleanupService+Migration.swift` - Archive model migration
-/// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change
+/// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change, and the hashes of the user's own addresses when they change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
 /// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
 /// - `DataCleanupService+StoreHygiene.swift` - The steps that end the 6-hour store maintenance
@@ -92,7 +92,9 @@ struct DataCleanupService: Sendable {
         case activeConversations
         /// The conversations, active or archived, that have a participant row
         /// for one of these normalized addresses: a change in the addresses a
-        /// contact card links, which touches nobody else's conversations.
+        /// contact card links, or in the user's own, which touches nobody
+        /// else's conversations. With them, the active conversations already
+        /// on a hash an active one of them takes, so the two are merged.
         case conversationsNaming(Set<String>)
 
         /// Whether a conversation a pending send or a saved reply draft
@@ -123,7 +125,12 @@ struct DataCleanupService: Sendable {
         /// or any anchor in maintenance) it kept a wrong hash. The rest of the
         /// scope was repaired and saved; the pass is due again once the anchor
         /// is released.
-        case blockedByProtectedConversation
+        ///
+        /// `unfinishedAddresses` are the normalized addresses the rows of those
+        /// anchored conversations name, so that a caller recording what it
+        /// applied by address (`AppliedAccountAddresses`) can record the rest
+        /// and take up only these again.
+        case blockedByProtectedConversation(unfinishedAddresses: Set<String>)
         /// Nothing was committed: the account's aliases are not known yet, or
         /// a fetch or the save failed.
         case incomplete
@@ -148,6 +155,12 @@ struct DataCleanupService: Sendable {
     /// tests build a store of their own; the shared one holds nothing under
     /// unit tests.
     let contactLinkStore: ContactLinkedAddressStore
+    /// The account addresses the stored conversations' hashes were last
+    /// brought in line with, so the contact pass can give a conversation that
+    /// names a send-as address added or removed in Gmail its new hash
+    /// (`unifyConversationsByContactIfNeeded`). Injected so tests keep it in a
+    /// suite of their own; the shared one is inert under unit tests.
+    let appliedAccountAddresses: AppliedAccountAddresses
     /// Backing store for `IncrementalCleanupSchedule`, injected so tests can
     /// drive the 6-hour cadence without touching `UserDefaults.standard`.
     /// UserDefaults is thread-safe; `nonisolated(unsafe)` for the same reason
@@ -189,6 +202,7 @@ struct DataCleanupService: Sendable {
             await AliasManager.shared.getAliases(from: context)
         },
         contactLinkStore: ContactLinkedAddressStore = .shared,
+        appliedAccountAddresses: AppliedAccountAddresses = .shared,
         maintenanceScheduleDefaults: UserDefaults = .standard,
         saveCleanupHold: @escaping @Sendable (NSManagedObjectContext) async throws -> Void = { context in
             try await context.perform {
@@ -212,6 +226,7 @@ struct DataCleanupService: Sendable {
         self.migrationFlags = migrationFlags
         self.identityAliasProvider = identityAliasProvider
         self.contactLinkStore = contactLinkStore
+        self.appliedAccountAddresses = appliedAccountAddresses
         self.maintenanceScheduleDefaults = maintenanceScheduleDefaults
         self.saveCleanupHold = saveCleanupHold
         self.announceCleanupFinished = announceCleanupFinished

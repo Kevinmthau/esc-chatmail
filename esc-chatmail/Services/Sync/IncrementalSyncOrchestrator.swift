@@ -289,7 +289,8 @@ final class IncrementalSyncOrchestrator {
         let context = makeSyncContext()
         let modificationTransaction = await ModificationTracker.shared.beginTransaction()
         var committedModificationTransaction = false
-        sendAsAliases = await refreshSendAsAliases(accountEmail: accountData.email, in: context)
+        let sendAsRefresh = await refreshSendAsAliases(accountEmail: accountData.email, in: context)
+        sendAsAliases = sendAsRefresh.aliases
         // What Contacts say about the user's own addresses is adopted before the
         // run routes mail, not only in its cleanup after it (`adoptContactsBeforeRouting`).
         // With the addresses this run refreshed: the Account row does not have the
@@ -686,6 +687,14 @@ final class IncrementalSyncOrchestrator {
                         recordsSuccessfulSync: !historyResult.wasTruncated
                     )
                     await failureTracker.retireLegacyCounterState()
+                    // The refresh's time goes with the save that carried its list.
+                    // Recorded at the refresh, before any save, a run that failed lost
+                    // the list and kept the time, so for the next 24 hours every run
+                    // read the list Gmail had replaced (architecture review 2026-11,
+                    // data-model#6).
+                    if sendAsRefresh.stagedFetchedList {
+                        self.aliasRefreshPolicy.recordSuccessfulRefresh(accountEmail: accountData.email)
+                    }
                     // Their messages, where fetched, are in the save above;
                     // those that failed are kept for the next sync.
                     self.reconciliation.settleMissedMessageFetches(
@@ -1371,10 +1380,23 @@ final class IncrementalSyncOrchestrator {
         }
     }
 
+    /// What the run's send-as refresh came to.
+    private struct SendAsAliasRefreshResult {
+        /// The send-as addresses the run routes with.
+        let aliases: [SendAsAlias]
+        /// Whether a list fetched from Gmail was staged in the run's context. The refresh
+        /// is recorded only once the save that carries it has succeeded, in the run's
+        /// commit; a run that ends without that save refreshes again next time.
+        let stagedFetchedList: Bool
+    }
+
+    /// Refreshes the send-as list from Gmail once its 24-hour interval is due
+    /// (`SendAsAliasRefreshPolicy`), and stages it in the run's context. It records
+    /// nothing: see `SendAsAliasRefreshResult.stagedFetchedList`.
     private func refreshSendAsAliases(
         accountEmail: String,
         in context: NSManagedObjectContext
-    ) async -> [SendAsAlias] {
+    ) async -> SendAsAliasRefreshResult {
         guard aliasRefreshPolicy.shouldRefresh(accountEmail: accountEmail) else {
             // Inside the TTL: skip the network call but still hydrate the
             // in-memory managers, which are otherwise only populated on the
@@ -1386,7 +1408,7 @@ final class IncrementalSyncOrchestrator {
                     Set([accountEmail] + cachedAliases.map(\.emailAddress))
                 )
             }
-            return cachedAliases
+            return SendAsAliasRefreshResult(aliases: cachedAliases, stagedFetchedList: false)
         }
 
         do {
@@ -1394,18 +1416,20 @@ final class IncrementalSyncOrchestrator {
                 from: try await messageFetcher.listSendAs(),
                 accountEmail: accountEmail
             )
-            await messagePersister.updateSendAsAliases(
+            let staged = await messagePersister.updateSendAsAliases(
                 accountEmail: accountEmail,
                 sendAsAliases: aliases,
                 in: context
             )
             await SendAsAliasManager.shared.setAliases(aliases)
             _ = await AliasManager.shared.setAliases(Set([accountEmail] + aliases.map(\.emailAddress)))
-            aliasRefreshPolicy.recordSuccessfulRefresh(accountEmail: accountEmail)
-            return aliases
+            return SendAsAliasRefreshResult(aliases: aliases, stagedFetchedList: staged)
         } catch {
             Log.warning("Failed to refresh send-as aliases; using cached aliases: \(error.localizedDescription)", category: .sync)
-            return await SendAsAliasManager.shared.getAliases(from: context)
+            return SendAsAliasRefreshResult(
+                aliases: await SendAsAliasManager.shared.getAliases(from: context),
+                stagedFetchedList: false
+            )
         }
     }
 

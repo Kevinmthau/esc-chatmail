@@ -36,6 +36,10 @@ import Foundation
 /// plain state, which `SyncEngine` owns and clears at every account transition
 /// (`resetStorageStateForAccountTransition()`).
 ///
+/// Every entry point is refused alike, a pull-to-refresh included (Kevin, 2026-11-29): the wait
+/// has no bypass for the user's own request, unlike the pending-action queue's timer, which the
+/// banner's Retry clears. A refused pull-to-refresh returns at once, so its spinner ends.
+///
 /// A refused run is no run, so nothing after it runs either: where the refused run was the
 /// foreground's queued continuation, the store maintenance the run before it left to that
 /// continuation (`SyncEngine.runStoreMaintenanceAfterSync`) waits for the next chain of runs.
