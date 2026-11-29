@@ -147,18 +147,22 @@ final class EmailPreviewSnapshotDerivedValuesTests: XCTestCase {
     }
 }
 
-/// Records each render request and answers with a blank image.
+/// Records each render request and answers with a blank, complete image.
 @MainActor
 private final class RecordingDerivedValuesRenderer: EmailPreviewSnapshotRendering {
     private(set) var requests: [EmailPreviewSnapshotRequest] = []
 
     func render(request: EmailPreviewSnapshotRequest) async throws -> EmailPreviewSnapshotResult {
         requests.append(request)
+        // A complete render, as a real one of the test's image-free HTML is
+        // (`EmailPreviewSnapshotResult.isComplete`): the test is about the key and the values the
+        // request carries, not about which tier the cache keeps it in.
         return EmailPreviewSnapshotResult(
             image: PlatformImage(),
             displayHeight: 200,
             pixelScale: 2,
-            cacheKey: request.cacheKey
+            cacheKey: request.cacheKey,
+            isComplete: true
         )
     }
 }

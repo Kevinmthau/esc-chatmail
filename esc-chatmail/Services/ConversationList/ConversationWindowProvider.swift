@@ -63,21 +63,10 @@ struct ConversationWindowProvider {
         guard limit > 0 else { return Window(rows: [], isComplete: false) }
         guard canMatchCurrentFilter else { return Window(rows: [], isComplete: true) }
 
-        let request = NSFetchRequest<Conversation>(entityName: "Conversation")
-        // SQL mirror of ConversationListItem.SortKey's `<` — the CANONICAL
-        // chat-list order. SQLite cannot call the Swift comparator, so these
-        // descriptors must stay in exact agreement with it: pinned desc,
-        // lastMessageDate desc (nil/NULL last on both sides), conversation
-        // UUID asc.
-        request.sortDescriptors = [
-            NSSortDescriptor(keyPath: \Conversation.pinned, ascending: false),
-            NSSortDescriptor(keyPath: \Conversation.lastMessageDate, ascending: false),
-            NSSortDescriptor(keyPath: \Conversation.id, ascending: true)
-        ]
-        request.predicate = predicate(searchText: searchText, filter: filter)
-        request.fetchBatchSize = min(pageSize, max(limit, 1))
-        request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
-        request.includesPendingChanges = true
+        let request = windowRequest(
+            predicate: predicate(searchText: searchText, filter: filter),
+            limit: limit
+        )
 
         let hasSearchText = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // Why some fetches must page past SQL-invisible candidates is
@@ -101,10 +90,79 @@ struct ConversationWindowProvider {
         )
     }
 
+    /// Whether the query can be paged by keyset (`fetchPage`): its store predicate is
+    /// exact, so the store's next rows in the window's order are the window's next rows. A
+    /// search or the contact filters re-check rows in memory
+    /// (`ConversationFilter.needsInMemoryCandidateScan`) and keep the full reload.
+    func pagesByKeyset(searchText: String, filter: ConversationFilter) -> Bool {
+        let hasSearchText = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !filter.needsInMemoryCandidateScan(hasSearchText: hasSearchText)
+    }
+
+    /// The next `limit` rows of the window after `edge` (the sort key of the window's last
+    /// row, `ConversationListStore.pageStartKey`), in the window's order: one fetch of
+    /// `limit` rows, where a page or a backfill used to reload the whole window from its
+    /// first row on the main thread (architecture review 2026-11, conversation-list-ui#3).
+    /// Only for a query `pagesByKeyset` allows.
+    ///
+    /// `isComplete` is read from what the store returned, before a row the list cannot
+    /// show is dropped (as for `fetchWindowReportingCompleteness`): a short page is the end
+    /// of the store's rows, a dropped tombstone is not. Pending changes are included, as in `fetchWindow`'s plain path, so an
+    /// unsaved optimistic row past the edge is in the page; the keyset term gives the
+    /// same answer in memory as in SQLite (`SortKey.storePredicateForRowsAfter`). Throws
+    /// when the store cannot be read, like `fetchWindow`.
+    func fetchPage(
+        in context: NSManagedObjectContext,
+        after edge: ConversationListItem.SortKey,
+        limit: Int,
+        filter: ConversationFilter,
+        matchesVisibility: (Conversation) -> Bool
+    ) throws -> Window {
+        guard limit > 0 else { return Window(rows: [], isComplete: false) }
+
+        let request = windowRequest(
+            predicate: NSCompoundPredicate(andPredicateWithSubpredicates: [
+                predicate(searchText: "", filter: filter),
+                edge.storePredicateForRowsAfter
+            ]),
+            limit: limit
+        )
+        request.fetchLimit = limit
+        // Every row of a page is snapshotted at once, so batching it only adds Core Data's
+        // own `SELF IN $batch` fetch after the page's (measured 2026-11-28).
+        request.fetchBatchSize = 0
+        let fetched = try context.fetch(request)
+        return Window(
+            rows: fetched.filter { Self.isListable($0) && matchesVisibility($0) },
+            isComplete: fetched.count < limit
+        )
+    }
+
+    /// The window's request: its order, its prefetch, and pending changes included.
+    private func windowRequest(predicate: NSPredicate, limit: Int) -> NSFetchRequest<Conversation> {
+        let request = NSFetchRequest<Conversation>(entityName: "Conversation")
+        // SQL mirror of ConversationListItem.SortKey's `<` — the CANONICAL
+        // chat-list order. SQLite cannot call the Swift comparator, so these
+        // descriptors must stay in exact agreement with it: pinned desc,
+        // lastMessageDate desc (nil/NULL last on both sides), conversation
+        // UUID asc. A page's keyset term (`SortKey.storePredicateForRowsAfter`)
+        // is the same order's predicate.
+        request.sortDescriptors = [
+            NSSortDescriptor(keyPath: \Conversation.pinned, ascending: false),
+            NSSortDescriptor(keyPath: \Conversation.lastMessageDate, ascending: false),
+            NSSortDescriptor(keyPath: \Conversation.id, ascending: true)
+        ]
+        request.predicate = predicate
+        request.fetchBatchSize = min(pageSize, max(limit, 1))
+        request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
+        request.includesPendingChanges = true
+        return request
+    }
+
     /// Complete when the scan ran out of the store's rows before it found `limit`
     /// visible ones (the loop below leaves early only on reaching `limit`) and the
-    /// context's pending rows, merged in, still fit: a dropped tombstone is not counted,
-    /// so it keeps the scan going instead of ending it.
+    /// context's pending visible rows, all of them, still fit beside them: a dropped
+    /// tombstone is not counted, so it keeps the scan going instead of ending it.
     private func fetchFilteredWindow(
         request: NSFetchRequest<Conversation>,
         in context: NSManagedObjectContext,
@@ -116,14 +174,14 @@ struct ConversationWindowProvider {
             .union(context.deletedObjects)
         let pendingConversations = pendingObjects.compactMap { $0 as? Conversation }
         let pendingIDs = Set(pendingConversations.map(\.objectID))
-        let pendingVisibleConversations = pendingConversations
+        let allPendingVisibleConversations = pendingConversations
             .filter { conversation in
                 Self.isListable(conversation) &&
                     conversation.archivedAt == nil &&
                     matchesVisibility(conversation)
             }
             .sorted(by: sortsBefore(_:_:))
-            .prefix(limit)
+        let pendingVisibleConversations = allPendingVisibleConversations.prefix(limit)
 
         // Core Data reapplies pending inserts and updates to every offset page
         // when includesPendingChanges is true. Page only persisted rows, then
@@ -171,7 +229,12 @@ struct ConversationWindowProvider {
                     .sorted(by: sortsBefore(_:_:))
                     .prefix(limit)
             ),
-            isComplete: persistedVisibleConversations.count < limit && conversationsByID.count <= limit
+            // Counted before the pending rows are cut to `limit`: cut first, more than
+            // `limit` unsaved visible rows and no stored match read as complete (PR 527's
+            // re-review). Pending IDs are left out of the stored scan, so the two counts
+            // are of different rows.
+            isComplete: persistedVisibleConversations.count < limit
+                && allPendingVisibleConversations.count + persistedVisibleConversations.count <= limit
         )
     }
 

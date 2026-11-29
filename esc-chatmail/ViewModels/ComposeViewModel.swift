@@ -36,13 +36,19 @@ final class ComposeViewModel: ObservableObject {
     /// (`ComposeInputBar`); until then the sheet takes no other drop. Nothing sets one on iOS.
     @Published var pendingFileDrop: DraftFileDrop?
     @Published var skippedForwardAttachmentCount = 0
-    @Published private(set) var forwardedPreviewHTML: String?
+    /// What the Forward sheet shows of the forwarded email (`ForwardedPreviewState`).
+    @Published private(set) var forwardedPreview: ForwardedPreviewState
     private(set) var lastSentConversationReference: ConversationReference?
     private var hasSetupMode = false
     private var forwardSetupFailed = false
     private var discardAfterSend = false
     private var hasDiscarded = false
-    private var forwardedPreviewIsDarkMode: Bool?
+    /// The appearance the preview was last asked for. A build publishes only while it is
+    /// still this one, because a build cannot be cancelled and builds finish in any order.
+    private var forwardedPreviewRequestedDarkMode: Bool?
+    /// The appearances whose preview is being built, so asking again for one waits for it.
+    private var forwardedPreviewBuildsInFlight: Set<Bool> = []
+    private let forwardedPreviewBuilder: ForwardedPreviewBuilder
     /// What the draft held when `setupForMode()` finished, so `hasUserEdits` can tell the
     /// user's changes from what the sheet opened with. Nil before setup: an empty draft.
     private var contentAtSetup: DraftContent?
@@ -164,9 +170,27 @@ final class ComposeViewModel: ObservableObject {
 
     // MARK: - Initialization
 
-    init(mode: Mode = .newMessage, dependencies: ComposeDependencies? = nil) {
+    init(
+        mode: Mode = .newMessage,
+        dependencies: ComposeDependencies? = nil,
+        // A closure literal, not a bare reference to the static function: converted to a
+        // `@Sendable` type, the reference draws a warning (a non-Sendable function value) that
+        // CI's Swift 6.2 may promote under warnings-as-errors.
+        forwardedPreviewBuilder: @escaping ForwardedPreviewBuilder = { html, isDarkMode in
+            ComposeViewModel.buildForwardedPreviewHTML(html, isDarkMode: isDarkMode)
+        }
+    ) {
         let resolvedDependencies = dependencies ?? Dependencies.shared.makeComposeDependencies()
         self.mode = mode
+        self.forwardedPreviewBuilder = forwardedPreviewBuilder
+        // A forward with stored HTML starts on the placeholder the preview is built behind,
+        // never on the plain-text box, which is 80 points shorter and would show the
+        // forwarded text for a moment before the preview replaced it.
+        if case .forward(let context) = mode, context.forwardedHTMLBody != nil {
+            self.forwardedPreview = .preparing
+        } else {
+            self.forwardedPreview = .plainText
+        }
         self.storage = resolvedDependencies.storage
 
         // Initialize composed services
@@ -223,26 +247,71 @@ final class ComposeViewModel: ObservableObject {
         }
     }
 
-    func updateForwardedPreviewHTML(isDarkMode: Bool) {
+    /// Builds the forwarded email's preview for an appearance, off the main actor
+    /// (architecture review 2026-11, content-pipeline-cpu#6). The build is a sanitize and a
+    /// display wrap of the whole stored HTML (two SwiftSoup parses and their serializations,
+    /// and the tracking and CSS regex passes), which ran here on the main actor as the
+    /// sheet appeared and again at each change of appearance. Returns the build's task, for
+    /// tests, or nil where nothing was started: a preview for that appearance is already
+    /// shown or being built, there is no stored HTML, or the sheet has been discarded.
+    ///
+    /// While the first build runs the sheet shows `.preparing`. At a change of appearance
+    /// the preview shown stays until the new one is ready, and it is drawn with its own
+    /// appearance (`ForwardedPreviewState.html`), so the web view reloads once, with the
+    /// right background. The sanitizer stays synchronous: it is called off the main thread
+    /// by the content loader, whose callers re-check their account generation after every
+    /// await. Send neither waits for the preview nor reads it (it sends `forwardedHTMLBody`).
+    @discardableResult
+    func updateForwardedPreviewHTML(isDarkMode: Bool) -> Task<Void, Never>? {
         guard let forwardedHTMLBody else {
-            forwardedPreviewIsDarkMode = nil
-            if forwardedPreviewHTML != nil {
-                forwardedPreviewHTML = nil
+            forwardedPreviewRequestedDarkMode = nil
+            if forwardedPreview != .plainText {
+                forwardedPreview = .plainText
             }
-            return
+            return nil
+        }
+        guard !hasDiscarded else { return nil }
+
+        forwardedPreviewRequestedDarkMode = isDarkMode
+        if case .html(_, let shownIsDarkMode) = forwardedPreview, shownIsDarkMode == isDarkMode {
+            return nil
+        }
+        guard !forwardedPreviewBuildsInFlight.contains(isDarkMode) else { return nil }
+        forwardedPreviewBuildsInFlight.insert(isDarkMode)
+        if case .html = forwardedPreview {
+            // Keep the preview shown until the new appearance's is ready.
+        } else {
+            forwardedPreview = .preparing
         }
 
-        guard forwardedPreviewHTML == nil || forwardedPreviewIsDarkMode != isDarkMode else {
-            return
+        let builder = forwardedPreviewBuilder
+        return Task { [weak self] in
+            // Detached: a plain `Task` here inherits the main actor and builds on it.
+            let wrappedHTML = await Task.detached(priority: .userInitiated) {
+                builder(forwardedHTMLBody, isDarkMode)
+            }.value
+            self?.finishForwardedPreviewBuild(wrappedHTML, isDarkMode: isDarkMode)
         }
+    }
 
-        let wrappedHTML = HTMLSanitizerService.shared.wrapHTMLForDisplay(
-            forwardedHTMLBody,
+    private func finishForwardedPreviewBuild(_ wrappedHTML: String, isDarkMode: Bool) {
+        forwardedPreviewBuildsInFlight.remove(isDarkMode)
+        // A build for an appearance no longer asked for is dropped: light, dark and light
+        // again can finish dark last.
+        guard !hasDiscarded, forwardedPreviewRequestedDarkMode == isDarkMode else { return }
+        forwardedPreview = .html(wrappedHTML, isDarkMode: isDarkMode)
+    }
+
+    /// The default preview builder: today's call, unchanged, so the preview is the same
+    /// HTML it was when it was built on the main actor. `nonisolated` and handed only a
+    /// `String` and a `Bool`, so it runs in a detached task; it reads the shared sanitizer
+    /// inside, where a capture of that non-`Sendable` class would fail CI's Swift 6.2.
+    nonisolated static func buildForwardedPreviewHTML(_ html: String, isDarkMode: Bool) -> String {
+        HTMLSanitizerService.shared.wrapHTMLForDisplay(
+            html,
             isDarkMode: isDarkMode,
             displayPurpose: .preview
         )
-        forwardedPreviewIsDarkMode = isDarkMode
-        forwardedPreviewHTML = wrappedHTML
     }
 
     // MARK: - Delegate Methods (passthrough to services)
