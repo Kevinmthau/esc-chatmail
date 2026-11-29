@@ -1060,15 +1060,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     }
 
     private final class Entry {
-        enum PrepaintSource {
-            case visibleRowWarm
-            case explicitOpen
-        }
-
         let key: FullEmailWebViewPreRenderKey
         var request: OriginalEmailWarmRequest
         var payload: FullEmailOpenPayload
-        var prepaintSource: PrepaintSource
         let webView: LayoutAwareWKWebView
         let cidHandler: CIDSchemeHandler
         let delegate: WarmNavigationDelegate
@@ -1089,7 +1083,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: FullEmailWebViewPreRenderKey,
             request: OriginalEmailWarmRequest,
             payload: FullEmailOpenPayload,
-            prepaintSource: PrepaintSource,
             webView: LayoutAwareWKWebView,
             cidHandler: CIDSchemeHandler,
             delegate: WarmNavigationDelegate
@@ -1097,7 +1090,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             self.key = key
             self.request = request
             self.payload = payload
-            self.prepaintSource = prepaintSource
             self.webView = webView
             self.cidHandler = cidHandler
             self.delegate = delegate
@@ -1220,8 +1212,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// included: the original is not run through the preview's tracking-pixel pass, and the CSP has
     /// no `img-src`), and an open's prewarm passes none either, because the reader renders the
     /// email live and hands its view to the pool (`adoptClosedReaderWebView`). A width remembered
-    /// for the remote-image fallback's re-warm comes from an earlier warm, so it is nil too. Cheap
-    /// to call repeatedly: it no-ops when up-to-date state is already warm.
+    /// for the remote-image fallback's re-warm comes from an earlier warm, so it is nil too, and the
+    /// hand-over records none. Cheap to call repeatedly: it no-ops when up-to-date state is already
+    /// warm.
     func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {
         guard acceptsAccountWork else { return }
         let warmOperationID = UUID()
@@ -1318,7 +1311,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: key,
             request: request,
             payload: payload,
-            prepaintSource: .visibleRowWarm,
             message: message,
             senderEmail: request.senderEmail,
             width: width,
@@ -1396,7 +1388,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
                 )
                 existing.request = request
                 existing.payload = updatedPayload
-                existing.prepaintSource = .explicitOpen
                 applyEvictions(bookkeeping.touch(request.messageId))
                 return
             }
@@ -1418,7 +1409,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: key,
             request: request,
             payload: warmingPayload,
-            prepaintSource: .explicitOpen,
             message: message,
             senderEmail: request.senderEmail,
             width: width,
@@ -1696,7 +1686,17 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// view, and it is torn down, released and scrubbed like one. A view the private-network rule
     /// list is not on is refused once the list is ready, as the pool would never hand one out
     /// (`isUsable`), and the entry records whether it is on (`Entry.hasNetworkRules`), as one the
-    /// pool made does.
+    /// pool made does. Nothing is kept while the app is in the background on iOS
+    /// (`isAppInBackground`): the background releases every idle view (`releaseIdleWebViews`), and
+    /// a reader closed after it would otherwise leave one, with its WebContent process, for the
+    /// whole suspension.
+    ///
+    /// No width is recorded for the remote-image fallback's re-warm, so a fallback for the message
+    /// drops the kept view and prepares the payload again without building one
+    /// (`handleRemoteImageFallbackDidWarm`); the next open renders live and hands its view over
+    /// again. A recorded width would render the email again off
+    /// screen, which fetches its remote images, open pixels included, while nobody looks at it:
+    /// the reason no warm passes a width.
     func adoptClosedReaderWebView(
         messageId: String,
         sourceSignature: String,
@@ -1707,6 +1707,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         cidHandler: CIDSchemeHandler
     ) -> Bool {
         guard acceptsAccountWork,
+              !isAppInBackground,
               EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption,
               width > 1,
               let prepared = preparedPayloads.entry(for: messageId),
@@ -1734,7 +1735,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: key,
             request: prepared.request,
             payload: prepared.payload,
-            prepaintSource: .explicitOpen,
             webView: webView,
             cidHandler: cidHandler,
             delegate: delegate
@@ -1980,7 +1980,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         key: FullEmailWebViewPreRenderKey,
         request: OriginalEmailWarmRequest,
         payload: FullEmailOpenPayload,
-        prepaintSource: Entry.PrepaintSource,
         message: Message?,
         senderEmail: String?,
         width: CGFloat,
@@ -2004,7 +2003,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: key,
             request: request,
             payload: payload,
-            prepaintSource: prepaintSource,
             webView: webView,
             cidHandler: cidHandler,
             delegate: delegate
@@ -2085,8 +2083,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// warm and idle off screen). The entry is dropped so it is never handed out as ready, and so a
     /// warm that never finished cannot block the next warm of that message, which keeps a same-key
     /// entry. Nothing is warmed again here: a warm is new account work, made only by a caller that
-    /// captured the account generation (`warm`, `prepaintAfterExplicitOpen`), so the message is
-    /// warmed again when its row next asks. The prepared payload and its LRU slot are kept.
+    /// captured the account generation (`warm`, `prepaintAfterExplicitOpen`). A row's warm builds
+    /// no web view (`warmVisibleRow`), so a pooled view that died comes back only at the message's
+    /// next open. The prepared payload and its LRU slot are kept.
     ///
     /// A checked-out entry is the reader's, which is then the view's delegate and drops it through
     /// `discard`; one marked here only because it was checked out at the time is dropped by
