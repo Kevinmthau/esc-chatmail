@@ -211,6 +211,39 @@ final class ConversationListViewModelTests: XCTestCase {
         await waitForFilteredConversationIDs([alice.objectID, bob.objectID], in: viewModel)
     }
 
+    /// After a failed first fetch the window is blank and knows no prefix, so it admits no
+    /// row; a sibling save of rows it cannot admit must still ask the owed backfill again,
+    /// as every merged save that touches the list does, rather than leave the list blank
+    /// through a long sync's page saves until the sync ends (PR 537's review).
+    // Revert-check: `.outside` rows going to the store in `conversationsToApply` (answered
+    // as nothing, the apply returns at once and the list stays blank).
+    func testFailedFirstFetch_aSiblingSaveOfRowsOutsideTheWindow_stillFillsTheList() async throws {
+        let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
+        let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
+        try viewContext.save()
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .mainQueueConcurrencyType
+        )
+        let viewModel = ConversationListViewModel(
+            dependencies: .forTesting(stack: stack, viewContext: viewContext, notificationCenter: NotificationCenter())
+        )
+        viewModel.onAppear(in: failing)
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [])
+        failing.failsFetches = false
+
+        let bobID = bob.objectID
+        let background = stack.newBackgroundContext()
+        try await background.perform {
+            let row = try XCTUnwrap(background.existingObject(with: bobID) as? Conversation)
+            row.snippet = "beta, again"
+            try background.save()
+        }
+
+        await waitForFilteredConversationIDs([alice.objectID, bob.objectID], in: viewModel)
+    }
+
     func testApplyConversationChanges_updatesSnippetAndUnreadWithoutDisturbingUnrelatedItems() throws {
         let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
         let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
@@ -644,9 +677,9 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [carol.objectID])
     }
 
-    // Revert-check: applyConversationChanges must clear hasLoadedAllConversationWindow
-    // after trimVisibleItems. Without that reset the short initial window latches
-    // "all loaded" and loadMoreIfNeeded bails at its first guard, leaving the list
+    // Revert-check: `edge = .open(after: visibleItems.last?.sortKey)` in
+    // `ConversationListStore.trimVisibleItems(to:)`. Without it the short initial window
+    // stays complete and loadMoreIfNeeded bails at its first guard, leaving the list
     // stuck at 2 rows even though the store now holds 3. The selection assertion
     // additionally pins that a trimmed row leaves the selection
     // (publishVisibleItems → ConversationSelectionService.retainSelection(within:)).
@@ -688,6 +721,59 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(
             filteredConversationIDs(in: viewModel),
             [alice.objectID, bob.objectID, carol.objectID]
+        )
+    }
+
+    /// An old pinned row at the top of a full, incomplete window is unpinned, so it sorts by
+    /// its old date, past rows the window never loaded. The window must still be what a
+    /// fresh fetch would show. Before, the row stayed at the window's end ahead of those
+    /// rows, and only a later full reload healed the gap (architecture review 2026-11,
+    /// conversation-list-ui#3).
+    // Revert-check: `.leaves` in `ConversationListStore.admittance(of:isSourceConversation:)`
+    // for a row the window holds (answering `.admitted` shows [Alice, Bob, Old]).
+    func testUnpinningAnOldRow_pastTheWindow_keepsTheWindowAFreshFetchsPrefix() throws {
+        let old = ConversationBuilder()
+            .withDisplayName("Old")
+            .withSnippet("pinned long ago")
+            .visible()
+            .setPinned()
+            .withLastMessageDate(Date(timeIntervalSince1970: 1))
+            .withCreatedAt(Date())
+            .build(in: viewContext)
+        let alice = makeConversation(name: "Alice", snippet: "alpha", date: 300)
+        let bob = makeConversation(name: "Bob", snippet: "beta", date: 200)
+        let carol = makeConversation(name: "Carol", snippet: "gamma", date: 100)
+        try viewContext.save()
+        let windowProvider = ConversationWindowProvider(
+            configuration: ConversationListWindowConfiguration(
+                initialLimit: 3,
+                pageSize: 1,
+                preloadThreshold: 1,
+                contactFilterCandidateMultiplier: 5
+            )
+        )
+        let viewModel = makeViewModel(windowProvider: windowProvider)
+        viewModel.onAppear(in: viewContext)
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), [old.objectID, alice.objectID, bob.objectID])
+
+        old.pinned = false
+        viewContext.processPendingChanges()
+
+        let freshPrefix = try windowProvider.fetchWindow(
+            in: viewContext,
+            limit: 3,
+            searchText: "",
+            filter: .all,
+            matchesVisibility: { _ in true }
+        ).map(\.objectID)
+        XCTAssertEqual(freshPrefix, [alice.objectID, bob.objectID, carol.objectID])
+        XCTAssertEqual(filteredConversationIDs(in: viewModel), freshPrefix)
+
+        let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+        viewModel.loadMoreIfNeeded(currentItem: last)
+        XCTAssertEqual(
+            filteredConversationIDs(in: viewModel),
+            [alice.objectID, bob.objectID, carol.objectID, old.objectID]
         )
     }
 
@@ -760,9 +846,8 @@ final class ConversationListViewModelTests: XCTestCase {
     /// the limit, and paging must still reach the rows past it. Before (PR 527's review),
     /// the view model latched "all loaded" from the short count, and neither the delete's
     /// own notification nor the backfill reopened paging.
-    // Revert-check: `hasLoadedAllConversationWindow = window.isComplete` in
-    // `reloadConversationWindowFromStore` (latching from `window.rows.count` leaves the list
-    // at [Alice]).
+    // Revert-check: `isComplete: window.isComplete` in `reloadConversationWindowFromStore`'s
+    // `replaceAll` (deciding it from `window.rows.count` leaves the list at [Alice]).
     func testRowTombstonedDuringTheWindowFetch_pagingStillReachesTheRowsPastIt() throws {
         stack = TestCoreDataStack(storeKind: .sqlite)
         viewContext = stack.makeMainQueueViewContext()
