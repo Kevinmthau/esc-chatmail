@@ -104,6 +104,7 @@
         "MessageBubbleInputsTests",
         "MessageBubbleRowPolicyTests",
         "MessageBubbleStyleTests",
+        "MessageLastViewedStampObservationTests",
         "MessageRowAccessibilityPolicyTests",
         "MessageSendStatusLinePolicyTests",
         "MessageTextWidthCapLayoutTests",
