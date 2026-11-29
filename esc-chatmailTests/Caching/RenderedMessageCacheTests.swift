@@ -407,6 +407,40 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    /// The reader's placeholder candidates: the newest record's source only, newest first, one
+    /// per snapshot key.
+    ///
+    /// Revert-check: dropping the source restriction from
+    /// `RenderedMessageCache.snapshotMetadataNewestFirst` (taking every source's records) fails
+    /// this.
+    func testSnapshotMetadataNewestFirst_isTheNewestSourcesVariants_newestFirst() async {
+        let renderedCache = RenderedMessageCache()
+        func record(_ key: String, source: String, variant: String, at seconds: TimeInterval) async {
+            await renderedCache.recordSnapshotMetadata(
+                RenderedMessageSnapshotMetadata(
+                    snapshotCacheKey: key,
+                    displayHeight: 100,
+                    pixelScale: 2,
+                    createdAt: Date(timeIntervalSince1970: seconds)
+                ),
+                messageId: "message-1",
+                sourceSignature: source,
+                variantKey: RenderedMessageVariantKey(variant)
+            )
+        }
+        await record("old-source", source: "source-old", variant: "snapshot:light", at: 3_000)
+        await record("current-light", source: "source-current", variant: "snapshot:light", at: 1_000)
+        await record("current-dark", source: "source-current", variant: "snapshot:dark", at: 4_000)
+
+        let candidates = await renderedCache.snapshotMetadataNewestFirst(messageId: "message-1")
+
+        XCTAssertEqual(candidates.map(\.snapshotCacheKey), ["current-dark", "current-light"])
+        let latest = await renderedCache.latestSnapshotMetadata(messageId: "message-1")
+        XCTAssertEqual(latest?.snapshotCacheKey, "current-dark")
+        let none = await renderedCache.snapshotMetadataNewestFirst(messageId: "unknown-message")
+        XCTAssertTrue(none.isEmpty)
+    }
+
     private static func image() -> UIImage? {
         UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
             UIColor.systemBlue.setFill()
