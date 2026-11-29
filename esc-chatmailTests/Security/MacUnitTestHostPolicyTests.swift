@@ -40,7 +40,37 @@ final class MacUnitTestHostPolicyTests: XCTestCase {
         XCTAssertEqual(MacUnitTestHostPolicy.verdict(environment: [:]), .refusedOutsideAppSandbox)
     }
 
-    /// Cmd-U in Xcode with My Mac selected runs the default plan in a signed, sandboxed host.
+    /// An unsigned host whose scheme sets the container's variable and the plan's marker by hand
+    /// passed the variable alone. The signed entitlement reading absent refuses it.
+    ///
+    /// Revert-check: dropping `entitlement != .absent` from
+    /// `MacUnitTestHostPolicy.verdict(environment:entitlement:)` fails this.
+    func testVerdict_entitlementAbsent_isRefusedEvenWithTheVariableAndTheMarker() {
+        let environment = sandbox.merging(macTestPlan) { current, _ in current }
+
+        XCTAssertEqual(
+            MacUnitTestHostPolicy.verdict(environment: environment, entitlement: .absent),
+            .refusedOutsideAppSandbox
+        )
+        XCTAssertEqual(
+            MacUnitTestHostPolicy.verdict(environment: environment, entitlement: .present),
+            .permitted
+        )
+        XCTAssertEqual(
+            MacUnitTestHostPolicy.verdict(environment: environment, entitlement: .unreadable),
+            .permitted
+        )
+    }
+
+    /// The variable stays the canary: a present entitlement does not stand in for it here.
+    func testVerdict_entitlementPresentWithoutTheVariable_isStillRefused() {
+        XCTAssertEqual(
+            MacUnitTestHostPolicy.verdict(environment: macTestPlan, entitlement: .present),
+            .refusedOutsideAppSandbox
+        )
+    }
+
+    /// Cmd-U in Xcode with My Mac selected runs the default plan in a signed, sandboxed host.    /// Cmd-U in Xcode with My Mac selected runs the default plan in a signed, sandboxed host.
     /// Its suites are written for a simulator's container, not the app's real one.
     ///
     /// Revert-check: removing the `macTestPlanEnvironmentKey` guard from

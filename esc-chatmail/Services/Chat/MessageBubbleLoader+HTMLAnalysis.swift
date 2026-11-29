@@ -76,8 +76,11 @@ extension MessageBubbleLoader {
             )
         }
 
-        // An invalidated producer is transient; never memoize its placeholder.
-        guard let analysis, await isAccountWorkContextCurrent(accountContext) else {
+        // An invalidated producer is transient; never memoize its placeholder. Nor anything for a
+        // cancelled load: `RenderedMessageCache` cancels a producer once its last caller has
+        // left, and what it built then may be a placeholder (the cache answers nothing for it,
+        // but this memo outlives the cache's entries, so it is not trusted to).
+        guard let analysis, !Task.isCancelled, await isAccountWorkContextCurrent(accountContext) else {
             return nil
         }
 
@@ -114,6 +117,10 @@ extension MessageBubbleLoader {
         }
 
         guard await isAccountWorkContextCurrent(accountContext) else { return fallback }
+        // A producer cancelled with its last caller gets no parse from the provider, and the
+        // builder would then parse the HTML itself, outside the provider's permits, for a value
+        // the cache discards.
+        guard !Task.isCancelled else { return fallback }
 
         let analysis = MessageBubbleHTMLAnalysisBuilder.build(
             canonicalHTML: canonicalHTML,
