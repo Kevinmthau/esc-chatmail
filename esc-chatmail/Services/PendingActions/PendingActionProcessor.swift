@@ -159,10 +159,14 @@ extension PendingActionsManager {
     /// What reprocessing a recovered row does: `recoverStuckProcessingActions` sets it `failed`,
     /// and the queue runs it again through `ActionExecutor`, whose seven actions (mark read and
     /// unread, archive one or a conversation, star, unstar, report spam) are each a Gmail
-    /// `modify` or `batchModify` of labels. Applied twice, a label change leaves the message as
-    /// once, and the retry spends one unit of the row's budget. A send never enters this queue:
-    /// `messages.send` goes through `GmailSendService` and its outbound registry, which make no
-    /// `PendingAction` (`WallClockCadenceTests` pins both from source).
+    /// `modify` or `batchModify` of labels, and none sends (`WallClockCadenceTests` runs every
+    /// one through the executor). The retry spends one unit of the row's budget. Applied twice
+    /// in a row, a label change leaves the message as once. Not when its opposite completed in
+    /// between: an action Gmail applied whose `completed` save failed stays `processing`, a
+    /// later opposite one (mark unread after mark read) completes meanwhile, and the recovered
+    /// first one is applied again after it, leaving the message as the earlier tap left it.
+    /// That window is as old as this recovery; the disjunct below only opens it for a row
+    /// stamped ahead of now, which before waited for its stamp to come within the cutoff.
     nonisolated static func stuckProcessingPredicate(
         staleProcessingCutoff: Date,
         now: Date = Date()

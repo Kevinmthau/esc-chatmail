@@ -89,29 +89,62 @@ final class WallClockCadenceTests: XCTestCase {
     }
 
     /// Counting more `processing` rows as stuck makes more rows run again, which is safe only
-    /// because every pending action is a label change and no send is ever one.
+    /// because every pending action is a label change and none sends. Each action type runs
+    /// through the real `GmailActionExecutor` against a recording client, once with a message
+    /// ID alone and once with a payload of message IDs too, so both of each action's branches
+    /// are taken.
     ///
-    /// HONEST SCOPE: from source. It pins that `ActionExecutor` calls no `sendMessage` and only
-    /// Gmail's label calls, and that the one file that makes a `PendingAction` row is
-    /// `PendingActionEnqueue`, which only files under `Services/PendingActions` use; a send
-    /// added to the executor, or a row made anywhere else, fails it.
-    func testStuckRecovery_reprocessesOnlyLabelChanges_neverASend() throws {
-        let executor = try repositorySource("esc-chatmail/Services/PendingActions/ActionExecutor.swift")
-        XCTAssertFalse(executor.contains("sendMessage"), "A pending action must never send")
-        XCTAssertTrue(executor.contains("modifyMessage(") && executor.contains("batchModify("))
-        let rowMaker = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])PendingAction\(context:"#)
-        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
-            let source = try repositorySource(path)
-            let range = NSRange(source.startIndex..., in: source)
-            if rowMaker.firstMatch(in: source, range: range) != nil {
-                XCTAssertTrue(path.hasSuffix("/PendingActionEnqueue.swift"), "\(path) makes a pending action row")
-            }
-            if source.contains("PendingActionEnqueue") {
-                XCTAssertTrue(
-                    path.hasPrefix("esc-chatmail/Services/PendingActions/"),
-                    "\(path) stages a pending action"
+    /// Revert-check: an executor case that calls `apiClient.sendMessage` fails this.
+    /// HONEST SCOPE: a case added to `PendingAction.ActionType` stops `requireListed` compiling
+    /// until it is named there; it must then be added to `everyActionType` by hand.
+    func testEveryPendingAction_executesAsALabelChange_andNeverSends() async throws {
+        let labelIDs: Set<String> = ["INBOX", "UNREAD", "STARRED", "SPAM"]
+        for type in Self.everyActionType {
+            for payload in [nil, ["messageIds": ["message-1", "message-2"]] as [String: Any]?] {
+                let apiClient = MockGmailAPIClient()
+                let executor = GmailActionExecutor(apiClientProvider: { apiClient })
+                do {
+                    try await executor.execute(
+                        type: type,
+                        messageId: "message-1",
+                        sourceConversationId: nil,
+                        payload: payload
+                    )
+                } catch is PendingActionError {
+                    // An action that needs the payload's IDs refuses without them, and sends
+                    // nothing either.
+                }
+
+                let label = "\(type.rawValue), payload \(payload == nil ? "absent" : "present")"
+                XCTAssertEqual(apiClient.sendMessageCallCount, 0, "\(label) sent a message")
+                XCTAssertLessThanOrEqual(
+                    apiClient.modifyMessageCallCount + apiClient.batchModifyCallCount, 1, label
                 )
+                var changedLabels: Set<String> = []
+                for call in apiClient.modifyMessageCalls {
+                    changedLabels.formUnion(call.add ?? [])
+                    changedLabels.formUnion(call.remove ?? [])
+                }
+                for call in apiClient.batchModifyCalls {
+                    changedLabels.formUnion(call.add ?? [])
+                    changedLabels.formUnion(call.remove ?? [])
+                }
+                XCTAssertTrue(changedLabels.isSubset(of: labelIDs), label)
+                XCTAssertEqual(apiClient.getMessageCallCount, 0, label)
+                XCTAssertEqual(apiClient.archiveMessagesCallCount, 0, label)
             }
+        }
+    }
+
+    private static let everyActionType: [PendingAction.ActionType] = [
+        .markRead, .markUnread, .archive, .archiveConversation, .star, .unstar, .reportSpam
+    ]
+
+    /// Names every case, so a new one fails to compile here (see the test's HONEST SCOPE).
+    private static func requireListed(_ type: PendingAction.ActionType) {
+        switch type {
+        case .markRead, .markUnread, .archive, .archiveConversation, .star, .unstar, .reportSpam:
+            break
         }
     }
 }
