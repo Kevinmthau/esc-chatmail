@@ -107,6 +107,10 @@ actor MessagePersister {
     /// Writes a message's HTML body. Returns the reason when it could not, because each reason
     /// gets a different verdict (`dispositionAfterBodyWriteFailure`).
     let saveHTML: (String, String) -> HTMLSaveResult
+    /// Writes an inline part's original or encoded preview before its message is inserted
+    /// (`writeInlineParts`): `AttachmentPaths.writeData`. Injected so a test can make a write find
+    /// no room.
+    let writeInlinePartFile: @Sendable (Data, String) -> AttachmentWriteResult
     let conversationManager: ConversationManager
     let conversationRouter: MessageConversationRouter
     let photoPrefetcher: @Sendable ([String]) async -> Void
@@ -118,6 +122,7 @@ actor MessagePersister {
         messageProcessor: MessageProcessor = MessageProcessor(),
         htmlContentHandler: HTMLContentHandler = HTMLContentHandler(),
         saveHTML: ((String, String) -> HTMLSaveResult)? = nil,
+        writeInlinePartFile: (@Sendable (Data, String) -> AttachmentWriteResult)? = nil,
         conversationManager: ConversationManager = ConversationManager(),
         conversationRouter: MessageConversationRouter? = nil,
         photoPrefetcher: (@Sendable ([String]) async -> Void)? = nil
@@ -127,6 +132,9 @@ actor MessagePersister {
         self.htmlContentHandler = htmlContentHandler
         self.saveHTML = saveHTML ?? { html, messageId in
             htmlContentHandler.saveHTMLResult(html, for: messageId)
+        }
+        self.writeInlinePartFile = writeInlinePartFile ?? { data, path in
+            AttachmentPaths.writeData(data, to: path)
         }
         self.conversationManager = conversationManager
         self.conversationRouter = conversationRouter ?? MessageConversationRouter(

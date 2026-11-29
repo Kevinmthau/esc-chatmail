@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import UniformTypeIdentifiers
 @testable import esc_chatmail
 
 /// A synthesized inline part whose bytes cannot be written when its message is stored
@@ -91,5 +92,112 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
         XCTAssertNil(attachment.localURL)
         XCTAssertNil(attachment.previewURL)
         XCTAssertEqual(attachment.contentId, "inline-write-failure")
+    }
+
+    /// An inline part whose write finds no room throws the body's out-of-space failure before
+    /// anything is inserted, as a body that finds no room does: the run aborts and the message is
+    /// fetched again later, never stored without its part's bytes.
+    ///
+    /// Revert-check: the `throw abortForRoom()` for the original in
+    /// `MessagePersister.writeInlineParts` (written `continue`, the message is stored and its
+    /// part is left queued).
+    func testCreateNewMessage_inlinePartThatFindsNoRoom_throwsOutOfSpace_andInsertsNothing() async throws {
+        let messageID = "inline-no-room-\(UUID().uuidString)"
+        let persister = MessagePersister(
+            writeInlinePartFile: { _, _ in .outOfSpace },
+            photoPrefetcher: { _ in }
+        )
+        let inlineImageData = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2foAAAAASUVORK5CYII="))
+
+        do {
+            try await persister.createNewMessage(
+                makeInlineMessage(id: messageID, attachmentID: "local_inline_no_room", data: inlineImageData, mimeType: "image/png", filename: "inline.png"),
+                labelIds: nil,
+                myAliases: [normalizedEmail("recipient@example.com")],
+                in: context
+            )
+            XCTFail("the message was stored without its inline part's bytes")
+        } catch let failure as MessageBodyWriteFailure {
+            XCTAssertEqual(failure, .outOfSpace)
+        }
+
+        let request = Message.fetchRequest()
+        request.predicate = NSPredicate(format: "id == %@", messageID)
+        XCTAssertEqual(try context.count(for: request), 0)
+    }
+
+    /// A preview that finds no room takes the original written before it with it: the failure
+    /// leaves no file of the message behind.
+    ///
+    /// Revert-check: the `writtenPaths` removal in `MessagePersister.writeInlineParts`' abort
+    /// (the original stays on disk).
+    func testCreateNewMessage_previewThatFindsNoRoom_removesTheOriginalItWrote() async throws {
+        let messageID = "inline-preview-no-room-\(UUID().uuidString)"
+        let attachmentID = "local_inline_preview_no_room"
+        let originalPath = AttachmentPaths.originalPath(messageId: messageID, attachmentId: attachmentID, ext: "jpg")
+        defer {
+            AttachmentPaths.deleteFile(at: originalPath)
+            AttachmentPaths.deleteFile(at: AttachmentPaths.previewPath(messageId: messageID, attachmentId: attachmentID))
+        }
+        let persister = MessagePersister(
+            writeInlinePartFile: { data, path in
+                path == originalPath ? AttachmentPaths.writeData(data, to: path) : .outOfSpace
+            },
+            photoPrefetcher: { _ in }
+        )
+        // Wider than 1,600 px, so its preview is an encoded thumbnail, written by the writer.
+        let photo = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])
+
+        do {
+            try await persister.createNewMessage(
+                makeInlineMessage(id: messageID, attachmentID: attachmentID, data: photo, mimeType: "image/jpeg", filename: "photo.jpg"),
+                labelIds: nil,
+                myAliases: [normalizedEmail("recipient@example.com")],
+                in: context
+            )
+            XCTFail("the message was stored though its preview found no room")
+        } catch let failure as MessageBodyWriteFailure {
+            XCTAssertEqual(failure, .outOfSpace)
+        }
+
+        XCTAssertNil(AttachmentPaths.loadData(from: originalPath))
+    }
+
+    private func makeInlineMessage(
+        id: String,
+        attachmentID: String,
+        data: Data,
+        mimeType: String,
+        filename: String
+    ) -> ProcessedMessage {
+        var headers = ProcessedHeaders()
+        headers.subject = "Inline attachment"
+        headers.from = "Sender <sender@example.com>"
+        headers.to = [EmailAddress(email: "recipient@example.com", displayName: nil)]
+        headers.isFromMe = false
+        return ProcessedMessage(
+            id: id,
+            gmThreadId: "thread-\(id)",
+            snippet: "See image",
+            cleanedSnippet: "See image",
+            internalDate: Date(),
+            headers: headers,
+            htmlBody: nil,
+            plainTextBody: "See image",
+            labelIds: ["INBOX"],
+            isUnread: true,
+            isNewsletter: false,
+            hasAttachments: true,
+            attachmentInfo: [
+                AttachmentInfo(
+                    id: attachmentID,
+                    filename: filename,
+                    mimeType: mimeType,
+                    size: data.count,
+                    contentId: "inline-\(attachmentID)",
+                    inlineData: data
+                )
+            ]
+        )
     }
 }
