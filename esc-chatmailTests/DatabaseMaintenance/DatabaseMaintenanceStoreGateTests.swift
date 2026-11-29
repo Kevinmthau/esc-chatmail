@@ -99,6 +99,40 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         withExtendedLifetime(service) {}
     }
 
+    /// A declined run records no hygiene job, even over a store that would let the jobs run:
+    /// the record says what ran, and a decline runs nothing.
+    ///
+    /// Revert-check: the `.storeMigrationDeferred` arm of
+    /// `DatabaseMaintenanceService.runOnceReady` running the job (the loaded store then lets
+    /// analyze and the cleanup run, and each records its success).
+    func testHandlers_declinedOverALoadedStore_recordNoHygieneJob() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let registry = CapturingTaskRegistry()
+        let suiteName = "DatabaseMaintenanceStoreGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let record = StoreHygieneRecord(defaults: defaults)
+        let sweep = SweepRecorder()
+        let service = makeService(
+            registry: registry,
+            stack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            readiness: { .storeMigrationDeferred(.needsMigration) },
+            sweep: sweep,
+            storeHygieneRecord: record
+        )
+
+        let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
+        let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
+
+        XCTAssertEqual(analyzed, .storeMigrationDeferred(.needsMigration))
+        XCTAssertEqual(cleaned, .storeMigrationDeferred(.needsMigration))
+        XCTAssertEqual(sweep.count, 0)
+        for job in StoreHygieneRecord.Job.allCases {
+            XCTAssertNil(record.lastSuccess(of: job, by: .dailyTask), "\(job)")
+        }
+        withExtendedLifetime(service) {}
+    }
+
     // Revert-check: the `coreDataStack.isStoreLoaded` guard in
     // `DatabaseMaintenanceService.performAnalyze` (then the one in
     // `performCleanupWhileStoreIsIdle`). Without it the task's first touch of the lazy
