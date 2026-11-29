@@ -987,24 +987,6 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(statusChecks.count, 3, "Each run asks the authorization")
     }
 
-    /// No production code reads Contacts under the cleanup-sensitive gate: every run
-    /// reads before it takes the gate (`readContactsForUnification`) and adopts in it.
-    /// The read-and-adopt forms are for tests.
-    // Revert-check: a production call of `unifyConversationsByContactIfNeeded(in:)` or
-    // `(in:knownAddresses:)` (the form that reads), or of `refreshIfNeeded(`.
-    func testNoProductionCode_readsContactsUnderTheGate() throws {
-        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
-            let code = try repositorySource(path)
-                .components(separatedBy: "\n")
-                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-                .joined(separator: "\n")
-            XCTAssertFalse(code.contains(".refreshIfNeeded("), path)
-            for call in ["unifyConversationsByContactIfNeeded(in: context)", "unifyConversationsByContactIfNeeded(in: context, knownAddresses:"] {
-                XCTAssertFalse(code.contains(call), "\(path): \(call)")
-            }
-        }
-    }
-
     // MARK: - Fixture Helpers
 
     /// Polls `condition` until it holds or `timeout` elapses. The condition is checked

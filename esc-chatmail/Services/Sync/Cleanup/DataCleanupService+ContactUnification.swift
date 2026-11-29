@@ -129,23 +129,6 @@ extension DataCleanupService {
         return true
     }
 
-    /// The read and the adoption at once, for tests only: it reads under whatever the
-    /// caller holds. Every run reads before it takes the gate
-    /// (`readContactsForUnification`) and adopts in it; no production code calls this
-    /// (`testNoProductionCode_readsContactsUnderTheGate`).
-    ///
-    /// - Parameter knownAddresses: The account's addresses, when the caller
-    ///   has them before the `Account` row is saved (the initial sync); nil
-    ///   reads them from the row.
-    @discardableResult
-    func unifyConversationsByContactIfNeeded(
-        in context: NSManagedObjectContext,
-        knownAddresses: Set<String>? = nil
-    ) async -> Bool {
-        let prepared = await readContactsForUnification(in: context, knownAddresses: knownAddresses)
-        return await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
-    }
-
     /// What the pass adopts, read before the cleanup-sensitive gate is taken: the
     /// account's addresses and what Contacts say (`ContactLinkedAddressStore.readIfNeeded`,
     /// which adopts nothing).

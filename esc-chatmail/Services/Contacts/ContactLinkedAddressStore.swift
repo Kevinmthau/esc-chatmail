@@ -22,8 +22,9 @@ import Contacts
 /// it by hashes no stored conversation carries yet. What it adopts is read
 /// before the gate is taken (`readIfNeeded`), which adopts nothing: the walk of
 /// the address book does not hold up the sends and draft saves waiting on the
-/// gate (architecture review 2026-11, contacts-person#3). `refreshIfNeeded` is
-/// the two at once, for tests; no production code calls it.
+/// gate (architecture review 2026-11, contacts-person#3). The two at once,
+/// `refreshIfNeeded`, is in the test target only, so production cannot read under
+/// the gate.
 ///
 /// A map that cannot be read is never an empty map. While Contacts access has
 /// not been decided, or when the read fails, the adopted map stays as it is;
@@ -263,17 +264,6 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
             knownAddresses: known,
             meCardAddresses: known.isEmpty ? nil : loadMeCardAddresses()
         )
-    }
-
-    /// Reads and adopts at once (`adopt(readIfNeeded(…))`), for tests only: it reads
-    /// under whatever the caller holds, and production reads before the
-    /// cleanup-sensitive gate and adopts in it (`DataCleanupService`'s
-    /// `readContactsForUnification`, then `unifyConversationsByContactIfNeeded(in:prepared:)`).
-    /// See the type's comment for why nothing else may adopt a map.
-    @discardableResult
-    func refreshIfNeeded(knownAddresses: some Sequence<String> = [String]()) -> ContactLinkedAddresses {
-        let known = Array(knownAddresses)
-        return adopt(readIfNeeded(knownAddresses: known), knownAddresses: known)
     }
 
     /// Adopts what a read found, asks the authorization again, and returns the
