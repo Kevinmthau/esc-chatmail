@@ -8,6 +8,9 @@ final class AppLoadingModel: ObservableObject {
     static let shared = AppLoadingModel()
 
     @Published private(set) var storeLoadFailure: AppLoadingPolicy.StoreLoadFailureNotice?
+    /// The load under way migrates the store (`ForegroundStoreLoadPolicy`), so the spinner
+    /// says the mailbox is being updated instead of standing alone for as long as it takes.
+    @Published private(set) var isUpdatingStore = false
 
     private let requestRetry: @Sendable () async -> Void
     /// Lets the retry the user asked for reload a store whose migration
@@ -71,6 +74,13 @@ final class AppLoadingModel: ObservableObject {
     func clearStoreLoadFailure() {
         storeLoadFailure = nil
         resetEligibleFailureCount = 0
+    }
+
+    /// Set while a load that migrates the store runs, and cleared when it ends, however it
+    /// ends; a failure's notice replaces it.
+    func setUpdatingStore(_ updating: Bool) {
+        guard isUpdatingStore != updating else { return }
+        isUpdatingStore = updating
     }
 
     /// Returns to the spinner while the bootstrap retries; a retry that fails

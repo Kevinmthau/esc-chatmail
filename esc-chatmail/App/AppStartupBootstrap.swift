@@ -26,6 +26,56 @@ private func prepareProductionAppPersistence() async -> Bool {
         SettingsAppAccountPublisher.shared.publishAppVersion()
     }
 
+    // Asked before every attempt touches or reloads the store
+    // (`ForegroundStoreLoadPolicy`): a migration is not started below its free
+    // space, and one that is started is announced on the launch screen and runs
+    // with background time held. A refused attempt opens nothing, so the next one
+    // reads the space again.
+    let storeURL = CoreDataStack.defaultStoreURL
+    let verdict = StoreMigrationPreflight.verdict(
+        forStoreAt: storeURL,
+        currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
+        currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+    )
+    let plan = ForegroundStoreLoadPolicy.plan(
+        verdict: verdict,
+        requiredBytes: { StoreMigrationSpaceFloor.requiredBytes(forStoreAt: storeURL) },
+        availableBytes: { StoreVolumeFreeSpace.availableBytes() }
+    )
+    let migrates: Bool
+    switch plan {
+    case .refuseForSpace(let refusal):
+        Log.warning(
+            "Store migration not started: \(refusal.availableBytes) bytes free, \(refusal.requiredBytes) needed",
+            category: .coreData
+        )
+        if case .needsMigration(let storeOrdinal, let storeIdentifier?) = verdict {
+            StoreLoadFailureRecord.shared.recordFailure(
+                storeIdentifier: storeIdentifier,
+                kind: .insufficientSpaceForMigration,
+                storeModelOrdinal: storeOrdinal,
+                buildModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                error: CocoaError(.fileWriteOutOfSpace)
+            )
+        }
+        AppLoadingModel.shared.showStoreLoadFailure(refusal)
+        return false
+    case .load(let loadMigrates):
+        migrates = loadMigrates
+    }
+
+    let endBackgroundTime: (@MainActor () -> Void)?
+    if migrates {
+        AppLoadingModel.shared.setUpdatingStore(true)
+        endBackgroundTime = StoreUpdateBackgroundTime.begin()
+    } else {
+        endBackgroundTime = nil
+    }
+    defer {
+        endBackgroundTime?()
+        AppLoadingModel.shared.setUpdatingStore(false)
+    }
+
     // Start loading only after fresh-install cleanup has had a chance to reset
     // persistent state, then wait before exposing the store to either
     // foreground services or background sync.

@@ -9,8 +9,8 @@ import Foundation
 /// and Share Diagnostics says what failed (`DiagnosticsReport`'s `storeLoad`).
 ///
 /// One entry, for the store as its metadata names it (`NSStoreUUIDKey`), written when a load
-/// latches `.migrationFailed` or `.storeFromNewerVersion` and removed by a load that attaches
-/// the store. It counts only for the store and the build it was written for
+/// latches `.migrationFailed` or `.storeFromNewerVersion`, or when the foreground does not start
+/// a migration below its free-space floor, and removed by a load that attaches the store. It counts only for the store and the build it was written for
 /// (`matchingEntry`): a new store (a Reset Mailbox) or another build (which may have fixed
 /// the migration) is tried again. The foreground still makes one attempt each process, and
 /// Try Again another.
@@ -27,6 +27,9 @@ final class StoreLoadFailureRecord: @unchecked Sendable {
         case migrationFailed
         /// The store was written by a newer model (`PersistentStoreLoadError.storeFromNewerVersion`).
         case storeFromNewerVersion
+        /// The foreground did not start the store's migration below its free-space floor
+        /// (`StoreMigrationSpaceRefusal`); nothing was opened.
+        case insufficientSpaceForMigration
     }
 
     struct Entry: Codable, Equatable, Sendable {
