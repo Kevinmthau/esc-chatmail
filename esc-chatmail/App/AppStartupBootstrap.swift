@@ -95,6 +95,10 @@ actor AppStartupBootstrap {
     private let preparePersistenceOperation: @Sendable () async -> Bool
     private let startProcessServicesOperation: @Sendable () async -> Void
     private let restoreAuthenticationOperation: @Sendable () async -> AuthRestoreOutcome
+    /// Asked by a background task's preparation before anything else: whether the store may
+    /// be opened in the background at all (`BackgroundStoreAdmission`). It reads the store's
+    /// header and the failure record, and nothing of the stack.
+    private let backgroundStoreAdmission: @Sendable () -> BackgroundStoreAdmission
     private var isPersistenceReady = false
     private var activePreparation: ActivePreparation?
     private var isAuthenticationRestored = false
@@ -112,21 +116,28 @@ actor AppStartupBootstrap {
         self.restoreAuthenticationOperation = {
             await restoreProductionAuthentication()
         }
+        self.backgroundStoreAdmission = {
+            BackgroundStoreAdmission.forProductionStore()
+        }
     }
 
     /// Test seam for pinning single-flight launch behavior without touching
     /// production credentials or persistence. The process services default to
-    /// nothing: the production ones are the shared coordinator and the disk.
+    /// nothing: the production ones are the shared coordinator and the disk. The
+    /// background admission defaults to admitting: the production one reads the
+    /// app's store.
     init(
         preparePersistenceOperation: @escaping @Sendable () async -> Bool,
         restoreAuthenticationOperation: @escaping @Sendable () async -> AuthRestoreOutcome = {
             .terminalNoSession
         },
-        startProcessServicesOperation: @escaping @Sendable () async -> Void = {}
+        startProcessServicesOperation: @escaping @Sendable () async -> Void = {},
+        backgroundStoreAdmission: @escaping @Sendable () -> BackgroundStoreAdmission = { .admitted }
     ) {
         self.preparePersistenceOperation = preparePersistenceOperation
         self.startProcessServicesOperation = startProcessServicesOperation
         self.restoreAuthenticationOperation = restoreAuthenticationOperation
+        self.backgroundStoreAdmission = backgroundStoreAdmission
     }
 
     func preparePersistenceIfNeeded() async -> Bool {
@@ -270,8 +281,44 @@ actor AppStartupBootstrap {
         return true
     }
 
-    func prepareForBackgroundSync() async -> Bool {
-        await restoreAuthenticationIfNeeded()
+    /// A background task's preparation of persistence, the one entry every background
+    /// handler takes (`BackgroundSyncManager` through `prepareForBackgroundSync`, and
+    /// `DatabaseMaintenanceService`'s daily tasks); never `preparePersistenceIfNeeded`
+    /// directly (`BackgroundLaunchEntrySourceTests`).
+    ///
+    /// Persistence already ready in this process (the app was in the foreground) is used as
+    /// it is. Otherwise the store's admission is asked first (`BackgroundStoreAdmission`),
+    /// outside the single-flight preparation: a store that would migrate, was written by a
+    /// newer model, cannot be read, or already failed with this build is left closed, and
+    /// nothing else happens. No preparation is started or joined, so the container is not
+    /// created, no load is claimed and nothing waits for the store, and a foreground launch
+    /// that starts meanwhile prepares (and migrates) on its own; a decline is never a result
+    /// it joins. An admitted store is prepared as before, single attempt.
+    func preparePersistenceForBackgroundTask() async -> BackgroundLaunchReadiness {
+        if isPersistenceReady {
+            return .ready
+        }
+        if case .declined(let reason, let storeOrdinal) = backgroundStoreAdmission() {
+            Log.warning(
+                "Background launch left the store closed (\(reason.rawValue)): store model \(storeOrdinal.map { String($0) } ?? "unstamped"), this build's \(StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? "unknown")",
+                category: .coreData
+            )
+            return .storeMigrationDeferred(reason)
+        }
+        return await preparePersistenceIfNeeded() ? .ready : .notReady
+    }
+
+    /// A background sync's preparation: persistence through the background entry, then the
+    /// launch's authentication restore.
+    func prepareForBackgroundSync() async -> BackgroundLaunchReadiness {
+        switch await preparePersistenceForBackgroundTask() {
+        case .ready:
+            return await restoreAuthenticationIfNeeded() ? .ready : .notReady
+        case .storeMigrationDeferred(let reason):
+            return .storeMigrationDeferred(reason)
+        case .notReady:
+            return .notReady
+        }
     }
 
     private func finishPreparation(id: UUID, succeeded: Bool) {

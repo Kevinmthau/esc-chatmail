@@ -24,6 +24,13 @@ enum BackgroundRunOutcome: String, Codable, CaseIterable, Sendable {
     /// new sign-in (a revoked token). Reported as success, as it always was, so the cadence
     /// lives on; worth a warning, since every run like it is a mailbox that did not sync.
     case noSessionYet
+    /// The store would have migrated, or already failed to load with this build, so the run
+    /// left it closed for the next foreground launch (`BackgroundStoreAdmission`). Reported
+    /// as success, like `signedOut` and `noSessionYet`: a deliberate "nothing to do"
+    /// (decided 2026-11-29: Apple documents no penalty for a failure, but promises none for
+    /// repeated ones either, and app refresh budgets are opaque). This entry is where the
+    /// truth is kept. Not abnormal: the warning is the bootstrap's, which names the ordinals.
+    case storeMigrationDeferred
     /// Written when the task fires and replaced when it completes. One that is still there
     /// is a run the process did not live to complete (killed by the watchdog or jetsam).
     case started
@@ -38,7 +45,8 @@ enum BackgroundRunOutcome: String, Codable, CaseIterable, Sendable {
 
     var reportsSuccess: Bool {
         switch self {
-        case .completed, .blockedNoRetry, .signedOut, .noSessionYet, .maintenanceSucceeded:
+        case .completed, .blockedNoRetry, .signedOut, .noSessionYet, .storeMigrationDeferred,
+             .maintenanceSucceeded:
             return true
         case .needsFollowUp, .blockedRetrying, .failed, .deferredForInsufficientStorage,
              .notReady, .cancelled, .maintenanceFailed, .started:

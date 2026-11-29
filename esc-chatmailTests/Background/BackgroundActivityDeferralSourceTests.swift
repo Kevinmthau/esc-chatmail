@@ -18,7 +18,7 @@ final class BackgroundActivityDeferralSourceTests: XCTestCase {
         let end = try XCTUnwrap(source.range(of: "    private func storedDueDate(", range: start.upperBound..<source.endIndex))
         let body = String(source[start.lowerBound..<end.lowerBound])
 
-        XCTAssertTrue(body.contains("let outcome = await runner.run(handler: registration.handler, shouldDefer: shouldDefer)"), body)
+        XCTAssertTrue(body.contains("let outcome = await runner.run(handler: { await handler().reportsSuccess }, shouldDefer: shouldDefer)"), body)
         let deferral = try XCTUnwrap(body.range(of: "guard case .finished(let success) = outcome else {"), body)
         let deferralBranch = String(body[deferral.upperBound...].prefix(1_200))
         let restore = try XCTUnwrap(deferralBranch.range(of: "scheduledActivities[identifier] = activity"), deferralBranch)
