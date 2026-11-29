@@ -689,12 +689,18 @@ final class TokenManagerTests: XCTestCase {
     }
 
     /// A caller cancelled while a refresh is in flight stops waiting at once, and the refresh,
-    /// which other callers share, goes on: the second waiter still gets its token (architecture
-    /// review 2026-11, networking#4).
+    /// which other callers share, goes on: the waiter that came before the cancellation and the
+    /// one that came after it, while the refresh was still held, both get its token, from one
+    /// refresh (architecture review 2026-11, networking#4).
     ///
     /// Revert-check: `awaitRefresh` waiting on `handle.task.value` alone again holds the cancelled
     /// caller until the refresh ends, which here is the five-second fallback release, and it then
-    /// returns the token instead of throwing.
+    /// returns the token instead of throwing. Cancelling the shared task on the early-leave path
+    /// (`handle.task.cancel()` beside `clearWhenFinished(handle)` in `awaitRefresh`) fails the
+    /// refresher's `wasCancelledAfterRelease`: the refresh would stop for every other waiter, at
+    /// its backoff sleep or its next cancellation check. Clearing the entry in `clearWhenFinished`
+    /// without first awaiting `handle.task.value` lets the third caller, which arrives after the
+    /// cancelled one has left, start a second refresh.
     func testGetCurrentToken_cancelledWhileARefreshRuns_throwsAtOnce_andTheOtherWaiterGetsTheToken() async throws {
         let refresher = HeldTokenRefresher(token: "held-access-token")
         let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
@@ -717,25 +723,52 @@ final class TokenManagerTests: XCTestCase {
         }
         XCTAssertFalse(releasedBeforeItReturned, "It returned while the refresh was still held")
 
+        // A caller that comes after the cancelled one has left, while the refresh is still held,
+        // joins the refresh too: the early leave did not clear the entry before the refresh ended.
+        // Each wait is a bound for a condition only a regression makes true, so in a passing run
+        // it lasts its whole quarter second: it gives an early clear time to land before the third
+        // caller starts, and that caller time to start a second refresh before the release.
+        await pollBriefly { !sut.isRefreshing }
+        let third = Task { try await sut.getCurrentToken() }
+        await pollBriefly { await refresher.refreshCount >= 2 }
+
         await refresher.releaseFirstRefresh()
         let token = try await other.value
+        let thirdToken = try await third.value
         XCTAssertEqual(token, "held-access-token")
+        XCTAssertEqual(thirdToken, "held-access-token")
         let refreshCount = await refresher.refreshCount
-        XCTAssertEqual(refreshCount, 1, "The cancelled caller cancelled nothing: one refresh served both")
+        XCTAssertEqual(refreshCount, 1, "The cancelled caller cancelled nothing: one refresh served all three")
+        let cancelledInside = await refresher.wasCancelledAfterRelease
+        XCTAssertEqual(cancelledInside, false, "The refresh the others share was cancelled with the caller that left")
     }
 
     /// Every waiter cancelled, and the refresh then fails: its entry is still cleared, so a later
     /// caller starts a refresh of its own rather than being handed the old one's error.
     ///
     /// Revert-check: dropping `clearWhenFinished(handle)` from `awaitRefresh`'s cancelled path
-    /// leaves the failed refresh in the coordinator, and the later call throws its error.
+    /// leaves the failed refresh in the coordinator, and the later call throws its error. And
+    /// `awaitRefresh` waiting on `handle.task.value` alone again holds the cancelled caller until
+    /// the five-second fallback release, after which it throws the refresh's error, not
+    /// `CancellationError`, so a revert fails within seconds rather than leaving the run stuck.
     func testGetCurrentToken_everyWaiterCancelledThenTheRefreshFails_aLaterCallRefreshesAgain() async throws {
         let refresher = HeldTokenRefresher(token: "second-access-token", firstError: TokenManagerError.invalidCredentials)
         let sut = TokenManager(keychainService: mockKeychain, authSession: authSession, tokenRefresher: refresher)
         let cancelled = Task { try await sut.getCurrentToken() }
         await refresher.waitUntilHolding()
+        // Bounds a regression: nothing else releases the refresh before the cancelled call returns.
+        let fallbackRelease = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await refresher.releaseFirstRefresh()
+        }
+        defer { fallbackRelease.cancel() }
         cancelled.cancel()
-        _ = await cancelled.result
+        let cancelledResult = await cancelled.result
+        let releasedBeforeItReturned = await refresher.isReleased
+        XCTAssertThrowsError(try cancelledResult.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertFalse(releasedBeforeItReturned, "It returned while the refresh was still held")
 
         await refresher.releaseFirstRefresh()
         let deadline = Date().addingTimeInterval(5)
@@ -747,6 +780,15 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(token, "second-access-token")
         let refreshCount = await refresher.refreshCount
         XCTAssertEqual(refreshCount, 2)
+    }
+
+    /// Polls `condition` for at most a quarter second, on a wall-clock bound (house rule), for a
+    /// condition that only a regression makes true.
+    private func pollBriefly(_ condition: () async -> Bool) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        while !(await condition()), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
     }
 
     func testIsAuthError_500_returnsFalse() {
@@ -761,14 +803,19 @@ final class TokenManagerTests: XCTestCase {
 }
 
 /// A refresher whose refresh is held until the test releases it, so a test can cancel one waiter
-/// while the refresh is in flight. Its first refresh answers `firstOutcome` on release; any later
-/// one answers `token` at once.
+/// while the refresh is in flight. Its first refresh throws `firstError` on release, or answers
+/// `token`; any later one answers `token` at once.
 private actor HeldTokenRefresher: TokenRefresherProtocol {
     private let token: String
     private let firstError: Error?
     private var callCount = 0
     private var isHolding = false
     private(set) var isReleased = false
+    /// Whether the task running the first refresh was cancelled by the time it was released:
+    /// nil until then. Read here, where the refresh resumes, because nothing in
+    /// `performTokenRefresh` after the refresher's answer checks for cancellation, so a
+    /// cancelled refresh would otherwise still hand every waiter its token.
+    private(set) var wasCancelledAfterRelease: Bool?
     private var release: CheckedContinuation<Void, Never>?
 
     init(token: String, firstError: Error? = nil) {
@@ -783,6 +830,7 @@ private actor HeldTokenRefresher: TokenRefresherProtocol {
             if !isReleased {
                 await withCheckedContinuation { release = $0 }
             }
+            wasCancelledAfterRelease = Task.isCancelled
             if let firstError {
                 throw firstError
             }
