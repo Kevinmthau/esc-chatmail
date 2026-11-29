@@ -2023,6 +2023,26 @@ final class GoldenCorpusReplayTests: XCTestCase {
         }
     }
 
+    /// A body part fetched by attachmentId is read by its label as WHATWG reads it, on both
+    /// platforms. Replayed on web by `fetchedBody.test.ts`; big5 and euc-kr are left to
+    /// `MessageProcessorTransferDecodingTests`, because Node's ICU and browsers differ there.
+    ///
+    /// Revert-check: reading a label through CoreFoundation's IANA table alone (dropping the
+    /// family folds in `WHATWGCharset.encoding(forLabel:)`) fails `shift_jis_with_a_circled_digit`.
+    func testBodyCharsetCorpusReplay() throws {
+        let corpus = try loadCorpus()
+        XCTAssertFalse(corpus.bodyCharsetCases.isEmpty)
+        for scenario in corpus.bodyCharsetCases {
+            let bytes = try XCTUnwrap(Data(hexString: scenario.bytesHex), scenario.id)
+            let decoded = BodyCharsetDecoder.decode(bytes, charsetLabel: scenario.label)
+            XCTAssertEqual(
+                Array(decoded.unicodeScalars),
+                Array(scenario.expected.unicodeScalars),
+                "\(scenario.id): decoded \(decoded.debugDescription). \(scenario.notes ?? "")"
+            )
+        }
+    }
+
     // MARK: - Corpus Loading
 
     private func loadCorpus() throws -> GoldenCorpus {
@@ -2059,6 +2079,7 @@ private struct GoldenCorpus: Decodable {
     let rfc2047DecodingCases: [RFC2047DecodingCase]
     let addressShapedDisplayNameCases: [AddressShapedDisplayNameCase]
     let sanitizedDisplayNameCases: [SanitizedDisplayNameCase]
+    let bodyCharsetCases: [BodyCharsetCase]
 
     enum CodingKeys: String, CodingKey {
         case plainTextQuoteCleanupCases
@@ -2072,6 +2093,7 @@ private struct GoldenCorpus: Decodable {
         case rfc2047DecodingCases
         case addressShapedDisplayNameCases
         case sanitizedDisplayNameCases
+        case bodyCharsetCases
     }
 
     init(from decoder: Decoder) throws {
@@ -2093,6 +2115,7 @@ private struct GoldenCorpus: Decodable {
             [SanitizedDisplayNameCase].self,
             forKey: .sanitizedDisplayNameCases
         )
+        bodyCharsetCases = try container.decode([BodyCharsetCase].self, forKey: .bodyCharsetCases)
     }
 }
 
@@ -2225,6 +2248,14 @@ private struct SanitizedDisplayNameCase: Decodable {
     let notes: String?
 }
 
+private struct BodyCharsetCase: Decodable {
+    let id: String
+    let label: String
+    let bytesHex: String
+    let expected: String
+    let notes: String?
+}
+
 private struct AddressShapedDisplayNameCase: Decodable {
     let id: String
     let displayName: String
@@ -2232,4 +2263,21 @@ private struct AddressShapedDisplayNameCase: Decodable {
     let email: String?
     let expected: Bool
     let notes: String?
+}
+
+private extension Data {
+    /// Bytes from an even-length string of hex digits, or nil.
+    init?(hexString: String) {
+        let digits = Array(hexString.utf8)
+        guard digits.count.isMultiple(of: 2) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(digits.count / 2)
+        for index in stride(from: 0, to: digits.count, by: 2) {
+            guard let byte = UInt8(String(decoding: digits[index...index + 1], as: UTF8.self), radix: 16) else {
+                return nil
+            }
+            bytes.append(byte)
+        }
+        self.init(bytes)
+    }
 }

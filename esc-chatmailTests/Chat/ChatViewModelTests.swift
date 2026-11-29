@@ -901,6 +901,88 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.replyingTo, hello)
     }
 
+    /// The mark answers only what it marks: of the IDs it is handed, the unread INBOX messages,
+    /// never a read one or one outside the INBOX. The open chat announces exactly that answer
+    /// (`ChatMessagesCoordinator.handleLatestWindowLayout`; architecture review 2026-11,
+    /// gap-accessibility-architecture#2).
+    ///
+    /// Revert-check: returning `messageObjectIDs` in place of `unreadMessageIDs` from
+    /// `ChatViewModel.markUnreadInboxMessagesAsReadIfNeeded` fails this.
+    func testMarkUnreadInboxMessagesAsRead_returnsOnlyTheUnreadInboxMessagesItMarked() async throws {
+        let stack = TestCoreDataStack()
+        let messageActionsStack = MainQueueMessageActionsCoreDataStack(wrapping: stack)
+        let context: NSManagedObjectContext = messageActionsStack.viewContext
+        // Merge-driven assertions: the view model's row snapshots refresh when
+        // the background read's save merges into the view context. On a
+        // main-queue context the merge runs on the main queue, so it lands
+        // while this test is suspended in its polls.
+        context.automaticallyMergesChangesFromParent = true
+        let pendingActionsManager = MockPendingActionsManager()
+        let messageActions = MessageActions(
+            coreDataStack: messageActionsStack,
+            pendingActionsManager: pendingActionsManager
+        )
+        let baseDependencies = makeDependencies(
+            authSession: makeTestAuthSession(userEmail: "me@example.com")
+        ).makeChatDependencies()
+        let chatDependencies = ChatDependencies(
+            session: baseDependencies.session,
+            content: baseDependencies.content,
+            messaging: ChatMessagingDependencies(
+                messageActions: messageActions,
+                outboundMessageCoordinator: baseDependencies.messaging.outboundMessageCoordinator,
+                outboundAttachmentContextBuilder: baseDependencies.messaging.outboundAttachmentContextBuilder,
+                outboundReplyContextBuilder: baseDependencies.messaging.outboundReplyContextBuilder,
+                composeForwardModeContextBuilder: baseDependencies.messaging.composeForwardModeContextBuilder
+            ),
+            contacts: baseDependencies.contacts,
+            storage: ChatStorageDependencies(
+                viewContext: context,
+                makeBackgroundContext: { stack.newBackgroundContext() }
+            ),
+            fullEmailOpener: baseDependencies.fullEmailOpener
+        )
+
+        let conversation = ConversationBuilder()
+            .visible()
+            .withUnreadCount(1)
+            .build(in: context)
+        let inboxLabel = LabelBuilder().inbox().build(in: context)
+        let unreadInbox = MessageBuilder()
+            .withId("mark-unread-inbox-\(UUID().uuidString)")
+            .unread()
+            .inConversation(conversation)
+            .build(in: context)
+        unreadInbox.addToLabels(inboxLabel)
+        let readInbox = MessageBuilder()
+            .withId("mark-read-inbox-\(UUID().uuidString)")
+            .read()
+            .inConversation(conversation)
+            .build(in: context)
+        readInbox.addToLabels(inboxLabel)
+        let unreadOutsideInbox = MessageBuilder()
+            .withId("mark-unread-archived-\(UUID().uuidString)")
+            .unread()
+            .inConversation(conversation)
+            .build(in: context)
+        try context.save()
+        let viewModel = ChatViewModel(
+            conversation: conversation,
+            chatDependencies: chatDependencies
+        )
+
+        let marked = viewModel.markUnreadInboxMessagesAsReadIfNeeded(messageObjectIDs: [
+            unreadInbox.objectID,
+            readInbox.objectID,
+            unreadOutsideInbox.objectID
+        ])
+
+        XCTAssertEqual(marked, [unreadInbox.objectID])
+        await waitUntil {
+            await pendingActionsManager.pendingActionCount() == 1
+        }
+    }
+
     func testBackgroundReadLeavesLaterUnreadCountDurableForBlueDot() async throws {
         let stack = TestCoreDataStack()
         let messageActionsStack = MainQueueMessageActionsCoreDataStack(wrapping: stack)

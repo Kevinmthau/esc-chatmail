@@ -30,6 +30,7 @@ changes under `Fixtures/` also trigger web CI.
 - `rfc2047DecodingCases`: raw header value -> exactly decoded text (RFC 2047 encoded words)
 - `addressShapedDisplayNameCases`: display name (and, where given, the participant's own address) -> whether it reads as an address, so it is never shown as a name
 - `sanitizedDisplayNameCases`: raw header display name -> the name stored and shown (`sanitizeDisplayName`: RFC 2047 decoded, bidi controls stripped, wrapping quotes peeled)
+- `bodyCharsetCases`: a fetched body part's charset label and bytes -> the text read
 
 ## Run
 
@@ -91,13 +92,23 @@ a word with no dot is a name. `GoldenCorpusReplayTests.testSanitizedDisplayNameC
 and the same web file replay `sanitizedDisplayNameCases` through each platform's
 `sanitizeDisplayName`, compared exactly.
 
-One deviation is known, deliberate, and left out of the table: web decodes
-ISO-8859-1 labels with `TextDecoder`, which the WHATWG Encoding Standard maps to
-windows-1252, and iOS reads true Latin-1. They differ only on bytes 0x80-0x9F,
-which Latin-1 reads as invisible C1 controls and windows-1252 as the
-punctuation such senders almost always mean. Do not add an ISO-8859-1 case
-with a byte in that range. An explicit windows-1252 label agrees on both
-platforms and is pinned.
+Both platforms read the label families iOS folds as the WHATWG Encoding
+Standard reads them: web through `TextDecoder`, iOS through `WHATWGCharset`,
+so ISO-8859-1 is
+windows-1252 on both (0x92 is ’, not an invisible C1 control), shift_jis is
+Windows-31J, gb2312 is GB18030 and iso-2022-jp reads ① (NEC row 13); those
+cases are pinned, with `cp932`, which WHATWG does not name and web maps to
+shift_jis (`web/src/mime/charsetLabel.ts`). An ASCII label is
+the one exception, read strictly in headers on both, so 8-bit bytes under it
+fall to UTF-8. Other single-byte charsets (windows-1256, koi8-r, iso-8859-7
+and the like) are still CoreFoundation's on iOS and differ from WHATWG, so the
+corpus holds none of them.
+
+`GoldenCorpusReplayTests.testBodyCharsetCorpusReplay` replays `bodyCharsetCases`
+(a label, bytes as hex, the text expected) through `BodyCharsetDecoder.decode`,
+and `web/src/mime/fetchedBody.test.ts` through `decodeBodyCharset`. big5 and
+euc-kr stay out of it, because Node's ICU and browsers differ on their bytes;
+iOS pins them in `MessageProcessorTransferDecodingTests`.
 
 Run all shared contracts, including identity:
 
