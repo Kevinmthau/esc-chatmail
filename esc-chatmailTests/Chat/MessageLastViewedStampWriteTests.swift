@@ -161,7 +161,8 @@ final class MessageLastViewedStampWriteTests: XCTestCase {
     // MARK: - What is never stamped
 
     /// An object ID names a row of one store instance. A sign-out's reset removes the store
-    /// from the coordinator and adds a new one (`CoreDataStack.destroyAllData`, then a
+    /// from the coordinator, deletes its files and adds a new store at the same URL
+    /// (`CoreDataStack.destroyAllData`, `CoreDataBackupManager.removeStore(at:)`, then a
     /// reload), whose first message has the old store's first message's primary key: a batch
     /// noted before the reset holds an ID of the store that is gone. It stamps nothing.
     ///
@@ -174,11 +175,18 @@ final class MessageLastViewedStampWriteTests: XCTestCase {
         let before = try seedMessages(["before"])
         let storeCoordinator = stack.persistentContainer.persistentStoreCoordinator
         let oldStore = try XCTUnwrap(storeCoordinator.persistentStores.first)
+        let storeURL = try XCTUnwrap(oldStore.url)
         try storeCoordinator.remove(oldStore)
+        try CoreDataBackupManager.removeStore(at: storeURL)
         _ = try storeCoordinator.addPersistentStore(
             type: .sqlite,
-            at: TestCoreDataStack.makeTemporarySQLiteStoreURL(),
+            at: storeURL,
             options: [NSPersistentHistoryTrackingKey: true as NSNumber]
+        )
+        XCTAssertNotEqual(
+            before["before"]!.persistentStore?.identifier,
+            storeCoordinator.persistentStores.first?.identifier,
+            "The reset store is a new store at the same URL"
         )
         let after = try seedMessages(["after"])
         XCTAssertEqual(

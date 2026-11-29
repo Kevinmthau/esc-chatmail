@@ -159,24 +159,64 @@ final class MessageLastViewedStamperTests: XCTestCase {
 
     // MARK: - The stamp's date
 
-    /// Revert-check: `min` in place of `max` in `MessageLastViewedStamper.stampDate` fails this
-    /// test and the next.
+    /// Revert-check: `min` in place of `max` in `MessageLastViewedStampClock.stampDate` fails
+    /// this test and the next.
     func testStampDate_gmailAheadOfTheDevice_isGmailsTime() {
         let device = Self.shownAt
         let gmail = device.addingTimeInterval(3 * 86_400)
 
-        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: device, estimatedServer: gmail), gmail)
+        XCTAssertEqual(MessageLastViewedStampClock.stampDate(device: device, estimatedServer: gmail), gmail)
     }
 
     func testStampDate_deviceAheadOfGmail_isTheDevicesTime() {
         let gmail = Self.shownAt
         let device = gmail.addingTimeInterval(3 * 86_400)
 
-        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: device, estimatedServer: gmail), device)
+        XCTAssertEqual(MessageLastViewedStampClock.stampDate(device: device, estimatedServer: gmail), device)
     }
 
     func testStampDate_gmailNotKnownYet_isTheDevicesTime() {
-        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: Self.shownAt, estimatedServer: nil), Self.shownAt)
+        XCTAssertEqual(MessageLastViewedStampClock.stampDate(device: Self.shownAt, estimatedServer: nil), Self.shownAt)
+    }
+
+    /// The stamper the app makes reads the process's shared estimate of Gmail's time, the one
+    /// Gmail's responses feed.
+    ///
+    /// Revert-check: `ServerClockEstimate()` in place of `.shared` as
+    /// `MessageLastViewedStampClock.init`'s default `serverClock`, or as the `serverClock` of
+    /// `MessageLastViewedStamper.init`'s default `clock`.
+    func testStamper_madeWithDefaults_readsTheSharedEstimateOfGmailsTime() {
+        let stamper = MessageLastViewedStamper(isEnabled: false)
+
+        XCTAssertTrue(stamper.clock.serverClock === ServerClockEstimate.shared)
+    }
+
+    /// Given an estimate of Gmail's time three days later than the device's, a stamper with
+    /// the default clock but that estimate stamps with the estimate. The estimate is one of
+    /// the test's own (the shared one feeds every sync suite's floors), recorded from a
+    /// Gmail response's date.
+    ///
+    /// Revert-check: `deviceNow()` in place of the `stampDate` call in
+    /// `MessageLastViewedStampClock.now()`, which stamps with the device's time.
+    func testStamper_gmailsTimeLaterThanTheDevices_stampsWithGmailsTime() async throws {
+        let ids = try seedMessages(["a"])
+        let estimate = ServerClockEstimate()
+        let gmailNow = Date().addingTimeInterval(3 * 86_400)
+        estimate.record(serverDate: gmailNow)
+        let stack = self.stack!
+        let stamper = MessageLastViewedStamper(
+            accountWorkCoordinator: coordinator,
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            clock: MessageLastViewedStampClock(serverClock: estimate),
+            batchDelay: .zero
+        )
+
+        stamper.noteShown(ids["a"]!)
+        let outcome = await stamper.waitForPendingBatch()
+
+        XCTAssertEqual(outcome, .stamped(count: 1))
+        let stamp = try XCTUnwrap(try storedStamps()["a"])
+        XCTAssertEqual(stamp.timeIntervalSince(gmailNow), 0, accuracy: 60, "Stamped \(stamp), Gmail's time \(gmailNow)")
     }
 
     // MARK: - Helpers
@@ -190,7 +230,12 @@ final class MessageLastViewedStamperTests: XCTestCase {
         return MessageLastViewedStamper(
             accountWorkCoordinator: coordinator,
             makeBackgroundContext: { stack.newBackgroundContext() },
-            now: { clock.now },
+            // An estimate of the test's own, with nothing recorded: the device's time alone,
+            // which the test moves.
+            clock: MessageLastViewedStampClock(
+                serverClock: ServerClockEstimate(deviceNow: { clock.now }),
+                deviceNow: { clock.now }
+            ),
             batchDelay: batchDelay,
             isEnabled: isEnabled
         )

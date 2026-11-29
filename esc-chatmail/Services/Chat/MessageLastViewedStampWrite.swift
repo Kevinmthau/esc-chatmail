@@ -37,10 +37,12 @@ import Foundation
 /// never moved earlier, so a clock set back writes none over a later one; one written with the
 /// clock set ahead holds until the clock passes it, which keeps the message from eviction for
 /// that long (the safe side). The date is the stamper's, the later of the device's time and
-/// Gmail's (`MessageLastViewedStamper.stampDate`). HONEST SCOPE: before the process has had a
-/// response from Gmail only the device's time is known, so a stamp written then with the
-/// clock behind reads that much older once the clock is put right, and its message can be
-/// evicted that much early.
+/// Gmail's (`MessageLastViewedStampClock`). HONEST SCOPE, two cases where that is the device's
+/// time alone, so a stamp written with the clock behind reads that much older once the clock
+/// is put right, and its message can be evicted that much early: before the process has had a
+/// response from Gmail, and, in every process, a clock more than
+/// `ServerClockEstimate.maximumPlausibleSkew` (30 days) from Gmail's, whose estimate
+/// `ServerClockEstimate.record(serverDate:)` refuses.
 ///
 /// The account boundary: the lease is taken for the request the batch captured before it
 /// waited, so a batch an account transition overtook writes nothing, and teardown waits for a

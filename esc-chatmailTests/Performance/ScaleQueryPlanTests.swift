@@ -1005,9 +1005,20 @@ final class ScaleQueryPlanTests: XCTestCase {
 
             XCTAssertEqual(outcome, .stamped(count: 300), "\(statistics)")
             XCTAssertEqual(registered, 0, "\(statistics)")
-            let updates = plans.filter { Self.updatedTableAlias(in: $0.sql, table: "ZMESSAGE") != nil }
-            XCTAssertEqual(updates.count, 1, "\(statistics):\n\(plans)")
-            let update = try XCTUnwrap(updates.first, "\(statistics):\n\(plans)")
+            // Measured on the iOS 27.0 simulator only; CI runs this on iOS 26. The two ways it
+            // can fail there are told apart, because each needs a different fix.
+            let updateStatements = plans.filter { $0.sql.hasPrefix("UPDATE") }
+            guard !updateStatements.isEmpty else {
+                XCTFail("\(statistics): no plan of an UPDATE was recorded on this runtime (SQLiteQueryPlanRecorder keeps only statements Core Data printed a plan for). Recorded:\n\(plans)")
+                continue
+            }
+            let updates = updateStatements.filter { Self.updatedTableAlias(in: $0.sql, table: "ZMESSAGE") != nil }
+            XCTAssertEqual(
+                updates.count,
+                1,
+                "\(statistics): an UPDATE's plan was recorded, but not one spelled `UPDATE [OR …] ZMESSAGE AS tN` (`updatedTableAlias`). The UPDATEs recorded:\n\(updateStatements)"
+            )
+            let update = try XCTUnwrap(updates.first, "\(statistics):\n\(updateStatements)")
             XCTAssertTrue(update.bindsAnIDList, "\(statistics): \(update)")
             let alias = try XCTUnwrap(Self.updatedTableAlias(in: update.sql, table: "ZMESSAGE"))
             XCTAssertEqual(

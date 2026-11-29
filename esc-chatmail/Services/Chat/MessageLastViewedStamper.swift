@@ -18,6 +18,13 @@ import Foundation
 /// than that. An ID whose batch wrote nothing because it was refused is taken out of the memo,
 /// so its next showing tries again, and so is one whose write failed.
 ///
+/// What this misses, all accepted (the eviction it serves is by an age of 90 days). A row
+/// is noted as it appears, so a row that stays mounted is stamped once for that appearance: a
+/// chat left open on the Mac is not stamped again while it stays open and on screen, which
+/// matters only once it has stayed so for about 90 days. And the IDs of a batch still
+/// collecting, up to `defaultBatchDelay` of them, are lost when the process ends first: a quit
+/// on the Mac, or a kill of a suspended app on iOS.
+///
 /// Not an account-generation participant, though it holds state: what it holds is object
 /// IDs, which name rows of one store instance and carry no mail, and the write stamps none of
 /// a store its context's coordinator no longer has. Every batch captures its account-work
@@ -40,22 +47,11 @@ final class MessageLastViewedStamper {
     /// The most IDs the memo holds before it is emptied.
     nonisolated static let memoCapacity = 5_000
 
-    /// The date a stamp is written with: the later of the device's time and Gmail's estimated
-    /// time (`ServerClockEstimate.estimatedServerNow`, believed within
-    /// `ServerClockEstimate.maximumPlausibleSkew` of the device's), or the device's alone
-    /// before any response of the process has told Gmail's. The eviction pass measures its
-    /// cutoff back from the earlier of the two (`ServerTimeSource.conservativeNow()`), so a
-    /// stamp is never earlier than either clock and its cutoff never later than either: a
-    /// clock set behind by hand cannot make a message shown today read older than it is once
-    /// the clock is put right, which a stamp with the device's time alone did.
-    nonisolated static func stampDate(device: Date, estimatedServer: Date?) -> Date {
-        guard let estimatedServer else { return device }
-        return max(device, estimatedServer)
-    }
-
     private let accountWorkCoordinator: SyncRunCoordinator
     private let makeBackgroundContext: @Sendable () -> NSManagedObjectContext
-    private let now: @Sendable () -> Date
+    /// The stamp's date and the memo's clock. Internal so a test can see the default reads
+    /// the shared estimate of Gmail's time.
+    let clock: MessageLastViewedStampClock
     private let batchDelay: Duration
     private let isEnabled: Bool
 
@@ -67,24 +63,19 @@ final class MessageLastViewedStamper {
     /// - Parameters:
     ///   - makeBackgroundContext: a background context of the stack whose store holds the
     ///     messages (`CoreDataStack.newBackgroundContext()`).
-    ///   - now: the stamp's date and the memo's clock (`stampDate(device:estimatedServer:)`).
+    ///   - clock: the stamp's date and the memo's clock (`MessageLastViewedStampClock`).
     init(
         accountWorkCoordinator: SyncRunCoordinator = .shared,
         makeBackgroundContext: @escaping @Sendable () -> NSManagedObjectContext = {
             CoreDataStack.shared.newBackgroundContext()
         },
-        now: @escaping @Sendable () -> Date = {
-            MessageLastViewedStamper.stampDate(
-                device: Date(),
-                estimatedServer: ServerClockEstimate.shared.estimatedServerNow
-            )
-        },
+        clock: MessageLastViewedStampClock = MessageLastViewedStampClock(),
         batchDelay: Duration = MessageLastViewedStamper.defaultBatchDelay,
         isEnabled: Bool = true
     ) {
         self.accountWorkCoordinator = accountWorkCoordinator
         self.makeBackgroundContext = makeBackgroundContext
-        self.now = now
+        self.clock = clock
         self.batchDelay = batchDelay
         self.isEnabled = isEnabled
     }
@@ -93,7 +84,7 @@ final class MessageLastViewedStamper {
     /// ID: the user's own reply before its first save) is not stamped.
     func noteShown(_ objectID: NSManagedObjectID) {
         guard isEnabled, !objectID.isTemporaryID else { return }
-        expireMemoIfNeeded(at: now())
+        expireMemoIfNeeded(at: clock.now())
         guard memo.insert(objectID).inserted else { return }
         pendingIDs.append(objectID)
         startBatchIfNeeded()
@@ -142,7 +133,7 @@ final class MessageLastViewedStamper {
         guard !objectIDs.isEmpty else { return nil }
         let outcome = await MessageLastViewedStampWrite.stamp(
             objectIDs,
-            viewedAt: now(),
+            viewedAt: clock.now(),
             request: request,
             accountWorkCoordinator: accountWorkCoordinator,
             context: makeBackgroundContext()
