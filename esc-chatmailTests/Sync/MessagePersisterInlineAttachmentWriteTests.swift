@@ -129,7 +129,7 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
     /// A preview that finds no room takes the original written before it with it: the failure
     /// leaves no file of the message behind.
     ///
-    /// Revert-check: the `writtenPaths` removal in `MessagePersister.writeInlineParts`' abort
+    /// Revert-check: the `createdPaths` removal in `MessagePersister.writeInlineParts`' abort
     /// (the original stays on disk).
     func testCreateNewMessage_previewThatFindsNoRoom_removesTheOriginalItWrote() async throws {
         let messageID = "inline-preview-no-room-\(UUID().uuidString)"
@@ -161,6 +161,45 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
         }
 
         XCTAssertNil(AttachmentPaths.loadData(from: originalPath))
+    }
+
+    /// The abort removes only the files it made: one already at the original's path before the
+    /// write (a deleted row of the same message left it, under the same deterministic name) is
+    /// still there after a preview that finds no room.
+    ///
+    /// Revert-check: the `!originalWasAlreadyThere` guard in `MessagePersister.writeInlineParts`
+    /// (the abort removes the file that was there before).
+    func testCreateNewMessage_previewThatFindsNoRoom_leavesAFileThatWasAlreadyThere() async throws {
+        let messageID = "inline-preview-no-room-existing-\(UUID().uuidString)"
+        let attachmentID = "local_inline_preview_no_room_existing"
+        let originalPath = AttachmentPaths.originalPath(messageId: messageID, attachmentId: attachmentID, ext: "jpg")
+        defer {
+            AttachmentPaths.deleteFile(at: originalPath)
+            AttachmentPaths.deleteFile(at: AttachmentPaths.previewPath(messageId: messageID, attachmentId: attachmentID))
+        }
+        XCTAssertEqual(AttachmentPaths.writeData(Data("left by an earlier row".utf8), to: originalPath), .saved)
+        let persister = MessagePersister(
+            writeInlinePartFile: { data, path in
+                path == originalPath ? AttachmentPaths.writeData(data, to: path) : .outOfSpace
+            },
+            photoPrefetcher: { _ in }
+        )
+        // Wider than 1,600 px, so its preview is an encoded thumbnail, written by the writer.
+        let photo = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])
+
+        do {
+            try await persister.createNewMessage(
+                makeInlineMessage(id: messageID, attachmentID: attachmentID, data: photo, mimeType: "image/jpeg", filename: "photo.jpg"),
+                labelIds: nil,
+                myAliases: [normalizedEmail("recipient@example.com")],
+                in: context
+            )
+            XCTFail("the message was stored though its preview found no room")
+        } catch let failure as MessageBodyWriteFailure {
+            XCTAssertEqual(failure, .outOfSpace)
+        }
+
+        XCTAssertNotNil(AttachmentPaths.loadData(from: originalPath))
     }
 
     private func makeInlineMessage(

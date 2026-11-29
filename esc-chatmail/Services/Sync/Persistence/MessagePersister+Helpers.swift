@@ -553,8 +553,9 @@ extension MessagePersister {
                     files.apply(to: attachment)
                 } else {
                     // Its write failed for another reason than room: kept `queued` with no
-                    // file, for the recovery, as below.
-                    Log.warning("Inline attachment for message \(Log.hashIdentifier(message.id)) could not be written; left queued for recovery", category: .attachment)
+                    // file, for the recovery, as below. Nothing interpolated, so the line reads
+                    // the same under `Log`'s typed messages.
+                    Log.warning("An inline attachment of a new message could not be written; left queued for recovery", category: .attachment)
                 }
             } else if let inlineData = info.inlineData {
                 let didPersistInlineData = persistInlineAttachmentData(
@@ -584,20 +585,28 @@ extension MessagePersister {
     /// (`createNewMessage`). Keyed by the part's attachment ID.
     ///
     /// - Throws: `MessageBodyWriteFailure.outOfSpace` when a write finds no room, having removed
-    ///   every file it wrote for this message. The run then aborts as for a body that found no
+    ///   every file it made for this message. The run then aborts as for a body that found no
     ///   room (`SyncResourceAbort.insufficientStorage`), and the message is fetched again by a
-    ///   later run. A write that fails for any other reason leaves that part out of the answer:
-    ///   its row is created `queued` with no file, which the downloader's full-message recovery
-    ///   heals when the row is shown.
+    ///   later run. A file that was already at its path before the write is left where it is: the
+    ///   names are deterministic, so it can be one a deleted row of this message left, whose
+    ///   deferred removal is still to ask whether a row names it, and removing it here would
+    ///   take a file this call did not make. A write that fails for any other reason leaves that
+    ///   part out of the answer: its row is created `queued` with no file, which the downloader's
+    ///   full-message recovery heals when the row is shown.
     nonisolated func writeInlineParts(of processedMessage: ProcessedMessage) throws -> [String: InlinePartFiles] {
         let inlineParts = processedMessage.attachmentInfo.filter { $0.inlineData != nil && !$0.id.isEmpty }
         guard !inlineParts.isEmpty else { return [:] }
         AttachmentPaths.setupDirectories()
         var written: [String: InlinePartFiles] = [:]
-        var writtenPaths: [String] = []
+        // The files this call made, not the ones it wrote over: only those go on an abort.
+        var createdPaths: [String] = []
         func abortForRoom() -> MessageBodyWriteFailure {
-            writtenPaths.forEach { AttachmentPaths.deleteFile(at: $0) }
+            createdPaths.forEach { AttachmentPaths.deleteFile(at: $0) }
             return .outOfSpace
+        }
+        func fileIsAlreadyThere(_ path: String) -> Bool {
+            guard let url = AttachmentPaths.fullURL(for: path) else { return false }
+            return FileManager.default.fileExists(atPath: url.path)
         }
         for info in inlineParts {
             guard let inlineData = info.inlineData else { continue }
@@ -607,9 +616,10 @@ extension MessagePersister {
                 attachmentId: info.id,
                 ext: ext
             )
+            let originalWasAlreadyThere = fileIsAlreadyThere(originalPath)
             switch writeInlinePartFile(inlineData, originalPath) {
             case .saved:
-                writtenPaths.append(originalPath)
+                if !originalWasAlreadyThere { createdPaths.append(originalPath) }
             case .outOfSpace:
                 throw abortForRoom()
             case .failed:
@@ -638,6 +648,7 @@ extension MessagePersister {
                 )
                 // A preview that is the original's own bytes is a clone of its file, not a
                 // second copy of them (`AttachmentPaths.storeClone`).
+                let previewWasAlreadyThere = fileIsAlreadyThere(previewPath)
                 let result: AttachmentWriteResult
                 switch preview {
                 case .original:
@@ -648,7 +659,7 @@ extension MessagePersister {
                 switch result {
                 case .saved:
                     savedPreviewPath = previewPath
-                    writtenPaths.append(previewPath)
+                    if !previewWasAlreadyThere { createdPaths.append(previewPath) }
                 case .outOfSpace:
                     throw abortForRoom()
                 case .failed:
