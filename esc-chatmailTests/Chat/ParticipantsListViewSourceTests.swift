@@ -101,6 +101,22 @@ final class ParticipantsListViewSourceTests: XCTestCase {
         ])
     }
 
+    /// Where two of a group's rows share a normalized address, the sheet shows the one the
+    /// display order puts first, so the spelling and stored name it shows are the same on every
+    /// load (`ConversationParticipantExtractor.participantsInDisplayOrder`, whose order
+    /// `ConversationParticipantDisplayOrderTests` runs).
+    ///
+    /// Revert-check: iterating `participants`, the set, in place of
+    /// `ConversationParticipantExtractor.displayOrderedParticipants(participants)` in
+    /// `ParticipantsListView.updateFromParticipantRows`.
+    func testParticipantsSheet_storedPersonForAnAddress_isPickedInDisplayOrder() throws {
+        let load = try functionLines("private func updateFromParticipantRows() async {")
+
+        XCTAssertTrue(load.contains(
+            "for (participant, normalizedEmail) in ConversationParticipantExtractor.displayOrderedParticipants(participants) {"
+        ))
+    }
+
     /// The lines of the function the `signature` line opens, trimmed, without its comment lines
     /// and its empty ones.
     private func functionLines(_ signature: String) throws -> [String] {

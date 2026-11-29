@@ -2255,7 +2255,7 @@ final class ParticipantLoaderTests: XCTestCase {
     /// invalidation then answers a fingerprint).
     func testDependencyTracker_fingerprintIfUnchangedSince_isNilOnlyForItsAddressesOrEverything() {
         let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
-        let emails = ["alice@example.com"]
+        let emails = ParticipantRollupDependencyEmails(["alice@example.com"])
 
         let markBeforeBob = tracker.mark()
         tracker.invalidate(email: "bob@example.com")
@@ -2360,10 +2360,16 @@ final class ParticipantLoaderTests: XCTestCase {
 
     // MARK: - A large group's rollup and sheet (gap-message-shape-extremes#2)
 
-    /// Every group within the walk limit gets the rollup the whole resolve gave it: the same
+    /// Every group within the walk limit gets the rollup the whole resolve gives it: the same
     /// avatars, names, title and count. Each group has address-only members (every third) and,
     /// from eight members on, two addresses on one contact card, which the whole resolve counts
-    /// once.
+    /// once. Two of the rollups are also pinned as values.
+    ///
+    /// HONEST SCOPE: the expected rollup is worked out from this branch's
+    /// `resolveParticipants(for:)`, which runs through the same `walkParticipants` as the capped
+    /// walk, so the loop pins only that a group within the limit takes the whole resolve. That
+    /// the whole resolve is main's loop plus counters nothing reads was read, not tested; the
+    /// two values below are main's as worked out by hand.
     ///
     /// Revert-check: the `emails.count > Self.rollupWalkLimit` test in
     /// `ParticipantInfoResolver.buildParticipantInfo` made `emails.count > 0` (the early stop
@@ -2389,6 +2395,36 @@ final class ParticipantLoaderTests: XCTestCase {
             XCTAssertEqual(info.formattedDisplayName, expected.formattedDisplayName, "size \(size)")
             XCTAssertEqual(info.totalUniqueParticipants, expected.totalUniqueParticipants, "size \(size)")
         }
+
+        let unnamed = PersonDisplayNameResolver.fallbackConversationName()
+        let three = Self.characterizationGroup(size: 3)
+        let threeInfo = await makeGroupResolver(contactMap: three.contacts).buildParticipantInfo(
+            emails: three.emails,
+            storedDisplayNamesByEmail: three.storedNames,
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: false
+        )
+        XCTAssertEqual(threeInfo.avatarDisplayNames, ["Person 01", "Person 02", unnamed])
+        XCTAssertEqual(threeInfo.displayNames, ["Person 01", "Person 02"])
+        XCTAssertEqual(threeInfo.formattedDisplayName, "Person, Person +1")
+        XCTAssertEqual(threeInfo.totalUniqueParticipants, 3)
+
+        let eight = Self.characterizationGroup(size: 8)
+        let eightInfo = await makeGroupResolver(contactMap: eight.contacts).buildParticipantInfo(
+            emails: eight.emails,
+            storedDisplayNamesByEmail: eight.storedNames,
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: false
+        )
+        XCTAssertEqual(eightInfo.emails, Array(eight.emails.prefix(4)))
+        XCTAssertEqual(eightInfo.avatarDisplayNames, ["Person 01", "Person 02", unnamed, "Person 04"])
+        XCTAssertEqual(eightInfo.displayNames, ["Person 01", "Person 02", "Person 04", "Person 05"])
+        XCTAssertEqual(eightInfo.formattedDisplayName, "Person, Person, Person, Person +3")
+        XCTAssertEqual(eightInfo.totalUniqueParticipants, 7, "The 7th and 8th are one card")
     }
 
     /// A group of 200 named members asks Contacts about the first four only: they are four
@@ -2422,8 +2458,8 @@ final class ParticipantLoaderTests: XCTestCase {
     /// A group of 200 whose first members have no name is walked on for names, past its first
     /// four avatars, until it has four.
     ///
-    /// Revert-check: the `realNameCount >= maxParticipants` term of the walk's stop condition
-    /// (the walk then stops at the first four people, and the title has no name).
+    /// Revert-check: the walk's stop condition as `resolved.count >= maxParticipants` (the walk
+    /// then stops at the first four people, and the title has no name).
     func testRollup_largeGroup_walksPastNamelessMembersForFourNames() async {
         let emails = (1...200).map { String(format: "member%03d@example.com", $0) }
         var storedNames: [String: String] = [:]
@@ -2445,6 +2481,39 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertEqual(info.emails, Array(emails.prefix(4)))
         XCTAssertEqual(info.displayNames, ["Member 005", "Member 006", "Member 007", "Member 008"])
         XCTAssertEqual(info.totalUniqueParticipants, 200)
+    }
+
+    /// A walked address of a contact already resolved counts once: it is taken, so it is not
+    /// among the addresses not walked. 30 addresses, the first two on one card, resolve to four
+    /// people from five addresses, and the other 25 are counted.
+    ///
+    /// Revert-check: `walkedCount += 1` in `ParticipantInfoResolver.walkParticipants` moved
+    /// below the duplicate-contact guard (the card's second address is then counted again,
+    /// among the addresses not walked: "+26").
+    func testRollup_largeGroup_aWalkedAddressOfACardAlreadyResolved_countsOnce() async {
+        let emails = (1...30).map { String(format: "member%03d@example.com", $0) }
+        let storedNames = Dictionary(uniqueKeysWithValues: emails.enumerated().map { index, email in
+            (email, String(format: "Name%03d", index + 1))
+        })
+        var card: [String: ContactMatch] = [:]
+        for email in emails.prefix(2) {
+            card[email] = ContactMatch(displayName: "Card", email: email, imageData: nil, contactIdentifier: "card-one-two")
+        }
+        let contacts = CountingContactsResolving(contactMap: card)
+
+        let info = await makeGroupResolver(contactsResolver: contacts).buildParticipantInfo(
+            emails: emails,
+            storedDisplayNamesByEmail: storedNames,
+            headerDisplayNamesByEmail: [:],
+            fallbackDisplayName: "Stored Title",
+            maxParticipants: 4,
+            includePhotos: false
+        )
+
+        XCTAssertEqual(contacts.lookupCount, 5)
+        XCTAssertEqual(info.emails, [emails[0], emails[2], emails[3], emails[4]])
+        XCTAssertEqual(info.totalUniqueParticipants, 29)
+        XCTAssertEqual(info.formattedDisplayName, "Card, Name003, Name004, Name005 +25")
     }
 
     /// A group of 200 with no names at all stops at the walk limit.
@@ -2475,10 +2544,9 @@ final class ParticipantLoaderTests: XCTestCase {
     /// the normalized address of a participant stored as `Alice.Smith+news@Gmail.com` still
     /// evicts the entry.
     ///
-    /// Revert-check: the `normalizedUniqueEmails(from: sourceEmails)` at the store in
-    /// `ParticipantRollupCache.cacheParticipantInfo` replaced by `sourceEmails` (the lookup's
-    /// fingerprint then keys the raw address, which matches neither the fingerprint the store
-    /// recorded nor any invalidation, and the precondition's lookup misses).
+    /// Revert-check: the normalization in `ParticipantRollupDependencyEmails.init` (`values` the
+    /// addresses as given: the entry is then keyed on the raw address, which the invalidation
+    /// of the normalized one does not reach, and the old entry is served).
     func testRollupCache_entryAddresses_areNormalizedOnceAtTheStore() async throws {
         let conversation = ConversationBuilder()
             .withDisplayName("Stored Title")
@@ -2518,20 +2586,20 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertNil(lookup())
     }
 
-    /// The tracker's fingerprint of addresses already in its form is its fingerprint of them as
-    /// given.
+    /// The tracker's form of a list of addresses is each normalized once, blanks dropped,
+    /// sorted, and its fingerprint is the tracker's fingerprint of the addresses as given.
     ///
-    /// Revert-check: `fingerprint(for:)` keying the addresses as given (without
-    /// `normalizedUniqueEmails(from:)`).
-    func testDependencyTracker_fingerprintOfNormalizedAddresses_isTheFingerprintOfThemAsGiven() {
+    /// Revert-check: `fingerprint(for emails: [String])` keying the addresses as given (its
+    /// `lockedFingerprint(of: emails)` in place of the `ParticipantRollupDependencyEmails`).
+    func testDependencyTracker_fingerprintOfItsForm_isTheFingerprintOfTheAddressesAsGiven() {
         let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
         let raw = ["Bob@Example.com", "alice.smith+news@gmail.com", "bob@example.com", " "]
         tracker.invalidate(email: "bob@example.com")
 
-        let normalized = ParticipantRollupDependencyTracker.normalizedUniqueEmails(from: raw)
+        let dependencyEmails = ParticipantRollupDependencyEmails(raw)
 
-        XCTAssertEqual(normalized, ["alicesmith@gmail.com", "bob@example.com"])
-        XCTAssertEqual(tracker.fingerprint(forNormalizedUniqueEmails: normalized), tracker.fingerprint(for: raw))
+        XCTAssertEqual(dependencyEmails.values, ["alicesmith@gmail.com", "bob@example.com"])
+        XCTAssertEqual(tracker.fingerprint(for: dependencyEmails), tracker.fingerprint(for: raw))
     }
 
     /// The group sheet's resolve hands over its participants a batch at a time, as a list's
@@ -2749,8 +2817,8 @@ private final class InvalidatingAtStoreTracker: ParticipantRollupDependencyTrack
     }
 
     /// A lookup's read, after the store: it lands nothing.
-    func fingerprint(forNormalizedUniqueEmails emails: [String]) -> ParticipantRollupDependencyFingerprint {
-        base.fingerprint(forNormalizedUniqueEmails: emails)
+    func fingerprint(for emails: ParticipantRollupDependencyEmails) -> ParticipantRollupDependencyFingerprint {
+        base.fingerprint(for: emails)
     }
 
     func mark() -> ParticipantRollupDependencyMark {
@@ -2758,7 +2826,7 @@ private final class InvalidatingAtStoreTracker: ParticipantRollupDependencyTrack
     }
 
     func fingerprint(
-        for emails: [String],
+        for emails: ParticipantRollupDependencyEmails,
         ifUnchangedSince mark: ParticipantRollupDependencyMark
     ) -> ParticipantRollupDependencyFingerprint? {
         base.fingerprint(for: emails, ifUnchangedSince: mark)

@@ -114,13 +114,13 @@ struct ParticipantsListView: View {
 
         // Value copies of each participant's Person, taken before the resolve suspends: a sync can
         // delete a Person while the sheet resolves or stays open, and a row needs only the email
-        // and the stored name.
+        // and the stored name. Where two rows share a normalized address, the one the display
+        // order puts first stands for it, so its spelling and stored name are the same on every
+        // load, as the title's and the avatars' are: the set's own order changes between loads.
         var storedPersonsByNormalizedEmail: [String: (email: String, displayName: String?)] = [:]
-        for participant in participants {
-            guard let person = participant.person else { continue }
-
-            let normalizedEmail = EmailNormalizer.normalize(person.email)
-            guard !normalizedEmail.isEmpty,
+        for (participant, normalizedEmail) in ConversationParticipantExtractor.displayOrderedParticipants(participants) {
+            guard let person = participant.person,
+                  !normalizedEmail.isEmpty,
                   storedPersonsByNormalizedEmail[normalizedEmail] == nil else {
                 continue
             }

@@ -3,14 +3,12 @@ import Contacts
 
 protocol ParticipantRollupDependencyTracking: AnyObject {
     func fingerprint(for emails: [String]) -> ParticipantRollupDependencyFingerprint
-    /// `fingerprint(for:)` of addresses already normalized, unique and sorted
-    /// (`ParticipantRollupDependencyTracker.normalizedUniqueEmails(from:)`), which a cache
-    /// works out once when it stores an entry: a lookup asks for the fingerprint of every
-    /// address of the conversation, so normalizing them at each one cost a large group's row
-    /// that many normalizations at every evaluation of its body (architecture review 2026-11,
-    /// gap-message-shape-extremes#2). Given addresses in any other form, it answers a
-    /// fingerprint no invalidation reaches.
-    func fingerprint(forNormalizedUniqueEmails emails: [String]) -> ParticipantRollupDependencyFingerprint
+    /// `fingerprint(for:)` of addresses already in the tracker's form, which a cache works out
+    /// once when it stores an entry (`ParticipantRollupDependencyEmails`): a lookup asks for
+    /// the fingerprint of every address of the conversation, so normalizing them at each one
+    /// cost a large group's row that many normalizations at every evaluation of its body
+    /// (architecture review 2026-11, gap-message-shape-extremes#2).
+    func fingerprint(for emails: ParticipantRollupDependencyEmails) -> ParticipantRollupDependencyFingerprint
     /// A point in the tracker's history, taken before a load reads anything, for
     /// `fingerprint(for:ifUnchangedSince:)` to answer at the load's store.
     func mark() -> ParticipantRollupDependencyMark
@@ -26,11 +24,35 @@ protocol ParticipantRollupDependencyTracking: AnyObject {
     /// calls, one landing between them was not refused, and the entry recorded the fingerprint
     /// after it over a read from before it, trusted until the next invalidation or the TTL.
     func fingerprint(
-        for emails: [String],
+        for emails: ParticipantRollupDependencyEmails,
         ifUnchangedSince mark: ParticipantRollupDependencyMark
     ) -> ParticipantRollupDependencyFingerprint?
     func invalidate(email: String)
     func invalidateAll()
+}
+
+/// Addresses in the form the tracker keys them by: normalized, blanks dropped, each once,
+/// sorted. `init(_:)` is the only way to make one, so a fingerprint asked for these cannot be
+/// handed addresses in any other form, which no invalidation would reach.
+struct ParticipantRollupDependencyEmails: Equatable, Sendable {
+    let values: [String]
+
+    init(_ emails: [String]) {
+        var seenEmails = Set<String>()
+        var normalizedEmails: [String] = []
+
+        for email in emails {
+            let normalizedEmail = EmailNormalizer.normalize(email)
+            guard !normalizedEmail.isEmpty,
+                  seenEmails.insert(normalizedEmail).inserted else {
+                continue
+            }
+
+            normalizedEmails.append(normalizedEmail)
+        }
+
+        values = normalizedEmails.sorted()
+    }
 }
 
 struct ParticipantRollupDependencyFingerprint: Equatable, Sendable {
@@ -74,17 +96,17 @@ final class ParticipantRollupDependencyTracker: ParticipantRollupDependencyTrack
     }
 
     func fingerprint(for emails: [String]) -> ParticipantRollupDependencyFingerprint {
-        fingerprint(forNormalizedUniqueEmails: Self.normalizedUniqueEmails(from: emails))
+        fingerprint(for: ParticipantRollupDependencyEmails(emails))
     }
 
-    func fingerprint(forNormalizedUniqueEmails normalizedEmails: [String]) -> ParticipantRollupDependencyFingerprint {
+    func fingerprint(for emails: ParticipantRollupDependencyEmails) -> ParticipantRollupDependencyFingerprint {
         let contactsAuthorizationStatusRawValue = CNContactStore.authorizationStatus(for: .contacts).rawValue
 
         lock.lock()
         defer { lock.unlock() }
 
         return lockedFingerprint(
-            of: normalizedEmails,
+            of: emails.values,
             contactsAuthorizationStatusRawValue: contactsAuthorizationStatusRawValue
         )
     }
@@ -104,10 +126,10 @@ final class ParticipantRollupDependencyTracker: ParticipantRollupDependencyTrack
     }
 
     func fingerprint(
-        for emails: [String],
+        for emails: ParticipantRollupDependencyEmails,
         ifUnchangedSince mark: ParticipantRollupDependencyMark
     ) -> ParticipantRollupDependencyFingerprint? {
-        let normalizedEmails = Self.normalizedUniqueEmails(from: emails)
+        let normalizedEmails = emails.values
         // Read once, for the check and the fingerprint alike: a change after this read moves the
         // status a lookup reads, which then no longer matches the entry's.
         let contactsAuthorizationStatusRawValue = CNContactStore.authorizationStatus(for: .contacts).rawValue
@@ -167,23 +189,5 @@ final class ParticipantRollupDependencyTracker: ParticipantRollupDependencyTrack
             emailGenerations: versions,
             contactsAuthorizationStatusRawValue: contactsAuthorizationStatusRawValue
         )
-    }
-
-    /// The form the fingerprints key addresses by: normalized, blanks dropped, each once, sorted.
-    static func normalizedUniqueEmails(from emails: [String]) -> [String] {
-        var seenEmails = Set<String>()
-        var normalizedEmails: [String] = []
-
-        for email in emails {
-            let normalizedEmail = EmailNormalizer.normalize(email)
-            guard !normalizedEmail.isEmpty,
-                  seenEmails.insert(normalizedEmail).inserted else {
-                continue
-            }
-
-            normalizedEmails.append(normalizedEmail)
-        }
-
-        return normalizedEmails.sorted()
     }
 }

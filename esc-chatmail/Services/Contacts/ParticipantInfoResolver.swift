@@ -158,12 +158,12 @@ final class ParticipantInfoResolver {
     /// `batchSize` at a time, and after each batch but the last `onProgress` is given
     /// everyone resolved so far, in the order of `emails`. The return value is everyone.
     ///
-    /// For the sheet a mailing list's header opens, which lists every address that has
-    /// written to the list. Each address is asked of Contacts, one after another
-    /// (`ContactsResolver.lookup` is an actor's, and it keeps a match and never a miss), so
-    /// a list with hundreds of senders opened a sheet that stayed empty until the last of
-    /// them was answered. The whole list takes as long as it did; its first rows no longer
-    /// wait for its last.
+    /// For the Participants sheets: the one a mailing list's header opens, which lists every
+    /// address that has written to the list, and a group's, which lists its participants.
+    /// Each address is asked of Contacts, one after another (`ContactsResolver.lookup` is an
+    /// actor's), so a list with hundreds of senders, or a group with hundreds of To and Cc
+    /// addresses, opened a sheet that stayed empty until the last of them was answered. The
+    /// whole list takes as long as it did; its first rows no longer wait for its last.
     ///
     /// An address of a contact that an earlier batch already listed is left out, as it is
     /// inside one batch.
@@ -226,9 +226,19 @@ final class ParticipantInfoResolver {
     /// lookup after another for each of them to draw four avatars, while its row and its chat
     /// showed the stored title (architecture review 2026-11, gap-message-shape-extremes#2).
     ///
-    /// HONEST SCOPE: an address not walked that belongs to a contact already counted is
-    /// counted again, so a large group's count can be a little high; and a group of more than
-    /// `rollupWalkLimit` addresses that all belong to one contact counts more than one person.
+    /// A walked address of a contact already resolved counts once, where the walk passes it:
+    /// it is taken, so it is not among the addresses not walked.
+    ///
+    /// HONEST SCOPE, a large group's rollup is approximate in three ways:
+    /// - An address not walked that belongs to a contact already counted is counted again, so
+    ///   the count can be a little high, and a group of more than `rollupWalkLimit` addresses
+    ///   that all belong to one contact counts more than one person.
+    /// - Where most of the walked addresses belong to one contact, the avatars and the names
+    ///   shrink with the count: 35 addresses whose first 25 are on one card draw one avatar
+    ///   and title the row "Card +10".
+    /// - A real name past the `rollupWalkLimit`th address is not read: a group of 49 whose only
+    ///   names are its 24th, 25th and 30th is titled "Name024, Name025 +47", where the whole
+    ///   resolve titled it "Name024, Name025, Name030 +46".
     /// Nothing here stops for cancellation, which would cache a short rollup.
     func buildParticipantInfo(
         emails: [String],
@@ -245,9 +255,9 @@ final class ParticipantInfoResolver {
                 Array(emails.prefix(Self.rollupWalkLimit)),
                 storedDisplayNamesByEmail: storedDisplayNamesByEmail,
                 headerDisplayNamesByEmail: headerDisplayNamesByEmail,
-                until: { resolved, realNameCount in
-                    resolved.count >= maxParticipants && realNameCount >= maxParticipants
-                }
+                // Every name is a resolved participant's, so this is also `maxParticipants`
+                // people resolved.
+                until: { _, realNameCount in realNameCount >= maxParticipants }
             )
             resolvedParticipants = walk.resolved
             unwalkedAddressCount = emails.count - walk.walkedCount
