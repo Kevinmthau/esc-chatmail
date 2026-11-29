@@ -385,6 +385,9 @@ final class ChatMessagesCoordinator: ObservableObject {
     private var trackedContentMinY: CGFloat?
     private var trackedContentHeight: CGFloat?
     private var trackedViewportHeight: CGFloat?
+    /// The viewport's width as of the latest geometry update, beside its height: a change of
+    /// either is a resize (`ChatTranscriptResizeFollowPolicy`). Nil before the first report.
+    private var trackedViewportWidth: CGFloat?
     /// The text size of the latest geometry update. A report under another
     /// size is the first under the new one, and the reading before it is the
     /// one `ChatTranscriptTextSizeFollowPolicy` decides from. Nil before the
@@ -807,6 +810,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         contentMinY: CGFloat? = nil,
         contentHeight: CGFloat? = nil,
         viewportHeight: CGFloat? = nil,
+        viewportWidth: CGFloat? = nil,
         // Deliberately no default: the first report under a new text size is
         // known by its size alone (`ChatTranscriptTextSizeFollowPolicy`).
         // (Tests use a defaulted overload in their own target.)
@@ -816,6 +820,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         let previousContentMinY = trackedContentMinY
         let previousContentHeight = trackedContentHeight
         let previousViewportHeight = trackedViewportHeight
+        let previousViewportWidth = trackedViewportWidth
         let wasBottomAnchorVisible = isTrackedBottomAnchorVisible
         let isFirstReportUnderNewTextSize = trackedTextSize.map { $0 != textSize } ?? false
         trackedTextSize = textSize
@@ -839,6 +844,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         if let viewportHeight {
             trackedViewportHeight = viewportHeight
         }
+        if let viewportWidth {
+            trackedViewportWidth = viewportWidth
+        }
         isTrackedUserScrollInteractionActive = isUserScrollInteractionActive
         // After every branch below, including the ones that complete the
         // reveal: a fallback reveal can land on a parked transcript.
@@ -856,10 +864,24 @@ final class ChatMessagesCoordinator: ObservableObject {
             contentHeightIncreased = false
         }
 
+        // A resize (a Mac window made shorter or narrower, a sidebar dragged, an iPhone
+        // turned) is layout, never a scroll: on a rotation the content's origin moves with the
+        // safe area, which read as a scroll into history would cancel the follow the resize
+        // needs (`ChatTranscriptResizeFollowPolicy`).
+        let viewportSizeChanged = ChatTranscriptResizeFollowPolicy.viewportSizeChanged(
+            previousWidth: previousViewportWidth,
+            previousHeight: previousViewportHeight,
+            width: viewportWidth,
+            height: viewportHeight,
+            tolerance: Self.geometryChangeTolerance
+        )
+
         // The content frame moves down when the offset moves toward older messages,
         // while a pure height increase leaves its origin unchanged.
         let contentMovedTowardHistory: Bool
-        if let previousContentMinY, let contentMinY {
+        if viewportSizeChanged {
+            contentMovedTowardHistory = false
+        } else if let previousContentMinY, let contentMinY {
             contentMovedTowardHistory =
                 contentMinY > previousContentMinY + Self.geometryChangeTolerance
         } else {
@@ -882,6 +904,11 @@ final class ChatMessagesCoordinator: ObservableObject {
         // stays bounded. Not slid in .checkingAfterScroll: the in-flight
         // validation task matches on the exact deadline to detect staleness.
         let didObserveGrowth = contentHeightIncreased || viewportHeightDecreased
+        // A follow answers a resize as growth, whatever the content did: a narrower viewport
+        // whose reflow did not grow the content, or whose origin moved, still leaves the
+        // end below the viewport. Only the follow reads it; the hidden pass keeps its own
+        // growth, which resets its retry budget.
+        let didObserveFollowGrowth = didObserveGrowth || viewportSizeChanged
 
         // Before the follow below reads its state, so this very report, which
         // usually carries the growth, is the first the new follow answers.
@@ -891,9 +918,17 @@ final class ChatMessagesCoordinator: ObservableObject {
                 isUserScrollInteractionActive: isUserScrollInteractionActive
             )
         }
+        // Before the compensated-shift check too, so a resize during a shift leaves the
+        // anchor to the hold's settle check, follow armed.
+        if viewportSizeChanged {
+            armBottomFollowForResizeIfDue(
+                wasBottomAnchorVisible: wasBottomAnchorVisible,
+                isUserScrollInteractionActive: isUserScrollInteractionActive
+            )
+        }
 
         if isHoldingForCompensatedShift {
-            if didObserveGrowth {
+            if didObserveFollowGrowth {
                 compensatedShiftHold?.didObserveGrowth = true
             }
             // The view is animating the transcript to the new bottom itself;
@@ -914,7 +949,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 postRevealBottomFollowState = .inactive
                 return
             }
-            let slidFollow = didObserveGrowth
+            let slidFollow = didObserveFollowGrowth
                 ? slidPostRevealFollow(extending: follow)
                 : follow
             guard !isBottomAnchorVisible else {
@@ -928,7 +963,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 cancelPostRevealBottomFollowForNonLayoutScroll()
                 return
             }
-            guard didObserveGrowth else { return }
+            guard didObserveFollowGrowth else { return }
 
             requestPostRevealBottomScroll(
                 slidFollow,
@@ -946,7 +981,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 // so sliding here cannot break the task's deadline-equality
                 // staleness check.
                 postRevealBottomFollowState = .following(
-                    didObserveGrowth || didLatchGrowth
+                    didObserveFollowGrowth || didLatchGrowth
                         ? slidPostRevealFollow(extending: follow)
                         : follow
                 )
@@ -959,7 +994,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             // The in-flight validation matches on the exact deadline, so the
             // slide cannot happen here; latch the growth for the validation
             // to consume instead of discarding it with this event.
-            if didObserveGrowth {
+            if didObserveFollowGrowth {
                 postRevealBottomFollowState = .checkingAfterScroll(
                     follow,
                     scrollAttempts: scrollAttempts,
@@ -972,7 +1007,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 postRevealBottomFollowState = .inactive
                 return
             }
-            let slidFollow = didObserveGrowth
+            let slidFollow = didObserveFollowGrowth
                 ? slidPostRevealFollow(extending: follow)
                 : follow
             if isBottomAnchorVisible {
@@ -983,7 +1018,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 cancelPostRevealBottomFollowForNonLayoutScroll()
                 return
             }
-            if didObserveGrowth {
+            if didObserveFollowGrowth {
                 requestPostRevealBottomScroll(
                     slidFollow,
                     scrollAttempts: 1,
@@ -2059,6 +2094,47 @@ final class ChatMessagesCoordinator: ObservableObject {
             "ChatView text size changed at the bottom -> fresh bottom follow",
             category: .ui
         )
+    }
+
+    private func armBottomFollowForResizeIfDue(
+        wasBottomAnchorVisible: Bool,
+        isUserScrollInteractionActive: Bool
+    ) {
+        guard ChatTranscriptResizeFollowPolicy.armsFollow(
+            viewportSizeChanged: true,
+            wasBottomAnchorVisible: wasBottomAnchorVisible,
+            isTranscriptRevealed: isReadyToShow,
+            isChatVisible: isVisible,
+            isFollowLive: isPostRevealBottomFollowLive,
+            isUserScrollTakeoverActive: isUserScrollTakeoverActive,
+            isUserScrollInteractionActive: isUserScrollInteractionActive,
+            isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
+        ) else {
+            return
+        }
+        armFreshPostRevealBottomFollow()
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "ChatView viewport resized at the bottom -> fresh bottom follow",
+            category: .ui
+        )
+    }
+
+    /// A post-reveal follow is armed and its deadline has not passed. One whose deadline has
+    /// passed is ended by the next report that reaches it, which answers nothing, so a resize
+    /// arriving then arms a fresh follow instead.
+    private var isPostRevealBottomFollowLive: Bool {
+        let follow: BottomFollow
+        switch postRevealBottomFollowState {
+        case .inactive:
+            return false
+        case .following(let armed), .waitingForGrowth(let armed):
+            follow = armed
+        case .checkingAfterScroll(let armed, _, _):
+            follow = armed
+        }
+        return now() < follow.deadline
     }
 
     /// A new post-reveal follow with its own arm time and the full grace,

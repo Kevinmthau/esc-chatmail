@@ -1195,6 +1195,181 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
     }
 
+    // MARK: - Resize (architecture review 2026-11, gap-ipad-and-os-floor#5)
+
+    /// The reader is at rest at the bottom, the reveal's follow long expired, and the viewport
+    /// is made shorter (a Mac window resized, a phone turned): the report carrying the new size
+    /// has the anchor pushed off, and the follow the resize arms answers it with one unanimated
+    /// scroll to the bottom.
+    ///
+    /// Revert-check: deleting `armFreshPostRevealBottomFollow()` from
+    /// `ChatMessagesCoordinator.armBottomFollowForResizeIfDue` fails this (no scroll).
+    func testViewportShrink_restingAtBottomAfterFollowExpired_reanchorsOnce() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -220,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { _ in XCTFail("The scroll landing at the bottom must not scroll again") }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+    }
+
+    /// A narrower viewport whose rows have not reflowed yet, with the content's origin moved
+    /// by the safe area, is still answered: the follow takes the resize as growth, and the
+    /// moved origin is not read as a scroll into history.
+    ///
+    /// Revert-check: either `didObserveFollowGrowth` reduced to `didObserveGrowth`, or the
+    /// `if viewportSizeChanged { contentMovedTowardHistory = false }` branch removed, in
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` fails this (no scroll).
+    func testViewportWidthChange_movedOriginNoGrowth_restingAtBottom_reanchors() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -180,
+            contentHeight: 300,
+            viewportHeight: 100,
+            viewportWidth: 300
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+    }
+
+    /// A follow armed by one resize that reached its deadline before the next one does not
+    /// swallow it: the next resize arms a fresh follow, as on a Mac window held still a few
+    /// seconds and then resized again.
+    ///
+    /// Revert-check: `isPostRevealBottomFollowLive` in `ChatMessagesCoordinator` answering
+    /// `isPostRevealBottomFollowArmed` (a passed deadline still counted as live) fails this.
+    func testSecondResizeAfterTheFirstFollowsDeadline_reanchorsAgain() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -220,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { _ in XCTFail("The scroll landing at the bottom must not scroll again") }
+
+        clock.now += 3.1
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -220,
+            contentHeight: 300,
+            viewportHeight: 60,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll, Self.postRevealLayoutScroll])
+    }
+
+    /// A reader in history (moved there by a trackpad, a mouse wheel or VoiceOver, which set no
+    /// takeover) stays there through a resize.
+    ///
+    /// Revert-check: dropping `wasBottomAnchorVisible` from the terms
+    /// `ChatTranscriptResizeFollowPolicy.armsFollow` hands on fails this.
+    func testViewportShrink_withTheAnchorOffscreenBeforeIt_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300,
+            viewportHeight: 100,
+            viewportWidth: 390
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { _ in XCTFail("A reader in history must not be pulled to the bottom by a resize") }
+    }
+
+    /// Revert-check: dropping `isUserScrollTakeoverActive` from the terms
+    /// `ChatTranscriptResizeFollowPolicy.armsFollow` hands on fails this.
+    func testViewportShrink_duringAUserScrollTakeover_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+        coordinator.handleUserScrollInteraction()
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { _ in XCTFail("A takeover must keep a resize from scrolling") }
+    }
+
+    /// An expired follow stays deaf to the same anchor loss with no resize: only a change of
+    /// the viewport's size arms one.
+    ///
+    /// Revert-check: passing `viewportSizeChanged: true` for every report (the
+    /// `if viewportSizeChanged` around `armBottomFollowForResizeIfDue` removed) in
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` fails this.
+    func testAnchorLossWithoutAResize_afterTheFollowExpired_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 340,
+            viewportHeight: 100,
+            viewportWidth: 390
+        ) { _ in XCTFail("Growth with no resize must not revive an expired follow") }
+    }
+
+    /// A report of the resting reader at the bottom carrying the viewport's size, the size the
+    /// next report's is compared with. The helper's own reports carry none.
+    private func reportRestingAtBottom(
+        _ coordinator: ChatMessagesCoordinator,
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: viewportHeight,
+            viewportWidth: viewportWidth
+        ) { _ in XCTFail("A report at rest at the bottom must not scroll", file: file, line: line) }
+    }
+
     func testPostRevealBottomFollowStopsOnDisappear() async throws {
         let (_, messages) = try makeConversationWithMessages(senderEmails: [
             "first@example.com",
@@ -9050,6 +9225,7 @@ private extension ChatMessagesCoordinator {
         contentMinY: CGFloat? = nil,
         contentHeight: CGFloat? = nil,
         viewportHeight: CGFloat? = nil,
+        viewportWidth: CGFloat? = nil,
         textSize: DynamicTypeSize = .large,
         scrollAction: @escaping BottomAnchorAction
     ) {
@@ -9061,6 +9237,7 @@ private extension ChatMessagesCoordinator {
             contentMinY: contentMinY,
             contentHeight: contentHeight,
             viewportHeight: viewportHeight,
+            viewportWidth: viewportWidth,
             textSize: textSize,
             scrollAction: scrollAction
         )
