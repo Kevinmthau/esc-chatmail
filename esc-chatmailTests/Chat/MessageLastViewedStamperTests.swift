@@ -157,6 +157,28 @@ final class MessageLastViewedStamperTests: XCTestCase {
         XCTAssertNil(outcome)
     }
 
+    // MARK: - The stamp's date
+
+    /// Revert-check: `min` in place of `max` in `MessageLastViewedStamper.stampDate` fails this
+    /// test and the next.
+    func testStampDate_gmailAheadOfTheDevice_isGmailsTime() {
+        let device = Self.shownAt
+        let gmail = device.addingTimeInterval(3 * 86_400)
+
+        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: device, estimatedServer: gmail), gmail)
+    }
+
+    func testStampDate_deviceAheadOfGmail_isTheDevicesTime() {
+        let gmail = Self.shownAt
+        let device = gmail.addingTimeInterval(3 * 86_400)
+
+        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: device, estimatedServer: gmail), device)
+    }
+
+    func testStampDate_gmailNotKnownYet_isTheDevicesTime() {
+        XCTAssertEqual(MessageLastViewedStamper.stampDate(device: Self.shownAt, estimatedServer: nil), Self.shownAt)
+    }
+
     // MARK: - Helpers
 
     private func makeStamper(

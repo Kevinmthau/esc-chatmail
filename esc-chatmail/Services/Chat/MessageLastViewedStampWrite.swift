@@ -36,9 +36,11 @@ import Foundation
 /// `restampInterval` old, so showing a message again the same day writes nothing. A stamp is
 /// never moved earlier, so a clock set back writes none over a later one; one written with the
 /// clock set ahead holds until the clock passes it, which keeps the message from eviction for
-/// that long (the safe side). HONEST SCOPE: a stamp written with the device's clock behind
-/// reads that much older once the clock is put right, so its message can be evicted that much
-/// early.
+/// that long (the safe side). The date is the stamper's, the later of the device's time and
+/// Gmail's (`MessageLastViewedStamper.stampDate`). HONEST SCOPE: before the process has had a
+/// response from Gmail only the device's time is known, so a stamp written then with the
+/// clock behind reads that much older once the clock is put right, and its message can be
+/// evicted that much early.
 ///
 /// The account boundary: the lease is taken for the request the batch captured before it
 /// waited, so a batch an account transition overtook writes nothing, and teardown waits for a

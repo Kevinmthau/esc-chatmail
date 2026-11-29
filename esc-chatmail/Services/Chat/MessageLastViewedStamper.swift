@@ -40,6 +40,19 @@ final class MessageLastViewedStamper {
     /// The most IDs the memo holds before it is emptied.
     nonisolated static let memoCapacity = 5_000
 
+    /// The date a stamp is written with: the later of the device's time and Gmail's estimated
+    /// time (`ServerClockEstimate.estimatedServerNow`, believed within
+    /// `ServerClockEstimate.maximumPlausibleSkew` of the device's), or the device's alone
+    /// before any response of the process has told Gmail's. The eviction pass measures its
+    /// cutoff back from the earlier of the two (`ServerTimeSource.conservativeNow()`), so a
+    /// stamp is never earlier than either clock and its cutoff never later than either: a
+    /// clock set behind by hand cannot make a message shown today read older than it is once
+    /// the clock is put right, which a stamp with the device's time alone did.
+    nonisolated static func stampDate(device: Date, estimatedServer: Date?) -> Date {
+        guard let estimatedServer else { return device }
+        return max(device, estimatedServer)
+    }
+
     private let accountWorkCoordinator: SyncRunCoordinator
     private let makeBackgroundContext: @Sendable () -> NSManagedObjectContext
     private let now: @Sendable () -> Date
@@ -51,14 +64,21 @@ final class MessageLastViewedStamper {
     private var memo: Set<NSManagedObjectID> = []
     private var memoStartedAt: Date?
 
-    /// - Parameter makeBackgroundContext: a background context of the stack whose store holds
-    ///   the messages (`CoreDataStack.newBackgroundContext()`).
+    /// - Parameters:
+    ///   - makeBackgroundContext: a background context of the stack whose store holds the
+    ///     messages (`CoreDataStack.newBackgroundContext()`).
+    ///   - now: the stamp's date and the memo's clock (`stampDate(device:estimatedServer:)`).
     init(
         accountWorkCoordinator: SyncRunCoordinator = .shared,
         makeBackgroundContext: @escaping @Sendable () -> NSManagedObjectContext = {
             CoreDataStack.shared.newBackgroundContext()
         },
-        now: @escaping @Sendable () -> Date = { Date() },
+        now: @escaping @Sendable () -> Date = {
+            MessageLastViewedStamper.stampDate(
+                device: Date(),
+                estimatedServer: ServerClockEstimate.shared.estimatedServerNow
+            )
+        },
         batchDelay: Duration = MessageLastViewedStamper.defaultBatchDelay,
         isEnabled: Bool = true
     ) {
