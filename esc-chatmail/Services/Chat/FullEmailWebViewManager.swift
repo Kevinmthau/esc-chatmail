@@ -1212,8 +1212,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// included: the original is not run through the preview's tracking-pixel pass, and the CSP has
     /// no `img-src`), and an open's prewarm passes none either, because the reader renders the
     /// email live and hands its view to the pool (`adoptClosedReaderWebView`). A width remembered
-    /// for the remote-image fallback's re-warm comes from an earlier warm, so it is nil too. Cheap
-    /// to call repeatedly: it no-ops when up-to-date state is already warm.
+    /// for the remote-image fallback's re-warm comes from an earlier warm, so it is nil too, and the
+    /// hand-over records none. Cheap to call repeatedly: it no-ops when up-to-date state is already
+    /// warm.
     func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {
         guard acceptsAccountWork else { return }
         let warmOperationID = UUID()
@@ -1685,7 +1686,17 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// view, and it is torn down, released and scrubbed like one. A view the private-network rule
     /// list is not on is refused once the list is ready, as the pool would never hand one out
     /// (`isUsable`), and the entry records whether it is on (`Entry.hasNetworkRules`), as one the
-    /// pool made does.
+    /// pool made does. Nothing is kept while the app is in the background on iOS
+    /// (`isAppInBackground`): the background releases every idle view (`releaseIdleWebViews`), and
+    /// a reader closed after it would otherwise leave one, with its WebContent process, for the
+    /// whole suspension.
+    ///
+    /// No width is recorded for the remote-image fallback's re-warm, so a fallback for the message
+    /// drops the kept view and prepares the payload again without building one
+    /// (`handleRemoteImageFallbackDidWarm`); the next open renders live and hands its view over
+    /// again. A recorded width would render the email again off
+    /// screen, which fetches its remote images, open pixels included, while nobody looks at it:
+    /// the reason no warm passes a width.
     func adoptClosedReaderWebView(
         messageId: String,
         sourceSignature: String,
@@ -1696,6 +1707,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         cidHandler: CIDSchemeHandler
     ) -> Bool {
         guard acceptsAccountWork,
+              !isAppInBackground,
               EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption,
               width > 1,
               let prepared = preparedPayloads.entry(for: messageId),
@@ -1723,7 +1735,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             key: key,
             request: prepared.request,
             payload: prepared.payload,
-            prepaintSource: .explicitOpen,
             webView: webView,
             cidHandler: cidHandler,
             delegate: delegate
