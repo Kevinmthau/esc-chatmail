@@ -20,6 +20,9 @@ private struct BoundedFetchResult {
     /// Whether any GET of this pass was refused for a rate limit: the retry
     /// that follows waits on the rate-limit ladder, not the transient one.
     let sawRateLimit: Bool
+    /// The IDs this pass's GETs were refused for a rate limit, the ones a
+    /// pause the run could not wait out refused unsent included.
+    let rateLimitedIds: Set<String>
     /// Set when Gmail reported an account-scoped condition during this pass.
     /// The pass stops issuing requests and the affected IDs appear in no
     /// failure bucket: authentication, revoked credentials, and quota
@@ -36,6 +39,10 @@ struct MessageBatchOutcome: Sendable {
     /// The server returned 404 — the message no longer exists remotely.
     let goneIds: [String]
     let persistence: MessagePersistenceReport
+    /// The `fetchFailedIds` whose last GET was refused for a rate limit: what
+    /// tells a run that Gmail was still limiting it when its fetches ended
+    /// (`SyncRateLimitBackoff`). Every one is also in `fetchFailedIds`.
+    var rateLimitedFetchFailedIds: [String] = []
 
     static let empty = MessageBatchOutcome(fetchFailedIds: [], goneIds: [], persistence: .empty)
 
@@ -164,6 +171,7 @@ final class MessageFetcher: @unchecked Sendable {
         var exhaustedRetryIds: [String] = []
         var maxRetryAfterSeconds: TimeInterval?
         var sawRateLimit = false
+        var rateLimitedIds: Set<String> = []
         var runAbortError: APIError?
         let pacer = self.pacer
         let maxPauseWait = MessageFetchWaitBudget.current.maxPauseWait
@@ -245,6 +253,7 @@ final class MessageFetcher: @unchecked Sendable {
                     } else if runAbortError == nil {
                         if case APIError.rateLimited(let retryAfter) = error {
                             sawRateLimit = true
+                            rateLimitedIds.insert(id)
                             if let retryAfter {
                                 maxRetryAfterSeconds = max(maxRetryAfterSeconds ?? 0, retryAfter)
                             }
@@ -294,6 +303,7 @@ final class MessageFetcher: @unchecked Sendable {
             exhaustedRetryIds: exhaustedRetryIds,
             maxRetryAfterSeconds: maxRetryAfterSeconds,
             sawRateLimit: sawRateLimit,
+            rateLimitedIds: rateLimitedIds,
             runAbortError: runAbortError
         )
     }
@@ -378,6 +388,8 @@ final class MessageFetcher: @unchecked Sendable {
         var exhaustedRetries: [String] = []
         var goneIds: [String] = []
         var persistenceReport = MessagePersistenceReport()
+        // The exhausted IDs whose last GET was refused for a rate limit.
+        var rateLimitedFailures: [String] = []
 
         // First attempt
         let initialResult = try await fetchWithBoundedConcurrency(ids: ids)
@@ -402,6 +414,7 @@ final class MessageFetcher: @unchecked Sendable {
         var currentFailedIds = initialResult.retriableFailedIds
         var pendingRetryAfter = initialResult.maxRetryAfterSeconds
         var pendingRateLimit = initialResult.sawRateLimit
+        var pendingRateLimitedIds = initialResult.rateLimitedIds
         let waitBudget = MessageFetchWaitBudget.current
 
         // Retry loop with exponential backoff and jitter
@@ -415,6 +428,7 @@ final class MessageFetcher: @unchecked Sendable {
             if pendingRateLimit, !waitBudget.retriesRateLimitedPasses {
                 Log.info("Rate limited with no time to wait it out; leaving \(currentFailedIds.count) messages to the next sync", category: .sync)
                 exhaustedRetries.append(contentsOf: currentFailedIds)
+                rateLimitedFailures.append(contentsOf: currentFailedIds.filter(pendingRateLimitedIds.contains))
                 currentFailedIds = []
                 break
             }
@@ -448,6 +462,9 @@ final class MessageFetcher: @unchecked Sendable {
             permanentlyFailed.append(contentsOf: retryResult.permanentlyFailedIds)
             goneIds.append(contentsOf: retryResult.notFoundIds)
             exhaustedRetries.append(contentsOf: retryResult.exhaustedRetryIds)
+            rateLimitedFailures.append(
+                contentsOf: retryResult.exhaustedRetryIds.filter(retryResult.rateLimitedIds.contains)
+            )
             persistenceReport.merge(
                 try await persistInChronologicalOrder(retryResult.successfulMessages, persist: persist)
             )
@@ -460,6 +477,7 @@ final class MessageFetcher: @unchecked Sendable {
             currentFailedIds = retryResult.retriableFailedIds
             pendingRetryAfter = retryResult.maxRetryAfterSeconds
             pendingRateLimit = retryResult.sawRateLimit
+            pendingRateLimitedIds = retryResult.rateLimitedIds
         }
 
         // Log exhausted retries separately - these might succeed on next sync
@@ -486,7 +504,8 @@ final class MessageFetcher: @unchecked Sendable {
         return MessageBatchOutcome(
             fetchFailedIds: permanentlyFailed + exhaustedRetries,
             goneIds: goneIds,
-            persistence: persistenceReport
+            persistence: persistenceReport,
+            rateLimitedFetchFailedIds: rateLimitedFailures
         )
     }
 
