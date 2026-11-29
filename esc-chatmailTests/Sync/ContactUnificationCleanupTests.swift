@@ -27,6 +27,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     private var inbox: Label!
 
     private nonisolated static let me = "me@example.com"
+    private nonisolated static let sendAs = "me.work@corp.example"
     /// One person's two addresses. `home` sorts first, so it is the address
     /// that stands for the person in a hash once a card links the two.
     private nonisolated static let work = "morgan@corp.example"
@@ -623,7 +624,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     /// included.
     ///
     /// Revert-check: the `access == .withdrawn` branch at the top of
-    /// `ContactLinkedAddressStore.refreshIfNeeded`. Without it the pass sees
+    /// `ContactLinkedAddressStore.adopt`. Without it the pass sees
     /// the adopted links unchanged and returns at its first comparison.
     func testUnify_contactsAccessWithdrawn_returnsTheChatToItsOwnHashAndKeepsNoLinks() async throws {
         let workChat = try seedChat(
@@ -1562,7 +1563,113 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(states.first?.messageIDs, ["work-1", "work-2", "home-1"])
     }
 
+    // MARK: - The read before the gate (architecture review 2026-11, contacts-person#3)
+
+    /// The walk of the address book is made before the cleanup-sensitive gate is taken,
+    /// so a send or a draft save waiting on the gate does not wait for it, and the map is
+    /// adopted only inside the gate. Until 2026-11-28 the walk (a process's first run, and
+    /// each run after a change in Contacts) was made with the gate held. For each of the
+    /// three ways a run reaches the pass: before it routes mail, its incremental cleanup,
+    /// and the maintenance run's full cleanup.
+    // Revert-check: the `readContactsForUnification` call before the gate in
+    // `adoptContactsBeforeRouting`, in `runIncrementalCleanup(in:)` and in
+    // `runFullCleanup(in:)`, each on its own (read and adopted inside the hold, through
+    // `unifyConversationsByContactIfNeeded(in:knownAddresses:)`, nothing is read while the
+    // gate is held elsewhere).
+    func testEveryRun_readsContactsBeforeTheGate_andAdoptsOnlyInsideIt() async throws {
+        let entries: [(name: String, run: @Sendable (DataCleanupService) async -> Void)] = [
+            ("adoptContactsBeforeRouting", { await $0.adoptContactsBeforeRouting(knownAddresses: [Self.me]) }),
+            ("runIncrementalCleanup", { await $0.runIncrementalCleanup() }),
+            ("runFullCleanup", { service in
+                await service.runFullCleanup(in: service.coreDataStack.newBackgroundContext())
+            })
+        ]
+        for entry in entries {
+            let book = AddressBookStub(cards: [[Self.work, Self.home]])
+            let contacts = makeContacts(addressBook: book)
+            let serializer = ConversationRollupMutationSerializer()
+            let service = makeService(contacts: contacts, conversationMutationSerializer: serializer)
+            let holderEntered = TestGate()
+            let release = TestGate()
+            let holder = Task {
+                await serializer.performCleanupSensitiveMutation {
+                    await holderEntered.open()
+                    await release.wait()
+                }
+            }
+            await holderEntered.wait()
+
+            let run = Task { await entry.run(service) }
+            await waitUntil { book.readCount == 1 }
+            XCTAssertEqual(book.readCount, 1, "\(entry.name): the address book is read while the gate is held elsewhere")
+            XCTAssertEqual(contacts.snapshot(), .none, "\(entry.name): nothing is adopted outside the gate")
+
+            await release.open()
+            await holder.value
+            await run.value
+            XCTAssertEqual(contacts.snapshot(), Self.oneCard, entry.name)
+        }
+    }
+
+    /// Every run adopts, an app refresh's included (skipping it there would store mail
+    /// from an address just added to the user's own card as someone else's for good), so
+    /// what a run costs with no change in Contacts matters: the authorization check and
+    /// no card read.
+    // Revert-check: `generationOfAdoptedRead == contactsGeneration` in
+    // `ContactLinkedAddressStore.readIfNeeded` (taken as never current, every run walks
+    // the address book: three reads).
+    //
+    // The Account row is the account's address and a send-as address, as production
+    // stores it, and the run before routing passes the same set (the profile's): the
+    // incremental cleanup reads the row, and a set that differed from the one the
+    // adoption was decided for would make the next read walk again (Revert-check:
+    // `+ account.aliasesArray` in `accountAddresses(in:)`: three reads).
+    func testRunsWithNoChangeInContacts_readNoCard() async throws {
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.sendAs]).build(in: context)
+        try context.save()
+        let book = AddressBookStub(cards: [[Self.work, Self.home]])
+        let statusChecks = CallCounter()
+        let contacts = ContactLinkedAddressStore(
+            defaults: nil,
+            notificationCenter: NotificationCenter(),
+            contactsAuthorizationStatus: {
+                statusChecks.increment()
+                return book.authorization
+            },
+            loadContactAddressLists: { book.read() },
+            loadMeCardAddresses: { [] }
+        )
+        let service = makeService(contacts: contacts)
+
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
+        await service.runIncrementalCleanup()
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
+
+        XCTAssertEqual(book.readCount, 1, "Only the process's first run reads the cards")
+        XCTAssertGreaterThanOrEqual(statusChecks.count, 3, "Each run asks the authorization")
+    }
+
     // MARK: - Fixture Helpers
+
+    /// Polls `condition` until it holds or `timeout` elapses. The condition is checked
+    /// before the deadline on every pass, so a stall longer than the timeout cannot fail a
+    /// condition that came true during the stall.
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        pollIntervalNanoseconds: UInt64 = 10_000_000,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+    }
 
     private func makeContacts(cards: [[String]]?) -> ContactLinkedAddressStore {
         makeContacts(addressBook: AddressBookStub(cards: cards))
@@ -1587,7 +1694,8 @@ final class ContactUnificationCleanupTests: XCTestCase {
         aliases: Set<String> = [ContactUnificationCleanupTests.me],
         aliasesFromContacts: Bool = false,
         aliasReads: CallCounter? = nil,
-        appliedAccountAddresses: AppliedAccountAddresses = .inert
+        appliedAccountAddresses: AppliedAccountAddresses = .inert,
+        conversationMutationSerializer: ConversationRollupMutationSerializer = .shared
     ) -> DataCleanupService {
         DataCleanupService(
             coreDataStack: coreDataStack,
@@ -1595,6 +1703,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
                 currentUserEmail: { Self.me },
                 contactLinks: { contacts.snapshot() }
             ),
+            conversationMutationSerializer: conversationMutationSerializer,
             migrationFlags: migrationFlags,
             identityAliasProvider: { _ in
                 aliasReads?.increment()
@@ -1735,6 +1844,24 @@ final class ContactUnificationCleanupTests: XCTestCase {
                 )
             }
         }
+    }
+}
+
+/// Opens once; every wait before or after returns once it is open.
+private actor TestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
     }
 }
 
