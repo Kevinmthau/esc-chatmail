@@ -2,12 +2,13 @@ import XCTest
 import CoreData
 @testable import esc_chatmail
 
-/// What a change naming a sender's Person costs an open chat (architecture review 2026-11,
-/// gap-change-propagation-pipeline#1): its rows are fetched and mapped again only where
-/// the Person now holds another display name than a row shows, or, for a row whose
-/// header names no address, another spelling of its address. A Person that a change names
-/// with nothing a row shows changed (a merged refresh, a new conversation participation
-/// through its inverse) re-maps no row.
+/// What a change naming a Person costs an open chat (architecture review 2026-11,
+/// gap-change-propagation-pipeline#1): a row is fetched and mapped again only where its own
+/// sender Person (`ChatMessageRowModel.senderPersonObjectID`) now gives another address or
+/// name than the row shows, worked out as the mapper works it out
+/// (`ChatMessageRowModelMapper.shownSender`), or was deleted. A Person a change names with
+/// nothing a row shows changed (a merged refresh, a participation written through it, a
+/// Person the row does not read) re-maps no row.
 ///
 /// The view context is a `MainQueueFetchRecordingContext`, which records each `Message`
 /// fetch `VirtualScrollState` runs on it: a re-map of the window is one `SELF IN` fetch of
@@ -36,28 +37,47 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
     /// refreshed Person with no changed keys: the rows are left as they are.
     ///
     /// Revert-check: `TranscriptPersonChanges.changeWhatIsShown(by:)` answering true for
-    /// every row of the Person's address (the match with no compare) records a fetch of
-    /// the three rows (`[3]`).
+    /// every row whose sender Person is the changed one (the match with no compare) records
+    /// a fetch of the three rows (`[3]`).
     func testMergedRefreshOfAnUnchangedPerson_remapsNoRow() async throws {
         let (state, sender, _) = try await makeLoadedState(senderDisplayName: "Info")
         defer { state.cleanup() }
         viewContext.resetRecordedFetches()
 
-        let senderID = sender.objectID
-        try await mergeBackgroundSave { context in
-            let person = try XCTUnwrap(try context.existingObject(with: senderID) as? Person)
-            person.displayName = "Info"
-        }
+        try await mergeUnchangedRefresh(of: sender.objectID)
 
         XCTAssertEqual(viewContext.messageFetches, [])
         XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Info", "Info", "Info"])
     }
 
-    /// The sender's Person updated through an inverse alone (a new conversation names it as
-    /// a participant, as a send or a sync's new chat does) re-maps no row.
+    /// As sync stores them: the header keeps the sender's spelling and the Person the
+    /// normalized address (`PersonFactory`). The row shows the header's spelling, which a
+    /// refresh that changes nothing leaves as it is: no re-map.
+    ///
+    /// Revert-check: comparing the Person's own address with the row's
+    /// `effectiveSenderEmail` in `TranscriptPersonChanges.changeWhatIsShown(by:)` (`values.email`
+    /// for `shown.email`, which the header decides where it names an address) records `[3]`.
+    func testMixedCaseHeader_mergedRefreshOfAnUnchangedPerson_remapsNoRow() async throws {
+        let (state, sender, _) = try await makeLoadedState(
+            senderDisplayName: "Info",
+            senderEmail: "info@bonbonwhims.com",
+            headerEmail: "Info@BonbonWhims.com"
+        )
+        defer { state.cleanup() }
+        XCTAssertEqual(state.visibleMessages.map(\.effectiveSenderEmail), Array(repeating: "Info@BonbonWhims.com", count: 3))
+        viewContext.resetRecordedFetches()
+
+        try await mergeUnchangedRefresh(of: sender.objectID)
+
+        XCTAssertEqual(viewContext.messageFetches, [])
+    }
+
+    /// A participation written through the sender's Person puts it in the change with no
+    /// changed values (here a new conversation's; a message participant's does the same,
+    /// with no inverse since model 9): no re-map.
     ///
     /// Revert-check: as above, the match with no compare records `[3]`.
-    func testPersonUpdatedThroughAnInverse_remapsNoRow() async throws {
+    func testPersonUpdatedThroughAParticipation_remapsNoRow() async throws {
         let (state, sender, _) = try await makeLoadedState(senderDisplayName: "Info")
         defer { state.cleanup() }
         viewContext.resetRecordedFetches()
@@ -70,7 +90,62 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
         participation.conversation = otherConversation
         viewContext.processPendingChanges()
 
-        XCTAssertTrue(sender.isUpdated, "The fixture reports the Person through the inverse")
+        XCTAssertTrue(sender.isUpdated, "The fixture reports the Person through the participation")
+        XCTAssertEqual(viewContext.messageFetches, [])
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Info", "Info", "Info"])
+    }
+
+    /// Rows of messages stored with no From participant read no Person, so a Person of
+    /// their header's address that changes, even its name, re-maps none of them.
+    ///
+    /// Revert-check: `TranscriptPersonChanges.changeWhatIsShown(by:)` answering true for a
+    /// row with no `senderPersonObjectID` records `[3]`.
+    func testRowsWithNoSenderPerson_aPersonOfTheirAddressRenamed_remapsNoRow() async throws {
+        let (state, _, _) = try await makeLoadedState(
+            senderDisplayName: "Info",
+            withFromParticipant: false
+        )
+        defer { state.cleanup() }
+        XCTAssertEqual(state.visibleMessages.map(\.senderPersonObjectID), [nil, nil, nil])
+        let namedPerson = PersonBuilder()
+            .withEmail("info@bonbonwhims.com")
+            .withDisplayName("Info")
+            .build(in: viewContext)
+        try viewContext.save()
+        viewContext.resetRecordedFetches()
+
+        let namedPersonID = namedPerson.objectID
+        try await mergeBackgroundSave { context in
+            let person = try XCTUnwrap(try context.existingObject(with: namedPersonID) as? Person)
+            person.displayName = "Info Desk"
+        }
+
+        XCTAssertEqual(viewContext.messageFetches, [])
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), [nil, nil, nil])
+    }
+
+    /// Another Person of the sender's address (a duplicate the merge has not reached yet) is
+    /// not the one the rows read: renaming it re-maps none of them.
+    ///
+    /// Revert-check: matching a changed Person to rows by address in
+    /// `TranscriptPersonChanges.changeWhatIsShown(by:)` (any Person of the row's sender
+    /// address, not `senderPersonObjectID`) records `[3]`.
+    func testDuplicatePersonOfTheSendersAddress_renamed_remapsNoRow() async throws {
+        let (state, sender, _) = try await makeLoadedState(senderDisplayName: "Info")
+        defer { state.cleanup() }
+        let duplicate = PersonBuilder()
+            .withEmail(sender.email)
+            .withDisplayName("Info")
+            .build(in: viewContext)
+        try viewContext.save()
+        viewContext.resetRecordedFetches()
+
+        let duplicateID = duplicate.objectID
+        try await mergeBackgroundSave { context in
+            let person = try XCTUnwrap(try context.existingObject(with: duplicateID) as? Person)
+            person.displayName = "Info Desk"
+        }
+
         XCTAssertEqual(viewContext.messageFetches, [])
         XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Info", "Info", "Info"])
     }
@@ -102,23 +177,18 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
     /// address is now spelled otherwise (same mailbox, other case) re-maps it, though its
     /// name is the same.
     ///
-    /// Revert-check: dropping the `row.senderEmail == nil && values.email !=
-    /// row.effectiveSenderEmail` term from `TranscriptPersonChanges.changeWhatIsShown(by:)`
-    /// keeps the old spelling.
+    /// Revert-check: comparing only the display name in
+    /// `TranscriptPersonChanges.changeWhatIsShown(by:)` (dropping `shown.email !=
+    /// row.effectiveSenderEmail`) keeps the old spelling.
     func testHeaderlessRow_personAddressRespelled_remapsTheRow() async throws {
-        let (state, sender, messages) = try await makeLoadedState(
+        let (state, sender, _) = try await makeLoadedState(
             senderDisplayName: "Info",
-            senderEmail: "Info@BonbonWhims.com"
+            senderEmail: "Info@BonbonWhims.com",
+            headerNamesAnAddress: false
         )
         defer { state.cleanup() }
-        for message in messages {
-            message.senderEmail = nil
-        }
-        try viewContext.save()
-        await waitUntil {
-            state.visibleMessages.map(\.effectiveSenderEmail) == Array(repeating: "Info@BonbonWhims.com", count: 3)
-        }
         XCTAssertEqual(state.visibleMessages.map(\.senderEmail), [nil, nil, nil])
+        XCTAssertEqual(state.visibleMessages.map(\.effectiveSenderEmail), Array(repeating: "Info@BonbonWhims.com", count: 3))
 
         let senderID = sender.objectID
         try await mergeBackgroundSave { context in
@@ -133,13 +203,54 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
         XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Info", "Info", "Info"])
     }
 
+    /// A duplicate merge (`DataCleanupService.mergeDuplicatePersons`) points the loser's
+    /// participants at the survivor and deletes the loser, in one save. The rows read the
+    /// loser, which only that deletion names (the re-point also reports the survivor, a Person
+    /// the rows do not read yet): the rows are mapped again and show the survivor's name.
+    ///
+    /// Revert-check: dropping the `deletedObjectIDs` branch from
+    /// `TranscriptPersonChanges.changeWhatIsShown(by:)` keeps the loser's name.
+    func testDuplicatePersonMerge_rowsShowTheSurvivorsName() async throws {
+        let (state, loser, messages) = try await makeLoadedState(senderDisplayName: "Old Name")
+        defer { state.cleanup() }
+        let survivor = PersonBuilder()
+            .withEmail(loser.email)
+            .withDisplayName("New Name")
+            .build(in: viewContext)
+        try viewContext.save()
+        XCTAssertEqual(state.visibleMessages.map(\.senderInfoDisplayName), ["Old Name", "Old Name", "Old Name"])
+
+        let loserID = loser.objectID
+        let survivorID = survivor.objectID
+        let messageIDs = messages.map(\.objectID)
+        try await mergeBackgroundSave { context in
+            let survivorInBackground = try XCTUnwrap(try context.existingObject(with: survivorID) as? Person)
+            for messageID in messageIDs {
+                let message = try XCTUnwrap(try context.existingObject(with: messageID) as? Message)
+                for participant in message.participants ?? [] where participant.person?.objectID == loserID {
+                    participant.person = survivorInBackground
+                }
+            }
+            context.delete(try context.existingObject(with: loserID))
+        }
+
+        XCTAssertEqual(
+            state.visibleMessages.map(\.senderInfoDisplayName),
+            ["New Name", "New Name", "New Name"]
+        )
+    }
+
     // MARK: - Helpers
 
-    /// A latest window of three messages from one sender, whose From participant names
-    /// `sender`.
+    /// A latest window of three messages from one sender. Their From participant names
+    /// `sender` unless `withFromParticipant` is false; their header names `headerEmail`
+    /// (the Person's address where nil), or no address where `headerNamesAnAddress` is false.
     private func makeLoadedState(
         senderDisplayName: String,
-        senderEmail: String = "info@bonbonwhims.com"
+        senderEmail: String = "info@bonbonwhims.com",
+        headerEmail: String? = nil,
+        headerNamesAnAddress: Bool = true,
+        withFromParticipant: Bool = true
     ) async throws -> (VirtualScrollState, Person, [Message]) {
         let conversation = ConversationBuilder()
             .visible()
@@ -153,15 +264,20 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
         for index in 0..<3 {
             let message = MessageBuilder()
                 .withId("virtual-scroll-person-\(index)")
-                .withSender(email: senderEmail, name: nil)
+                .withSender(email: headerEmail ?? senderEmail, name: nil)
                 .withDate(Date(timeIntervalSince1970: TimeInterval(index)))
                 .inConversation(conversation)
                 .build(in: viewContext)
-            let participant = viewContext.insertTestObject(MessageParticipant.self)
-            participant.id = UUID()
-            participant.participantKind = .from
-            participant.person = sender
-            participant.message = message
+            if !headerNamesAnAddress {
+                message.senderEmail = nil
+            }
+            if withFromParticipant {
+                let participant = viewContext.insertTestObject(MessageParticipant.self)
+                participant.id = UUID()
+                participant.participantKind = .from
+                participant.person = sender
+                participant.message = message
+            }
             messages.append(message)
         }
         try viewContext.save()
@@ -178,12 +294,21 @@ final class VirtualScrollStatePersonChangeTests: XCTestCase {
             viewContext: viewContext,
             makeBackgroundContext: { stack.newBackgroundContext() }
         )
+        let expectedName: String? = withFromParticipant ? senderDisplayName : nil
         await waitUntil {
             state.visibleMessages.map(\.objectID) == messages.map(\.objectID) &&
-                state.visibleMessages.allSatisfy { $0.senderInfoDisplayName == senderDisplayName } &&
+                state.visibleMessages.allSatisfy { $0.senderInfoDisplayName == expectedName } &&
                 !state.isLoadingMore
         }
         return (state, sender, messages)
+    }
+
+    /// A merged save that writes `personID`'s display name with the value it has.
+    private func mergeUnchangedRefresh(of personID: NSManagedObjectID) async throws {
+        try await mergeBackgroundSave { context in
+            let person = try XCTUnwrap(try context.existingObject(with: personID) as? Person)
+            person.displayName = person.displayName
+        }
     }
 
     /// Runs `change` on a background context, saves it, and merges the save into the view

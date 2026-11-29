@@ -32,7 +32,7 @@ extension VirtualScrollState {
         // objectsDidChange fires for every merged sync save while a chat is
         // open. Bail out on type checks alone before any pass below faults
         // objects: only Message/Attachment changes, outbound delivery markers,
-        // and Person display-name updates can affect this window.
+        // and changed or deleted Persons can affect this window.
         guard Self.isRelevantChatContextChange(notification.userInfo) else { return }
 
         let insertedMessageIDs = visibleInsertedMessageIDsForCurrentConversation(
@@ -243,10 +243,13 @@ extension VirtualScrollState {
             }
         }
 
-        let changedPersons = TranscriptPersonChanges(contextObjects(
-            forKeys: [NSUpdatedObjectsKey, NSRefreshedObjectsKey],
-            in: notification
-        ))
+        let changedPersons = TranscriptPersonChanges(
+            changed: contextObjects(
+                forKeys: [NSUpdatedObjectsKey, NSRefreshedObjectsKey],
+                in: notification
+            ),
+            deleted: contextObjects(forKeys: [NSDeletedObjectsKey], in: notification)
+        )
 
         if !changedPersons.isEmpty {
             for messageID in cachedMessageIDs {
@@ -413,7 +416,9 @@ extension VirtualScrollState {
             NSRefreshedObjectsKey,
             NSDeletedObjectsKey
         ]
-        let personKeys: Set<String> = [NSUpdatedObjectsKey, NSRefreshedObjectsKey]
+        // A deleted Person too: a duplicate merge deletes the loser its rows read
+        // (`TranscriptPersonChanges`).
+        let personKeys: Set<String> = [NSUpdatedObjectsKey, NSRefreshedObjectsKey, NSDeletedObjectsKey]
 
         for key in keys {
             guard let objects = userInfo[key] as? Set<NSManagedObject> else { continue }
@@ -695,60 +700,72 @@ extension VirtualScrollState {
     }
 }
 
-/// The Persons a view-context change names, by normalized address, with the two values a
-/// transcript row reads of a Person (`ChatMessageRowModelMapper.map`): its display name, as
-/// `senderInfoDisplayName`, and its address, as `effectiveSenderEmail` where the message's
-/// header names none. Nothing else of a Person reaches a row: the photo is the live
-/// Contacts match and `Person.avatarURL` is dead (CLAUDE.md's Contacts bullet).
+/// The Persons a view-context change names, by objectID: the values a transcript row reads
+/// of the changed ones, and the deleted ones. A row reads one Person, its From participant's
+/// (`ChatMessageRowModel.senderPersonObjectID`), and of it only the display name and, where
+/// the header names no address, the address (`ChatMessageRowModelMapper.shownSender`).
+/// Nothing else of a Person reaches a row: the photo is the live Contacts match and
+/// `Person.avatarURL` is dead (CLAUDE.md's Contacts bullet).
 ///
-/// A row is re-mapped only where one of those differs from what the row shows
+/// A row is re-mapped only where its own sender Person changed what the row shows, worked
+/// out by the mapper's own `shownSender` from the Person's current values, or was deleted
 /// (`changeWhatIsShown(by:)`). Until 2026-11-29 every Person in a change re-mapped every
 /// window row whose sender has its address, with no compare (architecture review 2026-11,
-/// gap-change-propagation-pipeline#1): a merged sync save that refreshed a sender's Person,
-/// or a send that touched the recipients' Persons, re-fetched and re-mapped those rows,
-/// up to the whole window, on the main thread, and every re-map gave the rows they
-/// already had. A merged refresh carries no changed keys, so the compare is of the
-/// Person's current values with the row's, never of `changedValues()`.
+/// gap-change-propagation-pipeline#1), and a Person is in almost every merge that touches
+/// mail: an assignment of `MessageParticipant.person` puts the Person in its context's
+/// updated objects with no changed values, though the relationship has had no inverse since
+/// model 9, a re-point the Person it leaves too (measured on the iOS 27.0 simulator,
+/// 2026-11-29), so every synced message's senders reach the open chat as refreshed Persons.
+/// Each re-fetched and re-mapped those rows, up to the whole window, on the main thread, and
+/// gave the rows they already had. A merged refresh carries no changed keys, so the compare
+/// is of the Person's current values with the row's, never of `changedValues()`.
 ///
-/// Matched by the Person's current address, as before: a Person whose address itself
-/// changed to another one is not matched to the rows of the old one (it never was).
-/// A duplicate Person of the same address whose name differs from the row's re-maps the
-/// row, which then reads its own sender's Person again and shows what it showed.
+/// By objectID, not by address, so a row with no sender Person (a message stored with no
+/// From participant), or with another Person of the same address, is not re-mapped by a
+/// change to a Person it does not read. A deleted sender Person re-maps its rows: a duplicate
+/// merge (`DataCleanupService.mergeDuplicatePersons`) points the loser's participants at the
+/// survivor and deletes the loser in one save, and the re-mapped row reads the survivor. A
+/// participant pointed at another Person while the old one stays is not seen; nothing in the
+/// app does that.
+///
+/// The values are read through KVC: the non-optional Swift accessor traps on a Person whose
+/// row is gone, as `ConversationListViewModel`'s change observation notes.
 private struct TranscriptPersonChanges {
     private struct Values {
-        let email: String
+        let email: String?
         let displayName: String?
     }
 
-    private let valuesByAddress: [String: [Values]]
+    private let valuesByObjectID: [NSManagedObjectID: Values]
+    private let deletedObjectIDs: Set<NSManagedObjectID>
 
-    init(_ objects: Set<NSManagedObject>) {
-        var valuesByAddress: [String: [Values]] = [:]
-        for object in objects {
+    init(changed: Set<NSManagedObject>, deleted: Set<NSManagedObject>) {
+        var valuesByObjectID: [NSManagedObjectID: Values] = [:]
+        for object in changed {
             guard let person = object as? Person else { continue }
-            let address = EmailNormalizer.normalize(person.email)
-            guard !address.isEmpty else { continue }
-            valuesByAddress[address, default: []].append(
-                Values(email: person.email, displayName: person.displayName)
+            valuesByObjectID[person.objectID] = Values(
+                email: person.value(forKey: "email") as? String,
+                displayName: person.value(forKey: "displayName") as? String
             )
         }
-        self.valuesByAddress = valuesByAddress
+        self.valuesByObjectID = valuesByObjectID
+        deletedObjectIDs = Set(deleted.compactMap { ($0 as? Person)?.objectID })
     }
 
-    var isEmpty: Bool { valuesByAddress.isEmpty }
+    var isEmpty: Bool { valuesByObjectID.isEmpty && deletedObjectIDs.isEmpty }
 
-    /// Whether a changed Person of the row's sender address holds another display name
-    /// than the row shows, or, for a row whose header names no address (so its address
-    /// is its Person's), another spelling of the address.
+    /// Whether the row's sender Person was deleted, or now gives another address or name than
+    /// the row shows.
     func changeWhatIsShown(by row: ChatMessageRowModel) -> Bool {
-        let addresses = Set([row.senderInfoEmail, row.effectiveSenderEmail, row.senderEmail]
-            .compactMap { $0 }
-            .map(EmailNormalizer.normalize))
-        return addresses.contains { address in
-            valuesByAddress[address]?.contains { values in
-                values.displayName != row.senderInfoDisplayName ||
-                    (row.senderEmail == nil && values.email != row.effectiveSenderEmail)
-            } ?? false
-        }
+        guard let personID = row.senderPersonObjectID else { return false }
+        if deletedObjectIDs.contains(personID) { return true }
+        guard let values = valuesByObjectID[personID] else { return false }
+        let shown = ChatMessageRowModelMapper.shownSender(
+            headerSenderEmail: row.senderEmail,
+            personEmail: values.email,
+            personDisplayName: values.displayName
+        )
+        return shown.email != row.effectiveSenderEmail ||
+            shown.displayName != row.senderInfoDisplayName
     }
 }
