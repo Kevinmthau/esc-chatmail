@@ -115,6 +115,9 @@ private struct RenderedMessageInFlightWork: Sendable {
     let cancelsWithItsCallers: Bool
     /// The callers awaiting the work.
     var waiterCount: Int
+    /// Bumped each time the last caller leaves, so that only the latest leave's grace can cancel
+    /// the work: a caller that came and left within an earlier grace gets a grace of its own.
+    var leaveSequence: UInt64 = 0
 }
 
 /// A producer's value for one caller, and whether that caller may store it: only the caller that
@@ -942,20 +945,36 @@ actor RenderedMessageCache: MemoryWarningHandler {
         work.waiterCount -= 1
         inFlight[inFlightKey] = work
         guard work.waiterCount <= 0, work.cancelsWithItsCallers else { return }
+        work.leaveSequence &+= 1
+        inFlight[inFlightKey] = work
+        let leaveSequence = work.leaveSequence
         let grace = producerCancellationGraceNanoseconds
         // Isolated to this actor (it captures `self`), so its sleep holds no turn.
         Task {
             if grace > 0 {
                 try? await Task.sleep(nanoseconds: grace)
             }
-            self.cancelIfStillWithoutCallers(workID: workID, inFlightKey: inFlightKey)
+            self.cancelIfStillWithoutCallers(
+                workID: workID,
+                inFlightKey: inFlightKey,
+                leaveSequence: leaveSequence
+            )
         }
     }
 
     /// Cancels the producer and moves it to `retired`, if it is still registered with no caller
-    /// after the grace, so a new request starts afresh and close still awaits it.
-    private func cancelIfStillWithoutCallers(workID: UUID, inFlightKey: RenderedMessageInFlightKey) {
-        guard let work = inFlight[inFlightKey], work.id == workID, work.waiterCount <= 0 else { return }
+    /// after the grace of its latest leave, so a new request starts afresh and close still
+    /// awaits it. An earlier leave's grace acts on nothing: the caller that came in it and left
+    /// has a grace of its own, which an earlier timer would cut short.
+    private func cancelIfStillWithoutCallers(
+        workID: UUID,
+        inFlightKey: RenderedMessageInFlightKey,
+        leaveSequence: UInt64
+    ) {
+        guard let work = inFlight[inFlightKey],
+              work.id == workID,
+              work.waiterCount <= 0,
+              work.leaveSequence == leaveSequence else { return }
         inFlight.removeValue(forKey: inFlightKey)
         retire(work)
     }

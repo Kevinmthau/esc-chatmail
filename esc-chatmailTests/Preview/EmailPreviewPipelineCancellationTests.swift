@@ -164,6 +164,39 @@ final class EmailPreviewPipelineCancellationTests: XCTestCase {
         XCTAssertEqual(fallbacks.count, 0, "A cancelled render-model producer ran the fallback preview")
     }
 
+    /// A load cancelled while its source loads, whose source producer finishes within the grace
+    /// (so the source is stored and the cancelled load is handed it), goes no further: no
+    /// render-model stage, which for an `.html` card is a whole preview prepare with eager image
+    /// resolution.
+    ///
+    /// Revert-check: dropping the `Task.isCancelled` guard after `loadPreviewSource` in
+    /// `EmailPreviewPipeline.loadPreview` fails this (the prepare asks for the image).
+    func testLoadPreview_cancelledWhoseSourceArrivesWithinTheGrace_preparesNothing() async {
+        let parsed = GatedParsedEmailProvider()
+        let images = ImageRequestGate()
+        let fallbacks = FallbackCounter()
+        let pipeline = makePipeline(
+            parsedEmailProvider: parsed,
+            requestExecutor: images.execute,
+            cache: RenderedMessageCache(producerCancellationGraceNanoseconds: 2_000_000_000),
+            fallbacks: fallbacks
+        )
+        let messageId = "cancelled-in-grace-\(UUID().uuidString)"
+        _ = handler.saveHTML(Self.htmlCardHTML, for: messageId)
+
+        let load = Task { await pipeline.loadPreview(request: Self.htmlCardRequest(messageId: messageId)) }
+        await parsed.waitUntilStarted()
+        load.cancel()
+        await parsed.release()
+        let answered = await load.value
+        let requested = await images.waitUntilRequested(timeout: 0.5)
+        images.release()
+
+        XCTAssertNil(answered)
+        XCTAssertFalse(requested, "The cancelled load prepared the card's preview")
+        XCTAssertEqual(fallbacks.count, 0)
+    }
+
     /// A memory warning while the card's source is parsed still yields the card: the warning
     /// removes what is stored and leaves the producer running.
     ///

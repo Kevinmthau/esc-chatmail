@@ -324,7 +324,7 @@ final class RenderedMessageCacheTests: XCTestCase {
     /// A producer whose only caller is cancelled (a row that left the screen) is cancelled, and
     /// what it built then is neither returned nor stored; a new request runs a new producer.
     ///
-    /// Revert-check: not cancelling the producer in `waiterLeft` (moving it to `retired` without
+    /// Revert-check: not cancelling the producer in `cancelIfStillWithoutCallers` (moving it to `retired` without
     /// `task.cancel()`) fails the producer's ending: it then runs to the end of its work, and its
     /// caller still answers nothing only because the work is no longer registered. HONEST SCOPE:
     /// the gate opens by itself after two seconds, so the reverted run ends rather than hangs.
@@ -431,10 +431,10 @@ final class RenderedMessageCacheTests: XCTestCase {
     /// Close awaits a producer whose callers all left, which is cancelled and kept until it
     /// unwinds (one that does not watch for cancellation unwinds only when its work ends).
     ///
-    /// Revert-check: dropping the producer in `waiterLeft` instead of retiring it
+    /// Revert-check: dropping the producer in `cancelIfStillWithoutCallers` instead of retiring it
     /// (`retire(work)`) fails this. HONEST SCOPE: read over a bounded window.
     func testClose_awaitsAProducerWhoseCallersLeft() async {
-        let cache = RenderedMessageCache()
+        let cache = RenderedMessageCache(producerCancellationGraceNanoseconds: 0)
         let gate = AsyncGate()
         let caller = Task {
             await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1") {
@@ -533,6 +533,48 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(secondValue, "text")
         let runCount = await runs.value()
         XCTAssertEqual(runCount, 1, "The new caller took the running producer back")
+    }
+
+    /// Each leave has a grace of its own: a caller that joins within the first leave's grace and
+    /// then leaves too is not cut short by the first leave's timer. With a grace of 1 s, A leaves
+    /// at 0, B joins at 0.3 s and leaves at 0.9 s, and C, at 1.3 s, still takes the producer back.
+    ///
+    /// Revert-check: dropping the `leaveSequence` check from `cancelIfStillWithoutCallers` fails
+    /// this (A's timer cancels the producer at 1 s, and C runs a second one).
+    func testSecondLeave_getsAGraceOfItsOwn() async {
+        let cache = RenderedMessageCache(producerCancellationGraceNanoseconds: 1_000_000_000)
+        let gate = AsyncGate()
+        let runs = Counter()
+        let producer: @Sendable () async -> String? = {
+            await runs.increment()
+            return await Self.valueUnlessCancelled(gate, value: "text")
+        }
+        let a = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1", producer: producer)
+        }
+        await gate.waitForStart()
+        a.cancel()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+
+        let b = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1", producer: producer)
+        }
+        await waitUntil { await cache.getStatistics().duplicateWorkAvoided == 1 }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        b.cancel()
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
+        let c = Task {
+            await cache.canonicalPlainText(messageId: "message-1", sourceSignature: "source-1", producer: producer)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await gate.release()
+        let cValue = await c.value
+        _ = await (a.value, b.value)
+
+        XCTAssertEqual(cValue, "text")
+        let runCount = await runs.value()
+        XCTAssertEqual(runCount, 1, "C took the producer back within B's grace")
     }
 
     /// A caller's hold on its snapshot ends once it has checked it, so a warning after a

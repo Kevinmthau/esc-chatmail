@@ -140,6 +140,10 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             return nil
         }
 
+        // A load cancelled while its source loaded (its producer finished within the grace, so
+        // the source is stored) goes no further: the render-model stage is, for an `.html` card,
+        // a whole preview prepare with eager image resolution, for a card nobody shows.
+        guard !Task.isCancelled else { return nil }
         let preview = await renderedMessageCache.previewRenderModel(
             messageId: request.messageId,
             sourceSignature: previewSource.sourceSignature,
