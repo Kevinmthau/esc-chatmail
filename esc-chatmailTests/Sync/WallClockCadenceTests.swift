@@ -87,4 +87,31 @@ final class WallClockCadenceTests: XCTestCase {
         XCTAssertFalse(predicate.evaluate(with: recent))
         XCTAssertFalse(predicate.evaluate(with: pending))
     }
+
+    /// Counting more `processing` rows as stuck makes more rows run again, which is safe only
+    /// because every pending action is a label change and no send is ever one.
+    ///
+    /// HONEST SCOPE: from source. It pins that `ActionExecutor` calls no `sendMessage` and only
+    /// Gmail's label calls, and that the one file that makes a `PendingAction` row is
+    /// `PendingActionEnqueue`, which only files under `Services/PendingActions` use; a send
+    /// added to the executor, or a row made anywhere else, fails it.
+    func testStuckRecovery_reprocessesOnlyLabelChanges_neverASend() throws {
+        let executor = try repositorySource("esc-chatmail/Services/PendingActions/ActionExecutor.swift")
+        XCTAssertFalse(executor.contains("sendMessage"), "A pending action must never send")
+        XCTAssertTrue(executor.contains("modifyMessage(") && executor.contains("batchModify("))
+        let rowMaker = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])PendingAction\(context:"#)
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
+            let source = try repositorySource(path)
+            let range = NSRange(source.startIndex..., in: source)
+            if rowMaker.firstMatch(in: source, range: range) != nil {
+                XCTAssertTrue(path.hasSuffix("/PendingActionEnqueue.swift"), "\(path) makes a pending action row")
+            }
+            if source.contains("PendingActionEnqueue") {
+                XCTAssertTrue(
+                    path.hasPrefix("esc-chatmail/Services/PendingActions/"),
+                    "\(path) stages a pending action"
+                )
+            }
+        }
+    }
 }

@@ -155,6 +155,14 @@ extension PendingActionsManager {
     /// recovered (gap-wall-clock-time#3). Safe because recovery runs inside the exclusive
     /// pending-actions run and every action is an idempotent label change, never a send. The
     /// disjunct only adds rows: the `lastAttempt == nil` one stays.
+    ///
+    /// What reprocessing a recovered row does: `recoverStuckProcessingActions` sets it `failed`,
+    /// and the queue runs it again through `ActionExecutor`, whose seven actions (mark read and
+    /// unread, archive one or a conversation, star, unstar, report spam) are each a Gmail
+    /// `modify` or `batchModify` of labels. Applied twice, a label change leaves the message as
+    /// once, and the retry spends one unit of the row's budget. A send never enters this queue:
+    /// `messages.send` goes through `GmailSendService` and its outbound registry, which make no
+    /// `PendingAction` (`WallClockCadenceTests` pins both from source).
     nonisolated static func stuckProcessingPredicate(
         staleProcessingCutoff: Date,
         now: Date = Date()
