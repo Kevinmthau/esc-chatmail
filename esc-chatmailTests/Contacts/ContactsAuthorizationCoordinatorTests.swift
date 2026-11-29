@@ -165,6 +165,27 @@ final class ContactsAuthorizationCoordinatorTests: XCTestCase {
         XCTAssertEqual(broadcasts.count, 1)
     }
 
+    /// No view reacts to a change in Contacts itself: the coordinator clears the caches
+    /// once the posts settle and then broadcasts, and the open chat and the Participants
+    /// sheet refresh on that broadcast. Each of them cleared the resolver and `PersonCache`
+    /// on every post, undebounced, until 2026-11-28 (architecture review 2026-11,
+    /// contacts-person#4 and #5).
+    // Revert-check: putting back `ChatMessagesView`'s or `ParticipantsListView`'s
+    // `.onReceive(… .CNContactStoreDidChange)`.
+    func testNoViewObservesAContactsChange() throws {
+        // The Mac's own views and presenters are under Platform.
+        let views = try repositorySwiftFilePaths(under: "esc-chatmail/Views")
+            + repositorySwiftFilePaths(under: "esc-chatmail/Platform")
+        XCTAssertFalse(views.isEmpty)
+        for path in views {
+            let code = try repositorySource(path)
+                .components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            XCTAssertFalse(code.contains(".CNContactStoreDidChange"), path)
+        }
+    }
+
     /// A settled change in Contacts clears through its own closure, which keeps the
     /// resolver's misses and generation (its observer already moved the generation); a
     /// status change still clears everything.

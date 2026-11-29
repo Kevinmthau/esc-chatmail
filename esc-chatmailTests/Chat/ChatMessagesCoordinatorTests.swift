@@ -56,8 +56,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -112,8 +110,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -173,8 +169,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -285,8 +279,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     }
                 )
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { nanoseconds in
                 sleepCalls.append(nanoseconds)
             }
@@ -427,8 +419,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 groupingRequests.append(senderEmails)
                 return [:]
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1343,8 +1333,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -1986,8 +1974,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2036,8 +2022,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2103,8 +2087,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     "alice@example.com": "group:alice@example.com"
                 ]
             },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2167,12 +2149,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     }
                 )
             },
-            invalidateContactsCache: {
-                XCTFail("Internal person refresh should not clear the full contacts cache")
-            },
-            clearPersonCache: {
-                XCTFail("Internal person refresh should not clear the full person cache")
-            },
             sleep: { _ in }
         )
 
@@ -2213,8 +2189,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2284,8 +2258,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2357,8 +2329,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2456,8 +2426,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { delay in
                 guard isTrackingTakeoverReleaseSleeps else { return }
                 takeoverReleaseSleepDelays.append(delay)
@@ -2613,8 +2581,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2673,8 +2639,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -2750,8 +2714,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in },
             ensureVisibleMessage: { messageObjectID in
                 ensuredMessageIDs.append(messageObjectID)
@@ -4569,8 +4531,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4662,8 +4622,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in },
             ensureVisibleMessage: { _ in
                 unexpectedPostDisappearEnsure.fulfill()
@@ -4716,8 +4674,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4833,8 +4789,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4941,8 +4895,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -4998,8 +4950,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -5077,8 +5027,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in }
         )
 
@@ -6127,8 +6075,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { nanoseconds in
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
@@ -6202,67 +6148,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(
             anchorSteps.filter { $0.logMessage == "ChatView animated scroll -> bottom anchor" }.count,
             animatedScrollCount + 1
-        )
-    }
-
-    func testHandleContactStoreDidChange_refreshesCachesAndSenderGrouping() async throws {
-        let (_, messages) = try makeConversationWithMessages(senderEmails: [
-            "Alice@Example.com",
-            "alice@example.com",
-            "bob@example.com"
-        ])
-        let rows = messages.map { ChatMessageRowModelMapper.map($0) }
-
-        var invalidateContactsCacheCount = 0
-        var clearPersonCacheCount = 0
-        var loadResolvedDisplayNameCount = 0
-        var groupingRequests: [[String]] = []
-
-        let coordinator = ChatMessagesCoordinator(
-            loadLatestWindowIfNeeded: { _ in },
-            markConversationAsReadIfNeeded: {},
-            initializeReplyingTo: { _ in },
-            updateReplyingToIfNewSubject: { _ in },
-            loadResolvedDisplayName: {
-                loadResolvedDisplayNameCount += 1
-            },
-            prefetchSenderContacts: { _ in },
-            cancelPrefetch: {},
-            loadSenderGroupingKeys: { senderEmails in
-                groupingRequests.append(senderEmails)
-                return Dictionary(
-                    uniqueKeysWithValues: senderEmails.map { email in
-                        let normalizedEmail = EmailNormalizer.normalize(email)
-                        return (normalizedEmail, "group:\(normalizedEmail)")
-                    }
-                )
-            },
-            invalidateContactsCache: {
-                invalidateContactsCacheCount += 1
-            },
-            clearPersonCache: {
-                clearPersonCacheCount += 1
-            },
-            sleep: { _ in }
-        )
-
-        coordinator.handleContactStoreDidChange(senderGroupingMessages: rows)
-
-        await waitUntil {
-            coordinator.contactRefreshToken == 1 &&
-                groupingRequests.count == 1
-        }
-
-        XCTAssertEqual(invalidateContactsCacheCount, 1)
-        XCTAssertEqual(clearPersonCacheCount, 1)
-        XCTAssertEqual(loadResolvedDisplayNameCount, 1)
-        XCTAssertEqual(groupingRequests, [["Alice@Example.com", "bob@example.com"]])
-        XCTAssertEqual(
-            coordinator.senderRunKey(
-                for: rows[0],
-                isEffectivelyOneToOneConversation: true
-            ),
-            "group:alice@example.com"
         )
     }
 
@@ -8723,8 +8608,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: { _ in },
             onInitialReveal: { outcomes.append($0) }
         )
@@ -8940,8 +8823,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             prefetchSenderContacts: { _ in },
             cancelPrefetch: {},
             loadSenderGroupingKeys: { _ in [:] },
-            invalidateContactsCache: {},
-            clearPersonCache: {},
             sleep: sleep,
             now: now,
             ensureVisibleMessage: ensureVisibleMessage,

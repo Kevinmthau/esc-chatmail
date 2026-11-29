@@ -96,6 +96,45 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(authState.requestCount, 0)
     }
 
+    // MARK: - A lookup only reads (architecture review 2026-11, contacts-person#4)
+
+    /// After an edit of a contact, the edit's own invalidation tells the rows that show
+    /// the address. That post was the cold lookup's, after it wrote the card's name into
+    /// the Person row; a lookup writes nothing now.
+    // Revert-check: `invalidatePersonCacheAndPost(emails:)` in `invalidateCache(for:)`
+    // (no `.personDisplayInfoDidChange` names the address).
+    func testInvalidateCache_postsTheAddressToTheRowsThatShowIt() async {
+        let resolver = ContactsResolver(authorizationStatusProvider: { .authorized })
+        let posted = expectation(forNotification: .personDisplayInfoDidChange, object: nil) { notification in
+            PersonDisplayInfoChangeNotification.emails(from: notification).contains("edited.friend@example.com")
+        }
+
+        await resolver.invalidateCache(for: "Edited.Friend@example.com")
+
+        await fulfillment(of: [posted], timeout: 2.0)
+    }
+
+    /// A lookup writes no Person row and no avatar file: no file of the resolver reaches
+    /// Core Data. Until 2026-11-28 a cold match overwrote `Person.displayName` with the
+    /// card's name, against the header ranking the sync writers apply, and wrote the
+    /// card's photo to a file named in `Person.avatarURL`.
+    // Revert-check: putting back `ContactPersistenceService.swift` (its `import CoreData`
+    // and `updatePerson`) and its call in `lookup`.
+    func testResolverFiles_reachNoCoreData() throws {
+        let resolverFiles = try repositorySwiftFilePaths(under: "esc-chatmail/Services/Contacts")
+            .filter { path in
+                let text = (try? repositorySource(path)) ?? ""
+                return text.contains("actor ContactsResolver") || text.contains("extension ContactsResolver")
+            }
+        XCTAssertTrue(resolverFiles.contains("esc-chatmail/Services/Contacts/ContactsResolver.swift"))
+        for path in resolverFiles {
+            let text = try repositorySource(path)
+            XCTAssertFalse(text.contains("import CoreData"), path)
+            XCTAssertFalse(text.contains("updatePerson("), path)
+            XCTAssertFalse(text.contains("newBackgroundContext"), path)
+        }
+    }
+
     // MARK: - Misses (architecture review 2026-11, contacts-person#2)
 
     /// A Gmail address on no card: the predicate cannot match it once its dots are
@@ -106,7 +145,7 @@ final class ContactsResolverTests: XCTestCase {
     // again: two enumerations).
     func testLookup_gmailAddressOnNoCard_walksTheAddressBookOnce() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let first = await resolver.lookup(email: "nobody.here@gmail.com")
         let second = await resolver.lookup(email: "nobody.here@gmail.com")
@@ -127,7 +166,7 @@ final class ContactsResolverTests: XCTestCase {
         let center = NotificationCenter()
         // A card listing another address, so the index is kept: an empty one is not.
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let resolver = makeResolver(store: store, notificationCenter: center)
 
         let before = await resolver.lookup(email: "new.friend@gmail.com")
         XCTAssertNil(before)
@@ -145,7 +184,7 @@ final class ContactsResolverTests: XCTestCase {
     // `invalidateAllCache`, together (either alone makes the cached miss no answer).
     func testLookup_closeAndReopen_asksAgain() async throws {
         let store = CountingContactStore(contacts: [])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         await resolver.closeAccountWorkAndClear()
@@ -166,7 +205,7 @@ final class ContactsResolverTests: XCTestCase {
         store.onEnumerate = {
             center.post(name: .CNContactStoreDidChange, object: nil)
         }
-        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let resolver = makeResolver(store: store, notificationCenter: center)
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         store.onEnumerate = nil
@@ -181,7 +220,7 @@ final class ContactsResolverTests: XCTestCase {
     func testLookup_failedWalk_isNotCachedAsAMiss() async throws {
         let store = CountingContactStore(contacts: [])
         store.failsEnumeration = true
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         store.failsEnumeration = false
@@ -196,7 +235,7 @@ final class ContactsResolverTests: XCTestCase {
     func testLookup_authorizationChange_asksAgain() async throws {
         let authState = AuthorizationStateBox(.authorized)
         let store = CountingContactStore(contacts: [])
-        let (resolver, _) = try makeResolver(store: store, status: { authState.status })
+        let resolver = makeResolver(store: store, status: { authState.status })
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         authState.set(.denied)
@@ -224,7 +263,7 @@ final class ContactsResolverTests: XCTestCase {
         // A card listing another address, so it is the access that keeps no index: an
         // empty one is never kept.
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store, status: { .limited })
+        let resolver = makeResolver(store: store, status: { .limited })
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
@@ -240,7 +279,7 @@ final class ContactsResolverTests: XCTestCase {
     // the lookup searches again: two predicate searches).
     func testPrewarm_recordsItsMisses() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         await resolver.prewarm(emails: ["nobody.here@gmail.com"])
         let match = await resolver.lookup(email: "nobody.here@gmail.com")
@@ -255,7 +294,7 @@ final class ContactsResolverTests: XCTestCase {
     // asks the store for it again: two predicate searches).
     func testAvatarBatch_leavesOutAKnownMiss() async throws {
         let store = CountingContactStore(contacts: [])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
         let photos = await resolver.resolveAvatarDataBatch(for: ["nobody.here@gmail.com"])
@@ -270,7 +309,7 @@ final class ContactsResolverTests: XCTestCase {
     func testLookup_failedPredicateSearch_isNotCachedAsAMiss() async throws {
         let store = CountingContactStore(contacts: [])
         store.failsPredicateSearch = true
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "someone@example.com")
         store.failsPredicateSearch = false
@@ -288,7 +327,7 @@ final class ContactsResolverTests: XCTestCase {
     func testSettledStoreChange_clearsMatches_andKeepsMissesReadSinceThePost() async throws {
         let center = NotificationCenter()
         let store = CountingContactStore(contacts: [Self.card("Bob", "bob@example.com")])
-        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let resolver = makeResolver(store: store, notificationCenter: center)
         let before = await resolver.lookup(email: "bob@example.com")
         XCTAssertEqual(before?.displayName, "Bob")
 
@@ -310,7 +349,7 @@ final class ContactsResolverTests: XCTestCase {
     // `contactsGeneration.bump()` there, the other address's miss is searched for again).
     func testInvalidateCacheForAnAddress_keepsTheOtherMisses() async throws {
         let store = CountingContactStore(contacts: [])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
         _ = await resolver.lookup(email: "first.miss@gmail.com")
         _ = await resolver.lookup(email: "second.miss@gmail.com")
         XCTAssertEqual(store.predicateSearchCount, 2)
@@ -353,7 +392,7 @@ final class ContactsResolverTests: XCTestCase {
         let first = Self.card("First Card", "f.ir.st@gmail.com")
         let second = Self.card("Second Card", "fi.rst@gmail.com")
         let store = CountingContactStore(contacts: [Self.card("Unrelated", "other@example.com"), first, second])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let match = await resolver.lookup(email: "first@gmail.com")
 
@@ -369,7 +408,7 @@ final class ContactsResolverTests: XCTestCase {
     // `currentEmailIndex` (each miss walks the address book: two walks).
     func testLookup_twoGmailMisses_walkTheAddressBookOnce() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "first.miss@gmail.com")
         _ = await resolver.lookup(email: "second.miss@gmail.com")
@@ -385,7 +424,7 @@ final class ContactsResolverTests: XCTestCase {
     // added, the walk fetches every card's thumbnail).
     func testEmailIndex_walkFetchesNoPhoto() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "first.miss@gmail.com")
 
@@ -403,7 +442,7 @@ final class ContactsResolverTests: XCTestCase {
         let secondCard = Self.photoCard("Second", shared, photo: Data([0x02]))
         let others = (0..<10).map { Self.card("Other \($0)", "other\($0)@example.com") }
         let store = CountingContactStore(contacts: [firstCard, secondCard] + others)
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let photos = await resolver.resolveAvatarDataBatch(
             for: [shared] + (0..<10).map { "other\($0)@example.com" }
@@ -425,7 +464,7 @@ final class ContactsResolverTests: XCTestCase {
         acme.organizationName = "Acmé Supplies"
         acme.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "Sales@Acme.example" as NSString)]
         let store = CountingContactStore(contacts: [bob, acme.copy() as! CNContact, Self.card("Carol", "carol@x.example")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let bySurname = await resolver.addressesOfCards(matching: "smith")
         let byOrganization = await resolver.addressesOfCards(matching: "acme")
@@ -446,7 +485,7 @@ final class ContactsResolverTests: XCTestCase {
         let ownCard = Self.card("Kim", "kim@home.example", familyName: "Vale")
         let partner = Self.card("Sam", "sam@home.example", familyName: "Vale")
         let store = CountingContactStore(contacts: [ownCard, partner])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let addresses = await resolver.addressesOfCards(matching: "vale", excluding: ["Kim@Home.example"])
 
@@ -462,7 +501,7 @@ final class ContactsResolverTests: XCTestCase {
         let first = Self.card("First Card", "f.irst@gmail.com")
         let second = Self.card("Second Card", "fi.rst@gmail.com")
         let store = CountingContactStore(contacts: [unrelated, first, second])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
         _ = await resolver.lookup(email: "another.miss@gmail.com")
 
         // Deleted with no change posted yet, so the index walked before still answers.
@@ -483,7 +522,7 @@ final class ContactsResolverTests: XCTestCase {
     // posted after it, were not measured; this pins only that an empty walk is not kept.
     func testEmailIndex_emptyWalk_isNotKept() async throws {
         let store = CountingContactStore(contacts: [])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
         _ = await resolver.lookup(email: "first.miss@gmail.com")
         let heldAfterAnEmptyWalk = await resolver.holdsEmailIndex
 
@@ -504,7 +543,7 @@ final class ContactsResolverTests: XCTestCase {
     // every shared cache.
     func testEmailIndex_memoryWarning_dropsIt() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
         _ = await resolver.lookup(email: "first.miss@gmail.com")
         let heldBefore = await resolver.holdsEmailIndex
 
@@ -526,7 +565,7 @@ final class ContactsResolverTests: XCTestCase {
     func testSettledStoreChange_dropsAStaleIndex_andKeepsOneWalkedSince() async throws {
         let center = NotificationCenter()
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store, notificationCenter: center)
+        let resolver = makeResolver(store: store, notificationCenter: center)
         _ = await resolver.lookup(email: "first.miss@gmail.com")
 
         center.post(name: .CNContactStoreDidChange, object: nil)
@@ -582,7 +621,7 @@ final class ContactsResolverTests: XCTestCase {
     func testAvatarBatch_smallBatch_findsADottedGmailCardsPhoto() async throws {
         let dotted = Self.photoCard("Dotted", "fi.rst@gmail.com", photo: Data([0x07]))
         let store = CountingContactStore(contacts: [dotted])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let photos = await resolver.resolveAvatarDataBatch(for: ["first@gmail.com", "plain@example.com"])
 
@@ -597,7 +636,7 @@ final class ContactsResolverTests: XCTestCase {
     // `performBatchLookup` (every unmatched address goes to the index, which walks).
     func testAvatarBatch_smallBatchOfOtherMisses_walksNothing() async throws {
         let store = CountingContactStore(contacts: [Self.card("Someone Else", "other@example.com")])
-        let (resolver, _) = try makeResolver(store: store)
+        let resolver = makeResolver(store: store)
 
         let photos = await resolver.resolveAvatarDataBatch(for: ["plain@example.com", "another@example.com"])
 
@@ -611,18 +650,12 @@ final class ContactsResolverTests: XCTestCase {
         store: CountingContactStore,
         status: @escaping () -> CNAuthorizationStatus = { .authorized },
         notificationCenter: NotificationCenter = NotificationCenter()
-    ) throws -> (ContactsResolver, TestCoreDataStack) {
-        // A match writes its Person through `updatePerson`; keep that in a store of the
-        // test's own.
-        let testStack = TestCoreDataStack()
-        let resolver = ContactsResolver(
+    ) -> ContactsResolver {
+        ContactsResolver(
             authorizationStatusProvider: status,
-            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
-            saveAvatar: { _, _ in nil },
             contactReader: store,
             notificationCenter: notificationCenter
         )
-        return (resolver, testStack)
     }
 
     /// A card that has a photo: Contacts gives a card its thumbnail when it saves it, so a

@@ -7,10 +7,9 @@ import UIKit
 /// Owns the app's single deliberate Contacts permission request and reacts to
 /// authorization changes from any source (this prompt, the contacts filter
 /// toggle, the Settings app), and reacts to a change in Contacts itself for
-/// every screen. The open chat and the Participants sheet still also clear the
-/// resolver and `PersonCache` on each `CNContactStoreDidChange` themselves,
-/// undebounced, until they listen to `.personDisplayInfoDidChange` instead
-/// (contacts-person#4's branch moves them).
+/// every screen: no view observes `CNContactStoreDidChange`, and the open chat
+/// and the Participants sheet refresh on the broadcast that follows the clear
+/// (`.personDisplayInfoDidChange`; architecture review 2026-11, contacts-person#4).
 ///
 /// Resolution lookups never present the permission dialog themselves
 /// (`ContactsResolver.ensureAuthorization` fails fast on `.notDetermined`), so
@@ -42,9 +41,8 @@ import UIKit
 /// This adopts nothing: the linked addresses and the self set are adopted only
 /// in the sync run's cleanup (`ContactLinkedAddressStore.adopt(_:knownAddresses:)`,
 /// from what `readIfNeeded` read before the gate), which observes the change on
-/// its own; and the rollup tracker's own observer, which
-/// is also `AliasManager`'s validity bump on a background launch with no list,
-/// stays where it is.
+/// its own; and the rollup tracker's own observer, which is also `AliasManager`'s
+/// validity bump on a background launch with no list, stays where it is.
 @MainActor
 final class ContactsAuthorizationCoordinator {
     static let shared = ContactsAuthorizationCoordinator()

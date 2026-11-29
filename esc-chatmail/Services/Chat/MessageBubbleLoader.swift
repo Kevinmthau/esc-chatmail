@@ -53,11 +53,12 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
             storedDisplayName: request.personDisplayName
         )
 
-        let resolvedAvatarURL: String? = match == nil ? request.personAvatarURL : nil
-
+        // The photo is the live match's, or none: a stored avatar file (`Person.avatarURL`)
+        // is never shown, so a photo changed, removed or no longer readable in Contacts
+        // does not stay on screen (architecture review 2026-11, contacts-person#4).
         return MessageBubbleSenderResult(
             name: resolvedName,
-            avatarURL: resolvedAvatarURL,
+            avatarURL: nil,
             imageData: match?.imageData
         )
     }
