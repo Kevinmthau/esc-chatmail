@@ -6,6 +6,10 @@ import XCTest
 /// idle or at the deadline, and in neither case touches a send.
 @MainActor
 final class AppTerminationWaitTests: XCTestCase {
+    /// A store-update counter with nothing in flight.
+    static func idleStoreUpdates() -> StoreUpdateBackgroundTime {
+        StoreUpdateBackgroundTime(provider: StoreUpdateGrantRecorder())
+    }
 
     func testWaitForOutstandingWork_nothingOutstanding_finishesWithoutStartingTheDeadline() async {
         let registry = OutboundTaskRegistry(admissionOpen: true)
@@ -14,6 +18,7 @@ final class AppTerminationWaitTests: XCTestCase {
         let outcome = await AppTerminationWait.waitForOutstandingWork(
             sends: registry,
             draftWrites: ReplyDraftWriteTracker(),
+            storeUpdates: Self.idleStoreUpdates(),
             timeout: 10,
             clock: clock
         )
@@ -37,6 +42,7 @@ final class AppTerminationWaitTests: XCTestCase {
             recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
                 sends: registry,
                 draftWrites: ReplyDraftWriteTracker(),
+                storeUpdates: Self.idleStoreUpdates(),
                 timeout: 10,
                 clock: clock
             )
@@ -65,6 +71,7 @@ final class AppTerminationWaitTests: XCTestCase {
             recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
                 sends: registry,
                 draftWrites: ReplyDraftWriteTracker(),
+                storeUpdates: Self.idleStoreUpdates(),
                 timeout: 10,
                 clock: NeverFiringSyncClock()
             )
@@ -94,6 +101,7 @@ final class AppTerminationWaitTests: XCTestCase {
             recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
                 sends: registry,
                 draftWrites: tracker,
+                storeUpdates: Self.idleStoreUpdates(),
                 timeout: 10,
                 clock: clock
             )
@@ -106,6 +114,65 @@ final class AppTerminationWaitTests: XCTestCase {
         XCTAssertEqual(tracker.idleWaiterCount, 0, "The losing waiter must not linger")
         XCTAssertTrue(tracker.hasOutstandingWrites)
         write.end()
+    }
+
+    // Revert-check: fails (the outcome is `.finished` at once) if
+    // `AppTerminationWait.waitForOutstandingWork` stops asking the store
+    // update, and the wait never returns if it waits on it with no deadline.
+    func testWaitForOutstandingWork_storeUpdateStillRunningAtDeadline_timesOutSayingSo() async {
+        let registry = OutboundTaskRegistry(admissionOpen: true)
+        let storeUpdates = Self.idleStoreUpdates()
+        let end = storeUpdates.begin()
+        let clock = FakeSyncClock()
+        let returned = expectation(description: "wait returned")
+        let recorder = OutcomeRecorder()
+
+        Task { @MainActor in
+            recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
+                sends: registry,
+                draftWrites: ReplyDraftWriteTracker(),
+                storeUpdates: storeUpdates,
+                timeout: 10,
+                clock: clock
+            )
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 2)
+
+        XCTAssertEqual(
+            recorder.outcome,
+            .timedOut(sendsOutstanding: false, draftWritesOutstanding: false, storeUpdateOutstanding: true)
+        )
+        XCTAssertEqual(storeUpdates.idleWaiterCount, 0, "The losing waiter must not linger")
+        end()
+    }
+
+    // Revert-check: fails (the wait never returns) if
+    // `StoreUpdateBackgroundTime.end` stops resuming its `waitUntilIdle()` waiters when the
+    // last update ends.
+    func testWaitForOutstandingWork_storeUpdateEndsBeforeDeadline_finishes() async {
+        let registry = OutboundTaskRegistry(admissionOpen: true)
+        let storeUpdates = Self.idleStoreUpdates()
+        let end = storeUpdates.begin()
+        let returned = expectation(description: "wait returned")
+        let recorder = OutcomeRecorder()
+
+        Task { @MainActor in
+            recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
+                sends: registry,
+                draftWrites: ReplyDraftWriteTracker(),
+                storeUpdates: storeUpdates,
+                timeout: 10,
+                clock: NeverFiringSyncClock()
+            )
+            returned.fulfill()
+        }
+        await waitUntil { storeUpdates.idleWaiterCount == 1 }
+        end()
+        await fulfillment(of: [returned], timeout: 2)
+
+        XCTAssertEqual(recorder.outcome, .finished)
+        XCTAssertFalse(storeUpdates.isUpdating)
     }
 
     // Revert-check: fails (the wait never returns) if
@@ -122,6 +189,7 @@ final class AppTerminationWaitTests: XCTestCase {
             recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
                 sends: registry,
                 draftWrites: tracker,
+                storeUpdates: Self.idleStoreUpdates(),
                 timeout: 10,
                 clock: NeverFiringSyncClock()
             )
@@ -153,6 +221,7 @@ final class AppTerminationWaitTests: XCTestCase {
             recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
                 sends: registry,
                 draftWrites: tracker,
+                storeUpdates: Self.idleStoreUpdates(),
                 timeout: 10,
                 clock: NeverFiringSyncClock()
             )
@@ -207,6 +276,24 @@ final class AppTerminationWaitTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+}
+
+/// A store-update grant that records its begins and ends and can be expired.
+@MainActor
+final class StoreUpdateGrantRecorder: StoreUpdateBackgroundTimeProviding {
+    private(set) var begun = 0
+    private(set) var ended = 0
+    private var expirations: [@MainActor @Sendable () -> Void] = []
+
+    func begin(onExpiration: @escaping @MainActor @Sendable () -> Void) -> @MainActor () -> Void {
+        begun += 1
+        expirations.append(onExpiration)
+        return { [weak self] in self?.ended += 1 }
+    }
+
+    func expireAll() {
+        expirations.forEach { $0() }
     }
 }
 
