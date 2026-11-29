@@ -13,6 +13,9 @@ final class ParticipantLoader {
         let headerDisplayNamesByEmail: [String: String]
         let fallbackDisplayName: String?
         let participantHash: String?
+        /// `ConversationSnapshot.participantDisplayNameFingerprint(of:)` of the same read, which
+        /// the rollup cache keys the entry on.
+        let participantDisplayNameFingerprint: String
     }
 
     private let currentUserAliasesProvider: ((NSManagedObjectContext?, String) async -> Set<String>)?
@@ -92,6 +95,7 @@ final class ParticipantLoader {
         fallbackDisplayName: String? = nil,
         includePhotos: Bool = true,
         headerDisplayNamesByEmail: [String: String]? = nil,
+        participantDisplayNameFingerprint: String? = nil,
         evictOnTokenMismatch: Bool = false
     ) -> ParticipantInfo? {
         rollupCache.cachedParticipantInfo(
@@ -102,6 +106,7 @@ final class ParticipantLoader {
             fallbackDisplayName: fallbackDisplayName,
             includePhotos: includePhotos,
             headerDisplayNamesByEmail: headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint,
             evictOnTokenMismatch: evictOnTokenMismatch
         )
     }
@@ -109,6 +114,12 @@ final class ParticipantLoader {
     // MARK: - Public API
 
     /// Loads participant info for a conversation, excluding the current user
+    ///
+    /// A conversation in a context is read through that context
+    /// (`loadParticipants(from:in:…)`), which asks the rollup cache only once it has read the
+    /// participants' names: a lookup here, before that read, could only take the cached entry
+    /// on trust.
+    ///
     /// - Parameters:
     ///   - conversation: The conversation to load participants from
     ///   - currentUserEmail: The current user's email to exclude
@@ -120,24 +131,29 @@ final class ParticipantLoader {
         maxParticipants: Int = 4,
         includePhotos: Bool = true
     ) async -> ParticipantInfo {
-        let currentUserAliases = await loadCurrentUserAliases(
-            currentUserEmail: currentUserEmail,
-            context: conversation.managedObjectContext
-        )
-
-        if let cachedInfo = cachedParticipantInfo(
-            conversationObjectID: conversation.objectID,
-            participantHash: conversation.participantHash,
-            currentUserEmail: currentUserEmail,
-            maxParticipants: maxParticipants,
-            fallbackDisplayName: conversation.displayName,
-            includePhotos: includePhotos,
-            headerDisplayNamesByEmail: [:]
-        ) {
-            return cachedInfo
-        }
-
         guard let context = conversation.managedObjectContext else {
+            let dependencyMark = rollupCache.dependencyMark()
+            let currentUserAliases = await loadCurrentUserAliases(
+                currentUserEmail: currentUserEmail,
+                context: nil
+            )
+            let participantDisplayNameFingerprint = ConversationSnapshot.participantDisplayNameFingerprint(
+                of: conversation
+            )
+
+            if let cachedInfo = cachedParticipantInfo(
+                conversationObjectID: conversation.objectID,
+                participantHash: conversation.participantHash,
+                currentUserEmail: currentUserEmail,
+                maxParticipants: maxParticipants,
+                fallbackDisplayName: conversation.displayName,
+                includePhotos: includePhotos,
+                headerDisplayNamesByEmail: [:],
+                participantDisplayNameFingerprint: participantDisplayNameFingerprint
+            ) {
+                return cachedInfo
+            }
+
             let participants = extractNonMeParticipants(
                 from: conversation,
                 currentUserEmail: currentUserEmail,
@@ -150,9 +166,11 @@ final class ParticipantLoader {
                 currentUserEmail: currentUserEmail,
                 emails: participants,
                 storedDisplayNamesByEmail: ConversationParticipantExtractor.participantDisplayNamesByEmail(from: conversation),
+                participantDisplayNameFingerprint: participantDisplayNameFingerprint,
                 fallbackDisplayName: conversation.displayName,
                 maxParticipants: maxParticipants,
-                includePhotos: includePhotos
+                includePhotos: includePhotos,
+                dependencyMark: dependencyMark
             )
         }
 
@@ -169,6 +187,13 @@ final class ParticipantLoader {
 
     /// Loads participant info via objectID lookup so callers can avoid retaining a live
     /// NSManagedObject across async boundaries while sync/cleanup may merge or delete it.
+    ///
+    /// `participantDisplayNameFingerprint` is the caller's current one
+    /// (`ConversationSnapshot.participantDisplayNameFingerprint`), which lets the cache answer
+    /// before the participants are read. A caller without one gets an answer checked against
+    /// this load's own read of them: an entry made before a change of a participant's name
+    /// matches every lookup that does not name the fingerprint
+    /// (architecture review 2026-11, gap-change-propagation-pipeline#4).
     func loadParticipants(
         from conversationObjectID: NSManagedObjectID,
         in context: NSManagedObjectContext,
@@ -176,36 +201,44 @@ final class ParticipantLoader {
         maxParticipants: Int = 4,
         participantHash: String? = nil,
         fallbackDisplayName: String? = nil,
+        participantDisplayNameFingerprint: String? = nil,
         includePhotos: Bool = true
     ) async -> ParticipantInfo {
+        // Taken before anything is read, so an invalidation during the reads below keeps their
+        // result out of the cache (`ParticipantRollupCache.cacheParticipantInfo(…since:)`).
+        let dependencyMark = rollupCache.dependencyMark()
         let currentUserAliases = await loadCurrentUserAliases(
             currentUserEmail: currentUserEmail,
             context: context
         )
 
-        if let cachedInfo = cachedParticipantInfo(
-            conversationObjectID: conversationObjectID,
-            participantHash: participantHash,
-            currentUserEmail: currentUserEmail,
-            maxParticipants: maxParticipants,
-            fallbackDisplayName: fallbackDisplayName,
-            includePhotos: includePhotos,
-            headerDisplayNamesByEmail: [:]
-        ) {
-            return cachedInfo
-        }
-
-        if includePhotos,
-           let upgradedCachedInfo = await rollupCache.upgradeCachedBaseParticipantInfoWithPhotos(
+        if let participantDisplayNameFingerprint {
+            if let cachedInfo = cachedParticipantInfo(
                 conversationObjectID: conversationObjectID,
                 participantHash: participantHash,
                 currentUserEmail: currentUserEmail,
                 maxParticipants: maxParticipants,
                 fallbackDisplayName: fallbackDisplayName,
+                includePhotos: includePhotos,
                 headerDisplayNamesByEmail: [:],
-                upgrade: resolver.upgradeParticipantInfoWithPhotos
-           ) {
-            return upgradedCachedInfo
+                participantDisplayNameFingerprint: participantDisplayNameFingerprint
+            ) {
+                return cachedInfo
+            }
+
+            if includePhotos,
+               let upgradedCachedInfo = await rollupCache.upgradeCachedBaseParticipantInfoWithPhotos(
+                    conversationObjectID: conversationObjectID,
+                    participantHash: participantHash,
+                    currentUserEmail: currentUserEmail,
+                    maxParticipants: maxParticipants,
+                    fallbackDisplayName: fallbackDisplayName,
+                    headerDisplayNamesByEmail: [:],
+                    participantDisplayNameFingerprint: participantDisplayNameFingerprint,
+                    upgrade: resolver.upgradeParticipantInfoWithPhotos
+               ) {
+                return upgradedCachedInfo
+            }
         }
 
         let snapshot = await fetchConversationParticipantSnapshot(
@@ -225,6 +258,7 @@ final class ParticipantLoader {
             fallbackDisplayName: snapshot.fallbackDisplayName,
             includePhotos: includePhotos,
             headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint,
             evictOnTokenMismatch: true
         ) {
             return cachedInfo
@@ -238,6 +272,7 @@ final class ParticipantLoader {
                 maxParticipants: maxParticipants,
                 fallbackDisplayName: snapshot.fallbackDisplayName,
                 headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail,
+                participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint,
                 evictOnTokenMismatch: true,
                 upgrade: resolver.upgradeParticipantInfoWithPhotos
            ) {
@@ -251,9 +286,11 @@ final class ParticipantLoader {
             emails: snapshot.emails,
             storedDisplayNamesByEmail: snapshot.storedDisplayNamesByEmail,
             headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint,
             fallbackDisplayName: snapshot.fallbackDisplayName,
             maxParticipants: maxParticipants,
-            includePhotos: includePhotos
+            includePhotos: includePhotos,
+            dependencyMark: dependencyMark
         )
     }
 
@@ -408,7 +445,8 @@ final class ParticipantLoader {
                     storedDisplayNamesByEmail: [:],
                     headerDisplayNamesByEmail: [:],
                     fallbackDisplayName: fallbackDisplayName,
-                    participantHash: nil
+                    participantHash: nil,
+                    participantDisplayNameFingerprint: ""
                 )
             }
 
@@ -427,7 +465,10 @@ final class ParticipantLoader {
                     participantEmails: emails
                 ),
                 fallbackDisplayName: conversation.displayName ?? fallbackDisplayName,
-                participantHash: conversation.participantHash
+                participantHash: conversation.participantHash,
+                participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
+                    of: conversation
+                )
             )
         }
     }
@@ -439,9 +480,11 @@ final class ParticipantLoader {
         emails: [String],
         storedDisplayNamesByEmail: [String: String] = [:],
         headerDisplayNamesByEmail: [String: String] = [:],
+        participantDisplayNameFingerprint: String,
         fallbackDisplayName: String?,
         maxParticipants: Int,
-        includePhotos: Bool
+        includePhotos: Bool,
+        dependencyMark: ParticipantRollupDependencyMark
     ) async -> ParticipantInfo {
         let baseInfo = await resolver.buildParticipantInfo(
             emails: emails,
@@ -471,8 +514,10 @@ final class ParticipantLoader {
             fallbackDisplayName: fallbackDisplayName,
             sourceEmails: emails,
             headerDisplayNamesByEmail: headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint,
             baseInfo: baseInfo,
-            fullInfo: fullInfo
+            fullInfo: fullInfo,
+            since: dependencyMark
         )
 
         return fullInfo ?? baseInfo

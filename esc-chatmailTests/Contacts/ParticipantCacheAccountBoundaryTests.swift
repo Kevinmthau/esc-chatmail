@@ -42,18 +42,28 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
         XCTAssertEqual(matches.callCount, 2, "Asked once per generation, then answered from the cache")
     }
 
-    func testPersonCacheStaleFetchCannotReturnOrOverwriteReopenedGeneration() async {
+    /// Through `prefetch`, the cache's one fetch: `getDisplayName`, which this test used to
+    /// drive, had no caller in the app and was deleted (architecture review 2026-11,
+    /// gap-change-propagation-pipeline#4).
+    ///
+    /// Revert-check: the `isCurrentAccountGeneration` guard after `fetchPersons` in
+    /// `PersonCache.prefetch`.
+    func testPersonCacheStalePrefetchCannotOverwriteReopenedGeneration() async {
         let fetches = GatedPersonDisplayNameFetches()
         let cache = PersonCache(
             startsPeriodicCleanup: false,
-            fetchDisplayName: { email in
-                await fetches.fetch(email: email)
+            fetchPersons: { emails in
+                var persons: [(email: String, displayName: String?)] = []
+                for email in emails {
+                    persons.append((email, await fetches.fetch(email: email)))
+                }
+                return persons
             }
         )
         let email = "person@example.com"
 
         let oldRequest = Task {
-            await cache.getDisplayName(for: email)
+            await cache.prefetch(emails: [email])
         }
         await fetches.waitUntilFirstFetchStarts()
 
@@ -64,14 +74,14 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
         XCTAssertTrue(didClose)
 
         await cache.reopenAccountWork()
-        let newName = await cache.getDisplayName(for: email)
+        await cache.prefetch(emails: [email])
+        let newName = await cache.getCachedDisplayName(for: email)
         XCTAssertEqual(newName, "New Account Name")
 
         await fetches.releaseFirstFetch()
         await closeTask.value
-        let oldName = await oldRequest.value
+        await oldRequest.value
 
-        XCTAssertEqual(oldName, PersonDisplayNameResolver.fallbackConversationName())
         let cachedName = await cache.getCachedDisplayName(for: email)
         let fetchCallCount = await fetches.callCount
         XCTAssertEqual(cachedName, "New Account Name")

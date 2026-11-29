@@ -1884,6 +1884,13 @@ final class ChatViewModel: ObservableObject {
     ///
     /// A read of the cache and nothing else: it loads nothing and publishes nothing. Nil for a
     /// mailing list, whose row loads no participants either.
+    ///
+    /// It names the conversation's display-name fingerprint, as the row's lookup names its
+    /// snapshot's, so an entry built from the participants' names before a rename the view
+    /// context has merged is not drawn as current (architecture review 2026-11,
+    /// gap-change-propagation-pipeline#4). Working it out walks the conversation's
+    /// participants, which the header's fallback name walks in the same body; it is asked only
+    /// until the load lands (`ChatHeaderPolicy.participantInfo` takes it as an autoclosure).
     func cachedParticipantInfo() -> ParticipantLoader.ParticipantInfo? {
         guard Self.shouldLoadResolvedDisplayName(
             conversationType: conversation.conversationType
@@ -1897,7 +1904,10 @@ final class ChatViewModel: ObservableObject {
             currentUserEmail: myEmail,
             maxParticipants: Self.rollupMaxParticipants,
             fallbackDisplayName: conversationDisplayNameHint,
-            includePhotos: true
+            includePhotos: true,
+            participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
+                of: conversation
+            )
         )
     }
 
@@ -1933,6 +1943,12 @@ final class ChatViewModel: ObservableObject {
                     maxParticipants: Self.rollupMaxParticipants
                 )
             }
+
+            // A load the next one replaced runs on (`ViewModelTaskManager.run` cancels it and
+            // does not wait), and it read the names before whatever started the next one, a
+            // rename's notification among them: published after the next load's, the header
+            // would show the old name over the new one.
+            guard !Task.isCancelled else { return }
 
             self.resolvedDisplayName = Self.resolvedDisplayName(
                 conversationType: self.conversation.conversationType,
