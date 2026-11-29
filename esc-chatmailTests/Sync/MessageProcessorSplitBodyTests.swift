@@ -110,6 +110,52 @@ final class MessageProcessorSplitBodyTests: XCTestCase {
         XCTAssertEqual(processed.plainTextBody, "ONLY_WORDS")
     }
 
+    // MARK: - Files
+
+    /// A container with a filename, or with an `attachment` disposition, is a file: the text
+    /// inside it is the attachment's own content, never the message's body. Such a `multipart/*`
+    /// part is rare (no mainstream client is known to write one, and a forwarded message comes
+    /// as `message/rfc822`, which both platforms already skip), but web's walk read its text as
+    /// the body, because web's `isAttachmentPart` leaves a `multipart/*` container out.
+    /// `mimeBody.test.ts` runs the same message through web's port, `isFileContentPart`.
+    ///
+    /// Revert-check: the `isAttachmentContentPart` check at the top of `MIMEBodyExtractor.walk`
+    /// fails this test.
+    func testTextInsideANamedContainer_isNotTheBody() async throws {
+        let inside = [
+            textPart("0.0.0", "text/plain", "INSIDE_THE_FILE"),
+            textPart("0.0.1", "text/html", "<p>INSIDE_THE_FILE</p>")
+        ]
+        let named = MessagePart(
+            partId: "0.0",
+            mimeType: "multipart/appledouble",
+            filename: "notes.txt",
+            headers: [MessageHeader(name: "Content-Type", value: "multipart/appledouble; boundary=b")],
+            body: nil,
+            parts: inside
+        )
+        let attached = MessagePart(
+            partId: "0.0",
+            mimeType: "multipart/mixed",
+            filename: nil,
+            headers: [
+                MessageHeader(name: "Content-Type", value: "multipart/mixed; boundary=b"),
+                MessageHeader(name: "Content-Disposition", value: "attachment")
+            ],
+            body: nil,
+            parts: inside
+        )
+        for container in [named, attached] {
+            let processed = try await process(makeMessage(parts: [
+                container,
+                textPart("0.1", "text/plain", "REAL_BODY")
+            ]))
+
+            XCTAssertEqual(processed.plainTextBody, "REAL_BODY", container.mimeType ?? "")
+            XCTAssertNil(processed.htmlBody, container.mimeType ?? "")
+        }
+    }
+
     // MARK: - HTML
 
     /// Apple Mail's HTML shape: the plain alternative, then a multipart/mixed
