@@ -7,7 +7,7 @@ struct AttachmentCacheAccountGeneration: Equatable, Sendable {
     fileprivate let value: UInt64
 }
 
-/// Thread-safe actor-based cache for attachment images and data.
+/// Thread-safe actor-based cache for attachment images.
 /// Uses LRUCacheActor internally for proper concurrency.
 actor AttachmentCacheActor: MemoryWarningHandler {
     static let shared = AttachmentCacheActor()
@@ -16,7 +16,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
 
     private let thumbnailCache: LRUCacheActor<String, PlatformImage>
     private let fullImageCache: LRUCacheActor<String, PlatformImage>
-    private let dataCache: LRUCacheActor<String, Data>
     private let requestManager = InFlightRequestManager<String, PlatformImage>()
     private let memoryObserver = MemoryWarningObserver()
     private let loadAttachmentData: @Sendable (String?) async -> Data?
@@ -37,16 +36,8 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         // entries at most.
         self.thumbnailCache = LRUCacheActor(config: thumbnailCacheConfiguration)
 
-        // Full image cache: ~100MB (for viewing)
+        // Downsampled images (`loadDownsampledImage`): ~100 MB.
         self.fullImageCache = LRUCacheActor(config: .fullImageCache())
-
-        // Data cache: ~25MB (for quick access to raw data)
-        self.dataCache = LRUCacheActor(config: CacheConfiguration(
-            maxItems: 50,
-            maxMemoryBytes: 25 * 1024 * 1024,
-            ttlSeconds: nil,
-            evictionPolicy: .lru
-        ))
 
         // Observe memory warnings
         Task { @MainActor [weak self] in
@@ -67,8 +58,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
     // MARK: - Cache Clear Levels
 
     enum CacheClearLevel {
-        case light      // Clear full images only
-        case moderate   // Clear full images and data
+        case moderate   // Clear the downsampled images
         case aggressive // Clear everything
     }
 
@@ -94,7 +84,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
 
     /// Retires the current account generation and empties every cache.
     /// Only an account transition may advance the generation: `clearCache(level:)`
-    /// is also driven by ordinary memory pressure, and bumping the epoch there
+    /// is also driven by ordinary memory pressure and the background trim, and bumping the epoch there
     /// would make every in-flight load evict and discard the image it just decoded.
     func clearForAccountTransition() async {
         accountGeneration &+= 1
@@ -103,17 +93,13 @@ actor AttachmentCacheActor: MemoryWarningHandler {
 
     func clearCache(level: CacheClearLevel = .moderate) async {
         switch level {
-        case .light:
-            await fullImageCache.clear()
         case .moderate:
             await fullImageCache.clear()
-            await dataCache.clear()
         case .aggressive:
             // Clear first so identities registered by loads that enter while
             // the cache actors are being awaited remain discoverable.
             cacheIdentitiesByAttachmentId.removeAll()
             await fullImageCache.clear()
-            await dataCache.clear()
             await thumbnailCache.clear()
             await requestManager.clearFailedKeys()
         }
@@ -438,134 +424,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         return PlatformImage(cgImage: downsampledImage)
     }
 
-    // MARK: - Full Image Loading
-
-    func loadFullImage(
-        for attachmentId: String,
-        messageId: String? = nil,
-        from path: String?
-    ) async -> PlatformImage? {
-        guard acceptsAccountWork,
-              let path,
-              AttachmentPaths.isReadableStoragePath(
-                  path,
-                  messageId: messageId,
-                  attachmentId: attachmentId
-              ) else {
-            return nil
-        }
-        let generation = accountGeneration
-        let cacheIdentity = registerCacheIdentity(
-            attachmentId: attachmentId,
-            messageId: messageId
-        )
-        let cacheKey = Self.fullImageCacheKey(
-            cacheIdentity,
-            sourcePath: path,
-            generation: generation
-        )
-
-        // Check memory cache
-        if let cached = await fullImageCache.get(cacheKey) {
-            guard acceptsAccountWork, generation == accountGeneration else { return nil }
-            return cached
-        }
-
-        // Load from disk with size limit
-        guard let url = AttachmentPaths.fullURL(for: path) else {
-            return nil
-        }
-
-        // Capture screen scale on main actor before detached task
-        let scale = await MainActor.run { PlatformScreen.scale }
-
-        let image = await Task.detached(priority: .userInitiated) {
-            // Use downsampling for very large images
-            let maxDimension: CGFloat = 4096
-            let targetSize = CGSize(width: maxDimension, height: maxDimension)
-            return self.loadImageWithSizeLimit(at: url, maxSize: targetSize, scale: scale)
-        }.value
-
-        guard acceptsAccountWork, generation == accountGeneration else { return nil }
-
-        // Cache with estimated cost
-        if let image = image {
-            let cost = Int(image.size.width * image.size.height * 4 * image.scale * image.scale)
-            await fullImageCache.set(cacheKey, value: image, sizeBytes: cost)
-            guard acceptsAccountWork, generation == accountGeneration else {
-                await fullImageCache.remove(cacheKey)
-                return nil
-            }
-            cacheIdentitiesByAttachmentId[attachmentId, default: []].insert(cacheIdentity)
-        }
-
-        return image
-    }
-
-    private nonisolated func loadImageWithSizeLimit(at url: URL, maxSize: CGSize, scale: CGFloat) -> PlatformImage? {
-        // First, get image dimensions without loading the full image
-        let imageSourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, imageSourceOptions),
-              let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
-              let height = properties[kCGImagePropertyPixelHeight] as? CGFloat else {
-            return nil
-        }
-
-        // If image is small enough, load it directly
-        if width <= maxSize.width && height <= maxSize.height {
-            return PlatformImage(contentsOfFile: url.path)
-        }
-
-        // Otherwise, downsample it
-        return downsampleImage(at: url, to: maxSize, scale: scale)
-    }
-
-    // MARK: - Data Cache
-
-    func cacheData(_ data: Data, for key: String) async {
-        guard acceptsAccountWork else { return }
-        let generation = accountGeneration
-        let cacheKey = Self.dataCacheKey(key, generation: generation)
-        await dataCache.set(cacheKey, value: data, sizeBytes: data.count)
-        guard acceptsAccountWork, generation == accountGeneration else {
-            await dataCache.remove(cacheKey)
-            return
-        }
-    }
-
-    func getCachedData(for key: String) async -> Data? {
-        guard acceptsAccountWork else { return nil }
-        let generation = accountGeneration
-        let result = await dataCache.get(Self.dataCacheKey(key, generation: generation))
-        guard acceptsAccountWork, generation == accountGeneration else { return nil }
-        return result
-    }
-
-    // MARK: - Preloading
-
-    func preloadThumbnails(
-        for attachments: [(messageId: String?, id: String, path: String?)]
-    ) {
-        guard acceptsAccountWork else { return }
-        let generation = accountGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            await withTaskGroup(of: Void.self) { group in
-                for (messageId, id, path) in attachments.prefix(10) { // Limit concurrent preloads
-                    group.addTask {
-                        _ = await self.loadThumbnail(
-                            for: id,
-                            messageId: messageId,
-                            from: path,
-                            expectedGeneration: generation
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Cache Removal
 
     /// Removes all cached data for a specific attachment ID.
@@ -715,21 +573,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         return true
     }
 
-    private func loadThumbnail(
-        for attachmentId: String,
-        messageId: String?,
-        from path: String?,
-        expectedGeneration: UInt64
-    ) async -> PlatformImage? {
-        guard acceptsAccountWork, expectedGeneration == accountGeneration else { return nil }
-        return await loadThumbnail(
-            for: attachmentId,
-            messageId: messageId,
-            from: path,
-            decodeSize: nil
-        )
-    }
-
     private func registerCacheIdentity(
         attachmentId: String,
         messageId: String?
@@ -754,17 +597,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             await thumbnailCache.remove(key)
         }
 
-        let fullImagePrefix = Self.fullImageCachePrefix(
-            cacheIdentity,
-            generation: generation
-        )
-        let fullImageKeys = await fullImageCache.allKeys().filter {
-            $0.hasPrefix(fullImagePrefix)
-        }
-        for key in fullImageKeys {
-            await fullImageCache.remove(key)
-        }
-
         let downsampledPrefix = Self.downsampledCachePrefix(
             cacheIdentity,
             generation: generation
@@ -776,7 +608,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             await fullImageCache.remove(key)
         }
 
-        await dataCache.remove(Self.dataCacheKey(cacheIdentity, generation: generation))
     }
 
     /// Keeps the thumbnail prefix, which identity-based invalidation and the aggressive clear
@@ -797,21 +628,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         generation: UInt64
     ) -> String {
         "g\(generation):thumb_\(attachmentId)|"
-    }
-
-    private nonisolated static func fullImageCacheKey(
-        _ attachmentId: String,
-        sourcePath: String,
-        generation: UInt64
-    ) -> String {
-        "\(fullImageCachePrefix(attachmentId, generation: generation))\(sourcePath)"
-    }
-
-    private nonisolated static func fullImageCachePrefix(
-        _ attachmentId: String,
-        generation: UInt64
-    ) -> String {
-        "g\(generation):full_\(attachmentId)|"
     }
 
     private nonisolated static func videoThumbnailCacheKey(
@@ -839,12 +655,5 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         generation: UInt64
     ) -> String {
         "g\(generation):downsampled_\(attachmentId)|"
-    }
-
-    private nonisolated static func dataCacheKey(
-        _ key: String,
-        generation: UInt64
-    ) -> String {
-        "g\(generation):\(key)"
     }
 }

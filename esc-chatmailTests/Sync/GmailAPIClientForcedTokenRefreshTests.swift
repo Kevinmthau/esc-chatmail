@@ -33,6 +33,21 @@ private final class CountingTokenManager: TokenManagerProtocol, @unchecked Senda
     func isAuthenticated() -> Bool { base.isAuthenticated() }
 }
 
+/// Opens a held refresh's gate when the test says so.
+private final class GateRelease: @unchecked Sendable {
+    /// Guards `released`; the gate polls it from the refresh's task.
+    private let lock = NSLock()
+    private var released = false
+
+    var isReleased: Bool {
+        lock.withLock { released }
+    }
+
+    func release() {
+        lock.withLock { released = true }
+    }
+}
+
 /// GoogleSignIn's side of a forced refresh as `GoogleTokenRefresher` drives it,
 /// through `GoogleForcedTokenRefresh`, over a stand-in for the user's auth
 /// state: a send that fails leaves the old token in place, as AppAuth does
@@ -438,7 +453,10 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
     // Revert-check: fails if `performTokenRefresh` adopts its token ungated
     // (`ifCacheEpochMatches: nil` in place of `epochAtStart`): the forced
     // token would be adopted for the signed-out account and the request sent
-    // again with it.
+    // again with it. Also fails if the 401 branch's cancellation catch loses
+    // its `Task.isCancelled` term: the retired generation's
+    // `CancellationError`, with this caller still running, would leave as a
+    // cancellation rather than `authenticationError`.
     func testGetMessage_signOutDuringTheForcedRefresh_adoptsNothingAndSendsNothingMore() async throws {
         let manager = tokenManager!
         refresher.onForcedRefresh = {
@@ -502,6 +520,67 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
         XCTAssertEqual(refresher.forcedCallCount, 1, "A revoked grant is not retried")
         XCTAssertTrue(authSession.requiresReauthentication)
+    }
+
+    // MARK: - A caller cancelled while the 401's refresh runs
+
+    // Revert-check: fails if the 401 branch loses its `catch let cancellation
+    // as CancellationError where behavior.allowsRetransmission &&
+    // Task.isCancelled`: the waiter now leaves the refresh as soon as its
+    // caller is cancelled (`TokenManager.awaitRefresh`, networking#4), and the
+    // branch's catch-all made that `authenticationError`, which a cancelled
+    // sync reported as an authentication failure.
+    func testGetMessage_cancelledWhileTheRefreshAfterA401Runs_throwsCancellationError() async throws {
+        let release = GateRelease()
+        let refresher = self.refresher!
+        refresher.forcedRefreshGate = { await Self.waitUntil { release.isReleased } }
+        StubURLProtocol.script = [.status(401), .data(200, Self.messageBody)]
+        let client = makeClient(tokenManager: tokenManager)
+
+        let read = Task { try await client.getMessage(id: "m1") }
+        await Self.waitUntil { refresher.forcedCallCount >= 1 }
+        read.cancel()
+        let result = await read.result
+        release.release()
+        _ = try? await tokenManager.getCurrentToken()
+
+        XCTAssertThrowsError(try result.get()) { error in
+            XCTAssertTrue(error is CancellationError, "Expected CancellationError, got \(error)")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1, "Nothing is resent for a cancelled caller")
+    }
+
+    // Revert-check: fails if the same catch loses its
+    // `behavior.allowsRetransmission` term: the cancelled send leaves as a
+    // cancellation, which `sendMessage` reads as an ambiguous delivery
+    // ("Delivery unknown"), though the 401 proves Gmail refused it.
+    func testSendMessage_cancelledWhileTheRefreshAfterA401Runs_failsAsAuthenticationError() async {
+        let release = GateRelease()
+        let refresher = self.refresher!
+        refresher.forcedRefreshGate = { await Self.waitUntil { release.isReleased } }
+        StubURLProtocol.script = [.status(401), .data(200, Self.sendBody)]
+        let client = makeClient(tokenManager: tokenManager)
+
+        let send = Task { try await client.sendMessage(mimeData: Data("raw".utf8)) }
+        await Self.waitUntil { refresher.forcedCallCount >= 1 }
+        send.cancel()
+        let result = await send.result
+        release.release()
+        _ = try? await tokenManager.getCurrentToken()
+
+        do {
+            _ = try result.get()
+            XCTFail("Expected authenticationError")
+        } catch GmailMessageSendError.ambiguousDelivery(let underlying) {
+            XCTFail("A 401 proves Gmail refused the send; it must not be ambiguous: \(underlying)")
+        } catch let error as APIError {
+            guard case .authenticationError = error else {
+                return XCTFail("Expected authenticationError, got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1, "The send is not resent")
     }
 
     // MARK: - messages.send keeps its one refresh-and-resend round

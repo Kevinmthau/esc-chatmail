@@ -6,13 +6,44 @@ import UIKit
 
 /// Owns the app's single deliberate Contacts permission request and reacts to
 /// authorization changes from any source (this prompt, the contacts filter
-/// toggle, the Settings app).
+/// toggle, the Settings app), and reacts to a change in Contacts itself for
+/// every screen. The open chat and the Participants sheet still also clear the
+/// resolver and `PersonCache` on each `CNContactStoreDidChange` themselves,
+/// undebounced, until they listen to `.personDisplayInfoDidChange` instead
+/// (contacts-person#4's branch moves them).
 ///
 /// Resolution lookups never present the permission dialog themselves
 /// (`ContactsResolver.ensureAuthorization` fails fast on `.notDetermined`), so
 /// without this owner the prompt would never appear and rows settled on
 /// header-derived names would never pick up address-book names or photos after
 /// a grant.
+///
+/// A change in Contacts (`CNContactStoreDidChange`: a card renamed, a photo
+/// added, changed or removed, from the app's own contact sheets, the Contacts
+/// app or an iCloud sync) clears the same caches and broadcasts the same change,
+/// whatever the authorization status, once the posts have settled
+/// (`storeChangeSettle`, about half a second, because a sync or an import posts
+/// many in a row). Until 2026-11-28 a store change only asked whether the status
+/// had changed, so with access already granted nothing cleared the photo
+/// resolver's cache (which keeps misses for 24 hours), and with only the list on
+/// screen the resolver's cached match of a renamed contact was asked again by
+/// every rollup rebuild, which brought the old name back (architecture review
+/// 2026-11, contacts-person#5). Becoming active is not a store change: clearing
+/// every cache on every foreground would send every row back to Contacts.
+///
+/// The settle has no maximum wait: posts that keep coming (an import, an iCloud
+/// sync) keep deferring the clear to their end, and nothing is lost, since the
+/// clear after the last one covers every change before it. The coordinator is
+/// made when the list first appears (`requestAccessOnFirstAuthenticatedLaunchIfNeeded`),
+/// so a process a background task launched reacts to no change until then; the
+/// rollup tracker's own observer, which is also `AliasManager`'s validity bump,
+/// is the one that runs there.
+///
+/// This adopts nothing: the linked addresses and the self set are adopted only
+/// in the sync run's cleanup (`ContactLinkedAddressStore.refreshIfNeeded`), which
+/// observes the change on its own; and the rollup tracker's own observer, which
+/// is also `AliasManager`'s validity bump on a background launch with no list,
+/// stays where it is.
 @MainActor
 final class ContactsAuthorizationCoordinator {
     static let shared = ContactsAuthorizationCoordinator()
@@ -22,12 +53,18 @@ final class ContactsAuthorizationCoordinator {
     private let requestAccess: () async -> CNAuthorizationStatus
     private let invalidateResolutionCaches: () async -> Void
     private let broadcastDisplayInfoChange: () -> Void
+    private let storeChangeSettle: @Sendable () async throws -> Void
 
     private var lastObservedStatusRawValue: Int
     private var hasRequestedThisLaunch = false
     private var observationTokens: [NSObjectProtocol] = []
+    /// The store-change reaction waiting for the posts to settle; a later post
+    /// cancels it and waits again.
+    private(set) var pendingStoreChange: Task<Void, Never>?
 
     /// All closure parameters are testing seams; production code uses `shared`.
+    /// `storeChangeSettle` is the wait after the last `CNContactStoreDidChange`
+    /// before the caches are cleared; it must throw when cancelled.
     init(
         notificationCenter: NotificationCenter = .default,
         authorizationStatusProvider: @escaping () -> CNAuthorizationStatus = {
@@ -35,7 +72,10 @@ final class ContactsAuthorizationCoordinator {
         },
         requestAccess: (() async -> CNAuthorizationStatus)? = nil,
         invalidateResolutionCaches: (() async -> Void)? = nil,
-        broadcastDisplayInfoChange: (() -> Void)? = nil
+        broadcastDisplayInfoChange: (() -> Void)? = nil,
+        storeChangeSettle: @escaping @Sendable () async throws -> Void = {
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
     ) {
         self.notificationCenter = notificationCenter
         self.authorizationStatusProvider = authorizationStatusProvider
@@ -53,6 +93,7 @@ final class ContactsAuthorizationCoordinator {
         self.broadcastDisplayInfoChange = broadcastDisplayInfoChange ?? {
             PersonDisplayInfoChangeNotification.postAllChanged()
         }
+        self.storeChangeSettle = storeChangeSettle
         self.lastObservedStatusRawValue = authorizationStatusProvider().rawValue
         startObservingStatusChanges()
     }
@@ -61,6 +102,7 @@ final class ContactsAuthorizationCoordinator {
         for token in observationTokens {
             notificationCenter.removeObserver(token)
         }
+        pendingStoreChange?.cancel()
     }
 
     /// Presents the Contacts permission dialog once per install, right after
@@ -90,24 +132,59 @@ final class ContactsAuthorizationCoordinator {
         broadcastDisplayInfoChange()
     }
 
-    private func startObservingStatusChanges() {
-        // Grants via other paths (contacts filter toggle, Settings) surface as
-        // a store-change notification or on the next foreground.
-        let names: [Notification.Name] = [
-            .CNContactStoreDidChange,
-            PlatformNotificationNames.applicationDidBecomeActive
-        ]
-        for name in names {
-            let token = notificationCenter.addObserver(
-                forName: name,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.handlePotentialStatusChange()
-                }
+    /// Schedules the reaction to a change in Contacts, replacing one still
+    /// waiting, so a burst of posts clears the caches once.
+    func scheduleContactStoreChange() {
+        pendingStoreChange?.cancel()
+        pendingStoreChange = Task { [weak self, storeChangeSettle] in
+            do {
+                try await storeChangeSettle()
+            } catch {
+                return
             }
-            observationTokens.append(token)
+            guard !Task.isCancelled else { return }
+            await self?.applyContactStoreChange()
         }
+    }
+
+    /// Clears what was resolved from Contacts and broadcasts the change, whatever
+    /// the status. The resolver's matches are cleared before anything is
+    /// broadcast (`invalidateResolutionCaches` clears it first): a rebuild asked
+    /// for between a bump and the clear would cache the old name again.
+    private func applyContactStoreChange() async {
+        // A grant through another path also arrives as a store change; recording
+        // the status here keeps the next foreground from clearing it all again.
+        lastObservedStatusRawValue = authorizationStatusProvider().rawValue
+        await invalidateResolutionCaches()
+        guard !Task.isCancelled else { return }
+        broadcastDisplayInfoChange()
+    }
+
+    private func startObservingStatusChanges() {
+        // A change in Contacts clears the caches whatever the status; grants via
+        // other paths (contacts filter toggle, Settings) surface as one too.
+        let storeChangeToken = notificationCenter.addObserver(
+            forName: .CNContactStoreDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleContactStoreChange()
+            }
+        }
+        observationTokens.append(storeChangeToken)
+
+        // A foreground only asks whether the status changed (a grant or a
+        // withdrawal in Settings while the app was away).
+        let activeToken = notificationCenter.addObserver(
+            forName: PlatformNotificationNames.applicationDidBecomeActive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handlePotentialStatusChange()
+            }
+        }
+        observationTokens.append(activeToken)
     }
 }

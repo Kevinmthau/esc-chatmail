@@ -124,8 +124,9 @@ struct ConversationListView: View {
                 // (`ConversationRowAccessibilityPolicy.rowActions`): SwiftUI does not give a
                 // combined row its swipe actions on every iOS. Where it does (iOS 27.0), an
                 // action of the same name is merged with the swipe's, so none is doubled.
-                // Reversed because SwiftUI hands these to VoiceOver last first (both measured
-                // in the test host, 2026-11-28): reversed, they come in the policy's order.
+                // Reversed because SwiftUI hands these to VoiceOver last first: reversed, they
+                // come in the policy's order (both measured in the test host on iOS 27.0,
+                // 2026-11-28; the order iOS 26 gives is not measured).
                 .accessibilityActions {
                     ForEach(
                         ConversationRowAccessibilityPolicy.rowActions(

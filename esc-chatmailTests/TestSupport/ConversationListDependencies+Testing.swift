@@ -89,7 +89,9 @@ extension ConversationListDependencies {
             storage: StorageDependencies(
                 viewContext: viewContext,
                 makeBackgroundContext: { stack.newBackgroundContext() },
-                saveIfNeeded: { stack.saveIfNeeded(context: $0) },
+                // Formed in a type with no actor isolation: the launch repair
+                // passes call it off the main actor.
+                saveIfNeeded: LockedSaveSeam(stack: stack).makeSave(),
                 migrationFlags: migrationFlags,
                 personCache: Dependencies.shared.personCache,
                 profilePhotoResolver: Dependencies.shared.profilePhotoResolver
