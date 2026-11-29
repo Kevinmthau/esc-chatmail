@@ -8,14 +8,20 @@ actor EnhancedImageCache: MemoryWarningHandler {
     static let shared = EnhancedImageCache()
 
     private let memoryCache: NSCache<NSString, PlatformImage>
-    private let diskCache = DiskImageCache.shared
+    private let diskCache: DiskImageCache
     private let requestManager = ImageRequestManager()
     private let memoryObserver = MemoryWarningObserver()
 
-    /// The cache parameter is a testing seam (cost-recording spy); production
-    /// code uses `shared`.
-    init(memoryCache: NSCache<NSString, PlatformImage> = NSCache()) {
+    /// Both parameters are testing seams (a cost-recording spy, a disk cache in a
+    /// directory of the test's own); production code uses `shared`. Defaulted, the disk
+    /// cache is `DiskImageCache.shared`, which creates `Caches/ImageCache` and starts its
+    /// hourly sweep, so a test that touches no disk passes one of its own.
+    init(
+        memoryCache: NSCache<NSString, PlatformImage> = NSCache(),
+        diskCache: DiskImageCache = .shared
+    ) {
         self.memoryCache = memoryCache
+        self.diskCache = diskCache
         memoryCache.countLimit = 100
         memoryCache.totalCostLimit = 50 * 1024 * 1024 // 50 MB
 
