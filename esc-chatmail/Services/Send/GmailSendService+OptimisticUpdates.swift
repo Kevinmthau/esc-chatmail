@@ -207,6 +207,8 @@ extension GmailSendService {
         let cleanedSnippet = EmailTextProcessor.createCleanSnippet(from: body, maxLength: Int.max, firstSentenceOnly: false)
         let gmThreadId = threadId ?? ""
         let hasAttachments = !attachments.isEmpty
+        // Read once, in the gate and the anchored turns, with no await before it is used.
+        let now = serverTime.conservativeNow()
 
         let conversation: Conversation
         switch anchor.target {
@@ -235,14 +237,22 @@ extension GmailSendService {
                 participantHash: participantHash,
                 recipients: recipients,
                 myAliases: myAliases,
+                initialLastMessageDate: now,
                 in: viewContext
             )
         }
+        // One date for the message, the conversation's last message and both snapshots: Gmail's
+        // time where the device's is ahead, after the chat's last message where it is behind
+        // (`OptimisticSendStampPolicy`). A conversation this send created was dated `now`.
+        let stamp = OptimisticSendStampPolicy.stamp(
+            now: now,
+            lastMessageDate: conversation.isInserted ? nil : conversation.lastMessageDate
+        )
 
         let message = Message(context: viewContext)
         message.id = messageId
         message.isFromMe = true
-        message.internalDate = Date()
+        message.internalDate = stamp
         message.snippet = snippet
         message.cleanedSnippet = cleanedSnippet
         message.chatPreviewText = optimisticChatPreviewText(from: chatPreviewText)
@@ -286,7 +296,7 @@ extension GmailSendService {
         message.conversation = conversation
 
         // Update conversation to bump it to the top
-        conversation.lastMessageDate = Date()
+        conversation.lastMessageDate = stamp
         conversation.snippet = message.conversationPreviewText
         // IMPORTANT: do NOT set conversation.hasInbox = true here for outgoing messages
 
@@ -295,7 +305,8 @@ extension GmailSendService {
         // lose the composed body if the process died during send preflight.
         let preassignmentRollbackSnapshot = OptimisticSendMutationSnapshot(
             optimisticMessageID: messageId,
-            conversation: conversation
+            conversation: conversation,
+            createdAt: stamp
         )
         do {
             let messageParticipants = try createOptimisticMessageParticipants(
@@ -320,7 +331,8 @@ extension GmailSendService {
         }
         let rollbackSnapshot = OptimisticSendMutationSnapshot(
             optimisticMessageID: messageId,
-            conversation: conversation
+            conversation: conversation,
+            createdAt: stamp
         )
         do {
             try persistOptimisticSendMutationAndGraph(
@@ -1184,6 +1196,7 @@ extension GmailSendService {
         participantHash: String,
         recipients: [String],
         myAliases: Set<String>,
+        initialLastMessageDate: Date,
         in context: NSManagedObjectContext
     ) throws -> Conversation {
         let request = Conversation.fetchRequest()
@@ -1220,7 +1233,7 @@ extension GmailSendService {
             ?? makeParticipantSetIdentity(normalizedEmails: [], myAliases: myAliases)
         let conversation = try ConversationFactory.create(
             for: makeConversationIdentity(from: setIdentity),
-            initialLastMessageDate: Date(),
+            initialLastMessageDate: initialLastMessageDate,
             in: context
         )
 
@@ -1827,7 +1840,9 @@ private struct OptimisticSendMutationSnapshot {
         )
     }
 
-    init(optimisticMessageID: String, conversation: Conversation) {
+    /// `createdAt` is the send's stamp (`OptimisticSendStampPolicy`), the date its message
+    /// carries: a rollback compares it with the remaining messages' Gmail dates.
+    init(optimisticMessageID: String, conversation: Conversation, createdAt: Date) {
         let newlyInsertedConversation = conversation.isInserted
         let committedValues: [String: Any] = newlyInsertedConversation
             ? [:]
@@ -1838,7 +1853,7 @@ private struct OptimisticSendMutationSnapshot {
         self.optimisticMessageID = optimisticMessageID
         self.conversationID = conversation.id
         self.conversationURI = conversation.objectID.uriRepresentation().absoluteString
-        self.createdAt = Date()
+        self.createdAt = createdAt
         self.archivedAt = Self.dateValue(from: committedValues["archivedAt"])
         self.hidden = newlyInsertedConversation
             ? false
@@ -1971,7 +1986,8 @@ private struct OptimisticFailureConversationCleanup {
         self.rollbackSnapshot = persistedSnapshot
             ?? OptimisticSendMutationSnapshot(
                 optimisticMessageID: message.id,
-                conversation: conversation
+                conversation: conversation,
+                createdAt: message.internalDate
             )
     }
 
