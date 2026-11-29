@@ -168,6 +168,37 @@ final class ContentEvictionPassTests: XCTestCase {
         )
     }
 
+    /// The anchor is written with the later of the two clocks. A device 25 days behind Gmail at
+    /// the first run (inside the estimate's 30-day plausibility) and put right later still has
+    /// its whole grace ahead of it 65 days on, and removes nothing; anchored with the earlier
+    /// clock, the grace ended then.
+    ///
+    /// Revert-check: `recordingIfAbsent: time.latest` in `ContentEvictionPass.runReporting`
+    /// (written with `time.conservative`, the second run removes both files).
+    func testRun_deviceClockBehindAtTheFirstRun_anchorsAtGmailsTime() async throws {
+        defaults.removeObject(forKey: ContentEvictionGraceAnchor.key)
+        let fixture = try makeMessage(daysOld: 200)
+        let gmailNow = now
+        let deviceBehind = now.addingTimeInterval(-25 * 86_400)
+
+        let first = await makePass(gmailTime: {
+            ContentEvictionPass.GmailTime(conservative: deviceBehind, latest: gmailNow)
+        }).runReporting(in: context)
+        let putRight = now.addingTimeInterval(65 * 86_400 + 3_600)
+        let second = await makePass(knownNow: { putRight }).runReporting(in: context)
+
+        XCTAssertEqual(first.result, .done)
+        XCTAssertEqual(
+            defaults.double(forKey: ContentEvictionGraceAnchor.key),
+            gmailNow.timeIntervalSince1970,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(second.result, .done)
+        XCTAssertEqual(second.report, ContentEvictionPass.Report())
+        XCTAssertTrue(exists(fixture.bodyURL))
+        XCTAssertTrue(exists(fixture.originalURL))
+    }
+
     /// With Gmail's time not known in this process (a device clock set ahead past the estimate's
     /// plausible skew records none) nothing is removed and no anchor is written.
     ///
@@ -299,8 +330,11 @@ final class ContentEvictionPassTests: XCTestCase {
         let fixture = try makeMessage(daysOld: 200)
         let later = Date().addingTimeInterval(60)
         let urls = [fixture.bodyURL, fixture.originalURL]
+        // Gmail's time far enough ahead that the cutoff is past `later`: the file written after
+        // the decision is still older than the cutoff, so only the decision check keeps it.
+        let farAhead = now.addingTimeInterval(200 * 86_400)
 
-        let outcome = await makePass(afterDecision: {
+        let outcome = await makePass(knownNow: { farAhead }, afterDecision: {
             for url in urls {
                 try? FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: url.path)
             }
@@ -332,14 +366,46 @@ final class ContentEvictionPassTests: XCTestCase {
         XCTAssertTrue(markers.originalEvicted)
     }
 
-    /// A cancellation during a chunk lets that chunk finish and mark what it removed, and
-    /// starts no other.
+    /// A message whose date is past the age but whose files are new (stored again lately: taken
+    /// out of Trash, put back) keeps them until the files themselves are older than the cutoff.
     ///
-    /// Revert-check: the `Task.isCancelled` guard at the top of each pass's loop in
-    /// `ContentEvictionPass` (the second message's files go too).
-    func testRun_cancelledDuringTheFirstChunk_finishesIt_andStartsNoOther() async throws {
-        let first = try makeMessage(daysOld: 300, bodyAndPreviewText: true, attachment: false)
-        let second = try makeMessage(daysOld: 200, bodyAndPreviewText: true, attachment: false)
+    /// Revert-check, one at a time: the `modified < writtenBefore` comparison in
+    /// `HTMLContentHandler.removeEvictedBodyFile` (the body goes) and in
+    /// `AttachmentCacheActor.evictOriginals` (the original goes).
+    func testRun_oldMessageWhoseFilesAreNew_keepsThem() async throws {
+        let restored = try makeMessage(daysOld: 200)
+        let recently = now.addingTimeInterval(-3 * 86_400)
+        for url in [restored.bodyURL, restored.originalURL, restored.previewURL] {
+            try FileManager.default.setAttributes([.modificationDate: recently], ofItemAtPath: url.path)
+        }
+        let control = try makeMessage(daysOld: 200)
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertTrue(exists(restored.bodyURL))
+        XCTAssertTrue(exists(restored.originalURL))
+        XCTAssertFalse(exists(control.bodyURL))
+        XCTAssertFalse(exists(control.originalURL))
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
+        let markers = try storedMarkers(restored)
+        XCTAssertFalse(markers.bodyEvicted)
+        XCTAssertFalse(markers.originalEvicted)
+    }
+
+    /// A cancellation that comes during a chunk's reads (a sign-out's drain, a background
+    /// task's expiry) removes nothing of that chunk and starts no other.
+    ///
+    /// Revert-check: the `Task.isCancelled` guard before the attachment pass's unlinks in
+    /// `ContentEvictionPass.evictOriginals` (the first original goes; the body pass's guard has
+    /// a test of its own below).
+    ///
+    /// HONEST SCOPE: the guard at the top of each pass's loop, which a cancellation arriving
+    /// between chunks meets first, is not reached here: there is no seam between a chunk's
+    /// marks and the next chunk's fetch, and without it the next chunk's guard before its
+    /// unlinks still stops it.
+    func testRun_cancelledDuringAChunksReads_removesNothingOfIt() async throws {
+        let first = try makeMessage(daysOld: 300)
+        let second = try makeMessage(daysOld: 200)
         let pass = makePass(chunkSize: 1, afterDecision: {
             withUnsafeCurrentTask { $0?.cancel() }
         })
@@ -348,10 +414,32 @@ final class ContentEvictionPassTests: XCTestCase {
         let outcome = await Task { await pass.runReporting(in: context) }.value
 
         XCTAssertEqual(outcome.result, .stopped)
-        XCTAssertEqual(outcome.report.evictedBodies, 1)
-        XCTAssertFalse(exists(first.bodyURL), "The oldest goes first")
-        XCTAssertTrue(try storedMarkers(first).bodyEvicted)
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report())
+        XCTAssertTrue(exists(first.originalURL))
+        XCTAssertTrue(exists(first.bodyURL))
         XCTAssertTrue(exists(second.bodyURL))
+        let markers = try storedMarkers(first)
+        XCTAssertFalse(markers.bodyEvicted)
+        XCTAssertFalse(markers.originalEvicted)
+    }
+
+    /// A cancellation during the body pass's reads, after the attachment pass removed what it
+    /// could, removes no body: the body pass has a guard of its own.
+    ///
+    /// Revert-check: the `Task.isCancelled` guard before the body pass's unlinks in
+    /// `ContentEvictionPass.evictBodies`.
+    func testRun_cancelledDuringTheBodyPassReads_removesNoBody() async throws {
+        let fixture = try makeMessage(daysOld: 200, attachment: false)
+        let pass = makePass(afterDecision: {
+            withUnsafeCurrentTask { $0?.cancel() }
+        })
+        let context = self.context!
+
+        let outcome = await Task { await pass.runReporting(in: context) }.value
+
+        XCTAssertEqual(outcome.result, .stopped)
+        XCTAssertTrue(exists(fixture.bodyURL))
+        XCTAssertFalse(try storedMarkers(fixture).bodyEvicted)
     }
 
     /// The HTML boundary closed and reopened after the pass took its generation (a sign-out and
@@ -413,6 +501,7 @@ final class ContentEvictionPassTests: XCTestCase {
                 previewPath: previewPath
             )],
             decidedAt: Date().addingTimeInterval(60),
+            writtenBefore: Date().addingTimeInterval(60),
             expectedAccountGeneration: generation
         )
 
@@ -457,8 +546,12 @@ final class ContentEvictionPassTests: XCTestCase {
     /// a live pending action's target, a file Quick Look shows and a message whose attachment
     /// is downloading all keep their files, beside one that has none of these and is removed.
     ///
-    /// Revert-check: any one term of `ContentEvictionExclusions.read`, or the
-    /// `heldFilePaths` checks in `ContentEvictionPass.fetchAttachmentCandidates`.
+    /// Revert-check, one at a time: in `ContentEvictionExclusions.read`, a send record's
+    /// `conversationId`, a draft's `conversationId`, the on-screen conversations, the live
+    /// pending-action targets and the downloading messages; or the `heldFilePaths` checks in
+    /// `ContentEvictionPass.fetchAttachmentCandidates`. Each fixture is held by one of them
+    /// alone. A send record's `id`, `remoteCommittedMessageId` and `conversationURI` have tests
+    /// of their own below.
     func testRun_excludedMessages_keepTheirFiles() async throws {
         let control = try makeMessage(daysOld: 200)
         let sendRecord = try makeMessage(daysOld: 200)
@@ -499,6 +592,139 @@ final class ContentEvictionPassTests: XCTestCase {
         }
         XCTAssertTrue(exists(quickLook.originalURL), "Quick Look: original removed")
         XCTAssertEqual(outcome.report.evictedOriginals, 1)
+    }
+
+    /// A send record that names the message by its own ID (the optimistic row), by the echo's
+    /// ID, or names its conversation by URI alone keeps that message's files. Each fixture is
+    /// held by that one term only: the record names nothing else of it.
+    ///
+    /// Revert-check, one at a time: the record's `id`, `remoteCommittedMessageId` and
+    /// `conversationURI` reads in `ContentEvictionExclusions.read` (that one fixture's files go).
+    func testRun_sendRecordNamingTheMessageOrConversationOneWay_keepsItsFiles() async throws {
+        let control = try makeMessage(daysOld: 200)
+        let byID = try makeMessage(daysOld: 200)
+        let byEcho = try makeMessage(daysOld: 200)
+        let byURI = try makeMessage(daysOld: 200)
+        let context = self.context!
+        let now = self.now
+        try context.performAndWait {
+            let optimistic = OutboundSendMutationRecord(context: context)
+            optimistic.id = byID.messageId
+            optimistic.createdAt = now
+            let echoed = OutboundSendMutationRecord(context: context)
+            echoed.id = "optimistic-\(UUID().uuidString)"
+            echoed.createdAt = now
+            echoed.remoteCommittedMessageId = byEcho.messageId
+            let anchored = OutboundSendMutationRecord(context: context)
+            anchored.id = "optimistic-\(UUID().uuidString)"
+            anchored.createdAt = now
+            anchored.conversationURI = byURI.conversationObjectID.uriRepresentation().absoluteString
+            try context.save()
+        }
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertFalse(exists(control.bodyURL))
+        XCTAssertFalse(exists(control.originalURL))
+        for (name, fixture) in [("by its ID", byID), ("by the echo's ID", byEcho), ("by URI", byURI)] {
+            XCTAssertTrue(exists(fixture.bodyURL), "\(name): body removed")
+            XCTAssertTrue(exists(fixture.originalURL), "\(name): original removed")
+        }
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
+    }
+
+    /// The user's own sent mail keeps its body and its attachments, whatever its age: the pass
+    /// takes received mail only.
+    ///
+    /// Revert-check, one at a time: `isFromMe == NO` in
+    /// `ContentEvictionPolicy.bodyCandidatePredicate` (the body goes) and `message.isFromMe ==
+    /// NO` in `attachmentCandidatePredicate` (the original goes).
+    func testRun_ownSentMessage_keepsItsFiles() async throws {
+        let control = try makeMessage(daysOld: 200)
+        let sent = try makeMessage(daysOld: 200, isFromMe: true)
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertFalse(exists(control.bodyURL))
+        XCTAssertTrue(exists(sent.bodyURL))
+        XCTAssertTrue(exists(sent.originalURL))
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
+    }
+
+    /// A message the user changed within `ContentEvictionPolicy.localModificationShield` (a
+    /// read state or a label not yet sent to Gmail) keeps its files; one changed before the
+    /// shield is removed like any other.
+    ///
+    /// Revert-check: `ContentEvictionPolicy.localModificationPredicate` (answered true for every
+    /// row, the fresh one's files go; answered `localModifiedAt == nil`, the older one's stay).
+    func testRun_freshLocalModification_keepsItsFiles_anOlderOneDoesNot() async throws {
+        let fresh = try makeMessage(daysOld: 200, localModifiedAt: now.addingTimeInterval(-5 * 60))
+        let older = try makeMessage(
+            daysOld: 200,
+            localModifiedAt: now.addingTimeInterval(-ContentEvictionPolicy.localModificationShield - 60)
+        )
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertTrue(exists(fresh.bodyURL))
+        XCTAssertTrue(exists(fresh.originalURL))
+        XCTAssertFalse(exists(older.bodyURL))
+        XCTAssertFalse(exists(older.originalURL))
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 1))
+    }
+
+    /// A synthesized inline part (`local_inline_`), stored under a message-scoped `remote_`
+    /// name like any received attachment, keeps its original: it comes back only by fetching
+    /// its whole message, whose failure marks the row failed.
+    ///
+    /// Revert-check: `NOT (id BEGINSWITH "local_")` in
+    /// `ContentEvictionPolicy.attachmentCandidatePredicate`.
+    func testRun_synthesizedInlinePart_keepsItsOriginal() async throws {
+        let inline = try makeMessage(daysOld: 200, remoteAttachmentID: "local_inline_\(UUID().uuidString)")
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertTrue(exists(inline.originalURL))
+        XCTAssertEqual(outcome.report.evictedOriginals, 0)
+    }
+
+    /// A message with an inline image (an attachment with a Content-ID) keeps its body: the
+    /// bubble's HTML analysis reads it to decide which inline images it hides and which it
+    /// draws small, and an empty analysis draws them otherwise for good. Its original is
+    /// removed as any other's: the analysis does not read originals.
+    ///
+    /// Revert-check: the Content-ID term of `ContentEvictionPolicy.bubbleReadsTheBody` (the
+    /// body goes).
+    func testRun_messageWithAnInlineImage_keepsItsBody() async throws {
+        let inline = try makeMessage(daysOld: 200, attachmentContentID: "<photo@example.com>")
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertTrue(exists(inline.bodyURL))
+        XCTAssertFalse(exists(inline.originalURL))
+        XCTAssertEqual(outcome.report, ContentEvictionPass.Report(evictedOriginals: 1, evictedBodies: 0))
+        XCTAssertFalse(try storedMarkers(inline).bodyEvicted)
+    }
+
+    /// A likely calendar invite keeps its body: the bubble's invite card is built from it, and
+    /// without it the card is not drawn and its `.ics` shows as an attachment.
+    ///
+    /// Revert-check: the `isLikelyCalendarInvite` term of
+    /// `ContentEvictionPolicy.bubbleReadsTheBody` (the body goes).
+    func testRun_likelyCalendarInvite_keepsItsBody() async throws {
+        let invite = try makeMessage(
+            daysOld: 200,
+            attachment: false,
+            subject: "Invitation: Board sync @ Mon May 5, 2026 9:00am - 9:30am (EDT)",
+            bodyText: "Invitation from Google Calendar\nBoard sync\nWhen\nMonday May 5, 2026 • 9:00am – 9:30am"
+        )
+        let control = try makeMessage(daysOld: 200, attachment: false)
+
+        let outcome = await makePass().runReporting(in: context)
+
+        XCTAssertTrue(exists(invite.bodyURL))
+        XCTAssertFalse(exists(control.bodyURL))
+        XCTAssertEqual(outcome.report.evictedBodies, 1)
     }
 
     // MARK: - Pacing
@@ -597,18 +823,21 @@ final class ContentEvictionPassTests: XCTestCase {
         let bodyStorageURI: String?
     }
 
+    /// `knownNow` is both of `GmailTime`'s readings; `gmailTime`, where given, the two apart.
     private func makePass(
         knownNow: (@Sendable () -> Date?)? = nil,
+        gmailTime: (@Sendable () -> ContentEvictionPass.GmailTime?)? = nil,
         onScreen: ContentEvictionExclusions.OnScreen = ContentEvictionExclusions.OnScreen(),
         passDurationBudget: Duration = .seconds(30),
         chunkSize: Int = ContentEvictionPolicy.chunkSize,
         afterDecision: @escaping @Sendable () async -> Void = {}
     ) -> ContentEvictionPass {
         let fixedNow = now
+        let read = knownNow ?? { fixedNow }
         return ContentEvictionPass(
             htmlContentHandler: handler,
             attachmentFiles: attachmentFiles,
-            knownNow: knownNow ?? { fixedNow },
+            knownNow: gmailTime ?? { read().map { ContentEvictionPass.GmailTime(conservative: $0, latest: $0) } },
             defaults: defaults,
             onScreen: { onScreen },
             passDurationBudget: passDurationBudget,
@@ -630,7 +859,13 @@ final class ContentEvictionPassTests: XCTestCase {
         attachmentPrefix: String = "remote_",
         width: Int16 = 3_000,
         height: Int16 = 2_000,
-        previewBytes: Int = 1_000
+        previewBytes: Int = 1_000,
+        isFromMe: Bool = false,
+        localModifiedAt: Date? = nil,
+        remoteAttachmentID: String? = nil,
+        attachmentContentID: String? = nil,
+        subject: String? = nil,
+        bodyText: String? = nil
     ) throws -> Fixture {
         let messageId = "evict-\(UUID().uuidString)"
         let bodyURL = messagesDirectory.appendingPathComponent("\(messageId).html")
@@ -638,7 +873,7 @@ final class ContentEvictionPassTests: XCTestCase {
         try Data("<p>See you then</p>".utf8).write(to: bodyURL)
 
         let token = UUID().uuidString
-        let attachmentId = "att-\(token)"
+        let attachmentId = remoteAttachmentID ?? "att-\(token)"
         let originalPath = attachmentPrefix == "local_"
             ? "\(AttachmentPaths.attachmentsFolder)/local_\(token).jpg"
             : AttachmentPaths.originalPath(messageId: messageId, attachmentId: attachmentId, ext: "jpg")
@@ -654,6 +889,13 @@ final class ContentEvictionPassTests: XCTestCase {
         }
 
         let internalDate = now.addingTimeInterval(-Double(daysOld) * 86_400)
+        // The files are dated with the message, as files written when it arrived are: the pass
+        // keeps a file newer than its cutoff whatever the message's date.
+        var fileURLs = [bodyURL]
+        if attachment { fileURLs += [originalURL, previewURL] }
+        for url in fileURLs {
+            try FileManager.default.setAttributes([.modificationDate: internalDate], ofItemAtPath: url.path)
+        }
         let viewedAt = viewedDaysAgo.map { now.addingTimeInterval(-Double($0) * 86_400) }
         let ids: (NSManagedObjectID, NSManagedObjectID?, NSManagedObjectID, UUID) = try context.performAndWait {
             let conversation = ConversationBuilder().build(in: context)
@@ -663,6 +905,10 @@ final class ContentEvictionPassTests: XCTestCase {
                 .inConversation(conversation)
                 .build(in: context)
             message.lastViewedAt = viewedAt
+            message.isFromMe = isFromMe
+            message.localModifiedAt = localModifiedAt
+            if let subject { message.subject = subject }
+            if let bodyText { message.bodyText = bodyText }
             if bodyAndPreviewText {
                 message.bodyStorageURI = bodyURL.absoluteString
                 message.chatPreviewText = chatPreview
@@ -679,6 +925,7 @@ final class ContentEvictionPassTests: XCTestCase {
                     .withPreviewURL(previewPath)
                     .forMessage(message)
                     .build(in: context)
+                attachmentRow?.contentId = attachmentContentID
             }
             try context.save()
             return (message.objectID, attachmentRow?.objectID, conversation.objectID, conversation.id)

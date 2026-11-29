@@ -103,6 +103,17 @@ extension Attachment {
         return !FileManager.default.fileExists(atPath: previewURL.path)
     }
 
+    /// An original the content eviction pass removed whose preview is still on disk, the row
+    /// drawn from that preview. A download of it (for a forward, Quick Look, the Mac's Open and
+    /// Save) only puts the original back (`AttachmentDownloader`): the row stays `downloaded`
+    /// while it runs, its preview is neither made again nor removed, and a download that fails
+    /// leaves the row and its preview as they were. Without that a re-download that failed
+    /// offline removed the preview and marked the row failed, which turned a photo the chat drew
+    /// into a failed card.
+    var isEvictedOriginalBesideItsPreview: Bool {
+        originalEvicted && state == .downloaded && !needsRedownloadToDraw
+    }
+
     /// Whether this attachment is marked as downloaded but the file is missing from disk: the
     /// question of every use that needs the full file (a forward, Quick Look, the Mac's Open and
     /// Save), which an evicted original answers true. The views ask `needsRedownloadToDraw`.

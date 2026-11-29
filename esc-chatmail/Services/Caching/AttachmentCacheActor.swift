@@ -562,8 +562,10 @@ actor AttachmentCacheActor: MemoryWarningHandler {
     /// - its preview is missing, or is as large as the original: a preview stored as a clone of
     ///   its original (`AttachmentPaths.storeClone`), or a copy of its bytes, shares what the
     ///   original holds or is all the view has to draw, so neither half is removed;
-    /// - it was written after `decidedAt` (a download since the pass decided), its date or size
-    ///   cannot be read, or the removal failed.
+    /// - it was written after `decidedAt` (a download since the pass decided), or at or after
+    ///   `writtenBefore`, the pass's age cutoff (the age was read from the message's date, and a
+    ///   message stored again lately has a new file), its date or size cannot be read, or the
+    ///   removal failed.
     ///
     /// A missing original with its preview on disk is gone already and is reported as gone.
     ///
@@ -572,6 +574,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
     func evictOriginals(
         _ originals: [EvictableOriginal],
         decidedAt: Date,
+        writtenBefore: Date,
         expectedAccountGeneration: AttachmentCacheAccountGeneration
     ) -> Set<NSManagedObjectID>? {
         guard isAccountGenerationCurrent(expectedAccountGeneration) else { return nil }
@@ -593,6 +596,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
                   let originalSize = values.fileSize,
                   let modified = values.contentModificationDate,
                   modified <= decidedAt,
+                  modified < writtenBefore,
                   previewSize < originalSize else {
                 continue
             }

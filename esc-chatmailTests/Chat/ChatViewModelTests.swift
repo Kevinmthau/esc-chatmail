@@ -2120,6 +2120,50 @@ final class ChatViewModelTests: XCTestCase {
         return (coordinator, context, conversation, replyTarget, viewModel, reopenChat, composerDirectory)
     }
 
+    /// The chats a composer uses, which the content eviction pass leaves alone
+    /// (`ContentEvictionExclusions.OnScreen.current`): one with a composer on screen (the open
+    /// chat, on the Mac the one in the chat column), one whose composer left the screen and still
+    /// owns its draft, and one with a reply send that has no durable owner yet, until it ends.
+    ///
+    /// Revert-check: `ChatReplyComposerDirectory.conversationsInUse` answering an empty set, or
+    /// `ContentEvictionExclusions.OnScreen.current` leaving out its directory (the pass then
+    /// removes the open chat's bodies and originals).
+    ///
+    /// HONEST SCOPE: a composer that is released stops holding its chat because the directory
+    /// holds it weakly; that is not exercised, since nothing here proves a view model is freed.
+    /// The app's `.shared` sources are `current`'s default arguments, not run here.
+    func testConversationsInUse_composerOnScreenOwnerOffScreenOrUnpersistedSend_holdTheirChats() throws {
+        let fixture = makeComposerSendFixture()
+        let directory = fixture.composerDirectory
+        let context = fixture.context
+        let onScreenChat = ConversationBuilder().build(in: context).objectID
+        let offScreenChat = ConversationBuilder().build(in: context).objectID
+        let sendingChat = ConversationBuilder().build(in: context).objectID
+        let idleChat = ConversationBuilder().build(in: context).objectID
+        // The fixture's own chat, whose composer it presents.
+        let alreadyInUse = directory.conversationsInUse()
+
+        _ = directory.present(fixture.viewModel, for: onScreenChat)
+        let offScreen = fixture.reopenChat()
+        directory.withdraw(generation: directory.present(offScreen, for: offScreenChat), for: offScreenChat)
+        let send = directory.beginUnpersistedSend(for: sendingChat)
+
+        XCTAssertEqual(directory.conversationsInUse(), alreadyInUse.union([onScreenChat, offScreenChat, sendingChat]))
+        XCTAssertFalse(directory.conversationsInUse().contains(idleChat))
+        let onScreen = ContentEvictionExclusions.OnScreen.current(
+            composers: directory,
+            downloader: AttachmentDownloader(apiClient: MockGmailAPIClient()),
+            quickLookPaths: { ["Previews/shown.jpg"] }
+        )
+        XCTAssertEqual(onScreen.conversationObjectIDs, alreadyInUse.union([onScreenChat, offScreenChat, sendingChat]))
+        XCTAssertEqual(onScreen.downloadingMessageIDs, [])
+        XCTAssertEqual(onScreen.quickLookPaths, ["Previews/shown.jpg"])
+
+        send.end()
+        XCTAssertEqual(directory.conversationsInUse(), alreadyInUse.union([onScreenChat, offScreenChat]))
+        withExtendedLifetime(offScreen) {}
+    }
+
     private func makeDraftAttachment(in context: NSManagedObjectContext) -> Attachment {
         let attachmentID = "local_composer-\(UUID().uuidString)"
         return AttachmentBuilder()

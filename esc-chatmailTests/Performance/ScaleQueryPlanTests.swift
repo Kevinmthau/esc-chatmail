@@ -1104,6 +1104,43 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// The body pass's re-check before a chunk's unlinks
+    /// (`ContentEvictionPass.fetchStillEligibleBodies`), for a full chunk of 100 rows: a search
+    /// of the message table by primary key for each, which walks no table.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the re-check stops
+    /// leading with its ID list (an `OR` around it, say). The attachment pass's re-check
+    /// (`fetchStillEligibleOriginals`) is not asked about: the S2 store holds no attachment rows.
+    func testContentEvictionBodyRecheck_isASearchByPrimaryKey() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+            let objectIDs: [NSManagedObjectID] = try await context.perform {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+                request.resultType = .managedObjectIDResultType
+                request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: true)]
+                request.fetchLimit = ContentEvictionPolicy.chunkSize
+                return try context.fetch(request)
+            }
+            let cutoff = ScaleStorePlan.referenceDate.addingTimeInterval(86_400)
+
+            var stillEligible = Set<NSManagedObjectID>()
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                stillEligible = try await context.perform {
+                    try ContentEvictionPass.fetchStillEligibleBodies(objectIDs, cutoff: cutoff, in: context)
+                }
+            }
+
+            XCTAssertEqual(stillEligible.count, ContentEvictionPolicy.chunkSize, "\(statistics)")
+            let plan = try XCTUnwrap(
+                plans.first { $0.reads("ZMESSAGE") && $0.sql.contains("ZBODYEVICTED") },
+                "\(statistics): no re-check recorded:\n\(plans)"
+            )
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertTrue(plan.steps.contains { $0.contains("USING INTEGER PRIMARY KEY") }, "\(statistics): \(plan)")
+        }
+    }
+
     /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
     /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
     /// runtime's spelling of the same statement is still found.

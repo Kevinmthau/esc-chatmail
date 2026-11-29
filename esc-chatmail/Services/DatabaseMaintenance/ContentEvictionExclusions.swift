@@ -39,12 +39,19 @@ struct ContentEvictionExclusions: Sendable {
         var downloadingMessageIDs: Set<String> = []
         var quickLookPaths: Set<String> = []
 
+        /// The app's sources where nil (resolved here, not as default arguments: those are
+        /// evaluated outside the main actor, where the `.shared` instances are not reachable);
+        /// a test hands its own.
         @MainActor
-        static func current() -> OnScreen {
+        static func current(
+            composers: ChatReplyComposerDirectory? = nil,
+            downloader: AttachmentDownloader? = nil,
+            quickLookPaths: (() -> Set<String>)? = nil
+        ) -> OnScreen {
             OnScreen(
-                conversationObjectIDs: ChatReplyComposerDirectory.shared.conversationsInUse(),
-                downloadingMessageIDs: AttachmentDownloader.shared.downloadingMessageIDs(),
-                quickLookPaths: QuickLookBackupMark.shownRelativePaths()
+                conversationObjectIDs: (composers ?? .shared).conversationsInUse(),
+                downloadingMessageIDs: (downloader ?? .shared).downloadingMessageIDs(),
+                quickLookPaths: (quickLookPaths ?? QuickLookBackupMark.shownRelativePaths)()
             )
         }
     }

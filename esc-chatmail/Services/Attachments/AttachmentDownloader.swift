@@ -269,6 +269,11 @@ enum SynthesizedInlineAttachmentRecovery {
                         if let pageCount = result.pageCount { attachment.pageCount = pageCount }
                         attachment.state = .downloaded
                         attachment.lastDownloadFailedAt = nil
+                        // The original is on disk again (`Attachment.originalEvicted`): left set,
+                        // the row was never evicted again and the health count stayed off.
+                        if attachment.originalEvicted {
+                            attachment.originalEvicted = false
+                        }
                         if result.objectID == requestedAttachmentObjectID {
                             requestedPersisted = true
                         }
@@ -846,18 +851,38 @@ final class AttachmentDownloader: ObservableObject {
             return
         }
 
-        do {
-            let attachmentInfo = await context.perform {
-                guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
-                    return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0))
+        let attachmentInfo = await context.perform {
+            guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
+                return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0), restoresEvictedOriginal: false)
+            }
+            return (
+                mimeType: attachmentInContext.mimeType,
+                filename: attachmentInContext.filename,
+                byteSize: attachmentInContext.byteSize,
+                restoresEvictedOriginal: attachmentInContext.isEvictedOriginalBesideItsPreview
+            )
+        }
+        guard isActive(generation) else { return }
+        // Read once, before anything is fetched: an original the content eviction pass removed,
+        // put back beside the preview the row is drawn from (`isEvictedOriginalBesideItsPreview`).
+        // Such a download makes no preview, and whatever ends it, it removes nothing but the
+        // original it wrote and leaves the row as it was unless that original was stored.
+        let restoresEvictedOriginal = attachmentInfo.restoresEvictedOriginal
+        func rollBack(exactOriginalPath: String?) async {
+            if restoresEvictedOriginal {
+                if let exactOriginalPath, let originalURL = AttachmentPaths.fullURL(for: exactOriginalPath) {
+                    FileSystemErrorHandler.removeItem(at: originalURL, category: .attachment)
                 }
-                return (
-                    mimeType: attachmentInContext.mimeType,
-                    filename: attachmentInContext.filename,
-                    byteSize: attachmentInContext.byteSize
+            } else {
+                await rollbackPartialDownload(
+                    messageId: messageId,
+                    attachmentId: attachmentId,
+                    exactOriginalPath: exactOriginalPath
                 )
             }
-            guard isActive(generation) else { return }
+        }
+
+        do {
             guard await hasRoomToDownload(byteSize: attachmentInfo.byteSize, messageId: messageId, attachmentId: attachmentId),
                   isActive(generation) else {
                 return
@@ -877,10 +902,7 @@ final class AttachmentDownloader: ObservableObject {
             // Moved into place below; anything left of it, on any path out of here, is removed.
             defer { try? FileManager.default.removeItem(at: downloadedFile) }
             guard isActive(generation) else {
-                await rollbackPartialDownload(
-                    messageId: messageId,
-                    attachmentId: attachmentId
-                )
+                await rollBack(exactOriginalPath: nil)
                 return
             }
 
@@ -948,6 +970,10 @@ final class AttachmentDownloader: ObservableObject {
                 guard !Task.isCancelled, !generation.isCancelled else {
                     return (savedOriginal, nil, nil, nil, false, false)
                 }
+                // The row's preview was made from this same original and stays as it is.
+                guard !restoresEvictedOriginal else {
+                    return (savedOriginal, nil, nil, nil, false, false)
+                }
 
                 if mimeType.starts(with: "image/") {
                     // Process image: get dimensions and create preview
@@ -1005,11 +1031,7 @@ final class AttachmentDownloader: ObservableObject {
             }
 
             guard isActive(generation) else {
-                await rollbackPartialDownload(
-                    messageId: messageId,
-                    attachmentId: attachmentId,
-                    exactOriginalPath: originalPath
-                )
+                await rollBack(exactOriginalPath: originalPath)
                 return
             }
 
@@ -1035,11 +1057,7 @@ final class AttachmentDownloader: ObservableObject {
                         attachmentId: attachmentId
                     )
                 } else {
-                    await rollbackPartialDownload(
-                        messageId: messageId,
-                        attachmentId: attachmentId,
-                        exactOriginalPath: originalPath
-                    )
+                    await rollBack(exactOriginalPath: originalPath)
                 }
                 return
             }
@@ -1048,6 +1066,26 @@ final class AttachmentDownloader: ObservableObject {
                 guard !generation.isCancelled else { return false }
                 guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
                     return false
+                }
+
+                if restoresEvictedOriginal {
+                    // The original is back beside its preview: the row stays `downloaded` with its
+                    // preview, and a write that failed leaves it as it was, drawn from that preview.
+                    guard processedResult.savedOriginal else { return false }
+                    attachmentInContext.localURL = originalPath
+                    attachmentInContext.lastDownloadFailedAt = nil
+                    attachmentInContext.originalEvicted = false
+                    guard !generation.isCancelled else {
+                        context.rollback()
+                        return false
+                    }
+                    do {
+                        try context.save()
+                        return true
+                    } catch {
+                        Log.error("Failed to save the restored original of \(attachmentId)", category: .attachment, error: error)
+                        return false
+                    }
                 }
 
                 if processedResult.savedOriginal {
@@ -1095,11 +1133,7 @@ final class AttachmentDownloader: ObservableObject {
             }
 
             guard isActive(generation) else {
-                await rollbackPartialDownload(
-                    messageId: messageId,
-                    attachmentId: attachmentId,
-                    exactOriginalPath: originalPath
-                )
+                await rollBack(exactOriginalPath: originalPath)
                 return
             }
 
@@ -1111,10 +1145,7 @@ final class AttachmentDownloader: ObservableObject {
 
         } catch {
             if error is CancellationError || !isActive(generation) {
-                await rollbackPartialDownload(
-                    messageId: messageId,
-                    attachmentId: attachmentId
-                )
+                await rollBack(exactOriginalPath: nil)
                 return
             }
             // The disk filled while the response or the decoded file was written: as for a
@@ -1126,19 +1157,17 @@ final class AttachmentDownloader: ObservableObject {
                     category: .attachment
                 )
                 recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
-                await rollbackPartialDownload(
-                    messageId: messageId,
-                    attachmentId: attachmentId
-                )
+                await rollBack(exactOriginalPath: nil)
                 return
             }
             Log.error("Failed to download attachment \(attachmentId)", category: .attachment, error: error)
 
             // Rollback any partial download artifacts to prevent orphaned files
-            await rollbackPartialDownload(
-                messageId: messageId,
-                attachmentId: attachmentId
-            )
+            await rollBack(exactOriginalPath: nil)
+            // An evicted original that could not be fetched is still drawn from its preview: the
+            // row is left `downloaded` and evicted, never `.failed`, which would show a failed
+            // card for a photo the chat had no need of the original to draw.
+            guard !restoresEvictedOriginal else { return }
 
             // One call of the client, whose retry engine is the single retry owner
             // (`performRetryingRequest`: the 401 refresh, the 429 pacing, the transport
@@ -1295,7 +1324,9 @@ final class AttachmentDownloader: ObservableObject {
             guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
                 return false
             }
-            attachmentInContext.state = .queued
+            if !attachmentInContext.isEvictedOriginalBesideItsPreview {
+                attachmentInContext.state = .queued
+            }
             guard !generation.isCancelled else {
                 context.rollback()
                 return false
@@ -1356,7 +1387,10 @@ final class AttachmentDownloader: ObservableObject {
                 return false
             }
 
-            if attachmentInContext.state == .downloaded || attachmentInContext.state == .uploaded {
+            // An evicted original beside its preview stays `downloaded`: the bubble draws the
+            // preview while the original is fetched (`isEvictedOriginalBesideItsPreview`).
+            if attachmentInContext.state == .downloaded || attachmentInContext.state == .uploaded,
+               !attachmentInContext.isEvictedOriginalBesideItsPreview {
                 attachmentInContext.state = .queued
             }
 

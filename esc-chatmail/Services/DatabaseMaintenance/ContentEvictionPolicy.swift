@@ -113,6 +113,24 @@ enum ContentEvictionPolicy {
         ])
     }
 
+    /// Whether a received message's bubble reads its body beyond the stored preview, so that
+    /// removing the body would change the bubble for good. Its HTML analysis
+    /// (`MessageBubbleHTMLAnalysisBuilder`) reads the body file, comes back empty once the file
+    /// is gone, and nothing on the stored-preview branch fetches the body again. That analysis
+    /// reaches the bubble in two ways only: through attachments with a Content-ID (which inline
+    /// images it hides as a signature or as referenced in the HTML, `AttachmentDisplayFilter`,
+    /// and which it draws small, `InlineImagePresentationPolicy`: an inline image of 900 px or
+    /// less is drawn compact, not standard, once the analysis is empty), and through the
+    /// calendar-invite card (`supportsCalendarInvitePreviewCard`, which needs
+    /// `isLikelyCalendarInvite`: with the body gone the card is not drawn and its `.ics` shows
+    /// as an attachment). A message with neither draws the same without its body, so only its
+    /// body may go. Asked of the fetched candidates in memory: neither has a store predicate,
+    /// `isLikelyCalendarInvite` being read from the text.
+    static func bubbleReadsTheBody(of message: Message) -> Bool {
+        message.attachmentsArray.contains { EmailDocument.normalizedContentID($0.contentId) != nil }
+            || message.isLikelyCalendarInvite
+    }
+
     /// Whether a stored preview fetched as a candidate has something to show. The store
     /// predicate leaves out nil and "" only.
     static func hasMeaningfulPreview(_ preview: String?) -> Bool {
@@ -138,6 +156,12 @@ enum ContentEvictionPolicy {
             NSPredicate(format: "originalEvicted == NO"),
             NSPredicate(format: "stateRaw == %@", Attachment.State.downloaded.rawValue),
             NSPredicate(format: "localURL BEGINSWITH %@", AttachmentPaths.redownloadableOriginalPathPrefix),
+            // A synthesized inline part (`local_inline_`, stored under a message-scoped `remote_`
+            // name) comes back only by fetching its whole message, and that recovery marks a
+            // fetch that failed `.failed`, which would turn the photo the chat drew into a failed
+            // card: never removed. Every other `local_` ID is the user's own file, which the path
+            // terms refuse already.
+            NSPredicate(format: "NOT (id BEGINSWITH %@)", "local_"),
             NSPredicate(format: "previewURL != nil"),
             NSPredicate(
                 format: "(mimeType BEGINSWITH %@ AND (width > %d OR height > %d)) OR mimeType == %@",

@@ -61,11 +61,11 @@ struct ContentEvictionPass: Sendable {
 
     let htmlContentHandler: HTMLContentHandler
     let attachmentFiles: AttachmentCacheActor
-    /// Gmail's time, read conservatively (`ServerTimeSource.conservativeNow()`), or nil while no
-    /// response from Gmail has been recorded in this process. With the device's clock set ahead
-    /// by more than `ServerClockEstimate.maximumPlausibleSkew` none ever is, and the device's
-    /// time alone would be the clock that is ahead: so no estimate, no eviction.
-    let knownNow: @Sendable () -> Date?
+    /// Gmail's time with the device's (`GmailTime`), or nil while no response from Gmail has
+    /// been recorded in this process. With the device's clock set ahead by more than
+    /// `ServerClockEstimate.maximumPlausibleSkew` none ever is, and the device's time alone
+    /// would be the clock that is ahead: so no estimate, no eviction.
+    let knownNow: @Sendable () -> GmailTime?
     let graceAnchor: ContentEvictionGraceAnchor
     let cursor: ContentEvictionCursor
     let onScreen: @Sendable () async -> ContentEvictionExclusions.OnScreen
@@ -78,7 +78,7 @@ struct ContentEvictionPass: Sendable {
     init(
         htmlContentHandler: HTMLContentHandler = .shared,
         attachmentFiles: AttachmentCacheActor = .shared,
-        knownNow: @escaping @Sendable () -> Date? = ContentEvictionPass.gmailTimeIfKnown,
+        knownNow: @escaping @Sendable () -> GmailTime? = ContentEvictionPass.gmailTimeIfKnown,
         defaults: UserDefaults = .standard,
         onScreen: @escaping @Sendable () async -> ContentEvictionExclusions.OnScreen = ContentEvictionPass.readOnScreen,
         passDurationBudget: Duration = ContentEvictionPolicy.passDurationBudget,
@@ -108,10 +108,27 @@ struct ContentEvictionPass: Sendable {
         await ContentEvictionExclusions.OnScreen.current()
     }
 
-    static let gmailTimeIfKnown: @Sendable () -> Date? = {
+    /// The two readings of one moment the pass needs. `conservative` is the earlier of the
+    /// device's time and Gmail's estimated time (`ServerTimeSource.conservativeNow()`): the
+    /// grace and the cutoff are measured against it, so a clock that is ahead cannot make mail
+    /// older or the grace shorter. `latest` is the later of the two
+    /// (`MessageLastViewedStampClock.stampDate`, the writer's rule) and is only ever written,
+    /// as the grace anchor: an anchor stamped with the earlier clock started the grace early
+    /// whenever the device's clock was behind at the first run (25 days behind, inside the
+    /// estimate's plausibility, and once the clock was put right the grace ended 65 days after
+    /// that run, leaving mail with no stamp to go on its age alone).
+    struct GmailTime: Equatable, Sendable {
+        let conservative: Date
+        let latest: Date
+    }
+
+    static let gmailTimeIfKnown: @Sendable () -> GmailTime? = {
         let estimate = ServerClockEstimate.shared
         guard estimate.estimatedServerNow != nil else { return nil }
-        return estimate.conservativeNow()
+        return GmailTime(
+            conservative: estimate.conservativeNow(),
+            latest: MessageLastViewedStampClock(serverClock: estimate).now()
+        )
     }
 
     // MARK: - Run
@@ -123,11 +140,12 @@ struct ContentEvictionPass: Sendable {
 
     func runReporting(in context: NSManagedObjectContext) async -> (result: StoreHygieneStep.Result, report: Report) {
         var report = Report()
-        guard let now = knownNow() else {
+        guard let time = knownNow() else {
             Log.info("Content eviction waits: Gmail's time is not known in this process", category: .coreData)
             return (.stopped, report)
         }
-        let anchor = graceAnchor.anchor(recordingIfAbsent: now)
+        let now = time.conservative
+        let anchor = graceAnchor.anchor(recordingIfAbsent: time.latest)
         guard ContentEvictionGraceAnchor.graceHasEnded(anchor: anchor, now: now) else {
             Log.debug("Content eviction is in its grace period; nothing removed", category: .coreData)
             return (.done, report)
@@ -235,12 +253,7 @@ struct ContentEvictionPass: Sendable {
                 do {
                     let ids = admitted.map(\.objectID)
                     stillEligible = try await context.perform {
-                        try CoreDataStack.requireAttachedStore(in: context)
-                        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Attachment")
-                        request.resultType = .managedObjectIDResultType
-                        request.includesPendingChanges = false
-                        request.predicate = ContentEvictionPolicy.attachmentRecheckPredicate(cutoff: cutoff, objectIDs: ids)
-                        return Set(try context.fetch(request))
+                        try Self.fetchStillEligibleOriginals(ids, cutoff: cutoff, in: context)
                     }
                 } catch {
                     Log.error("Content eviction stopped: the attachment re-check could not be read", category: .coreData, error: error)
@@ -256,9 +269,13 @@ struct ContentEvictionPass: Sendable {
                         )
                     }
                 if !originals.isEmpty {
+                    // A cancellation (a sign-out's drain, a background task's expiry) that came
+                    // during the chunk's reads removes nothing of it.
+                    guard !Task.isCancelled else { return .stopped }
                     guard let removed = await attachmentFiles.evictOriginals(
                         originals,
                         decidedAt: decidedAt,
+                        writtenBefore: cutoff,
                         expectedAccountGeneration: generation
                     ) else {
                         return .stopped
@@ -402,12 +419,7 @@ struct ContentEvictionPass: Sendable {
                 do {
                     let ids = admitted.map(\.objectID)
                     stillEligible = try await context.perform {
-                        try CoreDataStack.requireAttachedStore(in: context)
-                        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
-                        request.resultType = .managedObjectIDResultType
-                        request.includesPendingChanges = false
-                        request.predicate = ContentEvictionPolicy.bodyRecheckPredicate(cutoff: cutoff, objectIDs: ids)
-                        return Set(try context.fetch(request))
+                        try Self.fetchStillEligibleBodies(ids, cutoff: cutoff, in: context)
                     }
                 } catch {
                     Log.error("Content eviction stopped: the body re-check could not be read", category: .coreData, error: error)
@@ -415,9 +427,11 @@ struct ContentEvictionPass: Sendable {
                 }
                 let eligible = admitted.filter { stillEligible.contains($0.objectID) }
                 if !eligible.isEmpty {
+                    guard !Task.isCancelled else { return .stopped }
                     guard let removedIDs = htmlContentHandler.evictBodies(
                         eligible.map { DeletedMessageBody(messageId: $0.messageId, bodyStorageURI: $0.bodyStorageURI) },
                         decidedAt: decidedAt,
+                        writtenBefore: cutoff,
                         expectedGeneration: generation
                     ) else {
                         return .stopped
@@ -440,6 +454,38 @@ struct ContentEvictionPass: Sendable {
             cursor.set(last.internalDate, for: .bodies)
             if ContinuousClock.now - started >= passDurationBudget { return .budgetSpent }
         }
+    }
+
+    /// The body re-check made just before a chunk's unlinks: which of `objectIDs` are still
+    /// past the age and still hold their body (`ContentEvictionPolicy.bodyRecheckPredicate`).
+    /// Call inside `context`'s `perform`. Internal for `ScaleQueryPlanTests`, which records its
+    /// plan.
+    static func fetchStillEligibleBodies(
+        _ objectIDs: [NSManagedObjectID],
+        cutoff: Date,
+        in context: NSManagedObjectContext
+    ) throws -> Set<NSManagedObjectID> {
+        try CoreDataStack.requireAttachedStore(in: context)
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+        request.resultType = .managedObjectIDResultType
+        request.includesPendingChanges = false
+        request.predicate = ContentEvictionPolicy.bodyRecheckPredicate(cutoff: cutoff, objectIDs: objectIDs)
+        return Set(try context.fetch(request))
+    }
+
+    /// The attachment pass's re-check, as `fetchStillEligibleBodies` is the body pass's
+    /// (`ContentEvictionPolicy.attachmentRecheckPredicate`). Call inside `context`'s `perform`.
+    static func fetchStillEligibleOriginals(
+        _ objectIDs: [NSManagedObjectID],
+        cutoff: Date,
+        in context: NSManagedObjectContext
+    ) throws -> Set<NSManagedObjectID> {
+        try CoreDataStack.requireAttachedStore(in: context)
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Attachment")
+        request.resultType = .managedObjectIDResultType
+        request.includesPendingChanges = false
+        request.predicate = ContentEvictionPolicy.attachmentRecheckPredicate(cutoff: cutoff, objectIDs: objectIDs)
+        return Set(try context.fetch(request))
     }
 
     /// The body pass's candidate fetch. Call inside `context`'s `perform`. Internal for
@@ -468,20 +514,56 @@ struct ContentEvictionPass: Sendable {
         )
         request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: true)]
         request.fetchLimit = limit
-        return try context.fetch(request).compactMap { row in
-            guard let objectID = row["objectID"] as? NSManagedObjectID,
-                  let internalDate = row["internalDate"] as? Date,
-                  let messageId = row["id"] as? String else {
-                return nil
+        let rows: [(objectID: NSManagedObjectID, internalDate: Date, messageId: String, bodyStorageURI: String?, hasPreview: Bool)] =
+            try context.fetch(request).compactMap { row in
+                guard let objectID = row["objectID"] as? NSManagedObjectID,
+                      let internalDate = row["internalDate"] as? Date,
+                      let messageId = row["id"] as? String else {
+                    return nil
+                }
+                return (
+                    objectID,
+                    internalDate,
+                    messageId,
+                    row["bodyStorageURI"] as? String,
+                    ContentEvictionPolicy.hasMeaningfulPreview(row["chatPreviewText"] as? String)
+                )
             }
-            return BodyCandidate(
-                objectID: objectID,
-                internalDate: internalDate,
-                messageId: messageId,
-                bodyStorageURI: row["bodyStorageURI"] as? String,
-                admitted: ContentEvictionPolicy.hasMeaningfulPreview(row["chatPreviewText"] as? String)
+        let readTheirBodies = try messagesWhoseBubbleReadsTheBody(
+            rows.filter(\.hasPreview).map(\.objectID),
+            in: context
+        )
+        return rows.map { row in
+            BodyCandidate(
+                objectID: row.objectID,
+                internalDate: row.internalDate,
+                messageId: row.messageId,
+                bodyStorageURI: row.bodyStorageURI,
+                admitted: row.hasPreview && !readTheirBodies.contains(row.objectID)
             )
         }
+    }
+
+    /// The messages among `objectIDs` whose bubble reads the body beyond its stored preview
+    /// (`ContentEvictionPolicy.bubbleReadsTheBody`), read as objects with their attachments in
+    /// one fetch and turned back into faults. Call inside `context`'s `perform`.
+    private static func messagesWhoseBubbleReadsTheBody(
+        _ objectIDs: [NSManagedObjectID],
+        in context: NSManagedObjectContext
+    ) throws -> Set<NSManagedObjectID> {
+        guard !objectIDs.isEmpty else { return [] }
+        let request = NSFetchRequest<Message>(entityName: "Message")
+        request.predicate = NSPredicate(format: "SELF IN %@", objectIDs)
+        request.relationshipKeyPathsForPrefetching = ["attachments"]
+        request.includesPendingChanges = false
+        var readTheirBodies = Set<NSManagedObjectID>()
+        for message in try context.fetch(request) {
+            if ContentEvictionPolicy.bubbleReadsTheBody(of: message) {
+                readTheirBodies.insert(message.objectID)
+            }
+            context.refresh(message, mergeChanges: false)
+        }
+        return readTheirBodies
     }
 
     // MARK: - Shared

@@ -1015,6 +1015,194 @@ final class AttachmentDownloaderTests: XCTestCase {
         XCTAssertFalse(stored.1)
     }
 
+    /// A download of an original the eviction pass removed, its preview still on disk, that
+    /// fails (offline, a 5xx): the row stays `downloaded` while it runs and after, still evicted,
+    /// and its preview stays, so the chat goes on drawing the photo. While it runs, its message
+    /// is one the pass leaves alone.
+    ///
+    /// Revert-check, one at a time: the `isEvictedOriginalBesideItsPreview` check in
+    /// `AttachmentDownloader.performDownloadAttachmentIfNeeded` (the row is `queued` while it
+    /// runs), the restore branch of `rollBack(exactOriginalPath:)` in `performAttachmentDownload`
+    /// (the preview is removed), the `guard !restoresEvictedOriginal` after it (the row is
+    /// marked `.failed`), and `downloadingMessageIDs` answering an empty set.
+    @MainActor
+    func testDownloadAttachmentIfNeeded_evictedOriginalBesideItsPreview_failing_keepsTheRowAndThePreview() async throws {
+        let fixture = try makeEvictedOriginalBesideItsPreview()
+        defer { fixture.removeFiles() }
+        let request = SuspendedAttachmentRequest(outcome: .failure)
+        let apiClient = MockGmailAPIClient()
+        apiClient.getAttachmentOperation = { _, _ in
+            try await request.perform()
+        }
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        )
+
+        let download = Task { @MainActor in
+            await downloader.downloadAttachmentIfNeeded(for: fixture.attachment)
+        }
+        await request.waitUntilStarted()
+        let whileRunning = try await fetchAttachmentState(objectID: fixture.attachment.objectID)
+        XCTAssertEqual(whileRunning.state, .downloaded)
+        XCTAssertEqual(downloader.downloadingMessageIDs(), [fixture.messageID])
+        await request.release()
+        await download.value
+
+        let after = try await fetchAttachmentState(objectID: fixture.attachment.objectID)
+        XCTAssertEqual(apiClient.getAttachmentCallCountSnapshot(), 1)
+        XCTAssertEqual(after.state, .downloaded)
+        XCTAssertNil(after.lastDownloadFailedAt)
+        XCTAssertEqual(after.previewURL, fixture.previewPath)
+        let stillEvicted = try await fetchOriginalEvicted(fixture.attachment.objectID)
+        XCTAssertTrue(stillEvicted)
+        XCTAssertEqual(AttachmentPaths.loadData(from: fixture.previewPath), fixture.previewData)
+        XCTAssertEqual(downloader.downloadingMessageIDs(), [])
+    }
+
+    /// The same download succeeding puts the original back and clears the marker, and leaves
+    /// the preview the row was drawn from as it was: it is not made again from the original.
+    ///
+    /// Revert-check, one at a time: the `guard !restoresEvictedOriginal` in the processing task
+    /// of `AttachmentDownloader.performAttachmentDownload` (a new preview is written over it),
+    /// and the restore branch's `originalEvicted = false` (the marker stays).
+    @MainActor
+    func testDownloadAttachmentIfNeeded_evictedOriginalBesideItsPreview_succeeding_restoresTheOriginalAlone() async throws {
+        let fixture = try makeEvictedOriginalBesideItsPreview()
+        defer { fixture.removeFiles() }
+        let original = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])
+        let apiClient = MockGmailAPIClient()
+        apiClient.attachmentResponses["\(fixture.messageID):\(fixture.attachmentID)"] = original
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        )
+
+        await downloader.downloadAttachmentIfNeeded(for: fixture.attachment)
+
+        let after = try await fetchAttachmentState(objectID: fixture.attachment.objectID)
+        XCTAssertEqual(after.state, .downloaded)
+        XCTAssertEqual(after.localURL, fixture.originalPath)
+        XCTAssertEqual(after.previewURL, fixture.previewPath)
+        let stillEvicted = try await fetchOriginalEvicted(fixture.attachment.objectID)
+        XCTAssertFalse(stillEvicted)
+        XCTAssertEqual(AttachmentPaths.loadData(from: fixture.originalPath), original)
+        XCTAssertEqual(AttachmentPaths.loadData(from: fixture.previewPath), fixture.previewData)
+    }
+
+    /// The full-message recovery of a synthesized inline part stores its original again, and a
+    /// row it stores that way carries no eviction marker after it, so the health count does not
+    /// count it as evicted. The eviction pass takes no such row (its predicate leaves `local_`
+    /// IDs out); this is the defense behind that.
+    ///
+    /// Revert-check: the `originalEvicted = false` write in `SynthesizedInlineAttachmentRecovery`'s
+    /// persistence (the marker stays).
+    @MainActor
+    func testSynthesizedInlineRecovery_ofARowMarkedEvicted_clearsTheMarker() async throws {
+        AttachmentPaths.setupDirectories()
+        let messageID = "message-evicted-inline-\(UUID().uuidString)"
+        let recovered = makeSynthesizedInlineMessage(
+            messageID: messageID,
+            data: Data("recovered inline bytes".utf8),
+            partID: "1.2",
+            filename: "inline.txt",
+            mimeType: "text/plain",
+            contentID: "evicted-inline@example.com"
+        )
+        let message = MessageBuilder()
+            .withId(messageID)
+            .withAttachments()
+            .build(in: viewContext)
+        let attachment = AttachmentBuilder()
+            .withId(recovered.attachmentID)
+            .withFilename("inline.txt")
+            .withMimeType("text/plain")
+            .withContentId("evicted-inline@example.com")
+            .downloaded()
+            .withLocalURL(AttachmentPaths.originalPath(messageId: messageID, attachmentId: recovered.attachmentID, ext: "txt"))
+            .forMessage(message)
+            .build(in: viewContext)
+        attachment.originalEvicted = true
+        try saveViewContext()
+        let apiClient = MockGmailAPIClient()
+        apiClient.getMessageResponses[messageID] = recovered.message
+        let downloader = AttachmentDownloader(
+            apiClient: apiClient,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        )
+
+        await downloader.downloadAttachmentIfNeeded(for: attachment)
+
+        let after = try await fetchAttachmentState(objectID: attachment.objectID)
+        defer { AttachmentPaths.deleteFile(at: after.localURL) }
+        XCTAssertEqual(apiClient.getMessageCallCountSnapshot(), 1)
+        XCTAssertEqual(after.state, .downloaded)
+        XCTAssertNotNil(AttachmentPaths.loadData(from: after.localURL))
+        let stillEvicted = try await fetchOriginalEvicted(attachment.objectID)
+        XCTAssertFalse(stillEvicted)
+    }
+
+    private struct EvictedOriginalFixture {
+        let attachment: Attachment
+        let messageID: String
+        let attachmentID: String
+        let originalPath: String
+        let previewPath: String
+        let previewData: Data
+
+        func removeFiles() {
+            AttachmentPaths.deleteFile(at: originalPath)
+            AttachmentPaths.deleteFile(at: previewPath)
+        }
+    }
+
+    /// A received photo of 2,000 px whose original the eviction pass removed, its preview on
+    /// disk, saved.
+    @MainActor
+    private func makeEvictedOriginalBesideItsPreview() throws -> EvictedOriginalFixture {
+        AttachmentPaths.setupDirectories()
+        let messageID = "message-evicted-beside-preview-\(UUID().uuidString)"
+        let attachmentID = "attachment-evicted-beside-preview-\(UUID().uuidString)"
+        let message = MessageBuilder()
+            .withId(messageID)
+            .withAttachments()
+            .build(in: viewContext)
+        let originalPath = AttachmentPaths.originalPath(messageId: messageID, attachmentId: attachmentID, ext: "jpg")
+        let previewPath = AttachmentPaths.previewPath(messageId: messageID, attachmentId: attachmentID)
+        let previewData = Data("the preview the chat draws".utf8)
+        XCTAssertTrue(AttachmentPaths.saveData(previewData, to: previewPath))
+        let attachment = AttachmentBuilder()
+            .withId(attachmentID)
+            .withFilename("photo.jpg")
+            .withMimeType("image/jpeg")
+            .asImage(width: 2_000, height: 20)
+            .downloaded()
+            .withLocalURL(originalPath)
+            .withPreviewURL(previewPath)
+            .forMessage(message)
+            .build(in: viewContext)
+        attachment.originalEvicted = true
+        try saveViewContext()
+        XCTAssertTrue(attachment.isEvictedOriginalBesideItsPreview)
+        return EvictedOriginalFixture(
+            attachment: attachment,
+            messageID: messageID,
+            attachmentID: attachmentID,
+            originalPath: originalPath,
+            previewPath: previewPath,
+            previewData: previewData
+        )
+    }
+
+    private func fetchOriginalEvicted(_ objectID: NSManagedObjectID) async throws -> Bool {
+        try await testStack.performBackgroundTask { context in
+            guard let attachment = try context.existingObject(with: objectID) as? Attachment else {
+                throw NSError(domain: "AttachmentDownloaderTests", code: 1)
+            }
+            return attachment.originalEvicted
+        }
+    }
+
     @MainActor
     func testConcurrentReusedAttachmentIDKeepsMessageFilesAndRollbackIsolated() async throws {
         let sharedAttachmentID = "shared-remote-attachment-\(UUID().uuidString)"

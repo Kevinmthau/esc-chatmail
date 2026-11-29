@@ -68,6 +68,55 @@ final class AttachmentEvictedOriginalTests: XCTestCase {
         }
     }
 
+    /// The grid's attachments past its sixth cell, which have no view to ask, are downloaded as
+    /// the grid appears only where drawing them needs a download: an evicted original beside its
+    /// preview is drawn from the preview and is not, a queued attachment is.
+    ///
+    /// Revert-check: the `needsRedownloadToDraw` term in
+    /// `AttachmentGrid.overflowAttachmentsToDownload` (asked as `needsRedownload`, or left to
+    /// `downloadAttachmentIfNeeded`, the evicted original is downloaded in full).
+    @MainActor
+    func testOverflowAttachmentsToDownload_evictedOriginalBesideItsPreview_isNotDownloaded() throws {
+        let viewContext = stack.makeMainQueueViewContext()
+        let message = MessageBuilder().withId("evicted-grid-\(UUID().uuidString)").build(in: viewContext)
+        var attachments: [Attachment] = []
+        for index in 0..<6 {
+            attachments.append(
+                AttachmentBuilder()
+                    .withId("att-shown-\(index)-\(UUID().uuidString)")
+                    .asImage(width: 3_000, height: 2_000)
+                    .queued()
+                    .forMessage(message)
+                    .build(in: viewContext)
+            )
+        }
+        let evictedID = "att-evicted-\(UUID().uuidString)"
+        let evictedOriginalPath = AttachmentPaths.originalPath(messageId: message.id, attachmentId: evictedID, ext: "jpg")
+        let evictedPreviewPath = AttachmentPaths.previewPath(messageId: message.id, attachmentId: evictedID)
+        paths += [evictedOriginalPath, evictedPreviewPath]
+        try Data(repeating: 2, count: 1_000).write(to: XCTUnwrap(AttachmentPaths.fullURL(for: evictedPreviewPath)))
+        let evicted = AttachmentBuilder()
+            .withId(evictedID)
+            .asImage(width: 3_000, height: 2_000)
+            .downloaded()
+            .withLocalURL(evictedOriginalPath)
+            .withPreviewURL(evictedPreviewPath)
+            .forMessage(message)
+            .build(in: viewContext)
+        evicted.originalEvicted = true
+        let queued = AttachmentBuilder()
+            .withId("att-queued-\(UUID().uuidString)")
+            .asImage(width: 3_000, height: 2_000)
+            .queued()
+            .forMessage(message)
+            .build(in: viewContext)
+        attachments += [evicted, queued]
+
+        let overflow = AttachmentGrid.overflowAttachmentsToDownload(attachments)
+
+        XCTAssertEqual(overflow.map(\.objectID), [queued.objectID])
+    }
+
     /// Call inside `context.performAndWait`.
     private func makeAttachment(original: Bool, preview: Bool, evicted: Bool) throws -> Attachment {
         let message = MessageBuilder().withId("evicted-\(UUID().uuidString)").build(in: context)
