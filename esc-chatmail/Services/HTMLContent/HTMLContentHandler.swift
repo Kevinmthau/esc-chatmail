@@ -528,6 +528,31 @@ final class HTMLContentHandler: @unchecked Sendable {
         htmlFileExists(for: messageId, expectedGeneration: nil)
     }
 
+    /// The message file's signature (its modification date and size, as `htmlSourceSignature`
+    /// reports it), or nil when the file is missing, its date or size could not be read, or the
+    /// boundary is closed. A stat at most, never a read: an open compares it with the one its warm
+    /// saw, to skip reading and hashing a body that has not changed
+    /// (`FullEmailWebViewManager.preparedOpenArtifact`), so a signature that is not the file's
+    /// (a failed stat answered `0.0|0`, equal for every file) must never be one.
+    func messageFileSignature(
+        for messageId: String,
+        expectedGeneration: HTMLContentAccountGeneration?
+    ) -> String? {
+        let fileURL = messagesDirectory.appendingPathComponent("\(messageId).html")
+        let signature: String? = accountBoundary.perform(
+            directoryKey: directoryKey,
+            expectedGeneration: expectedGeneration
+        ) {
+            cachedFileSignature(for: fileURL, cacheMissing: true)
+        }
+        guard let signature,
+              signature != "missing",
+              signature != Self.unreadableFileSignature else {
+            return nil
+        }
+        return signature
+    }
+
     func htmlFileExists(
         for messageId: String,
         expectedGeneration: HTMLContentAccountGeneration?
@@ -860,7 +885,8 @@ final class HTMLContentHandler: @unchecked Sendable {
     }
 
     private func refreshSignatureCache(for fileURL: URL) {
-        guard let signature = uncachedFileSignature(for: fileURL) else {
+        guard let signature = uncachedFileSignature(for: fileURL),
+              signature != Self.unreadableFileSignature else {
             invalidateSignatureCache(for: fileURL)
             return
         }
@@ -881,19 +907,31 @@ final class HTMLContentHandler: @unchecked Sendable {
             return "missing"
         }
 
+        // Not kept: the next ask stats the file again.
+        guard signature != Self.unreadableFileSignature else {
+            return signature
+        }
         Self.fileSignatureCache.setObject(signature as NSString, forKey: cacheKey)
         return signature
     }
+
+    /// The signature of a file that exists but whose modification date or size could not be read.
+    /// The file still counts as present (a failed read is never an absent file), and it is never
+    /// cached, nor a `messageFileSignature`. It used to be `0.0|0`, which is equal for every such
+    /// file and every such moment.
+    static let unreadableFileSignature = "unreadable"
 
     private func uncachedFileSignature(for fileURL: URL) -> String? {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
         }
 
-        let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        let timestamp = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
-        let fileSize = values?.fileSize ?? 0
-        return "\(timestamp)|\(fileSize)"
+        guard let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let modificationDate = values.contentModificationDate,
+              let fileSize = values.fileSize else {
+            return Self.unreadableFileSignature
+        }
+        return "\(modificationDate.timeIntervalSince1970)|\(fileSize)"
     }
 
     private func invalidateCaches(for fileURL: URL) {

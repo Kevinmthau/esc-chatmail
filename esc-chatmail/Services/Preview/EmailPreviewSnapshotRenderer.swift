@@ -11,6 +11,9 @@ struct EmailPreviewSnapshotRequest {
     let isDarkMode: Bool
     let senderEmail: String?
     let message: Message?
+    /// The pipeline's values of `html` (`HTMLPreviewDerivedValues`); nil works them out here, on
+    /// the main actor, as before.
+    var derivedValues: HTMLPreviewDerivedValues? = nil
 }
 
 struct EmailPreviewSnapshotResult {
@@ -463,6 +466,10 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private var didComplete = false
     private let scale: CGFloat
 
+    var scaleForTesting: CGFloat {
+        scale
+    }
+
     init(
         request: EmailPreviewSnapshotRequest,
         networkRules: EmailWebContentNetworkRules? = nil
@@ -472,10 +479,14 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         }
 
         self.request = request
+        // The width estimate is three regex passes over the whole HTML; the pipeline made it off
+        // the main actor where it built the payload.
+        let estimatedLayoutWidth = request.derivedValues.map(\.estimatedLayoutWidth)
+            ?? HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: request.html)
         self.scale = HTMLPreviewScaleCalculator.previewScale(
             defaultScale: 0.5,
             containerWidth: request.containerWidth,
-            html: request.html
+            estimatedLayoutWidth: estimatedLayoutWidth
         )
 
         let configuration = WKWebViewConfiguration()
@@ -722,12 +733,10 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        // Its own load only, and not a meta refresh to a private host (`EmailDocumentNavigationGuard`).
-        let isOwnLoad = navigationAction.navigationType == .other || navigationAction.navigationType == .reload
-        if isOwnLoad, !EmailDocumentNavigationGuard.refusesAutomaticNavigation(to: navigationAction.request.url) {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
+        let allows = EmailPreviewNavigationPolicy.allows(
+            navigationType: navigationAction.navigationType,
+            url: navigationAction.request.url
+        )
+        decisionHandler(allows ? .allow : .cancel)
     }
 }

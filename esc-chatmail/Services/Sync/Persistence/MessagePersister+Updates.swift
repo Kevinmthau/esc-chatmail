@@ -20,6 +20,9 @@ private struct MessageUpdateResult {
     let changedHTMLSourceSignature: String?
     let participantDisplayNameUpdateEmails: [String]
     let participantDisplayNameUpdateConversationIDs: Set<NSManagedObjectID>
+    /// The conversations a consumed send echo touched, which the run must roll
+    /// up (`consumeRemoteCommittedSendMutation`).
+    var echoConversationIDs: Set<NSManagedObjectID> = []
 }
 
 /// Outcome of an existing-message update attempt.
@@ -610,6 +613,7 @@ extension MessagePersister {
 
             // Keep mutation-route cleanup in the same eventual context save as
             // the message update, relationship move, and source rollup repair.
+            var echoConversationIDs = Set<NSManagedObjectID>()
             if canApplyAnchoredListRoute {
                 self.handoffOptimisticAttachmentStorage(
                     remoteCommittedSendMutation,
@@ -617,8 +621,9 @@ extension MessagePersister {
                     to: existingMessage,
                     in: context
                 )
-                self.consumeRemoteCommittedSendMutation(
+                echoConversationIDs = self.consumeRemoteCommittedSendMutation(
                     remoteCommittedSendMutation,
+                    persistedMessageConversationID: existingMessage.conversation?.objectID,
                     in: context
                 )
             }
@@ -632,13 +637,20 @@ extension MessagePersister {
                 htmlSourceDidChange: htmlSourceSignatureChanged,
                 changedHTMLSourceSignature: htmlSourceSignatureChanged ? incomingHTMLSourceSignature : nil,
                 participantDisplayNameUpdateEmails: displayNameUpdateEmails,
-                participantDisplayNameUpdateConversationIDs: displayNameUpdateConversationIDs
+                participantDisplayNameUpdateConversationIDs: displayNameUpdateConversationIDs,
+                echoConversationIDs: echoConversationIDs
             )
         }
 
         if let modifiedConversationID = result.modifiedConversationID {
             await ModificationTracker.shared.trackModifiedConversation(
                 modifiedConversationID,
+                in: modificationTransaction
+            )
+        }
+        if !result.echoConversationIDs.isEmpty {
+            await ModificationTracker.shared.trackModifiedConversations(
+                result.echoConversationIDs,
                 in: modificationTransaction
             )
         }
@@ -942,10 +954,10 @@ extension MessagePersister {
     ) {
         guard let remoteAttachmentID = remoteAttachment.id else { return }
 
-        let filenameExtension = (info.filename as NSString).pathExtension.lowercased()
-        let originalExtension = filenameExtension.isEmpty
-            ? AttachmentPaths.fileExtension(for: info.mimeType)
-            : filenameExtension
+        let originalExtension = AttachmentPaths.storedFileExtension(
+            filename: info.filename,
+            mimeType: info.mimeType
+        )
         let remoteOriginalPath = AttachmentPaths.originalPath(
             messageId: remoteMessageID,
             attachmentId: remoteAttachmentID,
@@ -1075,10 +1087,10 @@ extension MessagePersister {
     ) {
         AttachmentPaths.setupDirectories()
 
-        let filenameExtension = (attachmentInfo.filename as NSString).pathExtension.lowercased()
-        let originalExtension = filenameExtension.isEmpty
-            ? AttachmentPaths.fileExtension(for: attachmentInfo.mimeType)
-            : filenameExtension
+        let originalExtension = AttachmentPaths.storedFileExtension(
+            filename: attachmentInfo.filename,
+            mimeType: attachmentInfo.mimeType
+        )
         let remoteOriginalPath = AttachmentPaths.originalPath(
             messageId: remoteMessageID,
             attachmentId: attachmentInfo.id,
