@@ -35,7 +35,10 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// Moves at every `clearCache()`. An answer read before a clear is never stored
     /// after it: a request in flight when a change in Contacts cleared the cache would
     /// otherwise keep the old photo, or the old miss, for the TTL (24 hours), and a
-    /// re-ask would join it.
+    /// re-ask would join it. It fences the memory tier only: the avatar file and
+    /// `Person.avatarURL` a request writes before its guard (`savePhotoToCache`, the
+    /// prefetch's `saveAvatar`) are not fenced; contacts-person#4's branch removes those
+    /// writes.
     private var cacheGeneration: UInt64 = 0
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0

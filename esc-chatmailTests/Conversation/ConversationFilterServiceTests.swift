@@ -115,6 +115,56 @@ final class ConversationFilterServiceTests: XCTestCase {
         XCTAssertEqual(loadCalls, 2)
     }
 
+    /// A switch to Contacts before the set has been read reaches the list once, after the
+    /// set is read: switched at once, Contacts showed an empty list for one walk (and
+    /// Other every row, then shrank), now that no appearance reads the set ahead of the
+    /// switch (architecture review 2026-11, contacts-person#5).
+    // Revert-check: the `return` after the load in `currentFilter`'s didSet (the list
+    // switches at once, with no set: two announcements, the first with an empty set).
+    func testSwitchToContactsBeforeTheSetIsRead_reachesTheListOnceItIsRead() async throws {
+        let loadCanFinish = AsyncGate()
+        let service = ConversationFilterService(
+            contactEmailLoader: { _ in
+                await loadCanFinish.wait()
+                return ["contact@example.com"]
+            },
+            notificationCenter: NotificationCenter()
+        )
+        var setsAtAnnouncement: [Set<String>] = []
+        service.onFilterStateChange = { setsAtAnnouncement.append(service.contactEmailsCache) }
+
+        service.currentFilter = .contacts
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(setsAtAnnouncement, [], "Held while the set is read")
+
+        await loadCanFinish.open()
+        let deadline = Date().addingTimeInterval(2)
+        while setsAtAnnouncement.isEmpty, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(setsAtAnnouncement, [["contact@example.com"]])
+    }
+
+    /// The held switch reaches the list even when the set read is the one it had (no
+    /// contacts), which announces nothing of its own.
+    // Revert-check: `releaseFilterChangeAwaitingContactSet()` where the read set is
+    // unchanged in `finishContactsLoad` (the switch never reaches the list).
+    func testSwitchToContacts_anEmptySetStillReachesTheList() async throws {
+        let service = ConversationFilterService(
+            contactEmailLoader: { _ in [] },
+            notificationCenter: NotificationCenter()
+        )
+        var announcements = 0
+        service.onFilterStateChange = { announcements += 1 }
+
+        service.currentFilter = .contacts
+        let deadline = Date().addingTimeInterval(2)
+        while announcements == 0, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(announcements, 1)
+    }
+
     // Revert-check: the loadContactsCache(requestAccessIfNeeded: true) trigger
     // in ConversationFilterService.currentFilter's didSet — removing the
     // trigger (or downgrading its requestAccessIfNeeded flag to false) fails
