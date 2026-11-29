@@ -9,6 +9,8 @@ struct ConversationListView: View {
     /// Observed only for `isBlockedByInsufficientStorage`; sync progress publishes through its
     /// own `SyncUIState`, so this does not re-render the list while a run is in flight.
     @ObservedObject private var syncEngine: SyncEngine
+    /// The day the rows' timestamps are drawn for, set on the list alone (`calendarDay`).
+    @StateObject private var dayClock = CalendarDayClock()
     private let deps: Dependencies
     private let viewContext: NSManagedObjectContext
     /// Built once at init instead of inside `navigationDestination`: the bundle
@@ -152,6 +154,9 @@ struct ConversationListView: View {
                 }
             }
         }
+        // The rows' timestamps redraw when the day changes (`CalendarDayClock`); nothing else
+        // reads it.
+        .environment(\.calendarDay, dayClock.day)
         .listStyle(.plain)
         .animation(nil, value: viewModel.filteredConversationItems.count)
         .scrollDismissesKeyboard(.immediately)
