@@ -103,9 +103,22 @@ final class ImageCacheCostTests: XCTestCase {
 
     // MARK: - Wiring
 
+    /// An image cache over `memoryCache` and a disk cache of the test's own, removed after the
+    /// test. Defaulted, the disk cache is `DiskImageCache.shared`: the test host's real
+    /// `Caches/ImageCache`, which `set` writes into, with its hourly sweep started.
+    private func makeImageCache(memoryCache: NSCache<NSString, UIImage>) -> EnhancedImageCache {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ImageCacheCostTests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return EnhancedImageCache(
+            memoryCache: memoryCache,
+            diskCache: DiskImageCache(cacheDirectory: directory, startsPeriodicCleanup: false)
+        )
+    }
+
     func testEnhancedImageCache_setPassesPixelCost() async {
         let spy = CostRecordingImageCache()
-        let cache = EnhancedImageCache(memoryCache: spy)
+        let cache = makeImageCache(memoryCache: spy)
         let image = makeImage(width: 8, height: 8, scale: 1)
 
         await cache.set(image, for: "cost-test-\(UUID().uuidString)")
@@ -116,7 +129,7 @@ final class ImageCacheCostTests: XCTestCase {
 
     func testEnhancedImageCache_base64DecodePassesPixelCost() async {
         let spy = CostRecordingImageCache()
-        let cache = EnhancedImageCache(memoryCache: spy)
+        let cache = makeImageCache(memoryCache: spy)
         guard let pngData = makeImage(width: 4, height: 4).pngData() else {
             return XCTFail("could not encode fixture image")
         }
