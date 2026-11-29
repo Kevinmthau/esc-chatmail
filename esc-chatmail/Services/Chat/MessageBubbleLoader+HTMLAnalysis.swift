@@ -117,6 +117,10 @@ extension MessageBubbleLoader {
         }
 
         guard await isAccountWorkContextCurrent(accountContext) else { return fallback }
+        // A producer cancelled with its last caller gets no parse from the provider, and the
+        // builder would then parse the HTML itself, outside the provider's permits, for a value
+        // the cache discards.
+        guard !Task.isCancelled else { return fallback }
 
         let analysis = MessageBubbleHTMLAnalysisBuilder.build(
             canonicalHTML: canonicalHTML,
