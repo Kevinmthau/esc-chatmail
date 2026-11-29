@@ -21,10 +21,10 @@ final class ParticipantLoader {
     private let currentUserAliasesProvider: ((NSManagedObjectContext?, String) async -> Set<String>)?
     private let rollupCache: ParticipantRollupCache
     private let resolver: ParticipantInfoResolver
-    /// Makes the context a saved conversation's snapshot is read on, from the context
-    /// the caller passed (`snapshotReadContext`). By default a private-queue context on
-    /// the passed context's coordinator (`makePrivateSnapshotContext`).
-    private let makeSnapshotContext: (NSManagedObjectContext) -> NSManagedObjectContext?
+    /// Makes the context a saved conversation's snapshot is read on, from the passed
+    /// context's coordinator (`snapshotReadContext`): by default a private-queue context on
+    /// it (`makePrivateSnapshotContext`). Nil reads on the passed context.
+    private let makeSnapshotContext: (NSPersistentStoreCoordinator) -> NSManagedObjectContext?
     /// The snapshot read under way for each conversation, so a row and a chat header
     /// asking at once read it once (`fetchConversationParticipantSnapshot`).
     private var snapshotsInFlight: [SnapshotKey: InFlightSnapshotRead] = [:]
@@ -59,7 +59,7 @@ final class ParticipantLoader {
         rollupDependencyTracker: any ParticipantRollupDependencyTracking = ParticipantRollupDependencyTracker.shared,
         participantRollupCacheTTL: TimeInterval = 300,
         maxParticipantRollupCacheEntries: Int = 600,
-        makeSnapshotContext: @escaping (NSManagedObjectContext) -> NSManagedObjectContext? = ParticipantLoader.makePrivateSnapshotContext(on:)
+        makeSnapshotContext: @escaping (NSPersistentStoreCoordinator) -> NSManagedObjectContext? = ParticipantLoader.makePrivateSnapshotContext(on:)
     ) {
         self.makeSnapshotContext = makeSnapshotContext
         self.currentUserAliasesProvider = currentUserAliasesProvider
@@ -463,11 +463,10 @@ final class ParticipantLoader {
 
     /// The context the private-queue snapshot read is made on by default: a context of
     /// its own on the passed context's coordinator, with the app's merge policy (a context
-    /// built by hand must set it; this one is never saved). Nil where the passed context
-    /// has no coordinator, which then reads on itself. A child context is not that case: its
-    /// `persistentStoreCoordinator` is the root's, and `snapshotReadContext` keeps it on itself.
-    nonisolated static func makePrivateSnapshotContext(on context: NSManagedObjectContext) -> NSManagedObjectContext? {
-        guard let coordinator = context.persistentStoreCoordinator else { return nil }
+    /// built by hand must set it; this one is never saved). It is handed the coordinator,
+    /// which `snapshotReadContext` reads on the passed context's queue, and reads no property
+    /// of the passed context itself.
+    nonisolated static func makePrivateSnapshotContext(on coordinator: NSPersistentStoreCoordinator) -> NSManagedObjectContext {
         let snapshotContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         snapshotContext.persistentStoreCoordinator = coordinator
         snapshotContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
@@ -491,19 +490,32 @@ final class ParticipantLoader {
     /// see its conversation unsaved; and an edit of an existing Person's name does not mark
     /// the conversation changed, so such an edit is not read until it is saved, as a sync's
     /// is not.
+    ///
+    /// The passed context's `parent` and coordinator are read inside its `perform`, with the
+    /// question about the conversation: read outside it they are on its queue only for a
+    /// main-queue context. Every caller passes the view context today, and nothing pins this:
+    /// a private-queue context's `parent` read from the main thread did not trap under
+    /// `-com.apple.CoreData.ConcurrencyDebug 1` (iOS 27.0 simulator, 2026-11-29). A child
+    /// context's coordinator is the root's, not nil, so it is asked apart.
     private func snapshotReadContext(
         for conversationObjectID: NSManagedObjectID,
         passed context: NSManagedObjectContext
     ) async -> NSManagedObjectContext {
-        guard !conversationObjectID.isTemporaryID,
-              context.parent == nil,
-              let snapshotContext = makeSnapshotContext(context) else {
+        guard !conversationObjectID.isTemporaryID else { return context }
+        let passed = await context.perform {
+            (
+                isChild: context.parent != nil,
+                coordinator: context.persistentStoreCoordinator,
+                hasUnsavedChanges: context.registeredObject(for: conversationObjectID)?.hasChanges == true
+            )
+        }
+        guard !passed.isChild,
+              !passed.hasUnsavedChanges,
+              let coordinator = passed.coordinator,
+              let snapshotContext = makeSnapshotContext(coordinator) else {
             return context
         }
-        let hasUnsavedChanges = await context.perform {
-            context.registeredObject(for: conversationObjectID)?.hasChanges == true
-        }
-        return hasUnsavedChanges ? context : snapshotContext
+        return snapshotContext
     }
 
     /// The snapshot of one conversation, read once for concurrent callers: a row and the

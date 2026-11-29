@@ -2566,16 +2566,15 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertEqual(secondInfo.formattedDisplayName, "Quantum Weekly")
         // The first load, ending last with the old From name, evicts the second's entry on
         // the token's mismatch and has its own store refused, so the cache holds nothing.
-        XCTAssertNotEqual(
+        XCTAssertNil(
             loader.cachedParticipantInfo(
                 conversationObjectID: objectID,
                 participantHash: participantHash,
                 currentUserEmail: "me@example.com",
                 fallbackDisplayName: "Zed Corp",
                 includePhotos: false
-            )?.formattedDisplayName,
-            "Zed Corp",
-            "The cache keeps no name from before the change"
+            ),
+            "The cache keeps no name from before the change, and here nothing"
         )
     }
 
@@ -2639,10 +2638,10 @@ final class ParticipantLoaderTests: XCTestCase {
     /// private-queue context of its own on the passed context's coordinator, with the app's
     /// merge policy. The routing tests here inject factories of their own, so none of them
     /// would see this one answer nil and put every read back on the main thread.
-    // Revert-check: `makePrivateSnapshotContext(on:)` returning nil.
+    // Revert-check: `makePrivateSnapshotContext(on:)` making a main-queue context.
     func testDefaultSnapshotContextFactory_makesAPrivateQueueContextOnTheSameCoordinator() throws {
-        let made = try XCTUnwrap(ParticipantLoader.makePrivateSnapshotContext(on: context))
         let coordinator = try XCTUnwrap(context.persistentStoreCoordinator)
+        let made = ParticipantLoader.makePrivateSnapshotContext(on: coordinator)
         let setup = Self.snapshotContextSetup(of: made)
 
         XCTAssertFalse(made === context)
@@ -2711,8 +2710,8 @@ final class ParticipantLoaderTests: XCTestCase {
     /// A child context passed in is read on itself. Its coordinator is the root's, so a context
     /// of its own would read the store, and miss what the child's parent holds unsaved, which
     /// the child sees.
-    // Revert-check: the `context.parent == nil` term in `snapshotReadContext` (Bob, unsaved
-    // in the parent, is missing).
+    // Revert-check: the `!passed.isChild` term in `snapshotReadContext` (Bob, unsaved in the
+    // parent, is missing).
     func testSnapshot_childContext_isReadOnTheChild() async throws {
         let (conversation, _) = try makeConversationWithAlice(named: "Alice")
         let bob = PersonBuilder().withEmail("bob@example.com").withDisplayName("Bob").build(in: context)
@@ -2817,8 +2816,7 @@ private final class SnapshotContextFactory {
         self.gateOnFirstContext = gateOnFirstContext
     }
 
-    func make(on context: NSManagedObjectContext) -> NSManagedObjectContext? {
-        guard let coordinator = context.persistentStoreCoordinator else { return nil }
+    func make(on coordinator: NSPersistentStoreCoordinator) -> NSManagedObjectContext? {
         let made = ReadRecordingContext(
             readDelay: readDelay,
             gate: contexts.isEmpty ? gateOnFirstContext : nil
