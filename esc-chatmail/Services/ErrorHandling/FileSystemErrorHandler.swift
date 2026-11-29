@@ -52,7 +52,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to create directory \(Log.hashIdentifier(url.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to create directory \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -71,7 +71,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to create directory \(Log.hashIdentifier((path as NSString).lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to create directory \(hashed: (path as NSString).lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -97,7 +97,7 @@ enum FileSystemErrorHandler {
             )
         } catch {
             Log.warning(
-                "Failed to remove item \(Log.hashIdentifier(url.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to remove item \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
         }
@@ -118,7 +118,7 @@ enum FileSystemErrorHandler {
             )
         } catch {
             Log.warning(
-                "Failed to remove item \(Log.hashIdentifier((path as NSString).lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to remove item \(hashed: (path as NSString).lastPathComponent): \(error: error)",
                 category: category
             )
         }
@@ -144,7 +144,7 @@ enum FileSystemErrorHandler {
             return nil
         } catch {
             Log.warning(
-                "Failed to load data from \(Log.hashIdentifier(url.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to load data from \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return nil
@@ -167,7 +167,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to write data to \(Log.hashIdentifier(url.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to write data to \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -220,7 +220,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to move \(Log.hashIdentifier(sourceURL.lastPathComponent)) to \(Log.hashIdentifier(destinationURL.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to move \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -240,7 +240,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to copy \(Log.hashIdentifier(sourceURL.lastPathComponent)) to \(Log.hashIdentifier(destinationURL.lastPathComponent)): \(Log.redact(error: error))",
+                "Failed to copy \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
                 category: category
             )
             return false

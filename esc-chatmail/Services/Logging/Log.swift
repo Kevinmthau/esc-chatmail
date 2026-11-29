@@ -56,27 +56,28 @@ enum Log {
         log(level: .info, message: message(), category: category, error: nil, file: file, function: function, line: line)
     }
 
-    /// Log a warning message (potential issues)
+    /// Log a warning message (potential issues). A `LogMessage`, not a `String`:
+    /// a Release build keeps warnings, so what one may hold is checked at the call.
     static func warning(
-        _ message: @autoclosure () -> String,
+        _ message: @autoclosure () -> LogMessage,
         category: LogCategory = .general,
         file: String = #file,
         function: String = #function,
         line: Int = #line
     ) {
-        log(level: .warning, message: message(), category: category, error: nil, file: file, function: function, line: line)
+        log(level: .warning, message: message().rendered, category: category, error: nil, file: file, function: function, line: line)
     }
 
-    /// Log an error message (failures)
+    /// Log an error message (failures). A `LogMessage`, as `warning`'s is.
     static func error(
-        _ message: @autoclosure () -> String,
+        _ message: @autoclosure () -> LogMessage,
         category: LogCategory = .general,
         error: Error? = nil,
         file: String = #file,
         function: String = #function,
         line: Int = #line
     ) {
-        log(level: .error, message: message(), category: category, error: error, file: file, function: function, line: line)
+        log(level: .error, message: message().rendered, category: category, error: error, file: file, function: function, line: line)
     }
 
     /// Log an opt-in diagnostic message for especially noisy traces.

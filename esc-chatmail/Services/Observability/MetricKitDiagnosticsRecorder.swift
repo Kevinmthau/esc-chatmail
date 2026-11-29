@@ -39,7 +39,7 @@ final class MetricKitDiagnosticsRecorder: NSObject, MXMetricManagerSubscriber, @
         let jsons = payloads.map { $0.jsonRepresentation() }
         let summary = payloads.map(Self.summary).joined(separator: "; ")
         // One line per delivery, at warning so a Release build keeps it: counts only.
-        Log.warning("MetricKit delivered \(payloads.count) diagnostic payload(s): \(summary)", category: .performance)
+        Log.warning("MetricKit delivered \(payloads.count) diagnostic payload(s): \(unredacted: summary)", category: .performance)
         queue.async { [store] in
             for json in jsons {
                 store.record(kind: .diagnostic, payloadJSON: json)

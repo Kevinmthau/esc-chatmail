@@ -484,7 +484,7 @@ struct DataCleanupService: Sendable {
             try await saveCleanupHold(context)
         } catch {
             saved = false
-            Log.error("Cleanup hold save failed in \(caller); rolling back", category: .coreData, error: error)
+            Log.error("Cleanup hold save failed in \(unredacted: caller); rolling back", category: .coreData, error: error)
         }
         await context.perform { [saved] in
             if !saved { context.rollback() }

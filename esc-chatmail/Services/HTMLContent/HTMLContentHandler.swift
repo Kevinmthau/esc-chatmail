@@ -313,7 +313,7 @@ final class HTMLContentHandler: @unchecked Sendable {
             }
             return .saved(savedURL)
         } catch {
-            Log.error("Failed to save HTML for message \(Log.hashIdentifier(messageId))", category: .general, error: error)
+            Log.error("Failed to save HTML for message \(hashed: messageId)", category: .general, error: error)
             return .writeFailed(error)
         }
     }
@@ -360,7 +360,7 @@ final class HTMLContentHandler: @unchecked Sendable {
                 invalidateCaches(for: url)
                 return nil
             }
-            Log.error("Failed to load HTML from \(url)", category: .general, error: error)
+            Log.error("Failed to load HTML from \(url: url)", category: .general, error: error)
             return nil
         }
     }

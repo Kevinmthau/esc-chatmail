@@ -419,7 +419,7 @@ struct ComposeSendOrchestrator {
                         }
                     } catch {
                         Log.error(
-                            "Remote send succeeded but failed to persist commit for optimistic message \(optimisticMessageID)",
+                            "Remote send succeeded but failed to persist commit for optimistic message \(hashed: optimisticMessageID)",
                             category: .message,
                             error: error
                         )
@@ -436,7 +436,7 @@ struct ComposeSendOrchestrator {
                         )
                     } catch {
                         Log.error(
-                            "Remote send succeeded but local reconciliation failed for optimistic message \(optimisticMessageID)",
+                            "Remote send succeeded but local reconciliation failed for optimistic message \(hashed: optimisticMessageID)",
                             category: .message,
                             error: error
                         )
@@ -466,7 +466,7 @@ struct ComposeSendOrchestrator {
                 do {
                     try await syncPerformer.performIncrementalSync()
                 } catch {
-                    Log.warning("Post-send sync failed - sent message will appear on next sync: \(error.localizedDescription)", category: .sync)
+                    Log.warning("Post-send sync failed - sent message will appear on next sync: \(error: error)", category: .sync)
                 }
             } catch let error as GmailSendService.SendError where error.isAmbiguousDelivery {
                 if await transmissionBarrierState.isPersisted {
@@ -601,7 +601,7 @@ struct ComposeSendOrchestrator {
                 // The durable admission marker still prevents a duplicate retry;
                 // cold recovery will conservatively convert it to unknown.
                 Log.error(
-                    "Failed to persist delivery-unknown state for \(optimisticMessageID)",
+                    "Failed to persist delivery-unknown state for \(hashed: optimisticMessageID)",
                     category: .message,
                     error: error
                 )
