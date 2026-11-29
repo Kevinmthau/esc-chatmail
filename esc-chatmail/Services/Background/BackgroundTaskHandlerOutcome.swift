@@ -7,8 +7,14 @@ enum BackgroundTaskHandlerOutcome: Equatable, Sendable {
     case succeeded
     case failed
     /// The launch's preparation left the store closed (`BackgroundLaunchReadiness
-    /// .storeMigrationDeferred`): nothing done, reported as success.
-    case storeMigrationDeferred
+    /// .storeMigrationDeferred`): nothing done, reported as success, journaled with the reason.
+    case storeMigrationDeferred(BackgroundStoreAdmission.DeclineReason)
+
+    /// The reason a run that left the store closed gives its journal entry.
+    var storeDeferralReason: BackgroundStoreAdmission.DeclineReason? {
+        if case .storeMigrationDeferred(let reason) = self { return reason }
+        return nil
+    }
 
     /// What the system is told.
     var reportsSuccess: Bool {

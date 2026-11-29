@@ -30,9 +30,9 @@ final class StoreMigrationPreflightTests: XCTestCase {
         XCTAssertEqual(hashes, model.entityVersionHashesByName)
     }
 
-    // Revert-check: the hash comparison in
-    // `StoreMigrationPreflight.verdict(forStoreMetadata:…)` (answer `.compatible` for any
-    // readable store and a version-8 store passes as one).
+    // Revert-check: `StoreMigrationPreflight.currentModelVersionHashes` reading another
+    // version's hashes than `NSManagedObjectModel_CurrentVersionName`'s (this model's own
+    // store then reads as needing a migration, and every background launch declines it).
     func testVerdict_storeOfThisModel_isCompatible_asCoreDataSays() throws {
         let storeURL = try makeStore()
         let metadata = try storeMetadata(at: storeURL)
@@ -174,26 +174,64 @@ final class StoreMigrationPreflightTests: XCTestCase {
         )
     }
 
-    /// The preflight reads the header only: the store is not opened, so its header and
-    /// files are as they were.
+    /// Production's stores are in WAL mode, and a process killed before a checkpoint leaves the
+    /// store's last metadata in its `-wal` alone: the header read the preflight makes sees it
+    /// there, as the next load would, and the preflight answers for that store. The fixture's
+    /// last save writes a key of the test's own and a newer ordinal stamp, which the main file
+    /// on its own does not hold. (A save writes the model's own entity hashes over any others,
+    /// measured: so a log holding another model's hashes is what only a migration that was not
+    /// checkpointed would leave, which a test cannot make here.)
+    ///
+    /// HONEST SCOPE: this is Core Data's header read, which no line of the preflight owns; it
+    /// would fail if the preflight read the main file on its own (a raw SQLite read of
+    /// `Z_METADATA` with the log left out, say), which is what the main file alone answers.
+    func testVerdict_metadataOnlyInTheWriteAheadLog_isRead() throws {
+        let ownOrdinal = try XCTUnwrap(StoreModelCompatibility.currentModelOrdinal())
+        let (copyURL, storeIdentifier, container) = try makeUncheckpointedWALCopy(lastSaveStampsANewerModel: true)
+        defer { removeStores(from: container) }
+        let mainFileAlone = try makeDirectory().appendingPathComponent("ESCChatmail.sqlite")
+        try FileManager.default.copyItem(at: copyURL, to: mainFileAlone)
+        let read = { (url: URL) in
+            try NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: url, options: nil)
+        }
+
+        XCTAssertNil(try read(mainFileAlone)[Self.walOnlyMetadataKey], "The fixture's last metadata must be in its -wal only")
+        XCTAssertEqual(try read(copyURL)[Self.walOnlyMetadataKey] as? String, "in the log")
+        XCTAssertEqual((try read(copyURL)[StoreModelCompatibility.modelOrdinalMetadataKey] as? NSNumber)?.intValue, ownOrdinal + 1)
+        XCTAssertEqual(
+            StoreMigrationPreflight.verdict(
+                forStoreAt: copyURL,
+                currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
+                currentModelOrdinal: ownOrdinal
+            ),
+            .compatible(storeIdentifier: storeIdentifier)
+        )
+    }
+
+    /// The preflight reads the header only: the store is not opened, so the main file and the
+    /// `-wal` a killed process left are as they were. The `-shm` is rewritten by the read
+    /// (measured, iOS 27.0 simulator): it is SQLite's shared-memory index of the log, which any
+    /// open of a store with a log rebuilds, and it holds no data.
+    ///
+    /// HONEST SCOPE: Core Data's header read again; it fails if the preflight opened the store
+    /// (a coordinator's add), which checkpoints the log into the main file.
     func testVerdict_leavesTheStoreAsItWas() throws {
-        let storeURL = try makeStore()
-        try stamp(storeAt: storeURL, withBundledVersion: "ESCChatmail 8", ordinal: 8)
-        let before = try storeMetadata(at: storeURL)
-        let filesBefore = try FileManager.default.contentsOfDirectory(atPath: storeURL.deletingLastPathComponent().path).sorted()
+        let (copyURL, _, container) = try makeUncheckpointedWALCopy()
+        defer { removeStores(from: container) }
+        let before = try storeFiles(of: copyURL)
+        XCTAssertEqual(Set(before.keys), ["ESCChatmail.sqlite", "ESCChatmail.sqlite-wal", "ESCChatmail.sqlite-shm"])
+        XCTAssertGreaterThan(before["ESCChatmail.sqlite-wal"]?.count ?? 0, 0)
 
         _ = StoreMigrationPreflight.verdict(
-            forStoreAt: storeURL,
+            forStoreAt: copyURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
             currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
         )
 
-        let after = try storeMetadata(at: storeURL)
-        XCTAssertEqual(after[NSStoreModelVersionHashesKey] as? [String: Data], before[NSStoreModelVersionHashesKey] as? [String: Data])
-        XCTAssertEqual(
-            try FileManager.default.contentsOfDirectory(atPath: storeURL.deletingLastPathComponent().path).sorted(),
-            filesBefore
-        )
+        let after = try storeFiles(of: copyURL)
+        XCTAssertEqual(after["ESCChatmail.sqlite"], before["ESCChatmail.sqlite"], "The main file changed")
+        XCTAssertEqual(after["ESCChatmail.sqlite-wal"], before["ESCChatmail.sqlite-wal"], "The log changed")
+        XCTAssertEqual(Set(after.keys), Set(before.keys))
     }
 
     // MARK: - Helpers
@@ -203,6 +241,68 @@ final class StoreMigrationPreflightTests: XCTestCase {
     }
 
     private static let rollbackJournal = ["journal_mode": "DELETE"] as NSDictionary
+    private static let walOnlyMetadataKey = "StoreMigrationPreflightTests.walOnly"
+
+    /// A store on this model in WAL mode with one save, and a copy of its three files taken
+    /// while it is still open, before any checkpoint: what a process killed then leaves. The
+    /// container stays open (the caller removes its store), and the copy is never opened.
+    private func makeUncheckpointedWALCopy(
+        lastSaveStampsANewerModel: Bool = false
+    ) throws -> (copy: URL, storeIdentifier: String, container: NSPersistentContainer) {
+        let liveURL = try makeDirectory().appendingPathComponent("ESCChatmail.sqlite")
+        let container = TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: liveURL)
+        var loadError: Error?
+        container.loadPersistentStores { _, error in loadError = error }
+        if let loadError { throw loadError }
+        let context = container.newBackgroundContext()
+        try context.performAndWait {
+            let label = NSEntityDescription.insertNewObject(forEntityName: "Label", into: context)
+            label.setValue("label-0", forKey: "id")
+            label.setValue("Label 0", forKey: "name")
+            try context.save()
+        }
+        let coordinator = container.persistentStoreCoordinator
+        let store = try XCTUnwrap(coordinator.persistentStores.first)
+        let storeIdentifier = try XCTUnwrap(coordinator.metadata(for: store)[NSStoreUUIDKey] as? String)
+        if lastSaveStampsANewerModel {
+            // Written with the next save, which goes to the log: the store's creation was
+            // already checkpointed into the main file.
+            var metadata = coordinator.metadata(for: store)
+            metadata[StoreModelCompatibility.modelOrdinalMetadataKey] = try XCTUnwrap(StoreModelCompatibility.currentModelOrdinal()) + 1
+            metadata[Self.walOnlyMetadataKey] = "in the log"
+            coordinator.setMetadata(metadata, for: store)
+            try context.performAndWait {
+                let label = NSEntityDescription.insertNewObject(forEntityName: "Label", into: context)
+                label.setValue("label-1", forKey: "id")
+                label.setValue("Label 1", forKey: "name")
+                try context.save()
+            }
+        }
+        let copyDirectory = try makeDirectory()
+        for suffix in ["", "-wal", "-shm"] {
+            try FileManager.default.copyItem(
+                at: URL(fileURLWithPath: liveURL.path + suffix),
+                to: copyDirectory.appendingPathComponent("ESCChatmail.sqlite" + suffix)
+            )
+        }
+        return (copyDirectory.appendingPathComponent("ESCChatmail.sqlite"), storeIdentifier, container)
+    }
+
+    private func removeStores(from container: NSPersistentContainer) {
+        for store in container.persistentStoreCoordinator.persistentStores {
+            try? container.persistentStoreCoordinator.remove(store)
+        }
+    }
+
+    /// Each file in the store's directory, by name, with its bytes.
+    private func storeFiles(of storeURL: URL) throws -> [String: Data] {
+        let directory = storeURL.deletingLastPathComponent()
+        var files: [String: Data] = [:]
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+            files[name] = try Data(contentsOf: directory.appendingPathComponent(name))
+        }
+        return files
+    }
 
     private func makeDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory

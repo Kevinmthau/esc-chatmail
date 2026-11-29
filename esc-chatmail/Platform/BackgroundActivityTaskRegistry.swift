@@ -156,9 +156,13 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
         // the answer is yes (`DeferrableActivityRunner`); until 2026-11-29 it was
         // asked once, before the start, and a run the system wanted back went on
         // to its end (architecture review 2026-11, mac-platform#4). The runner
-        // takes what the system would be told: a run that left the store closed
-        // for the foreground (`.storeMigrationDeferred`) is a success, and the
-        // bootstrap's warning is where it is said (the Mac keeps no journal).
+        // takes what the system would be told. A handler here never answers
+        // `.storeMigrationDeferred`: activities start only after the
+        // foreground's `preparePersistenceUntilReady()`, so their readiness is
+        // always the warm shortcut (`BackgroundStoreAdmission`). If one ever
+        // did, finishing it would store a full interval's due date for a job
+        // that ran nothing; completing it as `.deferred`, with the due date
+        // kept, would be the right answer then.
         let handler = registration.handler
         let outcome = await runner.run(handler: { await handler().reportsSuccess }, shouldDefer: shouldDefer)
         runningIdentifiers.remove(identifier)

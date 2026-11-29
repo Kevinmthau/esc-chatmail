@@ -165,8 +165,9 @@ final class BackgroundRunJournalTests: XCTestCase {
 
     // Revert-check: `BackgroundTaskRegistry.journalOutcome(for:)` answering
     // `.maintenanceSucceeded` for `.storeMigrationDeferred` (the journal then hides that the
-    // job ran nothing), and `BackgroundTaskHandlerOutcome.reportsSuccess` answering false
-    // for it.
+    // job ran nothing), `BackgroundTaskHandlerOutcome.reportsSuccess` answering false for it,
+    // and the `storeDeferralReason:` passed to `journal.record` in
+    // `BackgroundTaskRegistry.runTaskOperation`.
     func testMaintenanceRunner_storeLeftClosed_reportsSuccess_andIsJournaledAsDeferred() async {
         let journal = BackgroundRunJournal(defaults: makeDefaults())
         let registry = BackgroundTaskRegistry(
@@ -181,7 +182,7 @@ final class BackgroundRunJournalTests: XCTestCase {
 
         registry.runTaskOperation(
             identifier: "com.esc.inboxchat.database.cleanup",
-            handler: { .storeMigrationDeferred },
+            handler: { .storeMigrationDeferred(.earlierLoadFailure) },
             installExpirationHandler: { _ in },
             onComplete: { reported in
                 seen.record(journal.entries(), reported: reported)
@@ -192,6 +193,7 @@ final class BackgroundRunJournalTests: XCTestCase {
 
         XCTAssertEqual(seen.reported, true)
         XCTAssertEqual(seen.entries.map(\.outcome), [.storeMigrationDeferred])
+        XCTAssertEqual(seen.entries.first?.storeDeferralReason, .earlierLoadFailure, "The reason is journaled with the run")
         XCTAssertEqual(seen.entries.first?.reportedSuccess, true)
     }
 

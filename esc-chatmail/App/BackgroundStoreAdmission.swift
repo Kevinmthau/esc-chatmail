@@ -8,23 +8,28 @@ import Foundation
 /// kept failing ran again at every wake. So a background launch opens the store only where
 /// the preflight (`StoreMigrationPreflight`) says nothing would migrate and the store has no
 /// recorded failure with this build (`StoreLoadFailureRecord`), and leaves everything else to
-/// the next foreground launch, which migrates with the user there. Every background kind
+/// the next foreground launch, which migrates with the user there. Every iOS background kind
 /// declines alike: app refresh, processing, a cold launch for either, and the daily
-/// maintenance tasks, the Mac's activities included. A processing task has the time, but a
-/// kill part-way costs the same there, and the foreground launch is near (decided
-/// 2026-11-29, until a migration is measured to be long).
+/// maintenance tasks. A processing task has the time, but a kill part-way costs the same
+/// there, and the foreground launch is near (decided 2026-11-29, until a migration is measured
+/// to be long). The Mac's maintenance activities ask the same entry but cannot decline:
+/// `scheduleMaintenanceTasks()` starts them only after the foreground's
+/// `preparePersistenceUntilReady()`, so they always find persistence ready.
 ///
 /// Decided from the store's header and the stored record alone, before
 /// `AppStartupBootstrap`'s single-flight preparation, so a decline creates no container,
 /// claims no load and waits on nothing, and a foreground launch that starts meanwhile
 /// prepares (and migrates) on its own.
 enum BackgroundStoreAdmission: Equatable, Sendable {
-    enum DeclineReason: String, Equatable, Sendable {
+    /// Journaled with the run it ended (`BackgroundRunJournal.Entry.storeDeferralReason`).
+    enum DeclineReason: String, Codable, Equatable, Sendable {
         /// Opening the store would migrate it.
         case needsMigration
         /// The store was written by a newer model.
         case newerStore
-        /// The store's header, or this build's model hashes, could not be read.
+        /// The store's header, or this build's model hashes, could not be read. A launch before
+        /// the device's first unlock is very likely one of these: the store's file is protected
+        /// until then (`CoreDataStack.applyFileProtection`); not measured.
         case unreadable
         /// This store already failed to load with this build.
         case earlierLoadFailure
@@ -53,15 +58,19 @@ enum BackgroundStoreAdmission: Equatable, Sendable {
     }
 
     /// The app's store: its default URL (read without creating the container), this build's
-    /// model, and the shared failure record.
-    static func forProductionStore() -> BackgroundStoreAdmission {
+    /// model, and the shared failure record. The two parameters are for tests; the bootstrap
+    /// takes the defaults.
+    static func forProductionStore(
+        storeURL: URL = CoreDataStack.defaultStoreURL,
+        failureRecord: StoreLoadFailureRecord = .shared
+    ) -> BackgroundStoreAdmission {
         let verdict = StoreMigrationPreflight.verdict(
-            forStoreAt: CoreDataStack.defaultStoreURL,
+            forStoreAt: storeURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
             currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
         )
         return decide(verdict: verdict) { storeIdentifier in
-            StoreLoadFailureRecord.shared.matchingEntry(storeIdentifier: storeIdentifier)
+            failureRecord.matchingEntry(storeIdentifier: storeIdentifier)
         }
     }
 }

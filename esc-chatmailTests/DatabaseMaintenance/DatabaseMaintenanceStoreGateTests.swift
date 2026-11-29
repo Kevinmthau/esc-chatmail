@@ -66,7 +66,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let (container, storeURL) = TestCoreDataStack.makeStorelessContainer()
         directoriesToRemove.append(storeURL.deletingLastPathComponent())
         let stack = CoreDataStack(unloadedPersistentContainerForTesting: container)
-        let readiness = ReadinessProbe(answer: .storeMigrationDeferred)
+        let readiness = ReadinessProbe(answer: .storeMigrationDeferred(.newerStore))
         let registry = CapturingTaskRegistry()
         let sweep = SweepRecorder()
         let service = makeService(
@@ -79,8 +79,8 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let analyzed = try await registry.run(DatabaseMaintenanceService.analyzeTaskIdentifier)
         let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
 
-        XCTAssertEqual(analyzed, .storeMigrationDeferred)
-        XCTAssertEqual(cleaned, .storeMigrationDeferred)
+        XCTAssertEqual(analyzed, .storeMigrationDeferred(.newerStore))
+        XCTAssertEqual(cleaned, .storeMigrationDeferred(.newerStore))
         XCTAssertTrue(analyzed.reportsSuccess)
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: storeURL.path),

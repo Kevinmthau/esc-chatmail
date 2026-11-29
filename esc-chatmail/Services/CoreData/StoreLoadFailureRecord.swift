@@ -12,7 +12,10 @@ import Foundation
 /// latches `.migrationFailed` or `.storeFromNewerVersion` and removed by a load that attaches
 /// the store. It counts only for the store and the build it was written for
 /// (`matchingEntry`): a new store (a Reset Mailbox) or another build (which may have fixed
-/// the migration) is tried again. The foreground still makes one attempt each process, and
+/// the migration) is tried again. The build is `CFBundleVersion`, which Xcode Cloud numbers
+/// for every shipped build; a local development build is always 1, so one dev build's record
+/// is not voided by the next, and background work on a dev install keeps declining that store
+/// until a foreground load succeeds and removes the record (accepted: dev installs only). The foreground still makes one attempt each process, and
 /// Try Again another.
 ///
 /// The device's and not the account's: it holds ordinals, an error's domain and code, a

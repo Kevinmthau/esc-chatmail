@@ -255,9 +255,9 @@ final class BackgroundSyncManager {
             // engine until expiration can cancel this exact worker.
             await workerStartGate.waitUntilOpen()
             guard let self = self else {
-                return BackgroundRunOutcome.cancelled
+                return RunResult(outcome: .cancelled, storeDeferralReason: nil)
             }
-            return await self.performAuthoritativeSyncOutcome(
+            return await self.performAuthoritativeSyncRun(
                 budget: budget,
                 schedulingGate: schedulingGate
             )
@@ -271,14 +271,15 @@ final class BackgroundSyncManager {
         // cancelled worker (including its durable-sign-out sweep and sync
         // engine cleanup) has actually returned.
         Task {
-            let outcome = await backgroundTask.value
-            latch.complete(success: outcome.reportsSuccess) { reported, didExpire in
+            let result = await backgroundTask.value
+            latch.complete(success: result.outcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
                 journal.record(
                     task: journalName,
                     startedAt: startedAt,
                     endedAt: now(),
-                    outcome: outcome,
+                    outcome: result.outcome,
+                    storeDeferralReason: result.storeDeferralReason,
                     reported: reported,
                     expired: didExpire
                 )
@@ -295,11 +296,34 @@ final class BackgroundSyncManager {
         await performAuthoritativeSyncOutcome(budget: budget, schedulingGate: schedulingGate).reportsSuccess
     }
 
+    /// How a run ended, as its journal entry says it.
+    struct RunResult: Equatable, Sendable {
+        let outcome: BackgroundRunOutcome
+        /// Why the store was left closed, for a `storeMigrationDeferred` run.
+        let storeDeferralReason: BackgroundStoreAdmission.DeclineReason?
+    }
+
+    /// `performAuthoritativeSyncOutcome`, with the reason a run that left the store closed
+    /// gives its journal entry.
+    func performAuthoritativeSyncRun(
+        budget: BackgroundMailboxSyncBudget = .processing,
+        schedulingGate: BackgroundTaskSchedulingGate? = nil
+    ) async -> RunResult {
+        var storeDeferralReason: BackgroundStoreAdmission.DeclineReason?
+        let outcome = await performAuthoritativeSyncOutcome(
+            budget: budget,
+            schedulingGate: schedulingGate,
+            onStoreDeferral: { storeDeferralReason = $0 }
+        )
+        return RunResult(outcome: outcome, storeDeferralReason: storeDeferralReason)
+    }
+
     /// `performAuthoritativeSync`, saying how the run ended (`BackgroundRunJournal`). Its
     /// `reportsSuccess` is exactly the Bool the run used to return.
     func performAuthoritativeSyncOutcome(
         budget: BackgroundMailboxSyncBudget = .processing,
-        schedulingGate: BackgroundTaskSchedulingGate? = nil
+        schedulingGate: BackgroundTaskSchedulingGate? = nil,
+        onStoreDeferral: (BackgroundStoreAdmission.DeclineReason) -> Void = { _ in }
     ) async -> BackgroundRunOutcome {
         if Task.isCancelled {
             // Handlers re-arm their ordinary cadence before launching the
@@ -312,7 +336,8 @@ final class BackgroundSyncManager {
         switch await authoritativeSyncReadiness() {
         case .ready:
             break
-        case .storeMigrationDeferred:
+        case .storeMigrationDeferred(let reason):
+            onStoreDeferral(reason)
             // The store was left closed for the next foreground launch
             // (`BackgroundStoreAdmission`). Not a failure: no backoff, and the
             // handler already queued the ordinary cadence. A definitively

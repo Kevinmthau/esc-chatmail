@@ -9,14 +9,18 @@ import XCTest
 final class BackgroundLaunchEntrySourceTests: XCTestCase {
     // Revert-check: a background handler's default calling
     // `AppStartupBootstrap.shared.preparePersistenceIfNeeded()` again (the maintenance
-    // tasks' did until this change).
+    // tasks' did until this change), or any other file of the app calling it.
     func testBackgroundHandlers_neverPreparePersistenceDirectly() throws {
-        var paths = try repositorySwiftFilePaths(under: "esc-chatmail/Services/Background")
-        paths.append("esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService.swift")
-        for path in paths {
-            let source = try code(path)
-            XCTAssertFalse(source.contains("preparePersistenceIfNeeded("), path)
-            XCTAssertFalse(source.contains("restoreAuthenticationIfNeeded("), path)
+        // The single-attempt preparation is the bootstrap's own: the background entry joins
+        // it, and the foreground reaches it through `preparePersistenceUntilReady()`.
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail")
+        where path != "esc-chatmail/App/AppStartupBootstrap.swift" {
+            XCTAssertFalse(try code(path).contains("preparePersistenceIfNeeded("), path)
+        }
+        var backgroundPaths = try repositorySwiftFilePaths(under: "esc-chatmail/Services/Background")
+        backgroundPaths.append("esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService.swift")
+        for path in backgroundPaths {
+            XCTAssertFalse(try code(path).contains("restoreAuthenticationIfNeeded("), path)
         }
 
         let sync = try code("esc-chatmail/Services/Background/BackgroundSyncManager.swift")

@@ -1026,14 +1026,16 @@ final class BackgroundSyncManagerTests: XCTestCase {
     // journal keeps the truth, and no retry or backoff is scheduled.
     // Revert-check: the `.storeMigrationDeferred` arm of `performAuthoritativeSyncOutcome`
     // (send it down the `.notReady` arm and the run reports failure and schedules the
-    // readiness backoff), and `.storeMigrationDeferred` in `BackgroundRunOutcome.reportsSuccess`.
+    // readiness backoff), `.storeMigrationDeferred` in `BackgroundRunOutcome.reportsSuccess`,
+    // and the `storeDeferralReason:` passed to `journal.record` in `runBackgroundTaskOperation`
+    // (the journal then says a run deferred but not why).
     func testTaskRunner_storeLeftClosedForTheForeground_reportsSuccessAndIsJournaledAsDeferred() async {
         let executor = await MainActor.run { BackgroundMailboxSyncExecutorSpy(result: .completed) }
         let journal = BackgroundRunJournal(defaults: defaults)
         let completion = BackgroundTaskCompletionProbe()
         let manager = makeManager(
             authoritativeSyncExecutor: executor,
-            launchReadiness: { .storeMigrationDeferred },
+            launchReadiness: { .storeMigrationDeferred(.unreadable) },
             runJournal: journal
         )
 
@@ -1047,6 +1049,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
 
         XCTAssertEqual(completion.outcomes, [true])
         XCTAssertEqual(journal.entries().map(\.outcome), [.storeMigrationDeferred])
+        XCTAssertEqual(journal.entries().first?.storeDeferralReason, .unreadable, "The reason is journaled with the run")
         XCTAssertEqual(journal.entries().first?.reportedSuccess, true)
         XCTAssertEqual(taskScheduler.retryBackoffs, [], "No backoff and no catch-up")
         XCTAssertEqual(taskScheduler.cancelPendingTaskRequestsCount, 0, "A signed-in device keeps its cadence")
@@ -1059,7 +1062,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
     // signed-out device's re-armed requests decline at every wake, for good).
     func testStoreLeftClosed_durablySignedOutDevice_sweepsItsRequests() async {
         let manager = makeManager(
-            launchReadiness: { .storeMigrationDeferred },
+            launchReadiness: { .storeMigrationDeferred(.needsMigration) },
             authoritativeSyncIsAuthenticated: { false },
             authoritativeSyncIsDurablySignedOut: { true }
         )
