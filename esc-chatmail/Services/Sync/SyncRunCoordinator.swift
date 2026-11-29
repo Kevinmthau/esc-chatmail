@@ -49,7 +49,22 @@ actor SyncRunCoordinator {
     /// behind minutes of sync, but they still sit inside the account
     /// transition boundary: they are refused once teardown starts, and
     /// `beginQuiescence()` drains them before destructive cleanup runs.
-    private var accountWorkLeases: Set<UUID> = []
+    private var accountWorkLeases: [UUID: AccountWorkLease] = [:]
+
+    /// What a lease was granted for and when, which account teardown's stall report names.
+    private struct AccountWorkLease {
+        let kind: SyncRunKind
+        let grantedAt: Date
+    }
+
+    /// Reports a teardown whose drain of the boundary outlasts its threshold (architecture
+    /// review 2026-11, concurrency-model#2, step 3). It only logs: the drain must never go
+    /// ahead while a lease is held.
+    private let stallWatch: GateStallWatch
+
+    init(stallWatch: GateStallWatch = .standard) {
+        self.stallWatch = stallWatch
+    }
     private var accountGeneration: UInt64 = 0
     /// While true, account teardown owns the single-flight boundary. New
     /// sync/pending-action/background runs stay parked until teardown has
@@ -199,12 +214,12 @@ actor SyncRunCoordinator {
         }
 
         let run = SyncRun(id: UUID(), kind: kind)
-        accountWorkLeases.insert(run.id)
+        accountWorkLeases[run.id] = AccountWorkLease(kind: kind, grantedAt: stallWatch.now())
         return run
     }
 
     func endRun(_ run: SyncRun) {
-        if accountWorkLeases.remove(run.id) != nil {
+        if accountWorkLeases.removeValue(forKey: run.id) != nil {
             // Releasing a lease does not open the single-flight boundary, so
             // idle waiters must stay parked behind `activeRun`/`isQuiescing`.
             resumeBoundaryDrainWaitersIfDrained()
@@ -264,7 +279,7 @@ actor SyncRunCoordinator {
     }
 
     func isActiveRun(_ run: SyncRun) -> Bool {
-        activeRun?.run.id == run.id || accountWorkLeases.contains(run.id)
+        activeRun?.run.id == run.id || accountWorkLeases[run.id] != nil
     }
 
     /// Whether work captured under `request` may still write: no account transition has
@@ -300,11 +315,36 @@ actor SyncRunCoordinator {
         // Leases are short, local, and uncancellable, and no new one can be
         // granted while `isQuiescing` stays true, so `accountWorkLeases` only
         // shrinks from here and this loop terminates.
+        //
+        // A drain that outlasts the watch's threshold logs what still holds the
+        // boundary, and nothing more: the loop runs until it is drained.
+        let drainStartedAt = stallWatch.now()
+        let watch = activeRun != nil || !accountWorkLeases.isEmpty
+            ? stallWatch.watch { [weak self] in await self?.drainStallReport(since: drainStartedAt) }
+            : nil
         while activeRun != nil || !accountWorkLeases.isEmpty {
             await withCheckedContinuation { continuation in
                 boundaryDrainWaiters.append(continuation)
             }
         }
+        watch?.cancel()
+    }
+
+    /// What account teardown still waits for: the exclusive run's kind, and the leases by
+    /// kind with the oldest one's age. Nil once the boundary has drained.
+    private func drainStallReport(since drainStartedAt: Date) -> String? {
+        guard activeRun != nil || !accountWorkLeases.isEmpty else { return nil }
+        var holders: [String] = []
+        if let activeRun {
+            holders.append("the \(activeRun.run.kind.rawValue) run")
+        }
+        let leasesByKind = Dictionary(grouping: accountWorkLeases.values, by: \.kind)
+        for (kind, leases) in leasesByKind.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            let oldest = leases.map(\.grantedAt).min() ?? drainStartedAt
+            holders.append("\(leases.count) \(kind.rawValue) lease(s), the oldest held \(stallWatch.secondsSince(oldest)) s")
+        }
+        return "Account transition has waited \(stallWatch.secondsSince(drainStartedAt)) s to drain the run boundary: "
+            + holders.joined(separator: "; ")
     }
 
     func endQuiescence() {
