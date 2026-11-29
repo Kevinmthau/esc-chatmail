@@ -2116,44 +2116,25 @@ private actor BlockingReadStatePendingActionsManager: PendingActionsManagerProto
         actionTypes
     }
 
-    func queueAction(
-        type: PendingAction.ActionType,
-        messageId: String,
-        payload: [String: Any]?
-    ) async {
-        if type == .markUnread {
-            await markUnreadQueueStarted.open()
-            await allowMarkUnreadQueue.wait()
-        }
-        actionTypes.append(type)
-    }
-
-    // The `within:` witnesses are required (the protocol has no defaults); this
-    // conformer gates them as it gates the acquiring overloads.
+    // The `within:` witnesses are the protocol's only enqueue, and required
+    // (it has no defaults). This conformer holds a mark-unread one until the
+    // test releases it.
     func queueAction(
         _ action: PendingActionEnqueue.StagedMessageAction,
         within _: SyncRun
     ) async {
-        await queueAction(type: action.type, messageId: action.messageId, payload: nil)
-    }
-
-    func queueConversationAction(
-        type: PendingAction.ActionType,
-        sourceConversationId: UUID,
-        messageIds: [String]
-    ) async {
-        actionTypes.append(type)
+        if action.type == .markUnread {
+            await markUnreadQueueStarted.open()
+            await allowMarkUnreadQueue.wait()
+        }
+        actionTypes.append(action.type)
     }
 
     func queueConversationAction(
         _ action: PendingActionEnqueue.StagedConversationAction,
         within _: SyncRun
     ) async {
-        await queueConversationAction(
-            type: action.type,
-            sourceConversationId: action.sourceConversationId,
-            messageIds: action.messageIds
-        )
+        actionTypes.append(action.type)
     }
 
     func processAllPendingActions() async {}
@@ -2161,7 +2142,6 @@ private actor BlockingReadStatePendingActionsManager: PendingActionsManagerProto
     func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool {
         actionTypes.contains(type)
     }
-    func cancelPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async {}
     func stopMonitoring() {}
     func abandonedActionCount() async -> Int { 0 }
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
@@ -2408,31 +2388,19 @@ actor MockPendingActionsManager: PendingActionsManagerProtocol {
     private(set) var queuedSingleActions: [(type: PendingAction.ActionType, messageId: String)] = []
     private(set) var queuedConversationActions: [(type: PendingAction.ActionType, sourceConversationId: UUID, messageIds: [String])] = []
 
-    func queueAction(type: PendingAction.ActionType, messageId: String, payload: [String : Any]?) async {
-        queuedSingleActions.append((type: type, messageId: messageId))
-    }
-
-    func queueConversationAction(type: PendingAction.ActionType, sourceConversationId: UUID, messageIds: [String]) async {
-        queuedConversationActions.append((
-            type: type,
-            sourceConversationId: sourceConversationId,
-            messageIds: messageIds
-        ))
-    }
-
-    // The `within:` witnesses are required (the protocol has no defaults). They
-    // record what `MessageActions` committed; the rows themselves are in the
-    // test's store.
+    // The `within:` witnesses are the protocol's only enqueue, and required
+    // (it has no defaults). They record what `MessageActions` committed; the
+    // rows themselves are in the test's store.
     func queueAction(_ action: PendingActionEnqueue.StagedMessageAction, within _: SyncRun) async {
-        await queueAction(type: action.type, messageId: action.messageId, payload: nil)
+        queuedSingleActions.append((type: action.type, messageId: action.messageId))
     }
 
     func queueConversationAction(_ action: PendingActionEnqueue.StagedConversationAction, within _: SyncRun) async {
-        await queueConversationAction(
+        queuedConversationActions.append((
             type: action.type,
             sourceConversationId: action.sourceConversationId,
             messageIds: action.messageIds
-        )
+        ))
     }
 
     func processAllPendingActions() async {}
@@ -2446,7 +2414,6 @@ actor MockPendingActionsManager: PendingActionsManagerProtocol {
                 action.type == type && action.messageIds.contains(messageId)
             }
     }
-    func cancelPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async {}
     func stopMonitoring() {}
     func abandonedActionCount() async -> Int { 0 }
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
