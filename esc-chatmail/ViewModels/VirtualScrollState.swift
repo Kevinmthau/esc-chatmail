@@ -102,8 +102,9 @@ struct VirtualScrollInsertedMessageRefresh: Equatable {
 ///   observation and inserted/refreshed/deleted message classification.
 /// - `VirtualScrollState+RowCache.swift` — row-model cache, absolute-index
 ///   resolution, and the static page loaders.
-/// - `VirtualScrollState+TailAppend.swift` — the in-place append of the
-///   user's own just-sent rows, published in the optimistic save's turn.
+/// - `VirtualScrollState+TailAppend.swift` — the in-place append of rows
+///   that sort after a latest-following window (the user's own just-sent rows
+///   and sync arrivals), published in the turn of the change that inserted them.
 /// Members shared across facets are internal (Swift `private` is
 /// file-scoped); `private` marks state used only in this file.
 @MainActor
@@ -343,6 +344,7 @@ final class VirtualScrollState: ObservableObject {
     let datasetReconcileTaskKey = "reconcileWindowAfterDatasetMutation"
     let postSyncValidationTaskKey = "validateWindowAfterSync"
     let unclassifiedRefreshCountTaskKey = "reconcileUnclassifiedRefreshCount"
+    let appendedArrivalCountCheckTaskKey = "checkCountAfterAppendedArrival"
     let maximumAutomaticInitialLoadRetryCount = 1
     let maximumAutomaticPostSyncValidationRetryCount = 1
     let maximumExplicitMessageVisibilityRetryCount = 1

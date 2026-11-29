@@ -27,10 +27,22 @@ extension VirtualScrollState {
     /// Deliberately narrow; every other change keeps the full reload, which is also
     /// the healing path for rows changed without a precise notification (so a
     /// dataset change never reuses cached rows wholesale: only this append, and a
-    /// scroll slide over the current window's rows, reuse any), and the post-sync
-    /// validation it schedules checks the window against the store. It requires:
-    /// - no load in flight (a load owns the user's current scroll intent) and a
-    ///   loaded initial window;
+    /// scroll slide over the current window's rows, reuse any). An append that took
+    /// a sync arrival asks for that healing in its place: a count of the
+    /// conversation's visible messages, off the main thread, which reloads the
+    /// window where it disagrees (`scheduleAppendedArrivalCountCheck`), because a
+    /// change the view context never saw (a merge of another conversation's unloaded
+    /// messages into this one, which posts no Message keys) was healed only by the
+    /// reload an arrival used to take. A re-dating it never saw leaves the count
+    /// alone and waits for the post-sync validation, which a later `.syncCompleted`
+    /// schedules. It requires:
+    /// - no load in flight (a load owns the user's current scroll intent), no
+    ///   dataset reconcile scheduled and not yet started (`datasetReconcileTaskKey`:
+    ///   an append replaces the window, and a reconcile queued for an earlier change
+    ///   then finds a window it did not capture and does nothing, which left a row
+    ///   moved to Trash or re-dated by that change on screen; the arrival takes the
+    ///   reload instead, whose task replaces the queued one), and a loaded initial
+    ///   window;
     /// - a window that follows the latest messages and genuinely abuts the tail: the
     ///   count is not stale (`window.endIndex == totalMessageCount`, no unpublished
     ///   pending insertions, no unclassified-refresh count reconciliation
@@ -50,6 +62,7 @@ extension VirtualScrollState {
         knownTotalCount: Int
     ) -> [Message]? {
         guard windowLoadLifecycle == .idle,
+              !taskManager.hasTask(datasetReconcileTaskKey),
               initialLoadPhase == .loaded,
               shouldFollowLatestWindow(window),
               pendingInsertedMessageEvents.isEmpty,
@@ -109,7 +122,11 @@ extension VirtualScrollState {
     /// which `handleViewContextChange` keeps fresh. Only the user's own
     /// optimistic rows get an entrance animation
     /// (`localSendAppendedMessageIDs`): a sync arrival appears without one, as
-    /// the reload published it.
+    /// the reload published it. An append with a sync arrival in it asks for the
+    /// count check that stands in for the reload's healing (`tailAppendMessages`,
+    /// `scheduleAppendedArrivalCountCheck`); one of the user's own sends alone asks
+    /// for none, as before sync arrivals were appended. The post-sync validation it
+    /// schedules runs only where a `.syncCompleted` left one owed.
     func publishTailAppend(
         _ messages: [Message],
         to window: MessageWindow
@@ -146,6 +163,9 @@ extension VirtualScrollState {
                 ? nil
                 : message.objectID
         })
+        if localSendAppendedMessageIDs.count < appendedMessageIDs.count {
+            scheduleAppendedArrivalCountCheck()
+        }
         visibleMessages = resolveCachedRows(for: extendedWindow.messageIDs)
         resolvePendingInsertedMessageEvents()
         schedulePostSyncDatasetReconciliationIfNeeded()
@@ -155,5 +175,60 @@ extension VirtualScrollState {
             "VirtualScroll tail appended in place conv=\(conversationId) appended=\(appendedMessageIDs.count) localSends=\(localSendAppendedMessageIDs.count) window=\(extendedWindow.startIndex)..<\(extendedWindow.endIndex)",
             category: .ui
         )
+    }
+
+    /// After an append that took a sync arrival, counts the conversation's visible
+    /// messages off the main thread (`loadTotalMessageCount`, the page loader's
+    /// background context) and reloads the window where the store counts other than
+    /// the window does: the healing the reload gave every arrival, for a change the
+    /// view context never saw (`tailAppendMessages`). It refuses no append while it
+    /// waits, and a burst of arrivals takes one count, 50 ms after the last
+    /// (`taskManager.run` replaces the waiting check). A mismatch reloads through
+    /// the dataset-reconcile task, which an append refuses to run over. An arrival
+    /// saved but not yet merged when the count is read makes the counts differ once,
+    /// which costs a reload and nothing else. The count took a median of 0.5 ms at
+    /// 2,000 messages and 2.4 ms at 20,000 (a throwaway hosted probe on a SQLite
+    /// store, iOS 27.0 simulator, 2026-11-29).
+    func scheduleAppendedArrivalCountCheck() {
+        taskManager.run(appendedArrivalCountCheckTaskKey) { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            } catch {
+                return
+            }
+            await self?.checkCountAfterAppendedArrival()
+        }
+    }
+
+    private func checkCountAfterAppendedArrival() async {
+        let observedCount = await loadTotalMessageCount(
+            preferPendingConversationMessages: hasPendingInsertedMessagesInConversation
+        )
+        guard !Task.isCancelled,
+              let observedCount,
+              observedCount != totalMessageCount,
+              let window = messageWindow else {
+            return
+        }
+
+        messageDatasetGeneration &+= 1
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "VirtualScroll appended arrival count check disagreed conv=\(conversationId) store=\(observedCount) window=\(totalMessageCount)",
+            category: .ui
+        )
+        if isLoadingMore {
+            needsDatasetReconciliationAfterCurrentLoad = true
+            return
+        }
+        let shouldFollowLatestWindow = shouldFollowLatestWindow(window)
+        taskManager.run(datasetReconcileTaskKey) { [weak self] in
+            guard let self else { return }
+            await self.reconcileWindowAfterDatasetMutation(
+                window: window,
+                shouldFollowLatestWindow: shouldFollowLatestWindow
+            )
+        }
     }
 }

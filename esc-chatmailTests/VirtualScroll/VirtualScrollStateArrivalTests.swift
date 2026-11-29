@@ -75,9 +75,11 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         XCTAssertEqual(state.localSendAppendedMessageIDs, [])
         XCTAssertNil(state.rowForGrouping(atAbsoluteIndex: 9))
 
-        // Nothing follows up with a reload either: once every task a change can
-        // schedule one through has drained, a reload would have moved the generation.
+        // Nothing follows up with a reload either, the count check after the arrival
+        // included: once every task a change can schedule one through has drained, a
+        // reload would have moved the generation.
         for key in [
+            state.appendedArrivalCountCheckTaskKey,
             state.datasetReconcileTaskKey,
             state.unclassifiedRefreshCountTaskKey,
             state.postSyncValidationTaskKey
@@ -156,6 +158,208 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         }
     }
 
+    // MARK: - What an append must not hide
+
+    /// A change that moves a window row to Trash schedules a reconcile; an arrival after the
+    /// tail merged before that reconcile has run must not be appended over it, or the queued
+    /// reconcile finds a window it did not capture, does nothing, and the trashed row stays on
+    /// screen. The arrival takes the reload, whose task replaces the queued one. Found by the
+    /// review's probe, with manual merges and with the view context's own automatic merging.
+    /// Two checks catch this one, each alone enough: that refusal, and the count check after
+    /// an appended arrival (the trash moves the count), which the re-date below does not reach.
+    ///
+    /// Revert-check: dropping `!taskManager.hasTask(datasetReconcileTaskKey)` from
+    /// `VirtualScrollState.tailAppendMessages` and `scheduleAppendedArrivalCountCheck()` from
+    /// `VirtualScrollState.publishTailAppend` together keeps the trashed row on screen with a
+    /// count of 9. Either alone keeps this passing.
+    func testTrashThenArrival_mergedBeforeTheReconcileRuns_reloadsWithoutTheTrashedRow() async throws {
+        let (state, conversation, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let trashed = messages[6].objectID
+
+        let trash = try await backgroundSave { context in
+            let message = try XCTUnwrap(try context.existingObject(with: trashed) as? Message)
+            message.addToLabels(LabelBuilder().trash().build(in: context))
+            return trashed
+        }
+        let arrival = try await backgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-arrival", date: 8, conversation: conversation, in: context)
+        }
+        // Both merges in one main-actor turn, ahead of the reconcile the first schedules.
+        viewContext.mergeChanges(fromContextDidSave: trash.notification)
+        viewContext.mergeChanges(fromContextDidSave: arrival.notification)
+
+        await waitUntil {
+            !state.visibleMessages.map(\.objectID).contains(trashed) &&
+                state.visibleMessages.last?.objectID == arrival.objectID &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        XCTAssertFalse(state.visibleMessages.map(\.objectID).contains(trashed))
+        XCTAssertEqual(state.visibleMessages.last?.objectID, arrival.objectID)
+        XCTAssertEqual(state.totalMessageCount, 8)
+    }
+
+    /// The same race with a window row re-dated before the window: the transcript stays in
+    /// order. The count does not move here, so only the refusal above catches it.
+    ///
+    /// Revert-check: as above, dropping `!taskManager.hasTask(datasetReconcileTaskKey)` leaves
+    /// a row dated 0.5 s between rows dated 5 and 7.
+    func testRedateThenArrival_mergedBeforeTheReconcileRuns_keepsTheTranscriptInOrder() async throws {
+        let (state, conversation, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let moved = messages[6].objectID
+
+        let redate = try await backgroundSave { context in
+            let message = try XCTUnwrap(try context.existingObject(with: moved) as? Message)
+            message.internalDate = Date(timeIntervalSince1970: 0.5)
+            return moved
+        }
+        let arrival = try await backgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-arrival", date: 8, conversation: conversation, in: context)
+        }
+        viewContext.mergeChanges(fromContextDidSave: redate.notification)
+        viewContext.mergeChanges(fromContextDidSave: arrival.notification)
+
+        await waitUntil {
+            state.visibleMessages.last?.objectID == arrival.objectID && !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        let dates = state.visibleMessages.map(\.internalDate)
+        XCTAssertEqual(dates, dates.sorted(), "Rows out of order: \(dates.map(\.timeIntervalSince1970))")
+        XCTAssertFalse(state.visibleMessages.map(\.objectID).contains(moved), "The re-dated row is before the window")
+    }
+
+    /// Another conversation's messages, never loaded in the view context, are moved into the
+    /// open chat in one save, which reaches the chat as no Message change at all. An arrival
+    /// after that is appended, and its count check finds the store holding more than the
+    /// window counts and reloads: the moved-in message dated inside the window is shown.
+    ///
+    /// Revert-check: dropping `scheduleAppendedArrivalCountCheck()` from
+    /// `VirtualScrollState.publishTailAppend` leaves the moved-in message out and the count at 9.
+    func testUnseenMergeIntoTheChat_thenArrival_theCountCheckReloads() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let otherIDs = try await backgroundSaveIDs { context in
+            let other = ConversationBuilder().visible().recentlyActive().build(in: context)
+            let inside = MessageBuilder()
+                .withId("virtual-scroll-b-inside")
+                .withSubject("b-inside")
+                .withDate(Date(timeIntervalSince1970: 6.5))
+                .inConversation(other)
+                .build(in: context)
+            let older = MessageBuilder()
+                .withId("virtual-scroll-b-older")
+                .withSubject("b-older")
+                .withDate(Date(timeIntervalSince1970: 0.2))
+                .inConversation(other)
+                .build(in: context)
+            try context.obtainPermanentIDs(for: [other, inside, older])
+            return [other.objectID, inside.objectID, older.objectID]
+        }
+        let mergeIn = try await backgroundSave { context in
+            let chat = try XCTUnwrap(try context.existingObject(with: conversation) as? Conversation)
+            for id in otherIDs.dropFirst() {
+                let message = try XCTUnwrap(try context.existingObject(with: id) as? Message)
+                message.conversation = chat
+            }
+            context.delete(try context.existingObject(with: otherIDs[0]))
+            return chat.objectID
+        }
+        viewContext.mergeChanges(fromContextDidSave: mergeIn.notification)
+        await joinTheChangeTasks(of: state)
+        XCTAssertEqual(state.totalMessageCount, 8, "Precondition: the chat did not see the merge")
+
+        let arrival = try await backgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-arrival", date: 8, conversation: conversation, in: context)
+        }
+        viewContext.mergeChanges(fromContextDidSave: arrival.notification)
+        XCTAssertEqual(state.visibleMessages.last?.objectID, arrival.objectID, "The arrival is appended")
+
+        await waitUntil {
+            state.visibleMessages.map(\.objectID).contains(otherIDs[1]) && !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        XCTAssertTrue(state.visibleMessages.map(\.objectID).contains(otherIDs[1]))
+        XCTAssertEqual(state.totalMessageCount, 11)
+    }
+
+    /// The count check after an arrival refuses no append while it waits: a second arrival
+    /// merged straight after the first is appended in its own merge's turn too, with nothing
+    /// fetched on the view context, and the one count that follows agrees.
+    ///
+    /// Revert-check: the check refusing appends while it waits
+    /// (`needsUnclassifiedRefreshCountReconciliation = true` in
+    /// `VirtualScrollState.publishTailAppend`, which the append's guard reads) sends the second
+    /// arrival to the reload: the second assertion fails.
+    func testTwoArrivalsBackToBack_areBothAppendedInTheirMergesTurns() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let loadGenerationBeforeArrivals = state.windowLoadGeneration
+        viewContext.resetRecordedFetches()
+
+        let first = try await mergeBackgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-arrival-1", date: 8, conversation: conversation, in: context)
+        }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, first)
+        let second = try await mergeBackgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-arrival-2", date: 9, conversation: conversation, in: context)
+        }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, second)
+        XCTAssertEqual(viewContext.messageFetches, [])
+
+        await joinTheChangeTasks(of: state)
+        XCTAssertEqual(state.windowLoadGeneration, loadGenerationBeforeArrivals)
+        XCTAssertEqual(state.totalMessageCount, 10)
+    }
+
+    // MARK: - Arrivals dated as the last row
+
+    /// An arrival dated as the window's last row with a larger ID sorts after it: it is
+    /// appended, and handed to auto-read with the layout it is published in.
+    ///
+    /// Revert-check: deciding auto-read by the date alone in
+    /// `VirtualScrollState.newestVisibleInsertedMessageIDsForCurrentConversation`
+    /// (`message.internalDate > lastRow.internalDate`) hands it to nobody; and
+    /// `compareSortOrder` answering `.orderedAscending` for equal dates (`<=` for `<`)
+    /// sends it to the reload.
+    func testSameDateArrivalWithALargerID_isAppended_andHandedToAutoRead() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        var refreshedEvents: [VirtualScrollInsertedMessageRefresh] = []
+        let refreshedEventsCancellable = state.refreshedInsertedMessageEvents.sink {
+            refreshedEvents.append($0)
+        }
+        defer { refreshedEventsCancellable.cancel() }
+
+        let arrivalID = try await mergeBackgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-zz-tie", date: 7, conversation: conversation, in: context)
+        }
+
+        XCTAssertEqual(state.visibleMessages.last?.objectID, arrivalID, "Appended in the merge's turn")
+        XCTAssertEqual(refreshedEvents.last?.messageIDsInLatestWindow, [arrivalID])
+    }
+
+    /// One dated as the last row with a smaller ID sorts before it: the reload places it.
+    ///
+    /// Revert-check: `compareSortOrder` answering `.orderedDescending` for equal dates (`>=`
+    /// for `>`) appends it after the last row.
+    func testSameDateArrivalWithASmallerID_isPlacedBeforeTheLastRow() async throws {
+        let (state, conversation, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+
+        let arrivalID = try await mergeBackgroundSave { context in
+            try Self.insertMessage(id: "virtual-scroll-065", date: 7, conversation: conversation, in: context)
+        }
+
+        XCTAssertNotEqual(state.visibleMessages.last?.objectID, arrivalID, "Not appended at the end")
+        await waitUntil {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [arrivalID, messages[7].objectID] &&
+                !state.isLoadingMore
+        }
+        XCTAssertEqual(Array(state.visibleMessages.map(\.objectID).suffix(2)), [arrivalID, messages[7].objectID])
+    }
+
     // MARK: - Helpers
 
     /// A chat of eight messages opened at its end, the latest window being its last four.
@@ -229,6 +433,55 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             .build(in: context)
         try context.obtainPermanentIDs(for: [message])
         return message.objectID
+    }
+
+    /// Joins every task a change can schedule a reload through, so what follows sees the
+    /// state they left.
+    private func joinTheChangeTasks(of state: VirtualScrollState) async {
+        for _ in 0..<2 {
+            for key in [
+                state.appendedArrivalCountCheckTaskKey,
+                state.datasetReconcileTaskKey,
+                state.unclassifiedRefreshCountTaskKey,
+                state.postSyncValidationTaskKey
+            ] {
+                await state.taskManager.waitForCompletion(of: key)
+            }
+        }
+    }
+
+    private struct SavedChange {
+        let notification: Notification
+        let objectID: NSManagedObjectID
+    }
+
+    /// Runs `change` on a background context and saves it, returning its did-save notification
+    /// unmerged, for a test that merges several in one turn.
+    private func backgroundSave(
+        _ change: @escaping @Sendable (NSManagedObjectContext) throws -> NSManagedObjectID
+    ) async throws -> SavedChange {
+        let background = stack.newBackgroundContext()
+        let saveNotification = ArrivalSaveNotificationRecorder(object: background)
+        let objectID = try await background.perform {
+            let objectID = try change(background)
+            try background.save()
+            return objectID
+        }
+        let notification = try XCTUnwrap(saveNotification.first, "The background save posted no did-save")
+        return SavedChange(notification: notification, objectID: objectID)
+    }
+
+    /// Runs `change` on a background context and saves it, never merging it into the view
+    /// context.
+    private func backgroundSaveIDs(
+        _ change: @escaping @Sendable (NSManagedObjectContext) throws -> [NSManagedObjectID]
+    ) async throws -> [NSManagedObjectID] {
+        let background = stack.newBackgroundContext()
+        return try await background.perform {
+            let ids = try change(background)
+            try background.save()
+            return ids
+        }
     }
 
     /// Runs `change` on a background context, saves it, and merges the save into the view
