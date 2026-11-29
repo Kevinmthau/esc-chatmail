@@ -3330,6 +3330,25 @@ final class AuthSessionTests: XCTestCase {
         )
     }
 
+    // Revert-check: fails if `clearAccountScopedSyncDefaults()` stops calling
+    // `BodyDamageRepairQueue.forget(in:)`. The queue holds the account's Gmail message IDs.
+    func testSignOut_bodyDamageRepairQueue_isRemoved() async {
+        let defaults = makeDefaults()
+        BodyDamageRepairQueue(defaults: defaults).enqueue(["m-1"])
+        XCTAssertNotNil(
+            defaults.object(forKey: BodyDamageRepairQueue.key),
+            "Precondition: the queue is in the injected defaults"
+        )
+        let session = makeAuthSession(userDefaults: defaults)
+
+        await session.signOut()
+
+        XCTAssertNil(
+            defaults.object(forKey: BodyDamageRepairQueue.key),
+            "A sign-out must not leave the account's message IDs in the preferences"
+        )
+    }
+
     func testAccountPreparationReplacesStoreWhenMatchingAndForeignAccountRowsCoexist() async throws {
         let resetScript = AuthSessionStoreResetScript()
         let session = makeAuthSession(

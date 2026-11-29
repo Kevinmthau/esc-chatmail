@@ -4216,6 +4216,131 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
     }
 
+    // MARK: - Damaged body repair (gap-mime-decoding-i18n#5)
+
+    /// A queued message whose stored body shows a wrong decode is fetched again and its row
+    /// rewritten by the run, which still saves and advances as before, and leaves the queue.
+    /// No ledger row is written for it.
+    ///
+    /// Revert-check: the Phase 2c `repairDamagedBodies` call in
+    /// `IncrementalSyncOrchestrator.performSync` (made `.empty`, the row keeps U+FFFD and the
+    /// ID stays queued).
+    @MainActor
+    func testRun_refetchesAQueuedDamagedBody_andSettlesTheQueue() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        try await setBodyText("Caf\u{FFFD} cr\u{FFFD}me", forMessage: "m-damaged")
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-damaged"] = GmailMessageBuilder()
+            .withId("m-damaged")
+            .withThreadId("t-m-damaged")
+            .withLabels(["INBOX"])
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Menu")
+            .withInternalDate(Date(timeIntervalSince1970: 1_700_000_000))
+            .withBodyText("Café crème")
+            .build()
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-damaged"])
+        let bodyText = try await storedBodyText(ofMessage: "m-damaged")
+        XCTAssertEqual(bodyText.map(BodyDamage.isDamaged), false, "The row was rewritten: \(String(describing: bodyText))")
+        XCTAssertTrue(bodyText?.contains("Café crème") == true)
+        XCTAssertEqual(queue.count, 0, "A rewritten row leaves the queue")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "The run saved and advanced as before")
+        let ledgerRows = try await abandonedRowCount()
+        XCTAssertEqual(ledgerRows, 0, "The repair writes nothing to the failure ledger")
+    }
+
+    /// A queued message that is no longer stored is not created: the repair is update-only,
+    /// and the mailbox starts at sign-in.
+    ///
+    /// Revert-check: the `createsMissingMessages` guard in `MessagePersister.persist`
+    /// (dropped, the message is created).
+    @MainActor
+    func testRun_queuedMessageNoLongerStored_isNotCreated() async throws {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-deleted"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-deleted"] = makeFullMessage(id: "m-deleted")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-deleted"], "Positive control: it was fetched")
+        let bodyText = try await storedBodyText(ofMessage: "m-deleted")
+        XCTAssertNil(bodyText)
+        let stored = try await storedMessageExists("m-deleted")
+        XCTAssertFalse(stored, "An update-only refetch never creates a row")
+        XCTAssertEqual(queue.count, 0, "It leaves the queue")
+    }
+
+    /// An app refresh leaves the queue alone, as it leaves the abandoned drain.
+    ///
+    /// Revert-check: the `allowsDeferrableWork` term of Phase 2c (dropped, the refresh fetches).
+    @MainActor
+    func testAppRefresh_leavesTheDamagedBodyQueueAlone() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-damaged"] = makeFullMessage(id: "m-damaged")
+
+        _ = try await makeOrchestrator().performSync(
+            allowsDeferrableWork: false,
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, [])
+        XCTAssertEqual(queue.next(limit: 10), ["m-damaged"])
+    }
+
+    private func setBodyText(_ text: String, forMessage id: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            let message = try XCTUnwrap(context.fetch(request).first)
+            message.bodyText = text
+            try context.save()
+        }
+    }
+
+    private func storedBodyText(ofMessage id: String) async throws -> String? {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            return try context.fetch(request).first?.bodyText
+        }
+    }
+
+    private func storedMessageExists(_ id: String) async throws -> Bool {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            return try context.count(for: request) > 0
+        }
+    }
+
+    private func abandonedRowCount() async throws -> Int {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            try context.count(for: AbandonedSyncMessage.fetchRequest())
+        }
+    }
+
     // MARK: - Fixture
 
     private func seedStoredMessage(id: String, internalDate: Date, isFromMe: Bool) async throws {

@@ -440,6 +440,27 @@ final class IncrementalSyncOrchestrator {
                 detail: "recovered=\(abandonedOutcome.recoveredIds.count) gone=\(abandonedOutcome.goneIds.count) failed=\(abandonedOutcome.failedIds.count) transient=\(abandonedOutcome.transientlyFailedIds.count)"
             )
 
+            // Phase 2c: Fetch again a few stored messages whose bodies show a wrong
+            // charset decode (`BodyDamageRepairQueue`, gap-mime-decoding-i18n#5).
+            // Update-only, outside the failure ledger and the cursor: nothing here
+            // is staged into the tracker, and the queue is settled only once the
+            // run has saved. Not in an app refresh, as the drain above.
+            let bodyDamageTimer = timing.start("bodyDamageRepair")
+            let bodyDamageOutcome = allowsDeferrableWork
+                ? try await repairDamagedBodies(
+                    phaseContext: phaseContext,
+                    excluding: Set(replayPartition.idsToFetch)
+                        .union(abandonedOutcome.recoveredIds)
+                        .union(abandonedOutcome.goneIds)
+                        .union(abandonedOutcome.failedIds)
+                        .union(abandonedOutcome.transientlyFailedIds)
+                )
+                : .empty
+            timing.finish(
+                bodyDamageTimer,
+                detail: "resolved=\(bodyDamageOutcome.resolvedIds.count) failed=\(bodyDamageOutcome.failedIds.count)"
+            )
+
             // Phase 3: Process label changes (AFTER messages are fetched)
             let labelTimer = timing.start("labelProcessing")
             try await labelProcessingPhase.execute(
@@ -701,6 +722,11 @@ final class IncrementalSyncOrchestrator {
                         attemptedDeferredIds: reconciliationResult.attemptedDeferredMissedIds,
                         failedIds: reconciliationResult.failedMissedIds
                     )
+                    // The refetched bodies are in the save above.
+                    self.bodyDamageRepairQueue.settle(
+                        resolved: bodyDamageOutcome.resolvedIds,
+                        failed: bodyDamageOutcome.failedIds
+                    )
                 },
                 recordReconciliation: {
                     self.recordReconciliationTime()
@@ -909,6 +935,74 @@ final class IncrementalSyncOrchestrator {
             goneIds: result.goneIds,
             failedIds: result.failedIds + report.failedIds + report.unprocessableIds,
             transientlyFailedIds: result.transientlyFailedIds
+        )
+    }
+
+    // MARK: - Damaged Body Repair
+
+    private struct BodyDamageRepairOutcome {
+        /// Refetched and rewritten, excluded (now Spam or Trash, its row removed),
+        /// unprocessable, gone from Gmail, or no longer stored: out of the queue.
+        let resolvedIds: [String]
+        /// Not refetched or not rewritten: an attempt spent, kept until the cap.
+        let failedIds: [String]
+
+        static let empty = BodyDamageRepairOutcome(resolvedIds: [], failedIds: [])
+    }
+
+    /// The queue the launch scan fills, in this run's defaults.
+    private var bodyDamageRepairQueue: BodyDamageRepairQueue {
+        BodyDamageRepairQueue(defaults: defaults)
+    }
+
+    /// Fetches up to `SyncConfig.maxBodyDamageRepairsPerSync` queued messages once
+    /// each, through the abandoned drain's fetch, and rewrites their stored rows in
+    /// the sync context, never creating one (`createsMissingMessages: false`): a row
+    /// deleted since the scan stays deleted, as the mailbox starts at sign-in. The
+    /// rows' rewrite is the update path's, which saves the body, re-derives the
+    /// preview and re-stamps the verdict.
+    private func repairDamagedBodies(
+        phaseContext: SyncPhaseContext,
+        excluding fetchedThisRun: Set<String>
+    ) async throws -> BodyDamageRepairOutcome {
+        let ids = bodyDamageRepairQueue.next(
+            limit: SyncConfig.maxBodyDamageRepairsPerSync,
+            excluding: fetchedThisRun
+        )
+        guard !ids.isEmpty else { return .empty }
+
+        log.info("Fetching again \(ids.count) messages whose stored bodies show a wrong charset decode")
+        let result = try await messageFetcher.fetchAbandonedMessages(ids)
+
+        var report = MessagePersistenceReport.empty
+        if !result.fetched.isEmpty {
+            do {
+                report = try await messagePersister.saveMessages(
+                    result.fetched,
+                    labelIds: phaseContext.labelIds,
+                    myAliases: phaseContext.myAliases,
+                    sendAsAliases: phaseContext.sendAsAliases,
+                    modificationTransaction: phaseContext.modificationTransaction,
+                    createsMissingMessages: false,
+                    in: phaseContext.coreDataContext
+                )
+            } catch let apiError as APIError where apiError.isAccountScopedSyncAbort {
+                throw apiError
+            } catch let abort as SyncResourceAbort {
+                throw abort
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Proves nothing about the fetched messages: none of them is
+                // settled, so each is fetched again by a later sync.
+                Log.error("Damaged-body refetch aborted by a persistence failure", category: .sync, error: error)
+                return BodyDamageRepairOutcome(resolvedIds: result.goneIds, failedIds: result.failedIds)
+            }
+        }
+
+        return BodyDamageRepairOutcome(
+            resolvedIds: report.persistedIds + report.excludedIds + report.unprocessableIds + result.goneIds,
+            failedIds: report.failedIds + result.failedIds + result.transientlyFailedIds
         )
     }
 

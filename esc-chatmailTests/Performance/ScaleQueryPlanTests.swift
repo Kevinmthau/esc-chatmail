@@ -1283,4 +1283,61 @@ final class ScaleQueryPlanTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Damaged-body scan
+
+    /// The damage scan walks every received row once (`BodyDamageScan`, architecture review
+    /// 2026-11, gap-mime-decoding-i18n#5), a slice at a time, so each slice must be read off
+    /// the index on `internalDate` in its order, never by sorting ZMESSAGE: a slice that sorted
+    /// the table would sort 120k rows 240 times. Its second read, which of the slice's rows hold
+    /// a mark, looks them up by ID, and only it reads their bodies.
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if a slice stops
+    /// being a range over `internalDate` in date order, or a model version drops that index.
+    func testBodyDamageScanSlices_readTheInternalDateIndexInOrder() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let context = stack.newBackgroundContext()
+
+            var first: BodyDamageScan.Batch?
+            var second: BodyDamageScan.Batch?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                first = try await BodyDamageScan.prepareBatch(in: context, after: nil, limit: 500)
+                second = try await BodyDamageScan.prepareBatch(in: context, after: first?.cursor, limit: 500)
+            }
+
+            XCTAssertEqual(first?.examinedCount, 500, "\(statistics)")
+            XCTAssertEqual(second?.examinedCount, 500, "\(statistics)")
+            let slicePlans = plans.filter {
+                $0.reads("ZMESSAGE") && $0.sql.contains("ORDER BY t0.ZINTERNALDATE DESC")
+            }
+            XCTAssertEqual(slicePlans.count, 2, "\(statistics):\n\(plans)")
+            for plan in slicePlans {
+                // Only the ID tie-break among equal dates may be sorted ("FOR LAST TERM OF
+                // ORDER BY", as the verdict backfill's slices are); never the rows themselves.
+                XCTAssertFalse(
+                    plan.steps.contains { $0.hasPrefix("USE TEMP B-TREE FOR ORDER BY") },
+                    "\(statistics): \(plan.steps)"
+                )
+                XCTAssertTrue(
+                    plan.indexes(on: "ZMESSAGE").contains { $0.hasPrefix("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan.steps)"
+                )
+            }
+            // A slice after a cursor searches the index below it.
+            let cursorPlans = slicePlans.filter { $0.sql.contains("ZINTERNALDATE <=") }
+            XCTAssertEqual(cursorPlans.count, 1, "\(statistics):\n\(plans)")
+            for plan in cursorPlans {
+                XCTAssertTrue(
+                    plan.steps.contains { $0.hasPrefix("SEARCH") && $0.contains("Z_Message_byInternalDate") },
+                    "\(statistics): \(plan.steps)"
+                )
+            }
+            let damagePlans = plans.filter { $0.reads("ZMESSAGE") && $0.sql.contains("ZBODYTEXT") }
+            XCTAssertEqual(damagePlans.count, 2, "\(statistics):\n\(plans)")
+            for plan in damagePlans {
+                XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan.steps)")
+            }
+        }
+    }
 }
