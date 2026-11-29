@@ -841,7 +841,8 @@ final class ConversationListViewModelTests: XCTestCase {
     /// each pop back from a chat) walks no address book; the switch to the Contacts
     /// filter reads it then (architecture review 2026-11, contacts-person#5).
     // Revert-check: `guard self.filterService.currentFilter.requiresContactCache` in
-    // `onAppear`'s deferred setup (each appearance reads the set: one read per appearance).
+    // `onAppear`'s deferred setup (the first appearance reads the set: one read in total,
+    // as the second finds it loaded).
     func testOnAppear_underAll_readsNoContactSet() async throws {
         _ = makeConversation(name: "Alice", snippet: "hello", date: 300)
         try viewContext.save()
