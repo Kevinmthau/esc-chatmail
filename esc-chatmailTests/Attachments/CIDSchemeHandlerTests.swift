@@ -21,6 +21,15 @@ final class CIDSchemeHandlerTests: XCTestCase {
     private var testStack: TestCoreDataStack!
     private var context: NSManagedObjectContext!
 
+    /// The bound on every wait here for something to happen (an answer, a read starting, a fetch
+    /// starting). A passing test never reaches it, because each wait ends as soon as what it waits
+    /// for has happened, so it is generous: CI's macOS runners stall for seconds at a time under
+    /// load, and at 2 seconds `testDuplicateCIDRequestsCoalesceIntoSingleFallbackFetch` failed on
+    /// run 46241768475 (PR 582's iOS job), reported after 12.8 s with both tasks unanswered. A wait
+    /// for something *not* to happen keeps its short length, which is what it asserts: the
+    /// inverted expectation's 0.4 s and the 300 ms windows after a stop.
+    private static let waitBound: TimeInterval = 30
+
     override func setUp() {
         super.setUp()
         testStack = TestCoreDataStack()
@@ -67,7 +76,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [finished], timeout: 2.0)
+        await fulfillment(of: [finished], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(task.response?.mimeType, "image/png")
         XCTAssertEqual(task.receivedData, imageData)
@@ -101,7 +110,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: fallbackTask)
 
-        await fulfillment(of: [fallbackFinished], timeout: 2.0)
+        await fulfillment(of: [fallbackFinished], timeout: Self.waitBound)
         XCTAssertNil(fallbackTask.error)
         XCTAssertEqual(fallbackTask.response?.mimeType, "image/gif")
         XCTAssertEqual(fallbackTask.receivedData, transparentPixel)
@@ -135,7 +144,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: localTask)
 
-        await fulfillment(of: [localFinished], timeout: 2.0)
+        await fulfillment(of: [localFinished], timeout: Self.waitBound)
         XCTAssertNil(localTask.error)
         XCTAssertEqual(localTask.response?.mimeType, "image/png")
         XCTAssertEqual(localTask.receivedData, localData)
@@ -177,7 +186,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [didFinish], timeout: 2.0)
+        await fulfillment(of: [didFinish], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(task.receivedData, imageData)
         XCTAssertEqual(apiClient.getAttachmentCallCount, 1)
@@ -238,7 +247,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [didFinish], timeout: 2.0)
+        await fulfillment(of: [didFinish], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(apiClient.getAttachmentCallCount, 1)
 
@@ -339,7 +348,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
             finished.fulfill()
         }
         handler.webView(WKWebView(), start: task)
-        await fulfillment(of: [finished], timeout: 2.0)
+        await fulfillment(of: [finished], timeout: Self.waitBound)
         return task
     }
 
@@ -387,7 +396,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
                 finished.fulfill()
             }
             handler.webView(WKWebView(), start: task)
-            await fulfillment(of: [finished], timeout: 2.0)
+            await fulfillment(of: [finished], timeout: Self.waitBound)
             XCTAssertEqual(task.response?.mimeType, "image/png")
         }
 
@@ -405,8 +414,10 @@ final class CIDSchemeHandlerTests: XCTestCase {
         let readStarted = expectation(description: "read started")
         let release = DispatchSemaphore(value: 0)
         // A backstop: were the read back on the main thread, its wait would block the thread this
-        // test waits on, and the test would hang instead of failing.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
+        // test waits on, and the test would hang instead of failing. It is as long as the wait
+        // bound, because it must come after the stop: one that fires first releases the read, and the
+        // task can then be answered before it is stopped.
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.waitBound) { release.signal() }
         let handler = CIDSchemeHandler(
             message: nil,
             localResources: [.init(contentID: "slow@example.com", localURL: "slow/path.png", mimeType: "image/png")],
@@ -421,7 +432,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         let webView = WKWebView()
 
         handler.webView(webView, start: task)
-        await fulfillment(of: [readStarted], timeout: 2.0)
+        await fulfillment(of: [readStarted], timeout: Self.waitBound)
         handler.webView(webView, stop: task)
         release.signal()
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -453,7 +464,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         let stack = testStack!
         let readStarted = expectation(description: "read started")
         let release = DispatchSemaphore(value: 0)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { release.signal() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.waitBound) { release.signal() }
         let apiClient = MockGmailAPIClient()
         let handler = CIDSchemeHandler(
             message: message,
@@ -469,7 +480,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         let webView = WKWebView()
 
         handler.webView(webView, start: task)
-        await fulfillment(of: [readStarted], timeout: 2.0)
+        await fulfillment(of: [readStarted], timeout: Self.waitBound)
         handler.webView(webView, stop: task)
         release.signal()
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -523,7 +534,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         )
 
         handler.webView(WKWebView(), start: task)
-        try await waitUntil(timeout: 1.0) {
+        try await waitUntil(timeout: Self.waitBound) {
             apiClient.getAttachmentCallCount == 1
         }
         handler.webView(WKWebView(), stop: task)
@@ -583,7 +594,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         handler.webView(WKWebView(), start: firstTask)
         handler.webView(WKWebView(), start: secondTask)
 
-        await fulfillment(of: [firstFinished, secondFinished], timeout: 2.0)
+        await fulfillment(of: [firstFinished, secondFinished], timeout: Self.waitBound)
         XCTAssertEqual(apiClient.getAttachmentCallCount, 1)
         XCTAssertEqual(firstTask.receivedData, imageData)
         XCTAssertEqual(secondTask.receivedData, imageData)
@@ -636,7 +647,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [didFinish], timeout: 2.0)
+        await fulfillment(of: [didFinish], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(task.receivedData, localData)
         XCTAssertEqual(task.response?.mimeType, "image/png")
@@ -681,7 +692,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [didFinish], timeout: 2.0)
+        await fulfillment(of: [didFinish], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(task.receivedData, localData)
         XCTAssertEqual(task.response?.mimeType, "image/png")
@@ -726,7 +737,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
 
         handler.webView(WKWebView(), start: task)
 
-        await fulfillment(of: [didFinish], timeout: 2.0)
+        await fulfillment(of: [didFinish], timeout: Self.waitBound)
         XCTAssertNil(task.error)
         XCTAssertEqual(task.response?.mimeType, "image/gif")
         XCTAssertNotEqual(task.receivedData, staleData)
@@ -815,7 +826,7 @@ final class CIDSchemeHandlerTests: XCTestCase {
         // took 2.98s instead of ~0.1s). Green runs exit on the first poll after
         // didFinish; bailing on timeout keeps one clear failure instead of four
         // assertions reading a half-finished recovery.
-        guard try await waitUntil(timeout: 15.0, { task.isFinished }) else { return }
+        guard try await waitUntil(timeout: Self.waitBound, { task.isFinished }) else { return }
         let persistedPath: String? = try await testStack.performBackgroundTask { context in
             (try? context.existingObject(with: attachment.objectID) as? Attachment)?.localURL
         }
