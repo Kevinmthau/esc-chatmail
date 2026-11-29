@@ -486,19 +486,25 @@ final class EmailDOMParseAdmissionTests: XCTestCase {
 
     /// Reading every place a formatting tag could start must stay linear
     /// however the reads overlap: in `<b/a=y<b/a=y…` every one runs to the
-    /// end. On its own thread, so a regression fails by timeout.
+    /// end. A growth ratio (`growthRatio`), not a deadline: four times the
+    /// input takes about four times as long, where the reading this replaced
+    /// took about sixteen. It was a 20 s wait, which a loaded CI runner missed
+    /// for a linear estimate.
     /// HONEST SCOPE: the reads are merged by state by construction
     /// (`FormattingAttributeBound`), so no single line reverts to the
-    /// quadratic reading; this pins that the estimate stays fast.
+    /// quadratic reading. Revert-check: reading on from each name start to
+    /// the end of its tag in `FormattingAttributeBound.maximumAttributeCount`
+    /// (what the merge replaced) makes the ratio about 13 (measured; the
+    /// estimate's linear work keeps it under 16).
     func testEstimatedCost_overlappingFormattingTagReadsAfterASelect_isLinear() {
-        let html = "<select><b/a=" + String(repeating: "y<b/a=", count: 200_000)
-        let done = expectation(description: "estimate")
-        let thread = Thread {
-            _ = EmailDOMParseAdmission.estimatedCost(of: html, limit: EmailDOMParseAdmission.maximumBoundForMeasuredParse)
-            done.fulfill()
+        func html(_ count: Int) -> String {
+            "<select><b/a=" + String(repeating: "y<b/a=", count: count)
         }
-        thread.start()
-        wait(for: [done], timeout: 20)
+        let ratio = growthRatio(small: html(5_000), large: html(20_000)) { html in
+            _ = EmailDOMParseAdmission.estimatedCost(of: html, limit: EmailDOMParseAdmission.maximumBoundForMeasuredParse)
+        }
+
+        XCTAssertLessThan(ratio, 8)
     }
 
     /// An ordinary title costs next to nothing, in a body long enough that
@@ -615,11 +621,21 @@ final class EmailDOMParseAdmissionTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(bound, followed, html.debugDescription)
         }
 
-        // Every "<" starts a read that runs to the one ">" at the end.
-        let overlapping = String(repeating: "<a b ", count: 20_000) + ">"
-        let start = Date()
-        _ = EmailDOMParseAdmission.estimatedCost(of: overlapping + "<select>")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        // Every "<" starts a read that runs to the one ">" at the end. A growth
+        // ratio, not the 5 s deadline it was, which a loaded runner can miss
+        // for a linear read (`growthRatio`).
+        // HONEST SCOPE: the readings are merged by state by construction
+        // (`AttributeWorkBound`), so no single line reverts to the quadratic
+        // read. Revert-check: reading on from each name start to the end of
+        // its tag in `AttributeWorkBound` makes the ratio about 12 (measured;
+        // the bound's linear work keeps it under 16).
+        func overlapping(_ count: Int) -> String {
+            String(repeating: "<a b ", count: count) + "><select>"
+        }
+        let ratio = growthRatio(small: overlapping(5_000), large: overlapping(20_000)) { html in
+            _ = EmailDOMParseAdmission.estimatedCost(of: html)
+        }
+        XCTAssertLessThan(ratio, 8)
     }
 
     /// An `html` or `body` start tag gives the root element its names, and
@@ -1349,22 +1365,20 @@ final class EmailDOMParseAdmissionTests: XCTestCase {
     /// The gate runs before every parse, so it must be linear in anything a
     /// sender writes. Reading each tag name to its end made the first scan
     /// quadratic on a run of `<a` with no delimiter: about 3 s for 200 KB in
-    /// a Release build, minutes per parse for a megabyte. Here 400 KB, which
-    /// a linear scan reads in milliseconds and the quadratic one took far
-    /// longer than the timeout. On its own thread, so a regression fails by
-    /// timeout rather than hanging the suite.
-    /// Revert-check: `StartTagCount.nameLengthRead`.
+    /// a Release build, minutes per parse for a megabyte. A growth ratio
+    /// (`growthRatio`), not the 20 s wait it was, which a loaded runner can
+    /// miss for a linear scan.
+    /// Revert-check: `StartTagCount.nameLengthRead` (reading names to their
+    /// end makes the ratio about 17, measured).
     func testEstimatedDepth_delimiterlessTagRun_isLinear() {
-        let html = "<p>hi</p>" + String(repeating: "<a", count: 200_000)
-        let done = expectation(description: "scan")
-        let results = LockedResults()
-        let thread = Thread {
-            results.text = String(EmailDOMParseAdmission.estimatedDepth(of: html))
-            done.fulfill()
+        func html(_ count: Int) -> String {
+            "<p>hi</p>" + String(repeating: "<a", count: count)
         }
-        thread.start()
-        wait(for: [done], timeout: 20)
-        XCTAssertNotNil(results.text)
+        let ratio = growthRatio(small: html(10_000), large: html(40_000)) { html in
+            _ = EmailDOMParseAdmission.estimatedDepth(of: html)
+        }
+
+        XCTAssertLessThan(ratio, 8)
     }
 
     func testEstimatedDepth_simpleShapes_areExactUpToTheFixedAllowance() {

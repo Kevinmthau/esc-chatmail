@@ -98,17 +98,11 @@ extension Log {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Reduces errors to type/domain/code. Avoid logging localized descriptions
-    /// for production diagnostics because provider errors can include sensitive
-    /// request details.
+    /// Reduces an error to its chain of types, domains and codes (`RedactedErrorChain`). Never
+    /// a localized description: provider errors can include sensitive request details. A plain
+    /// error with nothing under it is still exactly `domain#code`.
     static func redact(error: Error?) -> String {
         guard let error else { return "<none>" }
-
-        if let apiError = error as? APIError {
-            return "APIError.\(String(describing: apiError).components(separatedBy: "(").first ?? "unknown")"
-        }
-
-        let nsError = error as NSError
-        return "\(nsError.domain)#\(nsError.code)"
+        return RedactedErrorChain.describe(error)
     }
 }
