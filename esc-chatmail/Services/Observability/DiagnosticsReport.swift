@@ -13,13 +13,18 @@ import Foundation
 /// `health` is `MailboxHealthSnapshot` (architecture review 2026-11, observability-errors#3),
 /// read when the report is made, and these fields and nothing else. Each value is a number, or
 /// `"unreadable"` where its read failed, never 0 for a failed read:
-/// - `availability`: `available`, or `signedOut` or `leaseRefused`, when it is the only field;
+/// - `availability`: `available`, or `signedOut` or `leaseRefused`, when it is the only field.
+///   `signedOut` is no published session (a held account included). A session whose credentials
+///   were revoked is still read: its mail is still on the device, it is this account's, and why
+///   it stopped syncing is what the counts help tell;
 /// - `messages`, `conversations`: rows;
-/// - `attachmentsByState`: attachment rows by state (`queued`, `uploading`, `uploaded`,
-///   `failed`, `downloaded`);
-/// - `syncLedger`: `AbandonedSyncMessage` rows `deferred`, `abandoned`, `exhausted`, `stalled`;
-/// - `pendingActionsByStatus`: pending actions by status (`pending`, `processing`, `failed`,
-///   `completed`, `abandoned`);
+/// - `attachmentsByState`: attachment rows by `Attachment.State` (`queued`, `uploading`,
+///   `uploaded`, `failed`, `downloaded`), and `other` for a state no case names; they sum to the
+///   attachment rows;
+/// - `syncLedger`: `AbandonedSyncMessage` rows `deferred`, `exhausted`, `stalled` and `abandoned`,
+///   disjoint and summing to the ledger: `abandoned` is every row that is none of the other three;
+/// - `pendingActionsByStatus`: pending actions by `PendingAction.Status` (`pending`,
+///   `processing`, `failed`, `completed`, `abandoned`);
 /// - `outboundSends`: send records `sending`, `deliveryUnknown`, `notSent`;
 /// - `syncFailureStrikes`: the escape hatch's strike count for the account signed in;
 /// - `accountCursorStored`: 1 where the Account row holds a history cursor, else 0;

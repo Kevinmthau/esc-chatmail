@@ -32,11 +32,13 @@ struct MailboxHealthSnapshot: Equatable, Sendable {
     var availability: Availability
     var messages: Reading = .unreadable
     var conversations: Reading = .unreadable
-    /// Attachment rows by `Attachment.State`, keyed by its raw value.
+    /// Attachment rows by `Attachment.State`, keyed by its raw value, and `other` for a state no
+    /// case names: they sum to the attachment rows.
     var attachmentsByState: [String: Reading] = [:]
-    /// Sync ledger rows (`AbandonedSyncMessage`): `deferred`, `abandoned` (a nil state
-    /// included), `exhausted` (`exhaustedPredicate`) and `stalled` (failed in the drain and
-    /// abandoned more than `SyncConfig.abandonedMessageStalledAge` ago, not yet exhausted).
+    /// Sync ledger rows (`AbandonedSyncMessage`) in four disjoint parts that sum to the ledger:
+    /// `deferred`, `exhausted` (`exhaustedPredicate`), `stalled` (failed in the drain and
+    /// abandoned more than `SyncConfig.abandonedMessageStalledAge` ago, not exhausted) and
+    /// `abandoned`, every other row.
     var syncLedger: [String: Reading] = [:]
     /// Pending actions by `PendingAction.Status`, keyed by its raw value.
     var pendingActionsByStatus: [String: Reading] = [:]

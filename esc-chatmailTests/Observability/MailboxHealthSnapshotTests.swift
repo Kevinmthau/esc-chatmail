@@ -39,6 +39,7 @@ final class MailboxHealthSnapshotTests: XCTestCase {
             AttachmentBuilder().downloaded().forMessage(message).build(in: context)
             AttachmentBuilder().downloaded().forMessage(message).build(in: context)
             AttachmentBuilder().failed().forMessage(message).build(in: context)
+            AttachmentBuilder().forMessage(message).build(in: context).stateRaw = "a state no case names"
             Self.insertLedgerRow(state: "deferred", retryCount: 0, in: context, now: now)
             Self.insertLedgerRow(state: nil, retryCount: 0, in: context, now: now)
             Self.insertLedgerRow(state: "abandoned", retryCount: Int16(SyncConfig.maxAbandonedMessageRetries), in: context, now: now)
@@ -68,10 +69,16 @@ final class MailboxHealthSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.attachmentsByState["downloaded"], .value(2))
         XCTAssertEqual(snapshot.attachmentsByState["failed"], .value(1))
         XCTAssertEqual(snapshot.attachmentsByState["uploading"], .value(0))
-        // Revert-check: dropping the `state == nil` disjunct from the `abandoned` count makes it 2.
+        // Revert-check: dropping the `other` count from `attachmentCounts` fails this, and the
+        // counts no longer sum to the five rows.
+        XCTAssertEqual(snapshot.attachmentsByState["other"], .value(1))
+        XCTAssertEqual(Self.sum(snapshot.attachmentsByState), 5)
+        // Revert-check: counting `abandoned` as `state == nil OR state == abandoned` again makes
+        // it 3, the exhausted and the stalled row counted twice.
         XCTAssertEqual(snapshot.syncLedger, [
-            "deferred": .value(1), "abandoned": .value(3), "exhausted": .value(1), "stalled": .value(1)
+            "deferred": .value(1), "abandoned": .value(1), "exhausted": .value(1), "stalled": .value(1)
         ])
+        XCTAssertEqual(Self.sum(snapshot.syncLedger), 4, "The four parts are the ledger")
         XCTAssertEqual(snapshot.outboundSends, [
             "sending": .value(1), "deliveryUnknown": .value(1), "notSent": .value(2)
         ])
@@ -81,6 +88,69 @@ final class MailboxHealthSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.volumeFreeBytes, .value(11 * 100 * 1024 * 1024), "Rounded down to 100 MB")
         XCTAssertEqual(snapshot.buildModelOrdinal, .value(8))
         XCTAssertEqual(snapshot.storeFileBytes, .unreadable, "An in-memory store has no file")
+    }
+
+    /// SQLite answers a comparison with NULL with no answer, so a row from before model 3, whose
+    /// state is nil, is counted only through the `state == nil` disjuncts.
+    ///
+    /// Revert-check: dropping `state == nil OR` from the `abandoned` count's `notDeferred` term
+    /// counts the nil-state row nowhere on SQLite (the in-memory store reads nil as unequal).
+    func testRead_onSQLite_countsANilStateLedgerRowAsAbandoned() async throws {
+        testStack = TestCoreDataStack(storeKind: .sqlite)
+        let context = testStack.newBackgroundContext()
+        try await context.perform { [now] in
+            Self.insertLedgerRow(state: nil, retryCount: 0, in: context, now: now)
+            Self.insertLedgerRow(state: "deferred", retryCount: 0, in: context, now: now)
+            try context.save()
+        }
+
+        let snapshot = await makeReader().read()
+
+        XCTAssertEqual(snapshot.syncLedger, [
+            "deferred": .value(1), "abandoned": .value(1), "exhausted": .value(0), "stalled": .value(0)
+        ])
+    }
+
+    /// One lease left held keeps every later sign-out waiting in `beginQuiescence()` for good.
+    ///
+    /// Revert-check: dropping `endRun(lease)` from `MailboxHealthSnapshotReader.read` fails this:
+    /// the quiescence never returns.
+    func testRead_releasesItsLease_soATransitionCanDrain() async {
+        let coordinator = SyncRunCoordinator()
+        _ = await makeReader(syncRunCoordinator: coordinator).read()
+        _ = await makeReader(accountEmail: nil, syncRunCoordinator: coordinator).read()
+
+        let drained = Drained()
+        let quiescence = Task {
+            await coordinator.beginQuiescence()
+            await drained.mark()
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !(await drained.isDrained) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let isDrained = await drained.isDrained
+        XCTAssertTrue(isDrained, "The snapshot's lease is still held")
+        if isDrained {
+            await coordinator.endQuiescence()
+        } else {
+            quiescence.cancel()
+        }
+    }
+
+    /// A stored last-sync time `Int` cannot hold the distance to is no age, never a trap.
+    ///
+    /// Revert-check: answering 0 for a value `Int` cannot hold, in place of nil
+    /// (`MailboxHealthSnapshotReader.secondsSince`), fails this. (The plain `Int(_:)` it replaces
+    /// traps there instead, which is not run here: it would crash the test host.)
+    func testSecondsSince_aValueThatIsNoTime_isNil() {
+        XCTAssertNil(MailboxHealthSnapshotReader.secondsSince(0, now: now))
+        XCTAssertNil(MailboxHealthSnapshotReader.secondsSince(.nan, now: now))
+        XCTAssertNil(MailboxHealthSnapshotReader.secondsSince(.infinity, now: now))
+        XCTAssertNil(MailboxHealthSnapshotReader.secondsSince(1e300, now: now), "Too far for Int")
+        XCTAssertEqual(MailboxHealthSnapshotReader.secondsSince(now.timeIntervalSince1970 - 90.5, now: now), 90)
+        XCTAssertEqual(MailboxHealthSnapshotReader.secondsSince(now.timeIntervalSince1970 + 60, now: now), -60)
     }
 
     /// The strike count is this account's, read with nothing staged; another account's row is
@@ -207,6 +277,15 @@ final class MailboxHealthSnapshotTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private static func sum(_ readings: [String: MailboxHealthSnapshot.Reading]) -> Int? {
+        var total = 0
+        for reading in readings.values {
+            guard case .value(let value) = reading else { return nil }
+            total += value
+        }
+        return total
+    }
+
     private func makeReader(
         accountEmail: String? = "me@example.com",
         syncRunCoordinator: SyncRunCoordinator = SyncRunCoordinator()
@@ -247,5 +326,14 @@ final class MailboxHealthSnapshotTests: XCTestCase {
         record.hidden = false
         record.newlyInsertedConversation = false
         record.remoteCommittedMessageId = messageID
+    }
+}
+
+/// Whether a quiescence the test started has returned.
+private actor Drained {
+    private(set) var isDrained = false
+
+    func mark() {
+        isDrained = true
     }
 }

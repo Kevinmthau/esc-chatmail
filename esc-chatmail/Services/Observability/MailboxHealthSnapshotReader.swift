@@ -29,15 +29,29 @@ struct MailboxHealthSnapshotReader {
     /// The rounding of the volume's free space.
     static let freeSpaceGranularity: Int64 = 100 * 1024 * 1024
 
+    /// Seconds from a stored last-sync time to `now`, nil where none is stored (0) or where the
+    /// stored value is not a time `Int` can hold the distance to (not finite, or absurdly far),
+    /// which `Int(_:)` would trap on.
+    static func secondsSince(_ stored: TimeInterval, now: Date) -> Int? {
+        guard stored.isFinite, stored > 0 else { return nil }
+        return Int(exactly: (now.timeIntervalSince1970 - stored).rounded(.towardZero))
+    }
+
+    /// The account is asked for once the lease is held, so a transition that starts between the
+    /// two cannot pair one account's address with the next one's store. Every path that took the
+    /// lease ends it: one left held would keep every later sign-out waiting in
+    /// `beginQuiescence()` for good.
     func read() async -> MailboxHealthSnapshot {
-        guard let accountEmail = await accountEmail() else {
-            return MailboxHealthSnapshot(availability: .signedOut)
-        }
         guard let request = await syncRunCoordinator.makeAccountWorkRequest(),
               let lease = await syncRunCoordinator.acquireAccountWorkLease(kind: .maintenance, for: request) else {
             return MailboxHealthSnapshot(availability: .leaseRefused)
         }
-        let snapshot = await readStore(accountEmail: accountEmail)
+        let snapshot: MailboxHealthSnapshot
+        if let accountEmail = await accountEmail() {
+            snapshot = await readStore(accountEmail: accountEmail)
+        } else {
+            snapshot = MailboxHealthSnapshot(availability: .signedOut)
+        }
         await syncRunCoordinator.endRun(lease)
         return snapshot
     }
@@ -56,11 +70,7 @@ struct MailboxHealthSnapshotReader {
             }
             snapshot.messages = Self.count("Message", nil, in: context)
             snapshot.conversations = Self.count("Conversation", nil, in: context)
-            for state in Self.attachmentStates {
-                snapshot.attachmentsByState[state] = Self.count(
-                    "Attachment", NSPredicate(format: "stateRaw == %@", state), in: context
-                )
-            }
+            snapshot.attachmentsByState = Self.attachmentCounts(in: context)
             snapshot.syncLedger = Self.syncLedgerCounts(now: now, in: context)
             for status in Self.pendingActionStatuses {
                 snapshot.pendingActionsByStatus[status] = Self.count(
@@ -85,7 +95,7 @@ struct MailboxHealthSnapshotReader {
             }
             return snapshot
         }
-        snapshot.secondsSinceLastSuccessfulSync = lastSync > 0 ? Int(now.timeIntervalSince1970 - lastSync) : nil
+        snapshot.secondsSinceLastSuccessfulSync = Self.secondsSince(lastSync, now: now)
         snapshot.volumeFreeBytes = freeBytes.map {
             .value(Int($0 / Self.freeSpaceGranularity * Self.freeSpaceGranularity))
         } ?? .unreadable
