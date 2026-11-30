@@ -58,7 +58,10 @@ extension MessagePersister {
         // prefetch failed, not that the store has no labels, so it narrows
         // nothing.
         let messageLabelIds = Set(processedMessage.labelIds)
-        let availableLabelIds = labelIds.flatMap { $0.isEmpty ? nil : messageLabelIds.intersection($0) } ?? messageLabelIds
+        // System labels are flags (`SystemLabel`), read from Gmail's IDs
+        // below; only user labels have rows to read.
+        let userLabelIds = messageLabelIds.filter { !SystemLabel.isReserved($0) }
+        let availableLabelIds = labelIds.flatMap { $0.isEmpty ? nil : userLabelIds.intersection($0) } ?? userLabelIds
         let labelObjectIDs: [String: NSManagedObjectID] = try await context.perform {
             try self.fetchLabelsByIdsOrThrow(availableLabelIds, in: context).mapValues(\.objectID)
         }
@@ -163,9 +166,10 @@ extension MessagePersister {
                 in: context
             )
 
-            let hasInboxLabel = messageLabelIds.contains("INBOX")
-            var addedLabelIds: [String] = []
-            for labelId in processedMessage.labelIds {
+            message.setSystemLabels(fromGmailLabelIDs: messageLabelIds)
+            let hasInboxLabel = message.hasInboxLabel
+            var addedLabelIds = message.systemLabelIDs.sorted()
+            for labelId in processedMessage.labelIds where !SystemLabel.isReserved(labelId) {
                 if let label = effectiveLabelCache[labelId] {
                     message.addToLabels(label)
                     addedLabelIds.append(labelId)

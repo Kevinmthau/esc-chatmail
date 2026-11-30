@@ -257,6 +257,9 @@ final class Dependencies: ObservableObject {
             },
             makeComposeAttachmentManager: { [self] in
                 makeComposeAttachmentManager()
+            },
+            currentAccountEmail: { [authSession] in
+                authSession.userEmail
             }
         )
     }

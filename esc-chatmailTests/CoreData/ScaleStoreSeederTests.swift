@@ -115,8 +115,11 @@ final class ScaleStoreSeederTests: XCTestCase {
         XCTAssertEqual(try count("Person", in: context), Self.shape.personCount)
         XCTAssertEqual(try count("Account", in: context), 1)
         XCTAssertEqual(try count("MessageParticipant", in: context), manifest.messageParticipantCount)
+        // The seeder joins INBOX as builds before model 10 did; the load's
+        // conversion (`ScaleStoreTemplate`) moves it to the flag.
         XCTAssertEqual(
-            try count("Message", MessagePredicates.inbox, in: context), manifest.inboxMessageCount
+            try count("Message", NSPredicate(format: "ANY labels.id == %@", "INBOX"), in: context),
+            manifest.inboxMessageCount
         )
         XCTAssertEqual(
             try count("Message", MessagePredicates.unread, in: context), manifest.unreadMessageCount
@@ -144,6 +147,33 @@ final class ScaleStoreSeederTests: XCTestCase {
             return labels.reduce(0) { $0 + ($1.messages?.count ?? 0) }
         }
         XCTAssertEqual(memberships, manifest.labelMembershipCount)
+    }
+
+    /// What `ScaleStoreTemplate` does to the seeded store before any test
+    /// reads it, as the app's load does to a store from before model 10: the
+    /// system labels become flags and their rows and joins go.
+    ///
+    /// Revert-check: the batch delete in
+    /// `SystemLabelFlagConversion.convertIfNeeded`. Without it the system rows
+    /// and their joins stay.
+    func testSeed_thenTheConversion_leavesTheSystemLabelsAsFlags() throws {
+        let stack = TestCoreDataStack(storeKind: .sqlite)
+        let manifest = try ScaleStoreSeeder.seed(Self.shape, in: stack.newBackgroundContext())
+        let coordinator = stack.persistentContainer.persistentStoreCoordinator
+        let storeURL = try XCTUnwrap(coordinator.persistentStores.first?.url)
+
+        let outcome = try SystemLabelFlagConversion.convertIfNeeded(storeAt: storeURL, in: coordinator)
+
+        XCTAssertEqual(outcome.flaggedMessageCounts[.inbox], manifest.inboxMessageCount)
+        XCTAssertEqual(outcome.removedLabelRowCount, ScaleStorePlan.labelIDs.count)
+        let context = stack.newBackgroundContext()
+        XCTAssertEqual(try count("Message", MessagePredicates.inbox, in: context), manifest.inboxMessageCount)
+        XCTAssertEqual(try count("Label", in: context), 0)
+        XCTAssertEqual(
+            try count("Message", NSPredicate(format: "labels.@count > 0"), in: context),
+            0,
+            "A system label's join row was left"
+        )
     }
 
     /// Each conversation's own row agrees with its messages, which is what

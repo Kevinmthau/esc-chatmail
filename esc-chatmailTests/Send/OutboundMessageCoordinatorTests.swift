@@ -2205,7 +2205,8 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
         senderName: String?,
         optimisticConversation: OptimisticConversationReference?,
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
-        forwardEnvelope: StoredForwardEnvelope?
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
     ) async throws -> OptimisticSendHandle {
         if let optimisticCreationGate {
             await optimisticCreationGate.waitUntilReleased()

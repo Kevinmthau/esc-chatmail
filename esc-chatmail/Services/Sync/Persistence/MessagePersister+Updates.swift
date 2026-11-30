@@ -210,7 +210,7 @@ extension MessagePersister {
                 (listRouting.destinationObjectID == nil || routingDestination != nil)
 
             let previousWasUnread = existingMessage.isUnread
-            let previousHadInboxLabel = existingMessage.labels?.contains { $0.id == "INBOX" } ?? false
+            let previousHadInboxLabel = existingMessage.hasInboxLabel
             let previousSnippet = existingMessage.snippet
             let previousBodyText = existingMessage.bodyText
             let previousChatPreviewText = existingMessage.chatPreviewText
@@ -457,6 +457,7 @@ extension MessagePersister {
                 if existingMessage.isUnread != processedMessage.isUnread {
                     existingMessage.isUnread = processedMessage.isUnread
                 }
+                existingMessage.setSystemLabels(fromGmailLabelIDs: labelDiff.systemLabelIDs)
                 for label in labelDiff.removals {
                     existingMessage.removeFromLabels(label)
                 }
@@ -469,7 +470,7 @@ extension MessagePersister {
                     category: .sync
                 )
             }
-            let currentHasInboxLabel = existingMessage.labels?.contains { $0.id == "INBOX" } ?? false
+            let currentHasInboxLabel = existingMessage.hasInboxLabel
 
             var existingAttachmentIds = Set(existingMessage.attachmentsArray.compactMap(\.id))
             var existingContentIds = Set(

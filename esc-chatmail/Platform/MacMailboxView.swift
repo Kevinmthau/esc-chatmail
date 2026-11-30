@@ -26,6 +26,11 @@ struct MacMailboxView: View {
 
     @State private var selection: Set<NSManagedObjectID> = []
     @State private var showingComposer = false
+    /// The stored compose draft the launch re-opened (`ComposeDraftRestorePolicy`).
+    @State private var restoredComposeDraft: RestoredComposeDraft?
+    /// This mount's identity for the stored draft's one re-open (`ComposeSheetDirectory`): a
+    /// remount, as after a sign-in, asks again.
+    @State private var composeDraftMailboxMount = UUID()
     @State private var pendingConversationReference: ConversationReference?
     /// Which columns the split view shows. Both, except for the one update in which the split
     /// view reports its sidebar closed (`MacSidebarVisibilityPolicy`), which the user can no
@@ -132,6 +137,16 @@ struct MacMailboxView: View {
                 }
             )
         }
+        .appSheet(item: $restoredComposeDraft, mac: { _ in .sized(.compose) }, onDismiss: handleComposerDismiss) { draft in
+            ComposeView(
+                restoring: draft,
+                deps: deps,
+                onSendConversation: { conversationReference in
+                    openConversationIfAvailable(conversationReference)
+                }
+            )
+        }
+        .onAppear { reopenStoredComposeDraftIfOwed() }
         .conversationListLifecycle(
             viewModel: viewModel,
             abandonedActions: abandonedActions,
@@ -224,6 +239,19 @@ struct MacMailboxView: View {
     private func handleComposerDismiss() {
         guard let conversationReference = pendingConversationReference else { return }
         openConversationIfAvailable(conversationReference)
+    }
+
+    /// Re-opens the compose draft a quit or a crash with its sheet open left behind, at this
+    /// mailbox's first appearance and over no other sheet (`ComposeSheetDirectory.draftToReopen`).
+    private func reopenStoredComposeDraftIfOwed() {
+        guard restoredComposeDraft == nil,
+              let draft = ComposeSheetDirectory.shared.draftToReopen(
+                  forMailboxMount: composeDraftMailboxMount,
+                  in: viewContext,
+                  canAccessMailbox: authSession.canAccessMailbox,
+                  hasSheetUp: showingComposer || FocusedWindowSheet.isAttached
+              ) else { return }
+        restoredComposeDraft = draft
     }
 
     /// Selects the conversation a new message went to. If it is not resolvable yet, tries again

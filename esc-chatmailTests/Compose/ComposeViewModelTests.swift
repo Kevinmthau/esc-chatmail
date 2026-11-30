@@ -163,7 +163,9 @@ final class ComposeViewModelTests: XCTestCase {
         )
     }
 
-    func testForwardSetupCopiesInlineResourcesAndDiscardDeletesOnlyDraftCopies() throws {
+    /// The sheet's end with nothing of the user's in it stores no draft and deletes the copies
+    /// it made, after its last save (`ComposeViewModel.keepStoredDraftAndLetGo`).
+    func testForwardSetupCopiesInlineResourcesAndDiscardDeletesOnlyDraftCopies() async throws {
         let deps = makeDependencies(authSession: makeTestAuthSession(userEmail: "me@example.com"))
         AttachmentPaths.setupDirectories()
         let sourcePath = AttachmentPaths.originalPath(idOrUUID: UUID().uuidString, ext: "png")
@@ -199,6 +201,7 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertEqual(AttachmentPaths.loadData(from: resource.localURL), sourceData)
 
         viewModel.presentationDidDisappear(isPresented: false)
+        await viewModel.pendingDraftSave?.value
 
         XCTAssertNil(AttachmentPaths.loadData(from: resource.localURL))
         XCTAssertEqual(AttachmentPaths.loadData(from: sourcePath), sourceData)
@@ -525,6 +528,68 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.errorAlert?.message, TestSendError.failed.localizedDescription)
     }
 
+    /// A sheet taken down while it sends, whose send then fails, keeps the user's draft: the
+    /// teardown was not the user's discard, and the failed send leaves the text the sheet's.
+    ///
+    /// Revert-check: drop the `endedDuringSend` branch from `ComposeViewModel.send`'s `defer`
+    /// (nothing is saved, and the text is lost).
+    func testSheetEndedDuringASend_thatFails_keepsTheDraft() async throws {
+        let coordinator = MockOutboundMessageCoordinator()
+        coordinator.suspendsSend = true
+        coordinator.errorAfterResume = TestSendError.failed
+        let tokenManager = MockTokenManager()
+        let deps = Dependencies(
+            authSession: makeTestAuthSession(userEmail: "me@example.com"),
+            tokenManager: tokenManager,
+            gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
+            outboundMessageCoordinator: coordinator
+        )
+        // The draft is written to a store of the test's own, through its own directory, gate and
+        // write tracker: only the mock coordinator comes from `deps`.
+        let stack = TestCoreDataStack(storeKind: .sqlite)
+        let context = stack.makeMainQueueViewContext()
+        let base = deps.makeComposeDependencies()
+        let viewModel = ComposeViewModel(
+            mode: .newMessage,
+            dependencies: ComposeDependencies(
+                storage: StorageDependencies(
+                    viewContext: context,
+                    makeBackgroundContext: base.storage.makeBackgroundContext,
+                    saveIfNeeded: base.storage.saveIfNeeded,
+                    migrationFlags: base.storage.migrationFlags,
+                    personCache: base.storage.personCache,
+                    profilePhotoResolver: base.storage.profilePhotoResolver
+                ),
+                messaging: base.messaging,
+                makeRecipientManager: base.makeRecipientManager,
+                makeContactAutocompleteService: base.makeContactAutocompleteService,
+                makeComposeAttachmentManager: {
+                    ComposeAttachmentManager(viewContext: context, leaseRegistry: ComposeAttachmentLeaseRegistry())
+                },
+                currentAccountEmail: { "me@example.com" }
+            ),
+            draftSerializer: ConversationRollupMutationSerializer(),
+            draftWriteTracker: ReplyDraftWriteTracker(),
+            sheetDirectory: ComposeSheetDirectory()
+        )
+        viewModel.presentationDidAppear()
+        viewModel.setupForMode()
+        viewModel.addRecipient(email: "friend@example.com")
+        viewModel.body = "Kept through a failed send"
+
+        let sendTask = Task { await viewModel.send() }
+        await waitUntil { coordinator.lastRequest != nil }
+        viewModel.presentationDidDisappear(isPresented: false)
+        coordinator.resumeSend()
+        let didSend = await sendTask.value
+        await viewModel.pendingDraftSave?.value
+
+        XCTAssertFalse(didSend)
+        let kept = try XCTUnwrap(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(kept.draftID, viewModel.draftID)
+        XCTAssertEqual(kept.snapshot.body, "Kept through a failed send")
+    }
+
     func testSuccessfulForwardCannotSubmitASecondQueuedSend() async {
         let coordinator = MockOutboundMessageCoordinator()
         let tokenManager = MockTokenManager()
@@ -791,6 +856,8 @@ private final class MockOutboundMessageCoordinator: OutboundMessageCoordinating 
     private(set) var sendCount = 0
     var suspendsSend = false
     var errorToThrow: Error?
+    /// Thrown once a suspended send is resumed: a send that fails after the sheet has gone.
+    var errorAfterResume: Error?
     private var sendContinuation: CheckedContinuation<Void, Never>?
 
     init() {
@@ -812,6 +879,9 @@ private final class MockOutboundMessageCoordinator: OutboundMessageCoordinating 
             await withCheckedContinuation { continuation in
                 sendContinuation = continuation
             }
+        }
+        if let errorAfterResume {
+            throw errorAfterResume
         }
         let message = coreDataStack.viewContext.insertTestObject(Message.self)
         message.id = "optimistic-1"

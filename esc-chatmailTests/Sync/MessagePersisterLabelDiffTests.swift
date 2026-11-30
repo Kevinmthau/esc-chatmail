@@ -5,7 +5,9 @@ import CoreData
 /// What a refetch of a stored message writes to its labels
 /// (`ExistingMessageLabelDiff`, architecture review 2026-11,
 /// `sync-persist-path#1`): nothing where Gmail reports what the row holds, and
-/// only the difference where it does not.
+/// only the difference where it does not. Since model 10 the diff is of user
+/// labels alone, so the tests name user labels; system labels are flags
+/// (`SystemLabel`), which the last test covers.
 ///
 /// The store is SQLite and each update runs in a context that has read
 /// nothing, as a sync run's does, so whether a label's `messages` is still a
@@ -175,13 +177,13 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
     /// labels' members and fetches the Label rows.
     func testRefetch_unchangedLabels_readsNoLabelAndWritesNone() async throws {
         let labelObjectIDs = try seedMessage(
-            storedLabelIDs: ["INBOX", "UNREAD"],
-            rowLabelIDs: ["INBOX", "UNREAD"],
+            storedLabelIDs: ["Label_A", "Label_B"],
+            rowLabelIDs: ["Label_A", "Label_B"],
             isUnread: true
         )
         let context = makeUpdateContext()
 
-        let outcome = await update(refetch(labelIDs: ["INBOX", "UNREAD"], isUnread: true), in: context)
+        let outcome = await update(refetch(labelIDs: ["Label_A", "Label_B"], isUnread: true), in: context)
 
         XCTAssertEqual(outcome, .updated)
         XCTAssertEqual(context.failedFetches, 0, "An unchanged refetch read Label rows")
@@ -193,28 +195,28 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
         }
     }
 
-    /// Revert-check: `ExistingMessageLabelDiff` (the kept INBOX). With the old
-    /// replace-all the INBOX label is removed and added back, and its members
+    /// Revert-check: `ExistingMessageLabelDiff` (the kept label). With the old
+    /// replace-all the kept label is removed and added back, and its members
     /// are read.
     func testRefetch_changedLabels_landExactlyAndLeaveTheKeptLabelUnwritten() async throws {
         let labelObjectIDs = try seedMessage(
-            storedLabelIDs: ["INBOX", "UNREAD", "CATEGORY_UPDATES"],
-            rowLabelIDs: ["INBOX", "UNREAD", "CATEGORY_UPDATES", "STARRED"],
+            storedLabelIDs: ["Label_A", "Label_B", "Label_C"],
+            rowLabelIDs: ["Label_A", "Label_B", "Label_C", "Label_D"],
             isUnread: true
         )
-        let inboxObjectID = labelObjectIDs[0]
+        let keptObjectID = labelObjectIDs[0]
         let context = makeUpdateContext()
         context.failsFetches = false
 
-        let outcome = await update(refetch(labelIDs: ["INBOX", "STARRED"], isUnread: false), in: context)
+        let outcome = await update(refetch(labelIDs: ["Label_A", "Label_D"], isUnread: false), in: context)
 
         XCTAssertEqual(outcome, .updated)
         let state = try await labelState(in: context)
-        XCTAssertEqual(state.storedLabelIDs, ["INBOX", "STARRED"])
+        XCTAssertEqual(state.storedLabelIDs, ["Label_A", "Label_D"])
         XCTAssertFalse(state.isUnread)
-        XCTAssertEqual(state.membersAreFault[inboxObjectID], true, "The kept INBOX label was written")
+        XCTAssertEqual(state.membersAreFault[keptObjectID], true, "The kept label was written")
         try await context.perform { try context.save() }
-        try XCTAssertEqual(storedLabelIDs(), ["INBOX", "STARRED"])
+        try XCTAssertEqual(storedLabelIDs(), ["Label_A", "Label_D"])
     }
 
     /// A label Gmail reports that this store has no row for (made in Gmail
@@ -222,22 +224,22 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
     ///
     /// Revert-check: the `missingIDs` read in `ExistingMessageLabelDiff.plan`.
     /// Diff the reported IDs as strings instead (rewrite whenever they are not
-    /// the stored IDs) and every refetch of this message rewrites INBOX.
+    /// the stored IDs) and every refetch of this message rewrites Label_A.
     func testRefetch_reportedLabelWithNoRow_isNoDifference() async throws {
         let labelObjectIDs = try seedMessage(
-            storedLabelIDs: ["INBOX"],
-            rowLabelIDs: ["INBOX"],
+            storedLabelIDs: ["Label_A"],
+            rowLabelIDs: ["Label_A"],
             isUnread: false
         )
         let context = makeUpdateContext()
         context.failsFetches = false
 
-        let outcome = await update(refetch(labelIDs: ["INBOX", "Label_not_synced_yet"], isUnread: false), in: context)
+        let outcome = await update(refetch(labelIDs: ["Label_A", "Label_not_synced_yet"], isUnread: false), in: context)
 
         XCTAssertEqual(outcome, .updated)
         let state = try await labelState(in: context)
         XCTAssertEqual(state.storedLabelObjectIDs, Set(labelObjectIDs))
-        XCTAssertEqual(state.membersAreFault[labelObjectIDs[0]], true, "INBOX was written for a label with no row")
+        XCTAssertEqual(state.membersAreFault[labelObjectIDs[0]], true, "Label_A was written for a label with no row")
     }
 
     /// Two Label rows for one ID are legal until the merge pass repairs them.
@@ -260,15 +262,15 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
     /// context refuses.
     func testRefetch_duplicateLabelRows_keepTheStoredDuplicate() async throws {
         let labelObjectIDs = try seedMessage(
-            storedLabelIDs: ["INBOX"],
-            rowLabelIDs: ["INBOX", "INBOX"],
+            storedLabelIDs: ["Label_A"],
+            rowLabelIDs: ["Label_A", "Label_A"],
             isUnread: false
         )
         let storedDuplicate = labelObjectIDs[1]
         let context = makeUpdateContext()
         context.failsFetches = false
 
-        let outcome = await update(refetch(labelIDs: ["INBOX"], isUnread: false), in: context)
+        let outcome = await update(refetch(labelIDs: ["Label_A"], isUnread: false), in: context)
 
         XCTAssertEqual(outcome, .updated)
         let state = try await labelState(in: context)
@@ -287,15 +289,15 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
     /// body and the new snippet, and reports the message persisted.
     func testSaveMessages_failedLabelRead_reportsFailedAndLeavesTheRowAsItWas() async throws {
         let labelObjectIDs = try seedMessage(
-            storedLabelIDs: ["INBOX"],
-            rowLabelIDs: ["INBOX", "STARRED"],
+            storedLabelIDs: ["Label_A"],
+            rowLabelIDs: ["Label_A", "Label_D"],
             isUnread: false
         )
         let context = makeUpdateContext()
         let gmailMessage = GmailMessageBuilder()
             .withId(Self.messageID)
             .withThreadId("thread-label-diff")
-            .withLabels(["INBOX", "STARRED"])
+            .withLabels(["Label_A", "Label_D"])
             .withFrom("sender@example.com", name: "Sender")
             .withTo(["me@example.com"])
             .withSubject("Subject")
@@ -332,13 +334,13 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
     func testSaveMessages_newMessage_failedLabelRead_reportsFailedAndWritesNothing() async throws {
         let context = makeUpdateContext()
         try context.performAndWait {
-            _ = LabelBuilder.inboxLabel(in: context)
+            _ = LabelBuilder.custom(id: "Label_A", name: "Label_A", in: context)
             try context.save()
         }
         let gmailMessage = GmailMessageBuilder()
             .withId("new-message-label-read-fails")
             .withThreadId("thread-new-label-read-fails")
-            .withLabels(["INBOX"])
+            .withLabels(["Label_A"])
             .withFrom("sender@example.com", name: "Sender")
             .withTo(["me@example.com"])
             .withSubject("Subject")
@@ -360,6 +362,54 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
         }
         XCTAssertEqual(storedCounts.0, 0)
         XCTAssertEqual(storedCounts.1, 0, "Routing made a conversation for a message that failed")
+    }
+
+    /// Gmail's system labels are flags (model 10, `SystemLabel`): a refetch
+    /// that changes them sets the flags, reads no `Label` row (every Label
+    /// fetch fails here) and joins nothing, and one that changes nothing
+    /// writes no flag.
+    ///
+    /// Revert-check: `existingMessage.setSystemLabels(fromGmailLabelIDs:)` in
+    /// `MessagePersister.performExistingMessageUpdate`. Without it the flags
+    /// stay as stored.
+    func testRefetch_changedSystemLabels_setTheFlags_andReadNoLabelRow() async throws {
+        let context = makeUpdateContext()
+        try context.performAndWait {
+            let conversation = ConversationBuilder.simple(in: context)
+            let message = MessageBuilder()
+                .withId(Self.messageID)
+                .withSnippet("Stored snippet")
+                .inConversation(conversation)
+                .unread()
+                .build(in: context)
+            message.hasInboxLabel = true
+            try context.save()
+        }
+
+        let changed = await update(refetch(labelIDs: ["STARRED", "SENT", "IMPORTANT"], isUnread: false), in: context)
+
+        XCTAssertEqual(changed, .updated)
+        XCTAssertEqual(context.failedFetches, 0, "A system label change read Label rows")
+        let flags = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(Self.messageID)
+            let message = try XCTUnwrap(try context.fetch(request).first)
+            XCTAssertEqual(message.labels ?? [], [])
+            return message.storedLabelIDs
+        }
+        XCTAssertEqual(flags, ["STARRED", "SENT"])
+        try await context.perform { try context.save() }
+
+        let unchanged = await update(refetch(labelIDs: ["STARRED", "SENT"], isUnread: false), in: context)
+
+        XCTAssertEqual(unchanged, .updated)
+        let changedFlagKeys = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(Self.messageID)
+            let message = try XCTUnwrap(try context.fetch(request).first)
+            return Set(message.changedValues().keys).intersection(SystemLabel.allCases.map(\.attributeName))
+        }
+        XCTAssertEqual(changedFlagKeys, [], "An unchanged refetch wrote the flags")
     }
 
     /// The stored message's label IDs, read in a context of its own.

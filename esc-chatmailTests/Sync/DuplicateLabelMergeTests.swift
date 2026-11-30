@@ -85,20 +85,20 @@ final class DuplicateLabelMergeTests: XCTestCase {
     /// Distinct label ids are untouched, and a rerun after convergence is a
     /// no-op.
     func testDistinctLabelsUntouchedAndRerunStable() async throws {
-        try seedLabels([("INBOX", "INBOX"), ("INBOX", "INBOX"), ("SENT", "SENT")])
+        try seedLabels([("Label_9", "Label_9"), ("Label_9", "Label_9"), ("Label_8", "Label_8")])
 
         let service = makeService()
         await service.mergeDuplicateLabels(in: context)
         let afterFirst = try labelRows()
-        XCTAssertEqual(Set(afterFirst.map(\.id)), ["INBOX", "SENT"])
+        XCTAssertEqual(Set(afterFirst.map(\.id)), ["Label_9", "Label_8"])
         XCTAssertEqual(afterFirst.count, 2)
-        let survivorID = try XCTUnwrap(afterFirst.first { $0.id == "INBOX" }).objectID
+        let survivorID = try XCTUnwrap(afterFirst.first { $0.id == "Label_9" }).objectID
 
         await service.mergeDuplicateLabels(in: context)
         let afterSecond = try labelRows()
         XCTAssertEqual(afterSecond.count, 2)
         XCTAssertEqual(
-            afterSecond.first { $0.id == "INBOX" }?.objectID, survivorID,
+            afterSecond.first { $0.id == "Label_9" }?.objectID, survivorID,
             "A rerun must not swap the survivor"
         )
     }
@@ -108,12 +108,12 @@ final class DuplicateLabelMergeTests: XCTestCase {
     /// keep working between the duplicate appearing and maintenance running.
     func testFetchLabelsByIdsToleratesDuplicateRows() throws {
         let persister = MessagePersister(photoPrefetcher: { _ in })
-        try seedLabels([("INBOX", "INBOX"), ("INBOX", "INBOX")])
+        try seedLabels([("Label_9", "Label_9"), ("Label_9", "Label_9")])
         let byId = try context.performAndWait {
-            try persister.fetchLabelsByIdsOrThrow(["INBOX"], in: context).mapValues(\.id)
+            try persister.fetchLabelsByIdsOrThrow(["Label_9"], in: context).mapValues(\.id)
         }
         XCTAssertEqual(byId.count, 1, "Duplicates must collapse, not trap")
-        XCTAssertEqual(byId["INBOX"], "INBOX")
+        XCTAssertEqual(byId["Label_9"], "Label_9")
     }
 
     // The on-queue helpers below are synchronous on purpose: inside an async
@@ -134,8 +134,8 @@ final class DuplicateLabelMergeTests: XCTestCase {
     /// returns the both-rows message's ID for the post-merge snapshot.
     private func seedDuplicateRowsWithMessages() throws -> NSManagedObjectID {
         try context.performAndWait {
-            let survivorRow = makeLabel(id: "INBOX", name: "INBOX")
-            let loserRow = makeLabel(id: "INBOX", name: "INBOX")
+            let survivorRow = makeLabel(id: "Label_9", name: "Label_9")
+            let loserRow = makeLabel(id: "Label_9", name: "Label_9")
 
             let conversation = ConversationBuilder().withParticipantHash("hash-a").visible().build(in: context)
             let onSurvivor = MessageBuilder().withId("msg-survivor").inConversation(conversation).build(in: context)

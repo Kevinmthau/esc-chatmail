@@ -20,6 +20,24 @@ public class ChatReplyDraft: NSManagedObject {
     @NSManaged public var attachments: Set<Attachment>?
 }
 
+/// The one unsent compose sheet's draft: a New Message, a new email or a Forward
+/// (`ComposeDraftStore`; architecture review 2026-11, outbound-and-actions#5). Its
+/// attachments are owned through `Attachment.composeDraft`.
+///
+/// Named to sort after every other entity: Core Data numbers entities by name, and an
+/// entity named before others renumbers them, which renames the label join table
+/// (`Z_7MESSAGES`) and has the migration rebuild it, every row copied.
+@objc(UnsentComposeDraft)
+public class UnsentComposeDraft: NSManagedObject {
+    @NSManaged public var id: UUID
+    @NSManaged public var data: Data?
+    /// The forwarded email a Forward draft shows (`StoredComposeDraft.Forward`), apart from
+    /// `data` because it is fixed for the sheet's life and written once (`ComposeDraftStore`).
+    @NSManaged public var forwardData: Data?
+    @NSManaged public var updatedAt: Date?
+    @NSManaged public var attachments: Set<Attachment>?
+}
+
 @objc(Conversation)
 public class Conversation: NSManagedObject, Identifiable {
 }
@@ -58,6 +76,7 @@ public class SyncCheckpoint: NSManagedObject, Identifiable {
 
 extension Attachment {
     @NSManaged public var replyDraft: ChatReplyDraft?
+    @NSManaged public var composeDraft: UnsentComposeDraft?
 
     /// `CaseIterable` for the diagnostics snapshot's counts (`MailboxHealthSnapshotReader`).
     enum State: String, CaseIterable {
@@ -158,12 +177,29 @@ extension OutboundSendMutationRecord {
 }
 
 extension Message {
+    /// Puts the message in `value`'s label. A system label (`SystemLabel`)
+    /// is never joined: one the store keeps sets its flag, and any other
+    /// (UNREAD, which is `isUnread`, IMPORTANT, the categories) changes
+    /// nothing, so no path can put a system label on the relationship, whose
+    /// inverse is mailbox-sized for those labels.
     func addToLabels(_ value: Label) {
+        if let systemLabel = SystemLabel(rawValue: value.id) {
+            setSystemLabel(systemLabel, present: true)
+            return
+        }
+        guard !SystemLabel.isReserved(value.id) else { return }
         let items = self.mutableSetValue(forKey: "labels")
         items.add(value)
     }
-    
+
+    /// Takes the message out of `value`'s label, by the same rule as
+    /// `addToLabels(_:)`.
     func removeFromLabels(_ value: Label) {
+        if let systemLabel = SystemLabel(rawValue: value.id) {
+            setSystemLabel(systemLabel, present: false)
+            return
+        }
+        guard !SystemLabel.isReserved(value.id) else { return }
         let items = self.mutableSetValue(forKey: "labels")
         items.remove(value)
     }

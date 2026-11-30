@@ -58,7 +58,12 @@ extension MessagePersister {
             var insertedCount = 0
             var updatedCount = 0
 
-            for gmailLabel in gmailLabels {
+            // A system label is a flag on the message and has no row (model 10,
+            // `SystemLabel`): a row for one is what a write would join to. Gmail
+            // marks its own as `type: system`, which also keeps a system label
+            // added after `SystemLabel.reservedIDs` was written off the
+            // relationship, where its membership could be mailbox-sized.
+            for gmailLabel in gmailLabels where !Self.isSystemLabel(gmailLabel) {
                 if let existingLabel = labelDict[gmailLabel.id] {
                     // Update existing label if name changed
                     if existingLabel.name != gmailLabel.name {
@@ -83,5 +88,11 @@ extension MessagePersister {
 
             Log.debug("Labels: inserted=\(insertedCount), updated=\(updatedCount), total=\(labelDict.count)", category: .sync)
         }
+    }
+
+    /// Whether Gmail's label is a system label, which is stored as no row: one
+    /// `SystemLabel` reserves, or one Gmail says is its own.
+    static func isSystemLabel(_ label: GmailLabel) -> Bool {
+        SystemLabel.isReserved(label.id) || label.type?.lowercased() == "system"
     }
 }

@@ -28,6 +28,11 @@ final class GmailSendService: ObservableObject {
     /// (`OptimisticSendWriteRoutePolicy` in the app). A test records the answer, or keeps every
     /// send on the view context.
     let optimisticWriteRoute: @MainActor @Sendable (OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute
+    /// The compose drafts whose sends' optimistic saves deleted them, by optimistic message ID,
+    /// for a rollback to the composer to write back in its own save (`ComposeDraftHandOff`).
+    /// Forgotten at transmission admission, after which no send is rolled back, and when the
+    /// send is retained as Not sent instead.
+    @MainActor var composeDraftsAwaitingAdmission: [String: ComposeDraftHandOff] = [:]
 
     // MARK: - Initialization
 

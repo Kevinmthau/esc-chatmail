@@ -61,7 +61,8 @@ final class MessageActionsTests: XCTestCase {
         await messageActions.star(message: message)
         viewContext.refreshAllObjects()
 
-        XCTAssertTrue(message.labels?.contains(starredLabel) == true)
+        XCTAssertTrue(message.hasStarredLabel)
+        XCTAssertEqual(message.labels ?? [], [], "\(starredLabel.id) is a flag, never a join")
         XCTAssertNotNil(message.localModifiedAt)
 
         let queuedActions = await pendingActionsManager.queuedSingleActions
@@ -81,7 +82,7 @@ final class MessageActionsTests: XCTestCase {
         await messageActions.unstar(message: message)
         viewContext.refreshAllObjects()
 
-        XCTAssertFalse(message.labels?.contains(starredLabel) == true)
+        XCTAssertFalse(message.hasStarredLabel)
         XCTAssertNotNil(message.localModifiedAt)
 
         let queuedActions = await pendingActionsManager.queuedSingleActions
@@ -112,7 +113,6 @@ final class MessageActionsTests: XCTestCase {
     /// test, so `star(message:)` would never return. The non-exclusive
     /// `acquireAccountWorkLease(kind:for:)` grants immediately.
     func testStarCompletesWhileForegroundSyncRunIsActive() async throws {
-        let starredLabel = LabelBuilder().starred().build(in: viewContext)
         let message = MessageBuilder()
             .withId("star-during-sync")
             .build(in: viewContext)
@@ -127,7 +127,7 @@ final class MessageActionsTests: XCTestCase {
         await messageActions.star(message: message)
         viewContext.refreshAllObjects()
 
-        XCTAssertTrue(message.labels?.contains(starredLabel) == true)
+        XCTAssertTrue(message.hasStarredLabel)
         XCTAssertNotNil(message.localModifiedAt)
 
         let queuedActions = await pendingActionsManager.queuedSingleActions
@@ -154,7 +154,7 @@ final class MessageActionsTests: XCTestCase {
         await messageActions.star(message: message)
         viewContext.refreshAllObjects()
 
-        XCTAssertFalse(message.labels?.contains(starredLabel) == true)
+        XCTAssertFalse(message.hasStarredLabel, "\(starredLabel.id) was set during the transition")
         XCTAssertNil(message.localModifiedAt)
         let queuedActions = await pendingActionsManager.queuedSingleActions
         XCTAssertTrue(queuedActions.isEmpty)
@@ -392,8 +392,10 @@ final class MessageActionsTests: XCTestCase {
         return LabelBuilder().withId(id).build(in: viewContext)
     }
 
+    /// The message's labels as the store holds them since model 10: system
+    /// labels as flags (`SystemLabel`), UNREAD left out (`isUnread`).
     private func labelIDs(of message: Message) -> Set<String> {
-        Set((message.labels ?? []).map(\.id))
+        message.storedLabelIDs.subtracting([SystemLabel.unreadLabelID])
     }
 
     /// Archiving a conversation takes INBOX off every message, stamps every
@@ -435,7 +437,6 @@ final class MessageActionsTests: XCTestCase {
     /// Spam branch of `MessageActions.applyConversationWideMutation`, leaves
     /// `otherMessage` without it.
     func testReportSpamConversation_labelsEveryMessageSpamAndArchivesTheConversation() async throws {
-        _ = try existingOrNewLabel(id: "SPAM")
         let fixture = try makeInboxConversation(inboxDates: [10, 20])
 
         await messageActions.reportSpamConversation(conversation: fixture.conversation)
@@ -547,7 +548,7 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertTrue(queued.isEmpty)
     }
 
-    // MARK: - A second archive, a label that could not be read, a send during an archive
+    // MARK: - A second archive, no label row read, a send during an archive
 
     /// The row of an archived conversation stays in the list until the
     /// archive's save reaches the view context, so it can be swiped again.
@@ -608,7 +609,6 @@ final class MessageActionsTests: XCTestCase {
     /// Revert-check: answering false from `MessageActions.isAlreadyApplied`
     /// for `.reportSpam` queues a second `reportSpam` action.
     func testReportSpamConversation_reportedAgain_isDoneOnceAndQueuedOnce() async throws {
-        _ = try existingOrNewLabel(id: "SPAM")
         let fixture = try makeInboxConversation(inboxDates: [10, 20])
 
         await messageActions.reportSpamConversation(conversation: fixture.conversation)
@@ -632,7 +632,6 @@ final class MessageActionsTests: XCTestCase {
     /// its INBOX count skips the second archive: either leaves one queued
     /// action where this expects two.
     func testConversationWideActions_onAnArchivedConversationWithWorkLeft_stillRun() async throws {
-        _ = try existingOrNewLabel(id: "SPAM")
         let reported = try makeInboxConversation(inboxDates: [10], idPrefix: "reported")
         await messageActions.archiveConversation(conversation: reported.conversation)
         await messageActions.reportSpamConversation(conversation: reported.conversation)
@@ -658,14 +657,17 @@ final class MessageActionsTests: XCTestCase {
         )
     }
 
-    /// A label that could not be read is not a label the store lacks. Taken
-    /// for one, a single archive marked the conversation archived, left
-    /// INBOX on every message, and told Gmail to archive them.
+    /// Archive reads no `Label` row: INBOX is a flag (model 10,
+    /// `SystemLabel`), and a converted store has no system label rows at all.
+    /// Until model 10 the action read the INBOX row, a batch archive did
+    /// nothing without one, and a read that failed changed nothing. Here every
+    /// Label fetch fails, and the archive still runs.
     ///
-    /// Revert-check: `try?` in place of `try` on the `fetchLabel` calls in
-    /// `MessageActions.applyConversationWideMutation` archives the
-    /// conversation here and queues the action.
-    func testArchiveConversation_inboxLabelCannotBeRead_savesAndQueuesNothing() async throws {
+    /// Revert-check: reading the INBOX row in
+    /// `MessageActions.applyConversationWideMutation` and giving up when the
+    /// read fails (as its `fetchLabel` did) leaves the conversation unarchived
+    /// and nothing queued.
+    func testArchiveConversation_readsNoLabelRow() async throws {
         let fixture = try makeInboxConversation(inboxDates: [10, 20])
         let failingStack = LabelFetchFailingCoreDataStack(
             wrapping: messageActionsStack,
@@ -681,25 +683,24 @@ final class MessageActionsTests: XCTestCase {
         await actions.archiveConversation(conversation: fixture.conversation)
         viewContext.refreshAllObjects()
 
-        XCTAssertGreaterThan(failingStack.failedLabelFetches, 0)
-        XCTAssertNil(fixture.conversation.archivedAt)
+        XCTAssertEqual(failingStack.failedLabelFetches, 0)
+        XCTAssertNotNil(fixture.conversation.archivedAt)
         for message in fixture.inboxMessages {
-            XCTAssertTrue(labelIDs(of: message).contains("INBOX"), message.id)
-            XCTAssertNil(message.localModifiedAt, message.id)
+            XCTAssertFalse(message.hasInboxLabel, message.id)
+            XCTAssertNotNil(message.localModifiedAt, message.id)
         }
         let queued = await pendingActionsManager.queuedConversationActions
-        XCTAssertTrue(queued.isEmpty)
+        XCTAssertEqual(queued.map { $0.type }, [.archiveConversation])
     }
 
-    /// The same for Report Spam and for a star: neither changes anything on
-    /// the say-so of a read that failed.
+    /// The same for Report Spam and for a star: SPAM and STARRED are flags,
+    /// and neither action reads a `Label` row.
     ///
-    /// Revert-check: `try?` on the `fetchLabel` call in
-    /// `MessageActions.performStarMutation` stamps the message and queues a
-    /// remote star, as "no such label" does.
-    func testReportSpamAndStar_labelCannotBeRead_saveAndQueueNothing() async throws {
-        _ = try existingOrNewLabel(id: "SPAM")
-        _ = try existingOrNewLabel(id: "STARRED")
+    /// Revert-check: reading the STARRED row in
+    /// `MessageActions.performStarMutation` and giving up when the read fails
+    /// (as its `fetchLabel` did) leaves the message unstarred and no star
+    /// queued.
+    func testReportSpamAndStar_readNoLabelRow() async throws {
         let fixture = try makeInboxConversation(inboxDates: [10])
         let failingStack = LabelFetchFailingCoreDataStack(
             wrapping: messageActionsStack,
@@ -716,14 +717,14 @@ final class MessageActionsTests: XCTestCase {
         await actions.star(message: fixture.inboxMessages[0])
         viewContext.refreshAllObjects()
 
-        XCTAssertGreaterThanOrEqual(failingStack.failedLabelFetches, 2)
-        XCTAssertNil(fixture.conversation.archivedAt)
-        XCTAssertEqual(labelIDs(of: fixture.inboxMessages[0]), ["INBOX"])
-        XCTAssertNil(fixture.inboxMessages[0].localModifiedAt)
+        XCTAssertEqual(failingStack.failedLabelFetches, 0)
+        XCTAssertNotNil(fixture.conversation.archivedAt)
+        XCTAssertEqual(labelIDs(of: fixture.inboxMessages[0]), ["SPAM", "STARRED"])
+        XCTAssertNotNil(fixture.inboxMessages[0].localModifiedAt)
         let queuedConversationActions = await pendingActionsManager.queuedConversationActions
         let queuedSingleActions = await pendingActionsManager.queuedSingleActions
-        XCTAssertTrue(queuedConversationActions.isEmpty)
-        XCTAssertTrue(queuedSingleActions.isEmpty)
+        XCTAssertEqual(queuedConversationActions.map { $0.type }, [.reportSpam])
+        XCTAssertEqual(queuedSingleActions.map { $0.type }, [.star])
     }
 
     /// Archive takes its conversations' turns and not the cleanup-sensitive
@@ -893,7 +894,7 @@ final class MessageActionsTests: XCTestCase {
         return try await context.perform {
             let conversation = try XCTUnwrap(try context.existingObject(with: conversationID) as? Conversation)
             let message = try XCTUnwrap(try context.existingObject(with: inboxMessageID) as? Message)
-            return (conversation.archivedAt, message.labels?.contains(where: { $0.id == "INBOX" }) == true)
+            return (conversation.archivedAt, message.hasInboxLabel)
         }
     }
 
@@ -1993,7 +1994,7 @@ final class MessageActionsTests: XCTestCase {
                 throw MessageActionsTestError.messageMissing
             }
             return StoredMessageState(
-                labelIDs: Set((message.labels ?? []).map(\.id)),
+                labelIDs: message.storedLabelIDs,
                 isUnread: message.isUnread,
                 localModifiedAt: message.localModifiedAt
             )

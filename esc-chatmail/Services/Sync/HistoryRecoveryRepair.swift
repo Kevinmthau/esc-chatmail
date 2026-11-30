@@ -276,7 +276,7 @@ struct HistoryRecoveryRepair {
             newest.predicate = NSPredicate(format: "internalDate < %@", upper as NSDate)
             newest.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
             newest.fetchLimit = batchRowLimit
-            newest.relationshipKeyPathsForPrefetching = ["labels", "conversation"]
+            newest.relationshipKeyPathsForPrefetching = ["conversation"]
             var messages = try context.fetch(newest)
             guard let oldest = messages.last?.internalDate else {
                 return StoredBatch()
@@ -291,7 +291,7 @@ struct HistoryRecoveryRepair {
                     upper as NSDate
                 )
                 ties.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
-                ties.relationshipKeyPathsForPrefetching = ["labels", "conversation"]
+                ties.relationshipKeyPathsForPrefetching = ["conversation"]
                 // Newest first, as the first fetch: the request budget goes to the newest
                 // candidates, and the bound stays just above the newest one not asked.
                 messages = try context.fetch(ties)
@@ -303,7 +303,7 @@ struct HistoryRecoveryRepair {
                 let row = HistoryRecoveryRepairPolicy.StoredRow(
                     messageId: message.id,
                     internalDate: message.internalDate,
-                    hasInbox: message.labels?.contains { $0.id == "INBOX" } ?? false,
+                    hasInbox: message.hasInboxLabel,
                     isUnread: message.isUnread
                 )
                 if exclusions.deferred.contains(message.id) {
@@ -385,14 +385,9 @@ struct HistoryRecoveryRepair {
             let ids = Array(removals.union(states.keys))
             let request = Message.fetchRequest()
             request.predicate = NSPredicate(format: "id IN %@", ids)
-            request.relationshipKeyPathsForPrefetching = ["labels", "conversation"]
+            request.relationshipKeyPathsForPrefetching = ["conversation"]
             let messages = try context.fetch(request)
             let excluded = try Exclusions(among: messages, in: context).all
-
-            let inboxRequest = Label.fetchRequest()
-            inboxRequest.predicate = NSPredicate(format: "id == %@", "INBOX")
-            inboxRequest.fetchLimit = 1
-            let inboxLabel = try context.fetch(inboxRequest).first
 
             var skippedDates: [Date] = []
             for message in messages {
@@ -405,12 +400,8 @@ struct HistoryRecoveryRepair {
                     continue
                 }
                 guard let state = states[message.id] else { continue }
-                let existingInbox = message.labels?.first { $0.id == "INBOX" }
-                if state.hasInbox, existingInbox == nil, let inboxLabel {
-                    message.addToLabels(inboxLabel)
-                } else if !state.hasInbox, let existingInbox {
-                    message.removeFromLabels(existingInbox)
-                }
+                // A flag (`SystemLabel`), which reads no label's membership.
+                message.setSystemLabel(.inbox, present: state.hasInbox)
                 if message.isUnread != state.isUnread {
                     message.isUnread = state.isUnread
                 }

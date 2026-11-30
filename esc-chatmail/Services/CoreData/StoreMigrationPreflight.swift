@@ -14,6 +14,13 @@ import Foundation
 /// `StoreMigrationPreflightTests` checks the two answers agree with
 /// `isConfiguration(withName:compatibleWithStoreMetadata:)` on stores of models 8 and 9.
 ///
+/// A store whose header matches can still have most of its update to run: the migration commits
+/// the new model's header before the load's conversion (`SystemLabelFlagConversion`), and a kill
+/// in between leaves a store that reads as compatible. The update record names such a store
+/// (`StoreUpdateRecord`), and the verdict reads it as one whose update has not finished
+/// (`.unfinishedUpdate`), so the foreground runs the rest with its guards and a background
+/// launch declines it.
+///
 /// "Newer" comes from the model ordinal the store was stamped with
 /// (`StoreModelCompatibility.verdict(forStoreMetadata:currentModelOrdinal:)`) and never from
 /// hashes that match no bundled model: the first model was edited in place while it shipped,
@@ -28,6 +35,12 @@ enum StoreMigrationPreflight {
         /// Opening the store migrates it. The ordinal is the store's stamp, nil for a store
         /// written before the stamp existed.
         case needsMigration(storeOrdinal: Int?, storeIdentifier: String?)
+        /// The header already names this build's model, and the update record names the store
+        /// (`StoreUpdateRecord`): its migration committed and the load's conversion may not have
+        /// finished. Opening it migrates nothing and may run the rest of the conversion, in
+        /// place. A record left a moment too long (a kill between the conversion's end and the
+        /// load's removal of it) names a store with nothing left to do.
+        case unfinishedUpdate(storeOrdinal: Int?, storeIdentifier: String)
         /// The store's stamp names a model newer than this build's.
         case newer(storeOrdinal: Int, storeIdentifier: String?)
         /// The header or this build's model hashes could not be read. Never taken as
@@ -38,6 +51,8 @@ enum StoreMigrationPreflight {
         var storeIdentifier: String? {
             switch self {
             case .compatible(let storeIdentifier), .needsMigration(_, let storeIdentifier), .newer(_, let storeIdentifier):
+                return storeIdentifier
+            case .unfinishedUpdate(_, let storeIdentifier):
                 return storeIdentifier
             case .noStore, .unreadable:
                 return nil
@@ -60,32 +75,40 @@ enum StoreMigrationPreflight {
         return hashes
     }
 
+    /// - Parameter unfinishedUpdate: Whether the store named by an identifier has an update that
+    ///   started and was not seen to finish (`StoreUpdateRecord.isUnfinished`). A store whose
+    ///   hashes match and that it names is `.unfinishedUpdate`.
     static func verdict(
         forStoreMetadata metadata: [String: Any],
         currentModelVersionHashes: [String: Data]?,
-        currentModelOrdinal: Int?
+        currentModelOrdinal: Int?,
+        unfinishedUpdate: (String) -> Bool = { _ in false }
     ) -> Verdict {
         guard let currentModelVersionHashes else { return .unreadable }
         let storeIdentifier = metadata[NSStoreUUIDKey] as? String
+        let storeOrdinal = (metadata[StoreModelCompatibility.modelOrdinalMetadataKey] as? NSNumber)?.intValue
         if let storeHashes = metadata[NSStoreModelVersionHashesKey] as? [String: Data],
            storeHashes == currentModelVersionHashes {
+            if let storeIdentifier, unfinishedUpdate(storeIdentifier) {
+                return .unfinishedUpdate(storeOrdinal: storeOrdinal, storeIdentifier: storeIdentifier)
+            }
             return .compatible(storeIdentifier: storeIdentifier)
         }
         switch StoreModelCompatibility.verdict(forStoreMetadata: metadata, currentModelOrdinal: currentModelOrdinal) {
         case .writtenByNewerModel(let storeOrdinal):
             return .newer(storeOrdinal: storeOrdinal, storeIdentifier: storeIdentifier)
         case .notNewer, .unreadable:
-            return .needsMigration(
-                storeOrdinal: (metadata[StoreModelCompatibility.modelOrdinalMetadataKey] as? NSNumber)?.intValue,
-                storeIdentifier: storeIdentifier
-            )
+            return .needsMigration(storeOrdinal: storeOrdinal, storeIdentifier: storeIdentifier)
         }
     }
 
+    /// The verdict for the store file at `storeURL`. `unfinishedUpdate` has no default here: every
+    /// launch's read of the app's store passes the update record's answer.
     static func verdict(
         forStoreAt storeURL: URL,
         currentModelVersionHashes: [String: Data]?,
         currentModelOrdinal: Int?,
+        unfinishedUpdate: (String) -> Bool,
         fileManager: FileManager = .default
     ) -> Verdict {
         guard fileManager.fileExists(atPath: storeURL.path) else { return .noStore }
@@ -98,7 +121,8 @@ enum StoreMigrationPreflight {
             return verdict(
                 forStoreMetadata: metadata,
                 currentModelVersionHashes: currentModelVersionHashes,
-                currentModelOrdinal: currentModelOrdinal
+                currentModelOrdinal: currentModelOrdinal,
+                unfinishedUpdate: unfinishedUpdate
             )
         } catch {
             Log.warning("Could not read the store's metadata before opening it: \(error: error)", category: .coreData)

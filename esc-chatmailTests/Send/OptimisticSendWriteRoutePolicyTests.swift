@@ -21,15 +21,27 @@ final class OptimisticSendWriteRoutePolicyTests: XCTestCase {
         XCTAssertEqual(route(anchorIsUnsaved: true), .viewContext, "anchorIsUnsaved")
     }
 
+    /// A compose send that hands its stored draft over keeps the view context, though it
+    /// qualifies for the writer in every other term: only that path deletes the draft in the
+    /// graph's save and writes it back on a rollback to the composer.
+    ///
+    /// Revert-check: drop `!inputs.carriesComposeDraft` from
+    /// `OptimisticSendWriteRoutePolicy.route(for:)` (the writer).
+    func testRoute_composeSendHandingItsDraftOver_isTheViewContext() {
+        XCTAssertEqual(route(carriesComposeDraft: true), .viewContext)
+    }
+
     private func route(
         viewContextHasChanges: Bool = false,
         attachmentCount: Int = 0,
-        anchorIsUnsaved: Bool = false
+        anchorIsUnsaved: Bool = false,
+        carriesComposeDraft: Bool = false
     ) -> OptimisticSendWriteRoute {
         OptimisticSendWriteRoutePolicy.route(for: OptimisticSendWriteRouteInputs(
             viewContextHasChanges: viewContextHasChanges,
             attachmentCount: attachmentCount,
-            anchorIsUnsaved: anchorIsUnsaved
+            anchorIsUnsaved: anchorIsUnsaved,
+            carriesComposeDraft: carriesComposeDraft
         ))
     }
 }
