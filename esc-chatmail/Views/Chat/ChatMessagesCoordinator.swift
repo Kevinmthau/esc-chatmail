@@ -1183,7 +1183,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             // Always logged, like the fallback reveals: the field signal that
             // one nudge did not realize the tail on this open.
             Log.warning(
-                "ChatView initial anchor: newest row still not realized after a nudge; nudging the transcript again; \(trackedGeometryDescription)",
+                "ChatView initial anchor: newest row still not realized after a nudge; nudging the transcript again; \(unredacted: trackedGeometryDescription)",
                 category: .ui
             )
         case nil:
@@ -2569,7 +2569,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 didLogPastContentEndCorrectionBound = true
                 // Always logged; see `completeInitialReveal`.
                 Log.warning(
-                    "ChatView parked past content end; correction bound reached; \(trackedGeometryDescription)",
+                    "ChatView parked past content end; correction bound reached; \(unredacted: trackedGeometryDescription)",
                     category: .ui
                 )
             }
@@ -2596,7 +2596,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
             // Always logged; see `completeInitialReveal`.
             Log.warning(
-                "ChatView parked past content end; correcting (\(self.consecutivePastContentEndCorrections) of \(maximumCorrections)); \(self.trackedGeometryDescription)",
+                "ChatView parked past content end; correcting (\(self.consecutivePastContentEndCorrections) of \(maximumCorrections)); \(unredacted: self.trackedGeometryDescription)",
                 category: .ui
             )
             scrollAction(
@@ -2683,7 +2683,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             // until I scroll" report never reproduced under them. A warning
             // persists in the device log, so the next blank open can be read
             // back afterwards. Geometry only; no message content.
-            Log.warning("\(logMessage); \(trackedGeometryDescription)", category: .ui)
+            Log.warning("\(unredacted: logMessage); \(unredacted: trackedGeometryDescription)", category: .ui)
         }
         schedulePostRevealAudit()
         onInitialReveal(outcome)
@@ -2724,7 +2724,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
             let message = "ChatView still parked past content end \(delay)s after reveal; corrections=\(self.consecutivePastContentEndCorrections) takeover=\(self.isUserScrollTakeoverActive) fingerDown=\(self.isTrackedUserScrollInteractionActive) scrollPhaseUserDriven=\(self.isTrackedScrollPhaseUserDriven) shiftHold=\(self.isHoldingForCompensatedShift); \(self.trackedGeometryDescription)"
             if self.canCorrectPastContentEnd && !self.isHoldingForCompensatedShift {
-                Log.warning(message, category: .ui)
+                Log.warning(LogMessage(unredacted: message), category: .ui)
             } else {
                 Log.info(message, category: .ui)
             }

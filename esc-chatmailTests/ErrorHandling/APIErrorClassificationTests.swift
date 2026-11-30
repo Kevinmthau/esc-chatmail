@@ -60,6 +60,47 @@ final class APIErrorClassificationTests: XCTestCase {
         XCTAssertEqual(APIError.notFound("message").recoveryAction, .abort)
     }
 
+    /// Every case of `APIError`, and what it proves about a send that has
+    /// passed its barrier. The switch behind it has no `default:`, so a new
+    /// case does not compile until it is classified; this table is what says
+    /// each existing case is classified the way it was before 2026-11-29,
+    /// except the two History cases, which no send throws and which are now
+    /// "may have committed" rather than definite.
+    ///
+    /// Revert-check: `APIError.nonIdempotentSendProof` (making its History
+    /// arm `.notCommitted` fails the two History rows).
+    ///
+    /// HONEST SCOPE: the client's `isAmbiguousSendFailure` reads this, but no
+    /// test can tell it from its old list: the two differ only on the History
+    /// cases, which the real client never throws on a send.
+    func testNonIdempotentSendProof_coversEveryCase() {
+        let table: [(APIError, NonIdempotentSendProof)] = [
+            (.invalidURL("bad url"), .notCommitted),
+            (.networkError(URLError(.notConnectedToInternet)), .notCommitted),
+            (.networkError(URLError(.cannotConnectToHost)), .notCommitted),
+            (.networkError(URLError(.networkConnectionLost)), .mayHaveCommitted),
+            (.networkError(URLError(.timedOut)), .mayHaveCommitted),
+            (.decodingError(URLError(.cannotParseResponse)), .mayHaveCommitted),
+            (.invalidData("Gmail API 400: bad request"), .notCommitted),
+            (.invalidData("Gmail API error 400: in a 2xx body"), .notCommitted),
+            (.authenticationError, .notCommitted),
+            (.credentialsRevoked, .notCommitted),
+            (.rateLimited(retryAfter: nil), .notCommitted),
+            (.rateLimited(retryAfter: 30), .notCommitted),
+            (.quotaExhausted("dailyLimitExceeded"), .notCommitted),
+            (.serverError(500), .mayHaveCommitted),
+            (.serverError(503), .mayHaveCommitted),
+            (.serverError(400), .mayHaveCommitted),
+            (.timeout, .mayHaveCommitted),
+            (.historyIdExpired, .mayHaveCommitted),
+            (.invalidHistoryPageToken, .mayHaveCommitted),
+            (.notFound("message"), .notCommitted)
+        ]
+        for (error, expected) in table {
+            XCTAssertEqual(error.nonIdempotentSendProof, expected, "\(error)")
+        }
+    }
+
     func testIsRetriableSameRequest_onlyForPlainRetry() {
         // partialSync and tokenRefreshAndRetry recover by doing something
         // different — same-request retry loops must not spin on them.

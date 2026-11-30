@@ -279,7 +279,7 @@ actor AppStartupBootstrap {
         }
         if case .declined(let reason, let storeOrdinal) = backgroundStoreAdmission() {
             Log.warning(
-                "Background launch left the store closed (\(reason.rawValue)): store model \(storeOrdinal.map { String($0) } ?? "unstamped"), this build's \(StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? "unknown")",
+                "Background launch left the store closed (\(unredacted: reason.rawValue)): store model \(unredacted: storeOrdinal.map { String($0) } ?? "unstamped"), this build's \(unredacted: StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? "unknown")",
                 category: .coreData
             )
             return .storeMigrationDeferred(reason)

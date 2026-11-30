@@ -53,30 +53,37 @@ final class HTMLRemoteImageAttachmentFallbackTests: XCTestCase {
     func testPreviewInlineAttachmentStyleImages_eagerlyRewritesSalesforceStyleAttachmentImage() async throws {
         let recorder = RequestRecorder()
         let imageData = onePixelPNG
-        let service = HTMLRemoteImageAttachmentFallback { request in
-            await recorder.record(request)
+        let service = HTMLRemoteImageAttachmentFallback(
+            requestExecutor: { request in
+                await recorder.record(request)
 
-            let headers: [String: String] = [
-                "Content-Type": "image/png",
-                "Content-Disposition": "attachment; filename=\"Brambles_Banner.png\"",
-                "Content-Length": "\(imageData.count)"
-            ]
+                let headers: [String: String] = [
+                    "Content-Type": "image/png",
+                    "Content-Disposition": "attachment; filename=\"Brambles_Banner.png\"",
+                    "Content-Length": "\(imageData.count)"
+                ]
 
-            let response = try XCTUnwrap(
-                HTTPURLResponse(
-                    url: try XCTUnwrap(request.url),
-                    statusCode: 200,
-                    httpVersion: nil,
-                    headerFields: headers
+                let response = try XCTUnwrap(
+                    HTTPURLResponse(
+                        url: try XCTUnwrap(request.url),
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: headers
+                    )
                 )
-            )
 
-            if request.httpMethod == "HEAD" {
-                return (Data(), response)
-            }
+                if request.httpMethod == "HEAD" {
+                    return (Data(), response)
+                }
 
-            return (imageData, response)
-        }
+                return (imageData, response)
+            },
+            // Long, though the stub answers at once: what is tested is that the first call
+            // waits for this rewrite, and at the 0.3 s default a stalled CI runner left it
+            // pending instead (`HTMLContentLoaderTests`' first-render test, which waits the
+            // same way, took 7.9 s in #543's main run, 2026-11-29).
+            previewEagerResolutionTimeout: 30
+        )
 
         let html = """
         <html><body><img src="https://d3t000000dywoeaq.file.force.com/file-asset-public/Brambles_Banner?oid=00D3t000000dywO"></body></html>

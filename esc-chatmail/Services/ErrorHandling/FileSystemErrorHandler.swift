@@ -3,6 +3,14 @@ import Foundation
 /// Utility for safe file system operations with automatic error logging.
 /// Replaces silent `try?` patterns with explicit error handling.
 ///
+/// A warning names a file by `Log.hashIdentifier` of its name, never the name
+/// or its path, and carries the error's redacted chain (architecture review
+/// 2026-11, security-privacy#4). Release keeps warnings in the unified log, and
+/// these names are account data: an avatar's file name is base64 of the
+/// address it shows (`AvatarStorage`), and an attachment's is its Gmail ID.
+/// The hash still lets two lines about one file be read together. Debug lines
+/// keep the name: a Release build drops them.
+///
 /// Usage:
 /// ```swift
 /// // Instead of:
@@ -44,7 +52,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to create directory at \(url.lastPathComponent)",
+                "Failed to create directory \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -63,7 +71,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to create directory at \(path)",
+                "Failed to create directory \(hashed: (path as NSString).lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -89,7 +97,7 @@ enum FileSystemErrorHandler {
             )
         } catch {
             Log.warning(
-                "Failed to remove item at \(url.lastPathComponent)",
+                "Failed to remove item \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
         }
@@ -110,7 +118,7 @@ enum FileSystemErrorHandler {
             )
         } catch {
             Log.warning(
-                "Failed to remove item at \(path)",
+                "Failed to remove item \(hashed: (path as NSString).lastPathComponent): \(error: error)",
                 category: category
             )
         }
@@ -136,7 +144,7 @@ enum FileSystemErrorHandler {
             return nil
         } catch {
             Log.warning(
-                "Failed to load data from \(url.lastPathComponent)",
+                "Failed to load data from \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return nil
@@ -159,7 +167,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to write data to \(url.lastPathComponent)",
+                "Failed to write data to \(hashed: url.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -212,7 +220,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to move \(sourceURL.lastPathComponent) to \(destinationURL.lastPathComponent)",
+                "Failed to move \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
                 category: category
             )
             return false
@@ -232,7 +240,7 @@ enum FileSystemErrorHandler {
             return true
         } catch {
             Log.warning(
-                "Failed to copy \(sourceURL.lastPathComponent) to \(destinationURL.lastPathComponent)",
+                "Failed to copy \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
                 category: category
             )
             return false

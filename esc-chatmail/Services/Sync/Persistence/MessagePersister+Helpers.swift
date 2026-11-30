@@ -58,10 +58,7 @@ extension MessagePersister {
         return try await context.perform {
             let request = OutboundSendMutationRecord.fetchRequest()
             var predicates: [NSPredicate] = [
-                NSPredicate(
-                    format: "remoteCommittedMessageId IN %@",
-                    Array(remoteMessageIDs)
-                )
+                OutboundSendRecordState.predicate(committedToAnyOf: Array(remoteMessageIDs))
             ]
             let candidateOptimisticIDs = Set(
                 sentMessageIDsByRemoteID.values.compactMap(
@@ -71,13 +68,9 @@ extension MessagePersister {
             if !candidateOptimisticIDs.isEmpty {
                 predicates.append(
                     NSCompoundPredicate(andPredicateWithSubpredicates: [
-                        NSPredicate(
-                            format: "remoteCommittedMessageId IN %@",
-                            [
-                                OutboundSendRemoteState.inFlightMessageID,
-                                OutboundSendRemoteState.ambiguousMessageID,
-                                OutboundSendRemoteState.notSentMessageID
-                            ]
+                        // Every marker, whatever the thread column holds.
+                        OutboundSendRecordState.predicate(
+                            messageIDColumnHoldsAnyOf: OutboundSendRecordState.Marker.allCases
                         ),
                         NSPredicate(
                             format: "id IN %@",
@@ -95,9 +88,9 @@ extension MessagePersister {
             let records = try context.fetch(request)
 
             var recordsByRemoteMessageID = Dictionary(grouping: records.filter {
-                !OutboundSendRemoteState.isLocalMarker($0.remoteCommittedMessageId)
+                $0.localMarker == nil
             }) {
-                $0.remoteCommittedMessageId ?? ""
+                $0.remoteCommittedGmailMessageID ?? ""
             }
 
             let remoteIDsByRFCMessageID = Dictionary(
@@ -105,7 +98,7 @@ extension MessagePersister {
                 by: { sentMessageIDsByRemoteID[$0] ?? "" }
             )
             for record in records
-                where OutboundSendRemoteState.isLocalMarker(record.remoteCommittedMessageId) {
+                where record.localMarker != nil {
                 let expectedMessageID = MimeBuilder.messageId(
                     forOptimisticMessageID: record.id
                 )
@@ -519,7 +512,7 @@ extension MessagePersister {
                 )
                 return (true, modifiedConversationIDs)
             } catch {
-                Log.error("Failed to delete excluded mailbox message \(Log.hashIdentifier(id))", category: .coreData, error: error)
+                Log.error("Failed to delete excluded mailbox message \(hashed: id)", category: .coreData, error: error)
                 return (false, [])
             }
         }
@@ -557,11 +550,11 @@ extension MessagePersister {
                 // the inline image was gone for good (architecture review 2026-11,
                 // attachments-storage-disk#5).
                 if !didPersistInlineData {
-                    Log.warning("Inline attachment for message \(Log.hashIdentifier(message.id)) could not be written; left queued for recovery", category: .attachment)
+                    Log.warning("Inline attachment for message \(hashed: message.id) could not be written; left queued for recovery", category: .attachment)
                 }
             }
         } catch {
-            Log.error("Failed to create attachment for message \(Log.hashIdentifier(message.id))", category: .coreData, error: error)
+            Log.error("Failed to create attachment for message \(hashed: message.id)", category: .coreData, error: error)
         }
     }
 
