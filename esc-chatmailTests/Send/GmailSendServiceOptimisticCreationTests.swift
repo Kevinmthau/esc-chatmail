@@ -85,12 +85,17 @@ final class GmailSendServiceOptimisticCreationTests: XCTestCase {
     // Revert-check: the `defer { PersonFactory.resetCache(in: viewContext) }` in
     // `GmailSendService.createOptimisticMessageWithoutCleanupInterleaving` (each send leaves
     // the Persons it wired cached: here the recipient, the suite's session having no sender).
+    ///
+    /// Both sends take today's view-context path, which this is about: a send the off-main
+    /// writer makes caches its Persons in the writer's own context, dropped with it
+    /// (`GmailSendService.buildOptimisticGraph`).
     func testCreateOptimisticMessage_leavesNoPersonInTheViewContextsFactoryCache() async throws {
         // Fails its save once it has obtained permanent IDs, after the graph is built.
         let failingContext = MutationRecordPersistenceFailingContext(concurrencyType: .mainQueueConcurrencyType)
         failingContext.persistentStoreCoordinator = coreDataStack.persistentContainer.persistentStoreCoordinator
         failingContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        let failingService = GmailSendService(viewContext: failingContext)
+        let failingService = GmailSendService(viewContext: failingContext, optimisticWriteRoute: { _ in .viewContext })
+        let sendService = GmailSendService(viewContext: viewContext, optimisticWriteRoute: { _ in .viewContext })
         let anchor: OptimisticConversationReference = .participantHash(
             calculateParticipantHash(from: [normalizedEmail("friend@example.com")])
         )
