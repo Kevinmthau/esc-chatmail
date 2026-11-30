@@ -101,6 +101,13 @@ struct AttachmentGridView: View {
         in resolvedAttachments: [Attachment]
     ) {
         guard attachment.originalEvicted, attachment.needsRedownload else {
+            // A tap on an attachment that has not arrived is a person asking for it: its
+            // download, queued behind the views' own as they appeared, moves forward
+            // (`AttachmentDownloadSlots`). Quick Look opens at once, as before.
+            if attachment.state == .queued || attachment.state == .failed {
+                let downloader = deps.attachmentDownloader
+                Task { await downloader.downloadAttachmentIfNeeded(for: attachment) }
+            }
             quickLookPresentation = QuickLookPresentation(
                 attachments: resolvedAttachments,
                 selectedAttachment: attachment

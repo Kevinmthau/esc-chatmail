@@ -32,6 +32,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     private let deviceState = LaunchPassDeviceStateStub()
     /// The suite's own account boundary, so a test's quiescence reaches no other suite.
     private var accountWork: SyncRunCoordinator!
+    /// The damage scan's queue, in a defaults suite of the test's own.
+    private var bodyDamageDefaultsSuite: String!
+    private var bodyDamageRepairQueue: BodyDamageRepairQueue!
 
     override func setUp() {
         super.setUp()
@@ -44,9 +47,14 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         notificationCenter = NotificationCenter()
         syncWaiter = MockForegroundSyncEngine()
         accountWork = SyncRunCoordinator()
+        bodyDamageDefaultsSuite = "ConversationLaunchRepairCoordinatorTests-\(UUID().uuidString)"
+        bodyDamageRepairQueue = BodyDamageRepairQueue(defaults: UserDefaults(suiteName: bodyDamageDefaultsSuite)!)
     }
 
     override func tearDown() {
+        UserDefaults(suiteName: bodyDamageDefaultsSuite)?.removePersistentDomain(forName: bodyDamageDefaultsSuite)
+        bodyDamageRepairQueue = nil
+        bodyDamageDefaultsSuite = nil
         accountWork = nil
         syncWaiter = nil
         notificationCenter = nil
@@ -147,6 +155,11 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         migrationFlags.set(
             true,
             forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
+        )
+        // The damaged-body scan waits for sync before each slice too.
+        migrationFlags.set(
+            true,
+            forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey
         )
 
         let coordinator = makeCoordinator()
@@ -775,6 +788,54 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         return try viewContext.fetch(Conversation.fetchRequest()).filter { $0.displayName?.contains("@") == true }.count
     }
 
+    // MARK: - Damaged-body scan (gap-mime-decoding-i18n#5)
+
+    /// The launch scan queues the received rows whose bodies show a wrong charset decode,
+    /// newest first, then latches its flag; a second call scans nothing.
+    ///
+    /// Revert-check: the `bodyDamageRepairQueue.enqueue` in
+    /// `ConversationLaunchRepairCoordinator.prepareAndQueueBodyDamageBatch` (dropped, nothing is
+    /// queued and the flag still latches).
+    func testScanForDamagedBodies_queuesMarkedReceivedRows_andLatches() async throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let conversation = ConversationBuilder().withLastMessageDate(date).visible().build(in: viewContext)
+        let damaged = MessageBuilder().withId("scan-damaged").withDate(date).inConversation(conversation).build(in: viewContext)
+        damaged.bodyText = "Caf\u{FFFD}"
+        let clean = MessageBuilder().withId("scan-clean").withDate(date.addingTimeInterval(-60)).inConversation(conversation).build(in: viewContext)
+        clean.bodyText = "Café"
+        try viewContext.save()
+        let coordinator = makeCoordinator()
+
+        coordinator.scanForDamagedBodies()
+        await coordinator.waitForBodyDamageScanCompletion()
+
+        XCTAssertEqual(bodyDamageRepairQueue.next(limit: 10), ["scan-damaged"])
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey))
+
+        let leasesBefore = syncWaiter.waitForCurrentSyncToCompleteCalls
+        coordinator.scanForDamagedBodies()
+        await coordinator.waitForBodyDamageScanCompletion()
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, leasesBefore, "A latched scan does not run again")
+    }
+
+    /// A list's view model hands the launch repair the queue its dependencies carry, and the
+    /// test bundle's is in memory: the Mac plan's sidebar suites run the scan from `onAppear`,
+    /// and in a Mac test host `.standard` is the installed app's preferences and a defaults suite
+    /// a plist in its container (gap-mime-decoding-i18n#5's review).
+    ///
+    /// HONEST SCOPE: the view model's hand-over is pinned from source; its coordinator is
+    /// private.
+    ///
+    /// Revert-check: drop `bodyDamageRepairQueue:` from the coordinator's construction in
+    /// `ConversationListViewModel.init` (the launch repair then reads `.standard`).
+    func testListDependencies_carryTheRepairQueue_andTheTestBundlesIsNotStandard() throws {
+        let dependencies = ConversationListDependencies.forTesting(stack: stack, viewContext: viewContext)
+        XCTAssertTrue(dependencies.bodyDamageRepairQueue.storage is InMemoryBodyDamageRepairQueueStorage)
+
+        let viewModel = try repositorySource("esc-chatmail/ViewModels/ConversationListViewModel.swift")
+        XCTAssertTrue(viewModel.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue"))
+    }
+
     /// - Parameter saveSeam: The passes' saves, which are made off the main actor; nil
     ///   saves through the stack.
     private func makeCoordinator(
@@ -797,7 +858,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) },
+            bodyDamageRepairQueue: bodyDamageRepairQueue
         )
     }
 

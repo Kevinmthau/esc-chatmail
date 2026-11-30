@@ -199,7 +199,7 @@ struct ReconciliationPhase: SyncPhase {
     private func logDiagnostics(_ diagnostics: SyncReconciliationDiagnostics) {
         let message = "Reconciliation diagnostics: \(diagnostics.summary)"
         if diagnostics.hasWarnings {
-            log.warning("\(message)")
+            log.warning("\(unredacted: message)")
         } else if diagnostics.hasFindings {
             log.info("\(message)")
         } else {

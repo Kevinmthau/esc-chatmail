@@ -34,7 +34,7 @@ struct GoogleConfig {
             #if DEBUG
             fatalError(ConfigurationError.missingKey(key).localizedDescription)
             #else
-            Log.error("Missing required configuration: \(key)", category: .auth)
+            Log.error("Missing required configuration: \(unredacted: key)", category: .auth)
             return ""
             #endif
         }
@@ -165,6 +165,16 @@ struct SyncConfig {
     /// Maximum number of abandoned messages drained (one attempt each) per incremental sync
     static let maxAbandonedMessagesPerSync = 50
 
+    /// Most stored messages with a damaged body fetched again per incremental sync
+    /// (`BodyDamageRepairQueue`, one attempt each). Small: a foreground sync runs every
+    /// minute, and the queue waits on nothing.
+    static let maxBodyDamageRepairsPerSync = 10
+
+    /// UserDefaults key for the stored messages whose bodies show a wrong charset decode,
+    /// queued by the launch scan for a refetch (`BodyDamageRepairQueue`, JSON). Account data:
+    /// removed by `AuthSession.clearAccountScopedSyncDefaults`.
+    static let bodyDamageRepairQueueKey = "bodyDamageRepairQueue"
+
     /// Base drain backoff after an abandoned message's first failed retry (15 minutes)
     static let abandonedRetryBackoffBase: TimeInterval = 900
 
@@ -210,6 +220,9 @@ struct SyncConfig {
     /// failed to fetch or store (`settleMissedMessageFetches`). Account
     /// data: removed by `AuthSession.clearAccountScopedSyncDefaults`.
     static let deferredMissedMessageIdsKey = "deferredMissedMessageIds"
+    /// The history slice a run last started fetching (`HistorySliceAttemptMarker`).
+    /// Account data, removed in `AuthSession.clearAccountScopedSyncDefaults`.
+    static let lastAttemptedHistorySliceKey = "lastAttemptedHistorySlice"
 
     /// The most deferred missed-message IDs kept; the newest are kept. One
     /// check finds at most `maxReconciliationMessages`. An ID dropped here
@@ -348,7 +361,9 @@ struct NetworkConfig {
     /// place of the read session's 60 s, which no attachment of more than about 5 MB could meet
     /// on a 1 Mbit/s link. 20 minutes moves about 25 MB of response at 200 kbit/s. It stays
     /// under the orphan sweep's grace period (`AttachmentDownloader.orphanSweepRecentFileGracePeriod`,
-    /// one hour), so a transfer's staging files are never swept while it runs.
+    /// one hour), so a transfer's staging files are never swept while it runs. It is the outer
+    /// bound: each transfer also has a deadline scaled to its size, never longer than this
+    /// (`AttachmentTransferDeadline`).
     static let attachmentTransferResourceTimeout: TimeInterval = 20 * 60
 
     /// Maximum retry attempts for API requests

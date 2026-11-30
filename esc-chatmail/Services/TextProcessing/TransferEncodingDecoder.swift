@@ -205,16 +205,10 @@ enum TransferEncodingDecoder {
         )
     }
 
-    /// Quoted-printable decoded with no question asked, for a raw-source inner part whose own
-    /// header named it (`RawEmailSourceSanitizer`): raw source is the sender's bytes as written,
-    /// so its parts are encoded as their headers say.
-    static func quotedPrintableText(_ text: String) -> String {
-        QuotedPrintableDecoder.decode(text)
-    }
-
-    /// Standard base64 (not Gmail's base64url) as UTF-8 text, for a raw-source inner part:
-    /// whitespace removed and padding restored, any other unknown character refused.
-    static func base64Text(_ text: String) -> String? {
+    /// Standard base64 (not Gmail's base64url) as bytes, for a raw-source inner part, which
+    /// reads them by its charset: whitespace removed and padding restored, any other unknown
+    /// character refused.
+    static func base64Bytes(_ text: String) -> Data? {
         let compact = text
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\t", with: "")
@@ -222,8 +216,7 @@ enum TransferEncodingDecoder {
         guard !compact.isEmpty else { return nil }
         let remainder = compact.count % 4
         let padded = remainder == 0 ? compact : compact + String(repeating: "=", count: 4 - remainder)
-        guard let data = Data(base64Encoded: padded) else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        return Data(base64Encoded: padded)
     }
 
     /// Whether the bytes hold something quoted-printable cannot have written (RFC 2045 §6.7):

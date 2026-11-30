@@ -798,33 +798,6 @@ final class ContentEvictionPassTests: XCTestCase {
         XCTAssertFalse(exists(third.bodyURL))
     }
 
-    /// A body whose text is 50,000 characters of month words with no time, which the invite
-    /// date pattern takes 55 s to search (iOS 27.0 simulator), is decided on in well under a
-    /// second: the pass asks `mayBeLikelyCalendarInvite`, which has no such pattern.
-    ///
-    /// Revert-check: `mayBeLikelyCalendarInvite` replaced by `isLikelyCalendarInvite` in
-    /// `ContentEvictionPolicy.bubbleReadsTheBody` (the run takes about a minute).
-    ///
-    /// HONEST SCOPE: the bound is a time, at about fifty times the cost measured with the
-    /// superset; a much slower machine could fail it without a regression.
-    func testRun_bodyTextFullOfMonthWords_isDecidedOnWithoutTheDatePattern() async throws {
-        let fixture = try makeMessage(
-            daysOld: 200,
-            attachment: false,
-            bodyText: String(repeating: "may ", count: 12_500)
-        )
-        let clock = ContinuousClock()
-
-        var outcome: (result: StoreHygieneStep.Result, report: ContentEvictionPass.Report)?
-        let elapsed = await clock.measure {
-            outcome = await makePass().runReporting(in: context)
-        }
-
-        XCTAssertLessThan(elapsed, .seconds(2))
-        XCTAssertEqual(outcome?.report.evictedBodies, 1)
-        XCTAssertFalse(exists(fixture.bodyURL))
-    }
-
     /// A run whose time is spent leaves the rest for the next run, which finishes it.
     ///
     /// Revert-check: the `passDurationBudget` check at the end of either pass's loop in

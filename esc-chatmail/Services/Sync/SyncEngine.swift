@@ -372,14 +372,19 @@ final class SyncEngine: ObservableObject, Sendable {
         budget: BackgroundMailboxSyncBudget
     ) async -> BackgroundMailboxSyncExecutionResult {
         let resultRecorder = IncrementalSyncResultRecorder()
-        switch await prepareIncrementalSync(
-            kind: .background,
-            resultRecorder: resultRecorder,
-            historyPageLimit: budget.historyPageLimit,
-            historyPageSize: budget.historyPageSize,
-            allowsExpensiveRecovery: budget.allowsExpensiveRecovery,
-            allowsDeferrableWork: budget.allowsDeferrableWork
-        ) {
+        // The run's task is made inside, and inherits the budget its summary is judged by.
+        let durationBudget: SyncRunDurationPolicy.Budget = budget == .appRefresh ? .appRefreshSync : .processingSync
+        let preparation = await SyncRunDurationPolicy.$currentSyncBudget.withValue(durationBudget) {
+            await prepareIncrementalSync(
+                kind: .background,
+                resultRecorder: resultRecorder,
+                historyPageLimit: budget.historyPageLimit,
+                historyPageSize: budget.historyPageSize,
+                allowsExpensiveRecovery: budget.allowsExpensiveRecovery,
+                allowsDeferrableWork: budget.allowsDeferrableWork
+            )
+        }
+        switch preparation {
         case .started(let syncRunTask):
             let outcome = await withTaskCancellationHandler {
                 await runSyncTask(syncRunTask, syncType: "Background incremental", resultRecorder: resultRecorder)
@@ -462,7 +467,7 @@ final class SyncEngine: ObservableObject, Sendable {
             // the success arm).
             recordRunStoppedOnFullDisk()
             await syncRunCoordinator.endRun(syncRunTask.run)
-            log.error("\(syncType) sync stopped: not enough storage", error: error)
+            log.error("\(unredacted: syncType) sync stopped: not enough storage", error: error)
             uiState.update(isSyncing: false, status: Self.insufficientStorageStatus)
             return .insufficientStorage
         } catch {
@@ -477,7 +482,7 @@ final class SyncEngine: ObservableObject, Sendable {
             if let limit = SyncRateLimitBackoff.limit(namedBy: error) {
                 recordRunLimited(retryAfter: limit.retryAfter)
             }
-            log.error("\(syncType) sync failed", error: error)
+            log.error("\(unredacted: syncType) sync failed", error: error)
             uiState.update(isSyncing: false, status: "Sync failed: \(formatSyncError(error))")
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .failed

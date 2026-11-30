@@ -491,7 +491,7 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
         if case ContactsError.accessNotDetermined = error {
             Log.debug("Contacts \(operation) skipped: authorization not determined", category: .general)
         } else {
-            Log.warning("Contacts authorization failed for \(operation): \(error)", category: .general)
+            Log.warning("Contacts authorization failed for \(unredacted: operation): \(error: error)", category: .general)
         }
     }
 }

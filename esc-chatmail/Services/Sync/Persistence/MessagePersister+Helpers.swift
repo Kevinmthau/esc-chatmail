@@ -512,7 +512,7 @@ extension MessagePersister {
                 )
                 return (true, modifiedConversationIDs)
             } catch {
-                Log.error("Failed to delete excluded mailbox message \(Log.hashIdentifier(id))", category: .coreData, error: error)
+                Log.error("Failed to delete excluded mailbox message \(hashed: id)", category: .coreData, error: error)
                 return (false, [])
             }
         }
@@ -527,15 +527,30 @@ extension MessagePersister {
     }
 
     /// Creates an attachment entity using AttachmentFactory.
+    ///
+    /// `writtenInlineParts` is what a new message's creation wrote before its insert
+    /// (`writeInlineParts`): an inline part is given those files, and writes none here. The
+    /// update path, which adds rows to a stored message, passes nil and writes an inline part's
+    /// bytes here as before.
     nonisolated func createAttachment(
         _ info: AttachmentInfo,
         for message: Message,
+        writtenInlineParts: [String: InlinePartFiles]? = nil,
         in context: NSManagedObjectContext
     ) {
         do {
             let attachment = try AttachmentFactory.create(from: info, for: message, in: context)
 
-            if let inlineData = info.inlineData {
+            if info.inlineData != nil, let writtenInlineParts {
+                if let files = writtenInlineParts[info.id] {
+                    files.apply(to: attachment)
+                } else {
+                    // Its write failed for another reason than room: kept `queued` with no
+                    // file, for the recovery, as below. Nothing interpolated, so the line reads
+                    // the same under `Log`'s typed messages.
+                    Log.warning("An inline attachment of a new message could not be written; left queued for recovery", category: .attachment)
+                }
+            } else if let inlineData = info.inlineData {
                 let didPersistInlineData = persistInlineAttachmentData(
                     inlineData,
                     info: info,
@@ -550,12 +565,111 @@ extension MessagePersister {
                 // the inline image was gone for good (architecture review 2026-11,
                 // attachments-storage-disk#5).
                 if !didPersistInlineData {
-                    Log.warning("Inline attachment for message \(Log.hashIdentifier(message.id)) could not be written; left queued for recovery", category: .attachment)
+                    Log.warning("Inline attachment for message \(hashed: message.id) could not be written; left queued for recovery", category: .attachment)
                 }
             }
         } catch {
-            Log.error("Failed to create attachment for message \(Log.hashIdentifier(message.id))", category: .coreData, error: error)
+            Log.error("Failed to create attachment for message \(hashed: message.id)", category: .coreData, error: error)
         }
+    }
+
+    /// Writes the original, and the preview, of each inline part of `processedMessage`
+    /// (`AttachmentInfo.inlineData`), before the message is routed or inserted, as its body is
+    /// (`createNewMessage`). Keyed by the part's attachment ID.
+    ///
+    /// - Throws: `MessageBodyWriteFailure.outOfSpace` when a write finds no room, having removed
+    ///   every file it made for this message. The run then aborts as for a body that found no
+    ///   room (`SyncResourceAbort.insufficientStorage`), and the message is fetched again by a
+    ///   later run. A file that was already at its path before the write is left where it is: the
+    ///   names are deterministic, so it can be one a deleted row of this message left, whose
+    ///   deferred removal is still to ask whether a row names it, and removing it here would
+    ///   take a file this call did not make. A write that fails for any other reason leaves that
+    ///   part out of the answer: its row is created `queued` with no file, which the downloader's
+    ///   full-message recovery heals when the row is shown.
+    nonisolated func writeInlineParts(of processedMessage: ProcessedMessage) throws -> [String: InlinePartFiles] {
+        let inlineParts = processedMessage.attachmentInfo.filter { $0.inlineData != nil && !$0.id.isEmpty }
+        guard !inlineParts.isEmpty else { return [:] }
+        AttachmentPaths.setupDirectories()
+        var written: [String: InlinePartFiles] = [:]
+        // The files this call made, not the ones it wrote over: only those go on an abort.
+        var createdPaths: [String] = []
+        func abortForRoom() -> MessageBodyWriteFailure {
+            createdPaths.forEach { AttachmentPaths.deleteFile(at: $0) }
+            return .outOfSpace
+        }
+        func fileIsAlreadyThere(_ path: String) -> Bool {
+            guard let url = AttachmentPaths.fullURL(for: path) else { return false }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        for info in inlineParts {
+            guard let inlineData = info.inlineData else { continue }
+            let ext = AttachmentPaths.storedFileExtension(filename: info.filename, mimeType: info.mimeType)
+            let originalPath = AttachmentPaths.originalPath(
+                messageId: processedMessage.id,
+                attachmentId: info.id,
+                ext: ext
+            )
+            let originalWasAlreadyThere = fileIsAlreadyThere(originalPath)
+            switch writeInlinePartFile(inlineData, originalPath) {
+            case .saved:
+                if !originalWasAlreadyThere { createdPaths.append(originalPath) }
+            case .outOfSpace:
+                throw abortForRoom()
+            case .failed:
+                continue
+            }
+
+            var width: Int16?
+            var height: Int16?
+            if info.mimeType.hasPrefix("image/"),
+               let dimensions = ImageProcessor.getImageDimensions(from: inlineData) {
+                let persisted = AttachmentMetadataBounds.persistedImageDimensions(dimensions)
+                width = persisted.width
+                height = persisted.height
+            }
+            var pageCount: Int16?
+            if info.mimeType == "application/pdf",
+               let count = ImageProcessor.getPDFPageCount(from: inlineData) {
+                pageCount = AttachmentMetadataBounds.persistedPDFPageCount(count)
+            }
+
+            var savedPreviewPath: String?
+            if let preview = ImageProcessor.preview(from: inlineData, mimeType: info.mimeType) {
+                let previewPath = AttachmentPaths.previewPath(
+                    messageId: processedMessage.id,
+                    attachmentId: info.id
+                )
+                // A preview that is the original's own bytes is a clone of its file, not a
+                // second copy of them (`AttachmentPaths.storeClone`).
+                let previewWasAlreadyThere = fileIsAlreadyThere(previewPath)
+                let result: AttachmentWriteResult
+                switch preview {
+                case .original:
+                    result = AttachmentPaths.storeClone(ofFileAt: originalPath, at: previewPath)
+                case .encoded(let thumbnailData):
+                    result = writeInlinePartFile(thumbnailData, previewPath)
+                }
+                switch result {
+                case .saved:
+                    savedPreviewPath = previewPath
+                    if !previewWasAlreadyThere { createdPaths.append(previewPath) }
+                case .outOfSpace:
+                    throw abortForRoom()
+                case .failed:
+                    break
+                }
+            }
+
+            written[info.id] = InlinePartFiles(
+                originalPath: originalPath,
+                previewPath: savedPreviewPath,
+                byteSize: Int64(max(info.size, inlineData.count)),
+                width: width,
+                height: height,
+                pageCount: pageCount
+            )
+        }
+        return written
     }
 
     nonisolated func persistInlineAttachmentData(

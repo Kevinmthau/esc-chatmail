@@ -36,7 +36,9 @@ final class ConversationFilterService: ObservableObject {
         }
     }
     /// A switch to a filter that reads the contact set, held until the set is read.
-    private var filterChangeAwaitsContactSet = false
+    /// `currentFilter` already names the new filter meanwhile, while the list still shows the
+    /// old one's window, so the list pages nothing until the switch reaches it.
+    private(set) var filterChangeAwaitsContactSet = false
 
     // MARK: - Dependencies
 

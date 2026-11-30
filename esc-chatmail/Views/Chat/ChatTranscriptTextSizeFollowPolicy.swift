@@ -37,6 +37,9 @@ enum ChatTranscriptTextSizeFollowPolicy {
     ///     before the pass sees it. A window that loads again after the reveal has no rows, so it
     ///     needs no term of its own.
     ///   - isChatVisible: The chat has appeared and not disappeared.
+    ///   - isShowingLatestWindow: The transcript shows its latest window. At the end of a
+    ///     historical window the anchor reads as on screen too, and a follow there would chase
+    ///     each page that loads below the reader down through history.
     ///   - isUserScrollTakeoverActive: The reader dragged the transcript and has not come back to
     ///     the bottom.
     ///   - isUserScrollInteractionActive: A finger is on the transcript.
@@ -49,6 +52,7 @@ enum ChatTranscriptTextSizeFollowPolicy {
         wasBottomAnchorVisible: Bool,
         isTranscriptRevealed: Bool,
         isChatVisible: Bool,
+        isShowingLatestWindow: Bool,
         isUserScrollTakeoverActive: Bool,
         isUserScrollInteractionActive: Bool,
         isScrollPhaseUserDriven: Bool
@@ -56,6 +60,7 @@ enum ChatTranscriptTextSizeFollowPolicy {
         wasBottomAnchorVisible
             && isTranscriptRevealed
             && isChatVisible
+            && isShowingLatestWindow
             && !isUserScrollTakeoverActive
             && !isUserScrollInteractionActive
             && !isScrollPhaseUserDriven

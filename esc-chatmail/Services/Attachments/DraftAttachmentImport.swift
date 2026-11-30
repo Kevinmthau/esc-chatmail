@@ -85,6 +85,40 @@ enum DraftAttachmentImport {
         return PreparedImage(data: processed, size: size, mimeType: mimeType, fileExtension: fileExtension)
     }
 
+    /// Stores the preview of a draft's file at `previewPath`, beside its original, already at
+    /// `originalPath`, and answers where it is: nil where the file has no preview or the write
+    /// failed, which leaves nothing at `previewPath`. A preview that is the original's own bytes
+    /// (an image of 1,600 px or less, `ImageProcessor.Preview.original`) is a clone of the
+    /// original's file (`AttachmentPaths.storeClone`), never those bytes written a second time:
+    /// until 2026-11-29 the three compose pickers (the photo picker, the document importer, New
+    /// Message's photos) stored every such photo twice, as the download did before 2026-11-28
+    /// (architecture review 2026-11, attachments-storage-disk#3). Any other preview (a larger
+    /// image's thumbnail, a PDF's first page) is written as before.
+    static func storePreview(
+        of data: Data,
+        mimeType: String,
+        originalPath: String,
+        previewPath: String,
+        writeData: (Data, String) -> Bool = { data, path in AttachmentPaths.saveData(data, to: path) },
+        storeClone: (String, String) -> AttachmentWriteResult = { source, destination in
+            AttachmentPaths.storeClone(ofFileAt: source, at: destination)
+        }
+    ) -> String? {
+        guard let preview = ImageProcessor.preview(from: data, mimeType: mimeType) else { return nil }
+        let saved: Bool
+        switch preview {
+        case .original:
+            saved = storeClone(originalPath, previewPath) == .saved
+        case .encoded(let thumbnail):
+            saved = writeData(thumbnail, previewPath)
+        }
+        guard saved else {
+            AttachmentPaths.deleteFile(at: previewPath)
+            return nil
+        }
+        return previewPath
+    }
+
     static func failureMessage(_ failures: [String]) -> String? {
         guard !failures.isEmpty else { return nil }
         return failures.joined(separator: "\n\n")
