@@ -3,7 +3,7 @@ import CoreData
 /// The record's send state, read and written through `OutboundSendRecordState`
 /// (architecture review 2026-11, outbound-and-actions#6). Nothing outside this
 /// file and `OutboundSendRecordState.swift` reads the remote columns or the
-/// marker strings: `OutboundSendRecordStateSourceTests` pins it.
+/// marker strings: `OutboundSendRecordStateTests.testRemoteColumnsAndMarkerStrings_appearOnlyInTheDecoderFiles` pins it.
 extension OutboundSendMutationRecord {
     /// The record's state, read from both remote columns.
     var recordState: OutboundSendRecordState {
@@ -17,8 +17,8 @@ extension OutboundSendMutationRecord {
         OutboundSendRecordState.Marker(storedValue: remoteCommittedMessageId)
     }
 
-    /// The Gmail message ID in the message-ID column, nil where the column is
-    /// empty or holds a marker.
+    /// The Gmail message ID in the message-ID column: nil where the column is nil
+    /// or holds a marker. An empty column reads as empty, as the raw read did.
     var remoteCommittedGmailMessageID: String? {
         localMarker == nil ? remoteCommittedMessageId : nil
     }

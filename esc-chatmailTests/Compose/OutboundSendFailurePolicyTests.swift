@@ -102,16 +102,49 @@ final class OutboundSendFailurePolicyTests: XCTestCase {
     /// anything else, a non-ambiguous `SendError` included.
     ///
     /// Revert-check: the `case .ambiguousDelivery = sendError` test in
-    /// `ErrorClass.init` (dropped, every `SendError` is ambiguous and a
+    /// `ErrorClass.init` (made unconditional, every `SendError` is ambiguous and a
     /// post-barrier rejection is recorded as "Delivery unknown").
     func testErrorClass_matchesTheOrderOfTheCatchArms() {
-        XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.ambiguousDelivery("timeout")), .ambiguousDelivery)
-        XCTAssertEqual(Policy.ErrorClass(CancellationError()), .cancellation)
-        XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.apiError("400")), .definiteFailure)
-        XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.authenticationFailed), .definiteFailure)
-        XCTAssertEqual(Policy.ErrorClass(URLError(.notConnectedToInternet)), .definiteFailure)
-        XCTAssertEqual(Policy.ErrorClass(APIError.timeout), .definiteFailure,
-                       "A raw APIError is classified before it reaches the orchestrator, by the send service")
+        for admitted in [false, true] {
+            XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.ambiguousDelivery("timeout"), transmissionAdmitted: admitted), .ambiguousDelivery)
+            XCTAssertEqual(Policy.ErrorClass(CancellationError(), transmissionAdmitted: admitted), .cancellation)
+            XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.apiError("400"), transmissionAdmitted: admitted), .definiteFailure)
+            XCTAssertEqual(Policy.ErrorClass(GmailSendService.SendError.authenticationFailed, transmissionAdmitted: admitted), .definiteFailure)
+            XCTAssertEqual(Policy.ErrorClass(URLError(.notConnectedToInternet), transmissionAdmitted: admitted), .definiteFailure)
+        }
+    }
+
+    /// An error a send service let through unclassified is classified after the barrier as
+    /// the send service would have, and left definite before it: a raw timeout after the
+    /// barrier is "Delivery unknown", and before it the request's disposition decides, so an
+    /// offline chat reply stays "Not sent" rather than rolling back.
+    ///
+    /// Revert-check: the `transmissionAdmitted` branch of `OutboundSendFailurePolicy.ErrorClass.init`
+    /// (dropped, every row after the barrier reads definite and a raw timeout is kept as
+    /// "Not sent").
+    func testErrorClass_unclassifiedErrors_areReadAfterTheBarrierOnly() {
+        let mayHaveCommitted: [Error] = [
+            APIError.timeout,
+            APIError.serverError(503),
+            URLError(.timedOut),
+            URLError(.networkConnectionLost),
+            GmailMessageSendError.ambiguousDelivery(URLError(.timedOut))
+        ]
+        let notCommitted: [Error] = [
+            APIError.authenticationError,
+            APIError.rateLimited(retryAfter: nil),
+            URLError(.notConnectedToInternet),
+            GmailMessageSendError.transmissionNotStarted(URLError(.cannotFindHost)),
+            GmailAPIClient.RetryCancelledBeforeRetransmission(lastFailure: APIError.rateLimited(retryAfter: nil))
+        ]
+        for error in mayHaveCommitted {
+            XCTAssertEqual(Policy.ErrorClass(error, transmissionAdmitted: true), .ambiguousDelivery, "\(error)")
+            XCTAssertEqual(Policy.ErrorClass(error, transmissionAdmitted: false), .definiteFailure, "\(error) before the barrier")
+        }
+        for error in notCommitted {
+            XCTAssertEqual(Policy.ErrorClass(error, transmissionAdmitted: true), .definiteFailure, "\(error)")
+            XCTAssertEqual(Policy.ErrorClass(error, transmissionAdmitted: false), .definiteFailure, "\(error) before the barrier")
+        }
     }
 
     private struct Flags: CustomStringConvertible {

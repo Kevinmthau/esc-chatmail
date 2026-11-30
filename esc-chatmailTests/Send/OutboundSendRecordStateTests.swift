@@ -145,25 +145,26 @@ final class OutboundSendRecordStateTests: XCTestCase {
     // MARK: - Source
 
     /// Only the decoder's two files read the remote columns or the markers'
-    /// strings: every other reader asks a state, a marker or a named
-    /// predicate, so a new reader cannot match a subset of the markers by
-    /// hand. `ManagedObjects.swift` declares the columns, and
-    /// `GmailSendModels.swift` the strings, which tests still write into
-    /// their fixtures.
+    /// strings, which `OutboundSendRecordState.swift` declares beside the
+    /// decoder: every other reader asks a state, a marker, a named predicate or
+    /// `gmailMessageID(inFetchedRow:)`, so a new reader cannot match a subset of
+    /// the markers by hand. `ManagedObjects.swift` declares the columns. Tests
+    /// still write the strings into their fixtures.
     ///
     /// Revert-check: put one reader back on the raw column (DeliveryUnknownProbe's
     /// `remoteCommittedMessageId == %@`) and this fails, naming its file.
     func testRemoteColumnsAndMarkerStrings_appearOnlyInTheDecoderFiles() throws {
         let allowed: Set<String> = [
             "esc-chatmail/Services/CoreData/ManagedObjects.swift",
-            "esc-chatmail/Services/Send/GmailSendModels.swift",
             "esc-chatmail/Services/Send/OutboundSendRecordState.swift",
             "esc-chatmail/Services/Send/OutboundSendMutationRecord+RecordState.swift"
         ]
         let needles = [
             "remoteCommittedMessageId",
             "remoteCommittedThreadId",
-            "OutboundSendRemoteState.",
+            "OutboundSendRemoteState",
+            // The column's name, not the predicate label `messageIDColumnHoldsAnyOf:`.
+            ".messageIDColumn",
             "__esc_"
         ]
         var offenders: [String] = []

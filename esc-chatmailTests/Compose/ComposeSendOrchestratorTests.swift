@@ -195,6 +195,49 @@ final class ComposeSendOrchestratorTests: XCTestCase {
         XCTAssertTrue(backgroundTasks.endedIdentifiers.isEmpty)
     }
 
+    /// A chat reply, whose disposition retains a failure before the barrier as "Not sent",
+    /// is "Delivery unknown" when its background time expires after the barrier: Gmail may
+    /// have the message, and "Not sent" would offer Edit and resend. The barrier's state is
+    /// read before the disposition (`OutboundSendFailurePolicy.outcome`).
+    ///
+    /// Revert-check: the `if transmissionAdmitted` branch of `OutboundSendFailurePolicy.outcome`
+    /// (taken out, the expired reply is retained as "Not sent").
+    func testBackgroundExpirationAfterAdmission_chatReply_isDeliveryUnknownNeverNotSent() async throws {
+        let sendService = MockComposeSendService()
+        sendService.sendDelayNanoseconds = 5_000_000_000
+        let backgroundTasks = MockOutboundBackgroundTaskManager()
+        let metadata = OutboundMessageRequest.ReplyMetadata(
+            recipientEmails: ["to@example.com"],
+            fromEmail: "me@example.com",
+            fromName: "Me",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            inReplyTo: "<plans@example.com>",
+            references: ["<plans@example.com>"],
+            originalMessage: nil
+        )
+        let operation = ComposeSendOrchestrator(
+            sendService: sendService,
+            syncPerformer: MockIncrementalSyncPerformer(),
+            backgroundTaskManager: backgroundTasks
+        ).executeInBackground(
+            input: makeInput(body: "a reply on a slow uplink", replyMetadata: metadata),
+            attachmentReferences: [],
+            optimisticMessageID: "reply-admitted-then-expired",
+            preTransmissionFailureDisposition: .retainAsNotSent
+        )
+        try await operation.waitForTransmissionAdmission()
+
+        backgroundTasks.expire()
+        await operation.task.value
+
+        let snapshot = sendService.snapshot
+        XCTAssertEqual(snapshot.sendReplyCalls, 1)
+        XCTAssertEqual(snapshot.recordAmbiguousRemoteSendCalls, ["reply-admitted-then-expired"])
+        XCTAssertEqual(snapshot.retainDefinitelyUnsentCalls, 0)
+        XCTAssertEqual(snapshot.rollbackBeforeTransmissionCalls, 0)
+    }
+
     func testSynchronousBackgroundExpirationReturnsTheAcquiredIdentifierOnce() {
         let backgroundTasks = MockOutboundBackgroundTaskManager()
         backgroundTasks.expiresDuringBegin = true

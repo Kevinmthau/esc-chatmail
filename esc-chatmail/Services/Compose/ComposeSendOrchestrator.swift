@@ -472,9 +472,13 @@ struct ComposeSendOrchestrator {
                 // One catch, one decision (`OutboundSendFailurePolicy`): the
                 // barrier's state is read first, as each of the three arms
                 // that were here read it, then the relay's flags.
+                let transmissionAdmitted = await transmissionBarrierState.isPersisted
                 let outcome = OutboundSendFailurePolicy.outcome(
-                    for: OutboundSendFailurePolicy.ErrorClass(error),
-                    transmissionAdmitted: await transmissionBarrierState.isPersisted,
+                    for: OutboundSendFailurePolicy.ErrorClass(
+                        error,
+                        transmissionAdmitted: transmissionAdmitted
+                    ),
+                    transmissionAdmitted: transmissionAdmitted,
                     disposition: preTransmissionFailureDisposition,
                     teardownRequested: cancellationRelay.teardownRequested,
                     backgroundTimeExpiredWithoutTeardown: cancellationRelay.backgroundTimeExpiredWithoutTeardown

@@ -1,16 +1,6 @@
 import Foundation
 import CoreData
 
-/// The three local markers' stored strings. Earlier builds wrote them, so they
-/// never change. Only `OutboundSendRecordState.Marker` reads them in the app:
-/// every reader asks `OutboundSendRecordState` (architecture review 2026-11,
-/// outbound-and-actions#6). Tests write them into fixtures directly.
-enum OutboundSendRemoteState {
-    static let inFlightMessageID = "__esc_in_flight_remote_send_v1__"
-    static let ambiguousMessageID = "__esc_ambiguous_remote_send_v1__"
-    static let notSentMessageID = "__esc_definite_remote_send_failure_v1__"
-}
-
 enum OutboundSendDeliveryState: Equatable, Sendable {
     case none
     case sending

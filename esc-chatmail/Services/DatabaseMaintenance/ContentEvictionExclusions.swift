@@ -71,12 +71,13 @@ struct ContentEvictionExclusions: Sendable {
 
         let records = NSFetchRequest<NSDictionary>(entityName: "OutboundSendMutationRecord")
         records.resultType = .dictionaryResultType
-        records.propertiesToFetch = ["id", "conversationId", "conversationURI", OutboundSendRecordState.messageIDColumn]
+        records.propertiesToFetch = ["id", "conversationId", "conversationURI"]
+            + OutboundSendRecordState.gmailMessageIDFetchProperties
         for row in try context.fetch(records) {
             if let id = row["id"] as? String { exclusions.messageIDs.insert(id) }
-            // The column's raw value: a committed send's Gmail ID, or a marker,
-            // which names no message and so excludes nothing.
-            if let id = row[OutboundSendRecordState.messageIDColumn] as? String { exclusions.messageIDs.insert(id) }
+            // A committed send's Gmail ID. A marker names no message; until 2026-11-29 its
+            // raw string was inserted here too, which matched no row and excluded nothing.
+            if let id = OutboundSendRecordState.gmailMessageID(inFetchedRow: row) { exclusions.messageIDs.insert(id) }
             if let uuid = row["conversationId"] as? UUID { conversationUUIDs.insert(uuid) }
             if let uri = (row["conversationURI"] as? String).flatMap(URL.init(string:)),
                let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri) {

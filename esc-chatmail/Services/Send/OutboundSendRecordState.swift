@@ -10,7 +10,7 @@ import CoreData
 /// `OutboundSendMutationRecord+RecordState.swift` are the only readers and
 /// writers of the markers; every other reader asks one of them, through a
 /// state, a marker, or a named predicate that reproduces that reader's own
-/// subset. `OutboundSendRecordStateSourceTests` pins that.
+/// subset. `OutboundSendRecordStateTests.testRemoteColumnsAndMarkerStrings_appearOnlyInTheDecoderFiles` pins that.
 ///
 /// The readers do not all ask the same question, and the predicates keep them
 /// apart: sync's echo match counts all three markers whatever the thread
@@ -128,8 +128,23 @@ enum OutboundSendRecordState: Equatable, Sendable {
 
     // MARK: - Named predicates
 
-    /// The attribute the state is stored in, for a dictionary fetch.
-    static let messageIDColumn = "remoteCommittedMessageId"
+    /// The attribute the state is stored in. Private: a reader that needs a record's
+    /// Gmail message ID from a dictionary fetch asks `gmailMessageIDFetchProperties` and
+    /// `gmailMessageID(inFetchedRow:)`.
+    private static let messageIDColumn = "remoteCommittedMessageId"
+
+    /// The properties a dictionary fetch of `OutboundSendMutationRecord` adds to read
+    /// `gmailMessageID(inFetchedRow:)`.
+    static let gmailMessageIDFetchProperties = [messageIDColumn]
+
+    /// The Gmail message ID a fetched dictionary row names: nil where its column is nil or
+    /// holds a marker, which names no message (`ContentEvictionExclusions`).
+    static func gmailMessageID(inFetchedRow row: NSDictionary) -> String? {
+        guard let value = row[messageIDColumn] as? String, Marker(storedValue: value) == nil else {
+            return nil
+        }
+        return value
+    }
 
     /// Records in exactly one of `states`: no thread ID, and a message-ID
     /// column that is nil (pre-admission) or the state's marker.
@@ -205,4 +220,15 @@ struct OutboundSendRecordColumns: Equatable, Sendable {
         record.remoteCommittedMessageId = messageID
         record.remoteCommittedThreadId = threadID
     }
+}
+
+/// The three local markers' stored strings. Earlier builds wrote them, so they
+/// never change. Only `OutboundSendRecordState.Marker` reads them in the app:
+/// every reader asks `OutboundSendRecordState` (architecture review 2026-11,
+/// outbound-and-actions#6). Tests write them into fixtures directly. Kept in this
+/// file, the decoder's, so no other app file needs to name them.
+enum OutboundSendRemoteState {
+    static let inFlightMessageID = "__esc_in_flight_remote_send_v1__"
+    static let ambiguousMessageID = "__esc_ambiguous_remote_send_v1__"
+    static let notSentMessageID = "__esc_definite_remote_send_failure_v1__"
 }

@@ -39,15 +39,55 @@ enum OutboundSendFailurePolicy {
 
         /// In the order the three catch arms matched: an ambiguous
         /// `SendError` first, then a cancellation.
-        init(_ error: Error) {
-            if let sendError = error as? GmailSendService.SendError,
-               case .ambiguousDelivery = sendError {
-                self = .ambiguousDelivery
+        ///
+        /// An error that is not a `SendError` is what a send service let through
+        /// unclassified. `GmailSendService` lets none through after the barrier,
+        /// but another `ComposeSendServicing` could, so after the barrier such an
+        /// error is classified as the send service would have classified it
+        /// (`APIError.nonIdempotentSendProof`, `GmailMessageSendError`,
+        /// `GmailSendService.sendError(forUnclassifiedFailure:)`): a raw timeout
+        /// there is "Delivery unknown", never a "Not sent" whose Edit and resend
+        /// could deliver the message twice. Before the barrier it stays a
+        /// definite failure, which the request's disposition decides: classified
+        /// as ambiguous there, an offline chat reply would roll back instead of
+        /// staying "Not sent" (architecture review 2026-11, outbound-and-actions#6).
+        init(_ error: Error, transmissionAdmitted: Bool) {
+            if let sendError = error as? GmailSendService.SendError {
+                if case .ambiguousDelivery = sendError {
+                    self = .ambiguousDelivery
+                } else {
+                    self = .definiteFailure
+                }
             } else if error is CancellationError {
                 self = .cancellation
+            } else if transmissionAdmitted {
+                self = Self.unclassifiedAfterTheBarrier(error)
             } else {
                 self = .definiteFailure
             }
+        }
+
+        private static func unclassifiedAfterTheBarrier(_ error: Error) -> ErrorClass {
+            if let sendError = error as? GmailMessageSendError {
+                switch sendError {
+                case .ambiguousDelivery:
+                    return .ambiguousDelivery
+                case .transmissionNotStarted:
+                    return .definiteFailure
+                }
+            }
+            if let apiError = error as? APIError {
+                switch apiError.nonIdempotentSendProof {
+                case .mayHaveCommitted:
+                    return .ambiguousDelivery
+                case .notCommitted:
+                    return .definiteFailure
+                }
+            }
+            if case .ambiguousDelivery = GmailSendService.sendError(forUnclassifiedFailure: error) {
+                return .ambiguousDelivery
+            }
+            return .definiteFailure
         }
     }
 

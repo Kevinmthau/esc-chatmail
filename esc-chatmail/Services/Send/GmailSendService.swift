@@ -195,10 +195,13 @@ final class GmailSendService: ObservableObject {
 
     /// An error after the call began that is neither the client's
     /// `GmailMessageSendError` nor an `APIError` nor a cancellation. Only what
-    /// proves the message never left the device is a definite failure: a
-    /// connection-establishment error, or the retry engine's cancellation
-    /// between attempts with no request in flight. Anything else is "Delivery
-    /// unknown" (architecture review 2026-11, invariant-enforcement#4). Until
+    /// proves Gmail did not commit the message is a definite failure: a
+    /// connection-establishment error, which no byte got past, or the retry
+    /// engine's cancellation between attempts (`RetryCancelledBeforeRetransmission`),
+    /// which comes only after every earlier attempt was refused (a 429, a 401) or
+    /// never transmitted, so bytes of an earlier attempt may have reached Gmail but
+    /// Gmail committed none of them. Anything else is "Delivery unknown"
+    /// (architecture review 2026-11, invariant-enforcement#4). Until
     /// 2026-11-29 every such error was definite, so an unknown error from a
     /// custom client after the barrier was retained as "Not sent", whose Edit
     /// and resend could deliver the message twice. The real client already
