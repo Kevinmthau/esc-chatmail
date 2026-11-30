@@ -258,13 +258,20 @@ function containsEmbeddedMimeScaffolding(text: string): boolean {
 // sender's, so read as UTF-8 a windows-1252 `=E9` or a Shift_JIS base64 part
 // became U+FFFD (architecture review 2026-11, gap-mime-decoding-i18n#1, its
 // second step). Bytes that are valid UTF-8 read as before whatever the label.
+// A QP part whose text already holds a character past ASCII is read as UTF-8
+// whatever its label: QP cannot write one, so it is text an earlier read
+// decoded, and the decode reaches the label as that text's UTF-8.
 // Port of RawEmailSourceSanitizer.decodePartBodyIfNeeded.
 function decodePartBodyIfNeeded(body: string, headers: string[]): string {
   const lowerHeaders = headers.join('\n').toLowerCase()
   const charsetLabel = charsetOf(partHeaderFields(headers))
 
   if (lowerHeaders.includes('quoted-printable')) {
-    return decodeBodyCharset(decodeQuotedPrintableToBytes(body), charsetLabel)
+    const holdsDecodedText = /[\u0080-\uffff]/.test(body)
+    return decodeBodyCharset(
+      decodeQuotedPrintableToBytes(body),
+      holdsDecodedText ? undefined : charsetLabel,
+    )
   }
 
   if (lowerHeaders.includes('base64')) {

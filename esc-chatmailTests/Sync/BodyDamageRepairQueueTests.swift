@@ -59,12 +59,41 @@ final class BodyDamageRepairQueueTests: XCTestCase {
         XCTAssertEqual(queue.next(limit: 10), ["untouched"])
     }
 
-    func testForget_removesTheQueue() {
+    /// A deferred ID (a transient failure) keeps its attempts and moves behind every other
+    /// entry, so the next runs fetch the others first; a failed one still spends one.
+    ///
+    /// Revert-check: in `BodyDamageRepairQueue.settle`, keep a deferred entry in `kept`
+    /// where it was instead of `movedBack` (the order stays a, b, c).
+    func testSettle_deferredKeepsItsAttempts_andMovesBehindTheOthers() {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["a", "b", "c"])
+
+        queue.settle(resolved: [], failed: ["c"], deferred: ["a"])
+
+        XCTAssertEqual(queue.storedEntries(), [
+            .init(id: "b", failedAttempts: 0),
+            .init(id: "c", failedAttempts: 1),
+            .init(id: "a", failedAttempts: 0)
+        ])
+    }
+
+    /// The queue goes at an account transition, and the scan's latch and cursor with it, so
+    /// a store kept across one (a rejected restore) is scanned again at the next launch.
+    ///
+    /// Revert-check: drop the two `BodyDamageScan` key removals from
+    /// `BodyDamageRepairQueue.forget(in:)`.
+    func testForget_removesTheQueue_andTheScansLatchAndCursor() {
         let queue = BodyDamageRepairQueue(defaults: defaults)
         queue.enqueue(["a"])
+        defaults.set(true, forKey: BodyDamageScan.migrationKey)
+        defaults.set("cursor", forKey: BodyDamageScan.cursorKey)
         XCTAssertNotNil(defaults.object(forKey: BodyDamageRepairQueue.key))
+
         BodyDamageRepairQueue.forget(in: defaults)
+
         XCTAssertNil(defaults.object(forKey: BodyDamageRepairQueue.key))
         XCTAssertEqual(queue.count, 0)
+        XCTAssertNil(defaults.object(forKey: BodyDamageScan.migrationKey))
+        XCTAssertNil(defaults.object(forKey: BodyDamageScan.cursorKey))
     }
 }

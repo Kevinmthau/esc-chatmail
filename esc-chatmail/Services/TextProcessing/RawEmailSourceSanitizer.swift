@@ -272,14 +272,21 @@ enum RawEmailSourceSanitizer {
     /// valid UTF-8 read as before whatever the label, and a part with no label reads as UTF-8
     /// as before. A part with no transfer encoding is already text and is left alone.
     /// `web/src/mime/rawSource.ts` ports it, and `richContentVerdictEpoch` moved with it.
+    ///
+    /// A QP part whose text already holds a character past ASCII is read as UTF-8 whatever its
+    /// label, as before the label was read: QP cannot write such a character, so it is text an
+    /// earlier read already decoded, and the decode reaches the label as that text's UTF-8,
+    /// which a label's own reading turns to mojibake (`Déjà vu caf=E9` under windows-1252 was
+    /// `DÃ©jÃ  vu café`). Its escapes then read as UTF-8 too (`caf\u{FFFD}`), as they always did.
     private static func decodePartBodyIfNeeded(_ body: String, headers: [String]) -> String {
         let lowerHeaders = headers.joined(separator: "\n").lowercased()
         let charsetLabel = TransferEncodingDecoder.charset(in: messageHeaders(from: headers))
 
         if lowerHeaders.contains("quoted-printable") {
+            let holdsDecodedText = body.unicodeScalars.contains { !$0.isASCII }
             return BodyCharsetDecoder.decode(
                 QuotedPrintableDecoder.decodeToData(body),
-                charsetLabel: charsetLabel
+                charsetLabel: holdsDecodedText ? nil : charsetLabel
             )
         }
 

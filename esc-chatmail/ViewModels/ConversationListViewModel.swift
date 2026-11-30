@@ -110,7 +110,8 @@ final class ConversationListViewModel: ObservableObject {
             syncWaiter: resolvedDependencies.syncWaiter,
             notificationCenter: resolvedDependencies.notificationCenter,
             repairTaskPriority: resolvedDependencies.launchRepairTaskPriority,
-            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained
+            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained,
+            bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue
         )
         self.windowProvider = windowProvider
         self.loadedConversationLimit = windowProvider.initialLimit

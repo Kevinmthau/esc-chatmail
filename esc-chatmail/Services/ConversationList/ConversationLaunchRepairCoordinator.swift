@@ -661,11 +661,10 @@ final class ConversationLaunchRepairCoordinator {
 
     // MARK: - Damaged bodies
 
-    /// Latched when the scan has walked every received row once for the current
-    /// decoders (`BodyDamage.decoderVersion`): a new version scans again.
-    nonisolated static let bodyDamageScanMigrationKey =
-        "bodyDamageScan.d\(BodyDamage.decoderVersion)"
-    nonisolated static let bodyDamageScanCursorKey = bodyDamageScanMigrationKey + ".cursor"
+    /// The scan's latch and cursor (`BodyDamageScan.migrationKey`, `cursorKey`),
+    /// which an account transition removes with the queue.
+    nonisolated static let bodyDamageScanMigrationKey = BodyDamageScan.migrationKey
+    nonisolated static let bodyDamageScanCursorKey = BodyDamageScan.cursorKey
     private static let bodyDamageScanTaskKey = "scanForDamagedBodies"
 
     /// Received rows examined per lease. The scan reads two columns of each and
@@ -687,9 +686,9 @@ final class ConversationLaunchRepairCoordinator {
     ///
     /// Each slice is read under a lease and queued before the lease is released,
     /// after `batchMayWrite`, so a sign-out that begins meanwhile is not handed
-    /// the old account's IDs into its emptied queue. The flag and cursor are not
-    /// account-scoped, as the verdict backfill's are not: a replacement account's
-    /// rows are written by this build's decoders. Not re-armed by `.syncCompleted`,
+    /// the old account's IDs into its emptied queue. An account transition removes
+    /// the flag and cursor with the queue (`BodyDamageRepairQueue.forget(in:)`), so
+    /// a store kept across one is scanned again. Not re-armed by `.syncCompleted`,
     /// as the verdict backfill is: a slice that failed or a transition stopped waits
     /// for the next launch, which costs the queue a delay and nothing else.
     func scanForDamagedBodies() {

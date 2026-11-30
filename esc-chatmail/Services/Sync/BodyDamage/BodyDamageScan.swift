@@ -7,6 +7,13 @@ import CoreData
 ///
 /// Received mail only: a send's body is the app's own text, never decoded from a charset.
 struct BodyDamageScan {
+    /// Latched when the scan has walked every received row once for the current decoders
+    /// (`BodyDamage.decoderVersion`): a new version scans again. In the launch passes'
+    /// migration flags; `BodyDamageRepairQueue.forget(in:)` removes it with the queue.
+    static let migrationKey = "bodyDamageScan.d\(BodyDamage.decoderVersion)"
+    /// Where an unfinished scan resumes (`Cursor.encoded`), beside `migrationKey`.
+    static let cursorKey = migrationKey + ".cursor"
+
     /// Where the scan is: the last row a batch examined, newest date first and, among equal
     /// dates, highest ID first, as `RichContentVerdictBackfill.Cursor` walks.
     struct Cursor: Codable, Sendable, Equatable {

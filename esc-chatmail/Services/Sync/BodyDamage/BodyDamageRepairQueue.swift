@@ -3,13 +3,16 @@ import Foundation
 /// The received messages the damage scan found (`BodyDamageScan`), waiting to be fetched again
 /// by an incremental sync (architecture review 2026-11, gap-mime-decoding-i18n#5). Account data,
 /// in the defaults the orchestrator is given: `AuthSession.clearAccountScopedSyncDefaults`
-/// removes it (`forget(in:)`).
+/// removes it (`forget(in:)`), and the scan's latch with it, so the next launch scans again.
 ///
 /// Shaped as the deferred missed-message fetches are (`SyncReconciliation`): JSON entries in
 /// defaults, each with its failed attempts, settled once the run that fetched them has saved.
-/// An entry is dropped after `maximumAttempts` failures, so a row that can never be fetched is
-/// not fetched by every sync without end; nothing here is a cursor or a ledger row, and nothing
-/// here holds a sync back.
+/// An entry is dropped after `maximumAttempts` failures that say something about the message, so
+/// a row that can never be fetched is not fetched by every sync without end. A transient failure
+/// (a timeout, a 5xx, a 429) says nothing about it: it spends no attempt and moves the entry
+/// behind the others, as the abandoned drain spends no retry on one, or three minutes of 5xx
+/// would drop the queue's first entries for good, the scan having latched. Nothing here is a
+/// cursor or a ledger row, and nothing here holds a sync back.
 struct BodyDamageRepairQueue {
     struct Entry: Codable, Equatable, Sendable {
         let id: String
@@ -59,13 +62,17 @@ struct BodyDamageRepairQueue {
     }
 
     /// Settles a run's refetches once it has saved: an ID in `resolved` leaves the queue, an ID
-    /// in `failed` spends an attempt and leaves at `maximumAttempts`, and every other ID stays.
-    func settle(resolved: [String], failed: [String]) {
-        guard !resolved.isEmpty || !failed.isEmpty else { return }
+    /// in `failed` spends an attempt and leaves at `maximumAttempts`, an ID in `deferred` (a
+    /// transient failure) keeps its attempts and moves behind every other entry, so the next
+    /// runs fetch the others first, and every other ID stays where it is.
+    func settle(resolved: [String], failed: [String], deferred: [String] = []) {
+        guard !resolved.isEmpty || !failed.isEmpty || !deferred.isEmpty else { return }
         let resolved = Set(resolved)
         let failed = Set(failed)
+        let deferred = Set(deferred).subtracting(resolved).subtracting(failed)
         Self.lock.withLock {
             var kept: [Entry] = []
+            var movedBack: [Entry] = []
             var dropped = 0
             for var entry in load() where !resolved.contains(entry.id) {
                 if failed.contains(entry.id) {
@@ -75,8 +82,13 @@ struct BodyDamageRepairQueue {
                         continue
                     }
                 }
-                kept.append(entry)
+                if deferred.contains(entry.id) {
+                    movedBack.append(entry)
+                } else {
+                    kept.append(entry)
+                }
             }
+            kept.append(contentsOf: movedBack)
             if dropped > 0 {
                 Log.warning("Dropped \(dropped) damaged bodies that failed \(Self.maximumAttempts) refetches", category: .sync)
             }
@@ -84,9 +96,18 @@ struct BodyDamageRepairQueue {
         }
     }
 
-    /// Removes the queue from `defaults`: at an account transition.
+    /// Removes the queue from `defaults` at an account transition, and the scan's latch and
+    /// cursor with it (`BodyDamageScan.migrationKey`, `cursorKey`; in the app both are
+    /// `UserDefaults.standard`), so the next launch scans the store again. A transition that
+    /// keeps the store (`AuthSession.clearFailedGoogleSession`, a revoked credential) would
+    /// otherwise leave its damaged rows unqueued for good behind a latched scan; one that
+    /// empties it makes that scan a walk of mail this build's decoders wrote.
     static func forget(in defaults: UserDefaults) {
-        lock.withLock { defaults.removeObject(forKey: key) }
+        lock.withLock {
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: BodyDamageScan.migrationKey)
+            defaults.removeObject(forKey: BodyDamageScan.cursorKey)
+        }
     }
 
     func storedEntries() -> [Entry] {

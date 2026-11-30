@@ -3349,6 +3349,34 @@ final class AuthSessionTests: XCTestCase {
         )
     }
 
+    // Revert-check: fails if `BodyDamageRepairQueue.forget(in:)` stops removing the damage
+    // scan's latch and cursor. A rejected restore (`clearFailedGoogleSession`) keeps the
+    // store but forgets the queue, so with the scan still latched the store's damaged rows
+    // were never queued again (gap-mime-decoding-i18n#5's review).
+    func testRestoreRejectedCredential_forgetsTheRepairQueue_andUnlatchesTheDamageScan() async {
+        let defaults = makeDefaults()
+        BodyDamageRepairQueue(defaults: defaults).enqueue(["m-1"])
+        defaults.set(true, forKey: BodyDamageScan.migrationKey)
+        defaults.set("cursor", forKey: BodyDamageScan.cursorKey)
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        let outcome = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .terminalNoSession, "Precondition: the credential-rejecting path")
+        XCTAssertNil(defaults.object(forKey: BodyDamageRepairQueue.key))
+        XCTAssertFalse(
+            defaults.bool(forKey: BodyDamageScan.migrationKey),
+            "The next launch scans the kept store again"
+        )
+        XCTAssertNil(defaults.object(forKey: BodyDamageScan.cursorKey))
+    }
+
     func testAccountPreparationReplacesStoreWhenMatchingAndForeignAccountRowsCoexist() async throws {
         let resetScript = AuthSessionStoreResetScript()
         let session = makeAuthSession(

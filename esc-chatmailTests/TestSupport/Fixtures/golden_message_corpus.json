@@ -1153,6 +1153,14 @@
       "expectedHTMLContains": "日本語の案内",
       "expectedTextContains": "会場は東京です",
       "expectedHasRichHTMLContent": false
+    },
+    {
+      "id": "raw_source_qp_part_holding_decoded_text_reads_as_utf8",
+      "notes": "A quoted-printable raw-source part whose text already holds characters past ASCII, which QP cannot write, was decoded once before: it reads as UTF-8 whatever its label (gap-mime-decoding-i18n#1's review), so its literal text is kept and only its stray =E9 escape is U+FFFD, as before the label was read. Read by its windows-1252 label, the literal text became mojibake (DÃ©jÃ  vu).",
+      "input": "Content-Type: multipart/mixed; boundary=\"outer-boundary-3\"\nMIME-Version: 1.0\n\n--outer-boundary-3\nContent-Type: text/html; charset=\"windows-1252\"\nContent-Transfer-Encoding: quoted-printable\n\n<html><body><table><tr><td><h1>Déjà vu caf=E9</h1><p>Le menu d'été est arrivé.</p></td></tr></table></body></html>\n\n--outer-boundary-3--\n",
+      "expectedHTMLContains": "Déjà vu caf�",
+      "expectedTextContains": "Le menu d'été est arrivé",
+      "expectedHasRichHTMLContent": false
     }
   ],
   "richHTMLDetectionCases": [

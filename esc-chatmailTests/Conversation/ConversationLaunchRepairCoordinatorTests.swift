@@ -818,6 +818,24 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, leasesBefore, "A latched scan does not run again")
     }
 
+    /// A list's view model hands the launch repair the queue its dependencies carry, and the
+    /// test bundle's is over a suite of its own: the Mac plan's sidebar suites run the scan
+    /// from `onAppear`, and a Mac test host's `.standard` is the installed app's preferences
+    /// (gap-mime-decoding-i18n#5's review).
+    ///
+    /// HONEST SCOPE: the view model's hand-over is pinned from source; its coordinator is
+    /// private.
+    ///
+    /// Revert-check: drop `bodyDamageRepairQueue:` from the coordinator's construction in
+    /// `ConversationListViewModel.init` (the launch repair then reads `.standard`).
+    func testListDependencies_carryTheRepairQueue_andTheTestBundlesIsNotStandard() throws {
+        let dependencies = ConversationListDependencies.forTesting(stack: stack, viewContext: viewContext)
+        XCTAssertFalse(dependencies.bodyDamageRepairQueue.defaults === UserDefaults.standard)
+
+        let viewModel = try repositorySource("esc-chatmail/ViewModels/ConversationListViewModel.swift")
+        XCTAssertTrue(viewModel.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue"))
+    }
+
     /// - Parameter saveSeam: The passes' saves, which are made off the main actor; nil
     ///   saves through the stack.
     private func makeCoordinator(

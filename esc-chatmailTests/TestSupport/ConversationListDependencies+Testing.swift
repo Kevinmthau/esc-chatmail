@@ -4,7 +4,7 @@ import CoreData
 
 extension ConversationListDependencies {
     /// Builds a conversation-list dependency bundle whose storage, migration
-    /// flags, and contact loader are test-owned, so a view model constructed
+    /// flags, damaged-body queue and contact loader are test-owned, so a view model constructed
     /// with it never reaches `CoreDataStack.shared` or
     /// `UserDefaults.standard`. In particular, the launch passes the view
     /// model schedules from `onAppear(in:)` (`refreshConversationNames`,
@@ -29,6 +29,9 @@ extension ConversationListDependencies {
     ///   - migrationFlags: Test-owned migration flag storage. Defaults to a
     ///     fresh `InMemoryMigrationFlagStore`, so one-shot launch guards start
     ///     unset for every test.
+    ///   - bodyDamageRepairQueue: Where the launch damage scan queues its finds.
+    ///     Defaults to one over a defaults suite of its own, never `.standard`,
+    ///     which in a Mac test host is the installed app's preferences.
     ///   - contactEmailLoader: Loader for the default filter service's contact
     ///     cache. Defaults to an inert empty loader so tests never touch the
     ///     real Contacts store. Ignored when `filterService` is supplied.
@@ -63,6 +66,7 @@ extension ConversationListDependencies {
         stack: TestCoreDataStack,
         viewContext: NSManagedObjectContext,
         migrationFlags: MigrationFlagStore = InMemoryMigrationFlagStore(),
+        bodyDamageRepairQueue: BodyDamageRepairQueue? = nil,
         contactEmailLoader: ConversationFilterService.ContactEmailLoader? = nil,
         conversationManager: ConversationManager? = nil,
         syncWaiter: (any ForegroundSyncPerforming)? = nil,
@@ -104,6 +108,9 @@ extension ConversationListDependencies {
             launchRepairTaskPriority: launchRepairTaskPriority,
             // Never the test machine's own power or thermal state.
             launchRepairDeviceIsConstrained: { _ in false },
+            bodyDamageRepairQueue: bodyDamageRepairQueue ?? BodyDamageRepairQueue(
+                defaults: UserDefaults(suiteName: "ConversationListDependencies.forTesting.\(UUID().uuidString)")!
+            ),
             makeConversationSearchService: { resolvedSearchService },
             makeConversationSelectionService: { resolvedSelectionService },
             makeConversationFilterService: { resolvedFilterService }
