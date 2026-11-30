@@ -230,17 +230,17 @@ struct AttachmentPicker: View {
                 continue
             }
             
-            // Generate preview
-            var savedPreviewPath: String?
-            if let thumbnailData = ImageProcessor.generateThumbnail(from: finalData, mimeType: prepared.mimeType) {
-                pendingWrites[localId]?.previewPath = previewPath
-                if AttachmentPaths.saveData(thumbnailData, to: previewPath) {
-                    savedPreviewPath = previewPath
-                } else {
-                    AttachmentPaths.deleteFile(at: previewPath)
-                    pendingWrites[localId]?.previewPath = nil
-                }
-            }
+            // Generate preview: a clone of the original where it is the original's own bytes
+            // (`DraftAttachmentImport.storePreview`). Marked pending before it is written, so a
+            // cleanup below covers a write that was cut short.
+            pendingWrites[localId]?.previewPath = previewPath
+            let savedPreviewPath = DraftAttachmentImport.storePreview(
+                of: finalData,
+                mimeType: prepared.mimeType,
+                originalPath: originalPath,
+                previewPath: previewPath
+            )
+            pendingWrites[localId]?.previewPath = savedPreviewPath
             
             // Create attachment entity
             let finalizedPreviewPath = savedPreviewPath

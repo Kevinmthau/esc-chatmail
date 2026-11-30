@@ -132,9 +132,11 @@ enum ContentEvictionPolicy {
     /// as an attachment). A message with neither draws its stored preview the same without its
     /// body. Asked of the fetched candidates in memory: neither has a store predicate, the
     /// invite signals being read from the text. The invite term is
-    /// `mayBeLikelyCalendarInvite`, a superset of `isLikelyCalendarInvite` with no date pattern,
-    /// which is quadratic in the sender's text: asked inside the exclusive run of every
-    /// candidate, one body of 50,000 characters held the run for 55 s.
+    /// `mayBeLikelyCalendarInvite`, a superset of `isLikelyCalendarInvite` with no date pattern
+    /// and no reservation parse, the cheaper question inside the exclusive run: the date pattern
+    /// was quadratic in the sender's text when the pass was written (55 s on one body of 50,000
+    /// characters), it is linear now (`CalendarInviteSignals.containsDateTimeSignal`), and the
+    /// reservation parse has not been measured on hostile text.
     static func bubbleReadsTheBody(of message: Message) -> Bool {
         message.attachmentsArray.contains { EmailDocument.normalizedContentID($0.contentId) != nil }
             || message.mayBeLikelyCalendarInvite

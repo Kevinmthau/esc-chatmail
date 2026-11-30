@@ -683,7 +683,11 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 }
 
                 lastError = error
-                Log.error("\(unredacted: behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(error: error)", category: .api)
+                if Self.isCancellationOfTheAttempt(error) {
+                    Log.info("\(behavior.logContext) was cancelled (attempt \(attempt)/\(allowedAttempts))", category: .api)
+                } else {
+                    Log.error("\(unredacted: behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(error: error)", category: .api)
+                }
 
                 // Non-idempotent requests may only be resent when a response proves the
                 // server rejected them (rate limiting), or when transport proves they
@@ -860,6 +864,21 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             return APIError.credentialsRevoked
         }
         return APIError.authenticationError
+    }
+
+    /// Whether an error thrown inside an attempt of `performRetryingRequest` is
+    /// the request's cancellation, not a failure of it: a `CancellationError`
+    /// (the caller's, or the token wait it left on the 401 branch), URLSession's
+    /// `URLError(.cancelled)` for a request cancelled in flight, or
+    /// `RetryCancelledBeforeRetransmission`, a send whose wait after a 429 was
+    /// cancelled. Such an attempt is logged at info: until 2026-11-29 it was
+    /// logged at error as "failed", which says something went wrong where
+    /// nothing had (architecture review 2026-11, networking#4). Only the log:
+    /// what the engine does with the error is unchanged.
+    nonisolated static func isCancellationOfTheAttempt(_ error: Error) -> Bool {
+        error is CancellationError
+            || error is RetryCancelledBeforeRetransmission
+            || (error as? URLError)?.code == .cancelled
     }
 
     /// The access token a request carries, as `authenticatedRequest` and the

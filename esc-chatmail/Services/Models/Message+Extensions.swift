@@ -319,12 +319,14 @@ extension Message {
     /// True wherever `isLikelyCalendarInvite` is, and possibly elsewhere: its signals less the
     /// date-and-time pattern (`CalendarInviteSignals.dateTimePattern`) and the reservation
     /// parse, each of which only ever adds to signals this answers true for already (a calendar
-    /// attachment, an invite subject with the invite's structure). That pattern is quadratic in
-    /// the text it searches, the sender's: on the iOS 27.0 simulator 25,000 characters of "may "
-    /// took 13.7 s, 50,000 took 55 s and 100,000 took 224 s, the same for
-    /// `isLikelyCalendarInvite`. For a caller that asks it of rows nobody is looking at, must
-    /// keep its cost bounded, and for which "maybe" is the safe answer: the content eviction
-    /// pass, which keeps such a body (`ContentEvictionPolicy.bubbleReadsTheBody`). Not
+    /// attachment, an invite subject with the invite's structure). For a caller that asks it of
+    /// rows nobody is looking at and for which "maybe" is the safe answer: the content eviction
+    /// pass, which keeps such a body (`ContentEvictionPolicy.bubbleReadsTheBody`). Both left-out
+    /// steps were quadratic in the sender's text when this was written (the date pattern took
+    /// 55 s on 50,000 characters of "may ", and the raw-source sanitizer this shares 4.75 s on
+    /// 100,000 of a source declaring many boundaries); both are linear now
+    /// (`CalendarInviteSignals.containsDateTimeSignal`, `MIMEBoundaryPrefixes`), but the
+    /// reservation parse has not been measured on hostile text, and this asks neither. Not
     /// memoized: that caller asks once for each candidate.
     var mayBeLikelyCalendarInvite: Bool {
         let inputs = calendarInviteSignalInputs()

@@ -92,7 +92,15 @@ final class MessageActions: ObservableObject {
             return
         }
 
+#if DEBUG
+        // The lease's scope, which the conversation turns its operation takes hand over to
+        // their own tasks (`GateHoldRecord`).
+        await GateHoldRecord.withLeaseScope(syncRun) {
+            await operation(syncRun)
+        }
+#else
         await operation(syncRun)
+#endif
         await syncRunCoordinator.endRun(syncRun)
     }
 
@@ -139,8 +147,7 @@ final class MessageActions: ObservableObject {
     func markConversationAsUnread(conversation: Conversation) async {
         await performAccountWork { syncRun in
             let conversationID = conversation.objectID
-            let conversationKey = conversationID.uriRepresentation().absoluteString
-            await self.rollupMutationSerializer.perform(conversationKeys: [conversationKey]) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationID]) { [weak self] in
                 guard let self,
                       await self.ownsAccountWork(syncRun),
                       let committed = await self.performMarkConversationAsUnread(
@@ -160,9 +167,7 @@ final class MessageActions: ObservableObject {
                 conversationID: conversationID
             )
             guard !unreadInboxMessageIDs.isEmpty else { return }
-
-            let conversationKey = conversationID.uriRepresentation().absoluteString
-            await self.rollupMutationSerializer.perform(conversationKeys: [conversationKey]) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationID]) { [weak self] in
                 await self?.performMarkMessagesAsReadBatch(
                     messageIDs: unreadInboxMessageIDs,
                     conversationID: conversationID,
@@ -254,8 +259,7 @@ final class MessageActions: ObservableObject {
         within syncRun: SyncRun
     ) async {
         guard let conversationID else { return }
-        let conversationKey = conversationID.uriRepresentation().absoluteString
-        await rollupMutationSerializer.perform(conversationKeys: [conversationKey]) { [weak self] in
+        await rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationID]) { [weak self] in
             guard let self,
                   await self.ownsAccountWork(syncRun),
                   let committed = await self.performReadStateMutation(
@@ -360,8 +364,7 @@ final class MessageActions: ObservableObject {
             }
 
             guard let conversationID else { return }
-            let conversationKey = conversationID.uriRepresentation().absoluteString
-            await self.rollupMutationSerializer.perform(conversationKeys: [conversationKey]) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationID]) { [weak self] in
                 guard let self,
                       await self.ownsAccountWork(syncRun),
                       let committed = await self.performReadStateMutation(
@@ -381,8 +384,7 @@ final class MessageActions: ObservableObject {
     /// Uses a single transaction to ensure atomic update of conversation unread count
     func markMessagesAsReadBatch(messageIDs: [NSManagedObjectID], conversationID: NSManagedObjectID) async {
         await performAccountWork { syncRun in
-            let conversationKey = conversationID.uriRepresentation().absoluteString
-            await self.rollupMutationSerializer.perform(conversationKeys: [conversationKey]) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationID]) { [weak self] in
                 await self?.performMarkMessagesAsReadBatch(
                     messageIDs: messageIDs,
                     conversationID: conversationID,
@@ -505,8 +507,7 @@ final class MessageActions: ObservableObject {
             guard let messageID = self.storedObjectIDs(of: [message], operation: "archive")?.first else {
                 return
             }
-            let conversationKeys = Self.conversationKeys(for: [message.conversation?.objectID])
-            await self.rollupMutationSerializer.perform(conversationKeys: conversationKeys) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: Self.storedConversationIDs([message.conversation?.objectID])) { [weak self] in
                 guard let self,
                       await self.ownsAccountWork(syncRun),
                       let committed = await self.performArchive(messageID: messageID) else {
@@ -642,8 +643,7 @@ final class MessageActions: ObservableObject {
             // (`GmailSendService.createOptimisticMessage`). A holder of a
             // conversation's turn must never ask for the gate: see
             // `ConversationRollupMutationSerializer.performThrowingAnchoredSendMutation(conversationIDs:onEnqueued:operation:)`.
-            let conversationKeys = Self.conversationKeys(for: conversationIDs)
-            await self.rollupMutationSerializer.perform(conversationKeys: conversationKeys) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: Self.storedConversationIDs(conversationIDs)) { [weak self] in
                 guard let self, await self.ownsAccountWork(syncRun) else { return }
                 guard let outcome = await self.saveConversationWideMutation(
                     mutation,
@@ -689,6 +689,10 @@ final class MessageActions: ObservableObject {
     ) async -> ConversationWideOutcome? {
         let save = makeBackgroundSave()
         let context = coreDataStack.newBackgroundContext()
+        // Begun outside the `perform` block, so the interval includes its wait for the
+        // context's queue (`AppSignposts`).
+        let interval = AppSignposts.begin("ConversationWideMutation")
+        defer { AppSignposts.end(interval) }
         return await context.perform {
             Self.applyConversationWideMutation(
                 mutation,
@@ -894,10 +898,12 @@ final class MessageActions: ObservableObject {
         return objectIDs
     }
 
-    nonisolated private static func conversationKeys(
-        for conversationIDs: [NSManagedObjectID?]
-    ) -> Set<String> {
-        Set(conversationIDs.compactMap { $0?.uriRepresentation().absoluteString })
+    /// The conversations whose turns a mutation takes. A message with no conversation names
+    /// none, and its mutation then takes no turn, as before.
+    nonisolated private static func storedConversationIDs(
+        _ conversationIDs: [NSManagedObjectID?]
+    ) -> Set<NSManagedObjectID> {
+        Set(conversationIDs.compactMap { $0 })
     }
 
     /// Recomputes `hasInbox`, `inboxUnreadCount` and `latestInboxDate` for a
@@ -1111,8 +1117,7 @@ final class MessageActions: ObservableObject {
             // Starring changes no rollup. It takes the conversation's turn
             // because it writes the message's mailbox state, as an archive of
             // the same message does from another context.
-            let conversationKeys = Self.conversationKeys(for: [message.conversation?.objectID])
-            await self.rollupMutationSerializer.perform(conversationKeys: conversationKeys) { [weak self] in
+            await self.rollupMutationSerializer.performConversationMutation(conversationIDs: Self.storedConversationIDs([message.conversation?.objectID])) { [weak self] in
                 guard let self,
                       await self.ownsAccountWork(syncRun),
                       let committed = await self.performStarMutation(

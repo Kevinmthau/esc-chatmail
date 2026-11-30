@@ -486,8 +486,7 @@ final class InitialSyncOrchestratorFailureTrackerTests: XCTestCase {
         try await messagePersister.saveAccount(
             profile: profile,
             aliases: [],
-            in: context,
-            saveHistoryId: false
+            in: context
         )
         await messagePersister.saveLabels(
             [
@@ -592,8 +591,7 @@ final class InitialSyncOrchestratorFailureTrackerTests: XCTestCase {
         try await messagePersister.saveAccount(
             profile: profile,
             aliases: [],
-            in: context,
-            saveHistoryId: false
+            in: context
         )
         try await coreDataStack.saveAsync(context: context)
 
