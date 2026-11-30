@@ -25,6 +25,9 @@ struct PendingActionLifecycleHooks: Sendable {
     var scheduledProcessingDidReleaseRun: (@Sendable () async -> Void)? = nil
     var retryMutationDidResetAction: (@Sendable (SyncRun) async -> Void)? = nil
     var localModificationClearDidStageChanges: (@Sendable () async -> Void)? = nil
+    /// Called inside the recovery's `perform`, just before its save of the interrupted rows it
+    /// reset; a throw makes the recovery fail (`recoverStuckProcessingActions(within:)`).
+    var processingRecoveryWillSave: (@Sendable () throws -> Void)? = nil
 }
 
 /// Manages a persistent queue of pending actions that need to be synced to Gmail.
@@ -76,7 +79,6 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     /// so a head that keeps failing is abandoned after five attempts over
     /// about 15 minutes, no longer five bursts of three requests in 45 s.
     let maxRetries = 5
-    let processingStaleInterval: TimeInterval = 10 * 60
 
     // MARK: - State
 
@@ -860,9 +862,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     ///   does the same as a scheduled run does, arming no retry timer and no park. The next
     ///   foreground run, or the next wake, tries again. A refusal that is not retryable abandons
     ///   the action, as in any run, and the abandoned banner shows it.
-    /// - It stops at a head left `processing` by a process that was killed less than the stale
-    ///   interval ago (`fetchDrainHead`): passing it, the rows behind it went first, so a later
-    ///   mark-unread could reach Gmail before the earlier mark-read was sent again.
+    /// - Its recovery sends every interrupted (`processing`) row again first, as a scheduled
+    ///   run's does (`recoverStuckProcessingActions(within:)`), and it sends nothing where that
+    ///   recovery failed. Its head fetch also stops at a row still `processing`
+    ///   (`fetchDrainHead`), a second guard: passing one, the rows behind it went first, so a
+    ///   later mark-unread could reach Gmail before the earlier mark-read was sent again.
     /// - It respects every gate a scheduled run does (the credential park, the authentication,
     ///   quota and transient waits) and runs nothing while a run of this process is scheduled
     ///   or in flight. It reads the transient wait without retiring it
@@ -963,7 +967,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
             return
         }
         guard await hasActionsNeedingProcessing(within: syncRun) else { return }
-        _ = await recoverStuckProcessingActions(within: syncRun)
+        if case .failed = await recoverStuckProcessingActions(within: syncRun) {
+            // An interrupted row may still be the head: sending nothing keeps it first.
+            record.finish(attempted: 0, stop: .unfinishedAction)
+            return
+        }
 
         let context = coreDataStack.newBackgroundContext()
         var attempted = 0
@@ -1075,7 +1083,12 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
             return
         }
 
-        _ = await recoverStuckProcessingActions(within: syncRun)
+        if case .failed = await recoverStuckProcessingActions(within: syncRun) {
+            // An interrupted row may still be the head, and this run's fetch would pass it:
+            // send nothing, arm nothing, and leave it to the next trigger's recovery.
+            activeProcessingOutcome = .skipped
+            return
+        }
 
         guard networkMonitor.isConnected, !Task.isCancelled else {
             activeProcessingOutcome = Task.isCancelled ? .cancelled : .offline

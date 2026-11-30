@@ -24,8 +24,11 @@ enum BackgroundPendingActionDrainOutcome: Equatable, Sendable {
         /// The time limit was reached with more queued, or ended a request in flight, whose
         /// action was put back untouched.
         case deadlineReached
-        /// The head is still `processing`, left by a process killed while sending it: the
-        /// rows behind it wait for it, which the stale recovery sends again in time.
+        /// A row interrupted mid-send (`processing`) could not be recovered: the run's recovery
+        /// failed its read or save, or, met by the head fetch, a final save of this run failed.
+        /// The rows behind it wait, and the next run's recovery sends it again first. A recovery
+        /// that succeeded leaves no `processing` row, so a drain reports this only after such a
+        /// failure.
         case unfinishedAction
         /// A retryable failure (5xx, a rate limit, a timeout, a transport error): the action
         /// was put back with its budget untouched, and no retry was armed.

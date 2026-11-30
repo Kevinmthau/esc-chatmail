@@ -69,36 +69,59 @@ struct PendingActionSnapshot {
 /// status updates, and cleanup of completed actions.
 extension PendingActionsManager {
 
-    /// Resets stuck processing actions to failed so they can be retried.
+    /// What a run's recovery of interrupted actions did (`recoverStuckProcessingActions(within:)`).
+    enum ProcessingRecovery: Equatable {
+        case nothingToRecover
+        case recovered(Int)
+        /// The read or the save failed: a `processing` row may still be the head, and the run
+        /// sends nothing rather than pass it.
+        case failed
+    }
+
+    /// Resets interrupted actions to failed so they are sent again, oldest first.
     func recoverStuckProcessingActions() async {
         guard let syncRun = await acquirePendingActionRun() else { return }
         _ = await recoverStuckProcessingActions(within: syncRun)
         await syncRunCoordinator.endRun(syncRun)
     }
 
-    func recoverStuckProcessingActions(within syncRun: SyncRun) async -> Bool {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return false }
+    /// Resets every `processing` row to `failed`, its retry count untouched, so the run sends it
+    /// again in its place in the queue. Inside the exclusive pending-actions run nothing else is
+    /// processing a row: each run marks, sends and resolves its row before its task returns, and
+    /// the boundary is released only after that, and nothing outside the app writes the queue
+    /// (no extension shares the store). So a `processing` row here was left by a process that
+    /// was killed mid-send, or by a run whose final save failed.
+    ///
+    /// Until 2026-11-30 only a row attempted more than ten minutes ago was recovered, and every
+    /// run in between passed it (`fetchNextPendingAction` reads `pending` and `failed` alone):
+    /// the rows behind it were sent first, so a later mark-unread reached Gmail before the
+    /// earlier mark-read was sent again, leaving the message read (background-energy#3
+    /// review). Sending it again is safe: every action is an idempotent label change, and
+    /// none sends (`stuckProcessingPredicate`).
+    func recoverStuckProcessingActions(within syncRun: SyncRun) async -> ProcessingRecovery {
+        guard await syncRunCoordinator.isActiveRun(syncRun) else { return .nothingToRecover }
 
         let context = coreDataStack.newBackgroundContext()
-        let cutoffDate = Date().addingTimeInterval(-processingStaleInterval)
+        let willSave = lifecycleHooks.processingRecoveryWillSave
 
         return await context.perform {
             let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
-            request.predicate = Self.stuckProcessingPredicate(staleProcessingCutoff: cutoffDate)
+            request.predicate = Self.stuckProcessingPredicate
 
             do {
                 let stuckActions = try context.fetch(request)
-                guard !stuckActions.isEmpty else { return false }
+                guard !stuckActions.isEmpty else { return .nothingToRecover }
 
                 for action in stuckActions {
                     action.setValue("failed", forKey: "status")
                 }
+                try willSave?()
                 try context.save()
-                Log.warning("Recovered \(stuckActions.count) stuck pending actions", category: .sync)
-                return true
+                Log.warning("Recovered \(stuckActions.count) interrupted pending actions", category: .sync)
+                return .recovered(stuckActions.count)
             } catch {
-                Log.error("Failed to recover stuck pending actions", category: .sync, error: error)
-                return false
+                Log.error("Failed to recover interrupted pending actions", category: .sync, error: error)
+                return .failed
             }
         }
     }
@@ -107,28 +130,19 @@ extension PendingActionsManager {
         guard await syncRunCoordinator.isActiveRun(syncRun) else { return false }
 
         let context = coreDataStack.newBackgroundContext()
-        let cutoffDate = Date().addingTimeInterval(-processingStaleInterval)
         let maxRetries = self.maxRetries
 
         return await context.perform {
-            Self.hasActionsNeedingProcessing(
-                in: context,
-                maxRetries: maxRetries,
-                staleProcessingCutoff: cutoffDate
-            )
+            Self.hasActionsNeedingProcessing(in: context, maxRetries: maxRetries)
         }
     }
 
     private nonisolated static func hasActionsNeedingProcessing(
         in context: NSManagedObjectContext,
-        maxRetries: Int,
-        staleProcessingCutoff: Date
+        maxRetries: Int
     ) -> Bool {
         let request = NSFetchRequest<NSFetchRequestResult>(entityName: "PendingAction")
-        request.predicate = actionsNeedingProcessingPredicate(
-            maxRetries: maxRetries,
-            staleProcessingCutoff: staleProcessingCutoff
-        )
+        request.predicate = actionsNeedingProcessingPredicate(maxRetries: maxRetries)
         request.fetchLimit = 1
 
         do {
@@ -139,50 +153,35 @@ extension PendingActionsManager {
         }
     }
 
-    private nonisolated static func actionsNeedingProcessingPredicate(
-        maxRetries: Int,
-        staleProcessingCutoff: Date
-    ) -> NSPredicate {
+    private nonisolated static func actionsNeedingProcessingPredicate(maxRetries: Int) -> NSPredicate {
         NSCompoundPredicate(orPredicateWithSubpredicates: [
             NSPredicate(format: "status == %@", "pending"),
             NSCompoundPredicate(andPredicateWithSubpredicates: [
                 NSPredicate(format: "status == %@", "failed"),
                 NSPredicate(format: "retryCount < %d", maxRetries)
             ]),
-            stuckProcessingPredicate(staleProcessingCutoff: staleProcessingCutoff)
+            stuckProcessingPredicate
         ])
     }
 
-    /// A `processing` row whose attempt is older than the cutoff, or has none, or is dated more
-    /// than `WallClockCadence.futureTolerance` ahead of `now`: an attempt stamped before the clock
-    /// was set back read as fresh, and the row waited that long and ten minutes more to be
-    /// recovered (gap-wall-clock-time#3). Safe because recovery runs inside the exclusive
-    /// pending-actions run and every action is an idempotent label change, never a send. The
-    /// disjunct only adds rows: the `lastAttempt == nil` one stays.
+    /// Every `processing` row, whatever its attempt's date: inside the exclusive run each one was
+    /// interrupted (`recoverStuckProcessingActions(within:)`). Until 2026-11-30 it was an age
+    /// test (attempted more than ten minutes ago, or never, or dated more than
+    /// `WallClockCadence.futureTolerance` ahead of now, gap-wall-clock-time#3), and every run
+    /// passed a row inside that window, so the rows behind it were sent first. With no date in
+    /// it, a clock set back delays no recovery either.
     ///
     /// What reprocessing a recovered row does: `recoverStuckProcessingActions` sets it `failed`,
-    /// and the queue runs it again through `ActionExecutor`, whose seven actions (mark read and
-    /// unread, archive one or a conversation, star, unstar, report spam) are each a Gmail
-    /// `modify` or `batchModify` of labels, and none sends (`WallClockCadenceTests` runs every
-    /// one through the executor). The retry spends one unit of the row's budget. Applied twice
-    /// in a row, a label change leaves the message as once. Not when its opposite completed in
-    /// between: an action Gmail applied whose `completed` save failed stays `processing`, a
-    /// later opposite one (mark unread after mark read) completes meanwhile, and the recovered
-    /// first one is applied again after it, leaving the message as the earlier tap left it.
-    /// That window is as old as this recovery; the disjunct below only opens it for a row
-    /// stamped ahead of now, which before waited for its stamp to come within the cutoff.
-    nonisolated static func stuckProcessingPredicate(
-        staleProcessingCutoff: Date,
-        now: Date = Date()
-    ) -> NSPredicate {
-        let futureCutoff = now.addingTimeInterval(WallClockCadence.futureTolerance)
-        let statusPredicate = NSPredicate(format: "status == %@", "processing")
-        let stalePredicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
-            NSPredicate(format: "lastAttempt == nil"),
-            NSPredicate(format: "lastAttempt < %@", staleProcessingCutoff as NSDate),
-            NSPredicate(format: "lastAttempt > %@", futureCutoff as NSDate)
-        ])
-        return NSCompoundPredicate(andPredicateWithSubpredicates: [statusPredicate, stalePredicate])
+    /// spending none of its budget, and the queue runs it again through `ActionExecutor`, whose
+    /// seven actions (mark read and unread, archive one or a conversation, star, unstar, report
+    /// spam) are each a Gmail `modify` or `batchModify` of labels, and none sends
+    /// (`WallClockCadenceTests` runs every one through the executor). Applied twice in a row, a
+    /// label change leaves the message as once, and the recovered row is sent before the rows
+    /// behind it, so an opposite tap behind it (mark unread after mark read) still lands last.
+    /// One window is left: a run whose final save of a row fails goes on to the rows behind it,
+    /// and that row is sent again at the next run, after them.
+    nonisolated static var stuckProcessingPredicate: NSPredicate {
+        NSPredicate(format: "status == %@", "processing")
     }
 
     /// Fetches the next pending action to process.
@@ -208,14 +207,17 @@ extension PendingActionsManager {
     /// The head of the queue as a background drain reads it.
     enum DrainHead {
         case none
-        /// The oldest live row is `processing`: a process was killed while sending it less
-        /// than the stale interval ago (the drain's recovery has already failed older ones).
+        /// The oldest live row is `processing`, which a recovery that succeeded leaves none of.
         case unfinished
         case action(PendingActionSnapshot)
     }
 
     /// The oldest live row, `processing` included, where `fetchNextPendingAction` passes over
     /// a `processing` row to the rows behind it. A read that fails is `.none`, as there.
+    ///
+    /// After a recovery that succeeded no row is `processing` (`recoverStuckProcessingActions`),
+    /// so the drain meets `.unfinished` only where a run's final save of a row failed in this
+    /// run: it is the second guard behind the refusal to run after a failed recovery.
     func fetchDrainHead(context: NSManagedObjectContext) async -> DrainHead {
         await context.perform {
             let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")

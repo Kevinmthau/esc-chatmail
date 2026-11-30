@@ -313,16 +313,43 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
 
     // MARK: - The review's P3s
 
-    /// A head a killed process left `processing` holds the rows behind it: passing it, a later
-    /// mark-unread reached Gmail before the earlier mark-read was sent again.
+    /// A head a killed process left `processing` seconds ago is sent again first, then the
+    /// rows behind it: passing it, a later mark-unread reached Gmail before the earlier
+    /// mark-read was sent again. Both runs recover it the same way; the scheduled run's case is
+    /// `PendingActionInterruptedHeadTests`.
     ///
-    /// Revert-check: dropping the `processing` clause from `fetchDrainHead`'s predicate (which
-    /// then reads as `fetchNextPendingAction` does) fails this: the row behind is sent.
-    func testDrain_stopsAtAHeadStillProcessing() async throws {
+    /// Revert-check: an age test back in `PendingActionsManager.stuckProcessingPredicate`
+    /// fails this: the drain's head check stops at the row and sends nothing.
+    func testDrain_sendsAnInterruptedHeadFirst_thenTheRowsBehind() async throws {
         let executor = DrainRecordingExecutor()
         let manager = makeManager(executor: executor)
         _ = PendingActionBuilder().markAsRead().forMessage("killed-mid-send")
-            .withStatus("processing").withLastAttempt(Date()).createdMinutesAgo(2).build(in: context)
+            .withStatus("processing").withLastAttempt(Date().addingTimeInterval(-5)).createdMinutesAgo(2).build(in: context)
+        _ = PendingActionBuilder().markAsUnread().forMessage("behind").pending().createdMinutesAgo(1).build(in: context)
+        try context.save()
+
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
+
+        XCTAssertEqual(outcome, .ran(attempted: 2, stop: nil))
+        XCTAssertEqual(executor.executedMessageIds, ["killed-mid-send", "behind"])
+    }
+
+    /// A recovery whose save fails leaves the interrupted row the head: the drain sends nothing
+    /// and says why, arming nothing.
+    ///
+    /// Revert-check: dropping both the drain's `if case .failed = await
+    /// recoverStuckProcessingActions(within:)` and the `processing` clause of `fetchDrainHead`'s
+    /// predicate fails this: the drain sends the mark-unread behind.
+    ///
+    /// HONEST SCOPE: either alone covers the other here, which is the point of the second
+    /// guard; the head check alone is reached by no other test.
+    func testDrain_whoseRecoveryFails_sendsNothing() async throws {
+        let executor = DrainRecordingExecutor()
+        var hooks = PendingActionLifecycleHooks()
+        hooks.processingRecoveryWillSave = { throw DrainRecoverySaveRefused() }
+        let manager = makeManager(executor: executor, hooks: hooks)
+        _ = PendingActionBuilder().markAsRead().forMessage("killed-mid-send")
+            .withStatus("processing").withLastAttempt(Date().addingTimeInterval(-5)).createdMinutesAgo(2).build(in: context)
         _ = PendingActionBuilder().markAsUnread().forMessage("behind").pending().createdMinutesAgo(1).build(in: context)
         try context.save()
 
@@ -377,7 +404,8 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
     private func makeManager(
         executor: ActionExecutorProtocol,
         pathIsUsable: Bool = true,
-        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        hooks: PendingActionLifecycleHooks = PendingActionLifecycleHooks()
     ) -> PendingActionsManager {
         PendingActionsManager(
             coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
@@ -386,6 +414,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
             syncPathIsUsable: { pathIsUsable },
             monotonicNow: monotonicNow,
             syncRunCoordinator: coordinator,
+            lifecycleHooks: hooks,
             // A scheduled run's waits never end in these tests.
             authenticationRetrySleeper: { _ in await Task.sleepUnlessCancelled(nanoseconds: .max) },
             quotaRetrySleeper: { _ in await Task.sleepUnlessCancelled(nanoseconds: .max) },
@@ -481,6 +510,8 @@ private actor DrainTestGate {
         waiters = []
     }
 }
+
+private struct DrainRecoverySaveRefused: Error {}
 
 /// What a drain run in a task of its own answered.
 @MainActor
