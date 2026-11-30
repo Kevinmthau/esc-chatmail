@@ -4,12 +4,17 @@ import XCTest
 /// An attempt of the retry engine that ends in a cancellation is logged at info, not as a failed
 /// attempt at error level (architecture review 2026-11, networking#4).
 final class GmailAPIClientAttemptLogTests: XCTestCase {
-    // Revert-check: the `error is CancellationError` term in
-    // `GmailAPIClient.isCancellationOfTheAttempt`. Without it a cancelled token wait inside an
-    // attempt is logged as "failed (attempt 1/3): CancellationError" at error level again.
+    // Revert-check, one at a time: the `error is CancellationError` and the
+    // `error is RetryCancelledBeforeRetransmission` terms in
+    // `GmailAPIClient.isCancellationOfTheAttempt`. Without the first a cancelled token wait inside
+    // an attempt is logged as "failed (attempt 1/3): CancellationError" at error level again;
+    // without the second, so is a send whose wait after a 429 was cancelled.
     func testIsCancellationOfTheAttempt_cancellations_areTrue() {
         XCTAssertTrue(GmailAPIClient.isCancellationOfTheAttempt(CancellationError()))
         XCTAssertTrue(GmailAPIClient.isCancellationOfTheAttempt(URLError(.cancelled)))
+        XCTAssertTrue(GmailAPIClient.isCancellationOfTheAttempt(
+            GmailAPIClient.RetryCancelledBeforeRetransmission(lastFailure: APIError.rateLimited(retryAfter: nil))
+        ))
     }
 
     func testIsCancellationOfTheAttempt_failures_areFalse() {

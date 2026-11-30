@@ -844,14 +844,17 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
 
     /// Whether an error thrown inside an attempt of `performRetryingRequest` is
     /// the request's cancellation, not a failure of it: a `CancellationError`
-    /// (the caller's, a token wait it left, or a retired token generation), or
-    /// URLSession's `URLError(.cancelled)` for a request cancelled in flight.
-    /// Such an attempt is logged at info: until 2026-11-29 it was logged at
-    /// error as "failed", which says something went wrong where nothing had
-    /// (architecture review 2026-11, networking#4). Only the log: what the
-    /// engine does with the error is unchanged.
+    /// (the caller's, or the token wait it left on the 401 branch), URLSession's
+    /// `URLError(.cancelled)` for a request cancelled in flight, or
+    /// `RetryCancelledBeforeRetransmission`, a send whose wait after a 429 was
+    /// cancelled. Such an attempt is logged at info: until 2026-11-29 it was
+    /// logged at error as "failed", which says something went wrong where
+    /// nothing had (architecture review 2026-11, networking#4). Only the log:
+    /// what the engine does with the error is unchanged.
     nonisolated static func isCancellationOfTheAttempt(_ error: Error) -> Bool {
-        error is CancellationError || (error as? URLError)?.code == .cancelled
+        error is CancellationError
+            || error is RetryCancelledBeforeRetransmission
+            || (error as? URLError)?.code == .cancelled
     }
 
     /// The access token a request carries, as `authenticatedRequest` and the

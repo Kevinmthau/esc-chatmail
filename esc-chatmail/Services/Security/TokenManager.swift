@@ -490,6 +490,8 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
             return false
         }
         guard !isRetired else {
+            // Defence: no test can reach this branch to pin it. A task kept after its
+            // generation retired throws `CancellationError` at its first epoch guard anyway.
             task.cancel()
             return
         }
@@ -506,13 +508,18 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
     /// The refresh tasks of every generation but the current one, taken out of the ones in
     /// flight. The caller holds `cacheLock`, has just bumped the epoch, and cancels them once it
     /// has released it. Cancelling ends a refresh's backoff sleep at once, and its attempt loop then
-    /// throws `CancellationError`, as it did only once the sleep had run out; until 2026-11-29 a
-    /// sign-out waited that pause out behind a refresh that had failed once. The token request in
-    /// flight is GoogleSignIn's and is not cancellable: it runs to its own bound
+    /// throws `CancellationError`, as it did only once the sleep had run out. What that buys: the
+    /// retired refresh stops pausing, and a waiter of the retired generation that nothing
+    /// cancelled (`ChatViewModel`'s reply prewarm, `WebKitPrewarmer`) is answered then rather than
+    /// after the pause. A sign-out's own drain never waited on the pause: `beginQuiescence()` and
+    /// `cancelAndAwaitAll()` have cancelled every waiter of its work before `clearTokens` runs. The
+    /// token request in flight is GoogleSignIn's and is not cancellable: it runs to its own bound
     /// (`GoogleAuthTransport`), and its answer is dropped by the epoch-gated adoption. This is the
     /// only cancellation of a refresh: every caller of the retired generation would have been
     /// answered `CancellationError` anyway (architecture review 2026-11, networking#4).
     private func takeRefreshesRetiredByTheEpoch() -> [Task<String, Error>] {
+        // Defence, like the cancel in `trackUntilFinished`: no test can tell this filter from
+        // taking every entry, since only the generation just retired has entries at a bump.
         let retired = _refreshesInFlight.filter { $0.value.generation != _cacheEpoch }
         for id in retired.keys {
             _refreshesInFlight[id] = nil

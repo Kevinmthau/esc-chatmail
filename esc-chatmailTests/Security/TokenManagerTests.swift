@@ -786,9 +786,10 @@ final class TokenManagerTests: XCTestCase {
     /// refresh failure, and the refresh goes on: released later, it adopts its token, which the
     /// next caller is handed with no second refresh (architecture review 2026-11, networking#4).
     ///
-    /// Revert-check: the deadline in `awaitRefresh` (`withSoftTimeout` around the wait). Without it
-    /// the caller waits for the refresh, here until the five-second fallback release, and is handed
-    /// the token rather than throwing.
+    /// Revert-check, one at a time: the deadline in `awaitRefresh` (`withSoftTimeout` around the
+    /// wait; without it the caller waits for the refresh, here until the five-second fallback
+    /// release, and is handed the token rather than throwing), and a `handle.task.cancel()` added
+    /// on its `.pastDeadline` path (the shared refresh is cancelled: `wasCancelledAfterRelease`).
     func testGetCurrentToken_refreshPastTheWaitDeadline_throwsTimedOut_andTheRefreshGoesOn() async throws {
         let refresher = HeldTokenRefresher(token: "slow-access-token")
         let sut = TokenManager(
@@ -824,6 +825,10 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(token, "slow-access-token")
         let refreshCount = await refresher.refreshCount
         XCTAssertEqual(refreshCount, 1, "The refresh the first caller left went on and served the next one")
+        // The refresher answers whether it was cancelled, which it ignores: a waiter past its
+        // deadline must not cancel the refresh every caller of the generation shares.
+        let cancelledInside = await refresher.wasCancelledAfterRelease
+        XCTAssertEqual(cancelledInside, false, "The waiter past its deadline cancelled the shared refresh")
     }
 
     /// A sign-out while a refresh waits between its attempts ends the wait at once: the retired
