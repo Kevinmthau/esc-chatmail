@@ -4802,13 +4802,15 @@ final class IncrementalSyncCursorTests: XCTestCase {
         }
     }
 
+    /// Every label the row holds: its system labels' flags (model 10, `SystemLabel`) and its
+    /// user labels.
     private func storedLabelIDs(ofMessage id: String) async throws -> Set<String> {
         let context = coreDataStack.newBackgroundContext()
         return try await context.perform {
             let request = Message.fetchRequest()
             request.predicate = MessagePredicates.id(id)
             let message = try XCTUnwrap(context.fetch(request).first)
-            return Set((message.labels ?? []).map(\.id))
+            return message.storedLabelIDs
         }
     }
 
