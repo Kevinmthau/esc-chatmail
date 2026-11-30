@@ -701,6 +701,12 @@ final class IncrementalSyncOrchestrator {
                         attemptedDeferredIds: reconciliationResult.attemptedDeferredMissedIds,
                         failedIds: reconciliationResult.failedMissedIds
                     )
+                    // The check's resume cursor goes with the save that holds
+                    // what its listing found; written at list time, a run that
+                    // died before this save skipped those pages for good.
+                    self.reconciliation.applyMissedMessageCursorUpdate(
+                        reconciliationResult.missedMessageCursorUpdate
+                    )
                 },
                 recordReconciliation: {
                     self.recordReconciliationTime()

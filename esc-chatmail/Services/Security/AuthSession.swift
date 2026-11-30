@@ -2455,6 +2455,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         userDefaults.removeObject(forKey: SyncConfig.lastReconciliationTimeKey)
         userDefaults.removeObject(forKey: SyncConfig.missedMessageReconciliationCursorKey)
         userDefaults.removeObject(forKey: SyncConfig.deferredMissedMessageIdsKey)
+        userDefaults.removeObject(forKey: SyncConfig.lastAppRefreshOverranKey)
         SendAsAliasRefreshPolicy.forgetAllAccounts(in: userDefaults)
         AppliedAccountAddresses.forget(in: userDefaults)
     }

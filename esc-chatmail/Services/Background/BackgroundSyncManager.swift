@@ -194,7 +194,14 @@ final class BackgroundSyncManager {
 
     private func handleAppRefresh(task: BGAppRefreshTask) {
         taskScheduler.scheduleAppRefresh()
-        runBackgroundTask(task, budget: .appRefresh)
+        runBackgroundTask(task, budget: nextAppRefreshBudget())
+    }
+
+    /// The next app refresh's budget: shortened after one that expired or ran
+    /// long (`AppRefreshSlicePolicy`), whose outcome
+    /// `runBackgroundTaskOperation` records.
+    func nextAppRefreshBudget() -> BackgroundMailboxSyncBudget {
+        AppRefreshSlicePolicy.budget(lastRefreshOverran: defaults.bool(forKey: SyncConfig.lastAppRefreshOverranKey))
     }
 
     private func handleProcessing(task: BGProcessingTask) {
@@ -207,7 +214,7 @@ final class BackgroundSyncManager {
     private func runBackgroundTask(_ task: BGTask, budget: BackgroundMailboxSyncBudget) {
         runBackgroundTaskOperation(
             budget: budget,
-            journalName: budget == .appRefresh ? "appRefresh" : "processing",
+            journalName: budget.isAppRefresh ? "appRefresh" : "processing",
             installExpirationHandler: { handler in
                 task.expirationHandler = handler
             },
@@ -228,6 +235,9 @@ final class BackgroundSyncManager {
         let startedAt = now()
         let journal = runJournal
         let now = self.now
+        // `UserDefaults` is thread-safe but not `Sendable`; the completion
+        // hook below writes one key with it.
+        nonisolated(unsafe) let defaults = self.defaults
         journal.recordStart(task: journalName, startedAt: startedAt)
         let lifecycleState = BackgroundTaskLifecycleState()
         let latch = BackgroundTaskCompletionLatch(
@@ -274,15 +284,25 @@ final class BackgroundSyncManager {
             let result = await backgroundTask.value
             latch.complete(success: result.outcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
+                let endedAt = now()
                 journal.record(
                     task: journalName,
                     startedAt: startedAt,
-                    endedAt: now(),
+                    endedAt: endedAt,
                     outcome: result.outcome,
                     storeDeferralReason: result.storeDeferralReason,
                     reported: reported,
                     expired: didExpire
                 )
+                if budget.isAppRefresh {
+                    defaults.set(
+                        AppRefreshSlicePolicy.overran(
+                            expired: didExpire,
+                            duration: endedAt.timeIntervalSince(startedAt)
+                        ),
+                        forKey: SyncConfig.lastAppRefreshOverranKey
+                    )
+                }
             }
         }
     }
@@ -396,7 +416,7 @@ final class BackgroundSyncManager {
             stateManager.resetRetryCount()
             return .completed
         case .needsFollowUp:
-            if budget == .appRefresh {
+            if budget.isAppRefresh {
                 // A short refresh slice should not grow into initial sync or a
                 // long catch-up run. Ensure the processing queue has an
                 // opportunity to take over while refresh retries remain small.

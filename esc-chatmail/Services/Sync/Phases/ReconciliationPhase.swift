@@ -25,6 +25,10 @@ struct ReconciliationPhaseResult: Sendable, Equatable {
     /// Missed-message IDs, deferred or found by this run, whose fetch or
     /// persistence failed: kept for the next sync when the run saves.
     var failedMissedIds: [String] = []
+    /// The missed-message check's resume cursor, which the orchestrator
+    /// writes only once the run has saved
+    /// (`SyncReconciliation.applyMissedMessageCursorUpdate`).
+    var missedMessageCursorUpdate: MissedMessageCursorUpdate = .unchanged
 }
 
 /// Phase 4: Reconciliation to catch missed messages
@@ -67,9 +71,11 @@ struct ReconciliationPhase: SyncPhase {
         let installTimestamp = defaults.double(forKey: SyncConfig.mailboxStartTimestampKey)
 
         // Check for missed messages
+        // An app refresh lists one page and leaves the resume cursor alone.
         let missedResult = await reconciliation.checkForMissedMessagesWithDiagnostics(
             in: context.coreDataContext,
-            installTimestamp: installTimestamp
+            installTimestamp: installTimestamp,
+            listsNewestPageOnly: input.defersMissedMessageFetches
         )
         diagnostics.merge(missedResult.diagnostics)
         // A message the run knows is missing and could not fetch may be a
@@ -185,7 +191,8 @@ struct ReconciliationPhase: SyncPhase {
             diagnostics: diagnostics,
             labelOutcome: labelOutcome,
             attemptedDeferredMissedIds: attemptedDeferredMissedIds,
-            failedMissedIds: failedMissedIds
+            failedMissedIds: failedMissedIds,
+            missedMessageCursorUpdate: missedResult.cursorUpdate
         )
     }
 

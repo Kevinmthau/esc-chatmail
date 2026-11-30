@@ -2981,7 +2981,8 @@ final class AuthSessionTests: XCTestCase {
         SyncConfig.deferredMissedMessageIdsKey,
         SyncConfig.missedMessageReconciliationCursorKey,
         SyncConfig.lastSuccessfulSyncTimeKey,
-        SyncConfig.lastReconciliationTimeKey
+        SyncConfig.lastReconciliationTimeKey,
+        SyncConfig.lastAppRefreshOverranKey
     ]
 
     private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
@@ -2989,6 +2990,7 @@ final class AuthSessionTests: XCTestCase {
         defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastReconciliationTimeKey)
+        defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
     }
 
     // An install upgraded from a build before the marker, signed in, has its store left out of

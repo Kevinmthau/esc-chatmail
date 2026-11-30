@@ -825,6 +825,57 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertTrue(taskScheduler.retryBackoffs.isEmpty)
     }
 
+    /// An app refresh that expired leaves the next refresh a one-page slice, and one that
+    /// ended in time gives the next the full slice again (`AppRefreshSlicePolicy`;
+    /// architecture review 2026-11, background-energy#1). A processing task changes
+    /// neither.
+    ///
+    /// Revert-check: the `lastAppRefreshOverranKey` write in
+    /// `BackgroundSyncManager.runBackgroundTaskOperation`'s completion hook: the budget
+    /// after the expired refresh stays `.appRefresh`.
+    func testAppRefreshThatExpired_shortensTheNextSlice_andOneInTimeRestoresIt() async {
+        let executor = await MainActor.run {
+            BackgroundMailboxSyncExecutorSpy(result: .completed)
+        }
+        let manager = makeManager(authoritativeSyncExecutor: executor)
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh)
+
+        let expired = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { handler in handler() },
+            onComplete: { expired.record($0) }
+        )
+        await waitUntil { expired.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh)
+
+        let processing = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .processing,
+            journalName: "processing",
+            installExpirationHandler: { _ in },
+            onComplete: { processing.record($0) }
+        )
+        await waitUntil { processing.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh, "A processing task decides nothing")
+
+        let inTime = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: manager.nextAppRefreshBudget(),
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { inTime.record($0) }
+        )
+        await waitUntil { inTime.outcomes.count == 1 }
+        XCTAssertEqual(inTime.outcomes, [true])
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh)
+
+        let budgets = await MainActor.run { executor.budgets }
+        XCTAssertEqual(budgets, [.processing, .shortenedAppRefresh])
+        XCTAssertEqual(budgets.map(\.historyPageLimit), [10, 1])
+    }
+
     // A BGTask handler re-arms before its Swift worker is installed. If system
     // expiration wins that installation race, the pre-cancelled worker must
     // still remove the just-submitted cadence for a durable sign-out.

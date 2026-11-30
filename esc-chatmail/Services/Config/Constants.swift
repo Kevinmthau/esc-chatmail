@@ -106,6 +106,16 @@ struct SyncConfig {
     /// before expiration.
     static let maxHistoryPagesPerAppRefreshSlice = 3
 
+    /// The slice of an app refresh that follows one that expired or ran long
+    /// (`AppRefreshSlicePolicy`). A truncated slice stages its continuation
+    /// token, so a backlog drains over several refreshes instead of one
+    /// refresh replaying it.
+    static let maxHistoryPagesPerShortenedAppRefreshSlice = 1
+    /// Whether the last app refresh expired or ran long, so the next one
+    /// takes the shortened slice (`AppRefreshSlicePolicy`). Account-scoped:
+    /// `AuthSession.clearAccountScopedSyncDefaults` removes it.
+    static let lastAppRefreshOverranKey = "lastAppRefreshOverran"
+
     /// Keep each short-refresh page at Gmail's ordinary 100-record scale.
     static let maxHistoryResultsPerAppRefreshRequest = 100
 
