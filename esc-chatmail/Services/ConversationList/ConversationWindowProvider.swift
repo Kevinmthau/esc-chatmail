@@ -1,5 +1,6 @@
 import Foundation
 import CoreData
+import os
 
 struct ConversationWindowProvider {
     let initialLimit: Int
@@ -227,6 +228,11 @@ struct ConversationWindowProvider {
     /// context holds unsaved changes to (`excludedIDs`) are left out: `composeScannedWindow`
     /// merges them from that context.
     ///
+    /// A cancelled caller's scan stops: it does not start, and it stops before each segment,
+    /// throwing `CancellationError`. The list's scans share one context, so a scan a newer one
+    /// made stale and that still ran in full held the newer one behind it (the off-main scan's
+    /// review: of three scans, two superseded, all three listed).
+    ///
     /// `matches` is called on `context`'s queue with `context`'s objects; it is the list's
     /// `ConversationVisibilityRule`, and a test's own check. Throws when the store cannot be read,
     /// a coordinator with no store attached included, whose fetch answers no rows and no error
@@ -242,7 +248,56 @@ struct ConversationWindowProvider {
         matches: @escaping @Sendable (Conversation) -> Bool
     ) async throws -> StoredScan {
         guard limit > 0 else { return StoredScan(objectIDs: [], reachedEnd: false, lastReadKey: edge) }
-        return try await context.perform { [self] in
+        let cancellation = ScanCancellation()
+        return try await withTaskCancellationHandler {
+            try await scanStoredRows(
+                on: context,
+                searchText: searchText,
+                searchCardAddresses: searchCardAddresses,
+                filter: filter,
+                after: edge,
+                limit: limit,
+                excluding: excludedIDs,
+                cancellation: cancellation,
+                matches: matches
+            )
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    /// The calling task's cancellation, in a form a `context.perform` block can read: the block
+    /// runs on the context's queue with no current Swift task, where `Task.isCancelled` is
+    /// always false (as `ChatPreviewRepair`'s batches found).
+    private final class ScanCancellation: Sendable {
+        private let isCancelled = OSAllocatedUnfairLock(initialState: false)
+
+        func cancel() {
+            isCancelled.withLock { $0 = true }
+        }
+
+        func check() throws {
+            if isCancelled.withLock({ $0 }) {
+                throw CancellationError()
+            }
+        }
+    }
+
+    /// `scanStoredRows`, on `context`'s queue, asking `cancellation` before it starts and
+    /// before each segment.
+    private func scanStoredRows(
+        on context: NSManagedObjectContext,
+        searchText: String,
+        searchCardAddresses: Set<String>,
+        filter: ConversationFilter,
+        after edge: ConversationListItem.SortKey?,
+        limit: Int,
+        excluding excludedIDs: Set<NSManagedObjectID>,
+        cancellation: ScanCancellation,
+        matches: @escaping @Sendable (Conversation) -> Bool
+    ) async throws -> StoredScan {
+        try await context.perform { [self] in
+            try cancellation.check()
             context.reset()
             // What it registered is let go once the IDs are read.
             defer { context.reset() }
@@ -263,6 +318,7 @@ struct ConversationWindowProvider {
             var lastReadKey = edge
 
             while true {
+                try cancellation.check()
                 let (segment, listedCount) = try storedCandidates(
                     matching: lastReadKey.map {
                         NSCompoundPredicate(andPredicateWithSubpredicates: [basePredicate, $0.storePredicateForRowsAfter])

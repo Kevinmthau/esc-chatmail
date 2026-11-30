@@ -115,6 +115,10 @@ final class ConversationListViewModel: ObservableObject {
     private struct LiveChangesDuringScan {
         var changed: [ObjectIdentifier: Conversation] = [:]
         var removed: Set<NSManagedObjectID> = []
+        /// A live change the list could not read came while the scan ran
+        /// (`noteLiveChangeNotRead`): the reload it owes is still owed when a window's scan
+        /// lands, which read the store before that change.
+        var reloadOwed = false
 
         var isEmpty: Bool {
             changed.isEmpty && removed.isEmpty
@@ -836,8 +840,9 @@ final class ConversationListViewModel: ObservableObject {
     /// them (architecture review 2026-11, conversation-list-ui#2).
     ///
     /// The query, the limit, the rule and the rows the view context holds unsaved changes to
-    /// are taken now, on the main thread: the scan leaves those rows out and
-    /// `composeScannedWindow` merges them from the view context when the answer lands.
+    /// are taken now, on the main thread: the scan leaves those rows out, and when the answer
+    /// lands `composeScannedWindow` merges those still unsaved and the replay of live changes
+    /// applies them all again from the view context as it is then.
     private func startScan(_ scan: WindowScan) {
         cancelScan()
         guard let context = observedConversationContext else { return }
@@ -855,18 +860,19 @@ final class ConversationListViewModel: ObservableObject {
             limit = loadedConversationLimit - listStore.visibleItems.count
             edge = after
         }
+        let rule = filterService.visibilityRule(searchText: searchText, searchCardAddresses: cardAddresses)
         guard canCurrentFilterMatchConversations else {
             // Contacts with no contact set matches nothing: there is nothing to scan.
             finishScan(
                 scan,
                 edge: edge,
                 limit: limit,
+                rule: rule,
                 result: .success(ConversationWindowProvider.StoredScan(objectIDs: [], reachedEnd: true, lastReadKey: nil))
             )
             return
         }
 
-        let rule = filterService.visibilityRule(searchText: searchText, searchCardAddresses: cardAddresses)
         let excludedIDs = Set(
             context.insertedObjects
                 .union(context.updatedObjects)
@@ -879,6 +885,14 @@ final class ConversationListViewModel: ObservableObject {
         let scanContext = scanContext
         scanInFlight = scan
         liveChangesDuringScan = LiveChangesDuringScan()
+        // The rows the scan leaves out are put right from the view context when it lands, as a
+        // live change is: a row saved while the scan ran is neither unsaved then, which is all
+        // the composition merges, nor heard of as a change, since a context's own save posts no
+        // `objectsDidChange`. Left to the composition, such a row went missing and the window
+        // could read as complete without it (the off-main scan's review, probes A1 and A2).
+        for case let conversation as Conversation in context.insertedObjects.union(context.updatedObjects) {
+            liveChangesDuringScan.changed[ObjectIdentifier(conversation)] = conversation
+        }
         scanTask = Task { [weak self] in
             let result: Result<ConversationWindowProvider.StoredScan, Error>
             do {
@@ -896,13 +910,15 @@ final class ConversationListViewModel: ObservableObject {
                 result = .failure(error)
             }
             guard let self, generation == self.scanGeneration else { return }
-            self.finishScan(scan, edge: edge, limit: limit, result: result)
+            self.finishScan(scan, edge: edge, limit: limit, rule: rule, result: result)
         }
         latestScanTask = scanTask
     }
 
-    /// Makes the scan in flight, if any, stale: its answer is dropped when it lands. Asked by
-    /// every scan started, every exact query's reload, and the invalidate-all.
+    /// Makes the scan in flight, if any, stale: its answer is dropped when it lands, and its
+    /// task's cancellation stops its read before the next segment, so the next scan on the same
+    /// context does not wait for it to run in full. Asked by every scan started, every exact
+    /// query's reload, and the invalidate-all.
     private func cancelScan() {
         scanGeneration &+= 1
         scanTask?.cancel()
@@ -916,10 +932,19 @@ final class ConversationListViewModel: ObservableObject {
     /// while it ran (`replayLiveChanges`). A scan that failed keeps the window on screen and
     /// owes a reload, as a failed fetch does: a failed read is never an empty window, and a
     /// window's scan after a change of query clears the old query's rows instead.
+    ///
+    /// The answer is checked again, and the live changes replayed, with the rule the scan was
+    /// made under (`rule`), never the filter's state as it is now: a switch to Contacts or Other
+    /// that waits for the contact set (`filterChangeAwaitsContactSet`) names the new filter
+    /// already, and moves no scan generation, while the list shows the old filter's window
+    /// until the set is read. Checked with the new filter, a search's scan landing then emptied
+    /// the window and latched it complete (the off-main scan's review, probe C). Nothing more
+    /// is read while the switch waits, as for a page.
     private func finishScan(
         _ scan: WindowScan,
         edge: ConversationListItem.SortKey?,
         limit: Int,
+        rule: ConversationVisibilityRule,
         result: Result<ConversationWindowProvider.StoredScan, Error>
     ) {
         scanTask = nil
@@ -934,7 +959,7 @@ final class ConversationListViewModel: ObservableObject {
                 in: conversationContext,
                 after: edge,
                 limit: limit,
-                matchesVisibility: matchesVisibleConversation(_:)
+                matchesVisibility: { rule.matches($0) }
             )
         } catch {
             Log.error(
@@ -963,7 +988,8 @@ final class ConversationListViewModel: ObservableObject {
         let readRows: Bool
         switch scan {
         case .window:
-            windowReloadOwed = false
+            // A reload owed before the scan began is this one; one owed since is not.
+            windowReloadOwed = liveChanges.reloadOwed
             listStore.replaceAll(with: window.rows, isComplete: window.isComplete)
             readRows = !window.rows.isEmpty
         case .page(let after, _):
@@ -971,21 +997,24 @@ final class ConversationListViewModel: ObservableObject {
             // the window): the page continues an edge the window no longer has, so it is read
             // again from the edge there is.
             guard listStore.pageStartKey == after else {
-                replayLiveChanges(liveChanges)
+                replayLiveChanges(liveChanges, matchesVisibility: { rule.matches($0) })
                 publishVisibleItems()
-                fillWindowFromStore()
+                if !filterService.filterChangeAwaitsContactSet {
+                    fillWindowFromStore()
+                }
                 return
             }
             readRows = !listStore.appendPage(window.rows, isComplete: window.isComplete).isEmpty
         }
-        replayLiveChanges(liveChanges)
+        replayLiveChanges(liveChanges, matchesVisibility: { rule.matches($0) })
         _ = listStore.trimVisibleItems(to: loadedConversationLimit)
         publishVisibleItems()
         prefetchPersonData(from: listStore.visibleItems.filter { !previouslyVisibleIDs.contains($0.id) })
 
         // A paging step taken while the scan ran raised the limit again. Only after rows were
         // read: a scan whose rows the second check all dropped would read the same ones again.
-        if readRows, listStore.visibleItems.count < loadedConversationLimit, !listStore.isComplete {
+        if readRows, listStore.visibleItems.count < loadedConversationLimit, !listStore.isComplete,
+           !filterService.filterChangeAwaitsContactSet {
             fillWindowFromStore()
         }
     }
@@ -993,14 +1022,17 @@ final class ConversationListViewModel: ObservableObject {
     /// Puts a scan's answer right with the live changes that came while it ran: read before
     /// them, it can hold a row they removed or changed, or miss one they brought in. Each such
     /// row is applied again from the view context as it is now, as the live pipeline applies it.
-    private func replayLiveChanges(_ changes: LiveChangesDuringScan) {
+    private func replayLiveChanges(
+        _ changes: LiveChangesDuringScan,
+        matchesVisibility: (Conversation) -> Bool
+    ) {
         guard !changes.isEmpty else { return }
         let changedConversations = changes.changed.values.filter { !changes.removed.contains($0.objectID) }
         _ = listStore.applyChanges(
             updatedConversations: changedConversations,
             deletedIDs: changes.removed,
             isSourceConversation: isSourceConversation(_:),
-            matchesVisibility: matchesVisibleConversation(_:)
+            matchesVisibility: matchesVisibility
         )
     }
 
@@ -1029,6 +1061,10 @@ final class ConversationListViewModel: ObservableObject {
     /// `+ChangeObservation` facet.
     func noteLiveChangeNotRead() {
         windowReloadOwed = true
+        // A window's scan landing later clears what it reloads, which is read from before this.
+        if scanInFlight != nil {
+            liveChangesDuringScan.reloadOwed = true
+        }
     }
 
     /// Returns whether the backfill read and published the window (a keyset page of the

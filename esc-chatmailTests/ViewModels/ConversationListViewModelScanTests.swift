@@ -67,8 +67,8 @@ final class ConversationListViewModelScanTests: XCTestCase {
 
     /// A row saved while the scan runs, after its read: the scan's answer does not hold it, and
     /// the live change that brought it is applied again to the answer when it lands.
-    // Revert-check: `replayLiveChanges(liveChanges)` in `finishScan`'s success path (Alpha two
-    // is missing once the scan lands).
+    // Revert-check: `replayLiveChanges(liveChanges, matchesVisibility: …)` in `finishScan`'s
+    // success path (Alpha two is missing once the scan lands).
     func testRowSavedWhileTheScanRuns_isReplayedOntoItsAnswer() async throws {
         let alphaOne = makeConversation(name: "Alpha one", date: 300)
         _ = makeConversation(name: "Beta", date: 200)
@@ -143,6 +143,193 @@ final class ConversationListViewModelScanTests: XCTestCase {
         XCTAssertEqual(ids(in: viewModel), [alpha.objectID])
     }
 
+    /// A row the list's context holds an unsaved edit to when the scan starts, saved while the
+    /// scan runs. The scan leaves it out, the composition merges only rows still unsaved when
+    /// it lands, and a context's own save posts no `objectsDidChange`: the window lost Alpha
+    /// and read as complete (the off-main scan's review, probe A1).
+    // Revert-check: the loop that puts the context's unsaved rows into `liveChangesDuringScan`
+    // in `startScan` (the window is empty, and complete).
+    func testRowEditedUnsavedAtScanStart_andSavedWhileTheScanRuns_isInItsAnswer() async throws {
+        let alpha = makeConversation(name: "Alpha one", date: 300)
+        _ = makeConversation(name: "Beta", date: 200)
+        try viewContext.save()
+        let gate = FetchGatingContext(gatedEntityName: "Conversation", coordinator: coordinator)
+        let viewModel = makeViewModel(scanContext: gate)
+        viewModel.onAppear(in: viewContext)
+        alpha.snippet = "edited"
+        viewContext.processPendingChanges()
+        await drainMainQueue()
+        XCTAssertTrue(viewContext.updatedObjects.contains(alpha), "Precondition: Alpha's edit is unsaved")
+
+        viewModel.searchText = "alpha"
+        await gate.waitUntilFetchIsReached()
+        try viewContext.save()
+        await drainMainQueue()
+        gate.releaseFetch()
+        await viewModel.latestScanTask?.value
+
+        XCTAssertEqual(ids(in: viewModel), [alpha.objectID])
+    }
+
+    /// The same for a row inserted on the list's context and unsaved when the scan starts,
+    /// saved after the scan's listing read the store (probe A2).
+    // Revert-check: the same loop in `startScan` (the window is empty, and complete).
+    func testRowInsertedUnsavedAtScanStart_andSavedAfterTheListing_isInItsAnswer() async throws {
+        _ = makeConversation(name: "Beta", date: 200)
+        try viewContext.save()
+        let gate = FetchGatingContext(gatedEntityName: "Conversation", coordinator: coordinator, gatesAfterReading: true)
+        let viewModel = makeViewModel(scanContext: gate)
+        viewModel.onAppear(in: viewContext)
+        let alpha = makeConversation(name: "Alpha new", date: 400)
+        viewContext.processPendingChanges()
+        await drainMainQueue()
+
+        viewModel.searchText = "alpha"
+        await gate.waitUntilFetchIsReached()
+        try viewContext.save()
+        await drainMainQueue()
+        gate.releaseFetch()
+        await viewModel.latestScanTask?.value
+
+        XCTAssertEqual(ids(in: viewModel), [alpha.objectID])
+    }
+
+    /// A Contacts scan, whose matches are sparse and checked in memory, so it lists the store in
+    /// growing segments (2, 4, then the end), held in its first listing while two searches are
+    /// typed. The list's scans share one context, so a stale scan that ran on queued the newest
+    /// behind it: the Contacts scan listed every segment, and so did the first search's, seven
+    /// listings in all. The Contacts scan now stops before its second segment and the first
+    /// search's before it starts, so only the newest lists the store (the off-main scan's
+    /// review, probe B).
+    // Revert-check: `try cancellation.check()` before each segment in
+    // `ConversationWindowProvider.scanStoredRows` (four listings: the Contacts scan lists all
+    // three of its segments).
+    func testSupersededScans_stopBeforeTheirNextSegment() async throws {
+        for index in 0..<10 {
+            _ = makeConversation(name: "Beta \(index)", date: TimeInterval(1_000 - index))
+        }
+        let alex = PersonBuilder().withEmail("alex@example.com").withDisplayName("Alex").build(in: viewContext)
+        let alexChat = ConversationBuilder()
+            .withDisplayName("Alex")
+            .withSnippet("snippet")
+            .visible()
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .withCreatedAt(Date())
+            .withParticipant(alex)
+            .build(in: viewContext)
+        try viewContext.save()
+        let gate = ListingCountingGateContext(coordinator: coordinator)
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in ["alex@example.com"] })
+        let viewModel = makeViewModel(scanContext: gate, filterService: filterService, windowProvider: smallSegmentsProvider)
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.currentFilter = .contacts
+        await gate.waitUntilFirstListing()
+        let contactsScan = try XCTUnwrap(viewModel.latestScanTask)
+        viewModel.searchText = "a"
+        await waitUntil { viewModel.latestScanTask != contactsScan }
+        let firstSearch = try XCTUnwrap(viewModel.latestScanTask)
+        viewModel.searchText = "al"
+        await waitUntil { viewModel.latestScanTask != firstSearch }
+        gate.release()
+        await contactsScan.value
+        await firstSearch.value
+        await viewModel.latestScanTask?.value
+
+        XCTAssertEqual(gate.listings, 2, "One listing of the Contacts scan, none of the first search's, one of the newest")
+        XCTAssertEqual(ids(in: viewModel), [alexChat.objectID])
+    }
+
+    /// A search's scan in flight when the filter switches to Contacts, whose set is not read
+    /// yet: the switch waits for it, and the list shows the search under All meanwhile.
+    /// Checked with the new filter's visibility, the scan's answer emptied the window and
+    /// latched it complete (the off-main scan's review, probe C).
+    // Revert-check: `matchesVisibility: { rule.matches($0) }` in `finishScan`'s composition, as
+    // `matchesVisibleConversation(_:)` (the window is empty, and complete).
+    func testScanLandingWhileAContactsSwitchWaitsForTheSet_showsTheSearchUnderAll() async throws {
+        let alpha = makeConversation(name: "Alpha", date: 300)
+        let alfred = makeConversation(name: "Alfred", date: 250)
+        _ = makeConversation(name: "Beta", date: 200)
+        try viewContext.save()
+        let gate = FetchGatingContext(gatedEntityName: "Conversation", coordinator: coordinator)
+        let heldSet = HeldContactSet()
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in await heldSet.load() })
+        let viewModel = makeViewModel(scanContext: gate, filterService: filterService)
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.searchText = "al"
+        await gate.waitUntilFetchIsReached()
+        viewModel.currentFilter = .contacts
+        await waitUntil { heldSet.isAsked }
+        XCTAssertTrue(filterService.filterChangeAwaitsContactSet, "Precondition: the switch waits for the set")
+        gate.releaseFetch()
+        await viewModel.latestScanTask?.value
+
+        XCTAssertEqual(ids(in: viewModel), [alpha.objectID, alfred.objectID])
+        XCTAssertTrue(viewModel.listStore.isComplete, "Every row of the search under All is read")
+
+        heldSet.answer([])
+        await waitUntil { !filterService.filterChangeAwaitsContactSet }
+        await viewModel.latestScanTask?.value
+    }
+
+    /// A scan that lands short of its limit, while a switch to Contacts waits for the set,
+    /// reads nothing more: the refill would page the new filter's rows past the old filter's
+    /// window, and under Contacts with no set yet answer an empty, complete page that latched
+    /// the window as final. The switch reloads the window when the set is read.
+    // Revert-check: `!filterService.filterChangeAwaitsContactSet` in `finishScan`'s refill
+    // (the window is complete).
+    func testScanLandingShortWhileAContactsSwitchWaits_readsNothingMore() async throws {
+        let alpha = makeConversation(name: "Alpha", date: 300)
+        let alfred = makeConversation(name: "Alfred", date: 250)
+        _ = makeConversation(name: "Albert", date: 200)
+        try viewContext.save()
+        let gate = FetchGatingContext(gatedEntityName: "Conversation", coordinator: coordinator)
+        let heldSet = HeldContactSet()
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in await heldSet.load() })
+        let viewModel = makeViewModel(scanContext: gate, filterService: filterService, windowProvider: smallSegmentsProvider)
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.searchText = "al"
+        await gate.waitUntilFetchIsReached()
+        viewModel.currentFilter = .contacts
+        await waitUntil { heldSet.isAsked }
+        // A row of the scan's answer is archived, unsaved, while it runs: the scan reads it
+        // from the store and counts it, and the window lands one short.
+        alpha.archivedAt = Date()
+        viewContext.processPendingChanges()
+        await drainMainQueue()
+        gate.releaseFetch()
+        await viewModel.latestScanTask?.value
+
+        XCTAssertEqual(ids(in: viewModel), [alfred.objectID])
+        XCTAssertFalse(viewModel.listStore.isComplete, "The window stays open for the switch's reload")
+
+        heldSet.answer([])
+        await waitUntil { !filterService.filterChangeAwaitsContactSet }
+        await viewModel.latestScanTask?.value
+    }
+
+    /// A live change the list could not read while a window's scan ran owes a reload the scan
+    /// does not make: it read the store before that change. Landing, the scan cleared it.
+    // Revert-check: `windowReloadOwed = liveChanges.reloadOwed` in `finishScan`'s window case,
+    // as `= false` (the reload is no longer owed).
+    func testLiveChangeNotReadWhileAWindowScanRuns_staysOwedAfterItLands() async throws {
+        _ = makeConversation(name: "Alpha", date: 300)
+        try viewContext.save()
+        let gate = FetchGatingContext(gatedEntityName: "Conversation", coordinator: coordinator)
+        let viewModel = makeViewModel(scanContext: gate)
+        viewModel.onAppear(in: viewContext)
+
+        viewModel.searchText = "alpha"
+        await gate.waitUntilFetchIsReached()
+        viewModel.noteLiveChangeNotRead()
+        gate.releaseFetch()
+        await viewModel.latestScanTask?.value
+
+        XCTAssertTrue(viewModel.windowReloadOwed)
+    }
+
     // MARK: - Helpers
 
     private var coordinator: NSPersistentStoreCoordinator {
@@ -151,7 +338,9 @@ final class ConversationListViewModelScanTests: XCTestCase {
 
     private func makeViewModel(
         scanContext: NSManagedObjectContext,
-        notificationCenter: NotificationCenter = NotificationCenter()
+        notificationCenter: NotificationCenter = NotificationCenter(),
+        filterService: ConversationFilterService? = nil,
+        windowProvider: ConversationWindowProvider = ConversationWindowProvider()
     ) -> ConversationListViewModel {
         ConversationListViewModel(
             dependencies: .forTesting(
@@ -160,9 +349,23 @@ final class ConversationListViewModelScanTests: XCTestCase {
                 migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
                 contactEmailLoader: { _ in [] },
                 notificationCenter: notificationCenter,
-                searchService: ConversationSearchService(debounceInterval: 10_000_000)
+                searchService: ConversationSearchService(debounceInterval: 10_000_000),
+                filterService: filterService
             ),
+            windowProvider: windowProvider,
             makeScanContext: { scanContext }
+        )
+    }
+
+    /// A window of two rows whose scan lists 2 candidates, then 4, then 8.
+    private var smallSegmentsProvider: ConversationWindowProvider {
+        ConversationWindowProvider(
+            configuration: ConversationListWindowConfiguration(
+                initialLimit: 2,
+                pageSize: 2,
+                preloadThreshold: 1,
+                contactFilterCandidateMultiplier: 1
+            )
         )
     }
 
@@ -209,5 +412,86 @@ final class ConversationListViewModelScanTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+}
+
+/// A private-queue context that holds the scan's first listing (the dictionary fetch of
+/// Conversation candidates) at a gate and counts every listing.
+///
+/// `@unchecked Sendable`: its counters and waiters are guarded by `lock`, the gate is a
+/// semaphore, and Core Data's own state stays on the context's private queue.
+private final class ListingCountingGateContext: NSManagedObjectContext, @unchecked Sendable {
+    private let lock = NSLock()
+    private var listingCount = 0
+    private var reached = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let gate = DispatchSemaphore(value: 0)
+
+    init(coordinator: NSPersistentStoreCoordinator) {
+        super.init(concurrencyType: .privateQueueConcurrencyType)
+        persistentStoreCoordinator = coordinator
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("not supported in tests")
+    }
+
+    var listings: Int {
+        lock.withLock { listingCount }
+    }
+
+    func waitUntilFirstListing() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if reached {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func release() {
+        gate.signal()
+    }
+
+    override func __execute(_ request: NSFetchRequest<NSFetchRequestResult>) throws -> [Any] {
+        guard request.entityName == "Conversation", request.resultType == .dictionaryResultType else {
+            return try super.__execute(request)
+        }
+        lock.lock()
+        listingCount += 1
+        let isFirst = !reached
+        reached = true
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        pending.forEach { $0.resume() }
+        if isFirst {
+            gate.wait()
+        }
+        return try super.__execute(request)
+    }
+}
+
+/// A contact set whose read the test answers: the filter's switch waits on it (as in
+/// `ConversationListViewModelPagingTests`).
+@MainActor
+private final class HeldContactSet {
+    private var continuation: CheckedContinuation<Set<String>?, Never>?
+
+    var isAsked: Bool {
+        continuation != nil
+    }
+
+    func load() async -> Set<String>? {
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func answer(_ addresses: Set<String>) {
+        continuation?.resume(returning: addresses)
+        continuation = nil
     }
 }

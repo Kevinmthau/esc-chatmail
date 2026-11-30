@@ -157,7 +157,18 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         try viewContext.save()
         let heldSet = HeldContactSet()
         let filterService = ConversationFilterService(contactEmailLoader: { _ in await heldSet.load() })
-        let viewModel = makeViewModel(initialLimit: 2, pageSize: 2, filterService: filterService)
+        // Other's rows are scanned off the main thread, on this context.
+        let scanContext = FetchRecordingContext(
+            recordedEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .privateQueueConcurrencyType
+        )
+        let viewModel = makeViewModel(
+            initialLimit: 2,
+            pageSize: 2,
+            filterService: filterService,
+            makeScanContext: { scanContext }
+        )
         viewModel.onAppear(in: observed)
         viewModel.currentFilter = .unread
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
@@ -166,6 +177,7 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         await waitUntil { heldSet.isAsked }
         XCTAssertTrue(filterService.filterChangeAwaitsContactSet, "Precondition: the switch waits for the set")
         let requestsBefore = observed.executedRequests.count
+        let scanRequestsBefore = scanContext.executedRequests.count
         let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
         viewModel.loadMoreIfNeeded(currentItem: last)
         // Other's page would be scanned off the main thread: had one started, it lands here.
@@ -173,6 +185,7 @@ final class ConversationListViewModelPagingTests: XCTestCase {
 
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
         XCTAssertEqual(observed.executedRequests.count, requestsBefore, "Nothing is read while the switch waits")
+        XCTAssertEqual(scanContext.executedRequests.count, scanRequestsBefore, "Nothing is scanned while the switch waits")
 
         // A row leaving the window owes a backfill, which waits for the switch too.
         let archived = try XCTUnwrap(observed.existingObject(with: unread0.objectID) as? Conversation)
@@ -181,6 +194,7 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         await viewModel.latestScanTask?.value
         XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread1.objectID])
         XCTAssertEqual(observed.executedRequests.count, requestsBefore, "No backfill is read while the switch waits")
+        XCTAssertEqual(scanContext.executedRequests.count, scanRequestsBefore, "No backfill is scanned while the switch waits")
 
         heldSet.answer([])
         await waitUntil { !filterService.filterChangeAwaitsContactSet }
