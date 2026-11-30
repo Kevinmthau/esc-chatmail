@@ -258,7 +258,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     ) async throws -> T {
         let url = try buildURL(endpoint: endpoint, queryItems: queryItems)
         let request = try await authenticatedRequest(url: url)
-        return try await performRequestWithRetry(request)
+        return try await performRequestWithRetry(request, allowsRetransmission: true)
     }
 
     /// Creates an authenticated request with the current access token.
@@ -315,6 +315,13 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// performed when the failure proves the request was rejected or never delivered
     /// (401 after token refresh, 429, DNS/connect failures).
     ///
+    /// `allowsRetransmission` has no default, so every caller says which kind of
+    /// request it makes: a read or a label change passes true, and only
+    /// messages.send passes false. Defaulted, a new non-idempotent caller that
+    /// left it out was retried after a 5xx or a timeout; defaulted the other way,
+    /// every read would lose its retries (architecture review 2026-11,
+    /// invariant-enforcement#4).
+    ///
     /// `session` overrides the transport for every attempt; nil means the
     /// client's `session`. Only `sendMessage` passes one (`sendSession`).
     /// `bodyFile`, when given, is the request's body, streamed from disk on every
@@ -322,7 +329,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     nonisolated func performRequestWithRetry<T: Decodable>(
         _ request: URLRequest,
         maxRetries: Int? = nil,
-        allowsRetransmission: Bool = true,
+        allowsRetransmission: Bool,
         session requestSession: URLSession? = nil,
         uploadingBodyFrom bodyFile: URL? = nil
     ) async throws -> T {
@@ -381,8 +388,9 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// time-budget circuit breaker — is engine-owned and identical).
     struct GmailRetryPathBehavior {
         /// Non-idempotent sends set false: the request is never resent after
-        /// an ambiguous failure (5xx, timeout, dropped connection).
-        var allowsRetransmission = true
+        /// an ambiguous failure (5xx, timeout, dropped connection). No
+        /// default, as on `performRequestWithRetry`: every path says which.
+        var allowsRetransmission: Bool
         /// History aborts immediately on any APIError thrown by status
         /// handling; the message path lets `RetryStrategy.shouldRetry`
         /// mediate (so a breaker-tripped `rateLimited` keeps consuming

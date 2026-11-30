@@ -130,7 +130,7 @@ final class GmailAPIClientStreamedSendTests: XCTestCase {
     func testSendMessage_postsAMultipartUploadToTheUploadEndpoint() async throws {
         StubURLProtocol.script = [.data(200, Self.sendResponseBody)]
 
-        let response = try await client.sendMessage(mimeData: Self.mime, threadId: "thread-1")
+        let response = try await client.sendMessage(mimeData: Self.mime, threadId: "thread-1", beforeTransmission: {})
 
         XCTAssertEqual(response.id, "sent-1")
         let request = try XCTUnwrap(StubURLProtocol.requests.first)
@@ -151,7 +151,7 @@ final class GmailAPIClientStreamedSendTests: XCTestCase {
     func testSendMessage_success_removesItsUploadFile() async throws {
         StubURLProtocol.script = [.data(200, Self.sendResponseBody)]
 
-        _ = try await client.sendMessage(mimeData: Self.mime)
+        _ = try await client.sendMessage(mimeData: Self.mime, beforeTransmission: {})
 
         XCTAssertEqual(uploadFilesLeft(), [])
     }
@@ -162,7 +162,7 @@ final class GmailAPIClientStreamedSendTests: XCTestCase {
         StubURLProtocol.script = [.error(URLError(.networkConnectionLost))]
 
         do {
-            _ = try await client.sendMessage(mimeData: Self.mime)
+            _ = try await client.sendMessage(mimeData: Self.mime, beforeTransmission: {})
             XCTFail("Expected ambiguous delivery")
         } catch GmailMessageSendError.ambiguousDelivery(let underlying) {
             XCTAssertEqual((underlying as? URLError)?.code, .networkConnectionLost)
@@ -188,7 +188,7 @@ final class GmailAPIClientStreamedSendTests: XCTestCase {
         StubURLProtocol.onStartLoading = { recorder.record($0) }
         StubURLProtocol.script = [.data(200, Self.sendResponseBody)]
 
-        _ = try await client.sendMessage(mimeData: Self.mime, threadId: "thread-1")
+        _ = try await client.sendMessage(mimeData: Self.mime, threadId: "thread-1", beforeTransmission: {})
 
         let attempt = try XCTUnwrap(recorder.attempts.first)
         let sentBoundary = try boundary(of: attempt.contentType)
@@ -205,7 +205,7 @@ final class GmailAPIClientStreamedSendTests: XCTestCase {
         StubURLProtocol.onStartLoading = { recorder.record($0) }
         StubURLProtocol.script = [.status(401), .data(200, Self.sendResponseBody)]
 
-        let response = try await client.sendMessage(mimeData: Self.mime)
+        let response = try await client.sendMessage(mimeData: Self.mime, beforeTransmission: {})
 
         XCTAssertEqual(response.id, "sent-1")
         XCTAssertEqual(StubURLProtocol.requestCount, 2)
