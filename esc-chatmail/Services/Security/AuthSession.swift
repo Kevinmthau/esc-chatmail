@@ -2457,6 +2457,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         userDefaults.removeObject(forKey: SyncConfig.deferredMissedMessageIdsKey)
         SendAsAliasRefreshPolicy.forgetAllAccounts(in: userDefaults)
         AppliedAccountAddresses.forget(in: userDefaults)
+        BodyDamageRepairQueue.forget(in: userDefaults)
     }
 
     /// Moves the mailbox's start to now (`SyncConfig.mailboxStartTimestampKey`).

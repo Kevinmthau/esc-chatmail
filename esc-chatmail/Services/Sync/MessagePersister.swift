@@ -225,6 +225,7 @@ actor MessagePersister {
         myAliases: Set<String>,
         sendAsAliases: [SendAsAlias] = [],
         modificationTransaction: ModificationTracker.Transaction? = nil,
+        createsMissingMessages: Bool = true,
         in context: NSManagedObjectContext
     ) async throws -> MessagePersistenceReport {
         guard !gmailMessages.isEmpty else { return .empty }
@@ -283,6 +284,7 @@ actor MessagePersister {
                 remoteCommittedSendMutation: remoteCommittedSendMutations[
                     Self.messageId(of: outcome)
                 ],
+                createsMissingMessages: createsMissingMessages,
                 in: context
             )
             report.record(Self.messageId(of: outcome), disposition)
@@ -568,6 +570,7 @@ actor MessagePersister {
         modificationTransaction: ModificationTracker.Transaction?,
         reroutedSourceRollupBuffer: MessagePersisterReroutedSourceRollupBuffer? = nil,
         remoteCommittedSendMutation: RemoteCommittedSendMutationResolution?,
+        createsMissingMessages: Bool = true,
         in context: NSManagedObjectContext
     ) async throws -> MessagePersistDisposition {
         switch prepared {
@@ -617,7 +620,10 @@ actor MessagePersister {
             case .bodyWriteFailed(let failure):
                 return try Self.dispositionAfterBodyWriteFailure(failure)
             case .notPresent:
-                break
+                // An update-only save (the damaged-body repair) never creates a
+                // row: one deleted since it was queued stays deleted, as the
+                // mailbox starts at sign-in. Nothing is stored, deliberately.
+                guard createsMissingMessages else { return .excluded }
             }
 
             // Create new message

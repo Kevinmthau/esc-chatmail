@@ -263,21 +263,49 @@ enum RawEmailSourceSanitizer {
 
     /// An inner part decoded by its own headers, through the decoder sync and recovery share
     /// (`TransferEncodingDecoder`). Raw source is the sender's text as written, so a part whose
-    /// header names quoted-printable is decoded with no already-decoded check, as it always was;
-    /// its charset is still not read (gap-mime-decoding-i18n#1's second step, which needs a
-    /// `richContentVerdictEpoch` bump and `web/src/mime/rawSource.ts` with it).
+    /// header names quoted-printable is decoded with no already-decoded check, as it always was.
+    ///
+    /// The decoded bytes are read by the part's own charset (`BodyCharsetDecoder`, as a body
+    /// fetched by attachmentId is; architecture review 2026-11, gap-mime-decoding-i18n#1, its
+    /// second step), because those bytes are the sender's: read as UTF-8 whatever the part
+    /// said, a windows-1252 `=E9` or a Shift_JIS base64 part became U+FFFD. Bytes that are
+    /// valid UTF-8 read as before whatever the label, and a part with no label reads as UTF-8
+    /// as before. A part with no transfer encoding is already text and is left alone.
+    /// `web/src/mime/rawSource.ts` ports it, and `richContentVerdictEpoch` moved with it.
+    ///
+    /// A QP part whose text already holds a character past ASCII is read as UTF-8 whatever its
+    /// label, as before the label was read: QP cannot write such a character, so it is text an
+    /// earlier read already decoded, and the decode reaches the label as that text's UTF-8,
+    /// which a label's own reading turns to mojibake (`Déjà vu caf=E9` under windows-1252 was
+    /// `DÃ©jÃ  vu café`). Its escapes then read as UTF-8 too (`caf\u{FFFD}`), as they always did.
     private static func decodePartBodyIfNeeded(_ body: String, headers: [String]) -> String {
         let lowerHeaders = headers.joined(separator: "\n").lowercased()
+        let charsetLabel = TransferEncodingDecoder.charset(in: messageHeaders(from: headers))
 
         if lowerHeaders.contains("quoted-printable") {
-            return TransferEncodingDecoder.quotedPrintableText(body)
+            let holdsDecodedText = body.unicodeScalars.contains { !$0.isASCII }
+            return BodyCharsetDecoder.decode(
+                QuotedPrintableDecoder.decodeToData(body),
+                charsetLabel: holdsDecodedText ? nil : charsetLabel
+            )
         }
 
-        if lowerHeaders.contains("base64"), let decoded = TransferEncodingDecoder.base64Text(body) {
-            return decoded
+        if lowerHeaders.contains("base64"), let bytes = TransferEncodingDecoder.base64Bytes(body) {
+            return BodyCharsetDecoder.decode(bytes, charsetLabel: charsetLabel)
         }
 
         return body
+    }
+
+    /// A part's header lines as name and value, unfolded, for the shared header readers.
+    private static func messageHeaders(from headers: [String]) -> [MessageHeader] {
+        unfoldedHeaderLines(headers).compactMap { line in
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            return MessageHeader(
+                name: String(line[..<colon]).trimmingCharacters(in: .whitespaces),
+                value: String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            )
+        }
     }
 
     private static func stripMimeScaffolding(from text: String) -> String {
