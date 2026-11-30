@@ -61,6 +61,22 @@ enum PendingActionTargets {
     /// inside the context's `perform`. A failed read throws: it is never "no
     /// live actions", which would let reconciliation undo a change still queued.
     static func liveTargetMessageIDs(in context: NSManagedObjectContext) throws -> Set<String> {
+        try liveTargets(in: context, includingStarChanges: false)
+    }
+
+    /// Every message a live action still has to change in Gmail, a star or an
+    /// unstar included: for a refetch that writes all of a stored row's labels
+    /// from Gmail's answer (the damaged-body repair), where a queued star is a
+    /// label Gmail has not had yet and the refetch would take it off. Call
+    /// inside the context's `perform`; a failed read throws.
+    static func everyLiveTargetMessageID(in context: NSManagedObjectContext) throws -> Set<String> {
+        try liveTargets(in: context, includingStarChanges: true)
+    }
+
+    private static func liveTargets(
+        in context: NSManagedObjectContext,
+        includingStarChanges: Bool
+    ) throws -> Set<String> {
         let request = NSFetchRequest<NSDictionary>(entityName: "PendingAction")
         request.resultType = .dictionaryResultType
         request.propertiesToFetch = ["actionType", "messageId", "payload"]
@@ -68,7 +84,7 @@ enum PendingActionTargets {
         var targets = Set<String>()
         for row in try context.fetch(request) {
             let actionType = (row["actionType"] as? String).flatMap(PendingAction.ActionType.init(rawValue:))
-            if actionType == .star || actionType == .unstar { continue }
+            if !includingStarChanges, actionType == .star || actionType == .unstar { continue }
             targets.formUnion(messageIDs(
                 actionType: actionType,
                 messageId: row["messageId"] as? String,

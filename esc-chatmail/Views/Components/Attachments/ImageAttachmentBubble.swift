@@ -103,7 +103,7 @@ struct ImageAttachmentBubble: View {
             )
             if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
                 Task {
-                    await downloader.downloadAttachmentIfNeeded(for: attachment)
+                    await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
                 }
             }
         }
@@ -135,7 +135,10 @@ struct ImageAttachmentBubble: View {
                 localPath: attachment.readableLocalURLValue,
                 previewPath: attachment.readablePreviewURLValue,
                 targetSize: size,
-                isImage: true
+                isImage: true,
+                // Where the original is missing the preview is read, decoded to the widest
+                // frame, as the plain load below does: the current one is soft once it widens.
+                previewDecodeSize: previewDecodeSize
             )
         } else {
             // Decoded to cover the largest frame this bubble can take, not at the preview's own

@@ -101,7 +101,7 @@ enum StoreMigrationPreflight {
                 currentModelOrdinal: currentModelOrdinal
             )
         } catch {
-            Log.warning("Could not read the store's metadata before opening it: \(Log.redact(error: error))", category: .coreData)
+            Log.warning("Could not read the store's metadata before opening it: \(error: error)", category: .coreData)
             return .unreadable
         }
     }

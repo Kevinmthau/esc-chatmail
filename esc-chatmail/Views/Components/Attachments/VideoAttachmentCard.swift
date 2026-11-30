@@ -8,7 +8,8 @@ struct VideoAttachmentCard: View {
 
     /// Poster-frame loading routes through the shared loader seam: request
     /// identity, cancel-keeps-image on disappear (no re-decode churn on
-    /// scroll-backs), deinit cancellation if SwiftUI destroys the card
+    /// scroll-backs; a memory warning still takes the frame of a card no
+    /// longer shown), deinit cancellation if SwiftUI destroys the card
     /// without onDisappear, and frames cached in AttachmentCacheActor's
     /// budgeted, memory-pressure-evictable thumbnail LRU.
     @StateObject private var thumbnailLoader = AttachmentThumbnailLoader()
@@ -64,7 +65,8 @@ struct VideoAttachmentCard: View {
         }
         .onDisappear {
             // Cancel keeps the decoded image so a scroll-back re-renders
-            // instantly instead of re-extracting the frame.
+            // instantly instead of re-extracting the frame, until a memory
+            // warning takes it (`AttachmentThumbnailLoader`).
             thumbnailLoader.cancel()
         }
     }
@@ -162,7 +164,7 @@ struct VideoAttachmentCard: View {
     private func triggerDownloadIfNeeded() {
         if attachment.state == .queued || attachment.state == .failed || attachment.needsRedownloadToDraw {
             Task {
-                await downloader.downloadAttachmentIfNeeded(for: attachment)
+                await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
             }
         }
     }

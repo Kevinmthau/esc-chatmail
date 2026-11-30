@@ -84,7 +84,7 @@ enum CoreDataBackupManager {
                 try removeStore(at: backup)
                 Log.info("Removed old backup: \(backup.lastPathComponent)", category: .coreData)
             } catch {
-                Log.warning("Failed to remove old backup: \(error.localizedDescription)", category: .coreData)
+                Log.warning("Failed to remove old backup: \(error: error)", category: .coreData)
             }
         }
     }
