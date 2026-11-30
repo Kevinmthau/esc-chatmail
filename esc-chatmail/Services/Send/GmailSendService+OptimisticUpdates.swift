@@ -1522,6 +1522,7 @@ extension GmailSendService {
         let composeDraftStore = ComposeDraftStore(context: viewContext)
         let originalComposeDraft = try composeDraft.flatMap { try composeDraftStore.fetch(draftID: $0.draftID) }
         let originalComposeDraftData = originalComposeDraft?.data
+        let originalComposeDraftForwardData = originalComposeDraft?.forwardData
         let originalComposeDraftAttachments = originalComposeDraft?.attachments ?? []
         let draftStore = ChatReplyDraftStore(context: viewContext)
         let originalDraft: ChatReplyDraft?
@@ -1566,6 +1567,8 @@ extension GmailSendService {
                 let restored = UnsentComposeDraft(context: viewContext)
                 restored.id = composeDraft.draftID
                 restored.data = originalComposeDraftData
+                // A Forward's draft without it is not opened again (`ComposeDraftStore.loadNewest`).
+                restored.forwardData = originalComposeDraftForwardData
                 restored.updatedAt = Date()
                 restored.attachments = originalComposeDraftAttachments
             }

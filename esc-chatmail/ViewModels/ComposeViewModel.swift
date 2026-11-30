@@ -586,7 +586,9 @@ final class ComposeViewModel: ObservableObject {
 
     /// The user discarded the sheet: its stored draft is removed, which takes its attachments
     /// off it, and then every attachment the sheet holds is deleted. The removal waits while the
-    /// app quits, when nothing removes the stored draft.
+    /// app quits, when nothing removes the stored draft. A removal whose save fails is rolled
+    /// back (`ComposeDraftStore.discard`), so the draft owns its attachments again and the clear
+    /// spares them.
     private func removeStoredDraftAndAttachments() {
         draftSaveTask?.cancel()
         let write = draftWriteTracker.beginWrite()

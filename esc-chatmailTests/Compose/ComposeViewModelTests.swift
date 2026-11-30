@@ -544,9 +544,34 @@ final class ComposeViewModelTests: XCTestCase {
             gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
             outboundMessageCoordinator: coordinator
         )
-        let viewModel = ComposeViewModel(mode: .newMessage, dependencies: deps.makeComposeDependencies())
-        let store = ComposeDraftStore(context: deps.viewContext)
-        defer { try? store.discard(draftID: viewModel.draftID) }
+        // The draft is written to a store of the test's own, through its own directory, gate and
+        // write tracker: only the mock coordinator comes from `deps`.
+        let stack = TestCoreDataStack(storeKind: .sqlite)
+        let context = stack.makeMainQueueViewContext()
+        let base = deps.makeComposeDependencies()
+        let viewModel = ComposeViewModel(
+            mode: .newMessage,
+            dependencies: ComposeDependencies(
+                storage: StorageDependencies(
+                    viewContext: context,
+                    makeBackgroundContext: base.storage.makeBackgroundContext,
+                    saveIfNeeded: base.storage.saveIfNeeded,
+                    migrationFlags: base.storage.migrationFlags,
+                    personCache: base.storage.personCache,
+                    profilePhotoResolver: base.storage.profilePhotoResolver
+                ),
+                messaging: base.messaging,
+                makeRecipientManager: base.makeRecipientManager,
+                makeContactAutocompleteService: base.makeContactAutocompleteService,
+                makeComposeAttachmentManager: {
+                    ComposeAttachmentManager(viewContext: context, leaseRegistry: ComposeAttachmentLeaseRegistry())
+                },
+                currentAccountEmail: { "me@example.com" }
+            ),
+            draftSerializer: ConversationRollupMutationSerializer(),
+            draftWriteTracker: ReplyDraftWriteTracker(),
+            sheetDirectory: ComposeSheetDirectory()
+        )
         viewModel.presentationDidAppear()
         viewModel.setupForMode()
         viewModel.addRecipient(email: "friend@example.com")
@@ -560,9 +585,9 @@ final class ComposeViewModelTests: XCTestCase {
         await viewModel.pendingDraftSave?.value
 
         XCTAssertFalse(didSend)
-        let kept = try XCTUnwrap(try store.fetch(draftID: viewModel.draftID))
-        let snapshot = try JSONDecoder().decode(StoredComposeDraft.self, from: try XCTUnwrap(kept.data))
-        XCTAssertEqual(snapshot.body, "Kept through a failed send")
+        let kept = try XCTUnwrap(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(kept.draftID, viewModel.draftID)
+        XCTAssertEqual(kept.snapshot.body, "Kept through a failed send")
     }
 
     func testSuccessfulForwardCannotSubmitASecondQueuedSend() async {

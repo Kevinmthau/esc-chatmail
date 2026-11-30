@@ -231,6 +231,83 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(reopened.snapshot, forwardSnapshot(body: "Second", forward: first))
     }
 
+    /// The reviewer's probe D: an optimistic save that fails puts a Forward's draft back with
+    /// its forwarded email, so a later save of the view context commits a draft that opens
+    /// again.
+    ///
+    /// Revert-check: drop `restored.forwardData = …` from the catch in
+    /// `GmailSendService.persistOptimisticSendMutationAndGraph` (the row is kept, and skipped).
+    func testFailedOptimisticSave_putsAForwardDraftBackWithItsForwardedEmail() async throws {
+        let draftID = UUID()
+        let forwardSnapshot = StoredComposeDraft(
+            kind: .forward,
+            recipients: [.init(email: Self.recipient, displayName: nil)],
+            recipientInput: "",
+            subject: "Fwd: x",
+            body: "Note",
+            forward: .init(plainTextBody: "Original", htmlBody: "<p>Original</p>", recoveredMessageID: nil)
+        )
+        try store.save(forwardSnapshot, attachments: [], draftID: draftID)
+        // A pending row that fails validation (no `id`) makes the optimistic save throw.
+        let invalid = UnsentComposeDraft(context: context)
+        let service = GmailSendService(viewContext: context)
+        do {
+            _ = try await service.createOptimisticMessage(
+                to: [Self.recipient],
+                body: "Note",
+                subject: "Fwd: x",
+                attachments: [],
+                optimisticConversation: .participantHash(calculateParticipantHash(from: [normalizedEmail(Self.recipient)])),
+                forwardEnvelope: StoredForwardEnvelope(
+                    recipientEmails: [Self.recipient],
+                    subject: "Fwd: x",
+                    authoredBody: "Note",
+                    forwardedPlainTextBody: "Original",
+                    forwardedHTMLBody: "<p>Original</p>",
+                    replacingUnsentMessageID: nil
+                ),
+                composeDraft: ComposeDraftHandOff(draftID: draftID, snapshot: forwardSnapshot)
+            )
+            XCTFail("Positive control: the optimistic save fails")
+        } catch {}
+        context.delete(invalid)
+        try context.save()
+
+        let reopened = try XCTUnwrap(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(reopened.draftID, draftID)
+        XCTAssertEqual(reopened.snapshot, forwardSnapshot)
+    }
+
+    /// A discard whose save fails is rolled back, so the draft owns its attachment again and
+    /// the clear after it spares the file the store still names.
+    ///
+    /// Revert-check: drop `context.rollback()` from `ComposeDraftStore.discard` (the clear
+    /// unlinks the file of an attachment the stored draft still owns).
+    func testDiscardWhoseSaveFails_leavesTheStoredDraftsAttachmentFile() async throws {
+        let failing = FailingSaveViewContext(concurrencyType: .mainQueueConcurrencyType)
+        failing.persistentStoreCoordinator = stack.persistentContainer.persistentStoreCoordinator
+        failing.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        let sheet = makeSheet(viewContext: failing)
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        let (attachment, fileURL) = try makeLocalAttachment(named: "notes.txt", in: failing)
+        sheet.viewModel.addAttachment(attachment)
+        sheet.viewModel.body = "Kept on a failed discard"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertNotNil(try ComposeDraftStore(context: failing).loadNewest(), "Positive control: saved")
+
+        failing.failsSaves = true
+        sheet.viewModel.discard()
+        await sheet.viewModel.pendingDraftSave?.value
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertFalse(attachment.isDeleted)
+        let stored = try XCTUnwrap(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(stored.snapshot.body, "Kept on a failed discard")
+        XCTAssertEqual(stored.attachments.map(\.id), [attachment.id])
+    }
+
     // MARK: - The sheet
 
     /// What the user types is saved once the sheet has been still for the debounce.
@@ -447,33 +524,86 @@ final class ComposeDraftTests: XCTestCase {
 
     /// Revert-check: drop any term of `ComposeDraftRestorePolicy.reopensStoredDraft` (its row
     /// below reads true).
-    func testRestorePolicy_reopensOnlyOnceOverNoSheetWithTheMailboxShown() {
+    func testRestorePolicy_reopensOnlyAtAMailboxsFirstAskOverNoSheetWithTheMailboxShown() {
         XCTAssertTrue(ComposeDraftRestorePolicy.reopensStoredDraft(
-            hasStoredDraft: true, alreadyReopenedThisProcess: false, canAccessMailbox: true, hasSheetUp: false
+            hasStoredDraft: true, mailboxAlreadyAsked: false, canAccessMailbox: true, hasSheetUp: false
         ))
         XCTAssertFalse(ComposeDraftRestorePolicy.reopensStoredDraft(
-            hasStoredDraft: false, alreadyReopenedThisProcess: false, canAccessMailbox: true, hasSheetUp: false
+            hasStoredDraft: false, mailboxAlreadyAsked: false, canAccessMailbox: true, hasSheetUp: false
         ))
         XCTAssertFalse(ComposeDraftRestorePolicy.reopensStoredDraft(
-            hasStoredDraft: true, alreadyReopenedThisProcess: true, canAccessMailbox: true, hasSheetUp: false
+            hasStoredDraft: true, mailboxAlreadyAsked: true, canAccessMailbox: true, hasSheetUp: false
         ))
         XCTAssertFalse(ComposeDraftRestorePolicy.reopensStoredDraft(
-            hasStoredDraft: true, alreadyReopenedThisProcess: false, canAccessMailbox: false, hasSheetUp: false
+            hasStoredDraft: true, mailboxAlreadyAsked: false, canAccessMailbox: false, hasSheetUp: false
         ))
         XCTAssertFalse(ComposeDraftRestorePolicy.reopensStoredDraft(
-            hasStoredDraft: true, alreadyReopenedThisProcess: false, canAccessMailbox: true, hasSheetUp: true
+            hasStoredDraft: true, mailboxAlreadyAsked: false, canAccessMailbox: true, hasSheetUp: true
         ))
     }
 
-    func testDirectory_reopensTheStoredDraftOncePerProcess() throws {
+    /// A mailbox mount's first appearance with the mailbox on screen opens the stored draft;
+    /// its later appearances open nothing, and a new mount (a remount after a sign-in) asks
+    /// again. An appearance while the mailbox is not on screen uses nothing.
+    func testDirectory_reopensTheStoredDraftAtAMountsFirstAppearance() throws {
         try store.save(snapshot(body: "Once"), attachments: [], draftID: UUID())
         let directory = ComposeSheetDirectory()
+        let mount = UUID()
 
-        let first = directory.draftToReopen(in: context, canAccessMailbox: true, hasSheetUp: false)
-        let second = directory.draftToReopen(in: context, canAccessMailbox: true, hasSheetUp: false)
+        XCTAssertNil(directory.draftToReopen(forMailboxMount: mount, in: context, canAccessMailbox: false, hasSheetUp: false))
+        let first = directory.draftToReopen(forMailboxMount: mount, in: context, canAccessMailbox: true, hasSheetUp: false)
+        let second = directory.draftToReopen(forMailboxMount: mount, in: context, canAccessMailbox: true, hasSheetUp: false)
+        let remount = directory.draftToReopen(forMailboxMount: UUID(), in: context, canAccessMailbox: true, hasSheetUp: false)
 
         XCTAssertEqual(first?.snapshot.body, "Once")
         XCTAssertNil(second)
+        XCTAssertEqual(remount?.snapshot.body, "Once")
+    }
+
+    /// The reviewer's probe C: the mailbox's first appearance found nothing to open, the user
+    /// opened New Message and swiped it away, and the list appeared again (a chat popped). The
+    /// kept draft is not opened over the list unasked; the next mount opens it.
+    ///
+    /// Revert-check: use the mount's ask in `ComposeSheetDirectory.draftToReopen` only where
+    /// it opens a draft (the second appearance opens the swiped-away draft).
+    func testDraftKeptDuringAMount_isNotOpenedByThatMountsLaterAppearance() async throws {
+        let sheet = makeSheet()
+        let mount = UUID()
+        XCTAssertNil(sheet.directory.draftToReopen(forMailboxMount: mount, in: context, canAccessMailbox: true, hasSheetUp: false))
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        sheet.viewModel.body = "Swiped away"
+        sheet.viewModel.presentationDidDisappear(isPresented: false)
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertEqual(try store.loadNewest()?.snapshot.body, "Swiped away", "Positive control: kept")
+
+        XCTAssertNil(sheet.directory.draftToReopen(forMailboxMount: mount, in: context, canAccessMailbox: true, hasSheetUp: false))
+        let nextMount = sheet.directory.draftToReopen(forMailboxMount: UUID(), in: context, canAccessMailbox: true, hasSheetUp: false)
+        XCTAssertEqual(nextMount?.snapshot.body, "Swiped away")
+    }
+
+    /// New Message tapped while a kept draft is stored opens an empty sheet, and the kept draft
+    /// stays until that sheet has edits of its own, whose first save replaces it: one draft a
+    /// store, the newest sheet's, as before. The empty sheet's saves and its end keep it.
+    ///
+    /// Revert-check: save the sheet whatever its edits in `ComposeViewModel.writeSheetAsItsDraft`
+    /// (the empty sheet's first save replaces the kept draft).
+    func testNewSheet_keepsTheStoredDraft_untilItHasEditsOfItsOwn() async throws {
+        let keptID = UUID()
+        try store.save(snapshot(body: "Kept"), attachments: [], draftID: keptID)
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertEqual(try store.loadNewest()?.draftID, keptID)
+
+        sheet.viewModel.body = "Mine now"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertEqual(try store.fetchAll().map(\.id), [sheet.viewModel.draftID])
+        XCTAssertEqual(try store.loadNewest()?.snapshot.body, "Mine now")
     }
 
     /// The Mac's quit flushes the compose sheet's draft beside the reply composers', so the wait
@@ -524,7 +654,10 @@ final class ComposeDraftTests: XCTestCase {
 
     /// An attachment the user added, with a file in the app's attachments folder, removed when
     /// the test ends.
-    private func makeLocalAttachment(named filename: String) throws -> (Attachment, URL) {
+    private func makeLocalAttachment(
+        named filename: String,
+        in attachmentContext: NSManagedObjectContext? = nil
+    ) throws -> (Attachment, URL) {
         let attachmentID = "local_compose-draft-\(UUID().uuidString)"
         let path = AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "txt")
         AttachmentPaths.setupDirectories()
@@ -535,7 +668,7 @@ final class ComposeDraftTests: XCTestCase {
             .withId(attachmentID)
             .withFilename(filename)
             .withLocalURL(path)
-            .build(in: context)
+            .build(in: attachmentContext ?? context)
         return (attachment, fileURL)
     }
 
@@ -550,11 +683,14 @@ final class ComposeDraftTests: XCTestCase {
         let directory: ComposeSheetDirectory
     }
 
-    private func makeSheet(restoring restored: RestoredComposeDraft? = nil) -> Sheet {
+    private func makeSheet(
+        restoring restored: RestoredComposeDraft? = nil,
+        viewContext: NSManagedObjectContext? = nil
+    ) -> Sheet {
         let account = AccountBox()
         let directory = ComposeSheetDirectory()
         let base = Dependencies.shared.makeComposeDependencies()
-        let context: NSManagedObjectContext = self.context
+        let context: NSManagedObjectContext = viewContext ?? self.context
         let dependencies = ComposeDependencies(
             storage: StorageDependencies(
                 viewContext: context,
@@ -596,5 +732,18 @@ final class ComposeDraftTests: XCTestCase {
         }
         XCTFail("Timed out waiting for the stored draft")
         return nil
+    }
+}
+
+/// A main-queue view context whose saves fail once `failsSaves` is set, for a removal whose
+/// save fails. `@unchecked Sendable`: read and written on the main queue only.
+private final class FailingSaveViewContext: NSManagedObjectContext, @unchecked Sendable {
+    var failsSaves = false
+
+    override func save() throws {
+        if failsSaves {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSValidationMissingMandatoryPropertyError)
+        }
+        try super.save()
     }
 }

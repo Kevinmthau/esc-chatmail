@@ -55,6 +55,9 @@ struct ConversationListView: View {
     @State private var showingComposer = false
     /// The stored compose draft the launch re-opened (`ComposeDraftRestorePolicy`).
     @State private var restoredComposeDraft: RestoredComposeDraft?
+    /// This mount's identity for the stored draft's one re-open (`ComposeSheetDirectory`): a
+    /// remount, as after a sign-in, asks again.
+    @State private var composeDraftMailboxMount = UUID()
     /// The row's Report Spam waiting for its answer (`conversationSpamConfirmation`).
     @State private var spamReportAwaitingAnswer: ConversationRowSwipePolicy.SpamReportRequest?
     @FocusState private var isSearchFieldFocused: Bool
@@ -477,12 +480,13 @@ struct ConversationListView: View {
         .accessibilityIdentifier("ComposeNewMessageButton")
     }
 
-    /// Re-opens the compose draft a process killed with its sheet open left behind, once a
-    /// process and over no other sheet (`ComposeSheetDirectory.draftToReopen`).
+    /// Re-opens the compose draft a process killed with its sheet open left behind, at this
+    /// list's first appearance and over no other sheet (`ComposeSheetDirectory.draftToReopen`).
     @MainActor
     private func reopenStoredComposeDraftIfOwed() {
         guard restoredComposeDraft == nil,
               let draft = ComposeSheetDirectory.shared.draftToReopen(
+                  forMailboxMount: composeDraftMailboxMount,
                   in: viewContext,
                   canAccessMailbox: authSession.canAccessMailbox,
                   hasSheetUp: showingComposer

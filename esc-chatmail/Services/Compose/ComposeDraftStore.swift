@@ -164,10 +164,19 @@ struct ComposeDraftStore {
 
     /// Removes the sheet's draft row and saves. Its attachments are the composer's to delete
     /// (`ComposeAttachmentManager.clear`); taken off the row first, so a message that owns one
-    /// keeps it.
+    /// keeps it. Changes the context already held are saved first, so that a removal whose save
+    /// fails is rolled back alone: the row and its attachments' ownership come back in memory,
+    /// and the clear that follows spares them, where left detached it unlinked files the store
+    /// still named.
     func discard(draftID: UUID) throws {
-        try remove(draftID: draftID)
         if context.hasChanges { try context.save() }
+        do {
+            try remove(draftID: draftID)
+            if context.hasChanges { try context.save() }
+        } catch {
+            context.rollback()
+            throw error
+        }
     }
 
     private func write(_ snapshot: StoredComposeDraft, attachments: [Attachment], draftID: UUID) throws {
@@ -194,40 +203,56 @@ struct ComposeDraftStore {
     }
 }
 
-/// Whether a launch re-opens the stored compose draft (architecture review 2026-11,
+/// Whether the mailbox re-opens the stored compose draft (architecture review 2026-11,
 /// outbound-and-actions#5). One definition, so that offering the draft in place of opening
-/// it is a change here: once a process, only with the mailbox on screen (an authenticated,
-/// published session; a held account has no mailbox), and never over another sheet.
+/// it is a change here: at the first appearance of a mailbox (its list or the Mac's window
+/// content) with the mailbox on screen (an authenticated, published session; a held account
+/// has no mailbox), and never over another sheet.
 enum ComposeDraftRestorePolicy {
     static func reopensStoredDraft(
         hasStoredDraft: Bool,
-        alreadyReopenedThisProcess: Bool,
+        mailboxAlreadyAsked: Bool,
         canAccessMailbox: Bool,
         hasSheetUp: Bool
     ) -> Bool {
-        hasStoredDraft && !alreadyReopenedThisProcess && canAccessMailbox && !hasSheetUp
+        hasStoredDraft && !mailboxAlreadyAsked && canAccessMailbox && !hasSheetUp
     }
 }
 
-/// The once-a-process half of `ComposeDraftRestorePolicy`, and the sheet the quit flushes
+/// The once-a-mailbox half of `ComposeDraftRestorePolicy`, and the sheet the quit flushes
 /// (`MacAppDelegate`): iOS and the Mac show one compose sheet at a time.
 @MainActor
 final class ComposeSheetDirectory {
     static let shared = ComposeSheetDirectory()
 
-    private(set) var hasReopenedThisProcess = false
+    /// The mailbox mounts that have had their one ask (`draftToReopen`).
+    private var askedMailboxMounts: Set<UUID> = []
     /// Set once the app has begun quitting (the Mac's `applicationShouldTerminate`). A sheet
     /// SwiftUI takes down as the app quits is not one the user discarded, so its draft stays.
     private(set) var isTerminating = false
     /// The compose sheet on screen, if any.
     weak var presented: ComposeViewModel?
 
-    /// The stored draft to open now, or nil, and marks the process as having opened it.
+    /// The stored draft to open now, or nil. A mailbox mount (a `@State` identifier of the iOS
+    /// list or the Mac's mailbox, made new when the view is mounted again, as after a sign-in)
+    /// asks at each appearance, and only its first appearance with the mailbox on screen can
+    /// open anything: that one uses the mount's ask whatever it finds. The iOS list appears
+    /// again whenever a chat is popped, and a draft a swipe-away or a teardown kept in this
+    /// mount, or an empty store at its first appearance, must not have a later appearance
+    /// open the sheet over the list unasked. The kept draft waits for the next mount, or for
+    /// the next launch.
     func draftToReopen(
+        forMailboxMount mountID: UUID,
         in context: NSManagedObjectContext,
         canAccessMailbox: Bool,
         hasSheetUp: Bool
     ) -> RestoredComposeDraft? {
+        let mailboxAlreadyAsked = askedMailboxMounts.contains(mountID)
+        // Asked with the mailbox on screen: the ask is used, whatever follows.
+        if canAccessMailbox {
+            askedMailboxMounts.insert(mountID)
+        }
+        guard !mailboxAlreadyAsked, canAccessMailbox else { return nil }
         let stored: RestoredComposeDraft?
         do {
             stored = try ComposeDraftStore(context: context).loadNewest()
@@ -237,13 +262,12 @@ final class ComposeSheetDirectory {
         }
         guard ComposeDraftRestorePolicy.reopensStoredDraft(
             hasStoredDraft: stored != nil,
-            alreadyReopenedThisProcess: hasReopenedThisProcess,
+            mailboxAlreadyAsked: mailboxAlreadyAsked,
             canAccessMailbox: canAccessMailbox,
             hasSheetUp: hasSheetUp
         ) else {
             return nil
         }
-        hasReopenedThisProcess = true
         return stored
     }
 
@@ -257,7 +281,7 @@ final class ComposeSheetDirectory {
     #if DEBUG
     /// Tests only: a fresh process's state.
     func resetForTesting() {
-        hasReopenedThisProcess = false
+        askedMailboxMounts = []
         isTerminating = false
         presented = nil
     }
