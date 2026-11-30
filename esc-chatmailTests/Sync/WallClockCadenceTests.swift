@@ -68,23 +68,25 @@ final class WallClockCadenceTests: XCTestCase {
         XCTAssertTrue(policy.shouldRefresh(accountEmail: "person@example.com"))
     }
 
-    /// A `processing` row whose attempt is dated a day ahead is stuck, not fresh; one attempted
-    /// a minute ago is not.
+    /// Every `processing` row is interrupted under the pending-actions run, whatever its
+    /// attempt's date: a day ahead (stamped before the clock was set back), a minute ago, or
+    /// never. A row of another status is not. With no date in the test, a clock set back delays
+    /// no recovery (gap-wall-clock-time#3), and no row inside an age window is passed by a run
+    /// (background-energy#3 review).
     ///
-    /// Revert-check: dropping the `lastAttempt > %@` disjunct from
-    /// `PendingActionsManager.stuckProcessingPredicate` fails this test.
-    func testStuckProcessingPredicate_anAttemptADayAhead_isStuck() {
+    /// Revert-check: an age test back in `PendingActionsManager.stuckProcessingPredicate`
+    /// (`lastAttempt < %@` against a ten-minute cutoff) fails this test.
+    func testStuckProcessingPredicate_isEveryProcessingRow_whateverItsDate() {
         let now = Date(timeIntervalSince1970: self.now)
-        let predicate = PendingActionsManager.stuckProcessingPredicate(
-            staleProcessingCutoff: now.addingTimeInterval(-600),
-            now: now
-        )
+        let predicate = PendingActionsManager.stuckProcessingPredicate
         let ahead: NSDictionary = ["status": "processing", "lastAttempt": now.addingTimeInterval(day)]
         let recent: NSDictionary = ["status": "processing", "lastAttempt": now.addingTimeInterval(-60)]
+        let never: NSDictionary = ["status": "processing"]
         let pending: NSDictionary = ["status": "pending", "lastAttempt": now.addingTimeInterval(day)]
 
         XCTAssertTrue(predicate.evaluate(with: ahead))
-        XCTAssertFalse(predicate.evaluate(with: recent))
+        XCTAssertTrue(predicate.evaluate(with: recent))
+        XCTAssertTrue(predicate.evaluate(with: never))
         XCTAssertFalse(predicate.evaluate(with: pending))
     }
 
