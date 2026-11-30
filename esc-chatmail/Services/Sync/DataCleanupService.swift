@@ -288,7 +288,7 @@ struct DataCleanupService: Sendable {
             let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(
                 in: context,
-                owedByThisHold: unification?.unfinishedRowAddresses ?? []
+                contactPass: ContactUnificationHoldOutcome(read: contactsRead, followUp: unification)
             )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             await repairAddressShapedPersonDisplayNamesIfNeeded(in: context)
@@ -329,7 +329,7 @@ struct DataCleanupService: Sendable {
             let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(
                 in: context,
-                owedByThisHold: unification?.unfinishedRowAddresses ?? []
+                contactPass: ContactUnificationHoldOutcome(read: contactsRead, followUp: unification)
             )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             // After the RFC 2047 pass, which decodes the senderName values

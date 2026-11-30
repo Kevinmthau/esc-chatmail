@@ -1116,12 +1116,13 @@ extension DataCleanupService {
     /// whose conversation already carries its strict hash. The flag is written
     /// only after the final phase saves successfully.
     ///
-    /// - Parameter owedByThisHold: What a contact pass earlier in the same hold left
-    ///   unfinished (`ContactUnificationFollowUp.unfinishedRowAddresses`), owed beside the
-    ///   record, which is written only after the hold.
+    /// - Parameter contactPass: What the contact pass earlier in the same hold did. What it left
+    ///   unfinished is owed beside the record, which is written only after the hold; where it
+    ///   made no repair, the merge is skipped. The default is a hold with no contact pass,
+    ///   whose record is all that is owed: the tests that run the split alone.
     func splitConversationsByParticipantSetIfNeeded(
         in context: NSManagedObjectContext,
-        owedByThisHold: Set<String> = []
+        contactPass: ContactUnificationHoldOutcome = .repaired(unfinishedRowAddresses: [])
     ) async {
         guard !migrationFlags.bool(forKey: Self.participantSetSplitMigrationKey) else { return }
 
@@ -1168,14 +1169,22 @@ extension DataCleanupService {
         }
         // Its hashes come from the messages it re-homed, and the rows are repaired below, so
         // only a conversation a contact pass still owes is asked about here. With the owed
-        // record unreadable nothing is merged: the 6-hour merge, which asks every
-        // conversation, merges what is left once the rows below are repaired.
+        // record unreadable, or this hold's contact pass having made no repair, nothing is
+        // merged: the 6-hour merge, which asks every conversation, merges what is left once
+        // the rows below are repaired.
         let mergedWinnerIDs: Set<NSManagedObjectID>
-        if let owed = owedUnificationAddresses.storedAddresses() {
+        switch (contactPass, owedUnificationAddresses.storedAddresses()) {
+        case (.notRepaired, _):
+            Log.warning("Participant-set duplicate merge skipped: this hold's contact pass made no repair", category: .coreData)
+            mergedWinnerIDs = []
+        case (.repaired, nil):
+            Log.warning("Participant-set duplicate merge skipped: the owed contact addresses are unreadable", category: .coreData)
+            mergedWinnerIDs = []
+        case (.repaired(let unfinishedThisHold), let owed?):
             guard let merged = await mergeActiveConversationDuplicates(
                 in: context,
                 rowCheck: .owedConversations(
-                    owed: owed.union(owedByThisHold),
+                    owed: owed.union(unfinishedThisHold),
                     hashedWith: ParticipantHashRepair.Hashing(myAliases: myAliases, contactLinks: contactLinks)
                 )
             ) else {
@@ -1184,9 +1193,6 @@ extension DataCleanupService {
                 return
             }
             mergedWinnerIDs = merged
-        } else {
-            Log.warning("Participant-set duplicate merge skipped: the owed contact addresses are unreadable", category: .coreData)
-            mergedWinnerIDs = []
         }
         guard await rebuildParticipantRowsForRehomedConversations(
             candidateIDs: rowRepairCandidateIDs.union(mergedWinnerIDs),

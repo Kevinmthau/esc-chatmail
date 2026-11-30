@@ -590,7 +590,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     /// the conversations it re-homed, their rows being stale until it repairs them: it merged
     /// Bob's chat into Alex's. It leaves out a conversation whose rows name an address a contact
     /// pass owes and give it another hash (contacts-person#3's third review, probe 8).
-    // Revert-check: `owed: owed.union(owedByThisHold)` in
+    // Revert-check: `owed: owed.union(unfinishedThisHold)` in
     // `splitConversationsByParticipantSetIfNeeded` as `owed: []` (Bob's mail is merged into
     // Alex's chat).
     func testParticipantSetSplit_aChatAContactPassOwes_isNotMergedOnAnotherPersonsHash() async throws {
@@ -609,7 +609,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     /// merge too: the record is written only after the hold, and a chat-preview retry's anchor
     /// can be released while the hold runs. Here the pass's follow-up is never finished, so the
     /// record owes nothing, and the anchor goes between the pass and the split.
-    // Revert-check (one at a time): `.union(owedByThisHold)` in
+    // Revert-check (one at a time): `.union(unfinishedThisHold)` in
     // `splitConversationsByParticipantSetIfNeeded`; and `addresses.formUnion(anchored)` in
     // `ContactUnificationFollowUp.unfinishedRowAddresses` (both: Bob's mail is merged into
     // Alex's chat).
@@ -635,7 +635,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
         migrationFlags.set(false, forKey: DataCleanupService.participantSetSplitMigrationKey)
         await service.splitConversationsByParticipantSetIfNeeded(
             in: holdContext,
-            owedByThisHold: followUp.unfinishedRowAddresses
+            contactPass: DataCleanupService.ContactUnificationHoldOutcome(read: prepared, followUp: unification)
         )
 
         XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
@@ -661,6 +661,65 @@ final class ContactUnificationCleanupTests: XCTestCase {
 
         XCTAssertTrue(migrationFlags.bool(forKey: DataCleanupService.participantSetSplitMigrationKey), "The split completed")
         XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+    }
+
+    /// Two failures in a row: a process ended between a contact pass's hold, which saved its
+    /// hashes, and its finish, which would have recorded what it owed; then a contact pass in the
+    /// next hold made no repair. Bob's chat is on Alex's hash, and the record owes nothing. With
+    /// the pass's repair taken as finished the split merged it into Alex's chat; it merges
+    /// nothing after a pass that made no repair (contacts-person#3's fourth review, probe 9).
+    // Revert-check: the `case (.notRepaired, _)` arm of `splitConversationsByParticipantSetIfNeeded`'s
+    // merge (deleted, with the merging arm's pattern as `(_, let owed?)` and its owed set as
+    // `owed`: Bob's mail is merged into Alex's chat).
+    func testParticipantSetSplit_afterAHoldsContactPassMadeNoRepair_mergesNothing() async throws {
+        let contacts = try await leaveBobsChatOnAlexsHash(owedAddresses: makeOwedAddresses())
+        // The record the ended process never wrote: it owes nothing.
+        let unrecorded = makeOwedAddresses()
+        XCTAssertEqual(unrecorded.storedAddresses(), [], "Precondition: the record owes nothing")
+        migrationFlags.set(false, forKey: DataCleanupService.participantSetSplitMigrationKey)
+
+        await makeService(contacts: contacts, owedAddresses: unrecorded).splitConversationsByParticipantSetIfNeeded(
+            in: coreDataStack.newBackgroundContext(),
+            contactPass: DataCleanupService.ContactUnificationHoldOutcome(read: nil, followUp: nil)
+        )
+
+        XCTAssertTrue(migrationFlags.bool(forKey: DataCleanupService.participantSetSplitMigrationKey), "The split completed")
+        XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+    }
+
+    /// What the cleanup runs hand the split: a pass with no read, or whose repair committed
+    /// nothing, made no repair; a pass with nothing to do, or whose repair committed, hands on
+    /// what it left unfinished.
+    // Revert-check: the `.incomplete` test in `ContactUnificationHoldOutcome.init` (as `false`,
+    // an incomplete repair reads as repaired).
+    func testContactUnificationHoldOutcome_withNoReadOrAnUncommittedRepair_isNotRepaired() {
+        typealias Outcome = DataCleanupService.ContactUnificationHoldOutcome
+        let read = DataCleanupService.ContactUnificationRead(knownAddresses: [Self.me], contacts: nil)
+        func followUp(_ repair: DataCleanupService.ParticipantHashRepair) -> DataCleanupService.ContactUnificationFollowUp {
+            DataCleanupService.ContactUnificationFollowUp(
+                links: ContactLinkedAddresses(contactAddressLists: []),
+                appliedBefore: ContactLinkedAddresses(contactAddressLists: []),
+                knownAddresses: [Self.me],
+                selfAddresses: [Self.me],
+                recordsSelfAddresses: false,
+                accountChangeNeedsPass: false,
+                recordedAccountAddresses: nil,
+                accountContactSelfSets: [],
+                changedAddressCount: 1,
+                repair: repair
+            )
+        }
+
+        XCTAssertEqual(Outcome(read: nil, followUp: nil), .notRepaired)
+        XCTAssertEqual(Outcome(read: read, followUp: followUp(.init(outcome: .incomplete))), .notRepaired)
+        XCTAssertEqual(Outcome(read: read, followUp: nil), .repaired(unfinishedRowAddresses: []))
+        XCTAssertEqual(
+            Outcome(
+                read: read,
+                followUp: followUp(.init(outcome: .blockedByProtectedConversation(unfinishedAddresses: ["bob@b.example"])))
+            ),
+            .repaired(unfinishedRowAddresses: ["bob@b.example"])
+        )
     }
 
     /// A card changed from a,b to a,c with a draft on c's chat: the pass gives c's chat a's

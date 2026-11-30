@@ -191,6 +191,42 @@ extension DataCleanupService {
         }
     }
 
+    /// What a contact unification pass earlier in the same hold tells the participant-set
+    /// split's duplicate merge (`splitConversationsByParticipantSetIfNeeded`), which runs before
+    /// the pass's finish has recorded anything.
+    enum ContactUnificationHoldOutcome: Sendable, Equatable {
+        /// The pass's repair committed, or it had nothing to repair: the stored hashes are the
+        /// ones it adopted, but for the conversations whose rows name these addresses, which its
+        /// finish records owed only after the hold.
+        case repaired(unfinishedRowAddresses: Set<String>)
+        /// The pass made no repair: the account's addresses could not be read, or its repair
+        /// committed nothing. A pass an earlier process ended between its hold and its finish
+        /// left hashes no owed record names, which only a repair of this hold brings back in
+        /// line, so the merge cannot tell which conversations a contact pass still owes
+        /// (contacts-person#3's fourth review, probe 9).
+        case notRepaired
+
+        /// - Parameters:
+        ///   - read: What the pass was handed (`readContactsForUnification`); nil when the
+        ///     account's addresses could not be read, and the pass did nothing.
+        ///   - followUp: What the pass returned; nil, with a read, when it had nothing to do.
+        init(read: ContactUnificationRead?, followUp: ContactUnificationFollowUp?) {
+            guard read != nil else {
+                self = .notRepaired
+                return
+            }
+            guard let followUp else {
+                self = .repaired(unfinishedRowAddresses: [])
+                return
+            }
+            if followUp.repair.outcome == .incomplete {
+                self = .notRepaired
+            } else {
+                self = .repaired(unfinishedRowAddresses: followUp.unfinishedRowAddresses)
+            }
+        }
+    }
+
     /// Makes the merges a unification pass left (`ContactUnificationFollowUp`),
     /// each in a cleanup-sensitive hold of its own (`mergeConversationsSharingHash`),
     /// then records what the pass applied. Call it after the hold the pass ran in
