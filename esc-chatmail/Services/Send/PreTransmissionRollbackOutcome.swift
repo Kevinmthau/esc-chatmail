@@ -10,6 +10,11 @@ import Foundation
 /// rolled back: failing admission would make the chat composer restore the
 /// same text and attachments the retained bubble still shows, and the user
 /// could send them twice (once from the composer, once via Edit and resend).
+///
+/// `ComposeSendOrchestrator` reports `.retainedAsNotSent` too where it made no
+/// rollback at all: a chat reply rolled back while another reply of the chat
+/// is unpersisted, whose transaction would remove the draft the rollback
+/// wrote (`OutboundMessageRequest.Reply.storedDraftIsHeld`).
 enum PreTransmissionRollbackOutcome: Equatable, Sendable {
     /// The optimistic graph is gone; the source composer (or the restored
     /// `ChatReplyDraft`) owns the content again.

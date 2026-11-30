@@ -1050,7 +1050,10 @@ final class ChatViewModel: ObservableObject {
     /// before the barrier is retained as a "Not sent" bubble with Edit and
     /// resend (`.retainAsNotSent`), with no alert and no restore. The only
     /// later throw is a rollback (cancellation or account teardown), which
-    /// deleted the bubble, so the snapshot is restored then too.
+    /// deleted the bubble, so the snapshot is restored then too. While
+    /// another reply of this chat is unpersisted no rollback is made and the
+    /// bubble stays "Not sent" (`storedDraftIsHeld`): the rollback writes the
+    /// reply into the stored draft, which that send's transaction removes.
     ///
     /// The returned result still represents transmission admission, which the
     /// transcript coordinator uses for its final anchoring pass.
@@ -1099,6 +1102,13 @@ final class ChatViewModel: ObservableObject {
             return nil
         }
 
+        // The stored draft still holds this text (the autosave before the
+        // tap) until the optimistic transaction removes it. A chat reopened
+        // meanwhile must not load it as a draft (`restoreReplyDraft`).
+        // Registered before the request is built, which asks about every
+        // other send of the chat by leaving this one out; nothing awaits
+        // between here and the field's clear below.
+        let unpersistedSend = composerDirectory.beginUnpersistedSend(for: conversationObjectID)
         let request: OutboundMessageRequest
         do {
             if let target = composerState.replyAnchor, target.objectID.isTemporaryID {
@@ -1120,10 +1130,14 @@ final class ChatViewModel: ObservableObject {
                     retryMetadata: composerState.recoveredReplyEnvelope?.metadata(
                         resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver
                     ),
-                    preTransmissionFailureDisposition: .retainAsNotSent
+                    preTransmissionFailureDisposition: .retainAsNotSent,
+                    storedDraftIsHeld: { [composerDirectory, conversationObjectID] in
+                        composerDirectory.hasUnpersistedSend(for: conversationObjectID, besides: [unpersistedSend])
+                    }
                 )
             )
         } catch {
+            unpersistedSend.end()
             Log.error("Failed to prepare reply send", category: .message, error: error)
             sendErrorAlert = ChatSendErrorAlert(message: error.localizedDescription)
             return nil
@@ -1146,10 +1160,6 @@ final class ChatViewModel: ObservableObject {
             attachments: attachments,
             target: currentReplyTarget()
         )
-        // The stored draft still holds this text (the autosave before the
-        // tap) until the optimistic transaction removes it. A chat reopened
-        // meanwhile must not load it as a draft (`restoreReplyDraft`).
-        let unpersistedSend = composerDirectory.beginUnpersistedSend(for: conversationObjectID)
         replyText = ""
         composerState.attachments = []
 

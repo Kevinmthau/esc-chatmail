@@ -57,7 +57,14 @@ import CoreData
 /// (`holdUnsentReplies`) and merged when the last such send ends: that
 /// send's transaction removes the slot whole (`ChatReplyDraftStore.remove`),
 /// and merged into it earlier the second reply went with it. Until
-/// 2026-11-29 all three wrote the slot in the window.
+/// 2026-11-29 all three wrote the slot in the window. Nor does another reply
+/// of the chat, already persisted and rolled back in the window (account
+/// teardown, or a cancellation before the barrier with no other cause), go back through
+/// the stored draft: no rollback is made and it stays as a "Not sent" bubble
+/// (`OutboundMessageRequest.Reply.storedDraftIsHeld`). The rollback's write
+/// was the reply's only durable copy, made in the save that deleted its
+/// message, and the transaction removed it; until 2026-11-30 that left the
+/// reply in a view model's memory at best.
 ///
 /// And it is what the Mac's quit asks about drafts: it makes the saves the
 /// on-screen composers' debounce still owes (`flushPresentedDraftsForTermination`),
@@ -208,7 +215,9 @@ final class ChatReplyComposerDirectory {
     /// Whether a reply send of the conversation other than `sends` is
     /// unpersisted: one whose transaction will remove the stored draft
     /// whole, whatever an unsent reply of `sends` merged into it meanwhile
-    /// (`ChatViewModel.mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`).
+    /// (`ChatViewModel.mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`)
+    /// or a rollback of one of `sends` wrote into it
+    /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`).
     func hasUnpersistedSend(
         for conversationObjectID: NSManagedObjectID,
         besides sends: [UnpersistedSend]

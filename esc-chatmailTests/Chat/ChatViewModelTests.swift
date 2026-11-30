@@ -3990,6 +3990,54 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Second reply")
     }
 
+    func testSendReply_requestAsksWhetherAnotherReplyOfTheChatIsUnpersisted_leavingOutItsOwn() async throws {
+        let fixture = makeComposerSendFixture(serializer: ConversationRollupMutationSerializer())
+        let first = fixture.viewModel
+        let coordinator = fixture.coordinator
+        coordinator.suspendsBeforePersistence = true
+        defer { coordinator.resumePersistence() }
+        first.replyText = "First reply"
+
+        let firstSend = Task { await first.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        let firstAsks = try XCTUnwrap(storedDraftIsHeld(of: coordinator.requests.first))
+        // Revert-check: asking `hasUnpersistedSend(for:)` in
+        // `ChatViewModel.sendReply`'s `storedDraftIsHeld`, without
+        // `besides:`, counts the reply's own send: a rollback of it alone
+        // would keep a "Not sent" bubble where its composer is handed the
+        // reply too.
+        XCTAssertFalse(firstAsks())
+
+        first.composerDidDisappear()
+        await first.waitForScheduledReplyDraftSave()
+        let second = fixture.reopenChat()
+        second.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        second.replyText = "Second reply"
+        let secondSend = Task { await second.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 2 }
+        let secondAsks = try XCTUnwrap(storedDraftIsHeld(of: coordinator.requests.last))
+
+        // Each send's transaction would remove the stored draft a rollback of
+        // the other wrote.
+        // Revert-check: dropping `storedDraftIsHeld:` from the request
+        // `ChatViewModel.sendReply` builds (so it answers no) fails both.
+        XCTAssertTrue(firstAsks())
+        XCTAssertTrue(secondAsks())
+
+        coordinator.resumePersistence()
+        _ = await firstSend.value
+        _ = await secondSend.value
+        XCTAssertFalse(firstAsks())
+        XCTAssertFalse(secondAsks())
+    }
+
+    private func storedDraftIsHeld(
+        of request: OutboundMessageRequest?
+    ) -> (@MainActor @Sendable () -> Bool)? {
+        guard case .reply(let reply)? = request else { return nil }
+        return reply.storedDraftIsHeld
+    }
+
     // MARK: - Archive / Report Spam during a reply send
 
     /// A chat whose Archive and Report Spam run through a real `MessageActions`

@@ -114,7 +114,10 @@ enum OutboundSendFailurePolicy {
         case retainAsNotSent(RetainReason)
         /// Roll the optimistic message back
         /// (`rollbackOptimisticMessageBeforeTransmission`), which resolves
-        /// admission by what it did.
+        /// admission by what it did. A chat reply is kept as "Not sent"
+        /// instead while another reply of the chat is unpersisted, which
+        /// the orchestrator asks in the rollback's own main-actor turn
+        /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`).
         case rollBack
     }
 

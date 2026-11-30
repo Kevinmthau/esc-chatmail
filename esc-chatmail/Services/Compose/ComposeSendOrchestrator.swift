@@ -250,6 +250,9 @@ struct ComposeSendOrchestrator {
     ///     failure before the barrier does, and also a background-time expiry
     ///     before it. Account teardown and any other cancellation roll back
     ///     regardless.
+    ///   - storedReplyDraftIsHeld: Asked in the main-actor turn a rollback
+    ///     would be made in. Where it answers yes, the message is kept as "Not
+    ///     sent" instead of rolled back (`OutboundMessageRequest.Reply.storedDraftIsHeld`).
     ///   - sendOrderTurn: This send's place in its conversation's FIFO. It is
     ///     awaited strictly before the transmission barrier and finished on
     ///     every path. nil for sends outside the FIFO (ComposeView compose and
@@ -262,6 +265,7 @@ struct ComposeSendOrchestrator {
         optimisticMessageID: String,
         reconciliationHooks: OutboundMessageReconciliationHooks = .none,
         preTransmissionFailureDisposition: PreTransmissionFailureDisposition = .rollBackToComposer,
+        storedReplyDraftIsHeld: @escaping @MainActor @Sendable () -> Bool = { false },
         sendOrderTurn: OutboundConversationSendSequencer.Turn? = nil,
         transmissionAdmission: (@MainActor @Sendable () throws -> Void)? = nil
     ) -> ComposeSendBackgroundOperation {
@@ -541,6 +545,7 @@ struct ComposeSendOrchestrator {
                         optimisticMessageID: optimisticMessageID,
                         reconciliationHooks: reconciliationHooks,
                         admission: admission,
+                        storedReplyDraftIsHeld: storedReplyDraftIsHeld,
                         error: error
                     )
                 }
@@ -590,19 +595,37 @@ struct ComposeSendOrchestrator {
     /// (`PreTransmissionRollbackOutcome.retainedAsNotSent`) succeeds
     /// admission: the bubble owns the content, so the caller must not also
     /// get it back.
+    ///
+    /// No rollback is made, and the row is retained the same way, while
+    /// another reply of the chat is unpersisted (`storedReplyDraftIsHeld`,
+    /// asked in the same main-actor turn): the rollback would hand the reply
+    /// back through the stored draft, in the save that deletes its message,
+    /// and that other send's transaction removes the stored draft whole. The
+    /// view model's own copy of the reply was then the only one left, in
+    /// memory until the other send ended.
     private func handleDefiniteFailure(
         sendService: ComposeSendServicing,
         attachmentReferences: [LocalAttachmentReference],
         optimisticMessageID: String,
         reconciliationHooks: OutboundMessageReconciliationHooks,
         admission: ComposeSendTransmissionAdmission,
+        storedReplyDraftIsHeld: @escaping @MainActor @Sendable () -> Bool,
         error: Error
     ) async {
         let outcome = await MainActor.run {
-            let outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
-                byID: optimisticMessageID,
-                fallbackAttachmentReferences: attachmentReferences
-            )
+            let outcome: PreTransmissionRollbackOutcome
+            if storedReplyDraftIsHeld() {
+                sendService.retainDefinitelyUnsentOptimisticMessage(
+                    byID: optimisticMessageID,
+                    fallbackAttachmentReferences: attachmentReferences
+                )
+                outcome = .retainedAsNotSent
+            } else {
+                outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
+                    byID: optimisticMessageID,
+                    fallbackAttachmentReferences: attachmentReferences
+                )
+            }
             // A cancellation's description is not a reason the user can act
             // on; the bubble's generic "not sent" text reads better.
             if outcome == .retainedAsNotSent, !(error is CancellationError) {
