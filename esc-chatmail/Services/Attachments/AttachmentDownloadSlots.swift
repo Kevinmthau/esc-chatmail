@@ -34,24 +34,39 @@ actor AttachmentDownloadSlots {
     /// How many transfers run at once in the app.
     static let defaultCapacity = 2
 
-    private let capacity: Int
+    /// How many transfers run at once here, which a transfer's deadline shares the link by.
+    nonisolated let capacity: Int
     private var inUse = 0
     private var waiters: [Waiter] = []
-    /// Tickets asked to move forward before their wait reached this actor: the wait, when it
-    /// comes, is served as `asked`.
-    private var promotedTickets: Set<UUID> = []
-    /// Runs at the start of `promote`; a test widens the window there with it.
-    private let beforePromote: @Sendable () async -> Void
+    /// The tickets `reserveTicket` gave out whose wait has not reached `acquire` yet, each with
+    /// whether `promote` asked for it meanwhile: that wait is served as `asked`. An entry lives
+    /// from its reservation to its `acquire`, which the caller asks for at once, so a promote
+    /// that comes after the wait ended (granted, withdrawn or drained) finds nothing and is
+    /// dropped. Until 2026-11-29 a promote that found no wait kept its ticket in a set for good,
+    /// whichever side of the wait it came on.
+    private var reservedTickets: [UUID: Bool] = [:]
+    /// Runs at the start of `promote`, where a test widens the window; nil in the app, which then
+    /// leaves the actor nowhere in `promote`.
+    private let beforePromote: (@Sendable () async -> Void)?
 
-    init(capacity: Int = defaultCapacity, beforePromote: @escaping @Sendable () async -> Void = {}) {
+    init(capacity: Int = defaultCapacity, beforePromote: (@Sendable () async -> Void)? = nil) {
         self.capacity = max(1, capacity)
         self.beforePromote = beforePromote
     }
 
+    /// A ticket for the wait the caller asks for next with `acquire`, to be published to whoever
+    /// may promote it meanwhile.
+    func reserveTicket() -> UUID {
+        let ticket = UUID()
+        reservedTickets[ticket] = false
+        return ticket
+    }
+
     /// Returns holding a slot, which the caller gives back with `release()`, or throws
-    /// `CancellationError` holding none.
+    /// `CancellationError` holding none. Ends `ticket`'s reservation, whichever it does.
     func acquire(_ priority: Priority, ticket: UUID = UUID()) async throws {
-        let priority: Priority = promotedTickets.remove(ticket) == nil ? priority : .asked
+        let wasPromoted = reservedTickets.removeValue(forKey: ticket) ?? false
+        let priority: Priority = wasPromoted ? .asked : priority
         try Task.checkCancellation()
         if inUse < capacity, waiters.isEmpty {
             inUse += 1
@@ -86,13 +101,21 @@ actor AttachmentDownloadSlots {
     /// Moves a queued `shown` wait up to `asked`: a person asked for an attachment a view had
     /// already queued.
     func promote(_ ticket: UUID) async {
-        await beforePromote()
-        guard let index = waiters.firstIndex(where: { $0.ticket == ticket }) else {
-            // Not queued yet: its wait, when it comes, is served as `asked`.
-            promotedTickets.insert(ticket)
-            return
+        if let beforePromote {
+            await beforePromote()
         }
-        waiters[index].priority = .asked
+        if let index = waiters.firstIndex(where: { $0.ticket == ticket }) {
+            waiters[index].priority = .asked
+        } else if reservedTickets[ticket] != nil {
+            // Reserved and not queued yet: its wait, when it comes, is served as `asked`.
+            reservedTickets[ticket] = true
+        }
+        // Otherwise its wait has ended: nothing is left to move forward.
+    }
+
+    /// How many reservations have not reached `acquire`, for tests.
+    func reservationCount() -> Int {
+        reservedTickets.count
     }
 
     /// How many waits are queued as `asked`, for tests.

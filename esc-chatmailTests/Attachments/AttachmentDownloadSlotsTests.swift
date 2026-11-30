@@ -83,6 +83,52 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         XCTAssertEqual(afterRelease.inUse, 0)
     }
 
+    /// A promote that reaches the slots before the wait it names is kept with the ticket's
+    /// reservation, and that wait, when it comes, is queued as `asked`.
+    ///
+    /// Revert-check: the `reservedTickets[ticket] = true` in `AttachmentDownloadSlots.promote`
+    /// (the wait is queued as `shown`).
+    func testPromote_beforeItsWaitArrives_queuesTheWaitAsAsked() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        try await slots.acquire(.shown)
+        let ticket = await slots.reserveTicket()
+
+        await slots.promote(ticket)
+        let promoted = Task { try await slots.acquire(.shown, ticket: ticket) }
+        try await waitUntil { await slots.occupancy().waiting == 1 }
+
+        let askedWaiting = await slots.askedWaiting()
+        XCTAssertEqual(askedWaiting, 1)
+        let reservations = await slots.reservationCount()
+        XCTAssertEqual(reservations, 0, "The wait ended its reservation")
+        await slots.release()
+        try await promoted.value
+    }
+
+    /// A promote that comes after its wait ended, granted at once or withdrawn, leaves nothing
+    /// behind: its ticket's reservation ended with the wait.
+    ///
+    /// Revert-check: `AttachmentDownloadSlots.promote` keeping a ticket it finds no wait for,
+    /// reserved or not, as its `promotedTickets` set did (two entries are left).
+    func testPromote_afterItsWaitEnded_leavesNoReservation() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        let granted = await slots.reserveTicket()
+        try await slots.acquire(.shown, ticket: granted)
+        await slots.promote(granted)
+
+        let withdrawn = await slots.reserveTicket()
+        let waiting = Task { try await slots.acquire(.shown, ticket: withdrawn) }
+        try await waitUntil { await slots.occupancy().waiting == 1 }
+        waiting.cancel()
+        _ = await waiting.result
+        await slots.promote(withdrawn)
+
+        let reservations = await slots.reservationCount()
+        XCTAssertEqual(reservations, 0)
+        let askedWaiting = await slots.askedWaiting()
+        XCTAssertEqual(askedWaiting, 0)
+    }
+
     // MARK: - Deadline
 
     /// A minute plus the response's time at a slot's share of a 16 KB/s link, 8 KB/s with the

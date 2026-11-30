@@ -443,14 +443,19 @@ final class AttachmentDownloader: ObservableObject {
     /// (`AttachmentDownloadSlots`; architecture review 2026-11, attachments-storage-disk#2).
     private let downloadSlots: AttachmentDownloadSlots
     /// The deadline of one transfer by the attachment's reported size
-    /// (`AttachmentTransferDeadline.seconds(forByteSize:)`).
-    private let transferDeadline: @Sendable (Int64) -> TimeInterval
+    /// (`AttachmentTransferDeadline.seconds(forByteSize:sharedBy:)`), at a share of the link by
+    /// `downloadSlots`' own capacity unless a test gives another. Readable for tests.
+    let transferDeadline: @Sendable (Int64) -> TimeInterval
     /// The slot ticket of each download still waiting for a slot, so a person asking for the
     /// same attachment moves its wait forward.
     private var queuedSlotTickets: [AttachmentDownloadKey: UUID] = [:]
     /// The downloads a person asked for while a view's download of them was under way, which
     /// that download waits for its slot as (`asked`) if it has not queued yet.
     private var askedDownloadKeys: Set<AttachmentDownloadKey> = []
+
+    /// How many downloads a person asked for while a view's download of them was under way,
+    /// for tests.
+    var askedDownloadKeyCount: Int { askedDownloadKeys.count }
 
     /// Orphans younger than this survive the sweep and are judged by a later
     /// one. Every writer (a download, CID persistence, inline recovery) writes
@@ -491,9 +496,7 @@ final class AttachmentDownloader: ObservableObject {
             AttachmentPaths.storeDownloadedFile(at: file, as: path)
         },
         downloadSlots: AttachmentDownloadSlots = AttachmentDownloadSlots(),
-        transferDeadline: @escaping @Sendable (Int64) -> TimeInterval = { byteSize in
-            AttachmentTransferDeadline.seconds(forByteSize: byteSize)
-        }
+        transferDeadline: (@Sendable (Int64) -> TimeInterval)? = nil
     ) {
         self.apiClient = apiClient ?? GmailAPIClient.shared
         self.coreDataStack = coreDataStack
@@ -505,7 +508,12 @@ final class AttachmentDownloader: ObservableObject {
         self.storeAttachmentClone = storeAttachmentClone
         self.storeDownloadedFile = storeDownloadedFile
         self.downloadSlots = downloadSlots
-        self.transferDeadline = transferDeadline
+        // A slot's share of the link by the capacity these slots run at, not the app's default:
+        // with one slot the transfer has the whole link.
+        let transfersSharingTheLink = downloadSlots.capacity
+        self.transferDeadline = transferDeadline ?? { byteSize in
+            AttachmentTransferDeadline.seconds(forByteSize: byteSize, sharedBy: transfersSharingTheLink)
+        }
         prepareDownloadDirectories()
     }
 
@@ -935,7 +943,10 @@ final class AttachmentDownloader: ObservableObject {
             // download of this attachment above, and given back as soon as the transfer ends,
             // whatever it ends with: it is never held across a wait a sign-out's drain would
             // then have to outlast.
-            let ticket = UUID()
+            // Reserved before it is published, so a promote that comes after its wait has ended
+            // finds no reservation and leaves nothing behind (`AttachmentDownloadSlots.reserveTicket`).
+            // A join during this await is served by `askedDownloadKeys` below.
+            let ticket = await downloadSlots.reserveTicket()
             queuedSlotTickets[downloadKey] = ticket
             let slotPriority: AttachmentDownloadSlots.Priority =
                 askedDownloadKeys.contains(downloadKey) ? .asked : priority
