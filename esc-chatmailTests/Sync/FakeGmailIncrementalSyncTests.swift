@@ -162,8 +162,8 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
 
     /// A fetch Gmail refuses for its rate is asked again, and the message stored.
     // Revert-check: the wait budget's `retriesRateLimitedPasses` in `MessageFetcher`'s retry
-    // loop, as an app refresh's (`|| true`: the refused fetch is not asked again, and nothing
-    // is stored).
+    // loop, as an app refresh's (`|| true`): the refused fetch is not asked again and holds the
+    // cursor, though the run's missed-message check still lists and stores the message.
     @MainActor
     func testRateLimitedFetch_isAskedAgain_andTheMessageStored() async throws {
         mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
