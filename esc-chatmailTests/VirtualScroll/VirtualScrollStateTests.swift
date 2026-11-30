@@ -5647,12 +5647,20 @@ final class VirtualScrollStateTests: XCTestCase {
         ))
     }
 
-    func testRelevanceGuard_personChanges_relevantOnlyWhenUpdatedOrRefreshed() throws {
+    /// A deleted Person is relevant: a duplicate merge deletes the loser a row reads
+    /// (`VirtualScrollStatePersonChangeTests.testDuplicatePersonMerge_rowsShowTheSurvivorsName`).
+    ///
+    /// Revert-check: dropping `NSDeletedObjectsKey` from `personKeys` in
+    /// `VirtualScrollState.isRelevantChatContextChange` fails the deleted assertion.
+    func testRelevanceGuard_personChanges_relevantWhenUpdatedRefreshedOrDeleted() throws {
         let person = PersonBuilder().build(in: viewContext)
         try viewContext.save()
 
         XCTAssertTrue(VirtualScrollState.isRelevantChatContextChange(
             [NSRefreshedObjectsKey: Set<NSManagedObject>([person])]
+        ))
+        XCTAssertTrue(VirtualScrollState.isRelevantChatContextChange(
+            [NSDeletedObjectsKey: Set<NSManagedObject>([person])]
         ))
         XCTAssertFalse(VirtualScrollState.isRelevantChatContextChange(
             [NSInsertedObjectsKey: Set<NSManagedObject>([person])]
