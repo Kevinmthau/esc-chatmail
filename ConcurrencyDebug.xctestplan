@@ -85,6 +85,7 @@
         "ForwardSendRecoveryTests",
         "FullEmailReaderCoordinatorTests",
         "GmailSendServiceAttachmentStateTests",
+        "GmailSendServiceOffMainGraphTests",
         "GmailSendServiceOptimisticCreationTests",
         "GmailSendServiceOptimisticFailureTests",
         "GmailSendServiceTests",
@@ -119,6 +120,7 @@
         "RichContentVerdictIngestLoaderEquivalenceTests",
         "SendAsReplyFromTests",
         "SyncReconciliationTests",
+        "ViewContextMergingWriterTests",
         "VirtualScrollStateTests",
         "WebViewRepresentableTests"
       ],
