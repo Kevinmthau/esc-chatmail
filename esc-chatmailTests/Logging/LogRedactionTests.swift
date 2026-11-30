@@ -287,7 +287,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|Log.warning(\"MetricKit \\(unredacted: kind.rawValue) payload had nothing to keep\", category: .performance)",
         "esc-chatmail/Services/Observability/MetricKitDiagnosticsRecorder.swift|Log.warning(\"MetricKit delivered \\(payloads.count) diagnostic payload(s): \\(unredacted: summary)\", category: .performance)",
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Failed to load messages to \\(unredacted: mutation.operation)\", category: .coreData, error: error)",
-        "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Failed to read a label to \\(unredacted: mutation.operation)\", category: .coreData, error: error)",
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Not doing \\(unredacted: operation): an object has no stored row\", category: .message)",
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Not doing \\(unredacted: operation): the view context could not be saved first\", category: .message)",
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Not queuing \\(unredacted: actionType.rawValue): local save failed\", category: .message)",
