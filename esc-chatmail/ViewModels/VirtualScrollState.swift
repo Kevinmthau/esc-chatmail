@@ -102,8 +102,9 @@ struct VirtualScrollInsertedMessageRefresh: Equatable {
 ///   observation and inserted/refreshed/deleted message classification.
 /// - `VirtualScrollState+RowCache.swift` — row-model cache, absolute-index
 ///   resolution, and the static page loaders.
-/// - `VirtualScrollState+TailAppend.swift` — the in-place append of the
-///   user's own just-sent rows, published in the optimistic save's turn.
+/// - `VirtualScrollState+TailAppend.swift` — the in-place append of rows
+///   that sort after a latest-following window (the user's own just-sent rows
+///   and sync arrivals), published in the turn of the change that inserted them.
 /// Members shared across facets are internal (Swift `private` is
 /// file-scoped); `private` marks state used only in this file.
 @MainActor
@@ -266,10 +267,11 @@ final class VirtualScrollState: ObservableObject {
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []
-    /// Rows the latest local-send tail append published
-    /// (`publishLocalSendTailAppend`): the only rows the transcript gives an
+    /// The user's own optimistic rows the latest tail append published
+    /// (`publishTailAppend`): the only rows the transcript gives an
     /// entrance animation (`ChatRowEntranceEffect`), so initial loads,
-    /// pagination, and sync inserts appear without one. Read when a row's view
+    /// pagination, and sync inserts (appended in place or reloaded) appear
+    /// without one. Read when a row's view
     /// is first created; `setMessageWindow` clears it on the next window
     /// publication, so a row the lazy stack re-creates after scrolling away
     /// and back does not animate in again.
@@ -342,6 +344,7 @@ final class VirtualScrollState: ObservableObject {
     let datasetReconcileTaskKey = "reconcileWindowAfterDatasetMutation"
     let postSyncValidationTaskKey = "validateWindowAfterSync"
     let unclassifiedRefreshCountTaskKey = "reconcileUnclassifiedRefreshCount"
+    let appendedArrivalCountCheckTaskKey = "checkCountAfterAppendedArrival"
     let maximumAutomaticInitialLoadRetryCount = 1
     let maximumAutomaticPostSyncValidationRetryCount = 1
     let maximumExplicitMessageVisibilityRetryCount = 1

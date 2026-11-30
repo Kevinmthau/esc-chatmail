@@ -561,7 +561,7 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         StubURLProtocol.script = [.status(401), .data(200, Self.sendBody)]
         let client = makeClient(tokenManager: tokenManager)
 
-        let send = Task { try await client.sendMessage(mimeData: Data("raw".utf8)) }
+        let send = Task { try await client.sendMessage(mimeData: Data("raw".utf8), beforeTransmission: {}) }
         await Self.waitUntil { refresher.forcedCallCount >= 1 }
         send.cancel()
         let result = await send.result
@@ -593,7 +593,7 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         StubURLProtocol.script = [.status(401), .data(200, Self.sendBody)]
         let client = makeClient(tokenManager: tokenManager)
 
-        let response = try await client.sendMessage(mimeData: Data("raw".utf8))
+        let response = try await client.sendMessage(mimeData: Data("raw".utf8), beforeTransmission: {})
 
         XCTAssertEqual(response.id, "sent-1")
         XCTAssertEqual(
@@ -611,7 +611,7 @@ final class GmailAPIClientForcedTokenRefreshTests: XCTestCase {
         let client = makeClient(tokenManager: tokenManager)
 
         do {
-            _ = try await client.sendMessage(mimeData: Data("raw".utf8))
+            _ = try await client.sendMessage(mimeData: Data("raw".utf8), beforeTransmission: {})
             XCTFail("Expected authenticationError")
         } catch GmailMessageSendError.ambiguousDelivery(let underlying) {
             XCTFail("A 401 proves Gmail refused the send; it must not be ambiguous: \(underlying)")

@@ -363,7 +363,9 @@ final class SendAsReplyFromTests: XCTestCase {
             subject: "Re: Original",
             threadId: "thread-123",
             inReplyTo: "<original@example.com>",
-            references: ["<older@example.com>", "<original@example.com>"]
+            references: ["<older@example.com>", "<original@example.com>"],
+            messageId: MimeBuilder.messageId(forOptimisticMessageID: "send-as-reply-from"),
+            beforeTransmission: {}
         )
 
         let call = try XCTUnwrap(apiClient.sendMessageCalls.first)
