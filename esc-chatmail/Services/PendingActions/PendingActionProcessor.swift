@@ -247,7 +247,7 @@ extension PendingActionsManager {
             return .continueRun
 
         } catch {
-            Log.error("Failed to process action: \(error)", category: .sync)
+            Log.error("Failed to process action: \(error: error)", category: .sync)
 
             if error is CancellationError || Task.isCancelled {
                 // Account teardown cancels the registered processing task.
@@ -325,14 +325,9 @@ extension PendingActionsManager {
         }
     }
 
-    /// Parses a JSON payload string into a dictionary.
-    func parsePayload(_ payloadString: String?) -> [String: Any]? {
-        guard let payloadString = payloadString,
-              let data = payloadString.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return parsed
+    /// The action's stored JSON payload, typed (`PendingActionPayload`); nil where it has none.
+    func parsePayload(_ payloadString: String?) -> PendingActionPayload? {
+        PendingActionPayload(json: payloadString)
     }
 
     /// Updates the status of a pending action.
@@ -340,7 +335,7 @@ extension PendingActionsManager {
         await context.perform {
             do {
                 guard let action = try context.existingObject(with: objectID) as? PendingAction else {
-                    Log.warning("PendingAction not found for status update to '\(status)'", category: .sync)
+                    Log.warning("PendingAction not found for status update to '\(unredacted: status)'", category: .sync)
                     return
                 }
                 action.setValue(status, forKey: "status")
@@ -349,7 +344,7 @@ extension PendingActionsManager {
                 }
                 try context.save()
             } catch {
-                Log.error("Failed to update action status to '\(status)'", category: .sync, error: error)
+                Log.error("Failed to update action status to '\(unredacted: status)'", category: .sync, error: error)
                 // Status update failure is non-critical; action will be retried on next cycle
             }
         }
@@ -427,7 +422,7 @@ extension PendingActionsManager {
     func clearLocalModifications(
         actionType: PendingAction.ActionType,
         messageId: String?,
-        payload: [String: Any]?,
+        payload: PendingActionPayload?,
         completedActionCreatedAt: Date
     ) async {
         let completedTargetIDs = PendingActionTargets.messageIDs(

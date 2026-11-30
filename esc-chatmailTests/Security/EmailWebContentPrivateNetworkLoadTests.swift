@@ -411,10 +411,15 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
         XCTAssertEqual(recorder.connectionCount, 0)
     }
 
-    /// A render asked for while the list compiles waits for it, then renders with it.
+    /// A render asked for while the list compiles waits for it, then renders with it. The render
+    /// is made again after a failure of WebKit's own processes, which a loaded CI runner causes
+    /// (`PreviewSnapshotRenderRetry`, first seen here on main's run for #574), but never after
+    /// `networkRulesPending`.
     ///
     /// Revert-check: removing the renderer's `waitUntilLoadingPermitted` makes the session refuse
-    /// with `networkRulesPending` at once and fails this.
+    /// with `networkRulesPending` at once and fails this. With `rendersAgainWhileTheListIsPending:
+    /// true` the same removal passes, the refused render being made again until the list is
+    /// ready, which is why it is false here.
     func testSnapshotRenderer_waitsForTheListToCompile() async throws {
         var heldCompletion: (@Sendable (WKContentRuleList?, Error?) -> Void)?
         let delayed = EmailWebContentNetworkRules(compile: { _, _, completion in
@@ -427,7 +432,11 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
         )
 
         let render = Task { @MainActor in
-            try await renderer.render(request: makeSnapshotRequest())
+            try await renderRetryingWebKitStartupTimeouts(
+                makeSnapshotRequest(),
+                with: renderer,
+                rendersAgainWhileTheListIsPending: false
+            )
         }
         try await Task.sleep(nanoseconds: 100_000_000)
         let compiled = try await compileProductionList()

@@ -782,7 +782,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         entry.didFinishInitialLoad = false
         let messageId = entry.key.messageId
         Log.warning(
-            "Pooled full-email WebContent process terminated messageId=\(Log.hashIdentifier(messageId)) checkedOut=\(entry.isCheckedOut)",
+            "Pooled full-email WebContent process terminated messageId=\(hashed: messageId) checkedOut=\(entry.isCheckedOut)",
             category: .ui
         )
         guard entries[messageId] === entry, !entry.isCheckedOut else {

@@ -84,12 +84,12 @@ struct LaunchPassRowQuarantine: @unchecked Sendable {
                     quarantined = Array(quarantined.suffix(maximumRememberedRows))
                     store.setString(encodeList(quarantined), forKey: quarantineKey)
                     Log.warning(
-                        "Launch pass quarantined row \(Log.hashIdentifier(row)) after \(deaths) deaths with it in flight",
+                        "Launch pass quarantined row \(hashed: row) after \(deaths) deaths with it in flight",
                         category: .conversation
                     )
                 } else {
                     Log.warning(
-                        "Launch pass row \(Log.hashIdentifier(row)) was in flight when an earlier launch ended (\(deaths) of \(deathsBeforeQuarantine))",
+                        "Launch pass row \(hashed: row) was in flight when an earlier launch ended (\(deaths) of \(deathsBeforeQuarantine))",
                         category: .conversation
                     )
                 }

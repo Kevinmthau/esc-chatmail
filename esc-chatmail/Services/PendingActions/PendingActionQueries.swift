@@ -103,10 +103,7 @@ extension PendingActionsManager {
                     if action.messageIdValue == messageId {
                         return true
                     }
-                    guard let payload = action.payloadValue,
-                          let data = payload.data(using: .utf8),
-                          let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let messageIds = decoded["messageIds"] as? [String] else {
+                    guard let messageIds = PendingActionPayload(json: action.payloadValue)?.messageIds else {
                         return false
                     }
                     return messageIds.contains(messageId)

@@ -1350,7 +1350,6 @@ final class MessageActionsTests: XCTestCase {
 
         let conversationObjectID = conversation.objectID
         let messageObjectID = message.objectID
-        let conversationKey = conversationObjectID.uriRepresentation().absoluteString
         let syncContext = coreDataStack.newBackgroundContext()
         await syncContext.perform {
             let staleConversation = try? syncContext.existingObject(
@@ -1364,7 +1363,7 @@ final class MessageActionsTests: XCTestCase {
         let syncStarted = RollupTestGate()
         let syncCanSave = RollupTestGate()
         let syncTask = Task {
-            await rollupMutationSerializer.perform(conversationKeys: [conversationKey]) {
+            await rollupMutationSerializer.performConversationMutation(conversationIDs: [conversationObjectID]) {
                 await syncContext.perform {
                     syncContext.refreshAllObjects()
                     _ = (try? syncContext.existingObject(with: messageObjectID) as? Message)?.isUnread
