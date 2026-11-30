@@ -7,6 +7,9 @@ import Foundation
 /// invalidation that lands between the read and the cache write). Built like
 /// `EntityFetchFailingContext`; later fetches of the entity pass once released.
 ///
+/// `gatesAfterReading`: the gated fetch reads the store first and waits with its answer,
+/// so a change the test makes at the gate is one the answer does not hold.
+///
 /// `@unchecked Sendable`: like `EntityFetchFailingContext`, the mutable state
 /// (`fetchReached`, `isReleased`, `reachedWaiters`) is guarded by `lock`, the release
 /// gate is a semaphore, and Core Data's own state stays on the context's private queue.
@@ -17,9 +20,11 @@ final class FetchGatingContext: NSManagedObjectContext, @unchecked Sendable {
     private var isReleased = false
     private var reachedWaiters: [CheckedContinuation<Void, Never>] = []
     private let releaseGate = DispatchSemaphore(value: 0)
+    private let gatesAfterReading: Bool
 
-    init(gatedEntityName: String, coordinator: NSPersistentStoreCoordinator) {
+    init(gatedEntityName: String, coordinator: NSPersistentStoreCoordinator, gatesAfterReading: Bool = false) {
         self.gatedEntityName = gatedEntityName
+        self.gatesAfterReading = gatesAfterReading
         super.init(concurrencyType: .privateQueueConcurrencyType)
         persistentStoreCoordinator = coordinator
         mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
@@ -58,6 +63,17 @@ final class FetchGatingContext: NSManagedObjectContext, @unchecked Sendable {
         guard request.entityName == gatedEntityName else {
             return try super.__execute(request)
         }
+        guard gatesAfterReading else {
+            waitAtTheGate()
+            return try super.__execute(request)
+        }
+        let answer = try super.__execute(request)
+        waitAtTheGate()
+        return answer
+    }
+
+    /// Reports the gate reached and, until the gate is released, blocks there.
+    private func waitAtTheGate() {
         lock.lock()
         let waiters = reachedWaiters
         reachedWaiters.removeAll()
@@ -71,6 +87,5 @@ final class FetchGatingContext: NSManagedObjectContext, @unchecked Sendable {
             releaseGate.wait()
             releaseGate.signal()
         }
-        return try super.__execute(request)
     }
 }

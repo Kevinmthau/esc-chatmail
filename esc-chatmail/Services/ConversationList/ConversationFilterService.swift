@@ -106,22 +106,18 @@ final class ConversationFilterService: ObservableObject {
     /// - Parameter searchCardAddresses: Under a search, the addresses of the Contacts
     ///   cards whose name contains the text: a conversation with one of them matches.
     func matches(_ conversation: Conversation, searchText: String, searchCardAddresses: Set<String> = []) -> Bool {
-        matchesSearch(conversation, searchText: searchText, searchCardAddresses: searchCardAddresses) &&
-        matchesCurrentFilter(conversation)
+        visibilityRule(searchText: searchText, searchCardAddresses: searchCardAddresses).matches(conversation)
     }
 
-    /// Checks if a conversation includes a participant from the user's contacts
-    private func isConversationWithContact(_ conversation: Conversation) -> Bool {
-        guard let participants = conversation.participants else { return false }
-
-        for participant in participants {
-            if let email = participant.person?.email {
-                if contactEmailsCache.contains(EmailNormalizer.normalize(email)) {
-                    return true
-                }
-            }
-        }
-        return false
+    /// The current filter state as values (`ConversationVisibilityRule`), which `matches`
+    /// applies and which the list's off-main scan carries to a private context.
+    func visibilityRule(searchText: String, searchCardAddresses: Set<String> = []) -> ConversationVisibilityRule {
+        ConversationVisibilityRule(
+            searchText: searchText,
+            searchCardAddresses: searchCardAddresses,
+            filter: currentFilter,
+            contactEmails: contactEmailsCache
+        )
     }
 
     // MARK: - Contact Cache Loading
@@ -151,48 +147,6 @@ final class ConversationFilterService: ObservableObject {
         contactsLoadTask = nil
         isLoadingContactsCache = false
         pendingContactsCacheInvalidation = false
-    }
-
-    private func matchesSearch(
-        _ conversation: Conversation,
-        searchText: String,
-        searchCardAddresses: Set<String>
-    ) -> Bool {
-        let trimmedSearchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedSearchText.isEmpty else { return true }
-
-        let comparisonOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        return conversation.displayName?.range(
-            of: trimmedSearchText,
-            options: comparisonOptions
-        ) != nil || conversation.snippet?.range(
-            of: trimmedSearchText,
-            options: comparisonOptions
-        ) != nil || hasParticipant(of: conversation, in: searchCardAddresses)
-    }
-
-    /// Whether a participant's address is one of `addresses` (normalized, as
-    /// `Person.email` is stored): the in-memory mirror of the window predicate's
-    /// `ANY participants.person.email IN` term.
-    private func hasParticipant(of conversation: Conversation, in addresses: Set<String>) -> Bool {
-        guard !addresses.isEmpty else { return false }
-        return (conversation.participants ?? []).contains { participant in
-            guard let email = participant.person?.email else { return false }
-            return addresses.contains(EmailNormalizer.normalize(email))
-        }
-    }
-
-    private func matchesCurrentFilter(_ conversation: Conversation) -> Bool {
-        switch currentFilter {
-        case .all:
-            return true
-        case .unread:
-            return conversation.inboxUnreadCount > 0
-        case .contacts:
-            return isConversationWithContact(conversation)
-        case .other:
-            return !isConversationWithContact(conversation)
-        }
     }
 
     /// Marks the set stale and reads it again only for a filter that reads it

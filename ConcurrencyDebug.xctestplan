@@ -61,6 +61,7 @@
         "ConversationListStoreTests",
         "ConversationListViewModelBackgroundSaveTests",
         "ConversationListViewModelRowActionTests",
+        "ConversationListViewModelScanTests",
         "ConversationListViewModelTests",
         "ConversationMergerTests",
         "ConversationNameRefreshMigrationTests",

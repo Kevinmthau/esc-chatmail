@@ -238,14 +238,14 @@ final class ConversationListViewModelTests: XCTestCase {
     }
 
     /// A page under a search fails. The page is the search's in-memory scan begun after the
-    /// edge (conversation-list-ui#2), and its failure is the page's, outside a query change.
-    /// The search's rows stay on screen, the limit is put back, and the next sync's end owes
-    /// and makes the reload with paging open (architecture review 2026-11,
-    /// conversation-list-ui#6; PR 545's review).
-    // Revert-check: `windowReloadOwed = true` in `fillWindowFromStore`'s failure branch (the
-    // failed page owes no reload, which the assertion after it reads, and the sync's end
-    // reads nothing). The last assertion alone would not catch it: a failed page never closes
-    // the edge, so paging is open again either way (this change's review).
+    /// edge, off the main thread on the list's scan context (conversation-list-ui#2), and its
+    /// failure is the page's, outside a query change. The search's rows stay on screen, the
+    /// limit is put back, and the next sync's end owes and makes the reload with paging open
+    /// (architecture review 2026-11, conversation-list-ui#6; PR 545's review).
+    // Revert-check: `windowReloadOwed = true` in `finishScan`'s failure branch (the failed
+    // page owes no reload, which the assertion after it reads, and the sync's end reads
+    // nothing). The last assertion alone would not catch it: a failed page never closes the
+    // edge, so paging is open again either way (the keyset pages' review).
     // HONEST SCOPE: a scripted fetch error, not real SQLite I/O.
     func testFailedPagingFetchUnderASearch_keepsTheSearchsRows_andPagesAgainAfterTheNextSync() async throws {
         let first = makeConversation(name: "Alice", snippet: "project one", date: 400)
@@ -253,12 +253,11 @@ final class ConversationListViewModelTests: XCTestCase {
         let second = makeConversation(name: "Carol", snippet: "project two", date: 200)
         let third = makeConversation(name: "Dave", snippet: "project three", date: 100)
         try viewContext.save()
-        let failing = EntityFetchFailingContext(
+        let failingScan = EntityFetchFailingContext(
             failingEntityName: "Conversation",
-            coordinator: stack.persistentContainer.persistentStoreCoordinator,
-            concurrencyType: .mainQueueConcurrencyType
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
         )
-        failing.failsFetches = false
+        failingScan.failsFetches = false
         let notificationCenter = NotificationCenter()
         let viewModel = ConversationListViewModel(
             dependencies: .forTesting(
@@ -274,17 +273,19 @@ final class ConversationListViewModelTests: XCTestCase {
                     preloadThreshold: 1,
                     contactFilterCandidateMultiplier: 5
                 )
-            )
+            ),
+            makeScanContext: { failingScan }
         )
-        viewModel.onAppear(in: failing)
+        viewModel.onAppear(in: viewContext)
         viewModel.searchText = "project"
         await waitForFilteredConversationIDs([first.objectID, second.objectID], in: viewModel)
 
-        failing.failsFetches = true
-        let failuresBeforeThePage = failing.failedFetches
+        failingScan.failsFetches = true
+        let failuresBeforeThePage = failingScan.failedFetches
         viewModel.loadMoreIfNeeded(currentItem: viewModel.filteredConversationItems[1])
+        await viewModel.latestScanTask?.value
 
-        XCTAssertEqual(failing.failedFetches, failuresBeforeThePage + 1, "Precondition: the page's fetch failed")
+        XCTAssertEqual(failingScan.failedFetches, failuresBeforeThePage + 1, "Precondition: the page's scan failed")
         XCTAssertEqual(
             filteredConversationIDs(in: viewModel),
             [first.objectID, second.objectID],
@@ -292,20 +293,17 @@ final class ConversationListViewModelTests: XCTestCase {
         )
         XCTAssertTrue(viewModel.windowReloadOwed, "The failed page owes a reload")
 
-        failing.failsFetches = false
-        let fetchesBeforeTheRetry = failing.succeededFetches
+        failingScan.failsFetches = false
+        let fetchesBeforeTheRetry = failingScan.succeededFetches
         notificationCenter.post(name: .syncCompleted, object: nil)
-        await waitUntil { failing.succeededFetches > fetchesBeforeTheRetry }
+        await waitUntil { failingScan.succeededFetches > fetchesBeforeTheRetry }
+        await viewModel.latestScanTask?.value
 
         XCTAssertFalse(viewModel.windowReloadOwed, "The sync's end made the owed reload")
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [first.objectID, second.objectID])
         let last = try XCTUnwrap(viewModel.filteredConversationItems.last, "The search's rows are gone")
         viewModel.loadMoreIfNeeded(currentItem: last)
-        XCTAssertEqual(
-            filteredConversationIDs(in: viewModel),
-            [first.objectID, second.objectID, third.objectID],
-            "Paging under the search is open again after the owed reload"
-        )
+        await waitForFilteredConversationIDs([first.objectID, second.objectID, third.objectID], in: viewModel)
     }
 
     /// A sibling save moves a row from outside the window to the top, and the list's read
@@ -687,7 +685,7 @@ final class ConversationListViewModelTests: XCTestCase {
     /// text and matches their conversations too.
     // Revert-check: the `ANY participants.person.email IN %@` term in
     // `ConversationWindowProvider`'s search predicate (the row never reaches the
-    // candidates), the `hasParticipant(of:in:)` term in `ConversationFilterService.matchesSearch`
+    // candidates), the `hasParticipant(of:in:)` term in `ConversationVisibilityRule.matchesSearch`
     // (the candidate is refused in memory), and `onCardAddressesChange` in `bindFiltering`
     // (the list is not read again once the card lookup answers).
     func testSearch_findsARowByItsContactCardName() async throws {
@@ -714,8 +712,8 @@ final class ConversationListViewModelTests: XCTestCase {
     /// window: the page under the search must ask for the card's conversations too, as the
     /// window does, or paging never reaches it (this change's review: dropping the card
     /// addresses from the page left every test passing).
-    // Revert-check: `searchCardAddresses: searchService.cardAddresses` in
-    // `fillWindowFromStore`'s page call (the pages end after the title matches).
+    // Revert-check: `searchCardAddresses: cardAddresses` in `startScan`'s call of the scan
+    // (the pages end after the title matches).
     func testSearchPages_reachACardsConversationPastTheFirstWindow() async throws {
         let bob = PersonBuilder().withEmail("bob@x.example").build(in: viewContext)
         let titleMatches = (0..<3).map { index in
@@ -745,10 +743,13 @@ final class ConversationListViewModelTests: XCTestCase {
         await waitForFilteredConversationIDs([titleMatches[0].objectID, titleMatches[1].objectID], in: viewModel)
         // The card lookup answers after the first reload; its second reload is the same window.
         await waitUntil { viewModel.searchService.cardAddresses == ["bob@x.example"] }
+        await viewModel.latestScanTask?.value
 
+        // Each page is scanned off the main thread, and lands before the next is asked for.
         for _ in 0..<3 {
             let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
             viewModel.loadMoreIfNeeded(currentItem: last)
+            await viewModel.latestScanTask?.value
         }
 
         XCTAssertEqual(
@@ -782,11 +783,14 @@ final class ConversationListViewModelTests: XCTestCase {
         await waitForFilteredConversationIDs([carol.objectID], in: viewModel)
     }
 
-    // Revert-check: ConversationFilter.needsInMemoryCandidateScan(hasSearchText:)
-    // returning true under search — with a plain fetchLimit the bounded window
-    // would fill with the SQL-only fullwidth candidates (CONTAINS[cd] matches
-    // them; the in-memory match rejects them) and the José variants would
-    // never be reached.
+    // Revert-check: the `matches(conversation)` check in `scanStoredRows`' candidate loop —
+    // without it the scan's limit fills with the SQL-only fullwidth candidates (CONTAINS[cd]
+    // matches them; the in-memory match rejects them), the composition's second check drops
+    // them, and the José variants are never reached (run 2026-11-29). The routing that sends
+    // a search to the scan (`ConversationFilter.needsInMemoryCandidateScan(hasSearchText:)`
+    // returning true under search) is no longer this test's revert: since the off-main scan,
+    // a search sent to the synchronous fetch is refused there (`requireExactQuery`, an
+    // assertion that traps a Debug test host; not run).
     func testSearchVariantsSurviveBoundedCandidatePagingReappearanceAndExpansion() async throws {
         stack = TestCoreDataStack(storeKind: .sqlite)
         viewContext = stack.makeMainQueueViewContext()
@@ -849,41 +853,42 @@ final class ConversationListViewModelTests: XCTestCase {
             filteredConversationIDs(in: viewModel),
             [newestVariant.objectID, olderVariant.objectID]
         )
-        let freshRead = try ConversationWindowProvider(
+        let rule = viewModel.filterService.visibilityRule(searchText: "Jose")
+        let freshRead = try await ConversationWindowProvider(
             configuration: ConversationListWindowConfiguration(
                 initialLimit: 2,
                 pageSize: 1,
                 preloadThreshold: 1,
                 contactFilterCandidateMultiplier: 5
             )
-        ).fetchWindow(
+        ).scannedWindow(
             in: viewContext,
             limit: 2,
             searchText: "Jose",
             filter: .all,
-            matchesVisibility: { viewModel.filterService.matches($0, searchText: "Jose") }
-        )
+            scanMatches: { rule.matches($0) }
+        ).rows
         XCTAssertEqual(freshRead.map(\.objectID), [newestVariant.objectID, olderVariant.objectID])
 
+        // A search's page is scanned off the main thread, and lands later.
         let lastVisibleItem = try XCTUnwrap(viewModel.filteredConversationItems.last)
         viewModel.loadMoreIfNeeded(currentItem: lastVisibleItem)
-
-        XCTAssertEqual(
-            filteredConversationIDs(in: viewModel),
-            [newestVariant.objectID, olderVariant.objectID, exactMatch.objectID]
+        await waitForFilteredConversationIDs(
+            [newestVariant.objectID, olderVariant.objectID, exactMatch.objectID],
+            in: viewModel
         )
 
         viewModel.currentFilter = .unread
-        XCTAssertEqual(
-            filteredConversationIDs(in: viewModel),
-            [newestVariant.objectID, olderVariant.objectID]
+        await waitForFilteredConversationIDs(
+            [newestVariant.objectID, olderVariant.objectID],
+            in: viewModel
         )
 
         let lastUnreadItem = try XCTUnwrap(viewModel.filteredConversationItems.last)
         viewModel.loadMoreIfNeeded(currentItem: lastUnreadItem)
-        XCTAssertEqual(
-            filteredConversationIDs(in: viewModel),
-            [newestVariant.objectID, olderVariant.objectID, exactMatch.objectID]
+        await waitForFilteredConversationIDs(
+            [newestVariant.objectID, olderVariant.objectID, exactMatch.objectID],
+            in: viewModel
         )
     }
 
@@ -913,10 +918,9 @@ final class ConversationListViewModelTests: XCTestCase {
         XCTAssertEqual(reads.count, 0)
     }
 
-    // Revert-check: ConversationWindowProvider.fetchFilteredWindow's
-    // offset-paging continuation (the fetchOffset advance while a batch comes
-    // back full) — the contact match sits in the second candidate batch, so
-    // stopping after the first batch leaves it unfound.
+    // Revert-check: ConversationWindowProvider.scanStoredRows' reading past its first chunk
+    // (returning after the first chunk in place of reading the next) — the contact match
+    // sits in the second chunk of candidates, so stopping after the first leaves it unfound.
     func testContactFilterFetchesPastFirstCandidateBatch() async throws {
         let contactEmail = "contact@example.com"
 
@@ -966,7 +970,8 @@ final class ConversationListViewModelTests: XCTestCase {
         viewModel.onAppear(in: viewContext)
         viewModel.currentFilter = .contacts
 
-        XCTAssertEqual(filteredConversationIDs(in: viewModel), [contactConversation.objectID])
+        // The contact filter's window is scanned off the main thread, and lands later.
+        await waitForFilteredConversationIDs([contactConversation.objectID], in: viewModel)
     }
 
     func testUnreadFilterFetchesMatchingConversationOutsideInitialWindow() throws {
