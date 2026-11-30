@@ -313,17 +313,32 @@ final class BackgroundSyncManager {
         }
     }
 
-    /// Records whether an app refresh's slice overran (`AppRefreshSlicePolicy`), timed on
-    /// `now`, the wall clock, from the slice's start: a refresh blocked, signed out or
-    /// cancelled before its slice records nothing, and its readiness wait is not counted.
-    /// Not written once the session the slice ran in has lost the mailbox: a sign-out
-    /// meanwhile removed the key with that account's sync defaults, and the verdict was
-    /// that account's. HONEST SCOPE: a sign-out and a sign-in to another account inside
-    /// one refresh would still hand the verdict on, which shortens one refresh.
-    private func recordAppRefreshSliceEnd(startedAt: Date, expired: Bool) async {
+    /// Records how an app refresh ended (`AppRefreshSlicePolicy`). A slice's verdict is
+    /// timed on `now`, the wall clock, from the slice's start, so the readiness wait is not
+    /// counted; an answer the executor gave with no slice (`ranASlice`) puts back the
+    /// verdict the start replaced, so a refresh blocked, offline, out of disk or waiting out
+    /// a rate limit decides nothing, as one signed out or cancelled first never wrote. Not
+    /// written once the session the refresh ran in has lost the mailbox: a sign-out
+    /// meanwhile removed the key with that account's sync defaults, and the verdict was that
+    /// account's. HONEST SCOPE: a sign-out and a sign-in to another account inside one
+    /// refresh would still hand the verdict on, which shortens one refresh.
+    private func recordAppRefreshEnd(
+        ranASlice: Bool,
+        verdictBefore: Bool?,
+        startedAt: Date,
+        expired: Bool
+    ) async {
         let duration = now().timeIntervalSince(startedAt)
         let sessionStillHasTheMailbox = await MainActor.run { authoritativeSyncIsAuthenticated() }
         guard sessionStillHasTheMailbox else { return }
+        guard ranASlice else {
+            if let verdictBefore {
+                defaults.set(verdictBefore, forKey: SyncConfig.lastAppRefreshOverranKey)
+            } else {
+                defaults.removeObject(forKey: SyncConfig.lastAppRefreshOverranKey)
+            }
+            return
+        }
         defaults.set(
             AppRefreshSlicePolicy.overran(expired: expired, duration: duration),
             forKey: SyncConfig.lastAppRefreshOverranKey
@@ -402,7 +417,10 @@ final class BackgroundSyncManager {
             await cancelPendingRequestsIfDurablySignedOut()
             return .cancelled
         }
-        let (canAccessMailbox, wasDurablySignedOut) = await MainActor.run { () -> (Bool, Bool) in
+        // `UserDefaults` is thread-safe but not `Sendable`; the session check below writes
+        // one key with it.
+        nonisolated(unsafe) let defaults = self.defaults
+        let (canAccessMailbox, wasDurablySignedOut, verdictBefore) = await MainActor.run { () -> (Bool, Bool, Bool?) in
             let isDurablySignedOut = authoritativeSyncIsDurablySignedOut()
             guard authoritativeSyncIsAuthenticated(), !isDurablySignedOut else {
                 // A stale request delivered after logout is a successful no-op.
@@ -413,9 +431,18 @@ final class BackgroundSyncManager {
                 if isDurablySignedOut {
                     taskScheduler.cancelPendingTaskRequests()
                 }
-                return (false, isDurablySignedOut)
+                return (false, isDurablySignedOut, nil)
             }
-            return (true, false)
+            // An app refresh is an overrun until its slice's end says otherwise: one killed
+            // after its expiry, or by the watchdog, reaches no line below and must still
+            // shorten the next. Written here, in the turn that found the session, so a
+            // sign-out cannot clear the key between the check and the write.
+            var verdictBefore: Bool?
+            if budget.isAppRefresh {
+                verdictBefore = defaults.object(forKey: SyncConfig.lastAppRefreshOverranKey) as? Bool
+                defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
+            }
+            return (true, false, verdictBefore)
         }
         guard !Task.isCancelled else { return .cancelled }
         guard canAccessMailbox else {
@@ -428,16 +455,17 @@ final class BackgroundSyncManager {
         let executor = await MainActor.run { authoritativeSyncExecutorProvider() }
         guard !Task.isCancelled else { return .cancelled }
         let sliceStartedAt = now()
-        if budget.isAppRefresh {
-            // Overran until its end says otherwise: a refresh killed after its expiry,
-            // or by the watchdog, reaches no line below and must still shorten the
-            // next one.
-            defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
-        }
         let result = await executor.performIncrementalSyncForBackground(budget: budget)
         if budget.isAppRefresh {
-            // Only an expiration cancels the worker.
-            await recordAppRefreshSliceEnd(startedAt: sliceStartedAt, expired: Task.isCancelled)
+            // Only an expiration cancels the worker. An answer given with no slice (blocked by
+            // another run, no network, a full disk, the rate-limit wait) puts back the
+            // verdict the start replaced.
+            await recordAppRefreshEnd(
+                ranASlice: result.ranASlice,
+                verdictBefore: verdictBefore,
+                startedAt: sliceStartedAt,
+                expired: Task.isCancelled
+            )
         }
         // The system asked an expired task to stop: the handlers already queued
         // the next ordinary cycle before this run started, so schedule nothing.
@@ -469,14 +497,14 @@ final class BackgroundSyncManager {
             }
             await scheduleCatchUpRetryIfRunnable(schedulingGate: schedulingGate)
             return .blockedRetrying
-        case .failed:
+        case .failed, .skippedNoNetwork:
             // Without this the run reported failure and scheduled nothing, so a
             // transient failure waited out the ordinary 15-minute refresh cadence
             // instead of the bounded exponential backoff every other failure
             // path uses.
             await scheduleFailureBackoffRetryIfRunnable(schedulingGate: schedulingGate)
             return .failed
-        case .deferredForInsufficientStorage:
+        case .deferredForInsufficientStorage, .skippedInsufficientStorage:
             // The handlers already queued the next ordinary cycle (15 minutes for refresh, an
             // hour for processing), which is the right pace for a disk the user has to clear.
             // Neither retries early nor spends the shared failure backoff.

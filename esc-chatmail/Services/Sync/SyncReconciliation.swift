@@ -256,12 +256,14 @@ final class SyncReconciliation: Sendable {
     }
 
     /// The newest page alone, in one list call. Where it has a next page, the
-    /// update keeps the stored cursors and adds one at that page, unless a
-    /// stored cursor already continues this query (the resuming check's rule
-    /// for its overflow cursor). The refresh records the sync, so the next
-    /// check lists only from then on, and without the cursor nothing would
-    /// list the window's older pages again. No stored cursor is resumed: that
-    /// is the larger sync's.
+    /// update keeps the stored cursors and adds one at that page. The refresh
+    /// records the sync, so the next check lists only from then on, and
+    /// without the cursor nothing would list the window's older pages again.
+    /// It is added even beside a stored cursor of the same query: that one
+    /// continues an earlier listing of the same window, whose pages, while no
+    /// sync was recorded, can stop short of this page's next (compaction drops
+    /// an exact duplicate). No stored cursor is resumed: that is the larger
+    /// sync's.
     private func fetchNewestPageOnly(query: String, maxCount: Int) async throws -> RecentMessageIDFetchResult {
         guard maxCount > 0 else {
             return RecentMessageIDFetchResult(ids: [], wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
@@ -276,16 +278,13 @@ final class SyncReconciliation: Sendable {
         guard let nextPageToken, !nextPageToken.isEmpty else {
             return RecentMessageIDFetchResult(ids: ids, wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
         }
-        let storedCursors = loadMissedMessageReconciliationCursors()
-        let cursors = storedCursors.contains(where: { $0.query == query })
-            ? storedCursors
-            : storedCursors + [
-                MissedMessageReconciliationCursor(
-                    query: query,
-                    pageToken: nextPageToken,
-                    startedAt: Date().timeIntervalSince1970
-                )
-            ]
+        let cursors = loadMissedMessageReconciliationCursors() + [
+            MissedMessageReconciliationCursor(
+                query: query,
+                pageToken: nextPageToken,
+                startedAt: Date().timeIntervalSince1970
+            )
+        ]
         log.warning(
             "Reconciliation capped at \(ids.count) recent messages in an app refresh; a later sync lists the remaining pages"
         )

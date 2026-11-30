@@ -513,6 +513,43 @@ final class SyncReconciliationTests: XCTestCase {
         XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["old-page-2", "current-page-2"])
     }
 
+    /// The refresh's next page is kept even beside a stored cursor of the same query: that
+    /// one continues an earlier listing of the same window, which, while no sync recorded
+    /// a new time, can stop short of this page's next, and the refresh records the sync.
+    ///
+    /// Revert-check: add the cursor in `fetchNewestPageOnly` only where no stored cursor has
+    /// the query (as before the second review): "current-page-2" is not kept.
+    func testCheckForMissedMessages_newestPageOnly_keepsItsNextPageBesideASameQueryCursor() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "current-\($0)", threadId: "current-thread-\($0)") },
+                nextPageToken: "current-page-2",
+                resultSizeEstimate: 300
+            )
+        ]
+        UserDefaults.standard.set(Date().addingTimeInterval(-3600).timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+        // The first check names the window's query; a stored cursor then continues it.
+        _ = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+        let query = try XCTUnwrap(mockAPI.listMessagesQueries.first ?? nil)
+        try setPersistedMissedMessageCursors([persistedCursor(query: query, pageToken: "earlier-listing-page-4")])
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+
+        XCTAssertEqual(mockAPI.listMessagesQueries.last ?? nil, query, "Positive control: the same window's query")
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
+        XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["earlier-listing-page-4", "current-page-2"])
+    }
+
     /// The newest page alone is one list call whatever it holds: a page of 50 IDs with a
     /// next one does not list again to fill the budget.
     ///

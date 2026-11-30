@@ -450,13 +450,14 @@ final class BackgroundSyncManagerTests: XCTestCase {
 
     // A full disk is not a retryable failure: the 60s/120s failure backoff would only start
     // another run against the same disk. The ordinary cadence the handlers queued is the retry,
-    // and the shared failure backoff stays unspent for the next real failure.
-    // Revert-check: fails if `.deferredForInsufficientStorage` routes through
-    // `scheduleFailureBackoffRetryIfRunnable` like `.failed`.
+    // and the shared failure backoff stays unspent for the next real failure. So for a run the
+    // full disk refused before its slice.
+    // Revert-check: fails if `.deferredForInsufficientStorage` or `.skippedInsufficientStorage`
+    // routes through `scheduleFailureBackoffRetryIfRunnable` like `.failed`.
     func testModelV3Executor_insufficientStorageSchedulesNoEarlyRetryAndSpendsNoBackoff() async {
         let executor = await MainActor.run {
             SequencedBackgroundMailboxSyncExecutorSpy(
-                results: [.deferredForInsufficientStorage, .deferredForInsufficientStorage, .failed]
+                results: [.deferredForInsufficientStorage, .skippedInsufficientStorage, .failed]
             )
         }
         let manager = makeManager(
@@ -830,7 +831,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
     /// architecture review 2026-11, background-energy#1). A processing task changes
     /// neither.
     ///
-    /// Revert-check: the `recordAppRefreshSliceEnd` call in
+    /// Revert-check: the `recordAppRefreshEnd` call in
     /// `BackgroundSyncManager.performAuthoritativeSyncOutcome` dropped, with the true written
     /// before the slice: the in-time refresh leaves the next one shortened.
     func testAppRefreshWhoseSliceExpired_shortensTheNextSlice_andOneInTimeRestoresIt() async {
@@ -890,7 +891,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
     /// slice's start, and a shorter one is not.
     ///
     /// Revert-check: the duration passed to `AppRefreshSlicePolicy.overran` in
-    /// `BackgroundSyncManager.recordAppRefreshSliceEnd` made 0 (the long slice reads as in
+    /// `BackgroundSyncManager.recordAppRefreshEnd` made 0 (the long slice reads as in
     /// time).
     func testAppRefreshWhoseSliceRanLong_shortensTheNext_andAShortOneDoesNot() async {
         let clock = LockedClock(start: Date(timeIntervalSince1970: 1_800_000_000))
@@ -927,8 +928,9 @@ final class BackgroundSyncManagerTests: XCTestCase {
     /// expiration, or by the watchdog, which reaches no completion, still shortens the
     /// next one.
     ///
-    /// Revert-check: the `defaults.set(true, …)` before the slice in
-    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome` (the flag reads in time).
+    /// Revert-check: the `defaults.set(true, …)` in
+    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome`'s session check (the flag
+    /// reads in time).
     func testAppRefresh_readsAsOverrunWhileItsSliceRuns() async {
         let suite = defaultsSuiteName!
         let observed = await MainActor.run { ObservedFlag() }
@@ -994,11 +996,50 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertEqual(calls, 0, "Positive control: neither ran a slice")
     }
 
+    /// An answer the executor gave without a slice (another run held the boundary, no
+    /// network, a full disk, the rate-limit wait) leaves the last verdict as it was, an
+    /// overrun or not, and a refresh refused for no network still takes the failure backoff.
+    ///
+    /// Revert-check: the `guard ranASlice` in `BackgroundSyncManager.recordAppRefreshEnd`
+    /// (each refusal writes an in-time verdict over the overrun).
+    func testAppRefreshTheExecutorAnsweredWithoutASlice_leavesTheLastVerdict() async {
+        let refusals: [BackgroundMailboxSyncExecutionResult] = [
+            .blocked(by: .foregroundIncremental),
+            .skippedNoNetwork,
+            .skippedInsufficientStorage,
+            .deferredForRateLimit
+        ]
+        for refusal in refusals {
+            for verdictBefore in [true, false] {
+                defaults.set(verdictBefore, forKey: SyncConfig.lastAppRefreshOverranKey)
+                let executor = await MainActor.run { BackgroundMailboxSyncExecutorSpy(result: refusal) }
+                let manager = makeManager(authoritativeSyncExecutor: executor)
+
+                let probe = BackgroundTaskCompletionProbe()
+                manager.runBackgroundTaskOperation(
+                    budget: .appRefresh,
+                    journalName: "appRefresh",
+                    installExpirationHandler: { _ in },
+                    onComplete: { probe.record($0) }
+                )
+                await waitUntil { probe.outcomes.count == 1 }
+
+                let calls = await MainActor.run { executor.callCount }
+                XCTAssertEqual(calls, 1, "Positive control: the executor answered \(refusal)")
+                XCTAssertEqual(
+                    defaults.bool(forKey: SyncConfig.lastAppRefreshOverranKey), verdictBefore,
+                    "\(refusal) after \(verdictBefore)"
+                )
+            }
+        }
+        XCTAssertFalse(taskScheduler.retryBackoffs.isEmpty, "Positive control: no network took the failure backoff")
+    }
+
     /// A sign-out during the slice removed the flag with the account's sync defaults, and
     /// the slice's end writes nothing back for an account that is gone.
     ///
     /// Revert-check: the `sessionStillHasTheMailbox` guard in
-    /// `BackgroundSyncManager.recordAppRefreshSliceEnd` (the flag is written again).
+    /// `BackgroundSyncManager.recordAppRefreshEnd` (the flag is written again).
     func testAppRefreshWhoseSessionEndedDuringTheSlice_writesNoVerdict() async {
         let suite = defaultsSuiteName!
         let session = await MainActor.run { ObservedFlag(value: true) }
@@ -1217,6 +1258,8 @@ final class BackgroundSyncManagerTests: XCTestCase {
             (.needsFollowUp, .needsFollowUp),
             (.failed, .failed),
             (.deferredForInsufficientStorage, .deferredForInsufficientStorage),
+            (.skippedNoNetwork, .failed),
+            (.skippedInsufficientStorage, .deferredForInsufficientStorage),
             (.deferredForRateLimit, .deferredForRateLimit),
             (.blocked(by: nil), .blockedRetrying),
             (.blocked(by: .foregroundIncremental), .blockedRetrying),

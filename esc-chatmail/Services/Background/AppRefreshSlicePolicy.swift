@@ -13,10 +13,13 @@ import Foundation
 /// time takes the full slice again.
 ///
 /// The verdict is written by `BackgroundSyncManager` around the slice alone:
-/// `true` as the slice starts, so a refresh killed after its expiry still
-/// counts, then the verdict as it ends, timed on the wall clock from the
-/// slice's start. A refresh that ran no slice (blocked, signed out, cancelled
-/// first) writes nothing.
+/// `true` as the refresh finds its session, so a refresh killed after its
+/// expiry still counts, then the verdict as it ends, timed on the wall clock
+/// from the slice's start. A refresh that ran no slice leaves the last verdict
+/// as it was: one signed out or cancelled first never writes, and one the
+/// executor answered without a slice (blocked, offline, out of disk, waiting
+/// out a rate limit; `BackgroundMailboxSyncExecutionResult.ranASlice`) puts
+/// it back.
 ///
 /// The shortening is the slice's page limit alone. Never a deadline inside a
 /// phase, and never an early save: either would advance the checkpoint over a
