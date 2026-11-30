@@ -213,7 +213,8 @@ struct ConversationWindowProvider {
     ///
     /// The candidates are listed in bounded segments, in the window's order, as IDs with the
     /// sort values the store holds (`storedCandidates`, at most the segment's size a
-    /// statement), each segment the rows after the last candidate the one before listed, at
+    /// statement: the first a few pages' worth, each later one twice the one before), each
+    /// segment the rows after the last candidate the one before listed, at
     /// the place the store gave it, and their rows read a segment at a time as the check
     /// reaches them. A save that lands while the check runs shifts no row it has not reached:
     /// batches by OFFSET passed over an unchanged row whenever a save moved one they had read
@@ -252,7 +253,12 @@ struct ConversationWindowProvider {
                 conversationsOfCards: try conversationIDs(withParticipantAddresses: searchCardAddresses, in: context),
                 filter: filter
             )
-            let segmentSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
+            // The first segment is what a dense query needs; each one after a full segment
+            // lists twice as many, as the keyset pages' third review measured: a segment's
+            // statement reads every row past its cursor to keep its top, so segments of one
+            // size made a sparse scan's cost the square of the rows it passed (5.6 s for a
+            // page of Contacts at 1 in 500 among 50,000 conversations, 0.42 s doubled).
+            var segmentSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
             var found: [NSManagedObjectID] = []
             var lastReadKey = edge
 
@@ -293,6 +299,7 @@ struct ConversationWindowProvider {
                 guard !segment.isEmpty else {
                     return StoredScan(objectIDs: found, reachedEnd: false, lastReadKey: lastReadKey)
                 }
+                segmentSize *= 2
             }
         }
     }

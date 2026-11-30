@@ -574,11 +574,13 @@ final class ConversationWindowProviderTests: XCTestCase {
     /// A scan lists its candidates in bounded segments (conversation-list-ui#2), as IDs with
     /// the sort values the store holds, each segment after the last candidate the one before
     /// listed, at its stored place and never by an offset, and reads each segment's rows by
-    /// key: 10, 10 and 5 here at limit 2. One statement listing every candidate past the edge
-    /// listed the whole of a dense set at every keystroke and page (the keyset pages' second
-    /// review). On a SQLite store, with the requests recorded on the scan's own private
-    /// context.
-    // Revert-check: `request.fetchLimit = limit` in `storedCandidates` (one listing of all 25).
+    /// key: 10 here at limit 2, then twice that for the 15 left. One statement listing every
+    /// candidate past the edge listed the whole of a dense set at every keystroke and page (the
+    /// keyset pages' second review), and segments of one size made a sparse scan's cost the
+    /// square of the rows it passed (their third). On a SQLite store, with the requests
+    /// recorded on the scan's own private context.
+    // Revert-check (one at a time): `request.fetchLimit = limit` in `storedCandidates` (one
+    // listing of all 25); and `segmentSize *= 2` in `scanStoredRows` (three listings of 10).
     func testScan_listsItsCandidatesInBoundedSegments_andReadsTheirRowsByKey() async throws {
         let sqliteStack = TestCoreDataStack(storeKind: .sqlite)
         let context = sqliteStack.makeMainQueueViewContext()
@@ -615,11 +617,11 @@ final class ConversationWindowProviderTests: XCTestCase {
             $0.resultType != .dictionaryResultType && ($0.predicate?.predicateFormat.hasPrefix("SELF IN ") ?? false)
         }
         let formats = listings.map { $0.predicate?.predicateFormat ?? "" }
-        XCTAssertEqual(listings.count, 3, "Segments of 10, 10 and 5: \(formats)")
-        XCTAssertTrue(listings.allSatisfy { $0.fetchLimit == 10 && $0.fetchOffset == 0 })
+        XCTAssertEqual(listings.map(\.fetchLimit), [10, 20], "\(formats)")
+        XCTAssertTrue(listings.allSatisfy { $0.fetchOffset == 0 })
         XCTAssertFalse(formats.first?.contains("id > ") ?? true, "The window's first segment starts at the first row")
         XCTAssertTrue(formats.dropFirst().allSatisfy { $0.contains("id > ") }, "\(formats)")
-        XCTAssertEqual(readsByKey.count, 3, "A read by key for each segment")
+        XCTAssertEqual(readsByKey.count, 2, "A read by key for each segment")
         XCTAssertEqual(listings.count + readsByKey.count, requests.count, "Nothing else is read")
     }
 
