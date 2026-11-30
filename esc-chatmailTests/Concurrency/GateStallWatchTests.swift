@@ -1,4 +1,5 @@
 import XCTest
+import CoreData
 @testable import esc_chatmail
 
 /// The log-only watches on the app's hand-rolled gates (architecture review 2026-11,
@@ -81,15 +82,19 @@ final class GateStallWatchTests: XCTestCase {
         let holderStarted = TestGate()
         let waiterRan = TestFlag()
 
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+        let conversationKey = conversationID.uriRepresentation().absoluteString
+
         let holder = Task {
-            try await serializer.performThrowing(conversationKeys: ["key-7f3a"]) {
+            try await serializer.performThrowingAnchoredSendMutation(conversationIDs: [conversationID]) {
                 await holderStarted.open()
                 await holderCanFinish.wait()
             }
         }
         await holderStarted.wait()
         let waiter = Task {
-            try await serializer.performThrowing(conversationKeys: ["key-7f3a"]) {
+            try await serializer.performThrowingAnchoredSendMutation(conversationIDs: [conversationID]) {
                 await waiterRan.set()
                 return 42
             }
@@ -103,7 +108,8 @@ final class GateStallWatchTests: XCTestCase {
         let report = try XCTUnwrap(recorder.reports.first)
         XCTAssertTrue(report.hasPrefix("Conversation mutation at esc_chatmailTests/GateStallWatchTests.swift:"), report)
         XCTAssertTrue(report.contains("behind esc_chatmailTests/GateStallWatchTests.swift:"), report)
-        XCTAssertFalse(report.contains("key-7f3a"), "A report names no key")
+        XCTAssertFalse(report.contains(conversationKey), "A report names no key")
+        XCTAssertFalse(report.contains("x-coredata"), "A report names no key")
 
         await holderCanFinish.open()
         try await holder.value
@@ -119,22 +125,25 @@ final class GateStallWatchTests: XCTestCase {
     /// Revert-check: the `enqueue(…)` watch in `ConversationRollupMutationSerializer.perform`
     /// (nothing is reported); and the previous-task loop removed from its task (the waiter runs
     /// ahead of the holder, which the bounded `waiterRan` check sees).
-    func testSerializer_nonThrowingWaiter_isReportedAndStillWaits() async {
+    func testSerializer_nonThrowingWaiter_isReportedAndStillWaits() async throws {
         let recorder = GateStallReportRecorder()
         let serializer = ConversationRollupMutationSerializer(stallWatch: recorder.immediateWatch)
         let holderCanFinish = TestGate()
         let holderStarted = TestGate()
         let waiterRan = TestFlag()
 
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+
         let holder = Task {
-            await serializer.perform(conversationKeys: ["chat"]) {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
                 await holderStarted.open()
                 await holderCanFinish.wait()
             }
         }
         await holderStarted.wait()
         let waiter = Task {
-            await serializer.perform(conversationKeys: ["chat"]) { () -> Int in
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) { () -> Int in
                 await waiterRan.set()
                 return 7
             }
@@ -187,13 +196,14 @@ final class GateStallWatchTests: XCTestCase {
     }
 
     /// Every wrapper hands its caller's site on, so a report names the caller and not the
-    /// serializer's own line. Pinned from source for all five, beside the cleanup-sensitive
+    /// serializer's own line. Pinned from source for all six, beside the cleanup-sensitive
     /// gate's behavior test above: the sync wrappers need a context and conversation IDs.
     ///
     /// Revert-check: drop `fileID: fileID, line: line` from any one wrapper's call.
     func testSerializerWrappers_forwardTheCallersSite() throws {
         let source = try repositorySource("esc-chatmail/Services/Conversation/ConversationRollupMutationSerializer.swift")
         let wrappers = [
+            "performConversationMutation",
             "performCleanupSensitiveMutation",
             "performThrowingCleanupSensitiveMutation",
             "performThrowingAnchoredSendMutation",
@@ -268,7 +278,126 @@ final class GateStallWatchTests: XCTestCase {
         await coordinator.endQuiescence()
     }
 
+    // MARK: - Waits for the run boundary
+
+    /// A run parked behind another for the exclusive run boundary reports both kinds, and
+    /// still waits: it is granted only once the run ahead has ended.
+    ///
+    /// Revert-check: the `watchParkedWait` in `SyncRunCoordinator.acquireRun` (nothing is
+    /// reported); a watch that ended the wait would fail the `granted` assertion.
+    func testAcquireRun_parkedBehindARun_isReportedAndStillWaits() async throws {
+        let recorder = GateStallReportRecorder()
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let begunRun = await coordinator.beginRun(kind: .maintenance)
+        let runAhead = try XCTUnwrap(begunRun)
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+        let granted = TestFlag()
+
+        let waiter = Task { () -> SyncRun? in
+            let run = await coordinator.acquireRun(kind: .pendingActions, for: request)
+            await granted.set()
+            return run
+        }
+
+        let reported = await waitUntil { !recorder.reports.isEmpty }
+        XCTAssertTrue(reported)
+        let isGranted = await granted.value
+        XCTAssertFalse(isGranted, "The report leaves the wait as it was")
+        let report = recorder.reports.first ?? ""
+        XCTAssertTrue(report.hasPrefix("A pendingActions run has waited"), report)
+        XCTAssertTrue(report.contains("held by the maintenance run"), report)
+
+        await coordinator.endRun(runAhead)
+        let run = await waiter.value
+        let grantedRun = try XCTUnwrap(run)
+        await coordinator.endRun(grantedRun)
+        XCTAssertEqual(recorder.reports.count, 1)
+    }
+
+    /// The cancellable form reports the same way.
+    ///
+    /// Revert-check: the `watchParkedWait` in `SyncRunCoordinator.acquireRunWithTask`.
+    func testAcquireRunWithTask_parkedBehindARun_isReportedAndStillWaits() async throws {
+        let recorder = GateStallReportRecorder()
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let begunRun = await coordinator.beginRun(kind: .foregroundIncremental)
+        let runAhead = try XCTUnwrap(begunRun)
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+
+        let waiter = Task { () -> SyncRunTask? in
+            await coordinator.acquireRunWithTask(kind: .maintenance, for: request) { _ in
+                Task<Void, Error> { }
+            }
+        }
+
+        let reported = await waitUntil { !recorder.reports.isEmpty }
+        XCTAssertTrue(reported)
+        let report = recorder.reports.first ?? ""
+        XCTAssertTrue(report.hasPrefix("A maintenance run with a task has waited"), report)
+        XCTAssertTrue(report.contains("held by the foregroundIncremental run"), report)
+
+        await coordinator.endRun(runAhead)
+        let runTask = await waiter.value
+        let granted = try XCTUnwrap(runTask)
+        await coordinator.endRun(granted.run)
+    }
+
+    /// An idle wait names an account transition where one holds the boundary.
+    ///
+    /// Revert-check: the `watchParkedWait` in `SyncRunCoordinator.waitUntilIdle`; the
+    /// `isQuiescing` arm of `SyncRunCoordinator.parkedWaitStallReport` (nothing is reported).
+    func testWaitUntilIdle_duringAnAccountTransition_namesIt() async throws {
+        let recorder = GateStallReportRecorder()
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        await coordinator.beginQuiescence()
+        let waiter = Task { await coordinator.waitUntilIdle() }
+
+        let reported = await waitUntil { !recorder.reports.isEmpty }
+        XCTAssertTrue(reported)
+        let report = recorder.reports.first ?? ""
+        XCTAssertTrue(report.hasPrefix("An idle wait has waited"), report)
+        XCTAssertTrue(report.contains("held by an account transition"), report)
+
+        await coordinator.endQuiescence()
+        await waiter.value
+    }
+
+    /// A run granted at once reports nothing.
+    ///
+    /// HONEST SCOPE: it passes with the watch started before the `activeRun == nil` check in
+    /// `SyncRunCoordinator.acquireRun` too, because the call's `defer` cancels the watch as the
+    /// grant returns, before even the test's immediate watch reports; it pins the outcome, not
+    /// where the watch starts.
+    func testAcquireRun_grantedAtOnce_reportsNothing() async throws {
+        let recorder = GateStallReportRecorder()
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+
+        let acquired = await coordinator.acquireRun(kind: .pendingActions, for: request)
+        let run = try XCTUnwrap(acquired)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(recorder.reports, [])
+        await coordinator.endRun(run)
+    }
+
     // MARK: - Helpers
+
+    /// A conversation's permanent objectID, the key its turn is asked for by, with the stack
+    /// that issued it, which the caller keeps alive while it uses the ID.
+    private func makeConversationObjectID() throws -> (TestCoreDataStack, NSManagedObjectID) {
+        let stack = TestCoreDataStack()
+        let context = stack.newBackgroundContext()
+        let objectID = try context.performAndWait {
+            let conversation = ConversationBuilder().visible().build(in: context)
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        return (stack, objectID)
+    }
 
     private func waitUntil(
         timeout: TimeInterval = 2,

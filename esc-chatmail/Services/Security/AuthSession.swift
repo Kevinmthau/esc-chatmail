@@ -378,6 +378,11 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     private var authenticationTransitionWaiters: [AuthenticationTransitionWaiter] = []
     /// Which entry path holds the auth-transition gate, and since when, for the stall report.
     private var authenticationTransitionOwner: (path: AuthenticationTransitionPath, since: ContinuousClock.Instant)?
+#if DEBUG
+    /// The task that owns the auth-transition gate (`GateHoldRecord.currentTaskKey`), for the
+    /// report of a transition started inside one.
+    private var authenticationTransitionOwnerTaskKey: Int?
+#endif
     /// Reports a transition that has waited for the gate longer than its threshold
     /// (architecture review 2026-11, concurrency-model#2, step 3). It only logs: the gate's
     /// waits stay uncancellable, and no deadline lets one go ahead.
@@ -2524,9 +2529,24 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// A wait that outlasts the stall watch's threshold logs the waiting path and the owning
     /// one, and nothing more: the wait goes on until the owner hands the gate over.
     private func beginAuthenticationTransition(_ path: AuthenticationTransitionPath) async {
+#if DEBUG
+        let taskKey = GateHoldRecord.currentTaskKey()
+        if isAuthenticationTransitionActive,
+           let report = Self.nestedTransitionReport(
+               path: path,
+               ownerPath: authenticationTransitionOwner?.path,
+               ownerTaskKey: authenticationTransitionOwnerTaskKey,
+               currentTaskKey: taskKey
+           ) {
+            GateHoldRecord.report(report)
+        }
+#endif
         guard isAuthenticationTransitionActive else {
             isAuthenticationTransitionActive = true
             authenticationTransitionOwner = (path, authenticationTransitionStallWatch.now())
+#if DEBUG
+            authenticationTransitionOwnerTaskKey = taskKey
+#endif
             return
         }
 
@@ -2536,9 +2556,15 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             await self?.authenticationTransitionStallReport(waiterID: waiterID, path: path, queuedAt: queuedAt)
         }
         await withCheckedContinuation { continuation in
+#if DEBUG
+            authenticationTransitionWaiters.append(
+                AuthenticationTransitionWaiter(id: waiterID, path: path, continuation: continuation, taskKey: taskKey)
+            )
+#else
             authenticationTransitionWaiters.append(
                 AuthenticationTransitionWaiter(id: waiterID, path: path, continuation: continuation)
             )
+#endif
         }
         watch.cancel()
     }
@@ -2562,6 +2588,9 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         guard !authenticationTransitionWaiters.isEmpty else {
             isAuthenticationTransitionActive = false
             authenticationTransitionOwner = nil
+#if DEBUG
+            authenticationTransitionOwnerTaskKey = nil
+#endif
             // Background-task handlers re-arm before their worker can ask for
             // the durable verdict. While a transition owns this lease that
             // verdict deliberately fails safe, so a cancelled sign-in (or a
@@ -2575,8 +2604,27 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         let nextOwner = authenticationTransitionWaiters.removeFirst()
         authenticationTransitionOwner = (nextOwner.path, authenticationTransitionStallWatch.now())
+#if DEBUG
+        authenticationTransitionOwnerTaskKey = nextOwner.taskKey
+#endif
         nextOwner.continuation.resume()
     }
+
+#if DEBUG
+    /// The report of a transition started by the task that owns the gate: the gate has no
+    /// reentrancy and its wait cannot be cancelled, so the nested one waits for good, and its
+    /// owner with it (`GateHoldRecord`). Nil for any other task, which simply queues.
+    nonisolated static func nestedTransitionReport(
+        path: AuthenticationTransitionPath,
+        ownerPath: AuthenticationTransitionPath?,
+        ownerTaskKey: Int?,
+        currentTaskKey: Int?
+    ) -> String? {
+        guard let ownerTaskKey, let currentTaskKey, ownerTaskKey == currentTaskKey else { return nil }
+        let owner = ownerPath.map { "the \($0.rawValue) transition" } ?? "a transition"
+        return "Gate order: the \(path.rawValue) auth transition was started inside \(owner), by the task that owns the gate, and waits for it for good"
+    }
+#endif
 
 #if DEBUG
     /// Whether a transition is parked on the auth-transition gate.
@@ -2610,6 +2658,10 @@ private struct AuthenticationTransitionWaiter {
     let id: UUID
     let path: AuthenticationTransitionPath
     let continuation: CheckedContinuation<Void, Never>
+#if DEBUG
+    /// The waiting task (`GateHoldRecord.currentTaskKey`), the gate's owner once handed it.
+    let taskKey: Int?
+#endif
 }
 
 enum AuthError: LocalizedError {

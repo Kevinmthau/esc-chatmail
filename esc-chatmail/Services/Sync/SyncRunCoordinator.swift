@@ -50,6 +50,11 @@ actor SyncRunCoordinator {
     /// transition boundary: they are refused once teardown starts, and
     /// `beginQuiescence()` drains them before destructive cleanup runs.
     private var accountWorkLeases: [UUID: AccountWorkLease] = [:]
+#if DEBUG
+    /// The task that took each lease (`GateHoldRecord.currentTaskKey`), for the report of a
+    /// lease holder asking for the exclusive run boundary.
+    private var leaseHolderTaskKeys: [UUID: Int] = [:]
+#endif
 
     /// What a lease was granted for and when, which account teardown's stall report names.
     private struct AccountWorkLease {
@@ -131,6 +136,11 @@ actor SyncRunCoordinator {
     /// transition has started since `request` was created. This prevents work
     /// queued for the old account from resuming into a freshly reset store.
     func acquireRun(kind: SyncRunKind, for request: AccountWorkRequest) async -> SyncRun? {
+#if DEBUG
+        recordBoundaryAskedForByALeaseHolder("acquireRun")
+#endif
+        var parkedWaitWatch: Task<Void, Never>?
+        defer { parkedWaitWatch?.cancel() }
         while true {
             guard !Task.isCancelled,
                   !isQuiescing,
@@ -144,6 +154,9 @@ actor SyncRunCoordinator {
                 return run
             }
 
+            if parkedWaitWatch == nil {
+                parkedWaitWatch = watchParkedWait(waiter: "A \(kind.rawValue) run")
+            }
             await parkUntilIdle()
         }
     }
@@ -172,6 +185,11 @@ actor SyncRunCoordinator {
         for request: AccountWorkRequest,
         taskBuilder: (SyncRun) -> Task<Void, Error>
     ) async -> SyncRunTask? {
+#if DEBUG
+        recordBoundaryAskedForByALeaseHolder("acquireRunWithTask")
+#endif
+        var parkedWaitWatch: Task<Void, Never>?
+        defer { parkedWaitWatch?.cancel() }
         while true {
             guard !Task.isCancelled,
                   !isQuiescing,
@@ -186,6 +204,9 @@ actor SyncRunCoordinator {
                 return SyncRunTask(run: run, task: task)
             }
 
+            if parkedWaitWatch == nil {
+                parkedWaitWatch = watchParkedWait(waiter: "A \(kind.rawValue) run with a task")
+            }
             await parkUntilIdleOrCancelled()
         }
     }
@@ -215,10 +236,18 @@ actor SyncRunCoordinator {
 
         let run = SyncRun(id: UUID(), kind: kind)
         accountWorkLeases[run.id] = AccountWorkLease(kind: kind, grantedAt: stallWatch.now())
+#if DEBUG
+        if let taskKey = GateHoldRecord.currentTaskKey() {
+            leaseHolderTaskKeys[run.id] = taskKey
+        }
+#endif
         return run
     }
 
     func endRun(_ run: SyncRun) {
+#if DEBUG
+        leaseHolderTaskKeys[run.id] = nil
+#endif
         if accountWorkLeases.removeValue(forKey: run.id) != nil {
             // Releasing a lease does not open the single-flight boundary, so
             // idle waiters must stay parked behind `activeRun`/`isQuiescing`.
@@ -246,12 +275,57 @@ actor SyncRunCoordinator {
     }
 
     func waitUntilIdle() async {
+#if DEBUG
+        recordBoundaryAskedForByALeaseHolder("waitUntilIdle")
+#endif
         guard activeRun != nil || isQuiescing else {
             return
         }
 
+        let parkedWaitWatch = watchParkedWait(waiter: "An idle wait")
         await parkUntilIdle()
+        parkedWaitWatch.cancel()
     }
+
+    /// Watches a wait for the exclusive run boundary (`acquireRun`, `acquireRunWithTask`,
+    /// `waitUntilIdle`; architecture review 2026-11, invariant-enforcement#2): once it has lasted
+    /// the watch's threshold, one warning names the waiter and what holds the boundary, the
+    /// exclusive run's kind or an account transition. It only reports: the wait goes on until
+    /// the boundary opens. Started once a call has to park, and cancelled when the call returns.
+    private func watchParkedWait(waiter: String) -> Task<Void, Never> {
+        let parkedAt = stallWatch.now()
+        return stallWatch.watch { [weak self] in
+            await self?.parkedWaitStallReport(waiter: waiter, since: parkedAt)
+        }
+    }
+
+    /// Nil once the boundary has opened: the waiter is about to run.
+    private func parkedWaitStallReport(waiter: String, since parkedAt: ContinuousClock.Instant) -> String? {
+        let holder: String
+        if let activeRun {
+            holder = "the \(activeRun.run.kind.rawValue) run"
+        } else if isQuiescing {
+            holder = "an account transition"
+        } else {
+            return nil
+        }
+        return "\(waiter) has waited \(stallWatch.secondsSince(parkedAt)) s for the run boundary, held by \(holder)"
+    }
+
+#if DEBUG
+    /// Reports a holder of an account-work lease asking for the exclusive run boundary, which
+    /// an account transition's drain would wait on for good (`GateHoldRecord`).
+    private func recordBoundaryAskedForByALeaseHolder(_ entry: String) {
+        guard let taskKey = GateHoldRecord.currentTaskKey(),
+              let heldRunID = leaseHolderTaskKeys.first(where: { $0.value == taskKey })?.key,
+              let lease = accountWorkLeases[heldRunID] else {
+            return
+        }
+        GateHoldRecord.report(
+            "Gate order: \(entry) was asked for by the holder of a \(lease.kind.rawValue) lease, which an account transition's drain would wait on for good"
+        )
+    }
+#endif
 
     /// Observable synchronization point for callers/tests that must know work
     /// has actually parked behind the account boundary before transitioning it.
