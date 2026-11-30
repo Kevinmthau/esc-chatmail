@@ -23,7 +23,8 @@ import Foundation
 enum BackgroundStoreAdmission: Equatable, Sendable {
     /// Journaled with the run it ended (`BackgroundRunJournal.Entry.storeDeferralReason`).
     enum DeclineReason: String, Codable, Equatable, Sendable {
-        /// Opening the store would migrate it.
+        /// Opening the store would migrate it, or finish an update a kill interrupted
+        /// (`StoreMigrationPreflight.Verdict.unfinishedUpdate`).
         case needsMigration
         /// The store was written by a newer model.
         case newerStore
@@ -48,7 +49,7 @@ enum BackgroundStoreAdmission: Equatable, Sendable {
         case .compatible(let storeIdentifier):
             guard let failure = recordedFailure(storeIdentifier) else { return .admitted }
             return .declined(.earlierLoadFailure, storeOrdinal: failure.storeModelOrdinal)
-        case .needsMigration(let storeOrdinal, _):
+        case .needsMigration(let storeOrdinal, _), .unfinishedUpdate(let storeOrdinal, _):
             return .declined(.needsMigration, storeOrdinal: storeOrdinal)
         case .newer(let storeOrdinal, _):
             return .declined(.newerStore, storeOrdinal: storeOrdinal)
@@ -58,16 +59,19 @@ enum BackgroundStoreAdmission: Equatable, Sendable {
     }
 
     /// The app's store: its default URL (read without creating the container), this build's
-    /// model, and the shared failure record. The two parameters are for tests; the bootstrap
-    /// takes the defaults.
+    /// model, and the shared failure and update records. A store whose update started and was
+    /// not seen to finish (`StoreUpdateRecord`) is declined as one to migrate, though its header
+    /// already names this model. The parameters are for tests; the bootstrap takes the defaults.
     static func forProductionStore(
         storeURL: URL = CoreDataStack.defaultStoreURL,
-        failureRecord: StoreLoadFailureRecord = .shared
+        failureRecord: StoreLoadFailureRecord = .shared,
+        updateRecord: StoreUpdateRecord = .shared
     ) -> BackgroundStoreAdmission {
         let verdict = StoreMigrationPreflight.verdict(
             forStoreAt: storeURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+            unfinishedUpdate: { updateRecord.isUnfinished(storeIdentifier: $0) }
         )
         return decide(verdict: verdict) { storeIdentifier in
             failureRecord.matchingEntry(storeIdentifier: storeIdentifier)

@@ -18,7 +18,8 @@ extension GmailSendService {
         senderName: String? = nil,
         optimisticConversation: OptimisticConversationReference? = nil,
         replyMetadata: OutboundMessageRequest.ReplyMetadata? = nil,
-        forwardEnvelope: StoredForwardEnvelope? = nil
+        forwardEnvelope: StoredForwardEnvelope? = nil,
+        composeDraft: ComposeDraftHandOff? = nil
     ) async throws -> OptimisticSendHandle {
         try await createOptimisticMessage(
             to: recipients,
@@ -31,7 +32,8 @@ extension GmailSendService {
             senderName: senderName,
             optimisticConversation: optimisticConversation,
             replyMetadata: replyMetadata,
-            forwardEnvelope: forwardEnvelope
+            forwardEnvelope: forwardEnvelope,
+            composeDraft: composeDraft
         )
     }
 
@@ -49,7 +51,8 @@ extension GmailSendService {
         senderName: String? = nil,
         optimisticConversation: OptimisticConversationReference? = nil,
         replyMetadata: OutboundMessageRequest.ReplyMetadata? = nil,
-        forwardEnvelope: StoredForwardEnvelope? = nil
+        forwardEnvelope: StoredForwardEnvelope? = nil,
+        composeDraft: ComposeDraftHandOff? = nil
     ) async throws -> OptimisticSendHandle {
         try await conversationMutationSerializer.performThrowingCleanupSensitiveMutation { [self] in
             // The gate first, then the turns of the conversations this send
@@ -75,7 +78,8 @@ extension GmailSendService {
                     senderName: senderName,
                     anchor: anchor,
                     replyMetadata: replyMetadata,
-                    forwardEnvelope: forwardEnvelope
+                    forwardEnvelope: forwardEnvelope,
+                    composeDraft: composeDraft
                 )
             }
         }
@@ -83,7 +87,9 @@ extension GmailSendService {
 
     /// The route is decided here, inside the gate and the turns, from the objects themselves
     /// (`OptimisticSendWriteRoutePolicy`), in the main-actor turn that then starts the path it
-    /// chose. The view-context path is today's, unchanged.
+    /// chose. The view-context path is today's, unchanged. A compose send that hands its stored
+    /// draft over always takes it: only that path deletes the draft in the graph's save and
+    /// writes it back on a rollback to the composer.
     @MainActor
     private func createOptimisticMessageThroughItsWriteRoute(
         to recipients: [String],
@@ -96,9 +102,15 @@ extension GmailSendService {
         senderName: String?,
         anchor: OptimisticSendAnchor,
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
-        forwardEnvelope: StoredForwardEnvelope?
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
     ) async throws -> OptimisticSendHandle {
-        switch optimisticWriteRoute(optimisticSendWriteRouteInputs(anchor: anchor, attachments: attachments)) {
+        let inputs = optimisticSendWriteRouteInputs(
+            anchor: anchor,
+            attachments: attachments,
+            carriesComposeDraft: composeDraft != nil
+        )
+        switch optimisticWriteRoute(inputs) {
         case .viewContext:
             return try await createOptimisticMessageWithoutCleanupInterleaving(
                 to: recipients,
@@ -111,7 +123,8 @@ extension GmailSendService {
                 senderName: senderName,
                 anchor: anchor,
                 replyMetadata: replyMetadata,
-                forwardEnvelope: forwardEnvelope
+                forwardEnvelope: forwardEnvelope,
+                composeDraft: composeDraft
             )
         case .offMainWriter:
             return try await createOptimisticMessageOffMain(
@@ -136,7 +149,8 @@ extension GmailSendService {
     @MainActor
     private func optimisticSendWriteRouteInputs(
         anchor: OptimisticSendAnchor,
-        attachments: [OutboundMessageRequest.AttachmentContext]
+        attachments: [OutboundMessageRequest.AttachmentContext],
+        carriesComposeDraft: Bool
     ) -> OptimisticSendWriteRouteInputs {
         let anchorIsUnsaved: Bool
         switch anchor.target {
@@ -148,7 +162,8 @@ extension GmailSendService {
         return OptimisticSendWriteRouteInputs(
             viewContextHasChanges: viewContext.hasChanges,
             attachmentCount: attachments.count,
-            anchorIsUnsaved: anchorIsUnsaved
+            anchorIsUnsaved: anchorIsUnsaved,
+            carriesComposeDraft: carriesComposeDraft
         )
     }
 
@@ -328,7 +343,8 @@ extension GmailSendService {
         senderName: String?,
         anchor: OptimisticSendAnchor,
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
-        forwardEnvelope: StoredForwardEnvelope?
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
     ) async throws -> OptimisticSendHandle {
         // The graph's Person rows go through `PersonFactory`, whose cache lives in the view
         // context's userInfo and holds every Person it hands out strongly: kept, it pinned the
@@ -477,7 +493,10 @@ extension GmailSendService {
         )
         do {
             try persistOptimisticSendMutationAndGraph(
-                rollbackSnapshot, replyMetadata: replyMetadata, forwardEnvelope: forwardEnvelope
+                rollbackSnapshot,
+                replyMetadata: replyMetadata,
+                forwardEnvelope: forwardEnvelope,
+                composeDraft: composeDraft
             )
         } catch {
             Log.error("Failed to persist optimistic send state", category: .message, error: error)
@@ -535,6 +554,10 @@ extension GmailSendService {
         ) else {
             throw SendError.optimisticCreationFailed
         }
+        // Past the barrier nothing is rolled back to the composer: the draft stays gone. Only
+        // once the marker is written: a marker write that throws leaves the send before the
+        // barrier, whose rollback to the composer must still write the draft back.
+        composeDraftsAwaitingAdmission[optimisticMessageID] = nil
         refreshRemoteSendStateInViewContext(optimisticMessageID: optimisticMessageID)
     }
 
@@ -582,6 +605,7 @@ extension GmailSendService {
                 fallbackAttachments,
                 detachedFromMessageID: messageID
             )
+            restoreComposeDraft(forRolledBackMessageID: messageID, attachments: fallbackAttachments)
             saveOptimisticFailureCleanup()
             return .rolledBack
         }
@@ -625,11 +649,32 @@ extension GmailSendService {
                 return .retainedAsNotSent
             }
         }
+        restoreComposeDraft(
+            forRolledBackMessageID: messageID,
+            attachments: messageAttachments + fallbackAttachments
+        )
         viewContext.delete(message)
         finalizeOptimisticFailureCleanup(cleanup, restoreRollupFields: true)
         deleteOptimisticSendMutationRecord(messageID: messageID)
         saveOptimisticFailureCleanup()
         return .rolledBack
+    }
+
+    /// Writes back the compose draft the send's optimistic save deleted, into the rollback's
+    /// own save, with the attachments the rollback took back from the message: a crash leaves
+    /// the draft or the send, never neither (outbound-and-actions#5). The sheet still holds
+    /// the content and goes on saving it.
+    @MainActor
+    private func restoreComposeDraft(forRolledBackMessageID messageID: String, attachments: [Attachment]) {
+        guard let handOff = composeDraftsAwaitingAdmission.removeValue(forKey: messageID) else { return }
+        do {
+            try ComposeDraftStore(context: viewContext).insert(
+                handOff,
+                attachments: attachments.filter { $0.managedObjectContext != nil && !$0.isDeleted }
+            )
+        } catch {
+            Log.error("Failed to restore the compose draft of a rolled-back send", category: .message, error: error)
+        }
     }
 
     /// Retains the user-authored optimistic graph after Gmail has definitely
@@ -640,6 +685,8 @@ extension GmailSendService {
         byID messageID: String,
         fallbackAttachmentReferences: [LocalAttachmentReference]
     ) {
+        // Retained as Not sent, the message holds the content; Edit and resend is the way back.
+        composeDraftsAwaitingAdmission[messageID] = nil
         guard fetchMessageSync(byID: messageID) != nil else {
             restoreConversationStateForMissingOptimisticMessage(messageID: messageID)
             let fallbackAttachments = resolveAttachments(from: fallbackAttachmentReferences)
@@ -1609,8 +1656,14 @@ extension GmailSendService {
     private func persistOptimisticSendMutationAndGraph(
         _ snapshot: OptimisticSendMutationSnapshot,
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
-        forwardEnvelope: StoredForwardEnvelope?
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
     ) throws {
+        let composeDraftStore = ComposeDraftStore(context: viewContext)
+        let originalComposeDraft = try composeDraft.flatMap { try composeDraftStore.fetch(draftID: $0.draftID) }
+        let originalComposeDraftData = originalComposeDraft?.data
+        let originalComposeDraftForwardData = originalComposeDraft?.forwardData
+        let originalComposeDraftAttachments = originalComposeDraft?.attachments ?? []
         let draftStore = ChatReplyDraftStore(context: viewContext)
         let originalDraft: ChatReplyDraft?
         if replyMetadata != nil, let conversationID = snapshot.conversationID {
@@ -1625,6 +1678,12 @@ extension GmailSendService {
         ).first ?? OutboundSendMutationRecord(context: viewContext)
         snapshot.apply(to: record)
         do {
+            // A compose sheet's stored draft goes in this same save: a crash leaves the
+            // draft or the send, never both (outbound-and-actions#5). Removed, never at
+            // admission, and written back only by a rollback to the composer.
+            if let composeDraft {
+                try composeDraftStore.remove(draftID: composeDraft.draftID)
+            }
             if let forwardEnvelope {
                 record.replyEnvelopeData = try forwardEnvelope.encoded()
             } else if let replyMetadata {
@@ -1637,10 +1696,22 @@ extension GmailSendService {
             if viewContext.hasChanges {
                 try AppSignposts.measure("OptimisticSendGraphSave") { try viewContext.save() }
             }
+            if let composeDraft {
+                composeDraftsAwaitingAdmission[snapshot.optimisticMessageID] = composeDraft
+            }
         } catch {
             // The caller rolls back the new message, but a failed save leaves
             // the consumed draft pending deletion. Restore its ownership too,
             // so a later unrelated save cannot erase the user's durable draft.
+            if let originalComposeDraft, originalComposeDraft.isDeleted, let composeDraft {
+                let restored = UnsentComposeDraft(context: viewContext)
+                restored.id = composeDraft.draftID
+                restored.data = originalComposeDraftData
+                // A Forward's draft without it is not opened again (`ComposeDraftStore.loadNewest`).
+                restored.forwardData = originalComposeDraftForwardData
+                restored.updatedAt = Date()
+                restored.attachments = originalComposeDraftAttachments
+            }
             if let originalDraft, originalDraft.isDeleted {
                 let restoredDraft = ChatReplyDraft(context: viewContext)
                 restoredDraft.conversationId = originalDraft.conversationId

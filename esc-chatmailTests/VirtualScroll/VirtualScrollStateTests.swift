@@ -203,7 +203,7 @@ final class VirtualScrollStateTests: XCTestCase {
         _ = message("other-chat", date: 2, in: otherConversation)
         let tiedLater = message("tied-b", date: 3, in: conversation)
         let tiedEarlier = message("tied-a", date: 3, in: conversation)
-        message("spam", date: 4, in: conversation).labels = [spam]
+        message("spam", date: 4, in: conversation).addToLabels(spam)
         let last = message("z-last", date: 5, in: conversation)
         try context.save()
 
@@ -305,13 +305,13 @@ final class VirtualScrollStateTests: XCTestCase {
         }
         let saved = message("saved", date: 1, in: conversation)
         _ = message("other-chat-saved", date: 2, in: otherConversation)
-        message("saved-spam", date: 3, in: conversation).labels = [spam]
+        message("saved-spam", date: 3, in: conversation).addToLabels(spam)
         try context.save()
         XCTAssertFalse(conversation.objectID.isTemporaryID)
 
         let optimistic = message("optimistic-reply", date: 4, in: conversation)
         _ = message("other-chat-optimistic", date: 5, in: otherConversation)
-        message("unsaved-spam", date: 6, in: conversation).labels = [spam]
+        message("unsaved-spam", date: 6, in: conversation).addToLabels(spam)
         XCTAssertTrue(optimistic.objectID.isTemporaryID)
 
         // Once looking the conversation up, as a chat's first page does, and

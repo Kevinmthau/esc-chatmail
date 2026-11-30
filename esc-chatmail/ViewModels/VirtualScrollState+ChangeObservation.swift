@@ -353,22 +353,17 @@ extension VirtualScrollState {
                 changedKeys.contains("internalDate") {
                 return true
             }
-            if changedKeys.contains("labels") {
-                guard let previousLabels = changedValues["labels"] as? NSSet else {
-                    return true
+            // Drafts, Spam and Trash are flags (model 10, `SystemLabel`):
+            // a change of one is what moves a message in or out of the chat.
+            // Its value before this event is the event's own (`changedValues`),
+            // never `committedValues`, which a merged save has already
+            // replaced. A NULL flag is NO.
+            let excludedKeys = SystemLabel.chatExcluded.map(\.attributeName)
+            if excludedKeys.contains(where: changedKeys.contains) {
+                let wasVisible = !excludedKeys.contains { key in
+                    let previous = changedKeys.contains(key) ? changedValues[key] : message.value(forKey: key)
+                    return (previous as? Bool) == true
                 }
-
-                let excludedLabelIDs = Set(MessagePredicates.chatExcludedLabelIDs)
-                let previousLabelIDs = Set(previousLabels.compactMap {
-                    ($0 as? Label)?.id
-                })
-                guard previousLabelIDs.count == previousLabels.count else {
-                    return true
-                }
-
-                let wasVisible = previousLabelIDs.isDisjoint(
-                    with: excludedLabelIDs
-                )
                 if wasVisible != isVisibleInChat(message) {
                     return true
                 }
@@ -590,20 +585,17 @@ extension VirtualScrollState {
             .count
     }
 
+    /// The flags as last saved. Where the context holds no saved value of
+    /// them (an unsaved message, or a deleted one it never read), the message
+    /// is read as it is, as `labels` was before model 10. A NULL flag is NO
+    /// (`SystemLabel`): it is `NSNull` among the committed values.
     private func wasVisibleInChatBeforeDeletion(_ message: Message) -> Bool {
-        if let previousLabels = message.committedValues(
-            forKeys: ["labels"]
-        )["labels"] as? NSSet {
-            let excludedLabelIDs = Set(MessagePredicates.chatExcludedLabelIDs)
-            let previousLabelIDs = Set(previousLabels.compactMap {
-                ($0 as? Label)?.id
-            })
-            if previousLabelIDs.count == previousLabels.count {
-                return previousLabelIDs.isDisjoint(with: excludedLabelIDs)
-            }
+        let excludedKeys = SystemLabel.chatExcluded.map(\.attributeName)
+        let committed = message.committedValues(forKeys: excludedKeys)
+        guard excludedKeys.allSatisfy({ committed[$0] != nil }) else {
+            return isVisibleInChat(message)
         }
-
-        return isVisibleInChat(message)
+        return !excludedKeys.contains { (committed[$0] as? Bool) == true }
     }
 
     private func visibleInsertedMessageIDsForCurrentConversation(
@@ -687,10 +679,10 @@ extension VirtualScrollState {
         }
     }
 
+    /// `MessagePredicates.visibleInChat`'s exclusion, in memory: no Drafts,
+    /// Spam or Trash flag.
     func isVisibleInChat(_ message: Message) -> Bool {
-        let excludedLabelIDs = Set(MessagePredicates.chatExcludedLabelIDs)
-        let labelIDs = message.labels?.map(\.id) ?? []
-        return labelIDs.allSatisfy { !excludedLabelIDs.contains($0) }
+        !SystemLabel.chatExcluded.contains(where: message.hasSystemLabel)
     }
 
     func contextObjects(

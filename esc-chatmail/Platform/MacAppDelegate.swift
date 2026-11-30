@@ -38,6 +38,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let outboundTaskRegistry = OutboundTaskRegistry.shared
         let composerDirectory = ChatReplyComposerDirectory.shared
         composerDirectory.flushPresentedDraftsForTermination()
+        // The compose sheet's draft too, counted by the same tracker; and from here on its
+        // sheet's teardown is not a discard (`ComposeSheetDirectory`).
+        ComposeSheetDirectory.shared.flushForTermination()
         let draftWriteTracker = composerDirectory.draftWriteTracker
         let storeUpdates = StoreUpdateBackgroundTime.shared
         switch AppLifecyclePolicy.terminationDecision(

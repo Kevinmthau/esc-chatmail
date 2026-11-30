@@ -67,7 +67,7 @@ final class SyncConversationWalkTests: XCTestCase {
                     .withSnippet("Message \(id)")
                     .inConversation(conversation)
                     .build(in: context)
-                message.labels = [inbox]
+                message.addToLabels(inbox)
             }
             conversation.lastMessageDate = Self.date(ofMessageAt: Self.messageIDs.count - 1)
             conversation.latestInboxDate = conversation.lastMessageDate

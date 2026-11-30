@@ -1,5 +1,4 @@
 import CoreData
-import SQLite3
 import XCTest
 @testable import esc_chatmail
 
@@ -15,6 +14,13 @@ import XCTest
 /// message reads `lastViewedAt` nil, and every migrated attachment reads
 /// `originalEvicted` NO in the store itself, with every index model 9
 /// declares in place and none of model 8's lost.
+///
+/// The test migrates the v8 store to the current model, which is model 10
+/// now, by opening it with that model alone. Model 10's load also moves
+/// system labels onto flags (`SystemLabelFlagConversion`, which
+/// `SystemLabelFlagsV10MigrationTests` runs), so a store the app loads never
+/// keeps a system label joined; the store here carries two user labels,
+/// which both models join.
 ///
 /// `Label.messages` keeps its inverse, on purpose: Core Data stores a to-many
 /// relationship with no inverse as a one-to-many (the model compiler says so:
@@ -79,7 +85,7 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
         XCTAssertEqual(attribute.defaultValue as? Bool, false)
     }
 
-    func testV8SQLiteStore_lightweightMigratesToV9_keepsEveryParticipantsPersonAndEveryLabel() throws {
+    func testV8SQLiteStore_lightweightMigratesToTheCurrentModel_keepsEveryParticipantsPersonAndEveryLabel() throws {
         let currentModel = CoreDataStack.shared.persistentContainer.managedObjectModel
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("InverselessSelfEdgeV9Migration-\(UUID().uuidString)")
@@ -98,8 +104,8 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             try writeV8Store(in: container.viewContext)
             try removeStores(from: container)
         }
-        let v8Indexes = try indexNames(inStoreAt: storeURL)
-        let v8RootPages = try tableRootPages(inStoreAt: storeURL)
+        let v8Indexes = try StoreSchemaInspection.indexNames(inStoreAt: storeURL)
+        let v8RootPages = try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
 
         try autoreleasepool {
             let container = try open(model: currentModel, at: storeURL, migratesAutomatically: true)
@@ -108,7 +114,7 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             let messages = try context.fetch(NSFetchRequest<Message>(entityName: "Message"))
             XCTAssertEqual(Set(messages.map(\.id)), ["v8-first", "v8-second"])
             for message in messages {
-                XCTAssertEqual(Set((message.labels ?? []).map(\.id)), ["INBOX", "UNREAD"], message.id)
+                XCTAssertEqual(Set((message.labels ?? []).map(\.id)), ["Label_1", "Label_2"], message.id)
                 let participants = Set((message.participants ?? []).map { "\($0.kind):\($0.person?.email ?? "nil")" })
                 XCTAssertEqual(participants, ["from:alice@example.com", "to:me@example.com"], message.id)
             }
@@ -139,9 +145,9 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             let mine = NSFetchRequest<MessageParticipant>(entityName: "MessageParticipant")
             mine.predicate = NSPredicate(format: "person.email == %@", "me@example.com")
             XCTAssertEqual(try context.count(for: mine), 2)
-            let inbox = NSFetchRequest<Label>(entityName: "Label")
-            inbox.predicate = NSPredicate(format: "id == %@", "INBOX")
-            XCTAssertEqual(try XCTUnwrap(try context.fetch(inbox).first).messages?.count, 2)
+            let receipts = NSFetchRequest<Label>(entityName: "Label")
+            receipts.predicate = NSPredicate(format: "id == %@", "Label_1")
+            XCTAssertEqual(try XCTUnwrap(try context.fetch(receipts).first).messages?.count, 2)
 
             // Evaluated by SQLite, not in memory: a column added with no
             // default would hold NULL in the migrated row, which reads as
@@ -189,35 +195,19 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             try removeStores(from: container)
         }
 
-        // Never an equality of the two sets: an OS can add per-column indexes
-        // of its own beside a declared one, which a rebuilt table does not get
-        // back (iOS 26). What must hold is that every declared index survives
-        // and nothing but such a twin goes. Checked by changing the readings:
-        // a declared index removed from the migrated set fails both checks,
-        // iOS 26's three twins added to model 8's set pass, and an undeclared
-        // index added there fails the second. No line of the app reverts it:
-        // the mapping is Core Data's inferred one.
-        let v9Indexes = try indexNames(inStoreAt: storeURL)
-        let rebuilt = try tableRootPages(inStoreAt: storeURL)
-            .filter { table, rootPage in v8RootPages[table] != rootPage }
-            .keys.sorted()
-        let report = Self.indexChangeReport(before: v8Indexes, after: v9Indexes, rebuiltTables: rebuilt)
+        let v9Indexes = try StoreSchemaInspection.indexNames(inStoreAt: storeURL)
+        let rebuilt = StoreSchemaInspection.rebuiltTables(
+            before: v8RootPages,
+            after: try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
+        )
+        let report = StoreSchemaInspection.indexChangeReport(before: v8Indexes, after: v9Indexes, rebuiltTables: rebuilt)
         print("V9-MIGRATION \(report)")
-        let declared = Self.declaredIndexes(in: currentModel)
-        for (table, names) in declared {
-            XCTAssertTrue(
-                names.isSubset(of: v9Indexes[table, default: []]),
-                "\(table) lost a declared index: \(names.subtracting(v9Indexes[table, default: []]).sorted()). \(report)"
-            )
-        }
-        let twins = Self.perColumnTwins(of: currentModel)
-        for (table, names) in v8Indexes {
-            let dropped = names.subtracting(v9Indexes[table, default: []])
-            XCTAssertTrue(
-                dropped.isSubset(of: twins[table, default: []]),
-                "\(table) lost an index that is not an OS's per-column twin of a declared one: \(dropped.subtracting(twins[table, default: []]).sorted()). \(report)"
-            )
-        }
+        StoreSchemaInspection.assertMigrationKeptIndexes(
+            declaredBy: currentModel,
+            before: v8Indexes,
+            after: v9Indexes,
+            report: report
+        )
 
         let reopened = try open(model: currentModel, at: storeURL, migratesAutomatically: false)
         let viewed = NSFetchRequest<Message>(entityName: "Message")
@@ -228,8 +218,9 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
 
     // MARK: - Helpers
 
-    /// Two messages of one conversation, from Alice to the user, each labeled
-    /// INBOX and UNREAD: one Person and one Label on two messages each. Alice
+    /// Two messages of one conversation, from Alice to the user, each with the
+    /// user labels Label_1 and Label_2: one Person and one Label on two
+    /// messages each. Alice
     /// has a name and an avatar and is the conversation's participant, and the
     /// first message has a photo attached.
     private func writeV8Store(in context: NSManagedObjectContext) throws {
@@ -240,7 +231,7 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
         conversation.setValue(ConversationType.oneToOne.rawValue, forKey: "type")
 
         var labels: [NSManagedObject] = []
-        for id in ["INBOX", "UNREAD"] {
+        for id in ["Label_1", "Label_2"] {
             let label = NSEntityDescription.insertNewObject(forEntityName: "Label", into: context)
             label.setValue(id, forKey: "id")
             label.setValue(id, forKey: "name")
@@ -288,121 +279,6 @@ final class InverselessSelfEdgeV9MigrationTests: XCTestCase {
             }
         }
         try context.save()
-    }
-
-    /// The indexes `model` declares, as SQLite names them, by table: each
-    /// entity's fetch indexes (`Z_<Entity>_<index>`) and uniqueness constraints
-    /// (`Z_<Entity>_UNIQUE_<attributes>`). Relationship indexes
-    /// (`Z<ENTITY>_Z<RELATIONSHIP>_INDEX`) are Core Data's own; the test's
-    /// second check covers them, since a migration may drop nothing but a
-    /// per-column twin (`perColumnTwins`).
-    private static func declaredIndexes(in model: NSManagedObjectModel) -> [String: Set<String>] {
-        var declared: [String: Set<String>] = [:]
-        for entity in model.entities {
-            guard let name = entity.name else { continue }
-            let table = "Z" + name.uppercased()
-            for index in entity.indexes {
-                declared[table, default: []].insert("Z_\(name)_\(index.name)")
-            }
-            for constraint in entity.uniquenessConstraints {
-                let attributes = constraint.compactMap { $0 as? String }
-                guard !attributes.isEmpty else { continue }
-                declared[table, default: []].insert("Z_\(name)_UNIQUE_\(attributes.joined(separator: "_"))")
-            }
-        }
-        return declared
-    }
-
-    /// The name an OS gives a per-column index of its own beside a declared
-    /// single-column fetch index (`Z_Person_email` beside
-    /// `Z_Person_byEmailIndex`, seen on iOS 26): the only kind of index a
-    /// migration may drop, since the declared one serves the same lookups.
-    private static func perColumnTwins(of model: NSManagedObjectModel) -> [String: Set<String>] {
-        var twins: [String: Set<String>] = [:]
-        for entity in model.entities {
-            guard let name = entity.name else { continue }
-            for index in entity.indexes where index.elements.count == 1 {
-                guard let property = index.elements.first?.propertyName else { continue }
-                twins["Z" + name.uppercased(), default: []].insert("Z_\(name)_\(property)")
-            }
-        }
-        return twins
-    }
-
-    /// Which index names each table gained and lost, and which tables were
-    /// rebuilt, for the log and every failure message.
-    private static func indexChangeReport(
-        before: [String: Set<String>],
-        after: [String: Set<String>],
-        rebuiltTables: [String]
-    ) -> String {
-        var gained: [String] = []
-        var lost: [String] = []
-        for table in Set(before.keys).union(after.keys).sorted() {
-            gained += after[table, default: []].subtracting(before[table, default: []]).sorted()
-            lost += before[table, default: []].subtracting(after[table, default: []]).sorted()
-        }
-        return "rebuilt tables: \(rebuiltTables); indexes gained: \(gained); indexes lost: \(lost)"
-    }
-
-    /// Each table's root page, from `sqlite_master`: a table a migration copies
-    /// into a new one gets a new root page, and one it alters in place keeps its.
-    private func tableRootPages(inStoreAt storeURL: URL) throws -> [String: Int64] {
-        var handle: OpaquePointer?
-        let opened = sqlite3_open_v2(storeURL.path, &handle, SQLITE_OPEN_READONLY, nil)
-        defer { sqlite3_close(handle) }
-        guard opened == SQLITE_OK, let handle else {
-            throw SQLiteOpenFailure(code: opened)
-        }
-        var statement: OpaquePointer?
-        let prepared = sqlite3_prepare_v2(
-            handle,
-            "SELECT name, rootpage FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z%'",
-            -1,
-            &statement,
-            nil
-        )
-        defer { sqlite3_finalize(statement) }
-        XCTAssertEqual(prepared, SQLITE_OK, String(cString: sqlite3_errmsg(handle)))
-        var rootPages: [String: Int64] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let name = sqlite3_column_text(statement, 0) else { continue }
-            rootPages[String(cString: name)] = sqlite3_column_int64(statement, 1)
-        }
-        return rootPages
-    }
-
-    /// Every index SQLite holds in the store, by table, read from
-    /// `sqlite_master` with the store detached from any coordinator.
-    private func indexNames(inStoreAt storeURL: URL) throws -> [String: Set<String>] {
-        var handle: OpaquePointer?
-        let opened = sqlite3_open_v2(storeURL.path, &handle, SQLITE_OPEN_READONLY, nil)
-        defer { sqlite3_close(handle) }
-        guard opened == SQLITE_OK, let handle else {
-            throw SQLiteOpenFailure(code: opened)
-        }
-        var statement: OpaquePointer?
-        let prepared = sqlite3_prepare_v2(
-            handle,
-            "SELECT tbl_name, name FROM sqlite_master WHERE type = 'index'",
-            -1,
-            &statement,
-            nil
-        )
-        defer { sqlite3_finalize(statement) }
-        XCTAssertEqual(prepared, SQLITE_OK, String(cString: sqlite3_errmsg(handle)))
-        var indexes: [String: Set<String>] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let table = sqlite3_column_text(statement, 0), let name = sqlite3_column_text(statement, 1) else {
-                continue
-            }
-            indexes[String(cString: table), default: []].insert(String(cString: name))
-        }
-        return indexes
-    }
-
-    private struct SQLiteOpenFailure: Error {
-        let code: Int32
     }
 
     private func loadModel(named name: String) throws -> NSManagedObjectModel {

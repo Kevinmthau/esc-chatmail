@@ -176,7 +176,21 @@ extension Message {
     /// Its counterpart for attachments, for eviction too and not yet written,
     /// is `Attachment.originalEvicted`.
     @NSManaged public var lastViewedAt: Date?
+    /// Gmail's system labels the app reads, one flag each (model 10,
+    /// `SystemLabel`): read and write them through `hasSystemLabel(_:)` and
+    /// `setSystemLabel(_:present:)`. Optional with no default, and NULL is NO:
+    /// this scalar reads it as false, and a predicate for "not carrying it"
+    /// needs the `== nil` disjunct (`SystemLabel.predicate(present:)`).
+    @NSManaged public var hasInboxLabel: Bool
+    @NSManaged public var hasSentLabel: Bool
+    @NSManaged public var hasStarredLabel: Bool
+    @NSManaged public var hasSpamLabel: Bool
+    @NSManaged public var hasTrashLabel: Bool
+    @NSManaged public var hasDraftLabel: Bool
     @NSManaged public var conversation: Conversation?
+    /// The message's user labels. Never a system label (`SystemLabel`), which
+    /// is a flag: `addToLabels(_:)` routes one there. Read every label the
+    /// row holds through `storedLabelIDs`.
     @NSManaged public var labels: Set<Label>?
     @NSManaged public var participants: Set<MessageParticipant>?
     @NSManaged public var attachments: Set<Attachment>?

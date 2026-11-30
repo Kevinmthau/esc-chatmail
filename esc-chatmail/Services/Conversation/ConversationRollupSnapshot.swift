@@ -55,10 +55,13 @@ struct ConversationRollupSnapshot: Sendable, Equatable {
             self.previewText = previewText
         }
 
+        /// The rule reads system labels only (INBOX, SENT, Drafts, Spam,
+        /// Trash), which are flags since model 10 (`SystemLabel`), so no
+        /// message's `labels` is read and a walk prefetches none.
         init(_ message: Message) {
             id = message.id
             internalDate = message.internalDate
-            labelIDs = Set(message.labels?.map(\.id) ?? [])
+            labelIDs = message.systemLabelIDs
             isUnread = message.isUnread
             isFromMe = message.isFromMe
             previewText = message.conversationPreviewText

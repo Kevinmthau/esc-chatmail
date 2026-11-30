@@ -7,6 +7,14 @@ import Foundation
 /// verdict loads as before: a store written by a newer model, or one whose header cannot be
 /// read, fails in the load and says so there.
 ///
+/// A store whose update a kill interrupted after its migration committed
+/// (`.unfinishedUpdate`) is announced and held the same way, but not held to the floor: what
+/// is left is the load's conversion, in place, with no copy of the store, and a record left a
+/// moment too long names a store with nothing left to do, which the floor would refuse on a
+/// nearly full device, behind a screen with no Reset Mailbox. A conversion that does run out of
+/// space fails as any load does, as `.insufficientStorage`, which a retry after freeing space
+/// clears.
+///
 /// Asked by `prepareProductionAppPersistence` before each attempt touches the container or
 /// reloads it, so a retry after a refusal reads the space again and starts nothing.
 enum ForegroundStoreLoadPolicy {
@@ -22,7 +30,14 @@ enum ForegroundStoreLoadPolicy {
         requiredBytes: () -> Int64,
         availableBytes: () -> Int64?
     ) -> Plan {
-        guard case .needsMigration = verdict else { return .load(migrates: false) }
+        switch verdict {
+        case .needsMigration:
+            break
+        case .unfinishedUpdate:
+            return .load(migrates: true)
+        case .noStore, .compatible, .newer, .unreadable:
+            return .load(migrates: false)
+        }
         let required = requiredBytes()
         let available = availableBytes()
         // An unknown reading admits, so a refusal always has one.

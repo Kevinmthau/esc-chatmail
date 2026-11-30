@@ -2143,7 +2143,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
 
         XCTAssertTrue(didUpdate)
         XCTAssertTrue(existingMessage.isUnread, "Pending local read/unread changes should win over server state")
-        XCTAssertTrue(existingMessage.labels?.contains(where: { $0.id == "INBOX" }) ?? false)
+        XCTAssertTrue(existingMessage.hasInboxLabel)
         XCTAssertEqual(existingMessage.gmThreadId, "new-thread-id")
         XCTAssertEqual(existingMessage.subject, "Updated subject")
         XCTAssertTrue(existingMessage.isFromMe)

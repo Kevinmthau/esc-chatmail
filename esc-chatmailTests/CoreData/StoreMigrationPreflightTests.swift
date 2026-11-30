@@ -40,12 +40,48 @@ final class StoreMigrationPreflightTests: XCTestCase {
         let verdict = StoreMigrationPreflight.verdict(
             forStoreAt: storeURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+            unfinishedUpdate: { _ in false }
         )
 
         XCTAssertEqual(verdict, .compatible(storeIdentifier: metadata[NSStoreUUIDKey] as? String))
         XCTAssertNotNil(metadata[NSStoreUUIDKey] as? String)
         XCTAssertTrue(currentModel.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata))
+    }
+
+    /// A store of this model whose update started and was not seen to finish (the migration
+    /// committed the new header, then the process died during the load's conversion) reads as
+    /// an unfinished update, with its stamp, and only that store: another store's update
+    /// changes nothing.
+    ///
+    /// Revert-check: the `unfinishedUpdate` check in
+    /// `StoreMigrationPreflight.verdict(forStoreMetadata:…)` (the store reads as compatible).
+    func testVerdict_storeOfThisModelWithAnUnfinishedUpdate_isAnUnfinishedUpdate() throws {
+        let storeURL = try makeStore()
+        // The stamp the build before the update wrote, which the update's next save replaces.
+        var stamped = try storeMetadata(at: storeURL)
+        stamped[StoreModelCompatibility.modelOrdinalMetadataKey] = 9
+        try NSPersistentStoreCoordinator.setMetadata(
+            stamped,
+            forPersistentStoreOfType: NSSQLiteStoreType,
+            at: storeURL,
+            options: [NSSQLitePragmasOption: Self.rollbackJournal]
+        )
+        let metadata = try storeMetadata(at: storeURL)
+        let storeIdentifier = try XCTUnwrap(metadata[NSStoreUUIDKey] as? String)
+
+        func verdict(unfinished: String) -> StoreMigrationPreflight.Verdict {
+            StoreMigrationPreflight.verdict(
+                forStoreAt: storeURL,
+                currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: { $0 == unfinished }
+            )
+        }
+
+        XCTAssertEqual(verdict(unfinished: storeIdentifier), .unfinishedUpdate(storeOrdinal: 9, storeIdentifier: storeIdentifier))
+        XCTAssertEqual(verdict(unfinished: UUID().uuidString), .compatible(storeIdentifier: storeIdentifier))
+        XCTAssertTrue(currentModel.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata), "Core Data would open it unmigrated")
     }
 
     // Revert-check: the same hash comparison, answering `.compatible` where the hashes
@@ -58,7 +94,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
         let verdict = StoreMigrationPreflight.verdict(
             forStoreAt: storeURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+            unfinishedUpdate: { _ in false }
         )
 
         XCTAssertEqual(verdict, .needsMigration(storeOrdinal: 8, storeIdentifier: metadata[NSStoreUUIDKey] as? String))
@@ -136,7 +173,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
             StoreMigrationPreflight.verdict(
                 forStoreAt: missing,
                 currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: { _ in false }
             ),
             .noStore
         )
@@ -151,7 +189,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
             StoreMigrationPreflight.verdict(
                 forStoreAt: storeURL,
                 currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: { _ in false }
             ),
             .unreadable
         )
@@ -168,7 +207,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
             StoreMigrationPreflight.verdict(
                 forStoreAt: storeURL,
                 currentModelVersionHashes: nil,
-                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: { _ in false }
             ),
             .unreadable
         )
@@ -202,7 +242,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
             StoreMigrationPreflight.verdict(
                 forStoreAt: copyURL,
                 currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                currentModelOrdinal: ownOrdinal
+                currentModelOrdinal: ownOrdinal,
+                unfinishedUpdate: { _ in false }
             ),
             .compatible(storeIdentifier: storeIdentifier)
         )
@@ -225,7 +266,8 @@ final class StoreMigrationPreflightTests: XCTestCase {
         _ = StoreMigrationPreflight.verdict(
             forStoreAt: copyURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+            unfinishedUpdate: { _ in false }
         )
 
         let after = try storeFiles(of: copyURL)

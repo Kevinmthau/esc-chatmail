@@ -389,16 +389,16 @@ final class ScaleQueryPlanTests: XCTestCase {
     ///
     /// A recording is of the whole process, so the INBOX count is asked for
     /// by its shape, not as "the count that is not the unread one": a count
-    /// of messages joined to their labels, in one SELECT. A transcript
-    /// page's count, which a task an earlier test left can add, reads the
-    /// labels in a subquery, and is driven by the conversation whatever the
-    /// rollup's count does.
+    /// of messages by their INBOX flag (model 10), in one SELECT. A
+    /// transcript page's count, which a task an earlier test left can add,
+    /// reads the Drafts, Spam and Trash flags and not INBOX's, and is driven
+    /// by the conversation whatever the rollup's count does.
     private func rollupPlans(in plans: [Plan], _ statistics: ScaleStoreTemplate.Statistics) throws -> RollupPlans {
         let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
         let counts = messagePlans.filter { $0.sql.hasPrefix("SELECT COUNT(") }
         return RollupPlans(
             inboxCount: try XCTUnwrap(
-                counts.first { !$0.sql.contains("ZISUNREAD") && Self.joinsLabelsInOneSelect($0) },
+                counts.first { !$0.sql.contains("ZISUNREAD") && Self.readsInboxFlagInOneSelect($0) },
                 "\(statistics):\n\(messagePlans)"
             ),
             unreadCount: try XCTUnwrap(
@@ -412,10 +412,11 @@ final class ScaleQueryPlanTests: XCTestCase {
         )
     }
 
-    /// Whether the statement joins messages to their labels and has no
-    /// subquery: the shape of `conversation == %@ AND ANY labels.id == %@`.
-    private static func joinsLabelsInOneSelect(_ plan: Plan) -> Bool {
-        plan.sql.contains("JOIN ZLABEL") && plan.sql.components(separatedBy: "SELECT").count == 2
+    /// Whether the statement reads messages by their INBOX flag and has no
+    /// subquery: the shape of `conversation == %@ AND hasInboxLabel == YES`.
+    /// Until model 10 the INBOX count joined messages to their labels.
+    private static func readsInboxFlagInOneSelect(_ plan: Plan) -> Bool {
+        plan.sql.contains("ZHASINBOXLABEL") && plan.sql.components(separatedBy: "SELECT").count == 2
     }
 
     private func assertDrivenByTheConversation(
@@ -440,11 +441,7 @@ final class ScaleQueryPlanTests: XCTestCase {
         let conversation = try XCTUnwrap(try context.fetch(conversationRequest).first)
 
         let request = Message.fetchRequest()
-        request.predicate = NSPredicate(
-            format: "conversation == %@ AND ANY labels.id == %@",
-            conversation,
-            "INBOX"
-        )
+        request.predicate = NSPredicate(format: "conversation == %@ AND hasInboxLabel == YES", conversation)
         request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
         request.fetchLimit = 2
         let newest = try context.fetch(request)
@@ -464,10 +461,11 @@ final class ScaleQueryPlanTests: XCTestCase {
     /// Revert-check: with `conversation.id == %@` (the conversation's UUID)
     /// in place of `conversation == %@` in
     /// `MessageActions.storedInboxPredicate`, a store without statistics
-    /// answers the INBOX count from the label (`SCAN t3`, then every INBOX
+    /// answered the INBOX count from the label (`SCAN t3`, then every INBOX
     /// membership in the mailbox) and the newest-INBOX fetch from a walk of
     /// the whole label join table (`SCAN t2`), reaching each message by its
-    /// primary key. Under model 7, `isUnread == YES` in
+    /// primary key (measured on model 9, where INBOX was that join; with model
+    /// 10's flag the revert's plan was not measured again). Under model 7, `isUnread == YES` in
     /// `MessagePredicates.unreadInInbox` drove the unread count from
     /// `Z_Message_byIsUnreadIndex`, which model 8 drops.
     @MainActor
@@ -513,8 +511,9 @@ final class ScaleQueryPlanTests: XCTestCase {
     /// rollup. The fetch is the conversation's, however large the chat.
     ///
     /// Revert-check: the UUID form in `MessageActions.storedInboxPredicate`,
-    /// as in the test above, has a store without statistics walk the whole
-    /// label join table for this fetch too.
+    /// as in the test above, had a store without statistics walk the whole
+    /// label join table for this fetch too (model 9; not measured again with
+    /// the flag).
     @MainActor
     func testMarkConversationAsUnread_newestInboxFetch_isDrivenByTheConversation() async throws {
         for statistics in Self.bothStatistics {
@@ -583,10 +582,6 @@ final class ScaleQueryPlanTests: XCTestCase {
                 syncRunCoordinator: SyncRunCoordinator()
             )
             let viewContext = actionsStack.viewContext
-            // The seeded mailbox has no SPAM label, and without one the store
-            // cannot say whether a report ran.
-            _ = LabelBuilder().spam().build(in: viewContext)
-            try viewContext.save()
             let conversationRequest = Conversation.fetchRequest()
             conversationRequest.predicate = ConversationPredicates.id(manifest.largestConversationID)
             let conversation = try XCTUnwrap(try viewContext.fetch(conversationRequest).first)
@@ -605,15 +600,15 @@ final class ScaleQueryPlanTests: XCTestCase {
             let queued = await pendingActions.queuedConversationActions
             XCTAssertEqual(queued.map { $0.type }, [.reportSpam], "\(statistics)")
 
-            // By their SQL: the INBOX count joins the labels, and the count
-            // of messages without SPAM reads them in a subquery.
+            // By their SQL: the INBOX count reads the INBOX flag, and the
+            // count of messages without SPAM the SPAM flag (model 10).
             let counts = plans.filter { $0.reads("ZMESSAGE") && $0.sql.hasPrefix("SELECT COUNT(") }
             let inboxCount = try XCTUnwrap(
-                counts.first { Self.joinsLabelsInOneSelect($0) },
+                counts.first { Self.readsInboxFlagInOneSelect($0) },
                 "\(statistics):\n\(counts)"
             )
             let withoutSpamCount = try XCTUnwrap(
-                counts.first { $0.sql.contains("(SELECT COUNT(") },
+                counts.first { $0.sql.contains("ZHASSPAMLABEL") },
                 "\(statistics):\n\(counts)"
             )
             assertDrivenByTheConversation(inboxCount, statistics)

@@ -6,7 +6,10 @@ import Foundation
 /// is asked before the container is first touched and before every reload
 /// (`ForegroundStoreLoadPolicy`), a migration is not started below its free space, and one
 /// that is started is announced on the launch screen and runs with background time held
-/// (`StoreUpdateBackgroundTime`).
+/// (`StoreUpdateBackgroundTime`). A store whose update started in an earlier process and was not
+/// seen to finish (`StoreUpdateRecord`) is read as one that migrates, and the record names the store
+/// before every load that migrates, so a kill during the load's conversion, after the migration
+/// committed the new header, leaves the next launch the same guard.
 ///
 /// The store's header, this build's model hashes and the volume's free space are read off
 /// the main actor. A refusal loads nothing and latches nothing: it takes back a reload
@@ -24,6 +27,7 @@ final class ForegroundStoreLoader {
         stack: .shared,
         loadingModel: .shared,
         failureRecord: .shared,
+        updateRecord: .shared,
         backgroundTime: .shared,
         storeURL: CoreDataStack.defaultStoreURL
     )
@@ -31,6 +35,7 @@ final class ForegroundStoreLoader {
     private let stack: CoreDataStack
     private let loadingModel: AppLoadingModel
     private let failureRecord: StoreLoadFailureRecord
+    private let updateRecord: StoreUpdateRecord
     private let backgroundTime: StoreUpdateBackgroundTime
     private let storeURL: URL
     private let readVerdict: @Sendable (URL) -> StoreMigrationPreflight.Verdict
@@ -48,24 +53,28 @@ final class ForegroundStoreLoader {
         stack: CoreDataStack,
         loadingModel: AppLoadingModel,
         failureRecord: StoreLoadFailureRecord,
+        updateRecord: StoreUpdateRecord,
         backgroundTime: StoreUpdateBackgroundTime,
         storeURL: URL,
-        readVerdict: @escaping @Sendable (URL) -> StoreMigrationPreflight.Verdict = { url in
-            StoreMigrationPreflight.verdict(
-                forStoreAt: url,
-                currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
-            )
-        },
+        // Nil reads the store's header with this build's model and `updateRecord`.
+        readVerdict: (@Sendable (URL) -> StoreMigrationPreflight.Verdict)? = nil,
         requiredBytes: @escaping @Sendable (URL) -> Int64 = { StoreMigrationSpaceFloor.requiredBytes(forStoreAt: $0) },
         availableBytes: @escaping @Sendable () -> Int64? = { StoreVolumeFreeSpace.availableBytes() }
     ) {
         self.stack = stack
         self.loadingModel = loadingModel
         self.failureRecord = failureRecord
+        self.updateRecord = updateRecord
         self.backgroundTime = backgroundTime
         self.storeURL = storeURL
-        self.readVerdict = readVerdict
+        self.readVerdict = readVerdict ?? { url in
+            StoreMigrationPreflight.verdict(
+                forStoreAt: url,
+                currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: { updateRecord.isUnfinished(storeIdentifier: $0) }
+            )
+        }
         self.requiredBytes = requiredBytes
         self.availableBytes = availableBytes
     }
@@ -98,6 +107,11 @@ final class ForegroundStoreLoader {
         loadingModel.clearSpaceRefusalNotice()
         let endBackgroundTime: (@MainActor () -> Void)?
         if migrates {
+            // Before the load: the migration commits the new header ahead of the load's
+            // conversion, and a kill between the two must leave the store read as one to update.
+            if let storeIdentifier = verdict.storeIdentifier {
+                updateRecord.markStarted(storeIdentifier: storeIdentifier)
+            }
             loadingModel.setUpdatingStore(true)
             endBackgroundTime = backgroundTime.begin()
         } else {

@@ -155,12 +155,172 @@ final class ForegroundStoreLoaderTests: XCTestCase {
         XCTAssertFalse(ready)
     }
 
+    /// The store is named as one whose update has started before the load that migrates it, so
+    /// a kill after the migration commits the new header still leaves it read as one to update.
+    ///
+    /// Revert-check: the `updateRecord.markStarted` call in `ForegroundStoreLoader.attempt`.
+    func testAttemptThatMigrates_namesTheStoreBeforeLoading() async throws {
+        let harness = try makeHarness()
+        harness.space.bytes = 50 * 1024 * 1024 * 1024
+        let updateRecord = harness.updateRecord
+        let storeIdentifier = harness.storeIdentifier
+        harness.grants.onBegin = {
+            XCTAssertEqual(updateRecord.entry()?.storeIdentifier, storeIdentifier, "Named before the load starts")
+        }
+
+        let loaded = await harness.loader.attempt()
+
+        XCTAssertFalse(loaded, "This store's migration fails")
+        XCTAssertEqual(harness.grants.begun, 1)
+        XCTAssertEqual(harness.updateRecord.entry()?.storeIdentifier, harness.storeIdentifier, "A failed load keeps it")
+    }
+
+    /// The case the update record exists for: a store whose header already names this model,
+    /// left with its conversion part done by a process killed during it. The production
+    /// attempt reads it as a store that migrates, so the rest of the conversion runs behind
+    /// "Updating your mailbox…" with background time held, and the load that finishes it
+    /// removes the record.
+    ///
+    /// Revert-check: the `unfinishedUpdate` argument of the loader's default `readVerdict`
+    /// (answer false: no background time is begun, and the screen never says it is
+    /// updating); and `storeUpdateRecord?.clear()` in `CoreDataStack.startClaimedStoreLoad`
+    /// (the record outlives the load).
+    func testResumedConversion_showsTheUpdate_andTheLoadThatFinishesItClearsTheRecord() async throws {
+        let (storeURL, storeIdentifier) = try makeStoreWithAnUnconvertedSystemLabel()
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
+        updateRecord.markStarted(storeIdentifier: storeIdentifier)
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL),
+            availableStorageBytes: { 50 * 1024 * 1024 * 1024 },
+            loadFailureRecord: record,
+            storeUpdateRecord: updateRecord
+        )
+        let model = AppLoadingModel(
+            requestRetry: {},
+            resetStore: { .notResettable },
+            permitReloadAfterDeterministicFailure: { stack.permitReloadAfterDeterministicFailure() },
+            availableCapacityBytes: { 50 * 1024 * 1024 * 1024 },
+            isProtectedDataAvailable: { true }
+        )
+        let grants = RecordingGrants()
+        grants.onBegin = {
+            XCTAssertTrue(model.isUpdatingStore, "The launch screen says the mailbox is updating")
+        }
+        let loader = ForegroundStoreLoader(
+            stack: stack,
+            loadingModel: model,
+            failureRecord: record,
+            updateRecord: updateRecord,
+            backgroundTime: StoreUpdateBackgroundTime(provider: grants),
+            storeURL: storeURL,
+            availableBytes: { 50 * 1024 * 1024 * 1024 }
+        )
+
+        let loaded = await loader.attempt()
+
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(grants.begun, 1, "Background time is held for the rest of the update")
+        XCTAssertEqual(grants.ended, 1)
+        XCTAssertFalse(model.isUpdatingStore)
+        XCTAssertNil(updateRecord.entry(), "The load that finished the conversion removed the record")
+        let context = stack.persistentContainer.newBackgroundContext()
+        try await context.perform {
+            let message = try XCTUnwrap(try context.fetch(NSFetchRequest<Message>(entityName: "Message")).first)
+            XCTAssertTrue(message.hasInboxLabel, "The conversion ran")
+            XCTAssertEqual(message.labels ?? [], [])
+        }
+    }
+
+    /// The reviewer's case: a record left a moment too long names a store whose conversion had
+    /// finished (killed between the delete's commit and the record's removal), on a device
+    /// with no room for a migration. The store opens: nothing holds it to the floor, nothing is
+    /// left to convert, and the load removes the record.
+    ///
+    /// Revert-check: handle `.unfinishedUpdate` with `.needsMigration` in
+    /// `ForegroundStoreLoadPolicy.plan` (the attempt is refused for space and the record stays).
+    func testStaleRecordOverAFinishedStore_onAFullDevice_opensIt_andClearsTheRecord() async throws {
+        let (storeURL, storeIdentifier) = try makeStoreWithAnUnconvertedSystemLabel(holdingTheJoin: false)
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
+        updateRecord.markStarted(storeIdentifier: storeIdentifier)
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL),
+            availableStorageBytes: { 0 },
+            loadFailureRecord: record,
+            storeUpdateRecord: updateRecord
+        )
+        let model = AppLoadingModel(
+            requestRetry: {},
+            resetStore: { .notResettable },
+            permitReloadAfterDeterministicFailure: { stack.permitReloadAfterDeterministicFailure() },
+            availableCapacityBytes: { 0 },
+            isProtectedDataAvailable: { true }
+        )
+        let loader = ForegroundStoreLoader(
+            stack: stack,
+            loadingModel: model,
+            failureRecord: record,
+            updateRecord: updateRecord,
+            backgroundTime: StoreUpdateBackgroundTime(provider: RecordingGrants()),
+            storeURL: storeURL,
+            availableBytes: { 0 }
+        )
+
+        let loaded = await loader.attempt()
+
+        XCTAssertTrue(loaded, "\(String(describing: model.storeLoadFailure))")
+        XCTAssertNil(model.storeLoadFailure)
+        XCTAssertNil(updateRecord.entry())
+        XCTAssertNil(record.entry(), "No space refusal was recorded")
+    }
+
     // MARK: - Helpers
+
+    /// A store on this model, so its header reads as compatible, still holding an INBOX `Label`
+    /// row joined to its message, as a conversion killed before its delete leaves it, or, not
+    /// `holdingTheJoin`, the same store converted. The join is set through KVC, which
+    /// `Message.addToLabels(_:)` would have turned into the flag.
+    private func makeStoreWithAnUnconvertedSystemLabel(holdingTheJoin: Bool = true) throws -> (URL, String) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ForegroundStoreLoaderTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        directoriesToRemove.append(directory)
+        let storeURL = directory.appendingPathComponent("ESCChatmail.sqlite")
+        let seed = TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL)
+        var loadError: Error?
+        seed.loadPersistentStores { _, error in loadError = error }
+        if let loadError { throw loadError }
+        let storeIdentifier = try XCTUnwrap(seed.persistentStoreCoordinator.persistentStores.first?.identifier)
+        let context = seed.newBackgroundContext()
+        try context.performAndWait {
+            let inbox = NSEntityDescription.insertNewObject(forEntityName: "Label", into: context)
+            inbox.setValue("INBOX", forKey: "id")
+            inbox.setValue("INBOX", forKey: "name")
+            let message = NSEntityDescription.insertNewObject(forEntityName: "Message", into: context)
+            message.setValue("m-1", forKey: "id")
+            message.setValue("thread-1", forKey: "gmThreadId")
+            message.setValue(Date(timeIntervalSince1970: 1_800_000_000), forKey: "internalDate")
+            if holdingTheJoin {
+                message.setValue(Set([inbox]), forKey: "labels")
+            } else {
+                // A finished conversion: the flag set, and no system row.
+                message.setValue(true, forKey: "hasInboxLabel")
+                context.delete(inbox)
+            }
+            try context.save()
+        }
+        for store in seed.persistentStoreCoordinator.persistentStores {
+            try seed.persistentStoreCoordinator.remove(store)
+        }
+        return (storeURL, storeIdentifier)
+    }
 
     private struct Harness {
         let stack: CoreDataStack
         let model: AppLoadingModel
         let record: StoreLoadFailureRecord
+        let updateRecord: StoreUpdateRecord
         let grants: RecordingGrants
         let loader: ForegroundStoreLoader
         let space: FreeSpace
@@ -178,10 +338,12 @@ final class ForegroundStoreLoaderTests: XCTestCase {
             )[NSStoreUUIDKey] as? String
         )
         let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
         let stack = CoreDataStack(
             unloadedPersistentContainerForTesting: TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL),
             availableStorageBytes: { 50 * 1024 * 1024 * 1024 },
-            loadFailureRecord: record
+            loadFailureRecord: record,
+            storeUpdateRecord: updateRecord
         )
         let model = AppLoadingModel(
             requestRetry: {},
@@ -197,6 +359,7 @@ final class ForegroundStoreLoaderTests: XCTestCase {
             stack: stack,
             loadingModel: model,
             failureRecord: record,
+            updateRecord: updateRecord,
             backgroundTime: StoreUpdateBackgroundTime(provider: grants),
             storeURL: storeURL,
             readVerdict: { url in
@@ -204,7 +367,8 @@ final class ForegroundStoreLoaderTests: XCTestCase {
                 return StoreMigrationPreflight.verdict(
                     forStoreAt: url,
                     currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                    currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+                    currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                    unfinishedUpdate: { updateRecord.isUnfinished(storeIdentifier: $0) }
                 )
             },
             availableBytes: { space.bytes }
@@ -213,6 +377,7 @@ final class ForegroundStoreLoaderTests: XCTestCase {
             stack: stack,
             model: model,
             record: record,
+            updateRecord: updateRecord,
             grants: grants,
             loader: loader,
             space: space,

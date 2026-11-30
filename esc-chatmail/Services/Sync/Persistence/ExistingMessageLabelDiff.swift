@@ -13,11 +13,10 @@ import CoreData
 /// of an INBOX row, which is every row a held cursor's re-scan or a history
 /// recovery's re-list meets, read every INBOX member into the run's fresh
 /// context: 99,877 objects for one unchanged row of the S2 store
-/// (`ScaleHubFaultTests`, iOS 27.0 simulator, 2026-11-28). A label that did
-/// change still pays that read: model 9 kept `Label.messages`, because a
-/// to-many with no inverse is stored as a one-to-many, and taking the system
-/// labels off the relationship needs the denormalized label flags, which no
-/// model has yet.
+/// (`ScaleHubFaultTests`, iOS 27.0 simulator, 2026-11-28). Since model 10 the
+/// system labels are flags (`SystemLabel`), which the update sets from
+/// `systemLabelIDs` and which read no membership; the diff is of the user
+/// labels alone, and a user label that did change still reads its members.
 ///
 /// Three rules hold it, and each fails silently when broken.
 /// - A stored label stays while Gmail still reports its ID, whichever row of
@@ -32,10 +31,13 @@ import CoreData
 ///   labels have no rows", which stripped every label, after which the rollup
 ///   saved a zero unread count behind an advancing cursor.
 struct ExistingMessageLabelDiff {
-    /// Stored labels whose ID Gmail no longer reports, in ID order.
+    /// Stored user labels whose ID Gmail no longer reports, in ID order.
     let removals: [Label]
-    /// Rows for the reported IDs the message lacks, in Gmail's order.
+    /// Rows for the reported user label IDs the message lacks, in Gmail's order.
     let additions: [Label]
+    /// The system label IDs Gmail reports, for the row's flags
+    /// (`Message.setSystemLabels(fromGmailLabelIDs:)`).
+    let systemLabelIDs: Set<String>
 
     /// Call on the labels' context queue.
     /// - Parameters:
@@ -54,9 +56,13 @@ struct ExistingMessageLabelDiff {
         availableLabelIds: Set<String>?,
         fetchLabels: (Set<String>) throws -> [String: Label]
     ) throws -> ExistingMessageLabelDiff {
-        let incoming = Set(incomingLabelIds)
+        let systemLabelIDs = Set(incomingLabelIds.filter(SystemLabel.isReserved))
+        let incomingUserLabelIds = incomingLabelIds.filter { !SystemLabel.isReserved($0) }
+        let incoming = Set(incomingUserLabelIds)
+        // A stored system label row cannot be removed here: it is a flag, and
+        // `removeFromLabels` would only clear that (`SystemLabel`).
         let removals = storedLabels
-            .filter { !incoming.contains($0.id) }
+            .filter { !incoming.contains($0.id) && !SystemLabel.isReserved($0.id) }
             .sorted { $0.id < $1.id }
 
         var missingIDs = incoming.subtracting(storedLabels.map(\.id))
@@ -65,10 +71,10 @@ struct ExistingMessageLabelDiff {
         }
         let fetched = missingIDs.isEmpty ? [:] : try fetchLabels(missingIDs)
         var added = Set<String>()
-        let additions = incomingLabelIds.compactMap { id -> Label? in
+        let additions = incomingUserLabelIds.compactMap { id -> Label? in
             guard missingIDs.contains(id), added.insert(id).inserted else { return nil }
             return fetched[id]
         }
-        return ExistingMessageLabelDiff(removals: removals, additions: additions)
+        return ExistingMessageLabelDiff(removals: removals, additions: additions, systemLabelIDs: systemLabelIDs)
     }
 }

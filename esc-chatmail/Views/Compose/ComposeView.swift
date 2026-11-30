@@ -8,6 +8,7 @@ struct ComposeView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isPresented) private var isPresented
+    @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var viewModel: ComposeViewModel
     @FocusState private var focusedField: FocusField?
@@ -56,6 +57,26 @@ struct ComposeView: View {
         self.onSendConversation = onSendConversation
         _viewModel = StateObject(
             wrappedValue: ComposeViewModel(mode: mode, dependencies: composeDependencies)
+        )
+    }
+
+    /// The sheet of a stored draft the launch re-opened (`ComposeDraftRestorePolicy`), drawn as
+    /// a sheet of its kind is: New Message in the iMessage style, the others standard.
+    @MainActor
+    init(
+        restoring restored: RestoredComposeDraft,
+        deps: Dependencies? = nil,
+        onSendConversation: ((ConversationReference) -> Void)? = nil
+    ) {
+        let resolvedDeps = deps ?? Dependencies.shared
+        self.presentationStyle = restored.snapshot.kind == .newMessage ? .iMessage : .standard
+        self.onSendConversation = onSendConversation
+        _viewModel = StateObject(
+            wrappedValue: ComposeViewModel(
+                mode: ComposeViewModel.mode(restoring: restored),
+                dependencies: resolvedDeps.makeComposeDependencies(),
+                restoring: restored
+            )
         )
     }
 
@@ -193,8 +214,14 @@ struct ComposeView: View {
             discardAndDismiss()
         }
         .onDisappear { viewModel.presentationDidDisappear(isPresented: isPresented) }
+        // Saved as the app leaves the foreground, where the system may end it unasked.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { viewModel.scheduleDraftSave() }
+        }
+        // Gone without the user's discard (a swipe, or a teardown nothing asked for): the
+        // stored draft is kept. Cancel discards before it dismisses.
         .onChange(of: isPresented) { _, presented in
-            if !presented { viewModel.discard() }
+            if !presented { viewModel.presentationEnded() }
         }
         .alert(item: $viewModel.errorAlert) { alert in
             Alert(
@@ -216,6 +243,7 @@ struct ComposeView: View {
             await viewModel.requestContactsAccess()
         }
         .onAppear {
+            viewModel.presentationDidAppear()
             // Setup mode-specific data (forward text, reply recipients, etc.)
             viewModel.setupForMode()
             viewModel.updateForwardedPreviewHTML(isDarkMode: isDarkMode)

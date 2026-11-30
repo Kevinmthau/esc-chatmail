@@ -186,6 +186,7 @@ private enum ProductionLocalMailboxStoreInspector {
     private static let accountScopedEntityNames = [
         "Attachment",
         "ChatReplyDraft",
+        "UnsentComposeDraft",
         "Conversation",
         "ConversationParticipant",
         "Label",
