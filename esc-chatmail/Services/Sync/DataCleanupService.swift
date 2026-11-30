@@ -27,7 +27,7 @@ extension Notification.Name {
 ///
 /// The service is split across multiple files for organization:
 /// - `DataCleanupService.swift` - Core structure and orchestration
-/// - `DataCleanupService+Migration.swift` - Archive model migration
+/// - `DataCleanupService+Migration.swift` - The participant-hash repair and the flag-gated one-shot repairs (participant-set split, RFC 2047 headers, address-shaped and quote-wrapped names)
 /// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change, and the hashes of the user's own addresses when they change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
 /// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
@@ -250,8 +250,7 @@ struct DataCleanupService: Sendable {
         // Before the gate: the walk of the address book holds up no send.
         let contactsRead = await readContactsForUnification(in: context)
         await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
-            await migrateConversationsToArchiveModel(in: context)
-            // Before every pass that hashes: it adopts the linked addresses
+            // First, and before every pass that hashes: it adopts the linked addresses
             // the rest of this hold hashes with.
             await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(in: context)
