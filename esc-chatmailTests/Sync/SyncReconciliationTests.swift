@@ -64,10 +64,10 @@ final class SyncReconciliationTests: XCTestCase {
             messageFetcher: MessageFetcher(apiClient: mockAPI)
         )
 
-        let missingIds = await sut.checkForMissedMessages(
+        let missingIds = await sut.checkForMissedMessagesWithDiagnostics(
             in: stack.newBackgroundContext(),
             installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970
-        )
+        ).missingIds
 
         XCTAssertEqual(missingIds, ["message-120"])
         XCTAssertEqual(mockAPI.listMessagesCallCount, 2)
@@ -239,6 +239,8 @@ final class SyncReconciliationTests: XCTestCase {
         XCTAssertFalse(firstResult.diagnostics.resumedMissedMessageWindow)
         XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
         XCTAssertNil(mockAPI.listMessagesLastPageToken)
+        // As the run's commit does once its save has succeeded.
+        sut.applyMissedMessageCursorUpdate(firstResult.cursorUpdate)
 
         try seedMessages(1...100)
 
@@ -253,6 +255,7 @@ final class SyncReconciliationTests: XCTestCase {
         XCTAssertEqual(secondResult.diagnostics.missedMessageCandidatesChecked, 200)
         XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
         XCTAssertEqual(mockAPI.listMessagesLastPageToken, "page-2")
+        sut.applyMissedMessageCursorUpdate(secondResult.cursorUpdate)
 
         try seedMessages(101...200)
 
@@ -351,9 +354,16 @@ final class SyncReconciliationTests: XCTestCase {
         XCTAssertTrue(result.diagnostics.cappedReconciliation)
         XCTAssertTrue(result.diagnostics.resumedMissedMessageWindow)
         XCTAssertEqual(mockAPI.listMessagesCallCount, 2)
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
         XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["old-page-3", "current-page-2"])
     }
 
+    /// A resumed listing whose stored page fails still answers what it listed before the
+    /// failure, the window's newest page first: the run records the sync, so no later
+    /// check lists that page again. The failed cursor is kept for a later check.
+    ///
+    /// Revert-check: answer `missingIds: []` in `checkForMissedMessagesWithDiagnostics`'
+    /// `ResumeFailure` branch (as before the review): "current-1" is never fetched.
     func testCheckForMissedMessagesWithDiagnosticsKeepsResumeCursorOnTransientPageError() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.paginatedListMessagesResponses = [
@@ -382,11 +392,14 @@ final class SyncReconciliationTests: XCTestCase {
             installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970
         )
 
-        XCTAssertTrue(result.missingIds.isEmpty)
+        XCTAssertEqual(result.missingIds, ["current-1"])
         XCTAssertEqual(mockAPI.listMessagesCallCount, 2)
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
         XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["old-page-2"])
     }
 
+    /// The pages listed before a later cursor's failure are answered too, the resumed
+    /// earlier cursor's page with the newest.
     func testCheckForMissedMessagesWithDiagnosticsPreservesPriorResumeCursorOnLaterTransientPageError() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.paginatedListMessagesResponses = [
@@ -421,9 +434,180 @@ final class SyncReconciliationTests: XCTestCase {
             installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970
         )
 
-        XCTAssertTrue(result.missingIds.isEmpty)
+        XCTAssertEqual(result.missingIds, ["current-1", "old-a-1"])
         XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
         XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["old-a-page-2", "old-b-page-2"])
+    }
+
+    /// A check writes no cursor itself: its update is for the run to apply once it has
+    /// saved (`MissedMessageCursorUpdate`; architecture review 2026-11, sync-engine#6).
+    ///
+    /// Revert-check: writing the cursor in `SyncReconciliation.fetchRecentMessageIds`
+    /// as it lists (the stored cursor is at page 2 before the update is applied).
+    func testCheckForMissedMessages_cappedPage_writesNoCursorUntilTheUpdateIsApplied() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "message-\($0)", threadId: "thread-\($0)") },
+                nextPageToken: "page-2",
+                resultSizeEstimate: 200
+            )
+        ]
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970
+        )
+
+        XCTAssertTrue(result.diagnostics.cappedReconciliation)
+        XCTAssertNil(UserDefaults.standard.data(forKey: SyncConfig.missedMessageReconciliationCursorKey))
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
+        XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["page-2"])
+    }
+
+    /// The newest page alone (an app refresh): one list call that resumes no stored
+    /// cursor. Its next page is kept beside the stored cursor, for a later sync to list:
+    /// the refresh records the sync, so that sync's check lists only from then on.
+    ///
+    /// Revert-check: `fetchNewestPageOnly` in
+    /// `SyncReconciliation.checkForMissedMessagesWithDiagnostics` replaced by
+    /// `fetchRecentMessageIds`: the stored cursor is resumed (a second call). Return
+    /// `cursorUpdate: .unchanged` from `fetchNewestPageOnly`'s capped page (as before the
+    /// review): "current-page-2" is not kept.
+    func testCheckForMissedMessages_newestPageOnly_resumesNoCursorAndKeepsItsNextPage() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "current-\($0)", threadId: "current-thread-\($0)") },
+                nextPageToken: "current-page-2",
+                resultSizeEstimate: 300
+            ),
+            "old-page-2": MessagesListResponse(
+                messages: [MessageListItem(id: "old-1", threadId: "old-thread-1")],
+                nextPageToken: nil,
+                resultSizeEstimate: 1
+            )
+        ]
+        try setPersistedMissedMessageCursors([
+            persistedCursor(query: "after:0 -label:spam -label:drafts -label:trash", pageToken: "old-page-2")
+        ])
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+
+        XCTAssertEqual(result.missingIds, (1...100).map { "current-\($0)" })
+        XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
+        XCTAssertEqual(
+            try persistedMissedMessageCursorTokens(), ["old-page-2"],
+            "Nothing is written until the run applies the update"
+        )
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
+        XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["old-page-2", "current-page-2"])
+    }
+
+    /// The refresh's next page is kept even beside a stored cursor of the same query: that
+    /// one continues an earlier listing of the same window, which, while no sync recorded
+    /// a new time, can stop short of this page's next, and the refresh records the sync.
+    ///
+    /// Revert-check: add the cursor in `fetchNewestPageOnly` only where no stored cursor has
+    /// the query (as before the second review): "current-page-2" is not kept.
+    func testCheckForMissedMessages_newestPageOnly_keepsItsNextPageBesideASameQueryCursor() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "current-\($0)", threadId: "current-thread-\($0)") },
+                nextPageToken: "current-page-2",
+                resultSizeEstimate: 300
+            )
+        ]
+        UserDefaults.standard.set(Date().addingTimeInterval(-3600).timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+        // The first check names the window's query; a stored cursor then continues it.
+        _ = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+        let query = try XCTUnwrap(mockAPI.listMessagesQueries.first ?? nil)
+        try setPersistedMissedMessageCursors([persistedCursor(query: query, pageToken: "earlier-listing-page-4")])
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+
+        XCTAssertEqual(mockAPI.listMessagesQueries.last ?? nil, query, "Positive control: the same window's query")
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
+        XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["earlier-listing-page-4", "current-page-2"])
+    }
+
+    /// The newest page alone is one list call whatever it holds: a page of 50 IDs with a
+    /// next one does not list again to fill the budget.
+    ///
+    /// Revert-check: list through `fetchMessageIdWindow` in `fetchNewestPageOnly` (a
+    /// second call, at "second-page").
+    func testCheckForMissedMessages_newestPageOnly_isOneListCall() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...50).map { MessageListItem(id: "first-\($0)", threadId: "first-thread-\($0)") },
+                nextPageToken: "second-page",
+                resultSizeEstimate: 150
+            ),
+            "second-page": MessagesListResponse(
+                messages: (1...50).map { MessageListItem(id: "second-\($0)", threadId: "second-thread-\($0)") },
+                nextPageToken: nil,
+                resultSizeEstimate: 50
+            )
+        ]
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+
+        XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
+        XCTAssertEqual(result.missingIds.count, 50)
+        sut.applyMissedMessageCursorUpdate(result.cursorUpdate)
+        XCTAssertEqual(try persistedMissedMessageCursorTokens(), ["second-page"])
+    }
+
+    /// A newest page with nothing after it leaves the stored cursors as they are.
+    func testCheckForMissedMessages_newestPageOnlyWithNoNextPage_changesNoCursor() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: [MessageListItem(id: "only-1", threadId: "only-thread-1")],
+                nextPageToken: nil,
+                resultSizeEstimate: 1
+            )
+        ]
+        try setPersistedMissedMessageCursors([
+            persistedCursor(query: "after:0 -label:spam -label:drafts -label:trash", pageToken: "old-page-2")
+        ])
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+
+        let result = await sut.checkForMissedMessagesWithDiagnostics(
+            in: stack.newBackgroundContext(),
+            installTimestamp: Date().addingTimeInterval(-(24 * 60 * 60)).timeIntervalSince1970,
+            listsNewestPageOnly: true
+        )
+
+        XCTAssertEqual(result.missingIds, ["only-1"])
+        XCTAssertEqual(result.cursorUpdate, .unchanged)
     }
 
     func testReconcileLabelStates_fetchesMetadataThroughInjectedClient() async throws {

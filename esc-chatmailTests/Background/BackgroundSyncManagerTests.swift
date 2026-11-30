@@ -450,13 +450,14 @@ final class BackgroundSyncManagerTests: XCTestCase {
 
     // A full disk is not a retryable failure: the 60s/120s failure backoff would only start
     // another run against the same disk. The ordinary cadence the handlers queued is the retry,
-    // and the shared failure backoff stays unspent for the next real failure.
-    // Revert-check: fails if `.deferredForInsufficientStorage` routes through
-    // `scheduleFailureBackoffRetryIfRunnable` like `.failed`.
+    // and the shared failure backoff stays unspent for the next real failure. So for a run the
+    // full disk refused before its slice.
+    // Revert-check: fails if `.deferredForInsufficientStorage` or `.skippedInsufficientStorage`
+    // routes through `scheduleFailureBackoffRetryIfRunnable` like `.failed`.
     func testModelV3Executor_insufficientStorageSchedulesNoEarlyRetryAndSpendsNoBackoff() async {
         let executor = await MainActor.run {
             SequencedBackgroundMailboxSyncExecutorSpy(
-                results: [.deferredForInsufficientStorage, .deferredForInsufficientStorage, .failed]
+                results: [.deferredForInsufficientStorage, .skippedInsufficientStorage, .failed]
             )
         }
         let manager = makeManager(
@@ -825,6 +826,255 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertTrue(taskScheduler.retryBackoffs.isEmpty)
     }
 
+    /// An app refresh whose slice expired leaves the next refresh a one-page slice, and one
+    /// that ended in time gives the next the full slice again (`AppRefreshSlicePolicy`;
+    /// architecture review 2026-11, background-energy#1). A processing task changes
+    /// neither.
+    ///
+    /// Revert-check: the `recordAppRefreshEnd` call in
+    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome` dropped, with the true written
+    /// before the slice: the in-time refresh leaves the next one shortened.
+    func testAppRefreshWhoseSliceExpired_shortensTheNextSlice_andOneInTimeRestoresIt() async {
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { call, _ in
+                guard call == 0 else { return .completed }
+                // The first slice runs until the expiration cancels it.
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+                return .failed
+            }
+        }
+        let manager = makeManager(authoritativeSyncExecutor: executor)
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh)
+
+        let expiration = ExpirationHandlerBox()
+        let expired = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { expiration.store($0) },
+            onComplete: { expired.record($0) }
+        )
+        await waitUntil { executor.budgetCount == 1 }
+        expiration.fire()
+        await waitUntil { expired.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh)
+
+        let processing = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .processing,
+            journalName: "processing",
+            installExpirationHandler: { _ in },
+            onComplete: { processing.record($0) }
+        )
+        await waitUntil { processing.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh, "A processing task decides nothing")
+
+        let inTime = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: manager.nextAppRefreshBudget(),
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { inTime.record($0) }
+        )
+        await waitUntil { inTime.outcomes.count == 1 }
+        XCTAssertEqual(inTime.outcomes, [true])
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh)
+
+        let budgets = await MainActor.run { executor.budgets }
+        XCTAssertEqual(budgets, [.appRefresh, .processing, .shortenedAppRefresh])
+        XCTAssertEqual(budgets.map(\.historyPageLimit), [3, 10, 1])
+    }
+
+    /// A slice that ran 20 s or more is an overrun, timed on the manager's clock from the
+    /// slice's start, and a shorter one is not.
+    ///
+    /// Revert-check: the duration passed to `AppRefreshSlicePolicy.overran` in
+    /// `BackgroundSyncManager.recordAppRefreshEnd` made 0 (the long slice reads as in
+    /// time).
+    func testAppRefreshWhoseSliceRanLong_shortensTheNext_andAShortOneDoesNot() async {
+        let clock = LockedClock(start: Date(timeIntervalSince1970: 1_800_000_000))
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { call, _ in
+                clock.advance(by: call == 0 ? AppRefreshSlicePolicy.overlongRunDuration + 5 : 5)
+                return .completed
+            }
+        }
+        let manager = makeManager(authoritativeSyncExecutor: executor, now: { clock.now })
+
+        let long = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { long.record($0) }
+        )
+        await waitUntil { long.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh)
+
+        let short = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: manager.nextAppRefreshBudget(),
+            journalName: "appRefreshShortened",
+            installExpirationHandler: { _ in },
+            onComplete: { short.record($0) }
+        )
+        await waitUntil { short.outcomes.count == 1 }
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh)
+    }
+
+    /// The flag reads overrun while the slice runs, so a refresh killed after its
+    /// expiration, or by the watchdog, which reaches no completion, still shortens the
+    /// next one.
+    ///
+    /// Revert-check: the `defaults.set(true, …)` in
+    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome`'s session check (the flag
+    /// reads in time).
+    func testAppRefresh_readsAsOverrunWhileItsSliceRuns() async {
+        let suite = defaultsSuiteName!
+        let observed = await MainActor.run { ObservedFlag() }
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { _, _ in
+                observed.value = UserDefaults(suiteName: suite)?.bool(forKey: SyncConfig.lastAppRefreshOverranKey)
+                return .completed
+            }
+        }
+        let manager = makeManager(authoritativeSyncExecutor: executor)
+
+        let probe = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { probe.record($0) }
+        )
+        await waitUntil { probe.outcomes.count == 1 }
+
+        let duringSlice = await MainActor.run { observed.value }
+        XCTAssertEqual(duringSlice, true)
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .appRefresh, "Its end said in time")
+    }
+
+    /// A refresh that ran no slice decides nothing: a signed-out delivery and one that
+    /// expired before its worker started leave the last verdict as it was.
+    ///
+    /// Revert-check: the verdict written in `runBackgroundTaskOperation`'s completion hook
+    /// again (both deliveries overwrite it).
+    func testAppRefreshThatRanNoSlice_leavesTheLastVerdict() async {
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { _, _ in .completed }
+        }
+        defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
+        let signedOut = makeManager(
+            authoritativeSyncExecutor: executor,
+            authoritativeSyncIsAuthenticated: { false },
+            authoritativeSyncIsDurablySignedOut: { true }
+        )
+        let signedOutProbe = BackgroundTaskCompletionProbe()
+        signedOut.runBackgroundTaskOperation(
+            budget: .shortenedAppRefresh,
+            journalName: "appRefreshShortened",
+            installExpirationHandler: { _ in },
+            onComplete: { signedOutProbe.record($0) }
+        )
+        await waitUntil { signedOutProbe.outcomes.count == 1 }
+        XCTAssertTrue(defaults.bool(forKey: SyncConfig.lastAppRefreshOverranKey))
+
+        defaults.set(false, forKey: SyncConfig.lastAppRefreshOverranKey)
+        let manager = makeManager(authoritativeSyncExecutor: executor)
+        let preExpired = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { handler in handler() },
+            onComplete: { preExpired.record($0) }
+        )
+        await waitUntil { preExpired.outcomes.count == 1 }
+        XCTAssertFalse(defaults.bool(forKey: SyncConfig.lastAppRefreshOverranKey))
+        let calls = await MainActor.run { executor.budgetCount }
+        XCTAssertEqual(calls, 0, "Positive control: neither ran a slice")
+    }
+
+    /// An answer the executor gave without a slice (another run held the boundary, no
+    /// network, a full disk, the rate-limit wait) leaves the last verdict as it was, an
+    /// overrun or not, and a refresh refused for no network still takes the failure backoff.
+    ///
+    /// Revert-check: the `guard ranASlice` in `BackgroundSyncManager.recordAppRefreshEnd`
+    /// (each refusal writes an in-time verdict over the overrun).
+    func testAppRefreshTheExecutorAnsweredWithoutASlice_leavesTheLastVerdict() async {
+        let refusals: [BackgroundMailboxSyncExecutionResult] = [
+            .blocked(by: .foregroundIncremental),
+            .skippedNoNetwork,
+            .skippedInsufficientStorage,
+            .deferredForRateLimit
+        ]
+        for refusal in refusals {
+            for verdictBefore in [true, false] {
+                defaults.set(verdictBefore, forKey: SyncConfig.lastAppRefreshOverranKey)
+                let executor = await MainActor.run { BackgroundMailboxSyncExecutorSpy(result: refusal) }
+                let manager = makeManager(authoritativeSyncExecutor: executor)
+
+                let probe = BackgroundTaskCompletionProbe()
+                manager.runBackgroundTaskOperation(
+                    budget: .appRefresh,
+                    journalName: "appRefresh",
+                    installExpirationHandler: { _ in },
+                    onComplete: { probe.record($0) }
+                )
+                await waitUntil { probe.outcomes.count == 1 }
+
+                let calls = await MainActor.run { executor.callCount }
+                XCTAssertEqual(calls, 1, "Positive control: the executor answered \(refusal)")
+                XCTAssertEqual(
+                    defaults.bool(forKey: SyncConfig.lastAppRefreshOverranKey), verdictBefore,
+                    "\(refusal) after \(verdictBefore)"
+                )
+            }
+        }
+        XCTAssertFalse(taskScheduler.retryBackoffs.isEmpty, "Positive control: no network took the failure backoff")
+    }
+
+    /// A sign-out during the slice removed the flag with the account's sync defaults, and
+    /// the slice's end writes nothing back for an account that is gone.
+    ///
+    /// Revert-check: the `sessionStillHasTheMailbox` guard in
+    /// `BackgroundSyncManager.recordAppRefreshEnd` (the flag is written again).
+    func testAppRefreshWhoseSessionEndedDuringTheSlice_writesNoVerdict() async {
+        let suite = defaultsSuiteName!
+        let session = await MainActor.run { ObservedFlag(value: true) }
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { _, _ in
+                // What a sign-out's `clearAccountScopedSyncDefaults` does to the key.
+                UserDefaults(suiteName: suite)?.removeObject(forKey: SyncConfig.lastAppRefreshOverranKey)
+                session.value = false
+                return .completed
+            }
+        }
+        let manager = makeManager(
+            authoritativeSyncExecutor: executor,
+            authoritativeSyncIsAuthenticated: { session.value ?? false }
+        )
+
+        let probe = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { probe.record($0) }
+        )
+        await waitUntil { probe.outcomes.count == 1 }
+
+        XCTAssertNil(defaults.object(forKey: SyncConfig.lastAppRefreshOverranKey))
+    }
+
+    /// A shortened refresh is journaled under a name of its own.
+    func testJournalName_namesAShortenedRefreshApart() {
+        XCTAssertEqual(BackgroundSyncManager.journalName(for: .appRefresh), "appRefresh")
+        XCTAssertEqual(BackgroundSyncManager.journalName(for: .shortenedAppRefresh), "appRefreshShortened")
+        XCTAssertEqual(BackgroundSyncManager.journalName(for: .processing), "processing")
+    }
+
     // A BGTask handler re-arms before its Swift worker is installed. If system
     // expiration wins that installation race, the pre-cancelled worker must
     // still remove the just-submitted cadence for a durable sign-out.
@@ -1041,6 +1291,8 @@ final class BackgroundSyncManagerTests: XCTestCase {
             (.needsFollowUp, .needsFollowUp),
             (.failed, .failed),
             (.deferredForInsufficientStorage, .deferredForInsufficientStorage),
+            (.skippedNoNetwork, .failed),
+            (.skippedInsufficientStorage, .deferredForInsufficientStorage),
             (.deferredForRateLimit, .deferredForRateLimit),
             (.blocked(by: nil), .blockedRetrying),
             (.blocked(by: .foregroundIncremental), .blockedRetrying),
@@ -1949,6 +2201,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         authoritativeSyncIsAuthenticated: @escaping @MainActor @Sendable () -> Bool = { true },
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = { false },
         runJournal: BackgroundRunJournal? = nil,
+        now: @escaping @Sendable () -> Date = { Date() },
         reportExpiry: @escaping @Sendable (String) -> Void = { _ in }
     ) -> BackgroundSyncManager {
         let executor = authoritativeSyncExecutor
@@ -1972,6 +2225,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
                 return { assertions.end() }
             },
             runJournal: runJournal ?? BackgroundRunJournal(defaults: defaults),
+            now: now,
             reportExpiry: reportExpiry
         )
     }
@@ -2041,6 +2295,91 @@ private final class BackgroundMailboxSyncExecutorSpy: BackgroundMailboxSyncExecu
         budgets.append(budget)
         onPerform()
         return result
+    }
+}
+
+/// Runs each slice through a closure, given its call index and budget.
+@MainActor
+private final class ClosureBackgroundMailboxSyncExecutorSpy: BackgroundMailboxSyncExecuting {
+    private let perform: @MainActor (Int, BackgroundMailboxSyncBudget) async -> BackgroundMailboxSyncExecutionResult
+    private(set) var budgets: [BackgroundMailboxSyncBudget] = []
+    /// Read by a test's poll off the main actor.
+    private nonisolated let started = StartedSliceCount()
+
+    nonisolated var budgetCount: Int {
+        started.count
+    }
+
+    init(perform: @escaping @MainActor (Int, BackgroundMailboxSyncBudget) async -> BackgroundMailboxSyncExecutionResult) {
+        self.perform = perform
+    }
+
+    func performIncrementalSyncForBackground(
+        budget: BackgroundMailboxSyncBudget
+    ) async -> BackgroundMailboxSyncExecutionResult {
+        budgets.append(budget)
+        started.increment()
+        return await perform(budgets.count - 1, budget)
+    }
+}
+
+/// How many slices began.
+private final class StartedSliceCount: @unchecked Sendable {
+    /// `lock` guards `value`.
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.withLock { value }
+    }
+
+    func increment() {
+        lock.withLock { value += 1 }
+    }
+}
+
+/// A value a test's closures write on the main actor and the test reads back.
+@MainActor
+private final class ObservedFlag {
+    var value: Bool?
+
+    init(value: Bool? = nil) {
+        self.value = value
+    }
+}
+
+/// The expiration handler a run installed, fired when the test says.
+private final class ExpirationHandlerBox: @unchecked Sendable {
+    /// `lock` guards `handler`.
+    private let lock = NSLock()
+    private var handler: (() -> Void)?
+
+    func store(_ handler: @escaping () -> Void) {
+        lock.withLock { self.handler = handler }
+    }
+
+    func fire() {
+        let handler = lock.withLock { self.handler }
+        handler?()
+    }
+}
+
+/// A clock a test advances.
+private final class LockedClock: @unchecked Sendable {
+    /// `lock` guards `current`.
+    private let lock = NSLock()
+    private var current: Date
+
+    init(start: Date) {
+        current = start
+    }
+
+    var now: Date {
+        lock.withLock { current }
+    }
+
+    func advance(by interval: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(interval) }
     }
 }
 

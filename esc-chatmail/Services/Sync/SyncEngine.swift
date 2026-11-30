@@ -418,9 +418,9 @@ final class SyncEngine: ObservableObject, Sendable {
             log.debug("Background mailbox sync blocked by \(activeKind?.rawValue ?? "account transition")")
             return .blocked(by: activeKind)
         case .skippedNoNetwork:
-            return .failed
+            return .skippedNoNetwork
         case .skippedInsufficientStorage:
-            return .deferredForInsufficientStorage
+            return .skippedInsufficientStorage
         case .skippedRateLimitBackoff:
             return .deferredForRateLimit
         }
