@@ -650,7 +650,7 @@ final class MessageActions: ObservableObject {
                     to: conversationIDs,
                     sourceConversationId: sourceConversationId
                 ) else {
-                    Log.error("Not queuing \(mutation.operation): nothing was saved", category: .message)
+                    Log.error("Not queuing \(unredacted: mutation.operation): nothing was saved", category: .message)
                     return
                 }
                 guard outcome.changedConversationCount > 0 else {
@@ -727,7 +727,7 @@ final class MessageActions: ObservableObject {
             // A label that could not be read is not a label the store
             // lacks. Taken for one, a single archive marked the conversation
             // archived and left every message in the inbox.
-            Log.error("Failed to read a label to \(mutation.operation)", category: .coreData, error: error)
+            Log.error("Failed to read a label to \(unredacted: mutation.operation)", category: .coreData, error: error)
             return nil
         }
         if mutation.kind == .archive, mutation.isBatch, inboxLabel == nil {
@@ -752,12 +752,12 @@ final class MessageActions: ObservableObject {
             } catch {
                 // A failed read is not an empty conversation: archiving it
                 // on that say-so would leave its messages in the inbox.
-                Log.error("Failed to load messages to \(mutation.operation)", category: .coreData, error: error)
+                Log.error("Failed to load messages to \(unredacted: mutation.operation)", category: .coreData, error: error)
                 context.rollback()
                 return nil
             }
             if !mutation.isBatch, messages.isEmpty {
-                Log.warning("No messages to \(mutation.operation)", category: .message)
+                Log.warning("No messages to \(unredacted: mutation.operation)", category: .message)
                 return nil
             }
 
@@ -914,13 +914,13 @@ final class MessageActions: ObservableObject {
     ) -> [NSManagedObjectID]? {
         if objects.contains(where: { $0.objectID.isTemporaryID }) {
             guard coreDataStack.saveIfNeeded(context: coreDataStack.viewContext, caller: operation) else {
-                Log.error("Not doing \(operation): the view context could not be saved first", category: .message)
+                Log.error("Not doing \(unredacted: operation): the view context could not be saved first", category: .message)
                 return nil
             }
         }
         let objectIDs = objects.map(\.objectID)
         guard !objectIDs.contains(where: \.isTemporaryID) else {
-            Log.error("Not doing \(operation): an object has no stored row", category: .message)
+            Log.error("Not doing \(unredacted: operation): an object has no stored row", category: .message)
             return nil
         }
         return objectIDs
@@ -1210,7 +1210,7 @@ final class MessageActions: ObservableObject {
             message.localModifiedAt = modificationDate
             let staged = Self.stageMessageAction(actionType, for: message, createdAt: modificationDate, in: context)
             guard save(context, "\(actionType.rawValue) message") else {
-                Log.error("Not queuing \(actionType.rawValue): local save failed", category: .message)
+                Log.error("Not queuing \(unredacted: actionType.rawValue): local save failed", category: .message)
                 context.rollback()
                 return nil
             }

@@ -42,7 +42,7 @@ extension DatabaseMaintenanceService {
             Log.info("\(command) stopped: the maintenance run was cancelled", category: .coreData)
             return false
         } catch {
-            Log.error(failureMessage, category: .coreData, error: error)
+            Log.error(LogMessage(unredacted: failureMessage), category: .coreData, error: error)
             return false
         }
     }

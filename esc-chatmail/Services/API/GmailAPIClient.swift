@@ -619,7 +619,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                             // `authenticationError` below.
                             throw cancellation
                         } catch {
-                            Log.error("Token refresh failed during 401 recovery: \(error.localizedDescription)", category: .api)
+                            Log.error("Token refresh failed during 401 recovery: \(error: error)", category: .api)
                             throw APIError.authenticationError
                         }
                         // Even a forced refresh can come back with the token
@@ -685,7 +685,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 if Self.isCancellationOfTheAttempt(error) {
                     Log.info("\(behavior.logContext) was cancelled (attempt \(attempt)/\(allowedAttempts))", category: .api)
                 } else {
-                    Log.error("\(behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(Log.redact(error: error))", category: .api)
+                    Log.error("\(unredacted: behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(error: error)", category: .api)
                 }
 
                 // Non-idempotent requests may only be resent when a response proves the

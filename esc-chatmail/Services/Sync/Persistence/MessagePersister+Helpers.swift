@@ -512,7 +512,7 @@ extension MessagePersister {
                 )
                 return (true, modifiedConversationIDs)
             } catch {
-                Log.error("Failed to delete excluded mailbox message \(Log.hashIdentifier(id))", category: .coreData, error: error)
+                Log.error("Failed to delete excluded mailbox message \(hashed: id)", category: .coreData, error: error)
                 return (false, [])
             }
         }
@@ -550,11 +550,11 @@ extension MessagePersister {
                 // the inline image was gone for good (architecture review 2026-11,
                 // attachments-storage-disk#5).
                 if !didPersistInlineData {
-                    Log.warning("Inline attachment for message \(Log.hashIdentifier(message.id)) could not be written; left queued for recovery", category: .attachment)
+                    Log.warning("Inline attachment for message \(hashed: message.id) could not be written; left queued for recovery", category: .attachment)
                 }
             }
         } catch {
-            Log.error("Failed to create attachment for message \(Log.hashIdentifier(message.id))", category: .coreData, error: error)
+            Log.error("Failed to create attachment for message \(hashed: message.id)", category: .coreData, error: error)
         }
     }
 

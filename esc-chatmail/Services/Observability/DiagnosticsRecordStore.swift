@@ -57,12 +57,12 @@ final class DiagnosticsRecordStore: @unchecked Sendable {
     @discardableResult
     func record(kind: DiagnosticsPayloadProjection.Kind, payloadJSON: Data) -> URL? {
         guard let projected = DiagnosticsPayloadProjection.project(kind: kind, json: payloadJSON) else {
-            Log.warning("MetricKit \(kind.rawValue) payload had nothing to keep", category: .performance)
+            Log.warning("MetricKit \(unredacted: kind.rawValue) payload had nothing to keep", category: .performance)
             return nil
         }
         guard projected.count <= maxBytes else {
             Log.warning(
-                "MetricKit \(kind.rawValue) payload of \(projected.count) bytes exceeds the store's cap; not kept",
+                "MetricKit \(unredacted: kind.rawValue) payload of \(projected.count) bytes exceeds the store's cap; not kept",
                 category: .performance
             )
             return nil
@@ -76,7 +76,7 @@ final class DiagnosticsRecordStore: @unchecked Sendable {
                 return url
             } catch {
                 Log.warning(
-                    "Could not keep a MetricKit \(kind.rawValue) record: \(Log.redact(error: error))",
+                    "Could not keep a MetricKit \(unredacted: kind.rawValue) record: \(error: error)",
                     category: .performance
                 )
                 return nil
@@ -148,7 +148,7 @@ final class DiagnosticsRecordStore: @unchecked Sendable {
             do {
                 try fileManager.removeItem(at: oldest)
             } catch {
-                Log.warning("Could not prune a MetricKit record: \(Log.redact(error: error))", category: .performance)
+                Log.warning("Could not prune a MetricKit record: \(error: error)", category: .performance)
             }
             totalBytes -= size
         }
