@@ -2731,6 +2731,10 @@ final class IncrementalSyncCursorTests: XCTestCase {
             internalDate: Date(timeIntervalSince1970: now - 600),
             isFromMe: false
         )
+        // A held recovery is retried without listing while its listing is young
+        // (`PagedSyncProgress.heldCompletion`); one past the resume age lists its
+        // window again, and that window is the frozen one.
+        try await ageHeldRecoveryListing()
         apiClient.listHistoryError = APIError.historyIdExpired
         apiClient.getMessageErrors["m-rec"] = nil
         apiClient.getMessageResponses["m-rec"] = makeFullMessage(id: "m-rec")
@@ -2952,6 +2956,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
             XCTAssertEqual(apiClient.listMessagesQueries.first??.hasPrefix(expected), true)
 
             defaults.removeObject(forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+            // Past the resume age, so the retry lists its window again (as above).
+            try await ageHeldRecoveryListing()
             apiClient.listHistoryError = APIError.historyIdExpired
             apiClient.listMessagesQueries = []
             await ModificationTracker.shared.reset()
@@ -3665,11 +3671,16 @@ final class IncrementalSyncCursorTests: XCTestCase {
 
     /// A recovery page failure, a kill, and a resumed attempt whose own page
     /// is clean: the failure rode in the progress, so it is recorded in the
-    /// ledger and the cursor stays at the expired value.
+    /// ledger and the cursor stays at the expired value. The held completion
+    /// keeps the listing, ended, so the next attempt lists nothing, fetches
+    /// the ledger's message alone and advances to the first attempt's
+    /// watermark (sync-engine#5).
     ///
     /// Revert-check: use `listedResult` alone in place of
     /// `prior?.merging(into: listedResult)` in `performHistoryRecoverySync`
     /// and the resumed recovery advances to "7777" with "r1" never stored.
+    /// Drop the held branch's `progress: .heldCompletion(…)` and the held
+    /// window has no progress and the third attempt lists both pages again.
     @MainActor
     func testRecoveryFailureBeforeAKillHoldsTheResumedRecovery() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired
@@ -3693,6 +3704,11 @@ final class IncrementalSyncCursorTests: XCTestCase {
         } catch is CancellationError {
             // Expected.
         }
+        let killedListing = try await SyncWindowCheckpointStore.historyRecovery.load(
+            accountEmail: Self.myEmail,
+            in: coreDataStack.newBackgroundContext()
+        )
+        let firstListing = try XCTUnwrap(killedListing?.progress)
 
         apiClient.listHistoryError = APIError.historyIdExpired
         await ModificationTracker.shared.reset()
@@ -3711,7 +3727,36 @@ final class IncrementalSyncCursorTests: XCTestCase {
             in: coreDataStack.newBackgroundContext()
         )
         XCTAssertNotNil(held, "A held recovery keeps its window")
-        XCTAssertNil(held?.progress, "and lists it again from the first page")
+        XCTAssertEqual(
+            held?.progress,
+            .heldCompletion(watermarkHistoryId: "7777", listingStartedAt: firstListing.listingStartedAt),
+            "and its listing, ended, with the first attempt's watermark and start and no failure carried"
+        )
+
+        // Once "r1" can be fetched the retry stores it and the cursor moves
+        // to the first attempt's watermark, with nothing listed.
+        apiClient.getMessageErrors["r1"] = nil
+        apiClient.getMessageResponses["r1"] = makeFullMessage(id: "r1")
+        apiClient.listHistoryError = APIError.historyIdExpired
+        apiClient.profileResponse = GmailProfile(
+            emailAddress: Self.myEmail,
+            messagesTotal: 2,
+            threadsTotal: 2,
+            historyId: "8888"
+        )
+        await ModificationTracker.shared.reset()
+        let listedBefore = apiClient.listMessagesCallCount
+        let fetchedBefore = apiClient.getMessageCalledIds.count
+        let recovered = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(recovered.needsFollowUp)
+        XCTAssertEqual(apiClient.listMessagesCallCount - listedBefore, 0, "The held listing had ended")
+        XCTAssertEqual(Array(apiClient.getMessageCalledIds.dropFirst(fetchedBefore)), ["r1"])
+        let advanced = await fetchAccountHistoryId()
+        XCTAssertEqual(advanced, "7777")
     }
 
     /// A resumed recovery advances to its first attempt's watermark, so the
@@ -3995,7 +4040,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     }
 
     /// A replay of a held slice does not fetch again what the held run already stored
-    /// (`HeldSliceReplayFilter`): it fetches the rest, and the stored ID is not counted as
+    /// (`SliceReplayFilter`): it fetches the rest, and the stored ID is not counted as
     /// persisted, so it ends no storage backoff.
     ///
     /// Revert-check: pass `historyResult.newMessageIds` to the fetch phase in place of
@@ -4050,10 +4095,10 @@ final class IncrementalSyncCursorTests: XCTestCase {
     }
 
     /// A slice's first run fetches every ID, stored or not, as before: only a replay of a
-    /// held slice leaves stored ones out.
+    /// slice an earlier run attempted leaves stored ones out.
     ///
-    /// Revert-check: `isReplayOfHeldSlice: activeStrikes.count > 0` in
-    /// `IncrementalSyncOrchestrator` set to `true` (`m-stored` is not fetched).
+    /// Revert-check: `isReplay` in `IncrementalSyncOrchestrator` set to `true` (`m-stored` is
+    /// not fetched).
     @MainActor
     func testFirstRunOnASlice_fetchesAStoredMessage() async throws {
         try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
@@ -4068,10 +4113,93 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
     }
 
+    /// A run that stored a batch and then ended before its final save (here a quota abort,
+    /// which stages no strike; a kill, an expiry or a cancellation leave the same state) left
+    /// the next run its slice to list again. That run does not fetch again what the first
+    /// one's batch save stored: it fetches the rest, and advances (sync-persist-path#3).
+    ///
+    /// Revert-check: `sliceAttempts.wasAttempted(slicePosition)` dropped from `isReplay` in
+    /// `IncrementalSyncOrchestrator` (the second run fetches all 51 messages again).
+    @MainActor
+    func testReplayOfASliceWhoseRunEndedBeforeItsSave_doesNotFetchWhatItsBatchSaveStored() async throws {
+        let ids = (0...SyncConfig.messageBatchSize).map { String(format: "m-%03d", $0) }
+        let last = try XCTUnwrap(ids.last)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ids))
+        for id in ids {
+            apiClient.getMessageResponses[id] = makeFullMessage(id: id)
+        }
+        apiClient.getMessageErrors[last] = APIError.quotaExhausted("daily limit")
+
+        do {
+            _ = try await makeOrchestrator().performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("Positive control: the first run aborts in its second batch")
+        } catch let error as APIError {
+            guard case .quotaExhausted = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        let firstRunFetched = apiClient.getMessageCalledIds.count
+        XCTAssertEqual(firstRunFetched, ids.count, "Positive control: the first run fetched every ID")
+        let strikes = try await fetchFailureStrikes()
+        XCTAssertEqual(strikes?.count ?? 0, 0, "Positive control: the abort staged no strike")
+        let storedAfterAbort = try await storedMessageCount(ids: ids)
+        XCTAssertEqual(storedAfterAbort, SyncConfig.messageBatchSize, "Positive control: the first batch was saved")
+        let cursorAfterAbort = await fetchAccountHistoryId()
+        XCTAssertEqual(cursorAfterAbort, Self.startingHistoryId)
+
+        apiClient.getMessageErrors[last] = nil
+        await ModificationTracker.shared.reset()
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(Array(apiClient.getMessageCalledIds.dropFirst(firstRunFetched)), [last])
+        XCTAssertEqual(result.newMessagesCount, 1, "Only the message this run stored is counted")
+        XCTAssertFalse(result.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        XCTAssertNil(
+            defaults.string(forKey: SyncConfig.lastAttemptedHistorySliceKey),
+            "The advancing run removes the attempt"
+        )
+    }
+
+    /// An attempt is of one position: the cursor and the continuation token it listed from.
+    /// A run from the same cursor and a staged continuation lists a part of history no run
+    /// attempted yet, so it fetches every ID, stored or not.
+    ///
+    /// Revert-check: `pageToken:` passed `nil` in `IncrementalSyncOrchestrator`'s
+    /// `HistorySliceAttemptMarker.position(…)` (`m-stored` is not fetched).
+    @MainActor
+    func testRunFromAContinuationOfAnAttemptedCursor_fetchesAStoredMessage() async throws {
+        HistorySliceAttemptMarker(defaults: defaults).recordAttempt(
+            HistorySliceAttemptMarker.position(
+                accountEmail: Self.myEmail,
+                historyId: Self.startingHistoryId,
+                pageToken: nil
+            )
+        )
+        try await seedHistoryCheckpoint(pageToken: "page-2")
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(
+            makeSinglePageHistory(messageIds: ["m-stored"]).map { (pageToken: "page-2", response: $0.response) }
+        )
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
     /// A stored row a sync ledger row names is fetched again on a replay: a deferred row can
     /// stand beside a stored row whose body write failed.
     ///
-    /// Revert-check: drop `ledgerIds` from `HeldSliceReplayFilter.storedIdsSafeToSkip`'s
+    /// Revert-check: drop `ledgerIds` from `SliceReplayFilter.storedIdsSafeToSkip`'s
     /// candidates (`m-stored` is not fetched).
     @MainActor
     func testReplayOfAHeldSlice_fetchesAStoredMessageTheLedgerNames() async throws {
@@ -4092,7 +4220,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// A stored row an abandoned or an exhausted ledger row names is fetched again on a replay,
     /// as a deferred one's is: the ledger is read in any state.
     ///
-    /// Revert-check: `gmailMessageId IN %@` in `HeldSliceReplayFilter`'s ledger read narrowed
+    /// Revert-check: `gmailMessageId IN %@` in `SliceReplayFilter`'s ledger read narrowed
     /// with `AND state == "deferred"` (neither is fetched).
     @MainActor
     func testReplayOfAHeldSlice_fetchesStoredMessagesAbandonedOrExhaustedRowsName() async throws {
@@ -4191,7 +4319,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// message ID is still a marker is matched to its echo by the RFC Message-ID in the full
     /// payload, which only a fetch reads.
     ///
-    /// Revert-check: the record count's `guard` in `HeldSliceReplayFilter.storedIdsSafeToSkip`
+    /// Revert-check: the record count's `guard` in `SliceReplayFilter.storedIdsSafeToSkip`
     /// (`m-stored` is not fetched).
     @MainActor
     func testReplayOfAHeldSlice_whileASendRecordExists_fetchesEverything() async throws {
@@ -4217,6 +4345,35 @@ final class IncrementalSyncCursorTests: XCTestCase {
     }
 
     // MARK: - Fixture
+
+    /// Moves a held recovery's listing start back past `SyncConfig.pagedSyncResumeMaxAge`,
+    /// so the next attempt lists its frozen window again from the first page instead of
+    /// retrying the ledger alone.
+    private func ageHeldRecoveryListing() async throws {
+        let context = coreDataStack.newBackgroundContext()
+        let held = try await SyncWindowCheckpointStore.historyRecovery.load(accountEmail: Self.myEmail, in: context)
+        let window = try XCTUnwrap(held, "Positive control: the recovery was held")
+        let progress = try XCTUnwrap(window.progress, "Positive control: its listing ended")
+        try await SyncWindowCheckpointStore.historyRecovery.stageFreeze(
+            windowStart: window.windowStart,
+            progress: .heldCompletion(
+                watermarkHistoryId: progress.watermarkHistoryId,
+                listingStartedAt: Date().timeIntervalSince1970 - SyncConfig.pagedSyncResumeMaxAge - 3600
+            ),
+            accountEmail: Self.myEmail,
+            in: context
+        )
+        try await coreDataStack.saveAsync(context: context)
+    }
+
+    private func storedMessageCount(ids: [String]) async throws -> Int {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = NSFetchRequest<Message>(entityName: "Message")
+            request.predicate = NSPredicate(format: "id IN %@", ids)
+            return try context.count(for: request)
+        }
+    }
 
     private func seedStoredMessage(id: String, internalDate: Date, isFromMe: Bool) async throws {
         let context = coreDataStack.newBackgroundContext()

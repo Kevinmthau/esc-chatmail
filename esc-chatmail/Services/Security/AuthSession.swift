@@ -2449,6 +2449,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// again, once; over a retained store that is a few conversations, and it
     /// changes only a hash that was wrong.
     private func clearAccountScopedSyncDefaults() {
+        userDefaults.removeObject(forKey: SyncConfig.lastAttemptedHistorySliceKey)
         userDefaults.removeObject(forKey: SyncConfig.consecutiveFailuresKey)
         userDefaults.removeObject(forKey: SyncConfig.persistentFailedIdsKey)
         userDefaults.removeObject(forKey: SyncConfig.lastSuccessfulSyncTimeKey)

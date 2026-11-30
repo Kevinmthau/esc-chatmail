@@ -233,11 +233,17 @@ final class InitialSyncOrchestrator {
                 context: context
             )
             if completion.advancePlan?.shouldAdvance != true {
-                // Held: the retry lists the window again from its first page,
-                // with this run's failures in the ledger, so the page progress
-                // goes in this same final save and the window stays.
+                // Held: the window stays, and its listing is staged as ended,
+                // in this same final save, so the retry lists nothing and
+                // retries the ledger, where this run's failures are now, and
+                // advances to the first attempt's watermark
+                // (`PagedSyncProgress.heldCompletion`).
                 try await windowCheckpointStore.stageFreeze(
                     windowStart: listing.windowStart,
+                    progress: .heldCompletion(
+                        watermarkHistoryId: cursorHistoryId,
+                        listingStartedAt: listingStartedAt
+                    ),
                     accountEmail: profile.emailAddress,
                     in: context
                 )

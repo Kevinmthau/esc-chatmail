@@ -68,7 +68,7 @@ actor SyncFailureTracker {
     private var deferredStagingFailed = false
 
     /// Whether the last failing run's set could not be staged (`deferredStagingFailed`): a
-    /// replay then fetches its whole slice (`HeldSliceReplayFilter`), as the latch expects.
+    /// replay then fetches its whole slice (`SliceReplayFilter`), as the latch expects.
     var hasUnstagedFailingSet: Bool {
         deferredStagingFailed
     }
