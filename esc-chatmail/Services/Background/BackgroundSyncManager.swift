@@ -21,6 +21,10 @@ final class BackgroundSyncManager {
     private let authoritativeSyncReadiness: @Sendable () async -> BackgroundLaunchReadiness
     private let authoritativeSyncIsAuthenticated: @MainActor @Sendable () -> Bool
     private let authoritativeSyncIsDurablySignedOut: @MainActor @Sendable () -> Bool
+    /// Sends up to this many queued actions before the sync
+    /// (`PendingActionsManager.drainForBackgroundTask(limit:)`). What it answers is logged
+    /// and nothing else: never the task's success, its backoff or the cursor.
+    private let drainPendingActions: @Sendable (Int) async -> BackgroundPendingActionDrainOutcome
     /// Where each run's outcome is recorded (`BackgroundRunJournal`).
     private let runJournal: BackgroundRunJournal
     private let now: @Sendable () -> Date
@@ -53,6 +57,12 @@ final class BackgroundSyncManager {
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = {
             AuthSession.shared.isDurablySignedOut()
         },
+        drainPendingActions: @escaping @Sendable (Int) async -> BackgroundPendingActionDrainOutcome = { limit in
+            // The unit-test host's shared queue and run boundary are the tests' own: a suite
+            // that drives the worker passes a drain of its own.
+            guard !RuntimeEnvironment.isRunningUnitTests else { return .gated }
+            return await PendingActionsManager.shared.drainForBackgroundTask(limit: limit)
+        },
         beginSceneBackgroundAssertion: @escaping @MainActor @Sendable (
             _ onExpiration: @escaping @MainActor @Sendable () -> Void
         ) -> (@MainActor @Sendable () -> Void) = { onExpiration in
@@ -75,6 +85,7 @@ final class BackgroundSyncManager {
         self.authoritativeSyncReadiness = authoritativeSyncReadiness
         self.authoritativeSyncIsAuthenticated = authoritativeSyncIsAuthenticated
         self.authoritativeSyncIsDurablySignedOut = authoritativeSyncIsDurablySignedOut
+        self.drainPendingActions = drainPendingActions
         self.beginSceneBackgroundAssertion = beginSceneBackgroundAssertion
         self.runJournal = runJournal
         self.now = now
@@ -463,6 +474,16 @@ final class BackgroundSyncManager {
             // one whose restore keeps failing with the account still held.
             return wasDurablySignedOut ? .signedOut : .noSessionYet
         }
+
+        // Queued actions first, with the session the check above found (architecture
+        // review 2026-11, background-energy#3; Kevin, 2026-11-30), so Gmail and the user's
+        // other devices see them at this wake. Before the sync, whose run would hold the
+        // boundary the drain will not wait for, and whose history then carries their echoes.
+        // Bounded by the budget's count, sleeping nothing, and stopped by this task's expiry;
+        // what it answers changes nothing below.
+        let drained = await drainPendingActions(budget.pendingActionDrainLimit)
+        Log.info("Background pending-action drain: \(drained)", category: .background)
+        guard !Task.isCancelled else { return .cancelled }
 
         BackgroundSyncStateManager.clearContinuationState(in: defaults)
         let executor = await MainActor.run { authoritativeSyncExecutorProvider() }

@@ -53,4 +53,17 @@ enum BackgroundMailboxSyncBudget: Equatable, Sendable {
     var allowsStoreMaintenance: Bool {
         self == .processing
     }
+
+    /// How many queued actions the task sends before its sync
+    /// (`PendingActionsManager.drainForBackgroundTask(limit:)`; Kevin, 2026-11-30): ten in an
+    /// app refresh, shortened or not, whose half minute the sync shares, and fifty in a
+    /// processing task.
+    var pendingActionDrainLimit: Int {
+        switch self {
+        case .appRefresh, .shortenedAppRefresh:
+            return 10
+        case .processing:
+            return 50
+        }
+    }
 }

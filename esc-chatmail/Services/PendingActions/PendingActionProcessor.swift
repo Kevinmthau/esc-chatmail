@@ -34,6 +34,10 @@ enum PendingActionRunStopReason {
     /// budget untouched and the run ends. No timer: the next connectivity
     /// edge resumes the queue, as it does for a run that starts offline.
     case offline
+    /// A retryable failure in a background task's drain
+    /// (`PendingActionsManager.drainForBackgroundTask(limit:)`): the head was put back with
+    /// its budget untouched and the drain ends, arming nothing. Only the drain asks for it.
+    case transientFailureUncounted
 }
 
 /// The fields of a `PendingAction` that processing needs, read on the fetching
@@ -203,8 +207,17 @@ extension PendingActionsManager {
 
     /// Processes a single pending action and reports whether the processing
     /// run may continue.
+    ///
+    /// - Parameter transientFailureSpendsBudget: Whether a retryable failure spends a unit of
+    ///   the action's budget. False for a background task's drain (Kevin, 2026-11-30): with
+    ///   nobody looking, a run of 5xx or timeouts must not abandon an action. A refusal that
+    ///   is not retryable (a 4xx) abandons it either way, as before.
     @discardableResult
-    func processAction(_ action: PendingActionSnapshot, context: NSManagedObjectContext) async -> PendingActionRunDisposition {
+    func processAction(
+        _ action: PendingActionSnapshot,
+        context: NSManagedObjectContext,
+        transientFailureSpendsBudget: Bool = true
+    ) async -> PendingActionRunDisposition {
         let objectID = action.objectID
         let actionType = action.actionType
         let messageId = action.messageId
@@ -279,6 +292,13 @@ extension PendingActionsManager {
                     context: context
                 )
                 return .continueRun
+            }
+
+            guard transientFailureSpendsBudget else {
+                // A background drain's attempt: put back untouched, as for the offline case
+                // below, and the drain ends with no timer armed.
+                await updateActionStatus(objectID: objectID, status: "pending", context: context)
+                return .stopRun(.transientFailureUncounted)
             }
 
             guard networkMonitor.isConnected else {

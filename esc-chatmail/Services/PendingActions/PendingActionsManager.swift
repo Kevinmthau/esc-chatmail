@@ -49,6 +49,10 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     let coreDataStack: CoreDataStack
     let actionExecutor: ActionExecutorProtocol
     let networkMonitor: NetworkMonitorProtocol
+    /// Sync's path (`NetworkMonitorService`), which a background task's drain asks before it
+    /// sends anything. `networkMonitor` is started only by the first scheduled run
+    /// (`ensureInitialized`), which the drain never makes, and reads connected until then.
+    let syncPathIsUsable: @Sendable () -> Bool
     let syncRunCoordinator: SyncRunCoordinator
     let lifecycleHooks: PendingActionLifecycleHooks
     /// Holds one-shot repair latches. Tests inject an isolated suite.
@@ -102,6 +106,9 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     /// AuthSession path that publishes an authenticated session must call the
     /// recovery hook, or the queue stays parked until process restart.
     private var isWaitingForCredentialRecovery = false
+    /// What the drain's run did, read by `drainForBackgroundTask(limit:)` once the run's task
+    /// has returned. Never `activeProcessingOutcome`, which is the scheduled runs'.
+    private var backgroundDrainRunResult: (attempted: Int, stop: BackgroundPendingActionDrainOutcome.Stop?) = (0, nil)
     private var retryStateGeneration: UInt64 = 0
     private var hasUnconsumedTransitionReset = false
 
@@ -112,6 +119,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         self.coreDataStack = CoreDataStack.shared
         self.actionExecutor = GmailActionExecutor()
         self.networkMonitor = AppNetworkMonitor.shared
+        self.syncPathIsUsable = { NetworkMonitorService.shared.isPathUsable }
         self.syncRunCoordinator = .shared
         self.lifecycleHooks = PendingActionLifecycleHooks()
         self.oneShotRepairDefaults = .standard
@@ -149,6 +157,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         coreDataStack: CoreDataStack,
         actionExecutor: ActionExecutorProtocol = GmailActionExecutor(),
         networkMonitor: NetworkMonitorProtocol = AppNetworkMonitor.shared,
+        syncPathIsUsable: @escaping @Sendable () -> Bool = { NetworkMonitorService.shared.isPathUsable },
         syncRunCoordinator: SyncRunCoordinator = .shared,
         lifecycleHooks: PendingActionLifecycleHooks = PendingActionLifecycleHooks(),
         oneShotRepairDefaults: UserDefaults = .standard,
@@ -177,6 +186,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         self.coreDataStack = coreDataStack
         self.actionExecutor = actionExecutor
         self.networkMonitor = networkMonitor
+        self.syncPathIsUsable = syncPathIsUsable
         self.syncRunCoordinator = syncRunCoordinator
         self.lifecycleHooks = lifecycleHooks
         self.oneShotRepairDefaults = oneShotRepairDefaults
@@ -786,6 +796,107 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         }
     }
 
+    /// A background task's drain of the queue (architecture review 2026-11, background-energy#3
+    /// step 2; Kevin, 2026-11-30): sends at most `limit` actions, oldest first, so Gmail and the
+    /// user's other devices see an action queued offline or cut off by suspension at the next
+    /// background wake rather than the next time the app is opened. `BackgroundSyncManager`
+    /// calls it after its session check and before its sync, and only logs what it answers.
+    ///
+    /// Five things fail silently.
+    /// - It never calls `ensureInitialized()`: that starts the network monitor and an
+    ///   unstructured recovery task, which takes the exclusive run and leaves the background
+    ///   sync blocked (the race `authenticationDidRecover`'s parked-work gate prevents). It asks
+    ///   sync's path instead (`syncPathIsUsable`), because a request sent offline waits for
+    ///   connectivity for the read session's whole timeout.
+    /// - It takes the run only if the boundary is free (`beginRunWithTask`, which answers at
+    ///   once), never parks for it, and forwards its caller's cancellation (the task's expiry)
+    ///   to the run's task, whose request is cancelled with it and whose action is put back
+    ///   untouched.
+    /// - It sleeps no backoff and arms nothing: a retryable failure puts the action back with
+    ///   its budget untouched (`transientFailureSpendsBudget: false`) and ends the drain, and an
+    ///   account-scoped one does the same as a scheduled run does, with no retry timer and no
+    ///   park. The next foreground run, or the next wake, tries again. A refusal that is not
+    ///   retryable abandons the action, as in any run, and the abandoned banner shows it.
+    /// - It respects every gate a scheduled run does (the credential park, the authentication,
+    ///   quota and transient waits) and runs nothing while a run of this process is scheduled
+    ///   or in flight, and it writes `backgroundDrainRunResult` only, never the scheduled
+    ///   runs' outcome.
+    /// - iOS calls it from its background tasks alone; the Mac's session runs in process and
+    ///   drains the queue on every reconnect.
+    func drainForBackgroundTask(limit: Int) async -> BackgroundPendingActionDrainOutcome {
+        guard !isWaitingForCredentialRecovery,
+              authenticationRetryTask == nil,
+              quotaRetryTask == nil,
+              !transientRetryGateIsClosed(),
+              pendingProcessTask == nil,
+              !isProcessing else {
+            return .gated
+        }
+        guard syncPathIsUsable() else { return .offline }
+        guard !Task.isCancelled else { return .ran(attempted: 0, stop: .cancelled) }
+
+        backgroundDrainRunResult = (0, nil)
+        guard let syncRunTask = await syncRunCoordinator.beginRunWithTask(
+            kind: .pendingActions,
+            taskBuilder: { [weak self] syncRun in
+                Task<Void, Error> {
+                    guard let self else { return }
+                    await self.performBackgroundDrainRun(within: syncRun, limit: limit)
+                }
+            }
+        ) else {
+            return .boundaryBusy
+        }
+        await withTaskCancellationHandler {
+            _ = try? await syncRunTask.task.value
+        } onCancel: {
+            syncRunTask.task.cancel()
+        }
+        await syncRunCoordinator.endRun(syncRunTask.run)
+        let result = backgroundDrainRunResult
+        return .ran(attempted: result.attempted, stop: result.stop)
+    }
+
+    /// The drain's run: the scheduled run's steps (the stale-processing recovery, then the
+    /// oldest action first), bounded by `limit`, spending no budget on a retryable failure.
+    private func performBackgroundDrainRun(within syncRun: SyncRun, limit: Int) async {
+        guard await syncRunCoordinator.isActiveRun(syncRun) else {
+            backgroundDrainRunResult = (0, .cancelled)
+            return
+        }
+        guard await hasActionsNeedingProcessing(within: syncRun) else { return }
+        _ = await recoverStuckProcessingActions(within: syncRun)
+
+        let context = coreDataStack.newBackgroundContext()
+        var attempted = 0
+        var stop: BackgroundPendingActionDrainOutcome.Stop?
+        while true {
+            guard !Task.isCancelled else {
+                stop = .cancelled
+                break
+            }
+            guard let action = await fetchNextPendingAction(context: context) else { break }
+            guard attempted < limit else {
+                stop = .limitReached
+                break
+            }
+            attempted += 1
+            switch await processAction(action, context: context, transientFailureSpendsBudget: false) {
+            case .continueRun:
+                continue
+            case .stopRun(.cancelled):
+                stop = .cancelled
+            case .stopRun(.authenticationError), .stopRun(.credentialsRevoked), .stopRun(.quotaExhausted):
+                stop = .accountUnavailable
+            case .stopRun(.transientFailureUncounted), .stopRun(.transientFailure), .stopRun(.offline):
+                stop = .transientFailure
+            }
+            break
+        }
+        backgroundDrainRunResult = (attempted, stop)
+        await cleanupCompletedActions(context: context)
+    }
+
     private func processAllPendingActionsWithOutcome() async -> PendingActionProcessingResult {
         let generationBeforeRunAcquisition = retryStateGeneration
         ensureInitialized()
@@ -891,7 +1002,10 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
                     abandonedHead: abandonedHead,
                     rowID: rowID
                 )
-            case .stopRun(.offline):
+            case .stopRun(.offline), .stopRun(.transientFailureUncounted):
+                // The second is the background drain's alone (this run passes no
+                // `transientFailureSpendsBudget`); it would end the run with nothing armed, as
+                // offline does.
                 activeProcessingOutcome = .offline
             }
             break
