@@ -104,13 +104,16 @@ final class ConversationListViewModel: ObservableObject {
         // Constructed (not injected) here so its `.syncCompleted` re-arm
         // subscription exists from view-model init — the coordinator's own
         // requirement that a sync finishing before first appear still re-arms.
+        // The per-launch passes only: the mailbox-wide ones are the app's
+        // (`MailboxLaunchPassService`), so each pass has one runner.
         self.launchRepairCoordinator = ConversationLaunchRepairCoordinator(
             storage: resolvedDependencies.storage,
             conversationManager: resolvedDependencies.conversationManager,
             syncWaiter: resolvedDependencies.syncWaiter,
             notificationCenter: resolvedDependencies.notificationCenter,
             repairTaskPriority: resolvedDependencies.launchRepairTaskPriority,
-            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained
+            deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained,
+            passes: .perLaunch
         )
         self.windowProvider = windowProvider
         self.loadedConversationLimit = windowProvider.initialLimit
@@ -485,13 +488,6 @@ final class ConversationListViewModel: ObservableObject {
     /// Forwarder: the launch passes live in
     /// `ConversationLaunchRepairCoordinator`; kept so existing call sites and
     /// tests keep driving them through the view model.
-    func refreshConversationNames() {
-        launchRepairCoordinator.refreshConversationNames()
-    }
-
-    /// Forwarder: the launch passes live in
-    /// `ConversationLaunchRepairCoordinator`; kept so existing call sites and
-    /// tests keep driving them through the view model.
     func repairMissingConversationPreviews() {
         launchRepairCoordinator.repairMissingConversationPreviews()
     }
@@ -527,6 +523,7 @@ final class ConversationListViewModel: ObservableObject {
         // deferredSetup, so a sheet or push in its 0.5s window used to kill
         // these before they ever ran. Both own per-launch guards and start on
         // background-priority awaits, so they cost the initial render nothing.
+        // The per-launch passes only (`launchRepairCoordinator`'s `.perLaunch`).
         launchRepairCoordinator.runLaunchRepairsIfNeeded()
 
         // Defer non-critical work to avoid blocking initial render

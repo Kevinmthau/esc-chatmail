@@ -235,6 +235,40 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         withExtendedLifetime(coordinator) {}
     }
 
+    /// Each coordinator runs only its own passes, so each pass has one runner: the list's
+    /// (`.perLaunch`) starts none of the mailbox-wide ones, and the app's (`.mailboxWide`) none
+    /// of the per-launch ones. A pass that starts waits for sync before its first batch, which is
+    /// what this counts; each coordinator's own pass is the control.
+    ///
+    /// Revert-check: dropping the `passes.contains(.mailboxWide)` guard from
+    /// `ConversationLaunchRepairCoordinator.refreshConversationNames` fails the first
+    /// `XCTAssertEqual`, and the `passes.contains(.perLaunch)` guard from
+    /// `repairListConversationTitles` the second.
+    func testEachCoordinator_runsOnlyItsOwnPasses() async throws {
+        _ = ConversationBuilder().withDisplayName("Unknown Contact").visible().build(in: viewContext)
+        try viewContext.save()
+
+        let perLaunch = makeCoordinator(passes: .perLaunch)
+        perLaunch.refreshConversationNames()
+        perLaunch.repairPersistedChatPreviews()
+        perLaunch.backfillRichContentVerdicts()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, 0, "The list's coordinator starts no mailbox-wide pass")
+        perLaunch.repairListConversationTitles()
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls >= 1 }
+        await perLaunch.waitForListConversationTitleRepairCompletion()
+
+        let waitsBefore = syncWaiter.waitForCurrentSyncToCompleteCalls
+        let mailboxWide = makeCoordinator(passes: .mailboxWide)
+        mailboxWide.repairListConversationTitles()
+        mailboxWide.repairMissingConversationPreviews()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, waitsBefore, "The app's coordinator starts no per-launch pass")
+        mailboxWide.refreshConversationNames()
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls > waitsBefore }
+        await mailboxWide.waitForConversationNameRefreshCompletion()
+    }
+
     // Revert-check: the guard-let on repairIdentifierDerivedListConversationTitles' nil return in ConversationLaunchRepairCoordinator.repairListConversationTitles — reverted to treating a failed scan as a zero-candidate scan, the first run latches hasCompletedListConversationTitleRepair and the re-run poll below never observes a second sync wait.
     func testRepairListConversationTitles_fetchFailureDoesNotLatchCompletionAndStaysArmed() async throws {
         let failingContext = try FailingReadStore.makeFailingContext()
@@ -779,7 +813,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     ///   saves through the stack.
     private func makeCoordinator(
         makeBackgroundContext: (() -> NSManagedObjectContext)? = nil,
-        saveSeam: LockedSaveSeam? = nil
+        saveSeam: LockedSaveSeam? = nil,
+        passes: ConversationLaunchRepairCoordinator.Passes = .all
     ) -> ConversationLaunchRepairCoordinator {
         let stack: TestCoreDataStack = self.stack
         return ConversationLaunchRepairCoordinator(
@@ -797,7 +832,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) },
+            passes: passes
         )
     }
 
