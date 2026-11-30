@@ -134,30 +134,16 @@ final class SyncReconciliation: Sendable {
 
     // MARK: - Missed Message Detection
 
-    /// Checks for messages that might have been missed by history sync
-    /// - Parameters:
-    ///   - context: Core Data context to check against
-    ///   - installTimestamp: App install timestamp to avoid fetching pre-install messages
-    /// - Returns: Message IDs that exist in Gmail but not locally
-    func checkForMissedMessages(
-        in context: NSManagedObjectContext,
-        installTimestamp: TimeInterval
-    ) async -> [String] {
-        await checkForMissedMessagesWithDiagnostics(
-            in: context,
-            installTimestamp: installTimestamp
-        ).missingIds
-    }
-
     /// Lists the window's recent IDs and answers those the store lacks. It
     /// writes no cursor: the result's `cursorUpdate` is for the run to apply
     /// once it has saved.
     ///
     /// - Parameter listsNewestPageOnly: one list call of at most
-    ///   `SyncConfig.reconciliationPageSize` IDs, resuming no stored cursor
-    ///   and changing none (an app refresh, whose half minute cannot hold up
-    ///   to five pages of listing; background-energy#1). The next larger
-    ///   sync's check lists the window as before.
+    ///   `SyncConfig.reconciliationPageSize` IDs that resumes no stored cursor
+    ///   (an app refresh, whose half minute cannot hold up to five pages of
+    ///   listing; background-energy#1). Where that page has a next one, the
+    ///   update keeps the stored cursors and adds one at it, which the next
+    ///   larger sync's check resumes (`fetchNewestPageOnly`).
     func checkForMissedMessagesWithDiagnostics(
         in context: NSManagedObjectContext,
         installTimestamp: TimeInterval,
@@ -228,8 +214,16 @@ final class SyncReconciliation: Sendable {
             )
         } catch let failure as ResumeFailure {
             log.error("Reconciliation check failed", error: failure.underlying)
+            // What was listed before the failure is checked as any listing is.
+            // The run still records the sync, so the next check lists only from
+            // then on, and the window's newest page, which no cursor names, would
+            // never be listed again; the failed cursor is kept for the rest.
+            diagnostics.missedMessageCandidatesChecked = failure.listedIds.count
+            diagnostics.resumedMissedMessageWindow = true
+            let missingIds = await findMissingMessages(ids: failure.listedIds, in: context)
+            diagnostics.missedMessagesFound = missingIds.count
             return MissedMessageReconciliationResult(
-                missingIds: [],
+                missingIds: missingIds,
                 diagnostics: diagnostics,
                 cursorUpdate: failure.cursorUpdate
             )
@@ -253,20 +247,53 @@ final class SyncReconciliation: Sendable {
         let cursorUpdate: MissedMessageCursorUpdate
     }
 
-    /// A resumed listing that failed part-way, with the cursors the check
-    /// would keep after it.
+    /// A resumed listing that failed part-way, with the IDs it listed before
+    /// the failure and the cursors the check would keep after it.
     private struct ResumeFailure: Error {
         let underlying: Error
+        let listedIds: [String]
         let cursorUpdate: MissedMessageCursorUpdate
     }
 
+    /// The newest page alone, in one list call. Where it has a next page, the
+    /// update keeps the stored cursors and adds one at that page, unless a
+    /// stored cursor already continues this query (the resuming check's rule
+    /// for its overflow cursor). The refresh records the sync, so the next
+    /// check lists only from then on, and without the cursor nothing would
+    /// list the window's older pages again. No stored cursor is resumed: that
+    /// is the larger sync's.
     private func fetchNewestPageOnly(query: String, maxCount: Int) async throws -> RecentMessageIDFetchResult {
-        let window = try await fetchMessageIdWindow(query: query, startPageToken: nil, maxCount: maxCount)
+        guard maxCount > 0 else {
+            return RecentMessageIDFetchResult(ids: [], wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
+        }
+        let (messageIds, nextPageToken) = try await messageFetcher.listMessages(
+            query: query,
+            pageToken: nil,
+            maxResults: maxCount
+        )
+        var seenIds = Set<String>()
+        let ids = messageIds.filter { seenIds.insert($0).inserted }
+        guard let nextPageToken, !nextPageToken.isEmpty else {
+            return RecentMessageIDFetchResult(ids: ids, wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
+        }
+        let storedCursors = loadMissedMessageReconciliationCursors()
+        let cursors = storedCursors.contains(where: { $0.query == query })
+            ? storedCursors
+            : storedCursors + [
+                MissedMessageReconciliationCursor(
+                    query: query,
+                    pageToken: nextPageToken,
+                    startedAt: Date().timeIntervalSince1970
+                )
+            ]
+        log.warning(
+            "Reconciliation capped at \(ids.count) recent messages in an app refresh; a later sync lists the remaining pages"
+        )
         return RecentMessageIDFetchResult(
-            ids: window.ids,
-            wasCapped: window.nextPageToken != nil,
+            ids: ids,
+            wasCapped: true,
             resumedFromCursor: false,
-            cursorUpdate: .unchanged
+            cursorUpdate: MissedMessageCursorUpdate(cursors: cursors)
         )
     }
 
@@ -402,6 +429,7 @@ final class SyncReconciliation: Sendable {
                 let remainingCursors = nextIndex < cursors.endIndex ? cursors[nextIndex...] : cursors[cursors.endIndex...]
                 throw ResumeFailure(
                     underlying: error,
+                    listedIds: ids,
                     cursorUpdate: resumeCursorsAfterResumeFailure(
                         error: error,
                         priorCursors: Array(cursors[..<index]),

@@ -129,6 +129,8 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     private(set) var searchAllMessagesQueries: [String] = []
     private(set) var listMessagesLastMaxResults: Int?
     private(set) var listMessagesLastPageToken: String?
+    /// Every listMessages() page token in call order (nil for a first page).
+    private(set) var listMessagesPageTokens: [String?] = []
 
     private(set) var getMessageCallCount = 0
     private(set) var getMessageCalledIds: [String] = []
@@ -237,6 +239,7 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             searchAllMessagesQueries = []
             listMessagesLastMaxResults = nil
             listMessagesLastPageToken = nil
+            listMessagesPageTokens = []
             getMessageCallCount = 0
             getMessageCalledIds = []
             getMessageCalledFormats = []
@@ -273,6 +276,7 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             listMessagesQueries.append(query)
             listMessagesLastMaxResults = maxResults
             listMessagesLastPageToken = pageToken
+            listMessagesPageTokens.append(pageToken)
             endpointCallOrder.append("listMessages")
             return artificialDelay
         }

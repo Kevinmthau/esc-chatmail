@@ -12,6 +12,12 @@ import Foundation
 /// refreshes instead of being replayed by each. The next refresh that ends in
 /// time takes the full slice again.
 ///
+/// The verdict is written by `BackgroundSyncManager` around the slice alone:
+/// `true` as the slice starts, so a refresh killed after its expiry still
+/// counts, then the verdict as it ends, timed on the wall clock from the
+/// slice's start. A refresh that ran no slice (blocked, signed out, cancelled
+/// first) writes nothing.
+///
 /// The shortening is the slice's page limit alone. Never a deadline inside a
 /// phase, and never an early save: either would advance the checkpoint over a
 /// part of a page's IDs or split the final save.

@@ -194,7 +194,16 @@ final class BackgroundSyncManager {
 
     private func handleAppRefresh(task: BGAppRefreshTask) {
         taskScheduler.scheduleAppRefresh()
-        runBackgroundTask(task, budget: nextAppRefreshBudget())
+        let budget = nextAppRefreshBudget()
+        if budget == .shortenedAppRefresh {
+            // A warning, so a Release build says it: a refresh that keeps taking the
+            // shortened slice is otherwise silent.
+            Log.warning(
+                "App refresh takes the shortened slice: the last one expired or ran \(Int(AppRefreshSlicePolicy.overlongRunDuration)) s or more",
+                category: .background
+            )
+        }
+        runBackgroundTask(task, budget: budget)
     }
 
     /// The next app refresh's budget: shortened after one that expired or ran
@@ -214,7 +223,7 @@ final class BackgroundSyncManager {
     private func runBackgroundTask(_ task: BGTask, budget: BackgroundMailboxSyncBudget) {
         runBackgroundTaskOperation(
             budget: budget,
-            journalName: budget.isAppRefresh ? "appRefresh" : "processing",
+            journalName: Self.journalName(for: budget),
             installExpirationHandler: { handler in
                 task.expirationHandler = handler
             },
@@ -222,6 +231,16 @@ final class BackgroundSyncManager {
                 task.setTaskCompleted(success: success)
             }
         )
+    }
+
+    /// The run's name in `BackgroundRunJournal`: a shortened refresh is named apart, so
+    /// Share Diagnostics shows a device stuck on it.
+    static func journalName(for budget: BackgroundMailboxSyncBudget) -> String {
+        switch budget {
+        case .shortenedAppRefresh: return "appRefreshShortened"
+        case .appRefresh: return "appRefresh"
+        case .processing: return "processing"
+        }
     }
 
     /// Closure-based core keeps the BGTask-only lifecycle ordering directly
@@ -235,9 +254,6 @@ final class BackgroundSyncManager {
         let startedAt = now()
         let journal = runJournal
         let now = self.now
-        // `UserDefaults` is thread-safe but not `Sendable`; the completion
-        // hook below writes one key with it.
-        nonisolated(unsafe) let defaults = self.defaults
         journal.recordStart(task: journalName, startedAt: startedAt)
         let lifecycleState = BackgroundTaskLifecycleState()
         let latch = BackgroundTaskCompletionLatch(
@@ -284,27 +300,34 @@ final class BackgroundSyncManager {
             let result = await backgroundTask.value
             latch.complete(success: result.outcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
-                let endedAt = now()
                 journal.record(
                     task: journalName,
                     startedAt: startedAt,
-                    endedAt: endedAt,
+                    endedAt: now(),
                     outcome: result.outcome,
                     storeDeferralReason: result.storeDeferralReason,
                     reported: reported,
                     expired: didExpire
                 )
-                if budget.isAppRefresh {
-                    defaults.set(
-                        AppRefreshSlicePolicy.overran(
-                            expired: didExpire,
-                            duration: endedAt.timeIntervalSince(startedAt)
-                        ),
-                        forKey: SyncConfig.lastAppRefreshOverranKey
-                    )
-                }
             }
         }
+    }
+
+    /// Records whether an app refresh's slice overran (`AppRefreshSlicePolicy`), timed on
+    /// `now`, the wall clock, from the slice's start: a refresh blocked, signed out or
+    /// cancelled before its slice records nothing, and its readiness wait is not counted.
+    /// Not written once the session the slice ran in has lost the mailbox: a sign-out
+    /// meanwhile removed the key with that account's sync defaults, and the verdict was
+    /// that account's. HONEST SCOPE: a sign-out and a sign-in to another account inside
+    /// one refresh would still hand the verdict on, which shortens one refresh.
+    private func recordAppRefreshSliceEnd(startedAt: Date, expired: Bool) async {
+        let duration = now().timeIntervalSince(startedAt)
+        let sessionStillHasTheMailbox = await MainActor.run { authoritativeSyncIsAuthenticated() }
+        guard sessionStillHasTheMailbox else { return }
+        defaults.set(
+            AppRefreshSlicePolicy.overran(expired: expired, duration: duration),
+            forKey: SyncConfig.lastAppRefreshOverranKey
+        )
     }
 
     /// Executes the authoritative model-v3 sync and preserves structured task
@@ -404,7 +427,18 @@ final class BackgroundSyncManager {
         BackgroundSyncStateManager.clearContinuationState(in: defaults)
         let executor = await MainActor.run { authoritativeSyncExecutorProvider() }
         guard !Task.isCancelled else { return .cancelled }
+        let sliceStartedAt = now()
+        if budget.isAppRefresh {
+            // Overran until its end says otherwise: a refresh killed after its expiry,
+            // or by the watchdog, reaches no line below and must still shorten the
+            // next one.
+            defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
+        }
         let result = await executor.performIncrementalSyncForBackground(budget: budget)
+        if budget.isAppRefresh {
+            // Only an expiration cancels the worker.
+            await recordAppRefreshSliceEnd(startedAt: sliceStartedAt, expired: Task.isCancelled)
+        }
         // The system asked an expired task to stop: the handlers already queued
         // the next ordinary cycle before this run started, so schedule nothing.
         guard !Task.isCancelled else { return .cancelled }
