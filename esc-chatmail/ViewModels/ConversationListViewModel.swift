@@ -75,8 +75,8 @@ final class ConversationListViewModel: ObservableObject {
     /// Set when a window fetch failed and the window on screen is the one from before
     /// it: the next `.syncCompleted` reloads, and only then (`retryOwedWindowReload`),
     /// never every sync, which would refetch the whole window on the main thread after
-    /// each one.
-    private var windowReloadOwed = false
+    /// each one. Readable for tests, which ask whether a failure owed it.
+    private(set) var windowReloadOwed = false
     /// Emails already handed to the person/avatar prefetchers for the current
     /// window generation. Reset when the query changes or the store is
     /// invalidated wholesale, so a genuinely fresh window prefetches again.
@@ -606,6 +606,10 @@ final class ConversationListViewModel: ObservableObject {
 
     func loadMoreIfNeeded(currentItem item: ConversationListItem) {
         guard !listStore.isComplete else { return }
+        // A page would read the new filter's rows past the old filter's window, and under
+        // Contacts with no set yet answer an empty, complete page that latched the old
+        // window as final. The switch reloads the window when the set is read.
+        guard !filterService.filterChangeAwaitsContactSet else { return }
         // Page only when the appearing row sits within preloadThreshold of the
         // window's end; a row that is no longer in the window pages nothing.
         let pagingTriggerItems = filteredConversationItems.suffix(windowProvider.preloadThreshold)
@@ -622,12 +626,12 @@ final class ConversationListViewModel: ObservableObject {
 
     /// Fills the window up to the limit with the rows past its edge, and returns whether it
     /// was read: one keyset page of the missing rows (`ConversationWindowProvider.fetchPage`)
-    /// where the query's store predicate is exact (`pagesByKeyset`) and the window ends at a
-    /// known row (`ConversationListStore.pageStartKey`), else the full reload. Until
-    /// 2026-11-28 a page, and the backfill after a removal, reloaded and re-snapshotted the
-    /// whole window from its first row on the main thread (architecture review 2026-11,
-    /// conversation-list-ui#3). A search and the contact filters keep the full reload: their
-    /// rows are re-checked in memory, so the store's next rows are not the window's.
+    /// where the window ends at a known row (`ConversationListStore.pageStartKey`), else the
+    /// full reload. Until 2026-11-28 a page, and the backfill after a removal, reloaded and
+    /// re-snapshotted the whole window from its first row on the main thread (architecture
+    /// review 2026-11, conversation-list-ui#3), and under a search or a contact filter until
+    /// 2026-11-29, whose page is the in-memory scan begun after the edge
+    /// (conversation-list-ui#2).
     ///
     /// A failed page keeps the window as it is, open, and owes the reload a failed full
     /// fetch owes (`windowReloadOwed`).
@@ -636,11 +640,7 @@ final class ConversationListViewModel: ObservableObject {
         guard observedConversationContext != nil else { return false }
         let missingCount = loadedConversationLimit - listStore.visibleItems.count
         guard missingCount > 0 else { return true }
-        guard windowProvider.pagesByKeyset(
-            searchText: searchService.debouncedSearchText,
-            filter: filterService.currentFilter
-        ),
-        let pageStart = listStore.pageStartKey else {
+        guard let pageStart = listStore.pageStartKey else {
             return reloadConversationWindowFromStore()
         }
 
@@ -650,7 +650,10 @@ final class ConversationListViewModel: ObservableObject {
                 in: conversationContext,
                 after: pageStart,
                 limit: missingCount,
+                searchText: searchService.debouncedSearchText,
+                searchCardAddresses: searchService.cardAddresses,
                 filter: filterService.currentFilter,
+                canMatchCurrentFilter: canCurrentFilterMatchConversations,
                 matchesVisibility: matchesVisibleConversation(_:)
             )
         } catch {
@@ -765,7 +768,9 @@ final class ConversationListViewModel: ObservableObject {
     private func backfillConversationWindowIfNeeded() -> Bool {
         guard observedConversationContext != nil,
               !listStore.isComplete,
-              listStore.visibleItems.count < loadedConversationLimit else {
+              listStore.visibleItems.count < loadedConversationLimit,
+              // As for a page (`loadMoreIfNeeded`): the switch's reload fills the window.
+              !filterService.filterChangeAwaitsContactSet else {
             return false
         }
 
