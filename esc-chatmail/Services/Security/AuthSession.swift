@@ -675,7 +675,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
                         defer { continuation.resume() }
 
                         if let error {
-                            Log.warning("Failed to restore previous sign-in: \(error.localizedDescription)", category: .auth)
+                            Log.warning("Failed to restore previous sign-in: \(error: error)", category: .auth)
                         }
 
                         guard let self else { return }
@@ -736,7 +736,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
                                 // that failed, until an attempt can check the mailbox.
                                 let stageName = (error as? AuthError)?.localAccountIsolationStage?.rawValue ?? "unclassified"
                                 Log.warning(
-                                    "Launch restore kept the session: the mailbox could not be checked (\(stageName))",
+                                    "Launch restore kept the session: the mailbox could not be checked (\(unredacted: stageName))",
                                     category: .auth
                                 )
                                 restoredUser.restoreOutcome = .retryableFailure
@@ -1975,7 +1975,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         do {
             try await cleanupHTMLContent()
         } catch {
-            Log.error("Failed to roll back account work after \(failureContext)", category: .auth, error: error)
+            Log.error("Failed to roll back account work after \(unredacted: failureContext)", category: .auth, error: error)
         }
     }
 
@@ -2416,7 +2416,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         } catch {
             // Keep localStoreResetRequiredKey set. Interactive sign-in and
             // restore both fail closed until store and attachment cleanup succeed.
-            Log.error(failureMessage, category: .coreData, error: error)
+            Log.error(LogMessage(unredacted: failureMessage), category: .coreData, error: error)
             return false
         }
     }

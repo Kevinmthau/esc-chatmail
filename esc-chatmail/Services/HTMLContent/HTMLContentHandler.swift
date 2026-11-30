@@ -183,27 +183,19 @@ final class HTMLContentHandler: @unchecked Sendable {
     /// reset marker again and the whole durable cleanup ran a second time over a
     /// store that was already empty (architecture review 2026-11,
     /// account-boundary-auth#3). A closed boundary admits no writer and the gate
-    /// runs under the auth-transition gate, so the listing is accurate. It lists
-    /// the live directory only: a sign-out's tombstone is a sibling of it, never
-    /// inside it, and is not another account's HTML. Only a missing directory is
-    /// "no files"; any other error throws, because an unreadable directory does
-    /// not prove another account's bodies are absent.
+    /// runs under the auth-transition gate, so the answer is accurate. It looks
+    /// in the live directory only: a sign-out's tombstone is a sibling of it,
+    /// never inside it, and is not another account's HTML. Only a missing
+    /// directory is "no files"; any other error throws, because an unreadable
+    /// directory does not prove another account's bodies are absent.
+    ///
+    /// It reads up to the first entry and no further (`DirectoryEntryProbe`,
+    /// architecture review 2026-11, concurrency-model#4, step 2). Until
+    /// 2026-11-29 it listed the whole directory, one name for every stored body,
+    /// with the boundary's lock held, which every body read and write takes.
     func hasStoredHTMLFiles() throws -> Bool {
         try accountBoundary.inspect {
-            do {
-                let contents = try FileManager.default.contentsOfDirectory(
-                    at: messagesDirectory,
-                    includingPropertiesForKeys: nil
-                )
-                return !contents.isEmpty
-            } catch let error as CocoaError
-                where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-                return false
-            } catch {
-                // Protection, permission, and I/O failures do not prove that
-                // another account's canonical HTML is absent.
-                throw error
-            }
+            try DirectoryEntryProbe.hasAnyEntry(at: messagesDirectory)
         }
     }
 
@@ -313,7 +305,7 @@ final class HTMLContentHandler: @unchecked Sendable {
             }
             return .saved(savedURL)
         } catch {
-            Log.error("Failed to save HTML for message \(Log.hashIdentifier(messageId))", category: .general, error: error)
+            Log.error("Failed to save HTML for message \(hashed: messageId)", category: .general, error: error)
             return .writeFailed(error)
         }
     }
@@ -360,7 +352,7 @@ final class HTMLContentHandler: @unchecked Sendable {
                 invalidateCaches(for: url)
                 return nil
             }
-            Log.error("Failed to load HTML from \(url)", category: .general, error: error)
+            Log.error("Failed to load HTML from \(url: url)", category: .general, error: error)
             return nil
         }
     }

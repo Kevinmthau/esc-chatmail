@@ -106,36 +106,29 @@ actor HistoryProcessor {
         guard !excludedMessageIDs.isEmpty else { return [] }
 
         return try await context.perform {
-            let markerIDs = [
-                OutboundSendRemoteState.inFlightMessageID,
-                OutboundSendRemoteState.ambiguousMessageID
-            ]
+            // In-flight and ambiguous markers only, whatever the thread
+            // column holds: a Not-sent record admits nothing here.
+            let markers: [OutboundSendRecordState.Marker] = [.inFlight, .ambiguous]
             let request = OutboundSendMutationRecord.fetchRequest()
             request.predicate = NSCompoundPredicate(
                 orPredicateWithSubpredicates: [
-                    NSPredicate(
-                        format: "remoteCommittedMessageId IN %@",
-                        Array(excludedMessageIDs)
-                    ),
-                    NSPredicate(
-                        format: "remoteCommittedMessageId IN %@",
-                        markerIDs
-                    )
+                    OutboundSendRecordState.predicate(committedToAnyOf: Array(excludedMessageIDs)),
+                    OutboundSendRecordState.predicate(messageIDColumnHoldsAnyOf: markers)
                 ]
             )
             request.includesPendingChanges = true
 
             let mutationRecords = try context.fetch(request)
             let exactRemoteMessageIDs = Set<String>(mutationRecords.compactMap { record in
-                guard let remoteMessageID = record.remoteCommittedMessageId,
+                guard let remoteMessageID = record.remoteCommittedGmailMessageID,
                       excludedMessageIDs.contains(remoteMessageID) else {
                     return nil
                 }
                 return remoteMessageID
             })
             guard mutationRecords.contains(where: {
-                guard let messageID = $0.remoteCommittedMessageId else { return false }
-                return markerIDs.contains(messageID)
+                guard let marker = $0.localMarker else { return false }
+                return markers.contains(marker)
             }) else {
                 return exactRemoteMessageIDs
             }
