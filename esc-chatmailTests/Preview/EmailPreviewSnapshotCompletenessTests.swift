@@ -8,7 +8,7 @@ import XCTest
 /// (architecture review 2026-11, `web-content-rendering#3`): the real renderer reports whether
 /// its capture is complete, leaving out what no later render could change, the cache keeps an
 /// incomplete one in memory for a bounded time only, and the card shows it without falling back
-/// to a live web view. Every real render retries WebKit startup timeouts
+/// to a live web view. Every real render retries WebKit startup timeouts and process failures
 /// (`renderRetryingWebKitStartupTimeouts`).
 @MainActor
 final class EmailPreviewSnapshotCompletenessTests: XCTestCase {

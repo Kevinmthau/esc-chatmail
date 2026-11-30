@@ -41,16 +41,14 @@ struct DeliveryUnknownProbe {
     ) async throws -> Outcome {
         let candidates = try await context.perform {
             let request = OutboundSendMutationRecord.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "remoteCommittedMessageId == %@",
-                OutboundSendRemoteState.ambiguousMessageID
+            request.predicate = OutboundSendRecordState.predicate(
+                messageIDColumnHoldsAnyOf: [.ambiguous]
             )
             request.includesPendingChanges = true
             return try context.fetch(request).map {
                 DeliveryUnknownProbePolicy.Candidate(
                     optimisticMessageID: $0.id,
-                    remoteCommittedMessageId: $0.remoteCommittedMessageId,
-                    remoteCommittedThreadId: $0.remoteCommittedThreadId,
+                    recordState: $0.recordState,
                     admittedAt: $0.admittedAt,
                     deliveryProbedAt: $0.deliveryProbedAt
                 )

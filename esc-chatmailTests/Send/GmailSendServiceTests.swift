@@ -19,6 +19,9 @@ final class GmailSendServiceTests: XCTestCase {
     private var apiClient: MockGmailAPIClient!
     private var authSession: AuthSession!
     private var sendService: GmailSendService!
+    /// The deterministic Message-ID every direct send here passes: the
+    /// service takes no default (invariant-enforcement#4).
+    private static let testMessageID = MimeBuilder.messageId(forOptimisticMessageID: "send-service-test")
 
     override func setUp() {
         super.setUp()
@@ -50,7 +53,9 @@ final class GmailSendServiceTests: XCTestCase {
         let result = try await sendService.sendNew(
             to: ["to@example.com"],
             body: "Hello world",
-            subject: "Subject"
+            subject: "Subject",
+            messageId: Self.testMessageID,
+            beforeTransmission: {}
         )
 
         XCTAssertEqual(result.messageId, "sent-id")
@@ -69,7 +74,8 @@ final class GmailSendServiceTests: XCTestCase {
             to: ["to@example.com"],
             body: "Hello world",
             subject: "Subject",
-            messageId: messageID
+            messageId: messageID,
+            beforeTransmission: {}
         )
 
         let rawMessage = try XCTUnwrap(
@@ -88,7 +94,8 @@ final class GmailSendServiceTests: XCTestCase {
             to: ["to@example.com"],
             body: "Hello world",
             subject: "Subject",
-            messageId: injectedMessageID
+            messageId: injectedMessageID,
+            beforeTransmission: {}
         )
 
         let mime = try decodedMIMEFromFirstSendCall()
@@ -108,7 +115,8 @@ final class GmailSendServiceTests: XCTestCase {
             to: ["to@example.com"],
             body: "Hello world",
             subject: "Subject",
-            messageId: messageID
+            messageId: messageID,
+            beforeTransmission: {}
         )
 
         let mime = try decodedMIMEFromFirstSendCall()
@@ -239,7 +247,9 @@ final class GmailSendServiceTests: XCTestCase {
         _ = try await sendService.sendNew(
             to: [injectedRecipient],
             body: "Hello world",
-            subject: "Subject"
+            subject: "Subject",
+            messageId: Self.testMessageID,
+            beforeTransmission: {}
         )
 
         let mime = try decodedMIMEFromFirstSendCall()
@@ -1068,7 +1078,9 @@ final class GmailSendServiceTests: XCTestCase {
             subject: "Re: Subject",
             threadId: "reply-thread-id",
             inReplyTo: "<id-1>",
-            references: ["<id-1>"]
+            references: ["<id-1>"],
+            messageId: Self.testMessageID,
+            beforeTransmission: {}
         )
 
         XCTAssertEqual(apiClient.sendMessageCallCount, 1)
@@ -1085,6 +1097,7 @@ final class GmailSendServiceTests: XCTestCase {
             threadId: "reply-thread-id",
             inReplyTo: "<id-1>",
             references: ["<id-1>"],
+            messageId: Self.testMessageID,
             beforeTransmission: {
                 await probe.record()
             }
@@ -1109,6 +1122,7 @@ final class GmailSendServiceTests: XCTestCase {
                         mimeType: "application/pdf"
                     )
                 ],
+                messageId: Self.testMessageID,
                 beforeTransmission: {
                     await probe.record()
                 }
@@ -1129,6 +1143,7 @@ final class GmailSendServiceTests: XCTestCase {
             try await sendService.sendNew(
                 to: ["to@example.com"],
                 body: "Hello world",
+                messageId: Self.testMessageID,
                 beforeTransmission: {
                     await probe.record()
                 }
@@ -1165,6 +1180,7 @@ final class GmailSendServiceTests: XCTestCase {
                         contentId: "photo@example.com"
                     )
                 ],
+                messageId: Self.testMessageID,
                 beforeTransmission: { await probe.record() }
             )
             XCTFail("A missing CID part must not be silently omitted")
@@ -1183,6 +1199,7 @@ final class GmailSendServiceTests: XCTestCase {
             _ = try await sendService.sendNew(
                 to: ["to@example.com"],
                 body: "Hello world",
+                messageId: Self.testMessageID,
                 beforeTransmission: {
                     await probe.record()
                     throw TransmissionBarrierTestError.persistenceFailed
@@ -1207,7 +1224,9 @@ final class GmailSendServiceTests: XCTestCase {
             _ = try await sendService.sendNew(
                 to: ["to@example.com"],
                 body: "Hello world",
-                subject: "Subject"
+                subject: "Subject",
+                messageId: Self.testMessageID,
+                beforeTransmission: {}
             )
             XCTFail("Expected authentication failure")
         } catch let error as GmailSendService.SendError {
@@ -1217,6 +1236,88 @@ final class GmailSendServiceTests: XCTestCase {
             XCTFail("Expected authenticationFailed but got \(error)")
         } catch {
             XCTFail("Expected GmailSendService.SendError.authenticationFailed but got \(error)")
+        }
+    }
+
+    /// An error of a kind nobody classified, thrown by the client after the
+    /// barrier, is "Delivery unknown", never a definite failure whose Edit
+    /// and resend could deliver the message twice (invariant-enforcement#4).
+    ///
+    /// Revert-check: the last catch in `GmailSendService.sendMessage` going
+    /// through `sendError(forUnclassifiedFailure:)` (put back as
+    /// `throw SendError.apiError(...)`, this fails).
+    func testSendNew_unclassifiedErrorAfterTheBarrier_isAmbiguousDelivery() async throws {
+        apiClient.sendMessageError = UnclassifiedSendTestError()
+        let probe = TransmissionBarrierProbe()
+
+        let error = await sendErrorOfSendNew(beforeTransmission: { await probe.record() })
+
+        let barrierCallCount = await probe.callCount()
+        XCTAssertEqual(barrierCallCount, 1, "The error must come after the barrier")
+        guard case .ambiguousDelivery = try XCTUnwrap(error) else {
+            return XCTFail("Expected ambiguousDelivery, got \(String(describing: error))")
+        }
+    }
+
+    /// The two raw errors the real client lets through after the barrier
+    /// prove the message never left the device, and stay definite: the
+    /// inverted catch must not turn an offline send's "Not sent" (and its
+    /// Edit and resend) into "Delivery unknown".
+    ///
+    /// HONEST SCOPE: this passes with the old catch too, which made every such
+    /// error definite; it pins the side the inversion must keep.
+    func testSendNew_preTransmissionErrorsAfterTheBarrier_stayDefinite() async throws {
+        let definite: [Error] = [
+            URLError(.notConnectedToInternet),
+            URLError(.cannotFindHost),
+            GmailAPIClient.RetryCancelledBeforeRetransmission(
+                lastFailure: APIError.rateLimited(retryAfter: nil)
+            )
+        ]
+        for raw in definite {
+            apiClient.sendMessageError = raw
+            let error = await sendErrorOfSendNew(beforeTransmission: {})
+            guard case .apiError = try XCTUnwrap(error) else {
+                return XCTFail("Expected apiError for \(raw), got \(String(describing: error))")
+            }
+        }
+    }
+
+    /// A History case on the send path is unknown, never definite: no send
+    /// throws one, so a send that ever does is not resent.
+    ///
+    /// Revert-check: `GmailSendService.mapSendError` reading
+    /// `nonIdempotentSendProof` (back on its own list with `default:` as
+    /// definite, these fail).
+    func testMapSendError_historyCases_areAmbiguousDelivery() {
+        for apiError in [APIError.historyIdExpired, .invalidHistoryPageToken] {
+            guard case .ambiguousDelivery = GmailSendService.mapSendError(apiError) else {
+                return XCTFail("Expected ambiguousDelivery for \(apiError)")
+            }
+        }
+        guard case .authenticationFailed = GmailSendService.mapSendError(.authenticationError) else {
+            return XCTFail("A 401 keeps its words")
+        }
+    }
+
+    private func sendErrorOfSendNew(
+        beforeTransmission: @escaping @Sendable () async throws -> Void
+    ) async -> GmailSendService.SendError? {
+        do {
+            _ = try await sendService.sendNew(
+                to: ["to@example.com"],
+                body: "Hello world",
+                subject: "Subject",
+                messageId: Self.testMessageID,
+                beforeTransmission: beforeTransmission
+            )
+            XCTFail("Expected the send to fail")
+            return nil
+        } catch let error as GmailSendService.SendError {
+            return error
+        } catch {
+            XCTFail("Expected a GmailSendService.SendError, got \(error)")
+            return nil
         }
     }
 
@@ -1304,3 +1405,6 @@ private actor TransmissionBarrierProbe {
         calls
     }
 }
+
+/// An error of a type no part of the send path classifies.
+private struct UnclassifiedSendTestError: Error {}
