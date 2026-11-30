@@ -59,7 +59,7 @@ enum SSRFGuardingURLSession {
 
             if PrivateNetworkAddressDetector.isPrivateOrReserved(url) {
                 Log.warning(
-                    "SSRFGuardingURLSession blocked redirect to private host \(url.host ?? "<nil>")",
+                    "SSRFGuardingURLSession blocked redirect to private host \(url: url)",
                     category: .general
                 )
                 completionHandler(nil)

@@ -26,7 +26,7 @@ final class CoreDataRecoveryHandler {
 
         switch action {
         case .retry:
-            Log.warning("Core Data load attempt \(currentAttempts) failed with recoverable error: \(error)", category: .coreData)
+            Log.warning("Core Data load attempt \(currentAttempts) failed with recoverable error: \(error: error)", category: .coreData)
             return .retry(delay: retryDelay)
 
         case .migrationFailed:

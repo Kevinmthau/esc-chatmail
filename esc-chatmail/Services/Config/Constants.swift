@@ -34,7 +34,7 @@ struct GoogleConfig {
             #if DEBUG
             fatalError(ConfigurationError.missingKey(key).localizedDescription)
             #else
-            Log.error("Missing required configuration: \(key)", category: .auth)
+            Log.error("Missing required configuration: \(unredacted: key)", category: .auth)
             return ""
             #endif
         }
