@@ -92,7 +92,15 @@ final class MessageActions: ObservableObject {
             return
         }
 
+#if DEBUG
+        // The lease's scope, which the conversation turns its operation takes hand over to
+        // their own tasks (`GateHoldRecord`).
+        await GateHoldRecord.withLeaseScope(syncRun) {
+            await operation(syncRun)
+        }
+#else
         await operation(syncRun)
+#endif
         await syncRunCoordinator.endRun(syncRun)
     }
 

@@ -66,9 +66,14 @@ actor SyncRunCoordinator {
     /// review 2026-11, concurrency-model#2, step 3). It only logs: the drain must never go
     /// ahead while a lease is held.
     private let stallWatch: GateStallWatch
+    /// The watch on a call parked for the run boundary: a minute, not the drain's 5 s, because a
+    /// wait that long for the exclusive run is routine (the launch repair behind an initial
+    /// sync, pending actions behind a long one) and would be noise at warning in Release.
+    private let parkedRunStallWatch: GateStallWatch
 
-    init(stallWatch: GateStallWatch = .standard) {
+    init(stallWatch: GateStallWatch = .standard, parkedRunStallWatch: GateStallWatch = .parkedRun) {
         self.stallWatch = stallWatch
+        self.parkedRunStallWatch = parkedRunStallWatch
     }
     private var accountGeneration: UInt64 = 0
     /// While true, account teardown owns the single-flight boundary. New
@@ -293,8 +298,8 @@ actor SyncRunCoordinator {
     /// exclusive run's kind or an account transition. It only reports: the wait goes on until
     /// the boundary opens. Started once a call has to park, and cancelled when the call returns.
     private func watchParkedWait(waiter: String) -> Task<Void, Never> {
-        let parkedAt = stallWatch.now()
-        return stallWatch.watch { [weak self] in
+        let parkedAt = parkedRunStallWatch.now()
+        return parkedRunStallWatch.watch { [weak self] in
             await self?.parkedWaitStallReport(waiter: waiter, since: parkedAt)
         }
     }
@@ -309,20 +314,29 @@ actor SyncRunCoordinator {
         } else {
             return nil
         }
-        return "\(waiter) has waited \(stallWatch.secondsSince(parkedAt)) s for the run boundary, held by \(holder)"
+        return "\(waiter) has waited \(parkedRunStallWatch.secondsSince(parkedAt)) s for the run boundary, held by \(holder)"
     }
 
 #if DEBUG
     /// Reports a holder of an account-work lease asking for the exclusive run boundary, which
     /// an account transition's drain would wait on for good (`GateHoldRecord`).
+    /// A lease bound for this task's scope (`GateHoldRecord.withLeaseScope`, which an awaited
+    /// conversation turn hands over to its operation's task) is asked first, by its run's ID;
+    /// then a lease this task took by hand, by the task's identity, which a lease leaked by an
+    /// ended task can misattribute (`GateHoldRecord`).
     private func recordBoundaryAskedForByALeaseHolder(_ entry: String) {
-        guard let taskKey = GateHoldRecord.currentTaskKey(),
-              let heldRunID = leaseHolderTaskKeys.first(where: { $0.value == taskKey })?.key,
-              let lease = accountWorkLeases[heldRunID] else {
+        let kind: String
+        if let scoped = GateHoldRecord.heldLease, accountWorkLeases[scoped.runID] != nil {
+            kind = scoped.kind
+        } else if let taskKey = GateHoldRecord.currentTaskKey(),
+                  let heldRunID = leaseHolderTaskKeys.first(where: { $0.value == taskKey })?.key,
+                  let lease = accountWorkLeases[heldRunID] {
+            kind = lease.kind.rawValue
+        } else {
             return
         }
         GateHoldRecord.report(
-            "Gate order: \(entry) was asked for by the holder of a \(lease.kind.rawValue) lease, which an account transition's drain would wait on for good"
+            "Gate order: \(entry) was asked for by the holder of a \(kind) lease, which an account transition's drain would wait on for good"
         )
     }
 #endif
@@ -499,3 +513,21 @@ actor SyncRunCoordinator {
         waiters.forEach { $0.resume() }
     }
 }
+
+#if DEBUG
+extension GateHoldRecord {
+    /// Runs `operation` with `lease` recorded as held by the current task (`GateHoldRecord`).
+    /// Here, beside `SyncRun`, whose ID is this file's.
+    static func withLeaseScope<Value>(
+        _ lease: SyncRun,
+        operation: () async throws -> Value
+    ) async rethrows -> Value {
+        guard let key = currentTaskKey() else { return try await operation() }
+        var holds = current
+        holds.lease = LeaseHold(runID: lease.id, kind: lease.kind.rawValue, taskKey: key)
+        return try await $current.withValue(holds) {
+            try await operation()
+        }
+    }
+}
+#endif

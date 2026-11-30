@@ -39,6 +39,15 @@ struct GateStallWatch: Sendable {
         report: { message in Log.warning(message, category: .performance) }
     )
 
+    /// `standard` with a minute's threshold, for a call parked for the exclusive run boundary
+    /// (`SyncRunCoordinator`), where waits of several seconds are routine.
+    static let parkedRun = GateStallWatch(
+        threshold: 60,
+        sleep: standard.sleep,
+        now: standard.now,
+        report: standard.report
+    )
+
     /// Watches one wait. `describe` is asked once the threshold has passed, and answers the
     /// report, or nil where the wait has ended meanwhile. Cancel the returned task when the
     /// wait ends; it only ever reports.

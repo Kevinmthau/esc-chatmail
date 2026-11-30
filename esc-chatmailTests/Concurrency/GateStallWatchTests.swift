@@ -280,6 +280,18 @@ final class GateStallWatchTests: XCTestCase {
 
     // MARK: - Waits for the run boundary
 
+    /// A call parked for the run boundary is reported after a minute, not the drain's 5 s:
+    /// waits of several seconds for the exclusive run are routine, and would be noise at
+    /// warning in Release.
+    ///
+    /// Revert-check: `threshold: 60` in `GateStallWatch.parkedRun` changed, or
+    /// `SyncRunCoordinator`'s `parkedRunStallWatch` defaulting to `.standard`, fails this.
+    func testParkedRunWatch_isAMinute_andTheCoordinatorsDefault() throws {
+        XCTAssertEqual(GateStallWatch.parkedRun.threshold, 60)
+        let source = try repositorySource("esc-chatmail/Services/Sync/SyncRunCoordinator.swift")
+        XCTAssertTrue(source.contains("parkedRunStallWatch: GateStallWatch = .parkedRun"))
+    }
+
     /// A run parked behind another for the exclusive run boundary reports both kinds, and
     /// still waits: it is granted only once the run ahead has ended.
     ///
@@ -287,7 +299,7 @@ final class GateStallWatchTests: XCTestCase {
     /// reported); a watch that ended the wait would fail the `granted` assertion.
     func testAcquireRun_parkedBehindARun_isReportedAndStillWaits() async throws {
         let recorder = GateStallReportRecorder()
-        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch, parkedRunStallWatch: recorder.immediateWatch)
         let begunRun = await coordinator.beginRun(kind: .maintenance)
         let runAhead = try XCTUnwrap(begunRun)
         let madeRequest = await coordinator.makeAccountWorkRequest()
@@ -320,7 +332,7 @@ final class GateStallWatchTests: XCTestCase {
     /// Revert-check: the `watchParkedWait` in `SyncRunCoordinator.acquireRunWithTask`.
     func testAcquireRunWithTask_parkedBehindARun_isReportedAndStillWaits() async throws {
         let recorder = GateStallReportRecorder()
-        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch, parkedRunStallWatch: recorder.immediateWatch)
         let begunRun = await coordinator.beginRun(kind: .foregroundIncremental)
         let runAhead = try XCTUnwrap(begunRun)
         let madeRequest = await coordinator.makeAccountWorkRequest()
@@ -350,7 +362,7 @@ final class GateStallWatchTests: XCTestCase {
     /// `isQuiescing` arm of `SyncRunCoordinator.parkedWaitStallReport` (nothing is reported).
     func testWaitUntilIdle_duringAnAccountTransition_namesIt() async throws {
         let recorder = GateStallReportRecorder()
-        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch, parkedRunStallWatch: recorder.immediateWatch)
         await coordinator.beginQuiescence()
         let waiter = Task { await coordinator.waitUntilIdle() }
 
@@ -372,7 +384,7 @@ final class GateStallWatchTests: XCTestCase {
     /// where the watch starts.
     func testAcquireRun_grantedAtOnce_reportsNothing() async throws {
         let recorder = GateStallReportRecorder()
-        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch)
+        let coordinator = SyncRunCoordinator(stallWatch: recorder.immediateWatch, parkedRunStallWatch: recorder.immediateWatch)
         let madeRequest = await coordinator.makeAccountWorkRequest()
         let request = try XCTUnwrap(madeRequest)
 

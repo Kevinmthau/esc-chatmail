@@ -87,6 +87,11 @@ actor ConversationRollupMutationSerializer {
     ) async -> Value {
 #if DEBUG
         Self.recordOrder(asking: conversationKeys, fileID: fileID, line: line)
+        // Read in the caller's task: the operation runs in a task made below, which this
+        // awaits, and starts with the caller's holdings handed over to it.
+        let callerKey = GateHoldRecord.currentTaskKey()
+        let callerHolds = GateHoldRecord.current
+        let holdsTurn = Self.holdsAConversationTurn(conversationKeys)
 #endif
         guard !conversationKeys.isEmpty else {
             return await operation()
@@ -106,9 +111,13 @@ actor ConversationRollupMutationSerializer {
             }
             watch?.cancel()
 #if DEBUG
-            return await GateHoldRecord.$holdsConversationTurn.withValue(
-                Self.holdsAConversationTurn(conversationKeys)
-            ) {
+            let holds = GateHoldRecord.handedOver(
+                callerHolds,
+                from: callerKey,
+                to: GateHoldRecord.currentTaskKey(),
+                holdingTurn: holdsTurn
+            )
+            return await GateHoldRecord.$current.withValue(holds) {
                 await operation()
             }
 #else
@@ -177,9 +186,15 @@ actor ConversationRollupMutationSerializer {
             watch?.cancel()
             try Task.checkCancellation()
 #if DEBUG
-            let value = try await GateHoldRecord.$holdsConversationTurn.withValue(
-                Self.holdsAConversationTurn(conversationKeys)
-            ) {
+            // In the caller's own task: its holdings stay its own, and a turn is added.
+            let taskKey = GateHoldRecord.currentTaskKey()
+            let holds = GateHoldRecord.handedOver(
+                GateHoldRecord.current,
+                from: taskKey,
+                to: taskKey,
+                holdingTurn: Self.holdsAConversationTurn(conversationKeys)
+            )
+            let value = try await GateHoldRecord.$current.withValue(holds) {
                 try await operation()
             }
 #else

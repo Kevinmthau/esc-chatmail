@@ -137,6 +137,121 @@ final class GateHoldRecordTests: XCTestCase {
         XCTAssertEqual(collected.reports(containing: "Gate order:"), [])
     }
 
+    /// `MessageActions`' work: the lease is bound for the caller's scope, and the work runs in
+    /// a conversation turn, whose operation runs in a task the serializer makes and awaits. A
+    /// run asked for there is the lease holder's, and is reported. Found by the review's probe:
+    /// matched by the task that took the lease, it never was.
+    ///
+    /// Revert-check: `GateHoldRecord.handedOver(…)` leaving the caller's lease behind (its
+    /// `holds.lease = …` dropped) reports nothing.
+    func testLeaseScopeHolderAskingForTheRunInsideATurn_isReported() async throws {
+        let coordinator = SyncRunCoordinator()
+        let serializer = ConversationRollupMutationSerializer()
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+        let grantedLease = await coordinator.acquireAccountWorkLease(kind: .pendingActions, for: request)
+        let lease = try XCTUnwrap(grantedLease)
+
+        let run = await GateHoldRecord.withLeaseScope(lease) {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                await coordinator.acquireRun(kind: .maintenance, for: request)
+            }
+        }
+        if let run { await coordinator.endRun(run) }
+        await coordinator.endRun(lease)
+
+        let reports = collected.reports(containing: "acquireRun was asked for by the holder of a pendingActions lease")
+        XCTAssertEqual(reports.count, 1, "\(collected.all)")
+    }
+
+    /// A task made inside a lease holder's turn is another task: the pending-action processing a
+    /// turn schedules, which legally waits for the boundary, is not reported. (Inside the scope
+    /// here; one that outlives it is the same case.)
+    ///
+    /// Revert-check: `GateHoldRecord.heldLease` answering the inherited lease whatever the task
+    /// (its `lease.taskKey == currentTaskKey()` dropped) reports the child's wait.
+    func testTaskMadeInsideALeaseHoldersTurn_waitingForTheBoundary_isNotReported() async throws {
+        let coordinator = SyncRunCoordinator()
+        let serializer = ConversationRollupMutationSerializer()
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+        let grantedLease = await coordinator.acquireAccountWorkLease(kind: .pendingActions, for: request)
+        let lease = try XCTUnwrap(grantedLease)
+
+        let processing = await GateHoldRecord.withLeaseScope(lease) {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                Task { await coordinator.waitUntilIdle() }
+            }
+        }
+        await processing.value
+        await coordinator.endRun(lease)
+
+        XCTAssertEqual(collected.reports(containing: "Gate order:"), [], "\(collected.all)")
+    }
+
+    /// A task made inside a turn that asks for the gate once the turn has ended is not a turn
+    /// holder asking for the gate (the review's probe).
+    ///
+    /// Revert-check: `GateHoldRecord.holdsConversationTurn` answering the inherited turn whatever
+    /// the task (its key comparison dropped) reports it.
+    func testTaskMadeInsideATurn_askingForTheGateAfterIt_isNotReported() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+        let turnEnded = TurnEndedGate()
+
+        let escaping = await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+            Task {
+                await turnEnded.wait()
+                await serializer.performCleanupSensitiveMutation { }
+            }
+        }
+        await turnEnded.open()
+        await escaping.value
+
+        XCTAssertEqual(collected.reports(containing: "Gate order:"), [], "\(collected.all)")
+    }
+
+    /// The cancellable form of a run, asked for by a lease holder's own task, is reported too.
+    ///
+    /// Revert-check: the `recordBoundaryAskedForByALeaseHolder` call in
+    /// `SyncRunCoordinator.acquireRunWithTask` reports nothing.
+    func testLeaseHolderAskingForARunWithATask_isReported() async throws {
+        let coordinator = SyncRunCoordinator()
+        let madeRequest = await coordinator.makeAccountWorkRequest()
+        let request = try XCTUnwrap(madeRequest)
+        let grantedLease = await coordinator.acquireAccountWorkLease(kind: .pendingActions, for: request)
+        let lease = try XCTUnwrap(grantedLease)
+
+        let runTask = await coordinator.acquireRunWithTask(kind: .maintenance, for: request) { _ in
+            Task<Void, Error> { }
+        }
+        if let runTask { await coordinator.endRun(runTask.run) }
+        await coordinator.endRun(lease)
+
+        XCTAssertEqual(
+            collected.reports(containing: "acquireRunWithTask was asked for by the holder of a pendingActions lease").count,
+            1,
+            "\(collected.all)"
+        )
+    }
+
+    /// `MessageActions` binds its lease's scope around its work.
+    ///
+    /// Revert-check: dropping the `GateHoldRecord.withLeaseScope(syncRun)` binding from
+    /// `MessageActions.performAccountWork` fails this. HONEST SCOPE: read from source; the
+    /// behaviour of the binding is the test above it.
+    func testMessageActions_bindsItsLeaseScope() throws {
+        let source = try repositorySource("esc-chatmail/Services/PendingActions/MessageActions.swift")
+        let start = try XCTUnwrap(source.range(of: "private func performAccountWork("))
+        let body = String(source[start.upperBound...].prefix(1_200))
+        XCTAssertTrue(body.contains("await GateHoldRecord.withLeaseScope(syncRun) {"), body)
+    }
+
     // MARK: - A transition inside a transition
 
     /// The owner's own task asking for the gate it holds is the hang; any other task only
@@ -185,6 +300,10 @@ final class GateHoldRecordTests: XCTestCase {
         let end = try XCTUnwrap(source.range(of: "private func endAuthenticationTransition("))
         let endBody = String(source[end.upperBound...].prefix(1_500))
         XCTAssertTrue(endBody.contains("authenticationTransitionOwnerTaskKey = nextOwner.taskKey"), "The hand-over's owner")
+        XCTAssertTrue(
+            beginBody.contains("AuthenticationTransitionWaiter(id: waiterID, path: path, continuation: continuation, taskKey: taskKey)"),
+            "The waiter records its own task, the owner once handed the gate"
+        )
     }
 
     // MARK: - Helpers
@@ -220,6 +339,24 @@ private final class GateOrderReports: @unchecked Sendable {
 
     func reports(containing text: String) -> [String] {
         all.filter { $0.contains(text) }
+    }
+}
+
+/// Opened once the turn that made a task has ended.
+private actor TurnEndedGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
     }
 }
 #endif
