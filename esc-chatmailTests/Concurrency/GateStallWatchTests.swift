@@ -280,16 +280,55 @@ final class GateStallWatchTests: XCTestCase {
 
     // MARK: - Waits for the run boundary
 
-    /// A call parked for the run boundary is reported after a minute, not the drain's 5 s:
-    /// waits of several seconds for the exclusive run are routine, and would be noise at
-    /// warning in Release.
+    /// A call parked for the run boundary is noted at info after a minute and warned of after
+    /// five, not after the drain's 5 s: waits of seconds for the exclusive run are routine, and
+    /// of minutes behind a long sync, whose own over-budget line names it.
     ///
-    /// Revert-check: `threshold: 60` in `GateStallWatch.parkedRun` changed, or
+    /// Revert-check: `threshold: 300` or the early note's `threshold: 60` in
+    /// `GateStallWatch.parkedRun` changed, the note's `Log.info` made `Log.warning`, or
     /// `SyncRunCoordinator`'s `parkedRunStallWatch` defaulting to `.standard`, fails this.
-    func testParkedRunWatch_isAMinute_andTheCoordinatorsDefault() throws {
-        XCTAssertEqual(GateStallWatch.parkedRun.threshold, 60)
+    func testParkedRunWatch_notesAMinuteAndWarnsAtFive_andIsTheCoordinatorsDefault() throws {
+        XCTAssertEqual(GateStallWatch.parkedRun.threshold, 300)
+        XCTAssertEqual(GateStallWatch.parkedRun.earlyNote?.threshold, 60)
+        XCTAssertNil(GateStallWatch.standard.earlyNote)
         let source = try repositorySource("esc-chatmail/Services/Sync/SyncRunCoordinator.swift")
         XCTAssertTrue(source.contains("parkedRunStallWatch: GateStallWatch = .parkedRun"))
+        let watch = try repositorySource("esc-chatmail/Services/Concurrency/GateStallWatch.swift")
+        XCTAssertTrue(
+            watch.contains("earlyNote: EarlyNote(threshold: 60, report: { message in Log.info(message, category: .performance) })"),
+            "The note is at info"
+        )
+    }
+
+    /// A watch with an early note notes the wait at the note's threshold and reports it at its
+    /// own, sleeping the difference; a wait that ended between the two makes the note alone.
+    ///
+    /// Revert-check: the early-note block in `GateStallWatch.watch` (no note, one sleep of the
+    /// whole threshold) fails this.
+    func testWatch_withAnEarlyNote_notesThenReports() async {
+        let notes = GateStallReportRecorder()
+        let reports = GateStallReportRecorder()
+        let sleeps = SleepRecorder()
+        let watch = GateStallWatch(
+            threshold: 300,
+            sleep: { seconds in sleeps.record(seconds) },
+            now: { ContinuousClock.now },
+            report: reports.immediateWatch.report,
+            earlyNote: GateStallWatch.EarlyNote(threshold: 60, report: notes.immediateWatch.report)
+        )
+
+        await watch.watch { "still waiting" }.value
+        XCTAssertEqual(notes.reports, ["still waiting"])
+        XCTAssertEqual(reports.reports, ["still waiting"])
+        XCTAssertEqual(sleeps.recorded, [60, 240])
+
+        let asked = SleepRecorder()
+        await watch.watch {
+            asked.record(1)
+            return asked.recorded.count == 1 ? "noted" : nil
+        }.value
+        XCTAssertEqual(notes.reports, ["still waiting", "noted"])
+        XCTAssertEqual(reports.reports, ["still waiting"], "A wait that ended after the note reports nothing")
     }
 
     /// A run parked behind another for the exclusive run boundary reports both kinds, and
@@ -448,5 +487,19 @@ private actor TestFlag {
 
     func set() {
         value = true
+    }
+}
+
+/// The sleeps a watch asked for. The lock guards `values`.
+private final class SleepRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [TimeInterval] = []
+
+    func record(_ seconds: TimeInterval) {
+        lock.withLock { values.append(seconds) }
+    }
+
+    var recorded: [TimeInterval] {
+        lock.withLock { values }
     }
 }

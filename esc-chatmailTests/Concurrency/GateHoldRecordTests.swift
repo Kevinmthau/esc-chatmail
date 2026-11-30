@@ -167,11 +167,14 @@ final class GateHoldRecordTests: XCTestCase {
     }
 
     /// A task made inside a lease holder's turn is another task: the pending-action processing a
-    /// turn schedules, which legally waits for the boundary, is not reported. (Inside the scope
-    /// here; one that outlives it is the same case.)
+    /// turn schedules, which legally waits for the boundary, is not reported. The holder releases
+    /// its lease before it awaits the task, as the app's holders do, so nothing here waits on the
+    /// boundary while holding a lease.
     ///
-    /// Revert-check: `GateHoldRecord.heldLease` answering the inherited lease whatever the task
-    /// (its `lease.taskKey == currentTaskKey()` dropped) reports the child's wait.
+    /// Revert-check: `GateHoldRecord.Binding.holdsForCurrentTask` answering `true` reports the
+    /// child's wait. Either of its terms alone keeps this passing, since the child is another
+    /// task and asks once the turn has ended; each is pinned on its own in
+    /// `testBinding_holdsOnlyInItsTask_andNotOnceItsScopeHasEnded`.
     func testTaskMadeInsideALeaseHoldersTurn_waitingForTheBoundary_isNotReported() async throws {
         let coordinator = SyncRunCoordinator()
         let serializer = ConversationRollupMutationSerializer()
@@ -187,8 +190,8 @@ final class GateHoldRecordTests: XCTestCase {
                 Task { await coordinator.waitUntilIdle() }
             }
         }
-        await processing.value
         await coordinator.endRun(lease)
+        await processing.value
 
         XCTAssertEqual(collected.reports(containing: "Gate order:"), [], "\(collected.all)")
     }
@@ -196,8 +199,10 @@ final class GateHoldRecordTests: XCTestCase {
     /// A task made inside a turn that asks for the gate once the turn has ended is not a turn
     /// holder asking for the gate (the review's probe).
     ///
-    /// Revert-check: `GateHoldRecord.holdsConversationTurn` answering the inherited turn whatever
-    /// the task (its key comparison dropped) reports it.
+    /// Revert-check: `GateHoldRecord.Binding.holdsForCurrentTask` answering `true` reports it.
+    /// Either of its terms alone keeps this passing, since the asking task is another task and
+    /// asks once the turn has ended; each is pinned on its own in
+    /// `testBinding_holdsOnlyInItsTask_andNotOnceItsScopeHasEnded`.
     func testTaskMadeInsideATurn_askingForTheGateAfterIt_isNotReported() async throws {
         let serializer = ConversationRollupMutationSerializer()
         let (stack, conversationID) = try makeConversationObjectID()
@@ -214,6 +219,71 @@ final class GateHoldRecordTests: XCTestCase {
         await escaping.value
 
         XCTAssertEqual(collected.reports(containing: "Gate order:"), [], "\(collected.all)")
+    }
+
+    /// The tasks a task made inside a turn makes once the turn has ended do not hold the turn,
+    /// though each inherits its binding and is routinely given the ended operation task's
+    /// identity (the second review's probe: 500 of 500 read as holding the turn, and 300 of 300
+    /// that asked for the gate were reported, with the key compared alone).
+    ///
+    /// Revert-check: dropping `isLive &&` from `GateHoldRecord.Binding.holdsForCurrentTask`
+    /// fails both assertions.
+    ///
+    /// HONEST SCOPE: that a fresh task is given the ended task's identity is the runtime's
+    /// choice, so with the term dropped this fails only where it reuses one. The deterministic
+    /// pin of the term is `testBinding_holdsOnlyInItsTask_andNotOnceItsScopeHasEnded`.
+    func testTasksMadeAfterATurnEnded_byATaskItMade_doNotHoldTheTurn() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
+        let turnEnded = TurnEndedGate()
+
+        let escaped = await serializer.performConversationMutation(conversationIDs: [conversationID]) { () -> Task<Int, Never> in
+            Task {
+                await turnEnded.wait()
+                // Time for the ended operation task to be freed, so its identity is free to be
+                // given again. Nothing here depends on it but how often the revert fails.
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                var heldTurn = 0
+                for _ in 0..<500 {
+                    if await Task(operation: { GateHoldRecord.holdsConversationTurn }).value { heldTurn += 1 }
+                }
+                for _ in 0..<300 {
+                    await Task { await serializer.performCleanupSensitiveMutation { } }.value
+                }
+                return heldTurn
+            }
+        }
+        await turnEnded.open()
+        let heldTurn = await escaped.value
+
+        XCTAssertEqual(heldTurn, 0)
+        XCTAssertEqual(collected.reports(containing: "Gate order:"), [], "\(collected.all)")
+    }
+
+    /// A binding counts only in the task it was bound for, and there only while the scope that
+    /// owns its token runs: a task-local copied into another task keeps the key and the token
+    /// alike, and one that outlives the scope keeps the key, not the token. The turn and the
+    /// lease share it (`holdsConversationTurn`, `heldLease`).
+    ///
+    /// Revert-check: dropping `taskKey == GateHoldRecord.currentTaskKey()` from
+    /// `GateHoldRecord.Binding.holdsForCurrentTask` fails the second assertion, and dropping
+    /// `isLive &&` the third.
+    func testBinding_holdsOnlyInItsTask_andNotOnceItsScopeHasEnded() async throws {
+        let answers = await Task { () -> (whileLive: Bool, inAnotherTask: Bool, afterEnd: Bool)? in
+            guard let key = GateHoldRecord.currentTaskKey() else { return nil }
+            var token: GateHoldRecord.Token? = GateHoldRecord.Token()
+            let binding = GateHoldRecord.Binding(taskKey: key, token: token!)
+            let whileLive = binding.holdsForCurrentTask
+            let inAnotherTask = await Task { binding.holdsForCurrentTask }.value
+            token = nil
+            return (whileLive, inAnotherTask, binding.holdsForCurrentTask)
+        }.value
+        let unwrapped = try XCTUnwrap(answers)
+
+        XCTAssertTrue(unwrapped.whileLive)
+        XCTAssertFalse(unwrapped.inAnotherTask)
+        XCTAssertFalse(unwrapped.afterEnd)
     }
 
     /// The cancellable form of a run, asked for by a lease holder's own task, is reported too.

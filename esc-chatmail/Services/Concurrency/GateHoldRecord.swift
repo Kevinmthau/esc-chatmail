@@ -19,35 +19,70 @@ import Foundation
 /// `assertionFailure` once the suite has run clean with it; that switch is a change of its own,
 /// and must leave out the by-task-identity lease record below, which can misattribute.
 ///
-/// What is held is a task-local (`current`), and each holding names the task it was bound for
-/// (`currentTaskKey`): it counts only in that task. A `Task {}` made inside a turn inherits the
+/// What is held is a task-local (`current`), and each holding is a `Binding`: the task it was
+/// bound for (`currentTaskKey`) and a token its scope owns. It counts only in that task, and
+/// only while its scope runs (`Binding.isLive`). A `Task {}` made inside a turn inherits the
 /// task-local but is another task, so one that outlives the turn and then asks for the gate is
 /// not reported, nor is the pending-action processing a turn schedules, which legally waits for
-/// the boundary. An operation a holder awaits in another task is still the holder's: the
-/// serializer's `perform` runs its operation in a task it makes and awaits, and hands the
-/// caller's holdings over to it (`handedOver(from:to:holdingTurn:)`).
+/// the boundary. The token is what keeps the tasks such a task makes later from counting: a
+/// task identity is reused as soon as its task ends, and a fresh task is routinely given the
+/// ended operation's, so the key alone matched them (a review probe: 500 of 500 such tasks read
+/// as holding the turn). An operation a holder awaits in another task is still the holder's:
+/// the serializer's `perform` runs its operation in a task it makes and awaits, and hands the
+/// caller's live holdings over to it (`handedOver(_:from:to:holdingTurn:token:)`).
 ///
 /// A turn is bound around the operation in the serializer. A lease is bound where its scope is
 /// a closure (`withLeaseScope`, `MessageActions.performAccountWork`). The other leases are taken
 /// and released by separate calls at a dozen sites, with no scope to bind, and are recorded by
-/// the identity of the task that took them (`SyncRunCoordinator`). Task identities are reused
-/// as soon as a task ends, so a lease leaked by an ended task, the bug this exists to name,
-/// can be reported against an unrelated later task: a report's error, never an order's, and the
-/// reason that record must stay out of an assertion.
+/// the identity of the task that took them (`SyncRunCoordinator`). Such a lease is not handed
+/// over: an operation of a non-throwing turn or gate (`perform`) runs in a task of its own, so
+/// a hand-taken lease's holder that awaits one and has it ask for the run boundary is not
+/// reported. No app site does that today. Task identities are reused as soon as a task ends,
+/// so a lease leaked by an ended task, the bug this exists to name, can be reported against an
+/// unrelated later task: a report's error, never an order's, and the reason that record must
+/// stay out of an assertion.
 enum GateHoldRecord {
     /// What the current task holds.
     struct Holds: Sendable, Equatable {
-        /// The task the held conversation turn was bound for.
-        var conversationTurnTaskKey: Int?
-        /// The account-work lease held, by its run's ID, and the task it was bound for.
+        /// The held conversation turn's binding.
+        var conversationTurn: Binding?
+        /// The account-work lease held, by its run's ID, and its binding.
         var lease: LeaseHold?
     }
 
     struct LeaseHold: Sendable, Equatable {
         let runID: UUID
         let kind: String
-        let taskKey: Int
+        let binding: Binding
     }
+
+    /// The task a holding was bound for, and the token of the scope that bound it.
+    struct Binding: Sendable, Equatable {
+        let taskKey: Int
+        /// Weak: the binding scope owns the token, and a task-local copied into a task that
+        /// outlives the scope must not keep it.
+        private(set) weak var token: Token?
+
+        init(taskKey: Int, token: Token) {
+            self.taskKey = taskKey
+            self.token = token
+        }
+
+        /// Whether the scope that bound it is still running.
+        var isLive: Bool { token != nil }
+
+        /// Whether it holds for the current task: bound for it, and still in force.
+        var holdsForCurrentTask: Bool {
+            isLive && taskKey == GateHoldRecord.currentTaskKey()
+        }
+
+        static func == (lhs: Binding, rhs: Binding) -> Bool {
+            lhs.taskKey == rhs.taskKey && lhs.token === rhs.token
+        }
+    }
+
+    /// Owned by a binding scope for as long as it runs (`withHolds`).
+    final class Token: Sendable {}
 
     @TaskLocal static var current = Holds()
 
@@ -59,36 +94,58 @@ enum GateHoldRecord {
 
     /// Whether the current task holds a conversation's turn.
     static var holdsConversationTurn: Bool {
-        guard let key = current.conversationTurnTaskKey else { return false }
-        return key == currentTaskKey()
+        current.conversationTurn?.holdsForCurrentTask ?? false
     }
 
-    /// The lease bound for the current task, if any.
+    /// The lease bound for the current task and still in force, if any.
     static var heldLease: LeaseHold? {
-        guard let lease = current.lease, lease.taskKey == currentTaskKey() else { return nil }
+        guard let lease = current.lease, lease.binding.holdsForCurrentTask else { return nil }
         return lease
     }
 
     /// The holdings an operation run in `operationKey`'s task on behalf of the caller in
-    /// `callerKey`'s, which awaits it, starts with: what the caller held for itself, moved to
-    /// the operation's task, and a turn where the operation holds one. Holdings bound for
-    /// another task (inherited by a task that outlived the scope that bound them) are dropped.
+    /// `callerKey`'s, which awaits it, starts with, bound to `token`, which the operation's
+    /// scope owns (`withHolds`): what the caller held for itself and still holds, moved to the
+    /// operation's task, and a turn where the operation holds one. Holdings bound for another
+    /// task, or whose scope has ended (inherited by a task that outlived it), are dropped.
     static func handedOver(
         _ callerHolds: Holds,
         from callerKey: Int?,
         to operationKey: Int?,
-        holdingTurn: Bool
+        holdingTurn: Bool,
+        token: Token
     ) -> Holds {
         var holds = Holds()
         guard let operationKey else { return holds }
-        let callerHeldTurn = callerKey != nil && callerHolds.conversationTurnTaskKey == callerKey
-        if holdingTurn || callerHeldTurn {
-            holds.conversationTurnTaskKey = operationKey
+        func heldByCaller(_ binding: Binding?) -> Bool {
+            guard let binding, let callerKey else { return false }
+            return binding.isLive && binding.taskKey == callerKey
         }
-        if let lease = callerHolds.lease, lease.taskKey == callerKey {
-            holds.lease = LeaseHold(runID: lease.runID, kind: lease.kind, taskKey: operationKey)
+        if holdingTurn || heldByCaller(callerHolds.conversationTurn) {
+            holds.conversationTurn = Binding(taskKey: operationKey, token: token)
+        }
+        if let lease = callerHolds.lease, heldByCaller(lease.binding) {
+            holds.lease = LeaseHold(
+                runID: lease.runID,
+                kind: lease.kind,
+                binding: Binding(taskKey: operationKey, token: token)
+            )
         }
         return holds
+    }
+
+    /// Runs `operation` with `holds` as the current task's holdings, keeping `token`, which
+    /// they are bound to, alive until it returns and no longer.
+    static func withHolds<Value>(
+        _ holds: Holds,
+        token: Token,
+        isolation: isolated (any Actor)? = #isolation,
+        operation: () async throws -> Value
+    ) async rethrows -> Value {
+        defer { withExtendedLifetime(token) {} }
+        return try await $current.withValue(holds) {
+            try await operation()
+        }
     }
 
     /// Where a violation goes: one warning line, unless a test injected its own. Converted to a

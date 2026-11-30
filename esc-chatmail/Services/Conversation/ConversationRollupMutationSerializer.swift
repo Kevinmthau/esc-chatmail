@@ -111,13 +111,15 @@ actor ConversationRollupMutationSerializer {
             }
             watch?.cancel()
 #if DEBUG
+            let holdsToken = GateHoldRecord.Token()
             let holds = GateHoldRecord.handedOver(
                 callerHolds,
                 from: callerKey,
                 to: GateHoldRecord.currentTaskKey(),
-                holdingTurn: holdsTurn
+                holdingTurn: holdsTurn,
+                token: holdsToken
             )
-            return await GateHoldRecord.$current.withValue(holds) {
+            return await GateHoldRecord.withHolds(holds, token: holdsToken) {
                 await operation()
             }
 #else
@@ -188,13 +190,15 @@ actor ConversationRollupMutationSerializer {
 #if DEBUG
             // In the caller's own task: its holdings stay its own, and a turn is added.
             let taskKey = GateHoldRecord.currentTaskKey()
+            let holdsToken = GateHoldRecord.Token()
             let holds = GateHoldRecord.handedOver(
                 GateHoldRecord.current,
                 from: taskKey,
                 to: taskKey,
-                holdingTurn: Self.holdsAConversationTurn(conversationKeys)
+                holdingTurn: Self.holdsAConversationTurn(conversationKeys),
+                token: holdsToken
             )
-            let value = try await GateHoldRecord.$current.withValue(holds) {
+            let value = try await GateHoldRecord.withHolds(holds, token: holdsToken) {
                 try await operation()
             }
 #else

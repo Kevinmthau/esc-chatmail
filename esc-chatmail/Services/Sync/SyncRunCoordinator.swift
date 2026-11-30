@@ -66,9 +66,11 @@ actor SyncRunCoordinator {
     /// review 2026-11, concurrency-model#2, step 3). It only logs: the drain must never go
     /// ahead while a lease is held.
     private let stallWatch: GateStallWatch
-    /// The watch on a call parked for the run boundary: a minute, not the drain's 5 s, because a
-    /// wait that long for the exclusive run is routine (the launch repair behind an initial
-    /// sync, pending actions behind a long one) and would be noise at warning in Release.
+    /// The watch on a call parked for the run boundary: a line at info after a minute and a
+    /// warning after five (`GateStallWatch.parkedRun`), not the drain's 5 s, because waits of
+    /// seconds for the exclusive run are routine (the launch repair behind an initial sync,
+    /// pending actions behind a long one) and of minutes behind a long sync, which its own
+    /// over-budget line names; at warning they would be noise in Release.
     private let parkedRunStallWatch: GateStallWatch
 
     init(stallWatch: GateStallWatch = .standard, parkedRunStallWatch: GateStallWatch = .parkedRun) {
@@ -516,16 +518,23 @@ actor SyncRunCoordinator {
 
 #if DEBUG
 extension GateHoldRecord {
-    /// Runs `operation` with `lease` recorded as held by the current task (`GateHoldRecord`).
-    /// Here, beside `SyncRun`, whose ID is this file's.
+    /// Runs `operation` with `lease` recorded as held by the current task, for as long as it
+    /// runs (`GateHoldRecord`). Here, beside `SyncRun`, whose ID is this file's. It runs on its
+    /// caller's actor, so a DEBUG build schedules `operation` as a release build does.
     static func withLeaseScope<Value>(
         _ lease: SyncRun,
+        isolation: isolated (any Actor)? = #isolation,
         operation: () async throws -> Value
     ) async rethrows -> Value {
         guard let key = currentTaskKey() else { return try await operation() }
+        let token = Token()
         var holds = current
-        holds.lease = LeaseHold(runID: lease.id, kind: lease.kind.rawValue, taskKey: key)
-        return try await $current.withValue(holds) {
+        holds.lease = LeaseHold(
+            runID: lease.id,
+            kind: lease.kind.rawValue,
+            binding: Binding(taskKey: key, token: token)
+        )
+        return try await withHolds(holds, token: token) {
             try await operation()
         }
     }
