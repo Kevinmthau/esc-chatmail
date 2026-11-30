@@ -135,15 +135,10 @@ final class ComposeAttachmentManager: ObservableObject {
         for attachment in restored where !attachment.isDeleted {
             if let contentID = attachment.contentId, !contentID.isEmpty {
                 inlineAttachments.append(attachment)
+                protectDraftFiles(of: attachment)
             } else {
+                // Leased there.
                 addAttachment(attachment)
-            }
-            if let attachmentID = attachment.attachmentId, attachmentID.hasPrefix("local_") {
-                leaseRegistry.protect(
-                    sessionID: sessionID,
-                    attachmentID: attachmentID,
-                    filePaths: Set([attachment.localURL, attachment.previewURL].compactMap { $0 })
-                )
             }
         }
     }
