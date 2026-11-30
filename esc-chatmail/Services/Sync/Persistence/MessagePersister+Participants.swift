@@ -64,7 +64,7 @@ extension MessagePersister {
             )
         } catch {
             Log.error(
-                "Failed to create participant for message \(Log.hashIdentifier(message.id))",
+                "Failed to create participant for message \(hashed: message.id)",
                 category: .coreData,
                 error: error
             )
@@ -86,7 +86,7 @@ extension MessagePersister {
                 in: context
             )
         } catch {
-            Log.error("Failed to create participant for message \(message.id): \(error)", category: .coreData)
+            Log.error("Failed to create participant for message \(hashed: message.id): \(error: error)", category: .coreData)
         }
     }
 

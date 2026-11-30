@@ -397,7 +397,7 @@ final class MessageFetcher: @unchecked Sendable {
         goneIds.append(contentsOf: initialResult.notFoundIds)
 
         for id in initialResult.permanentlyFailedIds {
-            Log.warning("Non-retriable error for message \(Log.hashIdentifier(id))", category: .sync)
+            Log.warning("Non-retriable error for message \(hashed: id)", category: .sync)
         }
 
         persistenceReport.merge(
@@ -456,7 +456,7 @@ final class MessageFetcher: @unchecked Sendable {
             }
 
             for id in retryResult.permanentlyFailedIds {
-                Log.warning("Permanently failed to fetch message \(Log.hashIdentifier(id)) after \(attempt) attempts", category: .sync)
+                Log.warning("Permanently failed to fetch message \(hashed: id) after \(attempt) attempts", category: .sync)
             }
 
             permanentlyFailed.append(contentsOf: retryResult.permanentlyFailedIds)
