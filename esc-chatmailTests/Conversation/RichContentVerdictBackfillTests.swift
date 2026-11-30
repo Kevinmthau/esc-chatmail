@@ -27,6 +27,9 @@ final class RichContentVerdictBackfillTests: XCTestCase {
     private let deviceState = LaunchPassDeviceStateStub()
     private var accountWork: SyncRunCoordinator!
     private var saveSeam: LockedSaveSeam!
+    /// The damage scan's queue's defaults, a suite of the test's own.
+    private var bodyDamageSuite: String!
+    private var bodyDamageDefaults: UserDefaults!
 
     /// Classifies as rich: `<section>` is one of `RichContentClassifier`'s always-rich signals.
     private let richHTML = """
@@ -68,9 +71,14 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         syncWaiter = MockForegroundSyncEngine()
         accountWork = SyncRunCoordinator()
         saveSeam = LockedSaveSeam(stack: stack)
+        bodyDamageSuite = "RichContentVerdictBackfillTests-\(UUID().uuidString)"
+        bodyDamageDefaults = UserDefaults(suiteName: bodyDamageSuite)
     }
 
     override func tearDown() {
+        bodyDamageDefaults?.removePersistentDomain(forName: bodyDamageSuite)
+        bodyDamageDefaults = nil
+        bodyDamageSuite = nil
         try? FileManager.default.removeItem(at: directory)
         saveSeam = nil
         accountWork = nil
@@ -1017,6 +1025,7 @@ final class RichContentVerdictBackfillTests: XCTestCase {
         flags.set(true, forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey)
         flags.set(true, forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey)
         flags.set(true, forKey: ConversationLaunchRepairCoordinator.blankChatPreviewBackfillMigrationKey)
+        flags.set(true, forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey)
     }
 
     /// Every save goes through `saveSeam`, and every collaborator is the suite's own, so no
@@ -1042,7 +1051,10 @@ final class RichContentVerdictBackfillTests: XCTestCase {
             htmlContentHandler: handler,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) },
+            // Never `.standard`: the damage scan is latched above, and a queue of the
+            // test's own keeps anything it writes out of the host's preferences.
+            bodyDamageRepairQueue: BodyDamageRepairQueue(defaults: bodyDamageDefaults)
         )
     }
 

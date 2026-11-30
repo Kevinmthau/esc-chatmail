@@ -131,7 +131,7 @@ enum SynthesizedInlineAttachmentRecovery {
                     isActive: isActive
                 )
                 Log.warning(
-                    "Full-message recovery did not contain synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                    "Full-message recovery did not contain synthesized inline attachment \(hashed: requestedAttachmentId)",
                     category: .attachment
                 )
                 return nil
@@ -317,7 +317,7 @@ enum SynthesizedInlineAttachmentRecovery {
                 isActive: isActive
             )
             Log.warning(
-                "Full-message recovery did not contain synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                "Full-message recovery did not contain synthesized inline attachment \(hashed: requestedAttachmentId)",
                 category: .attachment
             )
             return nil
@@ -329,7 +329,7 @@ enum SynthesizedInlineAttachmentRecovery {
                 isActive: isActive
             )
             Log.warning(
-                "Failed to recover synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                "Failed to recover synthesized inline attachment \(hashed: requestedAttachmentId)",
                 category: .attachment
             )
             return nil
@@ -439,6 +439,23 @@ final class AttachmentDownloader: ObservableObject {
     private let storeAttachmentClone: @Sendable (String, String) -> AttachmentWriteResult
     /// What moves a downloaded file into the original's path: `AttachmentPaths.storeDownloadedFile`.
     private let storeDownloadedFile: @Sendable (URL, String) -> AttachmentWriteResult
+    /// The two transfers that may run at a time, a person's request first
+    /// (`AttachmentDownloadSlots`; architecture review 2026-11, attachments-storage-disk#2).
+    private let downloadSlots: AttachmentDownloadSlots
+    /// The deadline of one transfer by the attachment's reported size
+    /// (`AttachmentTransferDeadline.seconds(forByteSize:sharedBy:)`), at a share of the link by
+    /// `downloadSlots`' own capacity unless a test gives another. Readable for tests.
+    let transferDeadline: @Sendable (Int64) -> TimeInterval
+    /// The slot ticket of each download still waiting for a slot, so a person asking for the
+    /// same attachment moves its wait forward.
+    private var queuedSlotTickets: [AttachmentDownloadKey: UUID] = [:]
+    /// The downloads a person asked for while a view's download of them was under way, which
+    /// that download waits for its slot as (`asked`) if it has not queued yet.
+    private var askedDownloadKeys: Set<AttachmentDownloadKey> = []
+
+    /// How many downloads a person asked for while a view's download of them was under way,
+    /// for tests.
+    var askedDownloadKeyCount: Int { askedDownloadKeys.count }
 
     /// Orphans younger than this survive the sweep and are judged by a later
     /// one. Every writer (a download, CID persistence, inline recovery) writes
@@ -477,7 +494,9 @@ final class AttachmentDownloader: ObservableObject {
         },
         storeDownloadedFile: @escaping @Sendable (URL, String) -> AttachmentWriteResult = { file, path in
             AttachmentPaths.storeDownloadedFile(at: file, as: path)
-        }
+        },
+        downloadSlots: AttachmentDownloadSlots = AttachmentDownloadSlots(),
+        transferDeadline: (@Sendable (Int64) -> TimeInterval)? = nil
     ) {
         self.apiClient = apiClient ?? GmailAPIClient.shared
         self.coreDataStack = coreDataStack
@@ -488,6 +507,13 @@ final class AttachmentDownloader: ObservableObject {
         self.writeAttachmentData = writeAttachmentData
         self.storeAttachmentClone = storeAttachmentClone
         self.storeDownloadedFile = storeDownloadedFile
+        self.downloadSlots = downloadSlots
+        // A slot's share of the link by the capacity these slots run at, not the app's default:
+        // with one slot the transfer has the whole link.
+        let transfersSharingTheLink = downloadSlots.capacity
+        self.transferDeadline = transferDeadline ?? { byteSize in
+            AttachmentTransferDeadline.seconds(forByteSize: byteSize, sharedBy: transfersSharingTheLink)
+        }
         prepareDownloadDirectories()
     }
 
@@ -648,7 +674,7 @@ final class AttachmentDownloader: ObservableObject {
             availableBytes: availableBytes
         ) else {
             Log.warning(
-                "Not downloading attachment \(Log.hashIdentifier(attachmentId)): the disk is below its free-space floor",
+                "Not downloading attachment \(hashed: attachmentId): the disk is below its free-space floor",
                 category: .attachment
             )
             recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
@@ -725,7 +751,8 @@ final class AttachmentDownloader: ObservableObject {
         attachmentObjectID: NSManagedObjectID,
         messageId: String,
         in context: NSManagedObjectContext,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority = .asked
     ) async {
         guard isActive(generation) else { return }
         let attachmentId = await context.perform {
@@ -751,7 +778,7 @@ final class AttachmentDownloader: ObservableObject {
                 do {
                     try context.save()
                 } catch {
-                    Log.error("Failed to save local attachment state for \(attachmentId)", category: .attachment, error: error)
+                    Log.error("Failed to save local attachment state for \(hashed: attachmentId)", category: .attachment, error: error)
                 }
                 return true
             }
@@ -765,7 +792,8 @@ final class AttachmentDownloader: ObservableObject {
             attachmentObjectID: attachmentObjectID,
             messageId: messageId,
             in: context,
-            generation: generation
+            generation: generation,
+            priority: priority
         )
     }
 
@@ -774,7 +802,8 @@ final class AttachmentDownloader: ObservableObject {
         attachmentObjectID: NSManagedObjectID,
         messageId: String,
         in context: NSManagedObjectContext,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority
     ) async {
         guard isActive(generation) else { return }
         let downloadKey = AttachmentDownloadKey(
@@ -783,6 +812,18 @@ final class AttachmentDownloader: ObservableObject {
         )
         if activeDownloadKeys.contains(downloadKey) {
             Log.debug("Download already in progress for attachment: \(attachmentId)", category: .attachment)
+            // A person asking for an attachment a view had queued moves that wait forward: the
+            // key is marked for the owner's wait if it has not queued yet, and a queued wait is
+            // promoted. Nothing is awaited before the wait below: an owner that ended during an
+            // await here would resume its waiters before this one had registered, and this one
+            // would wait for good.
+            if priority == .asked {
+                askedDownloadKeys.insert(downloadKey)
+                if let ticket = queuedSlotTickets[downloadKey] {
+                    let downloadSlots = self.downloadSlots
+                    Task { await downloadSlots.promote(ticket) }
+                }
+            }
             await waitForActiveDownload(downloadKey)
             return
         }
@@ -790,6 +831,7 @@ final class AttachmentDownloader: ObservableObject {
         activeDownloadKeys.insert(downloadKey)
         downloadProgressByKey[downloadKey] = 0.0
         defer {
+            askedDownloadKeys.remove(downloadKey)
             // `Set.remove` of an absent key still publishes; a cancel may
             // already have removed it.
             if activeDownloadKeys.contains(downloadKey) {
@@ -894,11 +936,44 @@ final class AttachmentDownloader: ObservableObject {
             guard let attachmentsDirectory = AttachmentPaths.fullURL(for: AttachmentPaths.attachmentsFolder) else {
                 return
             }
-            let downloadedFile = try await apiClient.downloadAttachmentFile(
-                messageId: messageId,
-                attachmentId: attachmentId,
-                into: attachmentsDirectory
-            )
+            // At most two transfers at a time, a person's request first, each under a deadline
+            // scaled to the attachment's size (`AttachmentDownloadSlots`,
+            // `AttachmentTransferDeadline`; architecture review 2026-11,
+            // attachments-storage-disk#2). The slot is taken here, after the wait for another
+            // download of this attachment above, and given back as soon as the transfer ends,
+            // whatever it ends with: it is never held across a wait a sign-out's drain would
+            // then have to outlast.
+            // Reserved before it is published, so a promote that comes after its wait has ended
+            // finds no reservation and leaves nothing behind (`AttachmentDownloadSlots.reserveTicket`).
+            // A join during this await is served by `askedDownloadKeys` below.
+            let ticket = await downloadSlots.reserveTicket()
+            queuedSlotTickets[downloadKey] = ticket
+            let slotPriority: AttachmentDownloadSlots.Priority =
+                askedDownloadKeys.contains(downloadKey) ? .asked : priority
+            do {
+                try await downloadSlots.acquire(slotPriority, ticket: ticket)
+            } catch {
+                queuedSlotTickets.removeValue(forKey: downloadKey)
+                throw error
+            }
+            queuedSlotTickets.removeValue(forKey: downloadKey)
+            let apiClient = self.apiClient
+            let transfer: Result<URL, Error>
+            do {
+                transfer = .success(try await AttachmentTransferDeadline.run(
+                    seconds: transferDeadline(attachmentInfo.byteSize)
+                ) {
+                    try await apiClient.downloadAttachmentFile(
+                        messageId: messageId,
+                        attachmentId: attachmentId,
+                        into: attachmentsDirectory
+                    )
+                })
+            } catch {
+                transfer = .failure(error)
+            }
+            await downloadSlots.release()
+            let downloadedFile = try transfer.get()
             // Moved into place below; anything left of it, on any path out of here, is removed.
             defer { try? FileManager.default.removeItem(at: downloadedFile) }
             guard isActive(generation) else {
@@ -953,7 +1028,7 @@ final class AttachmentDownloader: ObservableObject {
                         // The original is stored but could not be read back: the row is saved
                         // downloaded with no preview, which its next showing does not repair.
                         Log.warning(
-                            "Attachment \(Log.hashIdentifier(attachmentId)) was stored but could not be read for its preview",
+                            "Attachment \(hashed: attachmentId) was stored but could not be read for its preview",
                             category: .attachment
                         )
                     }
@@ -1043,7 +1118,7 @@ final class AttachmentDownloader: ObservableObject {
             // preview for good (`AttachmentThumbnailLoader.load` reads only the preview).
             if processedResult.outOfSpace {
                 Log.warning(
-                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk; left as it was",
+                    "Attachment \(hashed: attachmentId) did not fit on the disk; left as it was",
                     category: .attachment
                 )
                 recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
@@ -1083,7 +1158,7 @@ final class AttachmentDownloader: ObservableObject {
                         try context.save()
                         return true
                     } catch {
-                        Log.error("Failed to save the restored original of \(Log.hashIdentifier(attachmentId))", category: .attachment, error: error)
+                        Log.error("Failed to save the restored original of \(hashed: attachmentId)", category: .attachment, error: error)
                         return false
                     }
                 }
@@ -1091,7 +1166,7 @@ final class AttachmentDownloader: ObservableObject {
                 if processedResult.savedOriginal {
                     attachmentInContext.localURL = originalPath
                 } else {
-                    Log.warning("Failed to save original attachment file for ID: \(attachmentId)", category: .attachment)
+                    Log.warning("Failed to save original attachment file for ID: \(hashed: attachmentId)", category: .attachment)
                     attachmentInContext.state = .failed
                     attachmentInContext.lastDownloadFailedAt = Date()
                 }
@@ -1127,7 +1202,7 @@ final class AttachmentDownloader: ObservableObject {
                     try context.save()
                     return true
                 } catch {
-                    Log.error("Failed to save attachment updates for \(attachmentId)", category: .attachment, error: error)
+                    Log.error("Failed to save attachment updates for \(hashed: attachmentId)", category: .attachment, error: error)
                     return false
                 }
             }
@@ -1159,14 +1234,14 @@ final class AttachmentDownloader: ObservableObject {
             // the row is left as it was, never marked failed.
             if StorageErrorClassifier.isOutOfSpace(error) {
                 Log.warning(
-                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk while it downloaded; left as it was",
+                    "Attachment \(hashed: attachmentId) did not fit on the disk while it downloaded; left as it was",
                     category: .attachment
                 )
                 recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
                 await rollBack(exactOriginalPath: nil)
                 return
             }
-            Log.error("Failed to download attachment \(attachmentId)", category: .attachment, error: error)
+            Log.error("Failed to download attachment \(hashed: attachmentId)", category: .attachment, error: error)
 
             // Rollback any partial download artifacts to prevent orphaned files
             await rollBack(exactOriginalPath: nil)
@@ -1181,7 +1256,7 @@ final class AttachmentDownloader: ObservableObject {
             // time is recorded; nothing reads the time yet: the next appearance decides
             // on the state alone (`downloadAttachmentIfNeeded`) and Retry sets
             // `.queued`, so a failed card is tried again as soon as it is shown.
-            Log.warning("Attachment \(Log.hashIdentifier(attachmentId)) failed; the client's retries were the only ones", category: .attachment)
+            Log.warning("Attachment \(hashed: attachmentId) failed; the client's retries were the only ones", category: .attachment)
             await context.perform {
                 guard !generation.isCancelled else { return }
                 if let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment {
@@ -1202,7 +1277,7 @@ final class AttachmentDownloader: ObservableObject {
                     do {
                         try context.save()
                     } catch {
-                        Log.error("Failed to save failed attachment state for \(attachmentId)", category: .attachment, error: error)
+                        Log.error("Failed to save failed attachment state for \(hashed: attachmentId)", category: .attachment, error: error)
                     }
                 }
             }
@@ -1358,16 +1433,23 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
     
-    func downloadAttachmentIfNeeded(for attachment: Attachment) async {
+    /// `priority` is `shown` for a view drawing the attachment as it appears, and `asked`, the
+    /// default, for a person asking for it: Quick Look, a forward, the Mac's Open and Save
+    /// (`AttachmentDownloadSlots`).
+    func downloadAttachmentIfNeeded(
+        for attachment: Attachment,
+        priority: AttachmentDownloadSlots.Priority = .asked
+    ) async {
         guard let task = startDownloadOperation({ [weak self] generation in
-            await self?.performDownloadAttachmentIfNeeded(for: attachment, generation: generation)
+            await self?.performDownloadAttachmentIfNeeded(for: attachment, generation: generation, priority: priority)
         }) else { return }
         await awaitDownloadOperation(task)
     }
 
     private func performDownloadAttachmentIfNeeded(
         for attachment: Attachment,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority
     ) async {
         guard isActive(generation) else { return }
         // Check if download needed: queued, failed, or file missing from disk
@@ -1421,7 +1503,8 @@ final class AttachmentDownloader: ObservableObject {
             attachmentObjectID: attachmentObjectID,
             messageId: message.id,
             in: context,
-            generation: generation
+            generation: generation,
+            priority: priority
         )
     }
     
@@ -1639,6 +1722,9 @@ final class AttachmentDownloader: ObservableObject {
     ) {
         leases.withProtectedResources { resources in
             guard !resources.filePaths.contains(relativePath) else { return }
+            // A file of a leased placeholder, written after its lease was taken.
+            let stem = (relativePath as NSString).lastPathComponent
+            guard !resources.fileStems.contains((stem as NSString).deletingPathExtension) else { return }
             FileSystemErrorHandler.removeItem(at: url, category: .attachment)
         }
     }

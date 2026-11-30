@@ -172,7 +172,7 @@ enum FullInteractiveEmailWebView {
     /// of the pure decision: the WebView reader's coordinator and the plain-text reader's link action
     /// (`View.opensEmailTextLinksWithReaderPolicy()`) both log through it.
     static func logBlockedPrivateNetworkLink(_ url: URL) {
-        Log.warning("Blocked private/reserved email link: \(Log.redact(url: url))", category: .ui)
+        Log.warning("Blocked private/reserved email link: \(url: url)", category: .ui)
     }
 
     private static func isUnsupportedNavigationURL(_ url: URL) -> Bool {
@@ -2096,7 +2096,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         entry.didFinishInitialLoad = false
         let messageId = entry.key.messageId
         Log.warning(
-            "Pooled full-email WebContent process terminated messageId=\(Log.hashIdentifier(messageId)) checkedOut=\(entry.isCheckedOut)",
+            "Pooled full-email WebContent process terminated messageId=\(hashed: messageId) checkedOut=\(entry.isCheckedOut)",
             category: .ui
         )
         guard entries[messageId] === entry, !entry.isCheckedOut else {

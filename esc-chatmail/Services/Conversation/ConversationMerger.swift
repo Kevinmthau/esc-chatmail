@@ -93,7 +93,7 @@ struct ConversationMerger: Sendable {
                     group = try context.fetch(request)
                     guard group.count > 1 else { continue }
                 } catch {
-                    Log.warning("Failed to fetch duplicate group for keyHash: \(keyHash.prefix(16))...", category: .coreData)
+                    Log.warning("Failed to fetch duplicate group for keyHash: \(hashed: keyHash)", category: .coreData)
                     continue
                 }
 

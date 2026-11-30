@@ -218,7 +218,10 @@ final class IncrementalSyncOrchestrator {
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         let syncStartTime = Date()
-        var timing = SyncTimingRecorder(syncType: "incremental")
+        var timing = SyncTimingRecorder(
+            syncType: "incremental",
+            budget: SyncRunDurationPolicy.currentSyncBudget
+        )
         let historyCollectionPhase = HistoryCollectionPhase(
             messageFetcher: messageFetcher,
             historyProcessor: historyProcessor,
@@ -386,18 +389,33 @@ final class IncrementalSyncOrchestrator {
                 sourceHistoryId: historyId
             )
 
-            // Phase 2: Fetch new messages. A replay of a held slice leaves out what the held
-            // run already stored (`HeldSliceReplayFilter`, sync-engine#3): those IDs are not
+            // Phase 2: Fetch new messages. A replay of a slice an earlier run attempted (held,
+            // or ended before its save) leaves out what that run already stored
+            // (`SliceReplayFilter`, sync-engine#3, sync-persist-path#3): those IDs are not
             // attempted, so they are in no bucket of the result and not counted as persisted.
+            // The attempt is recorded before anything is stored, so a run that dies from here
+            // on leaves it for the next.
             let messageFetchTimer = timing.start("messageFetch")
-            let replayPartition = await HeldSliceReplayFilter.partition(
+            let slicePosition = HistorySliceAttemptMarker.position(
+                accountEmail: accountData.email,
+                historyId: historyId,
+                pageToken: activeHistoryCheckpoint?.pageToken
+            )
+            let sliceAttempts = HistorySliceAttemptMarker(defaults: defaults)
+            let isReplay = activeStrikes.count > 0 || sliceAttempts.wasAttempted(slicePosition)
+            // Only a slice with messages to fetch is one a replay can save fetches on;
+            // a quiet run writes nothing (background-energy#4).
+            if !historyResult.newMessageIds.isEmpty {
+                sliceAttempts.recordAttempt(slicePosition)
+            }
+            let replayPartition = await SliceReplayFilter.partition(
                 historyResult.newMessageIds,
-                isReplayOfHeldSlice: activeStrikes.count > 0,
+                isReplay: isReplay,
                 lastFailingSetIsStaged: !(await failureTracker.hasUnstagedFailingSet),
                 in: context
             )
             if !replayPartition.skippedStoredIds.isEmpty {
-                log.info("Replaying a held history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
+                log.info("Replaying an attempted history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
                 // Rolled up as if fetched: a held run that threw after a batch save rolled its
                 // tracker back, and its refetch was what tracked them again.
                 await ModificationTracker.shared.trackModifiedConversations(
@@ -438,6 +456,33 @@ final class IncrementalSyncOrchestrator {
             timing.finish(
                 abandonedRetryTimer,
                 detail: "recovered=\(abandonedOutcome.recoveredIds.count) gone=\(abandonedOutcome.goneIds.count) failed=\(abandonedOutcome.failedIds.count) transient=\(abandonedOutcome.transientlyFailedIds.count)"
+            )
+
+            // Phase 2c: Fetch again a few stored messages whose bodies show a wrong
+            // charset decode (`BodyDamageRepairQueue`, gap-mime-decoding-i18n#5).
+            // Update-only, outside the failure ledger and the cursor: nothing here
+            // is staged into the tracker, and the queue is settled only once the
+            // run has saved. Not in an app refresh, as the drain above, and only
+            // after a terminal, clean slice, as the history-recovery repair: a
+            // slice still catching up, or one that will retry its failures, should
+            // commit its own mail first, and the repair's GETs wait on nothing.
+            let bodyDamageTimer = timing.start("bodyDamageRepair")
+            let bodyDamageOutcome = allowsDeferrableWork
+                && allowsExpensiveRecovery
+                && historyResult.nextPageToken == nil
+                && !fetchResult.hasFailures
+                ? try await repairDamagedBodies(
+                    phaseContext: phaseContext,
+                    excluding: Set(replayPartition.idsToFetch)
+                        .union(abandonedOutcome.recoveredIds)
+                        .union(abandonedOutcome.goneIds)
+                        .union(abandonedOutcome.failedIds)
+                        .union(abandonedOutcome.transientlyFailedIds)
+                )
+                : .empty
+            timing.finish(
+                bodyDamageTimer,
+                detail: "resolved=\(bodyDamageOutcome.resolvedIds.count) failed=\(bodyDamageOutcome.failedIds.count) deferred=\(bodyDamageOutcome.deferredIds.count)"
             )
 
             // Phase 3: Process label changes (AFTER messages are fetched)
@@ -687,6 +732,11 @@ final class IncrementalSyncOrchestrator {
                         recordsSuccessfulSync: !historyResult.wasTruncated
                     )
                     await failureTracker.retireLegacyCounterState()
+                    // The next run lists from the advanced cursor or the staged
+                    // continuation, so this slice is not one to replay.
+                    if advancePlan.shouldAdvance {
+                        sliceAttempts.forgetAttempt()
+                    }
                     // The refresh's time goes with the save that carried its list.
                     // Recorded at the refresh, before any save, a run that failed lost
                     // the list and kept the time, so for the next 24 hours every run
@@ -700,6 +750,12 @@ final class IncrementalSyncOrchestrator {
                     self.reconciliation.settleMissedMessageFetches(
                         attemptedDeferredIds: reconciliationResult.attemptedDeferredMissedIds,
                         failedIds: reconciliationResult.failedMissedIds
+                    )
+                    // The refetched bodies are in the save above.
+                    self.bodyDamageRepairQueue.settle(
+                        resolved: bodyDamageOutcome.resolvedIds,
+                        failed: bodyDamageOutcome.failedIds,
+                        deferred: bodyDamageOutcome.deferredIds
                     )
                 },
                 recordReconciliation: {
@@ -738,7 +794,11 @@ final class IncrementalSyncOrchestrator {
                 hadWarnings: fetchResult.hasFailures || historyResult.wasTruncated,
                 needsFollowUp: historyResult.wasTruncated || !advancePlan.shouldAdvance,
                 hasDurableContinuation: historyResult.wasTruncated && advancePlan.shouldAdvance,
-                rateLimitEvidence: fetchResult.rateLimitedFailedIds.isEmpty ? .unlimited : .limited
+                // The repair's GETs count too: Gmail refused them in this run, and
+                // an `.unlimited` here would end the engine's wait.
+                rateLimitEvidence: fetchResult.rateLimitedFailedIds.isEmpty && bodyDamageOutcome.rateLimitedIds.isEmpty
+                    ? .unlimited
+                    : .limited
             )
 
         } catch let error as APIError {
@@ -912,6 +972,111 @@ final class IncrementalSyncOrchestrator {
         )
     }
 
+    // MARK: - Damaged Body Repair
+
+    private struct BodyDamageRepairOutcome {
+        /// Refetched and rewritten, excluded (now Spam or Trash, its row removed),
+        /// unprocessable, gone from Gmail, or no longer stored: out of the queue.
+        let resolvedIds: [String]
+        /// Refused for a reason about the message, or not rewritten: an attempt
+        /// spent, kept until the cap.
+        let failedIds: [String]
+        /// Not fetched for a reason that says nothing about the message (a timeout,
+        /// a dropped connection, a 5xx, a 429): no attempt spent, moved behind the
+        /// others (`BodyDamageRepairQueue.settle`).
+        let deferredIds: [String]
+        /// Those of `deferredIds` refused for a rate limit, for the run's evidence.
+        let rateLimitedIds: [String]
+
+        static let empty = BodyDamageRepairOutcome(resolvedIds: [], failedIds: [], deferredIds: [], rateLimitedIds: [])
+    }
+
+    /// The queue the launch scan fills, in this run's defaults.
+    private var bodyDamageRepairQueue: BodyDamageRepairQueue {
+        BodyDamageRepairQueue(defaults: defaults)
+    }
+
+    /// Fetches up to `SyncConfig.maxBodyDamageRepairsPerSync` queued messages once
+    /// each, through the abandoned drain's fetch, and rewrites their stored rows in
+    /// the sync context, never creating one (`createsMissingMessages: false`): a row
+    /// deleted since the scan stays deleted, as the mailbox starts at sign-in. The
+    /// rows' rewrite is the update path's, which saves the body, re-derives the
+    /// preview and re-stamps the verdict.
+    ///
+    /// Every message a live pending action still has to change in Gmail waits,
+    /// queued, stars included (`PendingActionTargets.everyLiveTargetMessageID`): the
+    /// update path keeps a row's mailbox state only while its 30-minute marker is
+    /// fresh, and this pass is the first to refetch arbitrary old rows, so a mark
+    /// read, an archive or a star still queued behind a lapsed marker would be
+    /// overwritten with Gmail's state from before it. An action queued after the
+    /// read stamps a fresh marker in the same save (`PendingActionEnqueue`), which
+    /// the update path keeps. A read of the actions that fails fetches nothing this
+    /// run, and settles nothing.
+    private func repairDamagedBodies(
+        phaseContext: SyncPhaseContext,
+        excluding fetchedThisRun: Set<String>
+    ) async throws -> BodyDamageRepairOutcome {
+        let context = phaseContext.coreDataContext
+        let waitingOnActions: Set<String>
+        do {
+            waitingOnActions = try await context.perform {
+                try PendingActionTargets.everyLiveTargetMessageID(in: context)
+            }
+        } catch {
+            Log.error("Damaged-body refetch skipped: the pending actions could not be read", category: .sync, error: error)
+            return .empty
+        }
+        let ids = bodyDamageRepairQueue.next(
+            limit: SyncConfig.maxBodyDamageRepairsPerSync,
+            excluding: fetchedThisRun.union(waitingOnActions)
+        )
+        guard !ids.isEmpty else { return .empty }
+
+        log.info("Fetching again \(ids.count) messages whose stored bodies show a wrong charset decode")
+        let result = try await messageFetcher.fetchAbandonedMessages(ids)
+
+        var report = MessagePersistenceReport.empty
+        if !result.fetched.isEmpty {
+            do {
+                report = try await messagePersister.saveMessages(
+                    result.fetched,
+                    labelIds: phaseContext.labelIds,
+                    myAliases: phaseContext.myAliases,
+                    sendAsAliases: phaseContext.sendAsAliases,
+                    modificationTransaction: phaseContext.modificationTransaction,
+                    createsMissingMessages: false,
+                    in: phaseContext.coreDataContext
+                )
+            } catch let apiError as APIError where apiError.isAccountScopedSyncAbort {
+                throw apiError
+            } catch let abort as SyncResourceAbort {
+                throw abort
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Proves nothing about the fetched messages: none of them is
+                // settled, so each is fetched again by a later sync.
+                Log.error("Damaged-body refetch aborted by a persistence failure", category: .sync, error: error)
+                return BodyDamageRepairOutcome(
+                    resolvedIds: result.goneIds,
+                    failedIds: result.failedIds,
+                    deferredIds: result.transientlyFailedIds,
+                    rateLimitedIds: result.rateLimitedIds
+                )
+            }
+        }
+
+        // A transient failure spends no attempt, as in the abandoned drain: the
+        // queue hands out its first entries every run, so three minutes of 5xx
+        // would otherwise drop them for good behind a latched scan.
+        return BodyDamageRepairOutcome(
+            resolvedIds: report.persistedIds + report.excludedIds + report.unprocessableIds + result.goneIds,
+            failedIds: report.failedIds + result.failedIds,
+            deferredIds: result.transientlyFailedIds,
+            rateLimitedIds: result.rateLimitedIds
+        )
+    }
+
     // MARK: - History Recovery
 
     /// Performs recovery sync when history ID has expired
@@ -1082,10 +1247,12 @@ final class IncrementalSyncOrchestrator {
             // policy allows it — this prevents data loss when recovery
             // fetched a partial set of messages.
             //
-            // Every failing recovery is a strike: a held recovery re-lists its
-            // whole window on its rerun, so spacing its strikes without spacing
-            // the reruns would multiply those listings (sync-engine#2). The
-            // strike is still stamped, as the slice path's are.
+            // Every failing recovery is a strike, unspaced. Spacing was left to
+            // the slice path (sync-engine#2) while a held recovery re-listed
+            // its whole window on each rerun; since sync-engine#5 a held rerun
+            // within `pagedSyncResumeMaxAge` lists nothing and retries the
+            // ledger alone, so spacing these too is possible now and is left
+            // as a decision. The strike is still stamped, as the slice path's are.
             let proposedStrikes = hadFailures
                 ? SyncFailureStrikePolicy.proposed(
                     after: priorStrikes,
@@ -1130,11 +1297,21 @@ final class IncrementalSyncOrchestrator {
                 )
                 try await messagePersister.setAccountHistoryId(cursorHistoryId, in: context)
             } else {
-                // A held recovery keeps its frozen window so the retry
-                // re-lists the same span, from its first page: its failures
-                // are in the ledger now, so the page progress goes.
+                // A held recovery keeps its frozen window. Its listing is kept,
+                // ended, only where this run's failing set reached the ledger
+                // (`PagedSyncProgress.heldCompletion`): the retry then lists
+                // nothing, retries the ledger and advances to the first
+                // attempt's watermark. Where the ledger could not be read to
+                // stage them (`hasUnstagedFailingSet`), nothing durable names
+                // the failures, so the window is frozen alone and the retry
+                // lists it again from its first page; this save's checkpoint
+                // carries that across a relaunch, as the in-memory latch would not.
+                let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
                 try await recoveryWindowCheckpointStore.stageFreeze(
                     windowStart: listing.windowStart,
+                    progress: failuresReachedTheLedger
+                        ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
+                        : nil,
                     accountEmail: accountEmail,
                     in: context
                 )
@@ -1425,7 +1602,7 @@ final class IncrementalSyncOrchestrator {
             _ = await AliasManager.shared.setAliases(Set([accountEmail] + aliases.map(\.emailAddress)))
             return SendAsAliasRefreshResult(aliases: aliases, stagedFetchedList: staged)
         } catch {
-            Log.warning("Failed to refresh send-as aliases; using cached aliases: \(error.localizedDescription)", category: .sync)
+            Log.warning("Failed to refresh send-as aliases; using cached aliases: \(error: error)", category: .sync)
             return SendAsAliasRefreshResult(
                 aliases: await SendAsAliasManager.shared.getAliases(from: context),
                 stagedFetchedList: false

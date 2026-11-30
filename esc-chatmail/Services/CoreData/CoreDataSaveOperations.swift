@@ -28,7 +28,7 @@ extension CoreDataStack {
                 try context.save()
                 saveSucceeded = true
             } catch let error as NSError {
-                Log.error("Core Data save error in \(caller): \(error.localizedDescription)", category: .coreData)
+                Log.error("Core Data save error in \(unredacted: caller): \(error: error)", category: .coreData)
 
                 // Log additional details for debugging
                 if let detailedErrors = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
@@ -66,7 +66,7 @@ extension CoreDataStack {
                 try context.save()
                 completion?(true)
             } catch let error as NSError {
-                Log.error("Core Data save error in \(caller): \(error.localizedDescription)", category: .coreData)
+                Log.error("Core Data save error in \(unredacted: caller): \(error: error)", category: .coreData)
 
                 // Log additional details for debugging
                 if let detailedErrors = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
@@ -107,7 +107,7 @@ extension CoreDataStack {
     /// lines.
     static func logSaveFailure(_ error: Error) {
         for line in saveFailureDescriptions(error) {
-            Log.error("Core Data save failed: \(line)", category: .coreData)
+            Log.error("Core Data save failed: \(unredacted: line)", category: .coreData)
         }
     }
 

@@ -43,8 +43,7 @@ final class AccountPersisterTests: XCTestCase {
         try await sut.saveAccount(
             profile: profile,
             aliases: ["alias@example.com"],
-            in: context,
-            saveHistoryId: false
+            in: context
         )
 
         try await context.perform {
@@ -76,8 +75,7 @@ final class AccountPersisterTests: XCTestCase {
         try await sut.saveAccount(
             profile: profile,
             aliases: ["alias@example.com"],
-            in: context,
-            saveHistoryId: false
+            in: context
         )
 
         try await context.perform {

@@ -354,6 +354,10 @@ struct ChatMessagesView: View {
             isShowingLatestWindow: scrollState.isShowingLatestWindow
         )
         let localSendAppendedMessageIDs = scrollState.localSendAppendedMessageIDs
+        // The transcript's day (`calendarDayClock()`), read by the bubbles' timestamps and the
+        // time lines alone (`MessageMetadata`, `ChatTimestampSeparator`): on the scroll view,
+        // so a new day re-runs that modifier's body and hands the value to those leaves, and
+        // never the chat's body or a bubble's.
         return ScrollView {
             // One constant for the whole stack. What sets one run of bubbles apart from the next
             // is padding inside the row (`ChatTranscriptRunPlacement.topPadding`).
@@ -513,6 +517,7 @@ struct ChatMessagesView: View {
                 }
             )
         )
+        .calendarDayClock()
         .scrollDismissesKeyboard(.interactively)
         .simultaneousGesture(
             DragGesture(minimumDistance: 2)
@@ -938,6 +943,8 @@ struct ChatMessagesView: View {
                 ? nil
                 : geometry.contentFrame.height,
             viewportHeight: geometry.viewportSize.height,
+            viewportWidth: geometry.viewportSize.width,
+            isShowingLatestWindow: scrollState.isShowingLatestWindow,
             textSize: geometry.dynamicTypeSize
         ) { performBottomAnchor($0, proxy: scrollProxy) }
 

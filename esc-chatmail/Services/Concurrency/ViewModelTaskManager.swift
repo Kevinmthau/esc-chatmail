@@ -82,6 +82,14 @@ final class ViewModelTaskManager {
         tasks[key] = ManagedTask(id: taskID, task: task)
     }
 
+    /// Whether a task with this key is scheduled or running: set by `run` and
+    /// `runDetached`, cleared once its operation has returned or it was cancelled
+    /// through `cancel` or `cancelAll`. A task `run` replaced is cancelled and
+    /// leaves the key to its replacement.
+    func hasTask(_ key: String) -> Bool {
+        tasks[key] != nil
+    }
+
     /// Cancels the task with the specified key.
     ///
     /// - Parameter key: The task key to cancel

@@ -34,7 +34,8 @@ final class MessagePersisterDispositionTests: XCTestCase {
         messageProcessor: MessageProcessor = MessageProcessor(),
         saveHTML: @escaping (String, String) -> HTMLSaveResult = { _, messageId in
             .savedWithoutWriting(messageId: messageId)
-        }
+        },
+        writeInlinePartFile: (@Sendable (Data, String) -> AttachmentWriteResult)? = nil
     ) -> MessagePersister {
         let conversationManager: ConversationManager
         if let conversationCreationError {
@@ -51,6 +52,7 @@ final class MessagePersisterDispositionTests: XCTestCase {
             coreDataStack: coreDataStack ?? self.coreDataStack,
             messageProcessor: messageProcessor,
             saveHTML: saveHTML,
+            writeInlinePartFile: writeInlinePartFile,
             conversationManager: conversationManager
         )
     }
@@ -106,6 +108,62 @@ final class MessagePersisterDispositionTests: XCTestCase {
             .build()
     }
 
+    /// A message whose one inline part (a PNG with a Content-ID, its bytes in `body.data`) is
+    /// synthesized as a `local_inline_` attachment with its bytes, which the persister writes
+    /// before the message is inserted.
+    private func makeInlineImageMessage(id: String) -> GmailMessage {
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2foAAAAASUVORK5CYII=") ?? Data()
+        let encodedPNG = png.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let encodedText = Data("See image".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return GmailMessage(
+            id: id,
+            threadId: "t-\(id)",
+            labelIds: ["INBOX"],
+            snippet: "See image",
+            historyId: nil,
+            internalDate: "1700000000000",
+            payload: MessagePart(
+                partId: "",
+                mimeType: "multipart/related",
+                filename: nil,
+                headers: [
+                    MessageHeader(name: "From", value: "Alice Smith <alice@example.com>"),
+                    MessageHeader(name: "To", value: Self.myEmail),
+                    MessageHeader(name: "Subject", value: "Subject \(id)")
+                ],
+                body: nil,
+                parts: [
+                    MessagePart(
+                        partId: "0",
+                        mimeType: "text/plain",
+                        filename: nil,
+                        headers: [MessageHeader(name: "Content-Type", value: "text/plain; charset=UTF-8")],
+                        body: MessageBody(size: 9, data: encodedText, attachmentId: nil),
+                        parts: nil
+                    ),
+                    MessagePart(
+                        partId: "1",
+                        mimeType: "image/png",
+                        filename: "inline.png",
+                        headers: [
+                            MessageHeader(name: "Content-ID", value: "<inline-\(id)@example.com>"),
+                            MessageHeader(name: "Content-Disposition", value: "inline")
+                        ],
+                        body: MessageBody(size: png.count, data: encodedPNG, attachmentId: nil),
+                        parts: nil
+                    )
+                ]
+            ),
+            sizeEstimate: png.count
+        )
+    }
+
     private func messageCount(in context: NSManagedObjectContext) async -> Int {
         await context.perform {
             (try? context.count(for: Message.fetchRequest())) ?? -1
@@ -136,6 +194,31 @@ final class MessagePersisterDispositionTests: XCTestCase {
 
         let rowCount = await messageCount(in: context)
         XCTAssertEqual(rowCount, 0, "An aborted batch must leave no body-less row behind")
+    }
+
+    /// An inline part that finds no room aborts the batch as a body that finds none does, from
+    /// `saveMessages` down: no verdict, no row, the run's error.
+    /// Revert-check: the `throw abortForRoom()` for the original in
+    /// `MessagePersister.writeInlineParts` (written `continue`, the message is persisted with its
+    /// part left queued and the batch reports it `.persisted`).
+    @MainActor
+    func testSaveMessages_outOfSpaceInlinePartWrite_abortsTheBatchWithNoVerdictOrRow() async throws {
+        let persister = makePersister(writeInlinePartFile: { _, _ in .outOfSpace })
+        let context = coreDataStack.newBackgroundContext()
+
+        do {
+            _ = try await persister.saveMessages(
+                [makeInlineImageMessage(id: "m-inline-enospc")],
+                myAliases: [Self.myEmail],
+                in: context
+            )
+            XCTFail("A full disk must abort the batch")
+        } catch let abort as SyncResourceAbort {
+            XCTAssertEqual(abort, .insufficientStorage)
+        }
+
+        let rowCount = await messageCount(in: context)
+        XCTAssertEqual(rowCount, 0, "An aborted batch must leave no row without its inline part")
     }
 
     /// Any other write failure blocks this message only: the cursor holds and the re-scan
@@ -968,7 +1051,7 @@ final class MessagePersisterDispositionTests: XCTestCase {
             record.conversationId = conversation.id
             record.conversationURI = conversation.objectID.uriRepresentation().absoluteString
             record.remoteCommittedMessageId = remoteMessageID
-            record.remoteCommittedThreadId = OutboundSendRemoteState.isLocalMarker(remoteMessageID)
+            record.remoteCommittedThreadId = OutboundSendRecordState.Marker(storedValue: remoteMessageID) != nil
                 ? nil
                 : "remote-thread"
             try context.save()

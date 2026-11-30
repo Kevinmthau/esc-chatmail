@@ -16,7 +16,9 @@ final class BackgroundTaskRegistrySchedulerSpy {
     var cancelledIdentifiers: [String] = []
 
     /// A registry whose four scheduler seams record into this spy.
-    func makeRegistry() -> BackgroundTaskRegistry {
+    func makeRegistry(
+        reportExpiry: @escaping @Sendable (String) -> Void = { _ in }
+    ) -> BackgroundTaskRegistry {
         BackgroundTaskRegistry(
             registerLaunchHandler: { [self] identifier, _ in
                 registeredIdentifiers.append(identifier)
@@ -30,7 +32,8 @@ final class BackgroundTaskRegistrySchedulerSpy {
             },
             cancelPendingTaskRequest: { [self] identifier in
                 cancelledIdentifiers.append(identifier)
-            }
+            },
+            reportExpiry: reportExpiry
         )
     }
 }

@@ -201,6 +201,15 @@ extension GmailSendService {
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
         forwardEnvelope: StoredForwardEnvelope?
     ) async throws -> OptimisticSendHandle {
+        // The graph's Person rows go through `PersonFactory`, whose cache lives in the view
+        // context's userInfo and holds every Person it hands out strongly: kept, it pinned the
+        // user's own Person and every recipient in the view context for the process, so each
+        // merged save that touched them refreshed them on the main thread and the open chat
+        // re-mapped its rows of them (architecture review 2026-11,
+        // gap-change-propagation-pipeline#1). The send needs it only while it builds the graph.
+        // `CoreDataStack.resetStore` still drops it too, for the store's teardown.
+        defer { PersonFactory.resetCache(in: viewContext) }
+
         // Pre-compute values that don't need Core Data
         let messageId = UUID().uuidString
         let snippet = String(body.prefix(120))
@@ -381,7 +390,7 @@ extension GmailSendService {
         }
 
         if viewContext.hasChanges {
-            try viewContext.save()
+            try AppSignposts.measure("PreTransmissionSave") { try viewContext.save() }
         }
     }
 
@@ -392,8 +401,7 @@ extension GmailSendService {
     func recordRemoteSendAdmission(optimisticMessageID: String) throws {
         guard try recordRemoteSendState(
             optimisticMessageID: optimisticMessageID,
-            messageID: OutboundSendRemoteState.inFlightMessageID,
-            threadID: nil,
+            .marker(.inFlight),
             missingRecordIsError: true
         ) else {
             throw SendError.optimisticCreationFailed
@@ -410,8 +418,7 @@ extension GmailSendService {
     func recordAmbiguousRemoteSend(optimisticMessageID: String) throws {
         guard try recordRemoteSendState(
             optimisticMessageID: optimisticMessageID,
-            messageID: OutboundSendRemoteState.ambiguousMessageID,
-            threadID: nil,
+            .marker(.ambiguous),
             missingRecordIsError: false
         ) else {
             return
@@ -516,8 +523,7 @@ extension GmailSendService {
         do {
             guard try recordRemoteSendState(
                 optimisticMessageID: messageID,
-                messageID: OutboundSendRemoteState.notSentMessageID,
-                threadID: nil,
+                .marker(.notSent),
                 missingRecordIsError: false
             ) else {
                 // An exact sent sync echo may have consumed the optimistic graph
@@ -535,7 +541,7 @@ extension GmailSendService {
             )
         } catch {
             Log.error(
-                "Failed to retain definitely unsent optimistic message \(messageID)",
+                "Failed to retain definitely unsent optimistic message \(hashed: messageID)",
                 category: .message,
                 error: error
             )
@@ -549,8 +555,7 @@ extension GmailSendService {
     ) throws {
         let didRecord = try recordRemoteSendState(
             optimisticMessageID: optimisticMessageID,
-            messageID: result.messageId,
-            threadID: result.threadId,
+            .committed(result),
             missingRecordIsError: false
         )
         if didRecord {
@@ -572,10 +577,14 @@ extension GmailSendService {
     @discardableResult
     private func recordRemoteSendState(
         optimisticMessageID: String,
-        messageID: String?,
-        threadID: String?,
+        _ write: RemoteSendStateWrite,
         missingRecordIsError: Bool
     ) throws -> Bool {
+        let marker: OutboundSendRecordState.Marker?
+        switch write {
+        case .marker(let written): marker = written
+        case .committed: marker = nil
+        }
         guard let coordinator = viewContext.persistentStoreCoordinator else {
             throw SendError.optimisticCreationFailed
         }
@@ -588,6 +597,9 @@ extension GmailSendService {
         var replacedObjectIDs: [NSManagedObjectID] = []
         var updatedObjectIDs: [NSManagedObjectID] = []
         let myEmail = authSession.userEmail ?? ""
+        // The marker's main-actor commit and its merge into the view context (`AppSignposts`).
+        let markerInterval = AppSignposts.begin("SendMarkerSave")
+        defer { AppSignposts.end(markerInterval) }
         try context.performAndWait {
             guard let record = Self.fetchOptimisticSendMutationRecords(
                 messageID: optimisticMessageID,
@@ -599,9 +611,11 @@ extension GmailSendService {
                 return
             }
 
-            record.remoteCommittedMessageId = messageID
-            record.remoteCommittedThreadId = threadID
-            if messageID == OutboundSendRemoteState.inFlightMessageID {
+            switch write {
+            case .marker(let marker): record.storeLocalMarker(marker)
+            case .committed(let result): record.storeCommittedSend(result)
+            }
+            if marker == .inFlight {
                 // In the admission marker's own transaction: the
                 // "Delivery unknown" probe measures its quiet period from
                 // here, and resolves only records that carry it
@@ -609,13 +623,13 @@ extension GmailSendService {
                 record.admittedAt = Date()
             }
 
-            if messageID == OutboundSendRemoteState.notSentMessageID,
+            if marker == .notSent,
                let envelope = try? StoredForwardEnvelope.decode(from: record.replyEnvelopeData),
                envelope.recoverySourceWasConsumed == true {
                 record.replyEnvelopeData = try envelope.withoutRecoverySource().encoded()
             }
 
-            if messageID == OutboundSendRemoteState.inFlightMessageID,
+            if marker == .inFlight,
                let envelope = try StoredForwardEnvelope.decode(from: record.replyEnvelopeData),
                let replacedID = envelope.replacingUnsentMessageID {
                 // Copy-on-recovery leaves the failed forward intact while its
@@ -640,8 +654,7 @@ extension GmailSendService {
                 while let id = sourceID {
                     guard seenIDs.insert(id).inserted,
                           let sourceRecord = Self.fetchOptimisticSendMutationRecords(messageID: id, in: context).first,
-                          sourceRecord.remoteCommittedMessageId == OutboundSendRemoteState.notSentMessageID,
-                          sourceRecord.remoteCommittedThreadId == nil,
+                          sourceRecord.recordState == .notSent,
                           let sourceEnvelope = try StoredForwardEnvelope.decode(from: sourceRecord.replyEnvelopeData) else {
                         throw SendError.forwardRecoveryUnavailable
                     }
@@ -694,9 +707,8 @@ extension GmailSendService {
                 // so competing admission still fails, but inherit the oldest
                 // conversation snapshot for their eventual rollback.
                 let pendingRequest = OutboundSendMutationRecord.fetchRequest()
-                pendingRequest.predicate = NSPredicate(
-                    format: "(remoteCommittedMessageId == nil OR remoteCommittedMessageId == %@) AND remoteCommittedThreadId == nil",
-                    OutboundSendRemoteState.notSentMessageID
+                pendingRequest.predicate = OutboundSendRecordState.predicate(
+                    inAnyOf: [.preAdmission, .notSent]
                 )
                 let pendingRecords = try context.fetch(pendingRequest)
                 let consumedIDs = Set(replacedRecords.map(\.id))
@@ -723,7 +735,7 @@ extension GmailSendService {
                         }
                         if consumedIDs.contains(parentID) {
                             candidate.replyEnvelopeData = try (
-                                candidate.remoteCommittedMessageId == OutboundSendRemoteState.notSentMessageID
+                                candidate.localMarker == .notSent
                                     ? candidateEnvelope.withoutRecoverySource()
                                     : candidateEnvelope.withConsumedRecoverySource()
                             ).encoded()
@@ -762,8 +774,7 @@ extension GmailSendService {
             // can resolve the local state. For legacy ambiguous sends this is
             // only a local identity: the pre-update MIME used another Message-ID,
             // so it must not turn the outcome into a retryable Not sent state.
-            if messageID == OutboundSendRemoteState.notSentMessageID ||
-                messageID == OutboundSendRemoteState.ambiguousMessageID {
+            if marker == .notSent || marker == .ambiguous {
                 let messageRequest = Message.fetchRequest()
                 messageRequest.predicate = MessagePredicates.id(optimisticMessageID)
                 messageRequest.fetchLimit = 1
@@ -839,7 +850,7 @@ extension GmailSendService {
         guard let record = fetchOptimisticSendMutationRecords(
             messageID: optimisticMessageID
         ).first,
-        OutboundSendRemoteState.isLocalMarker(record.remoteCommittedMessageId) else {
+        record.localMarker != nil else {
             return
         }
 
@@ -895,7 +906,7 @@ extension GmailSendService {
             }
 
             Log.warning(
-                "Remote committed send \(optimisticMessageID) has no local optimistic message; clearing mutation record and relying on sync",
+                "Remote committed send \(hashed: optimisticMessageID) has no local optimistic message; clearing mutation record and relying on sync",
                 category: .message
             )
             try deleteOptimisticSendMutationRecordAndSave(messageID: optimisticMessageID)
@@ -1373,7 +1384,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to preserve cold in-flight send as delivery-unknown \(snapshot.optimisticMessageID)",
+                        "Failed to preserve cold in-flight send as delivery-unknown \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1383,7 +1394,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining interrupted in-flight send \(snapshot.optimisticMessageID) to avoid a duplicate retry",
+                    "Retaining interrupted in-flight send \(hashed: snapshot.optimisticMessageID) to avoid a duplicate retry",
                     category: .message
                 )
             } else if snapshot.hasAmbiguousRemoteSend {
@@ -1392,7 +1403,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining ambiguous optimistic send \(snapshot.optimisticMessageID) to avoid a duplicate retry",
+                    "Retaining ambiguous optimistic send \(hashed: snapshot.optimisticMessageID) to avoid a duplicate retry",
                     category: .message
                 )
             } else if snapshot.hasDefiniteRemoteFailure {
@@ -1408,7 +1419,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to reconcile remote committed optimistic send \(snapshot.optimisticMessageID)",
+                        "Failed to reconcile remote committed optimistic send \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1439,7 +1450,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to preserve legacy optimistic send as delivery-unknown \(snapshot.optimisticMessageID)",
+                        "Failed to preserve legacy optimistic send as delivery-unknown \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1449,7 +1460,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining legacy optimistic send \(snapshot.optimisticMessageID) as delivery-unknown to avoid a duplicate retry",
+                    "Retaining legacy optimistic send \(hashed: snapshot.optimisticMessageID) as delivery-unknown to avoid a duplicate retry",
                     category: .message
                 )
             } else {
@@ -1495,7 +1506,7 @@ extension GmailSendService {
             }
 
             if viewContext.hasChanges {
-                try viewContext.save()
+                try AppSignposts.measure("OptimisticSendGraphSave") { try viewContext.save() }
             }
         } catch {
             // The caller rolls back the new message, but a failed save leaves
@@ -1810,37 +1821,24 @@ private struct OptimisticSendMutationSnapshot {
     let lastMessageDate: Date?
     let snippet: String?
     let newlyInsertedConversation: Bool
-    let remoteCommittedMessageId: String?
-    let remoteCommittedThreadId: String?
+    /// The record's two remote columns, copied off it and written back as
+    /// they were: the state is read from them (`OutboundSendRecordState`).
+    let remoteSendColumns: OutboundSendRecordColumns
 
     var hasInFlightRemoteSend: Bool {
-        remoteCommittedMessageId == OutboundSendRemoteState.inFlightMessageID
-            && remoteCommittedThreadId == nil
+        remoteSendColumns.state == .inFlight
     }
 
     var hasAmbiguousRemoteSend: Bool {
-        remoteCommittedMessageId == OutboundSendRemoteState.ambiguousMessageID
-            && remoteCommittedThreadId == nil
+        remoteSendColumns.state == .ambiguous
     }
 
     var hasDefiniteRemoteFailure: Bool {
-        remoteCommittedMessageId == OutboundSendRemoteState.notSentMessageID
-            && remoteCommittedThreadId == nil
+        remoteSendColumns.state == .notSent
     }
 
     var remoteCommittedResult: GmailSendService.SendResult? {
-        guard !OutboundSendRemoteState.isLocalMarker(remoteCommittedMessageId),
-              let remoteCommittedMessageId,
-              let remoteCommittedThreadId,
-              !remoteCommittedMessageId.isEmpty,
-              !remoteCommittedThreadId.isEmpty else {
-            return nil
-        }
-
-        return GmailSendService.SendResult(
-            messageId: remoteCommittedMessageId,
-            threadId: remoteCommittedThreadId
-        )
+        remoteSendColumns.state.committedResult
     }
 
     /// `createdAt` is the send's stamp (`OptimisticSendStampPolicy`), the date its message
@@ -1865,8 +1863,7 @@ private struct OptimisticSendMutationSnapshot {
         self.lastMessageDate = Self.dateValue(from: committedValues["lastMessageDate"])
         self.snippet = Self.stringValue(from: committedValues["snippet"])
         self.newlyInsertedConversation = newlyInsertedConversation
-        self.remoteCommittedMessageId = nil
-        self.remoteCommittedThreadId = nil
+        self.remoteSendColumns = .preAdmission
     }
 
     init(record: OutboundSendMutationRecord) {
@@ -1880,8 +1877,7 @@ private struct OptimisticSendMutationSnapshot {
         self.lastMessageDate = record.lastMessageDate
         self.snippet = record.snippet
         self.newlyInsertedConversation = record.newlyInsertedConversation
-        self.remoteCommittedMessageId = record.remoteCommittedMessageId
-        self.remoteCommittedThreadId = record.remoteCommittedThreadId
+        self.remoteSendColumns = OutboundSendRecordColumns(record: record)
     }
 
     func apply(to record: OutboundSendMutationRecord) {
@@ -1890,8 +1886,7 @@ private struct OptimisticSendMutationSnapshot {
         record.conversationURI = conversationURI
         record.createdAt = createdAt
         applyConversationState(to: record)
-        record.remoteCommittedMessageId = remoteCommittedMessageId
-        record.remoteCommittedThreadId = remoteCommittedThreadId
+        remoteSendColumns.write(to: record)
     }
 
     func applyConversationState(
@@ -2018,4 +2013,11 @@ private struct OptimisticFailureConversationCleanup {
             restoreArchiveState: restoreArchiveState
         )
     }
+}
+
+/// What `recordRemoteSendState` writes into a record: a local marker, or
+/// Gmail's answer.
+private enum RemoteSendStateWrite {
+    case marker(OutboundSendRecordState.Marker)
+    case committed(GmailSendService.SendResult)
 }
