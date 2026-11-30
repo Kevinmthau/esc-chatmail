@@ -37,12 +37,20 @@ touched for other reasons.
 - `SWIFT_STRICT_CONCURRENCY = minimal` is set explicitly in the project (all
   configurations) as the ratchet floor. The setting only moves forward
   (minimal → targeted → complete), never back.
-- **`targeted` builds, with warnings.** Measured 2026-11-29 on Xcode 27.2
-  (Swift 6.4.2), main at 796fe700 plus the three sync-path fixes of
-  architecture review 2026-11 (di-modularity#6, sync-persist-path#5,
-  concurrency-model#6):
-  `./Scripts/codex-build.sh SWIFT_STRICT_CONCURRENCY=targeted SWIFT_TREAT_WARNINGS_AS_ERRORS=NO`.
-  The app target: **0 errors, 66 warnings** in 23 files. By kind:
+- **`targeted` builds, with warnings.** Measured again 2026-11-29 on Xcode
+  27.2 (Swift 6.4.2), from a clean build in a DerivedData of its own
+  (`./Scripts/codex-build.sh --for-testing -derivedDataPath <empty directory>
+  SWIFT_STRICT_CONCURRENCY=targeted SWIFT_TREAT_WARNINGS_AS_ERRORS=NO`; an
+  incremental build reports only the files it compiles again, so its count
+  means nothing): at main b5726502 the app target had **0 errors, 64
+  warnings** in 21 files and the test target 67 in 17. With `ContactMatch`
+  `Sendable`, the action payload a `PendingActionPayload` and
+  `PeriodicCleanupTask` locked (architecture review 2026-11,
+  concurrency-model#6), the app has **61** in 19 files and the tests 53 in
+  12, none of them new. The breakdown below is the earlier measurement's
+  (main at 796fe700 plus the three sync-path fixes, di-modularity#6,
+  sync-persist-path#5 and concurrency-model#6's first step: 66 in 23 files,
+  `codex-build.sh` without `--for-testing`). By kind:
   - 36 `SendableClosureCaptures`: non-Sendable values captured in a
     `@Sendable` closure (29: `BackgroundSyncManager`, `any ComposeSendServicing`,
     `GmailSendService`, `DocumentAttachmentImporter`, Core Data `perform`
@@ -56,9 +64,11 @@ touched for other reasons.
     into it;
   - 2 non-Sendable values captured in an actor-isolated closure;
   - 3 `NonSendableInAsyncConformanceOrOverride`: the July inventory's three
-    errors, now warnings under Swift 6.4 in Swift 5 mode, unchanged in kind:
+    errors, warnings under Swift 6.4 in Swift 5 mode:
     `ContactsResolver.lookup(email:)` returning `ContactMatch?`, and
-    `ActionExecutor.execute(...)`'s `[String: Any]?` payload (two witnesses);
+    `ActionExecutor.execute(...)`'s `[String: Any]?` payload (two witnesses).
+    Gone since `ContactMatch` is `Sendable` and the payload is a
+    `PendingActionPayload`;
   - 3 `AddPreconcurrencyImport` (Contacts twice, GoogleSignIn), which an
     `@preconcurrency import` would silence;
   - 1 `ActorIsolatedCall`: a main-actor static method called from a
@@ -71,8 +81,11 @@ touched for other reasons.
   same two app types, `ContactMatch?` and the `[String: Any]?` payload, so
   fixing those clears them), 3 `AddPreconcurrencyImport`, 2
   `NonSendableExitingActor` and 8 others.
-  Xcode 26 (Swift 6.2, which CI builds with) was not measured, and may still
-  report the July three as errors.
+  At b5726502 the test target's 67 became 53 with those two changes: the
+  nine witnesses of `ContactMatch?` and the payload, the three
+  `AddPreconcurrencyImport` warnings their files had for them, and two arrays
+  of tuples holding the old payload are gone.
+  Xcode 26 (Swift 6.2, which CI builds with) was not measured.
 - **With the project's `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`, `targeted`
   fails** (`./Scripts/codex-build.sh SWIFT_STRICT_CONCURRENCY=targeted`):
   every warning above is an error, and the build stops once its first files
@@ -81,8 +94,8 @@ touched for other reasons.
   `ChatContactManager.swift:100`.
 - Moving the ratchet to `targeted` means making the build-setting change
   with `SWIFT_TREAT_WARNINGS_AS_ERRORS` on, so each of these warnings becomes
-  an error: make `ContactMatch` Sendable, replace the `[String: Any]` action
-  payload with a Sendable value type, wrap or `@preconcurrency`-import the
-  Contacts and GoogleSignIn types, and give the captured services Sendable
-  conformances or stop capturing them. Full migration to `complete`/Swift 6
+  an error: wrap or `@preconcurrency`-import the Contacts and GoogleSignIn
+  types, and give the captured services Sendable conformances or stop
+  capturing them. (`ContactMatch` and the action payload are `Sendable`
+  since 2026-11-29.) Full migration to `complete`/Swift 6
   is out of scope for the consolidation campaign and gets its own plan.

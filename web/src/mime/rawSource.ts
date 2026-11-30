@@ -2,7 +2,9 @@
 // (transport headers + MIME boundaries that should never reach chat bubbles).
 // Port of esc-chatmail/Services/TextProcessing/RawEmailSourceSanitizer.swift.
 
-import { base64DecodeText, decodeQuotedPrintable } from './decode'
+import type { GmailHeader } from '../gmail/types'
+import { base64DecodeBytes, charsetOf, decodeQuotedPrintableToBytes } from './decode'
+import { decodeBodyCharset } from './fetchedBody'
 import { MIME_BOUNDARY_PATTERN, MIME_HEADER_PREFIXES } from './patterns'
 import { normalizeLineEndings } from './text'
 
@@ -251,21 +253,44 @@ function containsEmbeddedMimeScaffolding(text: string): boolean {
   )
 }
 
+// An inner part decoded by its own headers, its bytes read by the part's own
+// charset (decodeBodyCharset, as a fetched body is): the bytes are the
+// sender's, so read as UTF-8 a windows-1252 `=E9` or a Shift_JIS base64 part
+// became U+FFFD (architecture review 2026-11, gap-mime-decoding-i18n#1, its
+// second step). Bytes that are valid UTF-8 read as before whatever the label.
+// A QP part whose text already holds a character past ASCII is read as UTF-8
+// whatever its label: QP cannot write one, so it is text an earlier read
+// decoded, and the decode reaches the label as that text's UTF-8.
+// Port of RawEmailSourceSanitizer.decodePartBodyIfNeeded.
 function decodePartBodyIfNeeded(body: string, headers: string[]): string {
   const lowerHeaders = headers.join('\n').toLowerCase()
+  const charsetLabel = charsetOf(partHeaderFields(headers))
 
   if (lowerHeaders.includes('quoted-printable')) {
-    return decodeQuotedPrintable(body)
+    const holdsDecodedText = /[\u0080-\uffff]/.test(body)
+    return decodeBodyCharset(
+      decodeQuotedPrintableToBytes(body),
+      holdsDecodedText ? undefined : charsetLabel,
+    )
   }
 
   if (lowerHeaders.includes('base64')) {
-    const decoded = base64DecodeText(body)
-    if (decoded !== null) {
-      return decoded
+    const bytes = base64DecodeBytes(body)
+    if (bytes !== null) {
+      return decodeBodyCharset(bytes, charsetLabel)
     }
   }
 
   return body
+}
+
+/** A part's header lines as name and value, unfolded, for `charsetOf`. */
+function partHeaderFields(headers: string[]): GmailHeader[] {
+  return unfoldedHeaderLines(headers).flatMap((line) => {
+    const colon = line.indexOf(':')
+    if (colon === -1) return []
+    return [{ name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() }]
+  })
 }
 
 function stripMimeScaffolding(text: string): string {

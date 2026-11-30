@@ -64,6 +64,123 @@ final class ConversationListViewModelPagingTests: XCTestCase {
         )
     }
 
+    /// Under a search, whose rows are re-checked in memory, a page asks only for the rows past
+    /// the window's last one (its request holds the keyset term) and the window stays what a
+    /// fresh fetch of the search would read. Before, each page raised the limit and reloaded
+    /// and scanned the whole window from its first row (architecture review 2026-11,
+    /// conversation-list-ui#2).
+    // Revert-check: `fillWindowFromStore` taking the full reload for a query that re-checks
+    // its rows in memory (the guard on `needsInMemoryCandidateScan` it had as `pagesByKeyset`).
+    func testLoadMoreUnderASearch_asksOnlyForRowsPastTheEdge() async throws {
+        try makeConversations(count: 10)
+        // Rows the search leaves out, between the ones it finds.
+        for index in 0..<10 {
+            _ = ConversationBuilder()
+                .withDisplayName("Other \(index)")
+                .withSnippet("unrelated")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: TimeInterval(1_000 - index) - 0.5))
+                .withCreatedAt(Date())
+                .build(in: viewContext)
+        }
+        try viewContext.save()
+        let viewModel = makeViewModel(
+            initialLimit: 3,
+            pageSize: 2,
+            searchService: ConversationSearchService(debounceInterval: 10_000_000)
+        )
+        viewModel.onAppear(in: observed)
+        let searchWindow = try freshWindow(limit: 3, searchText: "row")
+        XCTAssertNotEqual(
+            viewModel.filteredConversationItems.map(\.id),
+            searchWindow,
+            "Precondition: the search's window is not the list's"
+        )
+        viewModel.searchText = "row"
+        await waitUntil { viewModel.filteredConversationItems.map(\.id) == searchWindow }
+
+        for expectedCount in [5, 7] {
+            let requestsBefore = observed.executedRequests.count
+            let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+            viewModel.loadMoreIfNeeded(currentItem: last)
+
+            // A read by key chooses no row: Core Data's own `SELF IN $batch`, which fills a
+            // batched fetch's rows, and the scan's reads of the rows it listed.
+            let scanRequests = observed.executedRequests.dropFirst(requestsBefore).filter {
+                !($0.predicate?.predicateFormat.hasPrefix("SELF IN ") ?? false)
+            }
+            XCTAssertFalse(scanRequests.isEmpty)
+            XCTAssertTrue(
+                scanRequests.allSatisfy { $0.predicate?.predicateFormat.contains("id > ") == true },
+                "Every request of the page reads past the edge: \(scanRequests.map { $0.predicate?.predicateFormat ?? "" })"
+            )
+            XCTAssertEqual(viewModel.filteredConversationItems.count, expectedCount)
+        }
+        XCTAssertEqual(
+            viewModel.filteredConversationItems.map(\.id),
+            try freshWindow(limit: 7, searchText: "row"),
+            "The paged window is a fresh fetch's prefix"
+        )
+    }
+
+    /// A switch to Other, which reads the contact set, waits for the set to be read
+    /// (`ConversationFilterService.filterChangeAwaitsContactSet`), and meanwhile
+    /// `currentFilter` already names Other while the window is still Unread's. A page then
+    /// would read Other's rows past Unread's edge into Unread's window, read rows among the
+    /// unread ones, and under Contacts with no set yet it answers an empty, complete page that
+    /// latched the old window as final (this change's review). So nothing pages until the
+    /// switch reaches the list, which reloads the window then.
+    // Revert-check (one at a time): `guard !filterService.filterChangeAwaitsContactSet` in
+    // `loadMoreIfNeeded` (Other's next rows, Read 0 among them, are paged into the Unread
+    // window), and its term in `backfillConversationWindowIfNeeded` (the archive's backfill
+    // pages Read 0 in).
+    func testLoadMore_whileAFilterSwitchWaitsForTheContactSet_pagesNothing() async throws {
+        func row(_ name: String, date: TimeInterval, unread: Bool) -> Conversation {
+            let conversation = ConversationBuilder()
+                .withDisplayName(name)
+                .withSnippet("snippet")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: date))
+                .withCreatedAt(Date())
+                .build(in: viewContext)
+            conversation.inboxUnreadCount = unread ? 1 : 0
+            return conversation
+        }
+        let unread0 = row("Unread 0", date: 1_000, unread: true)
+        let unread1 = row("Unread 1", date: 999, unread: true)
+        _ = row("Read 0", date: 998, unread: false)
+        _ = row("Unread 2", date: 997, unread: true)
+        _ = row("Read 1", date: 996, unread: false)
+        try viewContext.save()
+        let heldSet = HeldContactSet()
+        let filterService = ConversationFilterService(contactEmailLoader: { _ in await heldSet.load() })
+        let viewModel = makeViewModel(initialLimit: 2, pageSize: 2, filterService: filterService)
+        viewModel.onAppear(in: observed)
+        viewModel.currentFilter = .unread
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
+
+        viewModel.currentFilter = .other
+        await waitUntil { heldSet.isAsked }
+        XCTAssertTrue(filterService.filterChangeAwaitsContactSet, "Precondition: the switch waits for the set")
+        let requestsBefore = observed.executedRequests.count
+        let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+        viewModel.loadMoreIfNeeded(currentItem: last)
+
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread0.objectID, unread1.objectID])
+        XCTAssertEqual(observed.executedRequests.count, requestsBefore, "Nothing is read while the switch waits")
+
+        // A row leaving the window owes a backfill, which waits for the switch too.
+        let archived = try XCTUnwrap(observed.existingObject(with: unread0.objectID) as? Conversation)
+        archived.archivedAt = Date()
+        observed.processPendingChanges()
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), [unread1.objectID])
+        XCTAssertEqual(observed.executedRequests.count, requestsBefore, "No backfill is read while the switch waits")
+
+        heldSet.answer([])
+        await waitUntil { !filterService.filterChangeAwaitsContactSet }
+        XCTAssertEqual(viewModel.filteredConversationItems.map(\.id), try freshWindow(limit: 2, in: observed))
+    }
+
     /// A page that reaches the store's end completes the window, so paging stops.
     func testLoadMore_lastPage_completesTheWindow() throws {
         try makeConversations(count: 4)
@@ -226,21 +343,31 @@ final class ConversationListViewModelPagingTests: XCTestCase {
     }
 
     /// What a full window fetch reads, on a new context unless one is given.
-    private func freshWindow(limit: Int, in context: NSManagedObjectContext? = nil) throws -> [NSManagedObjectID] {
+    private func freshWindow(
+        limit: Int,
+        searchText: String = "",
+        in context: NSManagedObjectContext? = nil
+    ) throws -> [NSManagedObjectID] {
         let fetchContext = context ?? stack.makeMainQueueViewContext()
         return try ConversationWindowProvider().fetchWindow(
             in: fetchContext,
             limit: limit,
-            searchText: "",
+            searchText: searchText,
             filter: .all,
-            matchesVisibility: { _ in true }
+            matchesVisibility: { conversation in
+                searchText.isEmpty || [conversation.displayName, conversation.snippet].contains { text in
+                    text?.range(of: searchText, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                }
+            }
         ).map(\.objectID)
     }
 
     private func makeViewModel(
         initialLimit: Int,
         pageSize: Int,
-        notificationCenter: NotificationCenter = NotificationCenter()
+        notificationCenter: NotificationCenter = NotificationCenter(),
+        searchService: ConversationSearchService? = nil,
+        filterService: ConversationFilterService? = nil
     ) -> ConversationListViewModel {
         ConversationListViewModel(
             dependencies: .forTesting(
@@ -248,7 +375,9 @@ final class ConversationListViewModelPagingTests: XCTestCase {
                 viewContext: viewContext,
                 migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
                 contactEmailLoader: { _ in [] },
-                notificationCenter: notificationCenter
+                notificationCenter: notificationCenter,
+                searchService: searchService,
+                filterService: filterService
             ),
             windowProvider: ConversationWindowProvider(
                 configuration: ConversationListWindowConfiguration(
@@ -279,5 +408,24 @@ final class ConversationListViewModelPagingTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
+    }
+}
+
+/// A contact set whose read the test answers: the filter's switch waits on it.
+@MainActor
+private final class HeldContactSet {
+    private var continuation: CheckedContinuation<Set<String>?, Never>?
+
+    var isAsked: Bool {
+        continuation != nil
+    }
+
+    func load() async -> Set<String>? {
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func answer(_ addresses: Set<String>) {
+        continuation?.resume(returning: addresses)
+        continuation = nil
     }
 }

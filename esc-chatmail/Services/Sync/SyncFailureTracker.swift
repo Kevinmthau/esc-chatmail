@@ -68,21 +68,12 @@ actor SyncFailureTracker {
     private var deferredStagingFailed = false
 
     /// Whether the last failing run's set could not be staged (`deferredStagingFailed`): a
-    /// replay then fetches its whole slice (`HeldSliceReplayFilter`), as the latch expects.
+    /// replay then fetches its whole slice (`SliceReplayFilter`), as the latch expects.
     var hasUnstagedFailingSet: Bool {
         deferredStagingFailed
     }
 
     // MARK: - Public API
-
-    /// Records a successful sync and resets failure tracking.
-    ///
-    /// Mutates UserDefaults only — callers inside a sync run must not invoke
-    /// this before the run's final save; use `planHistoryAdvance(hadFailures:in:)`
-    /// plus `commit(_:)` instead.
-    func recordSuccess() {
-        recordResolvedProgress(recordsSuccessfulSync: true)
-    }
 
     /// Records this run's complete failing set by reconciling the durable
     /// deferred ledger inside the caller's context WITHOUT saving, so the rows
@@ -205,6 +196,13 @@ actor SyncFailureTracker {
         }
 
         let outcome: Outcome
+
+        /// File-private: a plan comes from `planHistoryAdvance`, which stages
+        /// the ledger transition it names, and a plan made anywhere else would
+        /// let `commit` record success for a slice nothing planned.
+        fileprivate init(outcome: Outcome) {
+            self.outcome = outcome
+        }
 
         var shouldAdvance: Bool { outcome != .held }
 
@@ -438,13 +436,6 @@ actor SyncFailureTracker {
     func retireLegacyCounterState() {
         defaults.removeObject(forKey: SyncConfig.consecutiveFailuresKey)
         defaults.removeObject(forKey: SyncConfig.persistentFailedIdsKey)
-    }
-
-    /// Clears all failure tracking state
-    func reset() {
-        defaults.set(0, forKey: SyncConfig.consecutiveFailuresKey)
-        defaults.removeObject(forKey: SyncConfig.persistentFailedIdsKey)
-        log.debug("Failure tracking reset")
     }
 
     // MARK: - Abandoned Sync Messages

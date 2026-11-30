@@ -49,7 +49,9 @@ enum CacheVersioning {
     /// (`LaunchPassPowerPolicy`); older rows stay unknown until a bubble load
     /// stamps them. Not measured.
     /// Valid range 1...16383: the stored value is an Int16 holding `epoch * 2 + bit`.
-    static let richContentVerdictEpoch: Int16 = 5
+    /// 6: `RawEmailSourceSanitizer.extractHTMLText` reads an inner part's bytes by its charset
+    /// (gap-mime-decoding-i18n#1, its second step).
+    static let richContentVerdictEpoch: Int16 = 6
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

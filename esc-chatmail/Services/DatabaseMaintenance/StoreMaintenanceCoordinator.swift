@@ -86,10 +86,23 @@ actor StoreMaintenanceCoordinator {
 
         // The operation is not a child of this task, so the caller's
         // cancellation is handed to it here.
+        let interval = AppSignposts.begin("StoreMaintenance")
+        let startedAt = CFAbsoluteTimeGetCurrent()
         await withTaskCancellationHandler {
             _ = try? await maintenanceRun.task.value
         } onCancel: {
             maintenanceRun.task.cancel()
+        }
+        // Ended between the operation's return and `endRun`, with nothing awaited
+        // between: the run boundary opens as it did before the interval (architecture
+        // review 2026-11, observability-errors#5).
+        AppSignposts.end(interval)
+        let duration = CFAbsoluteTimeGetCurrent() - startedAt
+        if SyncRunDurationPolicy.isOverBudget(duration, budget: .maintenance) {
+            Log.warning(
+                "Store maintenance took \(unredacted: SyncTimingRecorder.formatDuration(duration))\(unredacted: SyncRunDurationPolicy.overBudgetSuffix(.maintenance))",
+                category: .coreData
+            )
         }
         await syncRunCoordinator.endRun(maintenanceRun.run)
         return result.withLock { $0 }

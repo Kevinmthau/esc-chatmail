@@ -72,13 +72,27 @@ actor ConversationRollupMutationSerializer {
         self.stallWatch = stallWatch
     }
 
-    func perform<Value: Sendable>(
+    /// The turns of `conversationKeys`: a conversation's key is its objectID's URI
+    /// (`conversationKeys(for:)`), the cleanup-sensitive gate's is
+    /// `cleanupSensitiveMutationKey`. Private, as `performThrowing` is: every caller asks by
+    /// objectID or through a named wrapper, so none builds a key, or names the gate's, itself
+    /// (architecture review 2026-11, invariant-enforcement#2). `MessageActions` built its
+    /// keys from URIs until 2026-11-29.
+    private func perform<Value: Sendable>(
         conversationKeys: Set<String>,
         onEnqueued: (@Sendable () async -> Void)? = nil,
         fileID: StaticString = #fileID,
         line: UInt = #line,
         operation: @escaping @Sendable () async -> Value
     ) async -> Value {
+#if DEBUG
+        Self.recordOrder(asking: conversationKeys, fileID: fileID, line: line)
+        // Read in the caller's task: the operation runs in a task made below, which this
+        // awaits, and starts with the caller's holdings handed over to it.
+        let callerKey = GateHoldRecord.currentTaskKey()
+        let callerHolds = GateHoldRecord.current
+        let holdsTurn = Self.holdsAConversationTurn(conversationKeys)
+#endif
         guard !conversationKeys.isEmpty else {
             return await operation()
         }
@@ -96,7 +110,21 @@ actor ConversationRollupMutationSerializer {
                 await previousTask.value
             }
             watch?.cancel()
+#if DEBUG
+            let holdsToken = GateHoldRecord.Token()
+            let holds = GateHoldRecord.handedOver(
+                callerHolds,
+                from: callerKey,
+                to: GateHoldRecord.currentTaskKey(),
+                holdingTurn: holdsTurn,
+                token: holdsToken
+            )
+            return await GateHoldRecord.withHolds(holds, token: holdsToken) {
+                await operation()
+            }
+#else
             return await operation()
+#endif
         }
         let completionTask = Task<Void, Never> {
             _ = await task.value
@@ -119,13 +147,16 @@ actor ConversationRollupMutationSerializer {
         return value
     }
 
-    func performThrowing<Value: Sendable>(
+    private func performThrowing<Value: Sendable>(
         conversationKeys: Set<String>,
         onEnqueued: (@Sendable () async -> Void)? = nil,
         fileID: StaticString = #fileID,
         line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
+#if DEBUG
+        Self.recordOrder(asking: conversationKeys, fileID: fileID, line: line)
+#endif
         guard !conversationKeys.isEmpty else {
             try Task.checkCancellation()
             return try await operation()
@@ -156,7 +187,23 @@ actor ConversationRollupMutationSerializer {
             }
             watch?.cancel()
             try Task.checkCancellation()
+#if DEBUG
+            // In the caller's own task: its holdings stay its own, and a turn is added.
+            let taskKey = GateHoldRecord.currentTaskKey()
+            let holdsToken = GateHoldRecord.Token()
+            let holds = GateHoldRecord.handedOver(
+                GateHoldRecord.current,
+                from: taskKey,
+                to: taskKey,
+                holdingTurn: Self.holdsAConversationTurn(conversationKeys),
+                token: holdsToken
+            )
+            let value = try await GateHoldRecord.withHolds(holds, token: holdsToken) {
+                try await operation()
+            }
+#else
             let value = try await operation()
+#endif
             await completionGate.open()
             releaseTails(for: conversationKeys, token: token)
             return value
@@ -166,6 +213,24 @@ actor ConversationRollupMutationSerializer {
             releaseTails(for: conversationKeys, token: token)
             throw error
         }
+    }
+
+    /// The turns of the given conversations, for a mutation of them outside sync and a send
+    /// (`MessageActions`). With no IDs it takes no turn and runs at once.
+    func performConversationMutation<Value: Sendable>(
+        conversationIDs: Set<NSManagedObjectID>,
+        onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
+        operation: @escaping @Sendable () async -> Value
+    ) async -> Value {
+        await perform(
+            conversationKeys: Self.conversationKeys(for: conversationIDs),
+            onEnqueued: onEnqueued,
+            fileID: fileID,
+            line: line,
+            operation: operation
+        )
     }
 
     func performCleanupSensitiveMutation<Value: Sendable>(
@@ -273,6 +338,23 @@ actor ConversationRollupMutationSerializer {
     ) -> Set<String> {
         Set(conversationIDs.map { $0.uriRepresentation().absoluteString })
     }
+
+#if DEBUG
+    /// Whether these keys are a conversation's turn, not the cleanup-sensitive gate's.
+    private nonisolated static func holdsAConversationTurn(_ keys: Set<String>) -> Bool {
+        !keys.isEmpty && !keys.contains(cleanupSensitiveMutationKey)
+    }
+
+    /// Reports a holder of a conversation's turn asking for the cleanup-sensitive gate, the
+    /// order that hangs (`performThrowingAnchoredSendMutation`), and nothing else: the gate,
+    /// then a turn, is the send's order. `GateHoldRecord` says what is recorded and how.
+    private nonisolated static func recordOrder(asking keys: Set<String>, fileID: StaticString, line: UInt) {
+        guard keys.contains(cleanupSensitiveMutationKey), GateHoldRecord.holdsConversationTurn else { return }
+        GateHoldRecord.report(
+            "Gate order: the cleanup-sensitive gate was asked for at \(CallSite(fileID: fileID, line: line)) by a holder of a conversation's turn, which a send holding the gate and waiting for that turn would wait on for good"
+        )
+    }
+#endif
 
     private func releaseTails(for conversationKeys: Set<String>, token: UUID) {
         for key in conversationKeys where tokensByConversationKey[key] == token {
