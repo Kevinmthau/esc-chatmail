@@ -2,16 +2,17 @@ import Foundation
 import WebKit
 
 /// Compiles `EmailWebContentNetworkRuleSource`'s rule list once per launch and attaches it to
-/// every web view that renders email HTML: the full reader and the pool that pre-renders it
-/// (`FullInteractiveEmailWebView.makeConfiguration`), the preview web view (`BaseEmailWebView`),
-/// the snapshot renderer's session and the debug renderer.
+/// every web view that renders email HTML: the full reader, whose views the pool keeps once a
+/// reader closes (`FullInteractiveEmailWebView.makeConfiguration`), the preview web view
+/// (`BaseEmailWebView`), the snapshot renderer's session and the debug renderer.
 ///
 /// Compiling is asynchronous and a web view is made synchronously, so a web view can exist before
 /// the list does. It fails closed while the list compiles: `attach(to:)` answers false, and
 /// nothing loads email HTML into a web view it answered false for. The reader's and the preview's
 /// coordinators defer their load (`network-rules-pending`) and load when this calls them back, the
-/// pool pre-renders nothing (and so never hands out a view warmed without the list), and the
-/// snapshot renderer waits, bounded and cancellably, before it builds its session. A list added to
+/// pool renders nothing of its own and hands out no view made without the list once the list is
+/// ready (`FullEmailWebViewManager.isUsable`), and the snapshot renderer waits, bounded and
+/// cancellably, before it builds its session. A list added to
 /// a web view's user content controller before its first load blocks that load (measured on the
 /// iOS 27.0 simulator), so a web view made while the list compiled is covered once it is attached.
 ///

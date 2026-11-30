@@ -415,9 +415,9 @@ private final class InertRowFullEmailOpener: FullEmailOpening {
         nil
     }
 
-    func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {}
+    func warm(request: OriginalEmailWarmRequest, message: Message?) async {}
 
-    func prewarmOnOpen(message: Message, width: CGFloat?) {}
+    func prewarmOnOpen(message: Message) {}
 }
 
 private struct InertRowSourceWarmer: OriginalEmailSourceWarming {

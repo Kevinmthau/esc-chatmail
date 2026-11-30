@@ -54,7 +54,6 @@ final class EmailReaderViewModelTests: XCTestCase {
             .preparedArtifact(artifact, placeholder: FullEmailPlaceholder(message: message))
         )
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertTrue(opener.prewarmedMessages.isEmpty)
     }
 
@@ -83,9 +82,7 @@ final class EmailReaderViewModelTests: XCTestCase {
         XCTAssertEqual(session.immediatePlaceholder.subject, "Miss")
         XCTAssertTrue(session.hasImmediateVisualSurface)
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertEqual(opener.prewarmedMessages.map(\.message.id), ["message-miss"])
-        XCTAssertNil(opener.prewarmedMessages.first?.width)
     }
 
     /// The reader shows the message it opens, so it notes it for `Message.lastViewedAt`. On a
@@ -196,21 +193,12 @@ private final class MockEmailReaderViewModelFullEmailOpener: FullEmailOpening {
         let width: CGFloat?
     }
 
-    struct PrepaintRequest {
-        let request: OriginalEmailWarmRequest
-        let message: Message
-        let artifact: EmailReaderArtifact
-        let width: CGFloat
-    }
-
     struct PrewarmRequest {
         let message: Message
-        let width: CGFloat?
     }
 
     let preparedArtifact: EmailReaderArtifact?
     private(set) var preparedPayloadRequests: [PreparedPayloadRequest] = []
-    private(set) var prepaintRequests: [PrepaintRequest] = []
     private(set) var prewarmedMessages: [PrewarmRequest] = []
 
     init(preparedArtifact: EmailReaderArtifact?) {
@@ -238,23 +226,7 @@ private final class MockEmailReaderViewModelFullEmailOpener: FullEmailOpening {
         )
     }
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat
-    ) {
-        prepaintRequests.append(
-            PrepaintRequest(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: width
-            )
-        )
-    }
-
-    func prewarmOnOpen(message: Message, width: CGFloat?) {
-        prewarmedMessages.append(PrewarmRequest(message: message, width: width))
+    func prewarmOnOpen(message: Message) {
+        prewarmedMessages.append(PrewarmRequest(message: message))
     }
 }
