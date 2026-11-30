@@ -1,6 +1,7 @@
 import Foundation
 
-/// A pending action's payload as the processor, the executor and `PendingActionTargets` read it:
+/// A pending action's payload as the processor, the executor, `PendingActionTargets`,
+/// `PendingActionQueries` and the oversized-batch requeue read it:
 /// the message IDs a multi-message action changes, which is all any of them reads. `Sendable`, so
 /// it crosses into `GmailActionExecutor`, an actor, where the `[String: Any]` it replaces could
 /// not without a warning under `targeted` (architecture review 2026-11, concurrency-model#6).

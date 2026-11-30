@@ -82,6 +82,27 @@ final class PeriodicCleanupTaskTests: XCTestCase {
         XCTAssertTrue(second.isCancelled)
     }
 
+    // Revert-check: the generation compare in `PeriodicCleanupTask.handler(forLoopStartedAs:)`.
+    // Without it a loop a later start replaced reads the new start's handler, and one that had
+    // just woken when the replacement cancelled it runs a cleanup against that handler.
+    // HONEST SCOPE: that race (seen in 1 of 200 trials in review) is not reproduced here; this
+    // pins the question every loop asks before its cleanup.
+    func testHandler_forALoopALaterStartOrACancelReplaced_isNil() {
+        let task = PeriodicCleanupTask()
+        let first = MockCleanupHandler()
+        let second = MockCleanupHandler()
+        task.start(handler: first, interval: .hours(1), runImmediately: false)
+        let firstStart = task.currentGeneration
+        task.start(handler: second, interval: .hours(1), runImmediately: false)
+        let secondStart = task.currentGeneration
+
+        XCTAssertNil(task.handler(forLoopStartedAs: firstStart))
+        XCTAssertTrue(task.handler(forLoopStartedAs: secondStart) === second)
+
+        task.cancel()
+        XCTAssertNil(task.handler(forLoopStartedAs: secondStart))
+    }
+
     // MARK: - Interval Tests
 
     func testIntervalMinutesConversion() {

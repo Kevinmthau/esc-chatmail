@@ -5,7 +5,9 @@ import XCTest
 /// (architecture review 2026-11, concurrency-model#6).
 final class PendingActionPayloadTests: XCTestCase {
     func testPayload_ofTheJSONEarlierBuildsStored_readsItsMessageIDs() {
-        // The exact string `PendingActionEnqueue` writes, as `PendingActionsManagerTests` pins it.
+        // The shape `PendingActionEnqueue` writes, as a fixture of `PendingActionsManagerTests`
+        // spells it. The enqueue's own string is covered end to end by
+        // `MessageActionsTests.testArchiveConversation_actionCompletes_clearsEveryMarkerItCovers`.
         XCTAssertEqual(
             PendingActionPayload(json: #"{"messageIds":["snapshot-message"]}"#)?.messageIds,
             ["snapshot-message"]

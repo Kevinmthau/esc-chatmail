@@ -24,15 +24,20 @@ protocol PeriodicCleanupHandler: AnyObject, Sendable {
 /// }
 /// ```
 ///
-/// `@unchecked Sendable`: `task` and `handler` are read and written under `lock`, so `start` may
-/// be called again, which cancels the task it replaces, and `cancel` from anywhere. Until
-/// 2026-11-29 neither was locked, which held only while `start` was called once, before anything
-/// else touched the object, and `cancel` only from `deinit` (architecture review 2026-11,
-/// concurrency-model#6). The cleanup `Task` reads `handler` through the lock and never `task`.
+/// `@unchecked Sendable`: `task`, `handler` and `generation` are read and written under `lock`,
+/// so `start` may be called again, which cancels the task it replaces, and `cancel` from
+/// anywhere. Until 2026-11-29 none was locked, which held only while `start` was called once,
+/// before anything else touched the object, and `cancel` only from `deinit` (architecture review
+/// 2026-11, concurrency-model#6). The cleanup `Task` reads `handler` through the lock, and only
+/// while the start that made it is the current one (`handler(forLoopStartedAs:)`): a replaced
+/// loop that had just woken from its sleep when the next `start` cancelled it would otherwise
+/// run one cleanup against the new handler. It never reads `task`.
 final class PeriodicCleanupTask: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
     private weak var handler: (any PeriodicCleanupHandler)?
+    /// Moves at every `start` and `cancel`, so a loop can tell it was replaced.
+    private var generation: UInt64 = 0
 
     /// Common cleanup intervals
     enum Interval {
@@ -65,6 +70,8 @@ final class PeriodicCleanupTask: @unchecked Sendable {
     ) -> Task<Void, Never> {
         let (started, replaced): (Task<Void, Never>, Task<Void, Never>?) = lock.withLock {
             let replaced = task
+            generation &+= 1
+            let startedAs = generation
             // Written before the task is made, which reads it.
             self.handler = handler
             let started = Task { [weak self] in
@@ -77,7 +84,7 @@ final class PeriodicCleanupTask: @unchecked Sendable {
                 while !Task.isCancelled {
                     do {
                         try await Task.sleep(nanoseconds: interval.nanoseconds)
-                        await self?.currentHandler()?.performCleanup()
+                        await self?.handler(forLoopStartedAs: startedAs)?.performCleanup()
                     } catch {
                         // Task was cancelled
                         break
@@ -95,6 +102,7 @@ final class PeriodicCleanupTask: @unchecked Sendable {
     func cancel() {
         let cancelled: Task<Void, Never>? = lock.withLock {
             let cancelled = task
+            generation &+= 1
             task = nil
             handler = nil
             return cancelled
@@ -102,8 +110,15 @@ final class PeriodicCleanupTask: @unchecked Sendable {
         cancelled?.cancel()
     }
 
-    private func currentHandler() -> (any PeriodicCleanupHandler)? {
-        lock.withLock { handler }
+    /// The handler, for the loop the start numbered `generation` made, while that start is the
+    /// current one; nil once a later `start` or a `cancel` has replaced it. Internal for tests.
+    func handler(forLoopStartedAs generation: UInt64) -> (any PeriodicCleanupHandler)? {
+        lock.withLock { self.generation == generation ? handler : nil }
+    }
+
+    /// The number of the current start, for tests.
+    var currentGeneration: UInt64 {
+        lock.withLock { generation }
     }
 
     deinit {
