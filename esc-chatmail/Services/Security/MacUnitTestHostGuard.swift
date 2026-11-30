@@ -28,7 +28,7 @@ enum MacUnitTestHostGuard {
             reason = "This test host was not started by Mac.xctestplan (\(MacUnitTestHostPolicy.macTestPlanEnvironmentKey) is not set). Only that plan's suites stay out of the app's real container; the other plans run on an iOS simulator. In Xcode, pick the Mac test plan."
         }
         Log.error(
-            "Mac test host: refusing to run tests. \(reason) Run them with DESTINATION='platform=macOS' ./Scripts/codex-test.sh.",
+            "Mac test host: refusing to run tests. \(unredacted: reason) Run them with DESTINATION='platform=macOS' ./Scripts/codex-test.sh.",
             category: .general
         )
         exit(EXIT_FAILURE)

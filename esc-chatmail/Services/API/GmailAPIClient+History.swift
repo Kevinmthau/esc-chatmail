@@ -60,7 +60,7 @@ extension GmailAPIClient {
                     if errorMessage.contains("not found") ||
                        errorMessage.contains("invalid") ||
                        errorMessage.contains("too old") {
-                        Log.warning("History ID expired: \(errorResponse.error.message)", category: .api)
+                        Log.warning("History ID expired", category: .api)
                         throw APIError.historyIdExpired
                     }
                 }

@@ -65,27 +65,18 @@ extension MailboxHealthSnapshotReader {
         ]
     }
 
-    /// The records `OutboundSendRemoteState.deliveryState` reads as sending, delivery unknown
+    /// The records `OutboundSendRecordState.deliveryState` reads as sending, delivery unknown
     /// or not sent: a record a sync echo has consumed is gone, and one with a thread ID was sent.
     static func outboundSendCounts(in context: NSManagedObjectContext) -> [String: MailboxHealthSnapshot.Reading] {
         let entity = "OutboundSendMutationRecord"
-        func marked(_ marker: String) -> NSPredicate {
-            NSPredicate(
-                format: "remoteCommittedThreadId == nil AND remoteCommittedMessageId == %@",
-                marker
-            )
-        }
         return [
             "sending": count(
                 entity,
-                NSPredicate(
-                    format: "remoteCommittedThreadId == nil AND (remoteCommittedMessageId == nil OR remoteCommittedMessageId == %@)",
-                    OutboundSendRemoteState.inFlightMessageID
-                ),
+                OutboundSendRecordState.predicate(inAnyOf: [.preAdmission, .inFlight]),
                 in: context
             ),
-            "deliveryUnknown": count(entity, marked(OutboundSendRemoteState.ambiguousMessageID), in: context),
-            "notSent": count(entity, marked(OutboundSendRemoteState.notSentMessageID), in: context)
+            "deliveryUnknown": count(entity, OutboundSendRecordState.predicate(inAnyOf: [.ambiguous]), in: context),
+            "notSent": count(entity, OutboundSendRecordState.predicate(inAnyOf: [.notSent]), in: context)
         ]
     }
 

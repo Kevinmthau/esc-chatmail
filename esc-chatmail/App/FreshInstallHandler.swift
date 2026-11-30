@@ -74,7 +74,7 @@ struct FreshInstallHandler {
             // mismatch cleanup path.
             Self.consecutiveIndeterminateReads += 1
             guard Self.consecutiveIndeterminateReads >= Self.indeterminateReadBackstop else {
-                Log.warning("Installation ID could not be read; deferring fresh-install handling: \(error.localizedDescription)", category: .auth)
+                Log.warning("Installation ID could not be read; deferring fresh-install handling: \(error: error)", category: .auth)
                 return false
             }
             // The keychain has failed every read this launch: proceed without
@@ -197,7 +197,7 @@ struct FreshInstallHandler {
             GIDSignIn.sharedInstance.disconnect { error in
                 if let error {
                     GIDSignIn.sharedInstance.signOut()
-                    Log.warning("Failed to disconnect Google session during fresh install cleanup: \(error.localizedDescription)", category: .auth)
+                    Log.warning("Failed to disconnect Google session during fresh install cleanup: \(error: error)", category: .auth)
                     Log.debug("Fell back to local Google sign-out during fresh install cleanup", category: .auth)
                 } else {
                     Log.debug("Google session disconnected", category: .auth)
@@ -229,7 +229,7 @@ struct FreshInstallHandler {
             try KeychainService.shared.clearAll()
             Log.debug("Keychain cleared", category: .auth)
         } catch {
-            Log.warning("Failed to clear keychain: \(error)", category: .auth)
+            Log.warning("Failed to clear keychain: \(error: error)", category: .auth)
         }
     }
 
@@ -240,7 +240,7 @@ struct FreshInstallHandler {
                 try TokenManager.shared.clearTokens()
                 Log.debug("Tokens cleared", category: .auth)
             } catch {
-                Log.warning("Failed to clear tokens: \(error)", category: .auth)
+                Log.warning("Failed to clear tokens: \(error: error)", category: .auth)
             }
         }
     }
@@ -263,7 +263,7 @@ struct FreshInstallHandler {
             try await CoreDataStack.shared.removeStoreForFreshInstall()
             Log.debug("Core Data cleared", category: .coreData)
         } catch {
-            Log.warning("Failed to clear Core Data: \(error)", category: .coreData)
+            Log.warning("Failed to clear Core Data: \(error: error)", category: .coreData)
         }
     }
 

@@ -14,11 +14,11 @@ struct ScopedLogger {
         Log.info(message(), category: category, file: file, function: function, line: line)
     }
 
-    func warning(_ message: @autoclosure () -> String, file: String = #file, function: String = #function, line: Int = #line) {
+    func warning(_ message: @autoclosure () -> LogMessage, file: String = #file, function: String = #function, line: Int = #line) {
         Log.warning(message(), category: category, file: file, function: function, line: line)
     }
 
-    func error(_ message: @autoclosure () -> String, error: Error? = nil, file: String = #file, function: String = #function, line: Int = #line) {
+    func error(_ message: @autoclosure () -> LogMessage, error: Error? = nil, file: String = #file, function: String = #function, line: Int = #line) {
         Log.error(message(), category: category, error: error, file: file, function: function, line: line)
     }
 

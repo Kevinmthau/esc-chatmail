@@ -5,6 +5,8 @@ enum MessagePersistDisposition: Sendable, Equatable {
     /// The message row was created or updated in the context.
     case persisted
     /// Deliberately not stored (excluded mailbox); any local row was removed.
+    /// Also a message an update-only save found no row for
+    /// (`saveMessages(createsMissingMessages: false)`), which it does not create.
     case excluded
     /// The payload is malformed in a way that repeats on every fetch (missing
     /// payload/headers), so retrying cannot succeed. Non-blocking for the

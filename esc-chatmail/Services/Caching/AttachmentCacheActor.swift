@@ -13,6 +13,11 @@ struct AttachmentCacheAccountGeneration: Equatable, Sendable {
 actor AttachmentCacheActor: MemoryWarningHandler {
     static let shared = AttachmentCacheActor()
 
+    /// Posted on `memoryWarningPurgeCenter` once a memory warning has emptied the caches, for the
+    /// loaders whose views are off screen, which then let their images go
+    /// (`AttachmentThumbnailLoader`).
+    static let memoryWarningPurgeNotification = Notification.Name("AttachmentCacheActor.memoryWarningPurge")
+
     // MARK: - Cache Instances
 
     private let thumbnailCache: LRUCacheActor<String, PlatformImage>
@@ -20,6 +25,7 @@ actor AttachmentCacheActor: MemoryWarningHandler {
     private let requestManager = InFlightRequestManager<String, PlatformImage>()
     private let memoryObserver = MemoryWarningObserver()
     private let loadAttachmentData: @Sendable (String?) async -> Data?
+    private let memoryWarningPurgeCenter: NotificationCenter
     private var cacheIdentitiesByAttachmentId: [String: Set<String>] = [:]
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
@@ -30,9 +36,11 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         loadAttachmentData: @escaping @Sendable (String?) async -> Data? = { path in
             AttachmentPaths.loadData(from: path)
         },
-        thumbnailCacheConfiguration: CacheConfiguration = .thumbnailCache()
+        thumbnailCacheConfiguration: CacheConfiguration = .thumbnailCache(),
+        memoryWarningPurgeCenter: NotificationCenter = .default
     ) {
         self.loadAttachmentData = loadAttachmentData
+        self.memoryWarningPurgeCenter = memoryWarningPurgeCenter
         // Thumbnail cache: 50 MB of decoded pixels (`PlatformImage.estimatedCacheCost`), 500
         // entries at most.
         self.thumbnailCache = LRUCacheActor(config: thumbnailCacheConfiguration)
@@ -52,8 +60,13 @@ actor AttachmentCacheActor: MemoryWarningHandler {
     /// Memory pressure empties the caches but must never retire the account
     /// generation: in-flight loads captured the current generation and would
     /// otherwise evict and throw away the image they just decoded.
+    ///
+    /// The loaders are told after the clear (`memoryWarningPurgeNotification`), from here alone:
+    /// the iOS background trim's `clearCache(level: .aggressive)` posts nothing, because its steps
+    /// remove stored entries and nothing else (`BackgroundMemoryTrim`).
     func handleMemoryWarning() async {
         await clearCache(level: .aggressive)
+        memoryWarningPurgeCenter.post(name: Self.memoryWarningPurgeNotification, object: nil)
     }
 
     // MARK: - Cache Clear Levels

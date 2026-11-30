@@ -14,7 +14,7 @@ extension NSManagedObjectContext {
                 try self.save()
                 return true
             } catch {
-                Log.error("Core Data save failed in \(caller)", category: .coreData, error: error)
+                Log.error("Core Data save failed in \(unredacted: caller)", category: .coreData, error: error)
                 return false
             }
         }
@@ -33,7 +33,7 @@ extension NSManagedObjectContext {
             try save()
             return true
         } catch {
-            Log.error("Failed to save: \(operation)", category: category, error: error)
+            Log.error("Failed to save: \(unredacted: operation)", category: category, error: error)
             return false
         }
     }

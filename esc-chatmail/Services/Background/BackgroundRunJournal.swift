@@ -122,7 +122,7 @@ final class BackgroundRunJournal: @unchecked Sendable {
         if expired || outcome.isAbnormal {
             let seconds = Int(endedAt.timeIntervalSince(startedAt).rounded())
             Log.warning(
-                "Background task \(task) ended \(outcome.rawValue)\(expired ? " (expired)" : "") after \(seconds)s",
+                "Background task \(unredacted: task) ended \(unredacted: outcome.rawValue)\(unredacted: expired ? " (expired)" : "") after \(seconds)s",
                 category: .background
             )
         }
