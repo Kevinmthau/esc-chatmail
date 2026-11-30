@@ -283,6 +283,34 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         XCTAssertEqual(head.value(forKey: "status") as? String, "pending")
     }
 
+    /// A run the queue schedules for itself from inside a limited scope (here an enqueue awaited
+    /// under the drain's one-attempt limit) is the foreground's, with the client's full
+    /// retries: an unstructured task inherits its creator's task-locals.
+    ///
+    /// Revert-check: dropping both `withoutAttemptLimit` wraps on the scheduled path (around
+    /// `pendingProcessTask`'s task in `scheduleProcessing` and the run's task in
+    /// `acquirePendingActionRunTask`) fails this: the run makes one request.
+    ///
+    /// HONEST SCOPE: either wrap alone covers the other here, and the retry timers' and the
+    /// first use's wraps are pinned by no test.
+    func testRunScheduledInsideALimitedScope_keepsTheClientsFullRetries() async throws {
+        StubURLProtocol.script = [.status(503)]
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            session: StubURLProtocol.makeSession(),
+            retryClock: FakeSyncClock(),
+            retryJitter: .none
+        )
+        let manager = makeManager(executor: GmailActionExecutor(apiClientProvider: { client }))
+
+        await GmailRequestAttemptLimit.$current.withValue(1) {
+            _ = await manager.queueStagedAction(type: .markRead, messageId: "m1")
+        }
+        await manager.waitUntilScheduledProcessingIsIdle()
+
+        XCTAssertEqual(StubURLProtocol.requestCount, 3)
+    }
+
     // MARK: - The review's P3s
 
     /// A head a killed process left `processing` holds the rows behind it: passing it, a later

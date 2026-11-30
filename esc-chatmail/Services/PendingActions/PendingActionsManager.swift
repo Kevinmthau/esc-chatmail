@@ -203,20 +203,35 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         self.transientRetrySleeper = transientRetrySleeper
     }
 
+    /// Makes a task of the queue's own (a scheduled run, a retry's wait, the first use's
+    /// recovery) with no request attempt limit (`GmailRequestAttemptLimit`). An unstructured
+    /// task inherits its creator's task-locals, so one started from inside a background drain's
+    /// scope (an enqueue awaited there, an outcome that arms a wait) would otherwise make one
+    /// attempt per request for the foreground's run: safe, with fewer retries, but not what
+    /// that run is (background-energy#3 review).
+    @discardableResult
+    private nonisolated static func withoutAttemptLimit<T>(_ makeTask: () -> T) -> T {
+        GmailRequestAttemptLimit.$current.withValue(nil, operation: makeTask)
+    }
+
     /// Sets up network monitoring on first use
     private func ensureInitialized() {
         guard !isInitialized else { return }
         isInitialized = true
 
-        Task { [weak self] in
-            await self?.recoverStuckProcessingActions()
-            await self?.requeueRecentOversizedBatchActionsIfNeeded()
+        Self.withoutAttemptLimit {
+            Task { [weak self] in
+                await self?.recoverStuckProcessingActions()
+                await self?.requeueRecentOversizedBatchActionsIfNeeded()
+            }
         }
 
         networkMonitor.onConnectivityChange = { [weak self] isConnected in
             guard isConnected else { return }
-            Task { [weak self] in
-                await self?.scheduleProcessing()
+            Self.withoutAttemptLimit {
+                Task { [weak self] in
+                    await self?.scheduleProcessing()
+                }
             }
         }
         networkMonitor.start()
@@ -264,10 +279,12 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         }
 
         processingWasRequested = false
-        pendingProcessTask = Task { [weak self] in
-            guard let self = self else { return }
-            let result = await self.processAllPendingActionsWithOutcome()
-            await self.clearPendingTask(after: result)
+        pendingProcessTask = Self.withoutAttemptLimit {
+            Task { [weak self] in
+                guard let self = self else { return }
+                let result = await self.processAllPendingActionsWithOutcome()
+                await self.clearPendingTask(after: result)
+            }
         }
     }
 
@@ -366,9 +383,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         let taskID = UUID()
         let sleeper = authenticationRetrySleeper
         authenticationRetryTaskID = taskID
-        authenticationRetryTask = Task { [weak self] in
-            guard await sleeper(delay) else { return }
-            await self?.authenticationRetryDelayElapsed(taskID: taskID)
+        authenticationRetryTask = Self.withoutAttemptLimit {
+            Task { [weak self] in
+                guard await sleeper(delay) else { return }
+                await self?.authenticationRetryDelayElapsed(taskID: taskID)
+            }
         }
 
         Log.info("Scheduled pending-action authentication retry in \(delay) seconds", category: .sync)
@@ -410,9 +429,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         let taskID = UUID()
         let sleeper = quotaRetrySleeper
         quotaRetryTaskID = taskID
-        quotaRetryTask = Task { [weak self] in
-            guard await sleeper(delay) else { return }
-            await self?.quotaRetryDelayElapsed(taskID: taskID)
+        quotaRetryTask = Self.withoutAttemptLimit {
+            Task { [weak self] in
+                guard await sleeper(delay) else { return }
+                await self?.quotaRetryDelayElapsed(taskID: taskID)
+            }
         }
 
         Log.info("Scheduled pending-action quota retry in \(delay) seconds", category: .sync)
@@ -466,9 +487,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         let sleeper = transientRetrySleeper
         transientRetryTaskID = taskID
         transientRetryDeadline = Date().addingTimeInterval(delay)
-        transientRetryTask = Task { [weak self] in
-            guard await sleeper(delay) else { return }
-            await self?.transientRetryDelayElapsed(taskID: taskID)
+        transientRetryTask = Self.withoutAttemptLimit {
+            Task { [weak self] in
+                guard await sleeper(delay) else { return }
+                await self?.transientRetryDelayElapsed(taskID: taskID)
+            }
         }
 
         Log.info("Scheduled pending-action retry after a transient failure in \(delay) seconds", category: .sync)
@@ -662,9 +685,11 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
             if let syncRunTask = await syncRunCoordinator.beginRunWithTask(
                 kind: .pendingActions,
                 taskBuilder: { [weak self] syncRun in
-                    Task<Void, Error> {
-                        guard let self else { return }
-                        await self.performPendingActionRun(within: syncRun)
+                    Self.withoutAttemptLimit {
+                        Task<Void, Error> {
+                            guard let self else { return }
+                            await self.performPendingActionRun(within: syncRun)
+                        }
                     }
                 }
             ) {
