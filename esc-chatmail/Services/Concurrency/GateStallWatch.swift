@@ -31,12 +31,49 @@ struct GateStallWatch: Sendable {
     let now: @Sendable () -> ContinuousClock.Instant
     /// Where a report goes: one warning line in the app.
     let report: @Sendable (String) -> Void
+    /// A line made before the threshold, at a level below the report's, for a wait that is
+    /// routine at that length but worth a note (`parkedRun`). Nil for the others.
+    let earlyNote: EarlyNote?
+
+    /// A note's threshold, which is below the report's, and where it goes.
+    struct EarlyNote: Sendable {
+        let threshold: TimeInterval
+        let report: @Sendable (String) -> Void
+    }
+
+    init(
+        threshold: TimeInterval,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void,
+        now: @escaping @Sendable () -> ContinuousClock.Instant,
+        report: @escaping @Sendable (String) -> Void,
+        earlyNote: EarlyNote? = nil
+    ) {
+        self.threshold = threshold
+        self.sleep = sleep
+        self.now = now
+        self.report = report
+        self.earlyNote = earlyNote
+    }
 
     static let standard = GateStallWatch(
         threshold: 5,
         sleep: { seconds in try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) },
         now: { ContinuousClock.now },
         report: { message in Log.warning(LogMessage(unredacted: message), category: .performance) }
+    )
+
+    /// For a call parked for the exclusive run boundary (`SyncRunCoordinator`): a line at info
+    /// after a minute, a warning after five. Waits of seconds there are routine, and of minutes
+    /// too behind a long sync (`ForegroundSyncCoordinator`'s user-initiated sync waits out the
+    /// run it started: a catch-up after days away, a rate-limited ladder, a recovery, a slow
+    /// link), which the run's own over-budget warning names (`SyncRunDurationPolicy`). Five
+    /// minutes is past every budget but processing's.
+    static let parkedRun = GateStallWatch(
+        threshold: 300,
+        sleep: standard.sleep,
+        now: standard.now,
+        report: standard.report,
+        earlyNote: EarlyNote(threshold: 60, report: { message in Log.info(message, category: .performance) })
     )
 
     /// Watches one wait. `describe` is asked once the threshold has passed, and answers the
@@ -46,9 +83,22 @@ struct GateStallWatch: Sendable {
         let sleep = self.sleep
         let threshold = self.threshold
         let report = self.report
+        let earlyNote = self.earlyNote
         return Task.detached(priority: .utility) {
+            var waited: TimeInterval = 0
+            if let earlyNote, earlyNote.threshold < threshold {
+                do {
+                    try await sleep(earlyNote.threshold)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let message = await describe() else { return }
+                guard !Task.isCancelled else { return }
+                earlyNote.report(message)
+                waited = earlyNote.threshold
+            }
             do {
-                try await sleep(threshold)
+                try await sleep(threshold - waited)
             } catch {
                 return
             }

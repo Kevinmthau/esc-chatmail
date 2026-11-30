@@ -271,6 +271,7 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for processing: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"Cannot schedule unknown task: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"No handler for task: \\(unredacted: identifier)\", category: .background)",
+        "esc-chatmail/Services/Concurrency/GateHoldRecord.swift|Log.warning(LogMessage(unredacted: message), category: .performance)",
         "esc-chatmail/Services/Concurrency/GateStallWatch.swift|report: { message in Log.warning(LogMessage(unredacted: message), category: .performance) }",
         "esc-chatmail/Services/Config/Constants.swift|Log.error(\"Missing required configuration: \\(unredacted: key)\", category: .auth)",
         "esc-chatmail/Services/Contacts/ContactsResolver.swift|Log.warning(\"Contacts authorization failed for \\(unredacted: operation): \\(error: error)\", category: .general)",
