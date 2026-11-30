@@ -782,6 +782,110 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertEqual(refreshCount, 2)
     }
 
+    /// A caller nothing cancels stops waiting once the wait deadline has passed, with a timed-out
+    /// refresh failure, and the refresh goes on: released later, it adopts its token, which the
+    /// next caller is handed with no second refresh (architecture review 2026-11, networking#4).
+    ///
+    /// Revert-check: the deadline in `awaitRefresh` (`withSoftTimeout` around the wait). Without it
+    /// the caller waits for the refresh, here until the five-second fallback release, and is handed
+    /// the token rather than throwing.
+    func testGetCurrentToken_refreshPastTheWaitDeadline_throwsTimedOut_andTheRefreshGoesOn() async throws {
+        let refresher = HeldTokenRefresher(token: "slow-access-token")
+        let sut = TokenManager(
+            keychainService: mockKeychain,
+            authSession: authSession,
+            tokenRefresher: refresher,
+            refreshWaitDeadline: 0.2
+        )
+        // Bounds a regression: nothing else releases the refresh before the first call returns.
+        let fallbackRelease = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await refresher.releaseFirstRefresh()
+        }
+        defer { fallbackRelease.cancel() }
+
+        let result = await Task { try await sut.getCurrentToken() }.result
+        let releasedBeforeItReturned = await refresher.isReleased
+
+        XCTAssertThrowsError(try result.get()) { error in
+            guard case .refreshFailed(let underlying)? = error as? TokenManagerError else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual((underlying as? URLError)?.code, .timedOut)
+        }
+        XCTAssertFalse(releasedBeforeItReturned, "It waited for the refresh to end")
+
+        await refresher.releaseFirstRefresh()
+        let deadline = Date().addingTimeInterval(5)
+        while sut.isRefreshing, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let token = try await sut.getCurrentToken()
+        XCTAssertEqual(token, "slow-access-token")
+        let refreshCount = await refresher.refreshCount
+        XCTAssertEqual(refreshCount, 1, "The refresh the first caller left went on and served the next one")
+    }
+
+    /// A sign-out while a refresh waits between its attempts ends the wait at once: the retired
+    /// refresh is cancelled, its pause with it, and its waiter is answered `CancellationError`
+    /// without a second attempt (architecture review 2026-11, networking#4).
+    ///
+    /// Revert-check: the cancel of the tasks `takeRefreshesRetiredByTheEpoch` hands `clearTokens`.
+    /// Without it the pause runs on, here for a minute, and the waiter gives up at its five-second
+    /// deadline with a timed-out failure, not `CancellationError`.
+    func testClearTokens_duringARefreshsPauseBetweenAttempts_endsTheRefreshAtOnce() async throws {
+        let pause = RetryPause()
+        mockRefresher.errorToThrow = TokenManagerError.refreshFailed(URLError(.timedOut))
+        let sut = TokenManager(
+            keychainService: mockKeychain,
+            authSession: authSession,
+            tokenRefresher: mockRefresher,
+            refreshWaitDeadline: 5,
+            refreshRetrySleep: { _ in try await pause.sleep() }
+        )
+        let waiter = Task { try await sut.getCurrentToken() }
+        await pause.waitUntilPausing()
+
+        try sut.clearTokens()
+        let result = await waiter.result
+
+        XCTAssertThrowsError(try result.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertTrue(pause.wasCancelled, "The pause ran on after the sign-out")
+        XCTAssertEqual(mockRefresher.callCount, 1, "No attempt after the sign-out")
+    }
+
+    /// A restore or a sign-in (an ungated adoption) retires the epoch as a sign-out does, and ends
+    /// the old generation's pause between attempts the same way.
+    ///
+    /// Revert-check: the cancel of the tasks `takeRefreshesRetiredByTheEpoch` hands the ungated
+    /// `adoptTokens`. Without it the old refresh's waiter gives up at its deadline instead.
+    func testUngatedAdoption_duringARefreshsPauseBetweenAttempts_endsTheOldRefreshAtOnce() async throws {
+        let pause = RetryPause()
+        mockRefresher.errorToThrow = TokenManagerError.refreshFailed(URLError(.timedOut))
+        let sut = TokenManager(
+            keychainService: mockKeychain,
+            authSession: authSession,
+            tokenRefresher: mockRefresher,
+            refreshWaitDeadline: 5,
+            refreshRetrySleep: { _ in try await pause.sleep() }
+        )
+        let waiter = Task { try await sut.getCurrentToken() }
+        await pause.waitUntilPausing()
+
+        sut.adoptTokens(access: "restored-access-token", expirationDate: Date().addingTimeInterval(3_600))
+        let result = await waiter.result
+
+        XCTAssertThrowsError(try result.get()) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertTrue(pause.wasCancelled)
+        let token = try await sut.getCurrentToken()
+        XCTAssertEqual(token, "restored-access-token")
+        XCTAssertEqual(mockRefresher.callCount, 1)
+    }
+
     /// Polls `condition` for at most a quarter second, on a wall-clock bound (house rule), for a
     /// condition that only a regression makes true.
     private func pollBriefly(_ condition: () async -> Bool) async {
@@ -924,5 +1028,34 @@ private actor ControlledFailingTokenRefresher: TokenRefresherProtocol {
     func resumeWithFailure() {
         failureContinuation?.resume()
         failureContinuation = nil
+    }
+}
+
+/// The pause between a refresh's attempts, as a test sees it: it says when it began and whether it
+/// ended by cancellation, and it lasts a minute otherwise, far past any of these tests' bounds.
+/// Lock-guarded because the refresh runs off the main actor.
+private final class RetryPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isPausing = false
+    private var _wasCancelled = false
+
+    var wasCancelled: Bool { lock.withLock { _wasCancelled } }
+
+    func sleep() async throws {
+        lock.withLock { _isPausing = true }
+        do {
+            try await Task.sleep(nanoseconds: 60_000_000_000)
+        } catch {
+            lock.withLock { _wasCancelled = true }
+            throw error
+        }
+    }
+
+    /// Deadline-bounded (house rule).
+    func waitUntilPausing() async {
+        let deadline = Date().addingTimeInterval(5)
+        while !lock.withLock({ _isPausing }), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 }

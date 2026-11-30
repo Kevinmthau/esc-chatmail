@@ -662,7 +662,11 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 }
 
                 lastError = error
-                Log.error("\(behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(Log.redact(error: error))", category: .api)
+                if Self.isCancellationOfTheAttempt(error) {
+                    Log.info("\(behavior.logContext) was cancelled (attempt \(attempt)/\(allowedAttempts))", category: .api)
+                } else {
+                    Log.error("\(behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(Log.redact(error: error))", category: .api)
+                }
 
                 // Non-idempotent requests may only be resent when a response proves the
                 // server rejected them (rate limiting), or when transport proves they
@@ -836,6 +840,18 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             return APIError.credentialsRevoked
         }
         return APIError.authenticationError
+    }
+
+    /// Whether an error thrown inside an attempt of `performRetryingRequest` is
+    /// the request's cancellation, not a failure of it: a `CancellationError`
+    /// (the caller's, a token wait it left, or a retired token generation), or
+    /// URLSession's `URLError(.cancelled)` for a request cancelled in flight.
+    /// Such an attempt is logged at info: until 2026-11-29 it was logged at
+    /// error as "failed", which says something went wrong where nothing had
+    /// (architecture review 2026-11, networking#4). Only the log: what the
+    /// engine does with the error is unchanged.
+    nonisolated static func isCancellationOfTheAttempt(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     /// The access token a request carries, as `authenticatedRequest` and the

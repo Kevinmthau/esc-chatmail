@@ -38,7 +38,10 @@ extension TokenManager {
                 // Use exponential backoff for retries
                 if attempt > 0 {
                     let delay = retryBackoff.nextDelay()
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    // Ends at once when the epoch retires, which cancels this
+                    // task (`takeRefreshesRetiredByTheEpoch`); the catch below
+                    // then throws `CancellationError`.
+                    try await refreshRetrySleep(UInt64(delay * 1_000_000_000))
                     guard cacheEpochMatches(epochAtStart) else {
                         throw CancellationError()
                     }
