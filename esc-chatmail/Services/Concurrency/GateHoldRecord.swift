@@ -148,8 +148,9 @@ enum GateHoldRecord {
         }
     }
 
-    /// Where a violation goes: one warning line, unless a test injected its own. Converted to a
-    /// `LogMessage` when `claude/log-redaction-rest` lands, as every `Log.warning` of a String.
+    /// Where a violation goes: one warning line, unless a test injected its own. Unredacted: a
+    /// report names call sites, run and lease kinds and transition paths, which the app makes,
+    /// and nothing of the mailbox's.
     static func report(_ message: String) {
         reporter.current(message)
     }
@@ -166,7 +167,7 @@ enum GateHoldRecord {
     private final class Reporter: @unchecked Sendable {
         private let lock = NSLock()
         private var stored: @Sendable (String) -> Void = { message in
-            Log.warning(message, category: .performance)
+            Log.warning(LogMessage(unredacted: message), category: .performance)
         }
 
         var current: @Sendable (String) -> Void {
