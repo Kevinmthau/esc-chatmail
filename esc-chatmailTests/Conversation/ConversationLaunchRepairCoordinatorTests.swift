@@ -459,6 +459,69 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         withExtendedLifetime(coordinator) {}
     }
 
+    /// With no address of the user's own (a background task's process, which restores no
+    /// session), the name refresh starts nothing and latches nothing, and is not counted as
+    /// mailbox left to walk: every name it derived would leave no address out as the user's, a
+    /// note-to-self chat's included. A run that knows the address refreshes them.
+    ///
+    /// Revert-check: dropping `guard conversationManager.knowsCurrentUserEmail` from
+    /// `refreshConversationNames` fails the first half, and its term in
+    /// `hasUnfinishedMailboxWidePasses` the second.
+    func testRefreshConversationNames_withNoAddressOfTheUsersOwn_leavesItToARunThatKnowsIt() async throws {
+        let conversation = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        let coordinator = makeCoordinator(passes: .mailboxWide, currentUserEmail: "")
+
+        coordinator.refreshConversationNames()
+        await coordinator.waitForConversationNameRefreshCompletion()
+
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice", "Not refreshed")
+        for key in [
+            ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey,
+            ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey,
+            ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey,
+            ConversationLaunchRepairCoordinator.blankChatPreviewBackfillMigrationKey
+        ] {
+            migrationFlags.set(true, forKey: key)
+        }
+        XCTAssertFalse(coordinator.hasUnfinishedMailboxWidePasses())
+        XCTAssertTrue(makeCoordinator(passes: .mailboxWide).hasUnfinishedMailboxWidePasses())
+    }
+
+    /// With the sync re-arm off (a process the background task launched, after its run), a
+    /// sync's completion starts no pass.
+    ///
+    /// Revert-check: dropping `guard self.rearmsOnSyncCompletion` from the sink in
+    /// `bindSyncCompletionRepairRearm` fails this.
+    func testSyncCompletion_withTheRearmOff_startsNoPass() async throws {
+        _ = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        let gate = AsyncGate()
+        syncWaiter.onWaitForCurrentSyncToComplete = { await gate.wait() }
+        let coordinator = makeCoordinator(passes: .mailboxWide)
+        coordinator.rearmsOnSyncCompletion = false
+
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await mainQueueTurn()
+        XCTAssertTrue(coordinator.runningMailboxWidePassTasks().isEmpty)
+
+        coordinator.rearmsOnSyncCompletion = true
+        notificationCenter.post(name: .syncCompleted, object: nil)
+        await mainQueueTurn()
+        XCTAssertFalse(coordinator.runningMailboxWidePassTasks().isEmpty, "The control: on, it starts them")
+        coordinator.cancel()
+        await gate.open()
+    }
+
+    /// Returns after the main queue has run what was queued on it before this call: the
+    /// `.syncCompleted` sink, delivered through `DispatchQueue.main`.
+    private func mainQueueTurn() async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+
     // MARK: - An account transition while a pass waits for sync (concurrency-model#5)
 
     // Revert-check: a request made after the sync wait (`makeAccountWorkRequest()` in place of `request` at the chunk's lease in `runConversationNameRefresh`), which belongs to the account after the transition, makes the parked run write and latch.
@@ -962,7 +1025,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     private func makeCoordinator(
         makeBackgroundContext: (() -> NSManagedObjectContext)? = nil,
         saveSeam: LockedSaveSeam? = nil,
-        passes: ConversationLaunchRepairCoordinator.Passes = .all
+        passes: ConversationLaunchRepairCoordinator.Passes = .all,
+        currentUserEmail: String = "me@example.com"
     ) -> ConversationLaunchRepairCoordinator {
         let stack: TestCoreDataStack = self.stack
         return ConversationLaunchRepairCoordinator(
@@ -974,7 +1038,7 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
                 personCache: Dependencies.shared.personCache,
                 profilePhotoResolver: Dependencies.shared.profilePhotoResolver
             ),
-            conversationManager: ConversationManager(currentUserEmail: { "me@example.com" }),
+            conversationManager: ConversationManager(currentUserEmail: { currentUserEmail }),
             syncWaiter: syncWaiter,
             notificationCenter: notificationCenter,
             accountWorkCoordinator: accountWork,

@@ -16,6 +16,8 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
     private var migrationFlags: InMemoryMigrationFlagStore!
     private var syncWaiter: MockForegroundSyncEngine!
     private var continuation: RecordingLaunchPassContinuation!
+    /// The coordinator of the service `makeService` made last.
+    private var coordinator: ConversationLaunchRepairCoordinator!
 
     override func setUp() {
         super.setUp()
@@ -27,6 +29,7 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
     }
 
     override func tearDown() {
+        coordinator = nil
         continuation = nil
         syncWaiter = nil
         migrationFlags = nil
@@ -53,6 +56,10 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
     ///
     /// Revert-check: dropping `continuationReview?.cancel()` from `MailboxLaunchPassService.cancel`
     /// fails this: the review, still running, asks again once the passes end.
+    ///
+    /// HONEST SCOPE: the wait ends when the cancelled passes have ended, which is the event the
+    /// review waits for, and the absence of a second answer is read 100 ms after it: a review
+    /// that answered later than that would pass unseen.
     func testCancel_stopsTheReview() async {
         let gate = ParkedSyncWait()
         syncWaiter.onWaitForCurrentSyncToComplete = { await gate.park() }
@@ -61,24 +68,79 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
         service.start()
         await waitUntil { self.continuation.answers == [true] && self.syncWaiter.waitForCurrentSyncToCompleteCalls > 0 }
         service.cancel()
+        XCTAssertFalse(coordinator.runningMailboxWidePassTasks().isEmpty, "The cancelled passes are still parked")
         gate.release()
+        await waitUntil { self.coordinator.runningMailboxWidePassTasks().isEmpty }
         try? await Task.sleep(nanoseconds: 100_000_000)
 
         XCTAssertEqual(continuation.answers, [true])
     }
 
-    /// The background task's run, when the passes end: it says so and takes the task back.
+    /// The background task's run, when the passes end: it says so and takes the task back,
+    /// through the resubmit that asks for no pending check.
+    ///
+    /// Revert-check: `await backgroundContinuation?.keepSubmitted(...)` in place of
+    /// `resubmitAfterRun` in `MailboxLaunchPassService.runForBackgroundTask` fails this.
     func testRunForBackgroundTask_whenThePassesEnd_returnsTrue_andTakesTheTaskBack() async {
         let service = makeService()
 
         let endedInTime = await service.runForBackgroundTask()
 
         XCTAssertTrue(endedInTime)
-        XCTAssertEqual(continuation.answers, [false])
+        XCTAssertEqual(continuation.resubmits, [false])
+        XCTAssertEqual(continuation.answers, [])
     }
 
-    /// At the task's expiry a pass parked where no cancellation reaches it (here the sync-idle
-    /// wait; in the app also the account-work lease) is not waited for past the unwind
+    /// A second run in a process whose first run expired, while that run's cancelled passes are
+    /// still parked with their running guards set, waits for them to end and then runs the
+    /// passes again. Started over them, it found every guard held, started nothing, and
+    /// answered success at once with every flag unlatched (the review's probe: 0.00006 s).
+    ///
+    /// Revert-check: `cancel()` in `ConversationLaunchRepairCoordinator` keeping no
+    /// `cancelledMailboxWidePassTasks` fails this: the second run answers at once and submits
+    /// the task again. So does dropping the first `waitForMailboxWidePassesToEnd()` in
+    /// `MailboxLaunchPassService.runForBackgroundTask`: the run then waits for the cancelled
+    /// passes alone and starts none.
+    func testRunForBackgroundTask_afterAnExpiredRun_waitsForItsPasses_thenRunsThemAgain() async {
+        let gate = ParkedSyncWait()
+        syncWaiter.onWaitForCurrentSyncToComplete = { await gate.park() }
+        let service = makeService()
+        let first = Task { await service.runForBackgroundTask() }
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls > 0 }
+        first.cancel()
+        let firstEndedInTime = await first.value
+        XCTAssertFalse(firstEndedInTime)
+
+        let second = Task { await service.runForBackgroundTask() }
+        gate.release()
+        let secondEndedInTime = await second.value
+
+        XCTAssertTrue(secondEndedInTime)
+        XCTAssertEqual(continuation.resubmits, [true, false])
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey))
+    }
+
+    /// In a process the background task launched, no session has started the passes, so once the
+    /// task's run ends a sync's completion (an app refresh, on battery) starts none of them; a
+    /// session's start lets it again.
+    ///
+    /// Revert-check: dropping `defer { coordinator.rearmsOnSyncCompletion = hasStarted }` from
+    /// `MailboxLaunchPassService.runForBackgroundTask` fails this.
+    func testRunForBackgroundTask_inAProcessWithNoSession_leavesTheSyncRearmOff() async {
+        let service = makeService()
+        XCTAssertTrue(coordinator.rearmsOnSyncCompletion, "Made in a foreground launch, before the session")
+
+        await service.runForBackgroundTask()
+        XCTAssertFalse(coordinator.rearmsOnSyncCompletion)
+
+        service.start()
+        XCTAssertTrue(coordinator.rearmsOnSyncCompletion)
+        await service.runForBackgroundTask()
+        XCTAssertTrue(coordinator.rearmsOnSyncCompletion, "A session started in this process")
+    }
+
+    /// At the task's expiry a pass parked where no cancellation reaches it (the sync-idle wait,
+    /// `waitForCurrentSyncToComplete`, which is `waitUntilIdle`) is not waited for past the unwind
     /// allowance, which is spent waiting for the cancelled passes, so that a batch under a lease
     /// can release it first. The run then submits the task again, the pass being unfinished.
     ///
@@ -107,7 +169,7 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
         XCTAssertEqual(finished.value, .cutShort)
         XCTAssertGreaterThan(elapsed, MailboxLaunchPassService.expiryUnwindAllowance * 0.9)
         XCTAssertLessThan(elapsed, MailboxLaunchPassService.expiryUnwindAllowance + 1)
-        XCTAssertEqual(continuation.answers, [true])
+        XCTAssertEqual(continuation.resubmits, [true])
     }
 
     // MARK: - Helpers
@@ -133,6 +195,7 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
             bodyDamageRepairQueue: BodyDamageRepairQueue(storage: InMemoryBodyDamageRepairQueueStorage()),
             passes: .mailboxWide
         )
+        self.coordinator = coordinator
         return MailboxLaunchPassService(coordinator: coordinator, backgroundContinuation: continuation)
     }
 
@@ -154,13 +217,19 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
     }
 }
 
-/// What the service asked of the background task, in order.
+/// What the service asked of the background task, in order: through the session's
+/// `keepSubmitted` (`answers`) and at the end of a task's run (`resubmits`).
 @MainActor
 private final class RecordingLaunchPassContinuation: MailboxLaunchPassBackgroundContinuation {
     private(set) var answers: [Bool] = []
+    private(set) var resubmits: [Bool] = []
 
     func keepSubmitted(_ isNeeded: Bool) async {
         answers.append(isNeeded)
+    }
+
+    func resubmitAfterRun(_ isNeeded: Bool) {
+        resubmits.append(isNeeded)
     }
 }
 

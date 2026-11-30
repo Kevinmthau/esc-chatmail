@@ -29,7 +29,10 @@ import Foundation
 ///   a pass is unfinished (`ConversationLaunchRepairCoordinator.hasUnfinishedMailboxWidePasses`):
 ///   asked when the session starts the passes and again when they end, and by the task's own
 ///   run when it ends, which submits it again where it could not finish. The Mac has no such
-///   task (`backgroundContinuation` is nil) and runs the passes in process.
+///   task (`backgroundContinuation` is nil) and runs the passes in process. In a process the
+///   task launched, the passes run only inside the task: once its run ends, a sync that ends
+///   later in that process (an app refresh, on battery) does not start them again
+///   (`ConversationLaunchRepairCoordinator.rearmsOnSyncCompletion`), until a session starts.
 @MainActor
 final class MailboxLaunchPassService {
     private let coordinator: ConversationLaunchRepairCoordinator
@@ -38,10 +41,14 @@ final class MailboxLaunchPassService {
     /// Asks again whether the background task is needed once the passes `start` began have
     /// ended. Cancelled with the passes.
     private var continuationReview: Task<Void, Never>?
+    /// Whether a session has started the passes in this process. A process the background task
+    /// launched has none, and its passes are the task's alone.
+    private var hasStarted = false
 
     /// How long a background run that expired waits, at most, for the cancelled passes to
     /// unwind before it returns, so a batch under a lease can release it before iOS suspends
-    /// the process. A pass parked on the lease is not waited for past it.
+    /// the process. A pass parked on the sync-idle wait (`waitForCurrentSyncToComplete`, which
+    /// is `waitUntilIdle` and ignores cancellation) is not waited for past it.
     static let expiryUnwindAllowance: TimeInterval = 1
 
     init(
@@ -80,6 +87,8 @@ final class MailboxLaunchPassService {
     /// a repeat call is a no-op. Where there is a background task, it is kept submitted while a
     /// pass is unfinished, and taken back once the passes end with nothing left.
     func start() {
+        hasStarted = true
+        coordinator.rearmsOnSyncCompletion = true
         coordinator.runLaunchRepairsIfNeeded()
         guard let backgroundContinuation else { return }
         continuationReview?.cancel()
@@ -104,10 +113,20 @@ final class MailboxLaunchPassService {
     /// given `expiryUnwindAllowance` to unwind, and never waited for past it. Either way the
     /// task is submitted again where a pass is still unfinished. Answers whether the passes
     /// ended before the caller was cancelled.
+    ///
+    /// It first waits for passes already running in this process, a session's or those an
+    /// earlier run's expiry cancelled and that are still unwinding with their running guards
+    /// set: started over them, the passes found their guards held, started nothing, and the run
+    /// reported success at once with every flag unlatched.
     @discardableResult
     func runForBackgroundTask() async -> Bool {
-        coordinator.runLaunchRepairsIfNeeded()
+        coordinator.rearmsOnSyncCompletion = true
+        defer { coordinator.rearmsOnSyncCompletion = hasStarted }
         await coordinator.waitForMailboxWidePassesToEnd()
+        if !Task.isCancelled {
+            coordinator.runLaunchRepairsIfNeeded()
+            await coordinator.waitForMailboxWidePassesToEnd()
+        }
         let endedInTime = !Task.isCancelled
         if !endedInTime {
             // Read before the cancel, which lets go of the tasks it cancels.
@@ -119,7 +138,7 @@ final class MailboxLaunchPassService {
                 }
             }
         }
-        await backgroundContinuation?.keepSubmitted(coordinator.hasUnfinishedMailboxWidePasses())
+        backgroundContinuation?.resubmitAfterRun(coordinator.hasUnfinishedMailboxWidePasses())
         return endedInTime
     }
 }

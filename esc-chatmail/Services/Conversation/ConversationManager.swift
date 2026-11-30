@@ -54,6 +54,14 @@ final class ConversationManager: Sendable {
         self.contactLinks = contactLinks
     }
 
+    /// Whether the user's own address is known now. With none (no session restored, as in a
+    /// background task's process), a name derived here leaves no address out as the user's
+    /// own, so a note-to-self chat would be titled with the user's address.
+    @MainActor
+    var knowsCurrentUserEmail: Bool {
+        !currentUserEmail().isEmpty
+    }
+
     // MARK: - Conversation Creation
 
     /// Finds a conversation for the given participants, or creates a new one.

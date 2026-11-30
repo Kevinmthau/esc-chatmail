@@ -304,12 +304,14 @@ final class BackgroundTaskRegistry {
     }
 
     /// The journal's word for a handler's outcome: a run that left the store closed is
-    /// `storeMigrationDeferred`, though iOS is told success.
+    /// `storeMigrationDeferred`, and one that declined for a sign-out `signedOut`, though iOS
+    /// is told success for both.
     static func journalOutcome(for handlerOutcome: BackgroundTaskHandlerOutcome) -> BackgroundRunOutcome {
         switch handlerOutcome {
         case .succeeded: return .maintenanceSucceeded
         case .failed: return .maintenanceFailed
         case .storeMigrationDeferred: return .storeMigrationDeferred
+        case .signedOut: return .signedOut
         }
     }
 

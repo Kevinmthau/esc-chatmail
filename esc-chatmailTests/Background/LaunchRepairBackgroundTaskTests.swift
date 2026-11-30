@@ -18,7 +18,7 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
     /// fails this.
     func testKeepSubmitted_submitsAPowerOnlyProcessingRequest_onlyWhereNoneIsWaiting() async throws {
         let spy = BackgroundTaskRegistrySchedulerSpy()
-        let task = LaunchRepairBackgroundTask(registry: spy.makeRegistry(), persistenceReadiness: { .notReady }, passes: unusedPasses)
+        let task = LaunchRepairBackgroundTask(registry: spy.makeRegistry(), persistenceReadiness: { .notReady }, isDurablySignedOut: { false }, passes: unusedPasses)
         XCTAssertEqual(spy.registeredIdentifiers, [LaunchRepairBackgroundTask.identifier])
 
         await task.keepSubmitted(true)
@@ -48,7 +48,7 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
     func testRegistry_submitsNothingAfterARun_ofThisTask_butDoesForADailyOne() async {
         let spy = BackgroundTaskRegistrySchedulerSpy()
         let registry = spy.makeRegistry()
-        _ = LaunchRepairBackgroundTask(registry: registry, persistenceReadiness: { .notReady }, passes: unusedPasses)
+        _ = LaunchRepairBackgroundTask(registry: registry, persistenceReadiness: { .notReady }, isDurablySignedOut: { false }, passes: unusedPasses)
         registry.register(config: .dailyProcessing(identifier: "task.daily"), handler: { .succeeded })
 
         for identifier in [LaunchRepairBackgroundTask.identifier, "task.daily"] {
@@ -78,11 +78,13 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
         let deferred = await LaunchRepairBackgroundTask(
             registry: spy.makeRegistry(),
             persistenceReadiness: { .storeMigrationDeferred(.needsMigration) },
+            isDurablySignedOut: { false },
             passes: countingPasses
         ).run()
         let notReady = await LaunchRepairBackgroundTask(
             registry: spy.makeRegistry(),
             persistenceReadiness: { .notReady },
+            isDurablySignedOut: { false },
             passes: countingPasses
         ).run()
 
@@ -93,6 +95,82 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
         XCTAssertEqual(spy.cancelledIdentifiers, [])
     }
 
+    /// A device signed out for good, a sign-out interrupted before its store reset included,
+    /// runs nothing, submits nothing and takes back any request still waiting: the store is the
+    /// signed-out account's.
+    ///
+    /// Revert-check: dropping `guard !isDurablySignedOut()` from
+    /// `LaunchRepairBackgroundTask.run()` fails this.
+    func testRun_onASignedOutDevice_runsNoPass_andTakesTheRequestBack() async {
+        let spy = BackgroundTaskRegistrySchedulerSpy()
+        var passesAsked = 0
+        let task = LaunchRepairBackgroundTask(
+            registry: spy.makeRegistry(),
+            persistenceReadiness: { .ready },
+            isDurablySignedOut: { true },
+            passes: { [unowned self] in
+                passesAsked += 1
+                return self.makeService(migrationFlags: InMemoryMigrationFlagStore(), continuation: nil)
+            }
+        )
+
+        let outcome = await task.run()
+
+        XCTAssertEqual(outcome, .signedOut)
+        XCTAssertTrue(outcome.reportsSuccess)
+        XCTAssertEqual(BackgroundTaskRegistry.journalOutcome(for: outcome), .signedOut)
+        XCTAssertEqual(passesAsked, 0)
+        XCTAssertEqual(spy.submittedRequests.count, 0)
+        XCTAssertEqual(spy.cancelledIdentifiers, [LaunchRepairBackgroundTask.identifier])
+    }
+
+    /// Every sign-out cancels the task's request with the sync tasks'
+    /// (`BackgroundTaskScheduler.cancelPendingTaskRequests`, the default of `AuthSession`'s
+    /// `cancelBackgroundTaskRequests`, which every removal path calls).
+    ///
+    /// Revert-check: dropping `cancelTaskRequest(LaunchRepairBackgroundTask.identifier)` from
+    /// `BackgroundTaskScheduler.cancelPendingTaskRequests` fails this.
+    func testSignOutCancel_takesBackTheLaunchRepairRequest() {
+        var cancelled: [String] = []
+        let scheduler = BackgroundTaskScheduler(
+            pendingTaskRequestsProvider: { $0([]) },
+            cancelTaskRequest: { cancelled.append($0) }
+        )
+
+        scheduler.cancelPendingTaskRequests()
+
+        XCTAssertEqual(
+            Set(cancelled),
+            ["com.esc.inboxchat.refresh", "com.esc.inboxchat.processing", LaunchRepairBackgroundTask.identifier]
+        )
+    }
+
+    /// At the end of its own run the task submits with no pending check: the request that
+    /// fired was consumed, and the check waits on `BGTaskScheduler`'s callback with no bound,
+    /// which would hold a run past its expiry. Here the spy reports one waiting, which a
+    /// pending check would have left alone.
+    ///
+    /// Revert-check: `registry.scheduleIfNotPending([Self.identifier])` (in a `Task`, this
+    /// being synchronous) in place of `registry.schedule(Self.identifier)` in
+    /// `LaunchRepairBackgroundTask.resubmitAfterRun` fails this.
+    func testResubmitAfterRun_submitsWithNoPendingCheck() {
+        let spy = BackgroundTaskRegistrySchedulerSpy()
+        let task = LaunchRepairBackgroundTask(
+            registry: spy.makeRegistry(),
+            persistenceReadiness: { .notReady },
+            isDurablySignedOut: { false },
+            passes: unusedPasses
+        )
+        spy.pendingIdentifiers = [LaunchRepairBackgroundTask.identifier]
+
+        task.resubmitAfterRun(true)
+
+        XCTAssertEqual(spy.submittedRequests.map(\.identifier), [LaunchRepairBackgroundTask.identifier])
+        XCTAssertEqual(spy.pendingFetchCount, 0)
+        task.resubmitAfterRun(false)
+        XCTAssertEqual(spy.cancelledIdentifiers, [LaunchRepairBackgroundTask.identifier])
+    }
+
     /// A run whose passes end with nothing left succeeds and takes the task back.
     func testRun_whosePassesEnd_succeeds_andTakesTheTaskBack() async {
         let migrationFlags = InMemoryMigrationFlagStore()
@@ -101,6 +179,7 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
         let task = LaunchRepairBackgroundTask(
             registry: spy.makeRegistry(),
             persistenceReadiness: { .ready },
+            isDurablySignedOut: { false },
             passes: { service! }
         )
         service = makeService(migrationFlags: migrationFlags, continuation: task)

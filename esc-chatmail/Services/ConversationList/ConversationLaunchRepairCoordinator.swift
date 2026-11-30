@@ -161,12 +161,50 @@ final class ConversationLaunchRepairCoordinator {
 
     /// Cancels any in-flight pass. An incomplete repair clears its running
     /// guard on exit, so a later `runLaunchRepairsIfNeeded()` can re-run it.
+    /// The mailbox-wide passes it cancels stay visible to
+    /// `runningMailboxWidePassTasks()` until they have ended.
     func cancel() {
+        for key in Self.mailboxWidePassTaskKeys {
+            if let task = taskManager.task(for: key) {
+                cancelledMailboxWidePassTasks[key] = task
+            }
+        }
         taskManager.cancelAll()
     }
 
+    /// Whether a sync's completion starts the passes again. True but in a process the iOS
+    /// background task launched, once its run has ended (`MailboxLaunchPassService`): a sync
+    /// later in that process (an app refresh, on battery) must not start the passes the task
+    /// runs only on power.
+    var rearmsOnSyncCompletion = true
+
+    /// The task manager's keys of the mailbox-wide passes.
+    private static let mailboxWidePassTaskKeys = [
+        conversationNameRefreshTaskKey,
+        chatPreviewRepairTaskKey,
+        richContentVerdictBackfillTaskKey,
+        bodyDamageScanTaskKey
+    ]
+
+    /// The mailbox-wide passes `cancel()` let go of, by task key, read while their running
+    /// guard is still set: a cancelled pass parked on the sync-idle wait holds its guard until
+    /// it resumes, and until then nothing can start it again.
+    private var cancelledMailboxWidePassTasks: [String: Task<Void, Never>] = [:]
+
+    /// Whether the mailbox-wide pass under `key` is running, by its guard.
+    private func isMailboxWidePassRunning(_ key: String) -> Bool {
+        switch key {
+        case Self.conversationNameRefreshTaskKey: return isConversationNameRefreshRunning
+        case Self.chatPreviewRepairTaskKey: return isChatPreviewRepairRunning
+        case Self.richContentVerdictBackfillTaskKey: return isRichContentVerdictBackfillRunning
+        case Self.bodyDamageScanTaskKey: return isBodyDamageScanRunning
+        default: return false
+        }
+    }
+
     /// Whether a mailbox-wide pass still has mailbox to walk: the V6 name refresh over a store
-    /// that has conversations, a chat-preview pass whose main scan has not completed, the
+    /// that has conversations, while the user's address is known (a background task's process,
+    /// with no session, leaves it to the foreground), a chat-preview pass whose main scan has not completed, the
     /// verdict backfill or the damaged-body scan, each with its flag unlatched. A chat-preview pass whose scan has
     /// completed and only waits for conversations a retained failed send defers is not one:
     /// those wait for the user, not for time, and its sync-completion re-runs check them. What
@@ -185,13 +223,14 @@ final class ConversationLaunchRepairCoordinator {
             if !checkpoint.isMainScanComplete { return true }
         }
         return !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) &&
+            conversationManager.knowsCurrentUserEmail &&
             storeHasConversations()
     }
 
     /// Returns once every mailbox-wide pass this coordinator is running has ended, or at once
     /// when the caller is cancelled, whatever the passes are doing: a pass can be parked on the
-    /// account-work lease, which no cancellation reaches (`acquireAccountWorkLease`), and a
-    /// background task's expiry must not wait for it. Cancels nothing.
+    /// sync-idle wait (`waitForCurrentSyncToComplete`, which is `waitUntilIdle` and ignores
+    /// cancellation), and a background task's expiry must not wait for it. Cancels nothing.
     func waitForMailboxWidePassesToEnd() async {
         for task in runningMailboxWidePassTasks() {
             guard !Task.isCancelled else { return }
@@ -199,15 +238,13 @@ final class ConversationLaunchRepairCoordinator {
         }
     }
 
-    /// The tasks of the mailbox-wide passes running now. Read before `cancel()` by a caller that
-    /// waits for cancelled passes to unwind: `cancel()` lets go of the tasks it cancels.
+    /// The tasks of the mailbox-wide passes running now, those `cancel()` cancelled and that
+    /// have not ended yet included.
     func runningMailboxWidePassTasks() -> [Task<Void, Never>] {
-        [
-            Self.conversationNameRefreshTaskKey,
-            Self.chatPreviewRepairTaskKey,
-            Self.richContentVerdictBackfillTaskKey,
-            Self.bodyDamageScanTaskKey
-        ].compactMap { taskManager.task(for: $0) }
+        Self.mailboxWidePassTaskKeys.compactMap { key in
+            if let task = taskManager.task(for: key) { return task }
+            return isMailboxWidePassRunning(key) ? cancelledMailboxWidePassTasks[key] : nil
+        }
     }
 
     /// Re-arms the launch preview repair when a sync run finishes before the
@@ -230,6 +267,7 @@ final class ConversationLaunchRepairCoordinator {
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.hasObservedSyncCompletionThisLaunch = true
+                guard self.rearmsOnSyncCompletion else { return }
                 self.refreshConversationNames()
                 self.repairMissingConversationPreviews()
                 self.repairPersistedChatPreviews()
@@ -901,6 +939,10 @@ final class ConversationLaunchRepairCoordinator {
         // V6: refresh stored conversation display names only. Rollup metadata stays sync-owned.
         guard !isConversationNameRefreshRunning,
               !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) else { return }
+        // With no address of the user's own (no session restored, as in a background task's
+        // process), every derived name would leave none out, a note-to-self chat's included,
+        // and the flag would latch on them. Left to a run that knows it.
+        guard conversationManager.knowsCurrentUserEmail else { return }
         // An empty store means the initial sync has not landed yet (fresh
         // install), not that every name is refreshed — leave the flag unset so
         // the migration still runs once conversations exist.
