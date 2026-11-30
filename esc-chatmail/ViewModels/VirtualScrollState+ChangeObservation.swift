@@ -90,12 +90,12 @@ extension VirtualScrollState {
         let knownTotalCount = estimatedTotalCountAfterLocalMessageMutation(in: notification)
         // Classified against the pre-change count and pending-event queue, so
         // it must run before the bookkeeping below mutates either.
-        let localSendTailAppend = hasVisibleInsertion &&
+        let tailAppend = hasVisibleInsertion &&
             !hasCurrentConversationDeletion &&
             !hasDeletedWindowMessage &&
             !hasOrderedDatasetUpdate &&
             !uncachedRefreshAssessment.orderedDatasetDidChange
-            ? localSendTailAppendMessages(
+            ? tailAppendMessages(
                 in: notification,
                 window: window,
                 knownTotalCount: knownTotalCount
@@ -152,12 +152,12 @@ extension VirtualScrollState {
         )
         invalidateCachedRows(for: affectedMessageIDs)
 
-        if let localSendTailAppend {
+        if let tailAppend {
             // The dataset generation was bumped above (a visible insertion),
             // so an edge preload still in flight — preloads run outside the
             // window-load lifecycle the fast path requires to be idle — drops
             // its page instead of splicing it onto the pre-append window.
-            publishLocalSendTailAppend(localSendTailAppend, to: window)
+            publishTailAppend(tailAppend, to: window)
             scheduleUnclassifiedRefreshCountReconciliationIfNeeded()
             return
         }
@@ -625,17 +625,21 @@ extension VirtualScrollState {
             }
     }
 
+    /// The inserted messages that sort after the window's last row, in the order
+    /// the transcript sorts (`compareSortOrder`: the date, then the ID), so an
+    /// arrival dated as the last row and appended after it is handed to auto-read
+    /// too; a date compared alone left it out.
     private func newestVisibleInsertedMessageIDsForCurrentConversation(
         in notification: Notification
     ) -> [NSManagedObjectID] {
-        let latestWindowDate: Date?
+        let latestWindowRow: ChatMessageRowModel?
         if let latestWindowMessageID = messageWindow?.messageIDs.last {
-            guard let date = resolveCachedRow(for: latestWindowMessageID)?.internalDate else {
+            guard let row = resolveCachedRow(for: latestWindowMessageID) else {
                 return []
             }
-            latestWindowDate = date
+            latestWindowRow = row
         } else {
-            latestWindowDate = nil
+            latestWindowRow = nil
         }
 
         return contextObjects(forKeys: [NSInsertedObjectsKey], in: notification)
@@ -644,7 +648,7 @@ extension VirtualScrollState {
                       !message.objectID.isTemporaryID,
                       belongsToCurrentConversation(message),
                       isVisibleInChat(message),
-                      latestWindowDate.map({ message.internalDate > $0 }) ?? true else {
+                      latestWindowRow.map({ compareSortOrder(message, to: $0) == .orderedDescending }) ?? true else {
                     return nil
                 }
 

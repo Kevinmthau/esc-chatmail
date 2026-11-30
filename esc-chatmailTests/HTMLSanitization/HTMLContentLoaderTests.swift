@@ -1910,28 +1910,34 @@ final class HTMLContentLoaderTests: XCTestCase {
 
         let recorder = RequestRecorder()
         let imageData = onePixelPNG
-        let remoteImageFallback = HTMLRemoteImageAttachmentFallback { request in
-            await recorder.record(request)
+        let remoteImageFallback = HTMLRemoteImageAttachmentFallback(
+            requestExecutor: { request in
+                await recorder.record(request)
 
-            let headers = [
-                "Content-Type": "image/png",
-                "Content-Disposition": "attachment; filename=\"Brambles_Banner.png\"",
-                "Content-Length": "\(imageData.count)"
-            ]
+                let headers = [
+                    "Content-Type": "image/png",
+                    "Content-Disposition": "attachment; filename=\"Brambles_Banner.png\"",
+                    "Content-Length": "\(imageData.count)"
+                ]
 
-            let response = HTTPURLResponse(
-                url: request.url ?? URL(string: "https://cdn.example.com/banner.png")!,
-                statusCode: 200,
-                httpVersion: nil,
-                headerFields: headers
-            )!
+                let response = HTTPURLResponse(
+                    url: request.url ?? URL(string: "https://cdn.example.com/banner.png")!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: headers
+                )!
 
-            if request.httpMethod == "HEAD" {
-                return (Data(), response)
-            }
+                if request.httpMethod == "HEAD" {
+                    return (Data(), response)
+                }
 
-            return (imageData, response)
-        }
+                return (imageData, response)
+            },
+            // Long, though the stub answers at once: what is tested is that the first render
+            // waits for this rewrite, and at the 0.3 s default a stalled CI runner (7.9 s for
+            // this test in #543's main run, 2026-11-29) left it pending instead.
+            previewEagerResolutionTimeout: 30
+        )
 
         loader = HTMLContentLoader(
             contentHandler: contentHandler,

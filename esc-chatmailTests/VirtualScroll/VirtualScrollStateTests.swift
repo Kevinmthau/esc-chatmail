@@ -3234,7 +3234,7 @@ final class VirtualScrollStateTests: XCTestCase {
     /// bounds, and the auto-read layout refresh all agree before the save
     /// returns.
     ///
-    /// Revert-check: removing the `localSendTailAppend` branch from
+    /// Revert-check: removing the `tailAppend` branch from
     /// `handleViewContextChange` (`VirtualScrollState+ChangeObservation`) sends
     /// the change through the full reload, which publishes asynchronously:
     /// the synchronous assertions and the unchanged load generation fail.
@@ -3296,14 +3296,15 @@ final class VirtualScrollStateTests: XCTestCase {
         )
     }
 
-    /// A tail insert from sync (incoming mail, a send's echo) keeps the full
-    /// reload — the healing path for rows changed without a precise
-    /// notification — so cached rows are not reused wholesale.
+    /// A tail insert from sync (incoming mail) is appended in place, as a local
+    /// send is: no window load, and no entrance animation, which is for the
+    /// user's own sends. The send's echo, which sync saves with the optimistic
+    /// row's delete, keeps the reload (`VirtualScrollStateArrivalTests`).
     ///
-    /// Revert-check: dropping the `localOptimisticMessageID` requirement in
-    /// `localSendTailAppendMessages` publishes this row synchronously and fails
-    /// the first assertion.
-    func testSyncTailInsert_followingLatest_takesFullReload() async throws {
+    /// Revert-check: restoring the `localOptimisticMessageID` requirement in
+    /// `tailAppendMessages` sends this row through the reload, which publishes
+    /// it later, and fails the first assertion.
+    func testSyncTailInsert_followingLatest_isAppendedInPlace() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 8)
         let state = makeEndAnchoredState(conversation: conversation)
         defer { state.cleanup() }
@@ -3315,18 +3316,13 @@ final class VirtualScrollStateTests: XCTestCase {
         let loadGenerationBeforeInsert = state.windowLoadGeneration
 
         let incoming = makeMessage(id: "virtual-scroll-incoming-tail", date: 8, conversation: conversation)
-        // Permanent before the announcing save, as a merged sync insert is, so
-        // only the local-send requirement can send it to the reload.
+        // Permanent before the announcing save, as a merged sync insert is.
         try viewContext.obtainPermanentIDs(for: [incoming])
         try viewContext.save()
 
-        XCTAssertEqual(state.visibleMessages.map(\.objectID), initialIDs)
-        XCTAssertTrue(state.localSendAppendedMessageIDs.isEmpty)
-        await waitUntil {
-            state.visibleMessages.map(\.objectID) == initialIDs + [incoming.objectID] &&
-                !state.isLoadingMore
-        }
-        XCTAssertNotEqual(state.windowLoadGeneration, loadGenerationBeforeInsert)
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), initialIDs + [incoming.objectID])
+        XCTAssertEqual(state.totalMessageCount, 9)
+        XCTAssertEqual(state.windowLoadGeneration, loadGenerationBeforeInsert)
         XCTAssertTrue(state.localSendAppendedMessageIDs.isEmpty)
     }
 
@@ -3335,7 +3331,7 @@ final class VirtualScrollStateTests: XCTestCase {
     /// which re-sorts the window.
     ///
     /// Revert-check: dropping `!hasOrderedDatasetUpdate` from the
-    /// `localSendTailAppend` condition in `handleViewContextChange` appends in
+    /// `tailAppend` condition in `handleViewContextChange` appends in
     /// place over the stale order and fails the first assertion.
     func testLocalSendTailInsert_withOrderedUpdateInSameChange_takesFullReload() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 8)
@@ -3366,7 +3362,7 @@ final class VirtualScrollStateTests: XCTestCase {
     /// append; the full reload places it.
     ///
     /// Revert-check: dropping the `compareSortOrder` check in
-    /// `localSendTailAppendMessages` appends it at the end synchronously and
+    /// `tailAppendMessages` appends it at the end synchronously and
     /// fails the first assertion.
     func testLocalSendInsert_sortingInsideWindow_takesFullReload() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 8)
@@ -3706,7 +3702,11 @@ final class VirtualScrollStateTests: XCTestCase {
         }
 
         XCTAssertEqual(Set(refreshedEvents.map(\.eventID)), Set(insertedEvents.map(\.id)))
-        XCTAssertEqual(Set(refreshedEvents.map(\.layoutID)), [state.latestWindowLayoutID])
+        // Each insert is appended in place in its own turn (`tailAppendMessages`), so
+        // each refresh names the layout published with it, the last being the current
+        // one; the coordinator resolves an earlier layout with a later one
+        // (`ChatMessagesCoordinatorTests.testNewerLayoutResolvesEarlierPendingLayoutBatches`).
+        XCTAssertEqual(refreshedEvents.last?.layoutID, state.latestWindowLayoutID)
         XCTAssertEqual(
             refreshedEvents.map(\.messageIDsInLatestWindow),
             [[firstMessage.objectID], [secondMessage.objectID]]
