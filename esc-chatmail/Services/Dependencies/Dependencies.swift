@@ -92,6 +92,11 @@ final class Dependencies: ObservableObject {
     /// Runs a held account's launch restore again (`HeldAccount`).
     let launchRestoreRetryCoordinator: LaunchRestoreRetryCoordinator
     let attachmentDownloader: AttachmentDownloader
+    /// The mailbox-wide launch passes' one runner (`MailboxLaunchPassService`). Made on first
+    /// read, which `initializeApp` does once the store is ready, and never in the unit-test host.
+    private(set) lazy var mailboxLaunchPasses = MailboxLaunchPassService(
+        dependencies: makeConversationListDependencies()
+    )
     #if os(iOS)
     /// iOS only, like the rest of the BGTask layer it fronts.
     let backgroundSyncManager: BackgroundSyncManager

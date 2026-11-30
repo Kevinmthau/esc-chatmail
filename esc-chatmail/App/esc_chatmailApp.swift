@@ -254,6 +254,10 @@ struct esc_chatmailApp: App {
         // background launch, which never reaches here, has them too.
         logStartupTiming("Fresh-install, Core Data and process-services bootstrap complete")
 
+        // Made now, before the restore and the first sync: its `.syncCompleted` re-arm
+        // subscribes as it is made (`MailboxLaunchPassService`).
+        _ = dependencies.mailboxLaunchPasses
+
         // Maintenance scheduling is fire-and-forget: the pending-request fetch
         // is an unbounded, uncancellable XPC round-trip (getPendingTaskRequests
         // has no timeout) and nothing downstream consumes its result, so it
@@ -486,12 +490,15 @@ struct esc_chatmailApp: App {
             armBackgroundTasksForSceneBackground()
         } else if !isAuthenticated {
             dependencies.foregroundSyncCoordinator.stop(reason: "authBecameUnauthenticated")
+            dependencies.mailboxLaunchPasses.cancel()
         }
     }
 
     private func handleReauthenticationRequirementChange(_ isRequired: Bool) {
         if isRequired {
             dependencies.foregroundSyncCoordinator.stop(reason: "reauthenticationRequired")
+            // Stopped as they were started, with the session.
+            dependencies.mailboxLaunchPasses.cancel()
         } else if dependencies.authSession.canAccessMailbox,
                   AppLifecyclePolicy.allowsForegroundSyncStartOnAuthChange(platform: .current, scenePhase: scenePhase) {
             reconcileAbandonedOptimisticSendsIfAuthenticated()
@@ -518,6 +525,10 @@ struct esc_chatmailApp: App {
             reason: reason,
             triggerImmediateSync: triggerImmediateSync
         )
+        if startedSession {
+            // The mailbox-wide launch passes, once the session can reach the mailbox.
+            dependencies.mailboxLaunchPasses.start()
+        }
 
         guard processPendingActionsIfStarted, startedSession else {
             return

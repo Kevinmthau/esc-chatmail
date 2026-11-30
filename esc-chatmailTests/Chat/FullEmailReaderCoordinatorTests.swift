@@ -60,7 +60,6 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
         XCTAssertEqual(opener.preparedPayloadRequests.first?.request.messageId, "prepared-message")
         XCTAssertNil(opener.preparedPayloadRequests.first?.width)
 
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertTrue(opener.prewarmedMessages.isEmpty)
     }
 
@@ -111,7 +110,6 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
         _ = await session.loadOriginalEmail(for: session.loadRequest)
 
         XCTAssertEqual(session.readerState.artifact?.sourceSignature, "updated-source")
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertTrue(opener.prewarmedMessages.isEmpty)
     }
 
@@ -136,9 +134,7 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
         XCTAssertEqual(session.immediatePlaceholder.previewText, "Miss snippet")
         XCTAssertTrue(session.hasImmediateVisualSurface)
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertEqual(opener.prewarmedMessages.map(\.message.id), ["miss-message"])
-        XCTAssertNil(opener.prewarmedMessages.first?.width)
     }
 
     func testOpenSession_withoutInitialPayloadIsImmediatelyPresentable() {
@@ -241,7 +237,6 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(session.readerState, .preparedArtifact(artifact, placeholder: session.immediatePlaceholder))
         XCTAssertEqual(session.immediatePlaceholder.previewText, "Prepared visible body")
-        XCTAssertTrue(opener.prepaintRequests.isEmpty)
         XCTAssertTrue(opener.prewarmedMessages.isEmpty)
     }
 
@@ -534,22 +529,13 @@ private final class MockFullEmailReaderOpener: FullEmailOpening {
         let width: CGFloat?
     }
 
-    struct PrepaintRequest {
-        let request: OriginalEmailWarmRequest
-        let message: Message
-        let artifact: EmailReaderArtifact
-        let width: CGFloat
-    }
-
     struct PrewarmRequest {
         let message: Message
-        let width: CGFloat?
     }
 
     let preparedArtifact: EmailReaderArtifact?
     let checkoutAvailability: FullEmailOpenPayload.CheckoutAvailability
     private(set) var preparedPayloadRequests: [PreparedPayloadRequest] = []
-    private(set) var prepaintRequests: [PrepaintRequest] = []
     private(set) var prewarmedMessages: [PrewarmRequest] = []
 
     init(
@@ -581,24 +567,8 @@ private final class MockFullEmailReaderOpener: FullEmailOpening {
         )
     }
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat
-    ) {
-        prepaintRequests.append(
-            PrepaintRequest(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: width
-            )
-        )
-    }
-
-    func prewarmOnOpen(message: Message, width: CGFloat?) {
-        prewarmedMessages.append(PrewarmRequest(message: message, width: width))
+    func prewarmOnOpen(message: Message) {
+        prewarmedMessages.append(PrewarmRequest(message: message))
     }
 }
 

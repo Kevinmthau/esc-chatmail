@@ -3,8 +3,8 @@ import WebKit
 import XCTest
 @testable import esc_chatmail
 
-/// Opening a warmed email, checking out its pre-rendered view and the prepaint the open asks for do
-/// no body-size hashing or `cid:` scanning on the main actor (architecture review 2026-11,
+/// Opening a warmed email and checking out its pooled view do no body-size hashing or `cid:`
+/// scanning on the main actor (architecture review 2026-11,
 /// `web-content-rendering#4`): the warm
 /// computes the wrapped HTML's fingerprint and its referenced Content-IDs off the main actor, and
 /// the prepared payload's keys, the checkout's key and the reader artifact's render signature are
@@ -41,22 +41,15 @@ final class FullEmailWebViewManagerMainThreadWorkTests: XCTestCase {
     /// (`FullEmailWebViewPreRenderKey.make(…, wrappedHTML: wrappedHTML, …)`), or giving
     /// `FullEmailOpenPayload.artifact` no `bodyFingerprint`, fails this.
     func testOpenAndCheckoutOfAWarmedEmail_hashAndScanNothingOnTheMainThread() async throws {
-        let messageId = "main-thread-work-\(UUID().uuidString)"
-        _ = contentHandler.saveHTML(
-            #"<!DOCTYPE html><html><body><p>Warmed</p><img src="cid:logo@example.com"></body></html>"#,
-            for: messageId
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
+        let pooled = try await fixture.prepare(
+            html: #"<!DOCTYPE html><html><body><p>Warmed</p><img src="cid:logo@example.com"></body></html>"#
         )
-        let request = OriginalEmailWarmRequest(
-            messageId: messageId,
-            bodyStorageURI: nil,
-            bodyText: "Body \(messageId)",
-            senderEmail: "sender@example.com",
-            subject: "Subject"
-        )
-        let manager = FullEmailWebViewManager(loader: makeLoader())
-        defer { manager.clear() }
-        await manager.warm(request: request, message: nil, width: 390)
-        manager.markInitialLoadFinishedForTesting(messageId: messageId)
+        try await fixture.handOver(pooled)
+        let manager = fixture.manager
+        let messageId = pooled.messageId
+        let request = pooled.request
 
         let hashesBefore = ReaderContentFingerprint.mainThreadComputationCountForTesting
         let scansBefore = InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting
@@ -131,98 +124,11 @@ final class FullEmailWebViewManagerMainThreadWorkTests: XCTestCase {
         let hashesBefore = ReaderContentFingerprint.mainThreadComputationCountForTesting
         let scansBefore = InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting
 
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
 
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: request.messageId), "Precondition: the warm stored its payload")
         XCTAssertEqual(ReaderContentFingerprint.mainThreadComputationCountForTesting - hashesBefore, 0)
         XCTAssertEqual(InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting - scansBefore, 0)
-    }
-
-    /// A prepaint of the warmed email's own artifact takes the prepared payload's fingerprint and
-    /// `cid:` set instead of working them out again on the main actor.
-    ///
-    /// Revert-check: removing the prepared-payload branch from
-    /// `FullEmailWebViewManager.prepaintPayload(for:html:)` fails this.
-    func testPrepaintOfAWarmedEmail_reusesTheWarmsTokens() async throws {
-        let (request, message) = try makeWarmableMessage()
-        let manager = FullEmailWebViewManager(loader: makeLoader())
-        defer { manager.clear() }
-        await manager.warm(request: request, message: message, width: 390)
-        let prepared = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: message, width: 390))
-        let hashesBefore = ReaderContentFingerprint.mainThreadComputationCountForTesting
-        let scansBefore = InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting
-
-        manager.prepaintAfterExplicitOpen(request: request, message: message, artifact: prepared.artifact, width: 390)
-
-        XCTAssertEqual(ReaderContentFingerprint.mainThreadComputationCountForTesting - hashesBefore, 0)
-        XCTAssertEqual(InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting - scansBefore, 0)
-        XCTAssertTrue(manager.hasPrerenderedWebViewEntryForTesting(messageId: request.messageId), "The view is still kept")
-    }
-
-    /// While the reader holds the message's view, a prepaint returns before it builds a payload,
-    /// even for content the prepared payload does not hold: it has nothing to prepaint, and every
-    /// open of an adopted view asks for one.
-    ///
-    /// Revert-check: removing the checked-out return at the top of
-    /// `prepaintAfterExplicitOpen(request:message:artifact:width:expectedAccountGeneration:)`
-    /// fails this.
-    func testPrepaintWhileTheReaderHoldsTheView_worksNothingOut() async throws {
-        let (request, message) = try makeWarmableMessage()
-        let manager = FullEmailWebViewManager(loader: makeLoader())
-        defer { manager.clear() }
-        await manager.warm(request: request, message: message, width: 390)
-        manager.markInitialLoadFinishedForTesting(messageId: request.messageId)
-        let prepared = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: message, width: 390))
-        guard case .html(let html) = prepared.artifact.body else {
-            return XCTFail("Expected an HTML artifact")
-        }
-        XCTAssertNotNil(manager.checkout(
-            messageId: request.messageId,
-            sourceSignature: prepared.artifact.sourceSignature,
-            wrappedHTML: html,
-            message: message,
-            width: 390
-        ), "Precondition: the reader holds the view")
-        let otherContent = try XCTUnwrap(EmailReaderArtifact.make(
-            messageID: request.messageId,
-            source: OriginalEmailSource(
-                presentation: .html,
-                html: html + "<!-- changed -->",
-                plainText: nil,
-                sourceKind: prepared.artifact.sourceKind,
-                sourceLocation: prepared.artifact.sourceLocation,
-                sourceSignature: prepared.artifact.sourceSignature,
-                hasHTMLSource: prepared.artifact.hasHTMLSource
-            ),
-            metadata: prepared.artifact.metadata,
-            message: message
-        ))
-        let hashesBefore = ReaderContentFingerprint.mainThreadComputationCountForTesting
-        let scansBefore = InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting
-
-        manager.prepaintAfterExplicitOpen(request: request, message: message, artifact: otherContent, width: 390)
-
-        XCTAssertEqual(ReaderContentFingerprint.mainThreadComputationCountForTesting - hashesBefore, 0)
-        XCTAssertEqual(InlineCIDAttachmentAvailabilityFingerprint.mainThreadScanCountForTesting - scansBefore, 0)
-    }
-
-    /// The reuse's comparison is on bytes, as the fingerprint is: canonically equivalent texts of
-    /// other bytes do not share a fingerprint, so they are not the same content.
-    ///
-    /// Revert-check: answering true for `lhs == rhs` first in `ReaderContentFingerprint.hasSameUTF8`
-    /// fails this.
-    func testSameUTF8_isByteEquality_notCanonicalEquivalence() {
-        let composed = "<p>caf\u{00E9}</p>"
-        let decomposed = "<p>cafe\u{0301}</p>"
-        XCTAssertEqual(composed, decomposed, "Precondition: Swift's == reads them as equal")
-        XCTAssertNotEqual(ReaderContentFingerprint.make(composed), ReaderContentFingerprint.make(decomposed))
-
-        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8(composed, decomposed))
-        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8(composed, composed))
-        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8(composed, String(decoding: Array(composed.utf8), as: UTF8.self)))
-        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8("<p>a</p>", "<p>b</p>"))
-        XCTAssertFalse(ReaderContentFingerprint.hasSameUTF8("<p>a</p>", "<p>ab</p>"))
-        XCTAssertTrue(ReaderContentFingerprint.hasSameUTF8("", ""))
     }
 
     /// A stored message and its warm request, with a body in the suite's own directory.

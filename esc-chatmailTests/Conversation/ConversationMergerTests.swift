@@ -110,6 +110,35 @@ final class ConversationMergerTests: XCTestCase {
         XCTAssertEqual(winner?.displayName, "New Conv", "Should select more recent conversation")
     }
 
+    /// A full tie (visibility, messages, last date) is settled the same way whatever order the
+    /// group was read in: the conversation created first. The deferred merges read a group in
+    /// one unsorted fetch, so without it a tie's winner followed the store's order
+    /// (contacts-person#3's review).
+    // Revert-check: the `createdAt` tiebreak in `selectWinner` (the UUID decides, and the
+    // conversation created first has the larger one). Without either tiebreak each order picks
+    // its first.
+    func testSelectWinner_fullTie_isTheConversationCreatedFirst_inEitherOrder() throws {
+        let date = Date(timeIntervalSince1970: 1_000)
+        let first = ConversationBuilder()
+            .withId(UUID(uuidString: "FFFFFFFF-0000-0000-0000-000000000000")!)
+            .withKeyHash("first")
+            .withDisplayName("Created first")
+            .withLastMessageDate(date)
+            .withCreatedAt(Date(timeIntervalSince1970: 100))
+            .build(in: context)
+        let second = ConversationBuilder()
+            .withId(UUID(uuidString: "00000000-0000-0000-0000-000000000000")!)
+            .withKeyHash("second")
+            .withDisplayName("Created second")
+            .withLastMessageDate(date)
+            .withCreatedAt(Date(timeIntervalSince1970: 200))
+            .build(in: context)
+        try saveViewContext()
+
+        XCTAssertEqual(merger.selectWinner(from: [first, second])?.displayName, "Created first")
+        XCTAssertEqual(merger.selectWinner(from: [second, first])?.displayName, "Created first")
+    }
+
     func testSelectWinner_prefersVisibleConversationOverArchivedConversation() throws {
         let visibleConversation = ConversationBuilder()
             .withKeyHash("visible")

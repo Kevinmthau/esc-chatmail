@@ -39,6 +39,23 @@ extension DataCleanupService {
         in context: NSManagedObjectContext,
         scope: ParticipantHashRepairScope = .activeConversations
     ) async -> ParticipantHashRepairOutcome {
+        await repairParticipantHashes(in: context, scope: scope, defersMerges: false).outcome
+    }
+
+    /// `fixAndMergeIncorrectParticipantHashes`, and with `defersMerges` the merges of the
+    /// active conversations that came to share a hash left to the caller
+    /// (`ParticipantHashRepair.deferredMerges`), each to be made in a cleanup-sensitive hold
+    /// of its own (`mergeConversationsSharingHash`): the contact unification's, whose merges
+    /// read every message of both conversations and held the gate every send waits on for all
+    /// of them in one save (architecture review 2026-11, contacts-person#3). Every hash, type
+    /// and row write is still made and saved here, in the caller's hold. The outcome then
+    /// speaks of those writes and of the merges a protected conversation keeps from happening,
+    /// never of the deferred ones.
+    func repairParticipantHashes(
+        in context: NSManagedObjectContext,
+        scope: ParticipantHashRepairScope,
+        defersMerges: Bool
+    ) async -> ParticipantHashRepair {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         // Use the same alias source as sync-side identity (AliasManager, which
@@ -46,12 +63,12 @@ extension DataCleanupService {
         // narrower alias set than the router uses would make this pass and the
         // router disagree and flip-flop conversations between hashes.
         let myAliases = await identityAliasProvider(context)
-        guard !myAliases.isEmpty else { return .incomplete }
+        guard !myAliases.isEmpty else { return ParticipantHashRepair(outcome: .incomplete) }
         // The linked addresses are read once, for the same reason: one pass
         // must not hash some conversations with one map and some with another.
         let contactLinks = contactLinkStore.snapshot()
 
-        return await context.perform { [self] () -> ParticipantHashRepairOutcome in
+        return await context.perform { [self] () -> ParticipantHashRepair in
             let conversations: [Conversation]
             do {
                 let inScope = try fetchConversationsForParticipantHashRepair(scope: scope, in: context)
@@ -68,7 +85,7 @@ extension DataCleanupService {
                     category: .coreData,
                     error: error
                 )
-                return .incomplete
+                return ParticipantHashRepair(outcome: .incomplete)
             }
 
             var mergedCount = 0
@@ -88,7 +105,7 @@ extension DataCleanupService {
                     category: .coreData,
                     error: error
                 )
-                return .incomplete
+                return ParticipantHashRepair(outcome: .incomplete)
             }
 
             // Group conversations by their CORRECT participantHash (excluding user's email)
@@ -100,6 +117,9 @@ extension DataCleanupService {
             var protectedActiveAddressesByCorrectHash: [String: Set<String>] = [:]
             var unfinishedAddresses = Set<String>()
             var conversationsWithFoldedRows: [Conversation] = []
+            // What each conversation's rows name, for the merges a caller makes later.
+            var rowAddressesByConversation: [NSManagedObjectID: Set<String>] = [:]
+            var deferredMerges: [ParticipantHashRepair.DeferredMerge] = []
 
             for conv in conversations {
                 // List conversations are keyed by their "l|" List-Id hash, not
@@ -199,6 +219,7 @@ extension DataCleanupService {
                 // more: one participant set can have several archived epochs.
                 if conv.archivedAt == nil {
                     byCorrectHash[correctHash, default: []].append(conv)
+                    rowAddressesByConversation[conv.objectID] = rowIdentity.rowAddresses
                 }
                 conv.conversationType = correctIdentity.type
 
@@ -219,6 +240,15 @@ extension DataCleanupService {
 
             // Merge groups with multiple conversations
             for (hash, group) in byCorrectHash where group.count > 1 {
+                if defersMerges {
+                    deferredMerges.append(ParticipantHashRepair.DeferredMerge(
+                        participantHash: hash,
+                        rowAddresses: group.reduce(into: Set<String>()) { addresses, conversation in
+                            addresses.formUnion(rowAddressesByConversation[conversation.objectID] ?? [])
+                        }
+                    ))
+                    continue
+                }
                 Log.debug("Merging \(group.count) conversations with corrected participantHash: \(hash.prefix(16))...", category: .coreData)
 
                 guard let winner = conversationManager.selectWinnerConversation(from: group) else {
@@ -256,7 +286,7 @@ extension DataCleanupService {
                         "Participant hash repair save failed; skipping deletion merge",
                         category: .coreData
                     )
-                    return .incomplete
+                    return ParticipantHashRepair(outcome: .incomplete)
                 }
 
                 if !deletedObjectIDs.isEmpty {
@@ -270,15 +300,21 @@ extension DataCleanupService {
                 let duration = CFAbsoluteTimeGetCurrent() - startTime
                 Log.info("Fixed and merged \(mergedCount) conversations with incorrect participantHashes in \(String(format: "%.3f", duration))s", category: .coreData)
             }
-            return isBlockedByProtectedConversation
-                ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
-                : .completed
+            return ParticipantHashRepair(
+                outcome: isBlockedByProtectedConversation
+                    ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
+                    : .completed,
+                deferredMerges: deferredMerges.sorted { $0.participantHash < $1.participantHash },
+                hashedWith: ParticipantHashRepair.Hashing(myAliases: myAliases, contactLinks: contactLinks)
+            )
         }
     }
 
     /// What a conversation's participant rows say its identity is, and the
-    /// rows that identity leaves out.
-    private struct ParticipantRowIdentity {
+    /// rows that identity leaves out. Internal for the deferred merges, which
+    /// ask it again of every conversation on their hash
+    /// (`mergeConversationsSharingHash`).
+    struct ParticipantRowIdentity {
         let identity: ParticipantSetIdentity
         /// Every address a row names, normalized, the user's own included.
         let rowAddresses: Set<String>
@@ -300,7 +336,7 @@ extension DataCleanupService {
     /// Reads a conversation's rows and changes nothing. Nil when no row has a
     /// person, which leaves the conversation without an identity to derive.
     /// Must be called on the conversation's context queue.
-    private func participantRowIdentity(
+    func participantRowIdentity(
         of conversation: Conversation,
         myAliases: Set<String>,
         contactLinks: ContactLinkedAddresses
@@ -1036,7 +1072,15 @@ extension DataCleanupService {
     /// Idempotent: interim saves are safe because a re-run skips every message
     /// whose conversation already carries its strict hash. The flag is written
     /// only after the final phase saves successfully.
-    func splitConversationsByParticipantSetIfNeeded(in context: NSManagedObjectContext) async {
+    ///
+    /// - Parameter contactPass: What the contact pass earlier in the same hold did. What it left
+    ///   unfinished is owed beside the record, which is written only after the hold; where it
+    ///   made no repair, the merge is skipped. The default is a hold with no contact pass,
+    ///   whose record is all that is owed: the tests that run the split alone.
+    func splitConversationsByParticipantSetIfNeeded(
+        in context: NSManagedObjectContext,
+        contactPass: ContactUnificationHoldOutcome = .repaired(unfinishedRowAddresses: [])
+    ) async {
         guard !migrationFlags.bool(forKey: Self.participantSetSplitMigrationKey) else { return }
 
         // Aliases are load-bearing for identity hashes: they must match what the
@@ -1080,10 +1124,32 @@ extension DataCleanupService {
             Log.warning("Participant-set split migration sweep failed; will retry next cleanup", category: .coreData)
             return
         }
-        guard let mergedWinnerIDs = await mergeActiveConversationDuplicates(in: context) else {
-            await context.perform { context.rollback() }
-            Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
-            return
+        // Its hashes come from the messages it re-homed, and the rows are repaired below, so
+        // only a conversation a contact pass still owes is asked about here. With the owed
+        // record unreadable, or this hold's contact pass having made no repair, nothing is
+        // merged: the 6-hour merge, which asks every conversation, merges what is left once
+        // the rows below are repaired.
+        let mergedWinnerIDs: Set<NSManagedObjectID>
+        switch (contactPass, owedUnificationAddresses.storedAddresses()) {
+        case (.notRepaired, _):
+            Log.warning("Participant-set duplicate merge skipped: this hold's contact pass made no repair", category: .coreData)
+            mergedWinnerIDs = []
+        case (.repaired, nil):
+            Log.warning("Participant-set duplicate merge skipped: the owed contact addresses are unreadable", category: .coreData)
+            mergedWinnerIDs = []
+        case (.repaired(let unfinishedThisHold), let owed?):
+            guard let merged = await mergeActiveConversationDuplicates(
+                in: context,
+                rowCheck: .owedConversations(
+                    owed: owed.union(unfinishedThisHold),
+                    hashedWith: ParticipantHashRepair.Hashing(myAliases: myAliases, contactLinks: contactLinks)
+                )
+            ) else {
+                await context.perform { context.rollback() }
+                Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
+                return
+            }
+            mergedWinnerIDs = merged
         }
         guard await rebuildParticipantRowsForRehomedConversations(
             candidateIDs: rowRepairCandidateIDs.union(mergedWinnerIDs),

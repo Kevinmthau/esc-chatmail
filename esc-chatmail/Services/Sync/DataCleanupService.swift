@@ -136,6 +136,32 @@ struct DataCleanupService: Sendable {
         case incomplete
     }
 
+    /// What `repairParticipantHashes` did: its outcome, and the merges it left to its caller.
+    struct ParticipantHashRepair: Sendable {
+        /// The merge of the active conversations a repair gave one hash, left to be made in a
+        /// cleanup-sensitive hold of its own (`mergeConversationsSharingHash`).
+        struct DeferredMerge: Sendable, Equatable {
+            let participantHash: String
+            /// What the rows of the conversations to merge name, normalized: the addresses
+            /// whose components stay unapplied while the merge is not made.
+            let rowAddresses: Set<String>
+        }
+
+        /// What the repair hashed with, which a deferred merge hashes with again to
+        /// tell the conversations that belong on its hash from one a stored hash only
+        /// places there (`mergeConversationsSharingHash`).
+        struct Hashing: Sendable, Equatable {
+            let myAliases: Set<String>
+            let contactLinks: ContactLinkedAddresses
+        }
+
+        let outcome: ParticipantHashRepairOutcome
+        /// Empty unless the repair was asked to defer its merges, and then in hash order.
+        var deferredMerges: [DeferredMerge] = []
+        /// Nil for a repair that hashed nothing (its aliases were not known).
+        var hashedWith: Hashing?
+    }
+
     // MARK: - Properties
 
     let coreDataStack: CoreDataStack
@@ -161,6 +187,9 @@ struct DataCleanupService: Sendable {
     /// (`unifyConversationsByContactIfNeeded`). Injected so tests keep it in a
     /// suite of their own; the shared one is inert under unit tests.
     let appliedAccountAddresses: AppliedAccountAddresses
+    /// The addresses whose conversations a contact unification pass could not finish, read
+    /// into every later pass's scope until one does (`ContactUnificationOwedAddresses`).
+    let owedUnificationAddresses: ContactUnificationOwedAddresses
     /// Backing store for `IncrementalCleanupSchedule`, injected so tests can
     /// drive the 6-hour cadence without touching `UserDefaults.standard`.
     /// UserDefaults is thread-safe; `nonisolated(unsafe)` for the same reason
@@ -207,6 +236,7 @@ struct DataCleanupService: Sendable {
         },
         contactLinkStore: ContactLinkedAddressStore = .shared,
         appliedAccountAddresses: AppliedAccountAddresses = .shared,
+        owedUnificationAddresses: ContactUnificationOwedAddresses = .shared,
         maintenanceScheduleDefaults: UserDefaults = .standard,
         saveCleanupHold: @escaping @Sendable (NSManagedObjectContext) async throws -> Void = { context in
             try await context.perform {
@@ -232,6 +262,7 @@ struct DataCleanupService: Sendable {
         self.identityAliasProvider = identityAliasProvider
         self.contactLinkStore = contactLinkStore
         self.appliedAccountAddresses = appliedAccountAddresses
+        self.owedUnificationAddresses = owedUnificationAddresses
         self.maintenanceScheduleDefaults = maintenanceScheduleDefaults
         self.saveCleanupHold = saveCleanupHold
         self.announceCleanupFinished = announceCleanupFinished
@@ -249,11 +280,15 @@ struct DataCleanupService: Sendable {
     func runFullCleanup(in context: NSManagedObjectContext) async {
         // Before the gate: the walk of the address book holds up no send.
         let contactsRead = await readContactsForUnification(in: context)
-        await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
+        let unification = await conversationMutationSerializer.performCleanupSensitiveMutation {
+            [self] () async -> ContactUnificationFollowUp? in
             // First, and before every pass that hashes: it adopts the linked addresses
             // the rest of this hold hashes with.
-            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
-            await splitConversationsByParticipantSetIfNeeded(in: context)
+            let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
+            await splitConversationsByParticipantSetIfNeeded(
+                in: context,
+                contactPass: ContactUnificationHoldOutcome(read: contactsRead, followUp: unification)
+            )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             await repairAddressShapedPersonDisplayNamesIfNeeded(in: context)
             await peelQuoteWrappedDisplayNamesIfNeeded(in: context)
@@ -262,7 +297,10 @@ struct DataCleanupService: Sendable {
             _ = await context.performSaveIfNeeded(
                 caller: "DataCleanupService.runFullCleanup"
             )
+            return unification
         }
+        // Outside the hold: each of the unification's merges takes one of its own.
+        await finishContactUnification(unification, in: context)
         announceCleanupFinished()
     }
 
@@ -283,11 +321,15 @@ struct DataCleanupService: Sendable {
         defer { announceCleanupFinished() }
         // Before the gate: the walk of the address book holds up no send.
         let contactsRead = await readContactsForUnification(in: context)
-        await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
+        let unification = await conversationMutationSerializer.performCleanupSensitiveMutation {
+            [self] () async -> ContactUnificationFollowUp? in
             // First: it adopts the linked addresses every later pass of this
             // run hashes with. In steady state it reads no conversation.
-            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
-            await splitConversationsByParticipantSetIfNeeded(in: context)
+            let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
+            await splitConversationsByParticipantSetIfNeeded(
+                in: context,
+                contactPass: ContactUnificationHoldOutcome(read: contactsRead, followUp: unification)
+            )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             // After the RFC 2047 pass, which decodes the senderName values
             // this one reads.
@@ -300,7 +342,10 @@ struct DataCleanupService: Sendable {
                 in: context,
                 caller: "DataCleanupService.runIncrementalCleanup"
             )
+            return unification
         }
+        // Outside the hold: each of the unification's merges takes one of its own.
+        await finishContactUnification(unification, in: context)
     }
 
     /// Runs incremental cleanup in a dedicated background context.

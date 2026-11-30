@@ -30,27 +30,6 @@ enum ReaderContentFingerprint {
         "\(text.utf8.count):\(StableFingerprint.sha256Prefix(text))"
     }
 
-    /// Whether two texts are the same UTF-8 bytes, which is what makes them share a fingerprint.
-    /// `==` compares by Unicode canonical equivalence instead, so an NFC and an NFD spelling of
-    /// one text are equal there and fingerprint differently. Two strings on the same storage, as
-    /// an artifact a prepared payload made and that payload are, answer at once; otherwise the
-    /// bytes are compared whole.
-    static func hasSameUTF8(_ lhs: String, _ rhs: String) -> Bool {
-        let left = lhs.utf8
-        let right = rhs.utf8
-        guard left.count == right.count else { return false }
-        guard left.count > 0 else { return true }
-        let contiguous: Bool? = left.withContiguousStorageIfAvailable { leftBytes in
-            right.withContiguousStorageIfAvailable { rightBytes in
-                guard let leftBase = leftBytes.baseAddress, let rightBase = rightBytes.baseAddress else {
-                    return leftBytes.elementsEqual(rightBytes)
-                }
-                return leftBase == rightBase || memcmp(leftBase, rightBase, leftBytes.count) == 0
-            }
-        } ?? nil
-        return contiguous ?? left.elementsEqual(right)
-    }
-
     private static let mainThreadComputationLock = NSLock()
     private static var mainThreadComputations = 0
 

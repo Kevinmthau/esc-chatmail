@@ -141,9 +141,19 @@ struct ConversationMerger: Sendable {
     /// Handles race conditions where multiple conversations were created for the same participants.
     /// Returns the object IDs of winners that absorbed at least one loser, or nil
     /// when the merge could not be completed and persisted.
+    ///
+    /// - Parameter loadExcluded: Read on the context's queue beside the send
+    ///   records and drafts: which other conversations are left out of a merge
+    ///   (`DataCleanupService` passes the chat-preview retry anchors, and the
+    ///   conversations whose rows give them another hash than their stored one).
+    ///   A conversation such a retry anchors keeps the hash it had while the
+    ///   retry is owed, which can be another person's under the links adopted
+    ///   since, and merged on its stored hash it became that person's chat
+    ///   (contacts-person#3's review, by a probe).
     @discardableResult
     func mergeActiveConversationDuplicates(
-        in context: NSManagedObjectContext
+        in context: NSManagedObjectContext,
+        loadExcluded: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
     ) async -> Set<NSManagedObjectID>? {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -175,11 +185,13 @@ struct ConversationMerger: Sendable {
             // orphan it and dangle the send-reconciliation record.
             let pendingSendConversationIds: Set<UUID>
             let pendingActionsByConversationID: [UUID: [PendingAction]]
+            let isExcluded: (Conversation) -> Bool
             do {
                 pendingSendConversationIds = try self.pendingSendConversationIDs(in: context)
                 pendingActionsByConversationID = try PendingAction.referencesByConversationID(
                     in: context
                 )
+                isExcluded = try loadExcluded?(context) ?? { _ in false }
             } catch {
                 Log.error(
                     "Failed to fetch protected references before active conversation merge",
@@ -198,7 +210,7 @@ struct ConversationMerger: Sendable {
                 Log.debug("Found \(group.count) duplicate active conversations for participantHash: \(hash.prefix(16))...", category: .conversation)
 
                 let mergeableGroup = group.filter {
-                    !pendingSendConversationIds.contains($0.id)
+                    !pendingSendConversationIds.contains($0.id) && !isExcluded($0)
                 }
                 guard mergeableGroup.count > 1,
                       let winner = self.selectWinner(from: mergeableGroup) else {
@@ -238,7 +250,15 @@ struct ConversationMerger: Sendable {
     /// Selects the winner conversation from a group of duplicates.
     /// Winner prefers visible conversations, then the one with most messages, or if equal, the most recent.
     /// Returns nil if the group is empty (logs error instead of crashing).
-    func selectWinner(from group: [Conversation]) -> Conversation? {
+    ///
+    /// - Parameter messageCount: How many messages a conversation holds. By default its
+    ///   `messages` set, which reads every message of every conversation in the group; a
+    ///   caller that can count them in the store passes that count instead
+    ///   (`DataCleanupService.mergeConversationsSharingHash`).
+    func selectWinner(
+        from group: [Conversation],
+        messageCount: (Conversation) -> Int = { $0.messages?.count ?? 0 }
+    ) -> Conversation? {
         guard let first = group.first else {
             Log.error("selectWinner called with empty group - this indicates a logic error in the caller", category: .conversation)
             return nil
@@ -249,12 +269,18 @@ struct ConversationMerger: Sendable {
             let bVisibilityRank = visibilityRank(for: b)
             if aVisibilityRank != bVisibilityRank { return aVisibilityRank < bVisibilityRank }
 
-            let aCount = a.messages?.count ?? 0
-            let bCount = b.messages?.count ?? 0
+            let aCount = messageCount(a)
+            let bCount = messageCount(b)
             if aCount != bCount { return aCount < bCount }
             let aDate = a.lastMessageDate ?? .distantPast
             let bDate = b.lastMessageDate ?? .distantPast
-            return aDate < bDate
+            if aDate != bDate { return aDate < bDate }
+            // A full tie is settled the same way whatever order the group was read in: the
+            // conversation created first, then the smaller UUID.
+            let aCreated = a.createdAt ?? .distantFuture
+            let bCreated = b.createdAt ?? .distantFuture
+            if aCreated != bCreated { return aCreated > bCreated }
+            return a.id.uuidString > b.id.uuidString
         }
         return winner ?? first
     }
