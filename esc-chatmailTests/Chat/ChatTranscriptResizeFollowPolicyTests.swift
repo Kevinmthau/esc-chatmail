@@ -60,12 +60,6 @@ final class ChatTranscriptResizeFollowPolicyTests: XCTestCase {
         XCTAssertTrue(arms())
     }
 
-    /// Revert-check: dropping `viewportSizeChanged` from
-    /// `ChatTranscriptResizeFollowPolicy.armsFollow` fails this.
-    func testArmsFollow_noResize_doesNotArm() {
-        XCTAssertFalse(arms(viewportSizeChanged: false))
-    }
-
     /// A live follow answers the resize itself, as growth.
     ///
     /// Revert-check: dropping `!isFollowLive` from `ChatTranscriptResizeFollowPolicy.armsFollow`
@@ -84,26 +78,27 @@ final class ChatTranscriptResizeFollowPolicyTests: XCTestCase {
         XCTAssertFalse(arms(wasBottomAnchorVisible: false))
         XCTAssertFalse(arms(isTranscriptRevealed: false))
         XCTAssertFalse(arms(isChatVisible: false))
+        XCTAssertFalse(arms(isShowingLatestWindow: false))
         XCTAssertFalse(arms(isUserScrollTakeoverActive: true))
         XCTAssertFalse(arms(isUserScrollInteractionActive: true))
         XCTAssertFalse(arms(isScrollPhaseUserDriven: true))
     }
 
     private func arms(
-        viewportSizeChanged: Bool = true,
         wasBottomAnchorVisible: Bool = true,
         isTranscriptRevealed: Bool = true,
         isChatVisible: Bool = true,
+        isShowingLatestWindow: Bool = true,
         isFollowLive: Bool = false,
         isUserScrollTakeoverActive: Bool = false,
         isUserScrollInteractionActive: Bool = false,
         isScrollPhaseUserDriven: Bool = false
     ) -> Bool {
         ChatTranscriptResizeFollowPolicy.armsFollow(
-            viewportSizeChanged: viewportSizeChanged,
             wasBottomAnchorVisible: wasBottomAnchorVisible,
             isTranscriptRevealed: isTranscriptRevealed,
             isChatVisible: isChatVisible,
+            isShowingLatestWindow: isShowingLatestWindow,
             isFollowLive: isFollowLive,
             isUserScrollTakeoverActive: isUserScrollTakeoverActive,
             isUserScrollInteractionActive: isUserScrollInteractionActive,

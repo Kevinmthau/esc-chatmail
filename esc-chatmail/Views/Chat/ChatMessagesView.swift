@@ -939,6 +939,7 @@ struct ChatMessagesView: View {
                 : geometry.contentFrame.height,
             viewportHeight: geometry.viewportSize.height,
             viewportWidth: geometry.viewportSize.width,
+            isShowingLatestWindow: scrollState.isShowingLatestWindow,
             textSize: geometry.dynamicTypeSize
         ) { performBottomAnchor($0, proxy: scrollProxy) }
 

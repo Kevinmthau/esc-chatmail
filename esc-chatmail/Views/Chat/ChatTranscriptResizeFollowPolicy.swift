@@ -42,35 +42,40 @@ enum ChatTranscriptResizeFollowPolicy {
         return changed(previousWidth, width) || changed(previousHeight, height)
     }
 
-    /// The text size's terms (`ChatTranscriptTextSizeFollowPolicy.armsFollow`), for the same
-    /// reasons, with one more: a follow already live answers the change itself, a shorter
-    /// viewport being growth to it, so it is not armed afresh, which would also give a window
-    /// dragged for minutes a follow that never reaches its 30 s cap.
+    /// Asked for a report that changed the viewport's size
+    /// (`viewportSizeChanged(previousWidth:previousHeight:width:height:tolerance:)`, which the
+    /// coordinator asks first). The text size's terms (`ChatTranscriptTextSizeFollowPolicy.armsFollow`),
+    /// for the same reasons, with one more: a follow already live answers the change itself, a
+    /// shorter viewport being growth to it, so it is not armed afresh, which would also re-arm
+    /// on every report of a drag, cancel each follow scroll's validation and scroll again, and
+    /// never reach the 30 s cap.
     ///
     /// - Parameters:
-    ///   - viewportSizeChanged: This report's viewport differs from the last one's
-    ///     (`viewportSizeChanged(previousWidth:previousHeight:width:height:tolerance:)`).
     ///   - wasBottomAnchorVisible: The bottom anchor was in the viewport in the report before
-    ///     the change. Required on its own: a trackpad, a mouse wheel or a VoiceOver scroll sets
-    ///     no takeover, so a reader moved into history that way would be pulled to the bottom.
-    ///   - isFollowLive: A post-reveal follow is armed (`ChatMessagesCoordinator`'s
-    ///     `postRevealBottomFollowState` is not `.inactive`).
+    ///     the change, or a follow that nothing cancelled was keeping it there
+    ///     (`ChatMessagesCoordinator.armBottomFollowForResizeIfDue`). Required on its own: a
+    ///     trackpad, a mouse wheel or a VoiceOver scroll sets no takeover, so a reader moved into
+    ///     history that way would be pulled to the bottom.
+    ///   - isShowingLatestWindow: The transcript shows its latest window, as the text size's.
+    ///   - isFollowLive: A post-reveal follow is armed and its deadline has not passed
+    ///     (`ChatMessagesCoordinator.isPostRevealBottomFollowLive`). One whose deadline has
+    ///     passed answers no further report, so a resize then arms a fresh one.
     static func armsFollow(
-        viewportSizeChanged: Bool,
         wasBottomAnchorVisible: Bool,
         isTranscriptRevealed: Bool,
         isChatVisible: Bool,
+        isShowingLatestWindow: Bool,
         isFollowLive: Bool,
         isUserScrollTakeoverActive: Bool,
         isUserScrollInteractionActive: Bool,
         isScrollPhaseUserDriven: Bool
     ) -> Bool {
-        viewportSizeChanged
-            && !isFollowLive
+        !isFollowLive
             && ChatTranscriptTextSizeFollowPolicy.armsFollow(
                 wasBottomAnchorVisible: wasBottomAnchorVisible,
                 isTranscriptRevealed: isTranscriptRevealed,
                 isChatVisible: isChatVisible,
+                isShowingLatestWindow: isShowingLatestWindow,
                 isUserScrollTakeoverActive: isUserScrollTakeoverActive,
                 isUserScrollInteractionActive: isUserScrollInteractionActive,
                 isScrollPhaseUserDriven: isScrollPhaseUserDriven

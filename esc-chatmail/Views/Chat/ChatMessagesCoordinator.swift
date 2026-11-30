@@ -388,6 +388,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// The viewport's width as of the latest geometry update, beside its height: a change of
     /// either is a resize (`ChatTranscriptResizeFollowPolicy`). Nil before the first report.
     private var trackedViewportWidth: CGFloat?
+    /// Whether the transcript showed its latest window as of the latest geometry update. A
+    /// follow armed by a change of text size or a resize asks it: at the end of a historical
+    /// window the anchor reads as on screen, and a follow there would chase each page that
+    /// loads below the reader down through history.
+    private var isTrackedShowingLatestWindow = true
     /// The text size of the latest geometry update. A report under another
     /// size is the first under the new one, and the reading before it is the
     /// one `ChatTranscriptTextSizeFollowPolicy` decides from. Nil before the
@@ -811,6 +816,10 @@ final class ChatMessagesCoordinator: ObservableObject {
         contentHeight: CGFloat? = nil,
         viewportHeight: CGFloat? = nil,
         viewportWidth: CGFloat? = nil,
+        // Deliberately no default, as the text size: whether the window is the latest is
+        // one of the terms of both follows a geometry report can arm (`isTrackedShowingLatestWindow`).
+        // (Tests use a defaulted overload in their own target.)
+        isShowingLatestWindow: Bool,
         // Deliberately no default: the first report under a new text size is
         // known by its size alone (`ChatTranscriptTextSizeFollowPolicy`).
         // (Tests use a defaulted overload in their own target.)
@@ -847,6 +856,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         if let viewportWidth {
             trackedViewportWidth = viewportWidth
         }
+        isTrackedShowingLatestWindow = isShowingLatestWindow
         isTrackedUserScrollInteractionActive = isUserScrollInteractionActive
         // After every branch below, including the ones that complete the
         // reveal: a fallback reveal can land on a parked transcript.
@@ -867,7 +877,12 @@ final class ChatMessagesCoordinator: ObservableObject {
         // A resize (a Mac window made shorter or narrower, a sidebar dragged, an iPhone
         // turned) is layout, never a scroll: on a rotation the content's origin moves with the
         // safe area, which read as a scroll into history would cancel the follow the resize
-        // needs (`ChatTranscriptResizeFollowPolicy`).
+        // needs (`ChatTranscriptResizeFollowPolicy`). Not while the reader is scrolling: in a
+        // user-driven scroll phase (a trackpad or a wheel, which sets no takeover) or with a
+        // finger on the transcript, the report is read as it always was, so a scroll into
+        // history that lands in a resize's report still cancels a live follow. Until the
+        // review of e5541d78 every resize report was read as layout, and a tiling shortcut
+        // mid-scroll pulled the reader back to the bottom.
         let viewportSizeChanged = ChatTranscriptResizeFollowPolicy.viewportSizeChanged(
             previousWidth: previousViewportWidth,
             previousHeight: previousViewportHeight,
@@ -875,11 +890,14 @@ final class ChatMessagesCoordinator: ObservableObject {
             height: viewportHeight,
             tolerance: Self.geometryChangeTolerance
         )
+        let readsResizeAsLayout = viewportSizeChanged
+            && !isTrackedScrollPhaseUserDriven
+            && !isUserScrollInteractionActive
 
         // The content frame moves down when the offset moves toward older messages,
         // while a pure height increase leaves its origin unchanged.
         let contentMovedTowardHistory: Bool
-        if viewportSizeChanged {
+        if readsResizeAsLayout {
             contentMovedTowardHistory = false
         } else if let previousContentMinY, let contentMinY {
             contentMovedTowardHistory =
@@ -908,7 +926,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         // whose reflow did not grow the content, or whose origin moved, still leaves the
         // end below the viewport. Only the follow reads it; the hidden pass keeps its own
         // growth, which resets its retry budget.
-        let didObserveFollowGrowth = didObserveGrowth || viewportSizeChanged
+        let didObserveFollowGrowth = didObserveGrowth || readsResizeAsLayout
 
         // Before the follow below reads its state, so this very report, which
         // usually carries the growth, is the first the new follow answers.
@@ -2081,6 +2099,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             wasBottomAnchorVisible: wasBottomAnchorVisible,
             isTranscriptRevealed: isReadyToShow,
             isChatVisible: isVisible,
+            isShowingLatestWindow: isTrackedShowingLatestWindow,
             isUserScrollTakeoverActive: isUserScrollTakeoverActive,
             isUserScrollInteractionActive: isUserScrollInteractionActive,
             isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
@@ -2100,11 +2119,16 @@ final class ChatMessagesCoordinator: ObservableObject {
         wasBottomAnchorVisible: Bool,
         isUserScrollInteractionActive: Bool
     ) {
+        // An armed follow whose deadline has passed since the last report was keeping the
+        // reader at the bottom, and nothing cancelled it (a scroll away cancels a follow), so
+        // the reader counts as there whatever the last report read: a window dragged past a
+        // follow's 30 s cap, whose last report had the anchor pushed off by the drag, is
+        // followed on. A live follow is refused by the policy's own term.
         guard ChatTranscriptResizeFollowPolicy.armsFollow(
-            viewportSizeChanged: true,
-            wasBottomAnchorVisible: wasBottomAnchorVisible,
+            wasBottomAnchorVisible: wasBottomAnchorVisible || isPostRevealBottomFollowArmed,
             isTranscriptRevealed: isReadyToShow,
             isChatVisible: isVisible,
+            isShowingLatestWindow: isTrackedShowingLatestWindow,
             isFollowLive: isPostRevealBottomFollowLive,
             isUserScrollTakeoverActive: isUserScrollTakeoverActive,
             isUserScrollInteractionActive: isUserScrollInteractionActive,
