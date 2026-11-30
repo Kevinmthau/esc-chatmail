@@ -131,7 +131,7 @@ enum SynthesizedInlineAttachmentRecovery {
                     isActive: isActive
                 )
                 Log.warning(
-                    "Full-message recovery did not contain synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                    "Full-message recovery did not contain synthesized inline attachment \(hashed: requestedAttachmentId)",
                     category: .attachment
                 )
                 return nil
@@ -317,7 +317,7 @@ enum SynthesizedInlineAttachmentRecovery {
                 isActive: isActive
             )
             Log.warning(
-                "Full-message recovery did not contain synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                "Full-message recovery did not contain synthesized inline attachment \(hashed: requestedAttachmentId)",
                 category: .attachment
             )
             return nil
@@ -329,7 +329,7 @@ enum SynthesizedInlineAttachmentRecovery {
                 isActive: isActive
             )
             Log.warning(
-                "Failed to recover synthesized inline attachment \(Log.hashIdentifier(requestedAttachmentId))",
+                "Failed to recover synthesized inline attachment \(hashed: requestedAttachmentId)",
                 category: .attachment
             )
             return nil
@@ -648,7 +648,7 @@ final class AttachmentDownloader: ObservableObject {
             availableBytes: availableBytes
         ) else {
             Log.warning(
-                "Not downloading attachment \(Log.hashIdentifier(attachmentId)): the disk is below its free-space floor",
+                "Not downloading attachment \(hashed: attachmentId): the disk is below its free-space floor",
                 category: .attachment
             )
             recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
@@ -751,7 +751,7 @@ final class AttachmentDownloader: ObservableObject {
                 do {
                     try context.save()
                 } catch {
-                    Log.error("Failed to save local attachment state for \(attachmentId)", category: .attachment, error: error)
+                    Log.error("Failed to save local attachment state for \(hashed: attachmentId)", category: .attachment, error: error)
                 }
                 return true
             }
@@ -953,7 +953,7 @@ final class AttachmentDownloader: ObservableObject {
                         // The original is stored but could not be read back: the row is saved
                         // downloaded with no preview, which its next showing does not repair.
                         Log.warning(
-                            "Attachment \(Log.hashIdentifier(attachmentId)) was stored but could not be read for its preview",
+                            "Attachment \(hashed: attachmentId) was stored but could not be read for its preview",
                             category: .attachment
                         )
                     }
@@ -1043,7 +1043,7 @@ final class AttachmentDownloader: ObservableObject {
             // preview for good (`AttachmentThumbnailLoader.load` reads only the preview).
             if processedResult.outOfSpace {
                 Log.warning(
-                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk; left as it was",
+                    "Attachment \(hashed: attachmentId) did not fit on the disk; left as it was",
                     category: .attachment
                 )
                 recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
@@ -1083,7 +1083,7 @@ final class AttachmentDownloader: ObservableObject {
                         try context.save()
                         return true
                     } catch {
-                        Log.error("Failed to save the restored original of \(Log.hashIdentifier(attachmentId))", category: .attachment, error: error)
+                        Log.error("Failed to save the restored original of \(hashed: attachmentId)", category: .attachment, error: error)
                         return false
                     }
                 }
@@ -1091,7 +1091,7 @@ final class AttachmentDownloader: ObservableObject {
                 if processedResult.savedOriginal {
                     attachmentInContext.localURL = originalPath
                 } else {
-                    Log.warning("Failed to save original attachment file for ID: \(attachmentId)", category: .attachment)
+                    Log.warning("Failed to save original attachment file for ID: \(hashed: attachmentId)", category: .attachment)
                     attachmentInContext.state = .failed
                     attachmentInContext.lastDownloadFailedAt = Date()
                 }
@@ -1127,7 +1127,7 @@ final class AttachmentDownloader: ObservableObject {
                     try context.save()
                     return true
                 } catch {
-                    Log.error("Failed to save attachment updates for \(attachmentId)", category: .attachment, error: error)
+                    Log.error("Failed to save attachment updates for \(hashed: attachmentId)", category: .attachment, error: error)
                     return false
                 }
             }
@@ -1159,14 +1159,14 @@ final class AttachmentDownloader: ObservableObject {
             // the row is left as it was, never marked failed.
             if StorageErrorClassifier.isOutOfSpace(error) {
                 Log.warning(
-                    "Attachment \(Log.hashIdentifier(attachmentId)) did not fit on the disk while it downloaded; left as it was",
+                    "Attachment \(hashed: attachmentId) did not fit on the disk while it downloaded; left as it was",
                     category: .attachment
                 )
                 recordSpaceRefusal(messageId: messageId, attachmentId: attachmentId)
                 await rollBack(exactOriginalPath: nil)
                 return
             }
-            Log.error("Failed to download attachment \(attachmentId)", category: .attachment, error: error)
+            Log.error("Failed to download attachment \(hashed: attachmentId)", category: .attachment, error: error)
 
             // Rollback any partial download artifacts to prevent orphaned files
             await rollBack(exactOriginalPath: nil)
@@ -1181,7 +1181,7 @@ final class AttachmentDownloader: ObservableObject {
             // time is recorded; nothing reads the time yet: the next appearance decides
             // on the state alone (`downloadAttachmentIfNeeded`) and Retry sets
             // `.queued`, so a failed card is tried again as soon as it is shown.
-            Log.warning("Attachment \(Log.hashIdentifier(attachmentId)) failed; the client's retries were the only ones", category: .attachment)
+            Log.warning("Attachment \(hashed: attachmentId) failed; the client's retries were the only ones", category: .attachment)
             await context.perform {
                 guard !generation.isCancelled else { return }
                 if let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment {
@@ -1202,7 +1202,7 @@ final class AttachmentDownloader: ObservableObject {
                     do {
                         try context.save()
                     } catch {
-                        Log.error("Failed to save failed attachment state for \(attachmentId)", category: .attachment, error: error)
+                        Log.error("Failed to save failed attachment state for \(hashed: attachmentId)", category: .attachment, error: error)
                     }
                 }
             }

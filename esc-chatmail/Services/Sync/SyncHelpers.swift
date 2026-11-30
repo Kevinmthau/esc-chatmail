@@ -144,7 +144,7 @@ struct SyncTimingRecorder {
         let totalDuration = CFAbsoluteTimeGetCurrent() - runStartedAt
         let line = summary(totalDuration: totalDuration, outcome: outcome)
         if let budget, SyncRunDurationPolicy.isOverBudget(totalDuration, budget: budget) {
-            Log.warning(line + SyncRunDurationPolicy.overBudgetSuffix(budget), category: .sync)
+            Log.warning(LogMessage(unredacted: line + SyncRunDurationPolicy.overBudgetSuffix(budget)), category: .sync)
         } else {
             Log.info(line, category: .sync)
         }

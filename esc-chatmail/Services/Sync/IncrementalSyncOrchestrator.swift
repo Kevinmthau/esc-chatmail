@@ -1428,7 +1428,7 @@ final class IncrementalSyncOrchestrator {
             _ = await AliasManager.shared.setAliases(Set([accountEmail] + aliases.map(\.emailAddress)))
             return SendAsAliasRefreshResult(aliases: aliases, stagedFetchedList: staged)
         } catch {
-            Log.warning("Failed to refresh send-as aliases; using cached aliases: \(error.localizedDescription)", category: .sync)
+            Log.warning("Failed to refresh send-as aliases; using cached aliases: \(error: error)", category: .sync)
             return SendAsAliasRefreshResult(
                 aliases: await SendAsAliasManager.shared.getAliases(from: context),
                 stagedFetchedList: false

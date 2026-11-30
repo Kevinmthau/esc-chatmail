@@ -84,8 +84,10 @@ enum BackupExclusion {
             try target.setResourceValues(values)
             return true
         } catch {
+            // The file's name hashed, never the name: an avatar's is base64 of
+            // an address (security-privacy#4).
             Log.warning(
-                "Could not \(excluded ? "exclude" : "include") \(url.lastPathComponent) \(excluded ? "from" : "in") backups",
+                "Could not \(unredacted: excluded ? "exclude" : "include") \(hashed: url.lastPathComponent) \(unredacted: excluded ? "from" : "in") backups: \(error: error)",
                 category: category
             )
             return false

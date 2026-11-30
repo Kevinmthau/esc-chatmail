@@ -98,7 +98,7 @@ final class BackgroundTaskRegistry {
         case .appRefresh:
             registerLaunchHandler(config.identifier) { [weak self] task in
                 guard let appRefreshTask = task as? BGAppRefreshTask else {
-                    Log.error("Unexpected task type for appRefresh: \(type(of: task))", category: .background)
+                    Log.error("Unexpected task type for appRefresh: \(unredacted: String(describing: type(of: task)))", category: .background)
                     task.setTaskCompleted(success: false)
                     return
                 }
@@ -108,7 +108,7 @@ final class BackgroundTaskRegistry {
         case .processing:
             registerLaunchHandler(config.identifier) { [weak self] task in
                 guard let processingTask = task as? BGProcessingTask else {
-                    Log.error("Unexpected task type for processing: \(type(of: task))", category: .background)
+                    Log.error("Unexpected task type for processing: \(unredacted: String(describing: type(of: task)))", category: .background)
                     task.setTaskCompleted(success: false)
                     return
                 }
@@ -139,7 +139,7 @@ final class BackgroundTaskRegistry {
     /// - Parameter identifier: The task identifier
     func schedule(_ identifier: String) {
         guard let config = taskConfigurations[identifier] else {
-            Log.warning("Cannot schedule unknown task: \(identifier)", category: .background)
+            Log.warning("Cannot schedule unknown task: \(unredacted: identifier)", category: .background)
             return
         }
 
@@ -163,7 +163,7 @@ final class BackgroundTaskRegistry {
             try submitTaskRequest(request)
             Log.debug("Scheduled background task: \(identifier)", category: .background)
         } catch {
-            Log.error("Failed to schedule task: \(identifier)", category: .background, error: error)
+            Log.error("Failed to schedule task: \(unredacted: identifier)", category: .background, error: error)
         }
     }
 
@@ -208,7 +208,7 @@ final class BackgroundTaskRegistry {
 
     private func handleTask(_ task: BGTask, identifier: String) {
         guard let handler = taskHandlers[identifier] else {
-            Log.warning("No handler for task: \(identifier)", category: .background)
+            Log.warning("No handler for task: \(unredacted: identifier)", category: .background)
             task.setTaskCompleted(success: false)
             return
         }

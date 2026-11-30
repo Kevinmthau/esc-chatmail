@@ -17,8 +17,7 @@ final class DeliveryUnknownProbePolicyTests: XCTestCase {
     ) -> Policy.Candidate {
         Policy.Candidate(
             optimisticMessageID: id,
-            remoteCommittedMessageId: marker,
-            remoteCommittedThreadId: threadID,
+            recordState: OutboundSendRecordState(messageID: marker, threadID: threadID),
             admittedAt: admittedAgo.map { runStart.addingTimeInterval(-$0) },
             deliveryProbedAt: probedAgo.map { runStart.addingTimeInterval(-$0) }
         )

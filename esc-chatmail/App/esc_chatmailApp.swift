@@ -217,8 +217,7 @@ struct esc_chatmailApp: App {
             let duration = CFAbsoluteTimeGetCurrent() - launchStartedAt
             if SyncRunDurationPolicy.isOverBudget(duration, budget: .launch) {
                 Log.warning(
-                    "Launch initialization took \(SyncTimingRecorder.formatDuration(duration))"
-                        + SyncRunDurationPolicy.overBudgetSuffix(.launch),
+                    "Launch initialization took \(unredacted: SyncTimingRecorder.formatDuration(duration))\(unredacted: SyncRunDurationPolicy.overBudgetSuffix(.launch))",
                     category: .general
                 )
             }

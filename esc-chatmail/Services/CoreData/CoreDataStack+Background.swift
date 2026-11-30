@@ -53,7 +53,7 @@ extension CoreDataStack {
         do {
             try await waitForStoreToLoad()
         } catch {
-            Log.error("Store not loaded in \(caller)", category: .coreData, error: error)
+            Log.error("Store not loaded in \(unredacted: caller)", category: .coreData, error: error)
             return nil
         }
 
@@ -69,7 +69,7 @@ extension CoreDataStack {
 
                 return result
             } catch {
-                Log.error("Background operation failed in \(caller)", category: .coreData, error: error)
+                Log.error("Background operation failed in \(unredacted: caller)", category: .coreData, error: error)
                 return nil
             }
         }

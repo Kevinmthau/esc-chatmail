@@ -100,8 +100,7 @@ actor StoreMaintenanceCoordinator {
         let duration = CFAbsoluteTimeGetCurrent() - startedAt
         if SyncRunDurationPolicy.isOverBudget(duration, budget: .maintenance) {
             Log.warning(
-                "Store maintenance took \(SyncTimingRecorder.formatDuration(duration))"
-                    + SyncRunDurationPolicy.overBudgetSuffix(.maintenance),
+                "Store maintenance took \(unredacted: SyncTimingRecorder.formatDuration(duration))\(unredacted: SyncRunDurationPolicy.overBudgetSuffix(.maintenance))",
                 category: .coreData
             )
         }

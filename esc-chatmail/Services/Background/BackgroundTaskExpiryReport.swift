@@ -19,7 +19,7 @@ enum BackgroundTaskExpiryReport {
 
     /// The default reporter: one warning line.
     static let warning: @Sendable (String) -> Void = { message in
-        Log.warning(message, category: .background)
+        Log.warning(LogMessage(unredacted: message), category: .background)
     }
 
     /// Reports once however often it is called: an expiration handler is the system's to call.

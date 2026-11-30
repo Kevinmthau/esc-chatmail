@@ -172,7 +172,7 @@ final class DatabaseMaintenanceService: ObservableObject {
         if summary.overdueJobs.isEmpty {
             Log.info(summary.text, category: .coreData)
         } else {
-            Log.warning(summary.text, category: .coreData)
+            Log.warning(LogMessage(unredacted: summary.text), category: .coreData)
         }
         await taskRegistry.scheduleIfNotPending([
             Self.analyzeTaskIdentifier,

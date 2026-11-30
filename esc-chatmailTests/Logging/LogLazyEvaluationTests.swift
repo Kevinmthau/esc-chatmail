@@ -36,7 +36,7 @@ final class LogLazyEvaluationTests: XCTestCase {
     /// or above the minimum level is still evaluated exactly once.
     func testError_atOrAboveMinimumLevel_evaluatesMessageOnce() {
         var evaluations = 0
-        func message() -> String {
+        func message() -> LogMessage {
             evaluations += 1
             return "error message"
         }
@@ -44,5 +44,28 @@ final class LogLazyEvaluationTests: XCTestCase {
         Log.error(message(), category: .general)
 
         XCTAssertEqual(evaluations, 1)
+    }
+
+    /// A warning or an error is a `LogMessage` taken as an autoclosure and handed on to
+    /// `Log.log`'s own autoclosure unevaluated, as a debug line is, so a category or level the
+    /// configuration filters out builds nothing, through `ScopedLogger` too. Pinned from
+    /// source: the behavioral test this replaces assigned the process-global
+    /// `LoggerConfiguration.current`, which every log call reads unsynchronized
+    /// (security-privacy#4's review).
+    ///
+    /// HONEST SCOPE: from source. That `Log.log` evaluates its autoclosure only after its
+    /// guards is `testDebug_belowMinimumLevel_doesNotEvaluateMessage`'s.
+    ///
+    /// Revert-check: an eager `_ message: LogMessage` on `ScopedLogger.warning` fails this.
+    func testWarningAndError_takeTheirLogMessageLazily() throws {
+        let log = try repositorySource("esc-chatmail/Services/Logging/Log.swift")
+        let scoped = try repositorySource("esc-chatmail/Services/Logging/ScopedLogger.swift")
+
+        XCTAssertEqual(log.components(separatedBy: "_ message: @autoclosure () -> LogMessage,").count - 1, 2)
+        XCTAssertTrue(log.contains("log(level: .warning, message: message().rendered,"))
+        XCTAssertTrue(log.contains("log(level: .error, message: message().rendered,"))
+        XCTAssertTrue(log.contains("        message: @autoclosure () -> String,\n        category: LogCategory,"))
+        XCTAssertTrue(scoped.contains("func warning(_ message: @autoclosure () -> LogMessage,"))
+        XCTAssertTrue(scoped.contains("func error(_ message: @autoclosure () -> LogMessage,"))
     }
 }

@@ -77,7 +77,7 @@ enum SandboxTripwire {
             return
         case .refusedOutsideAppSandbox:
             Log.error(
-                "Sandbox tripwire: \(operation.rawValue) refused to delete files. This process is not signed into an App Sandbox (entitlement \(evidence.entitlement), \(SandboxTripwirePolicy.containerIdentifierEnvironmentKey) \(evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? "absent" : "set")), so its Documents and Application Support folders are the user's own. Nothing was deleted.",
+                "Sandbox tripwire: \(unredacted: operation.rawValue) refused to delete files. This process is not signed into an App Sandbox (entitlement \(unredacted: String(describing: evidence.entitlement)), \(unredacted: SandboxTripwirePolicy.containerIdentifierEnvironmentKey) \(unredacted: evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? "absent" : "set")), so its Documents and Application Support folders are the user's own. Nothing was deleted.",
                 category: operation.logCategory
             )
             throw SandboxTripwireError.refusedOutsideAppSandbox(operation)
