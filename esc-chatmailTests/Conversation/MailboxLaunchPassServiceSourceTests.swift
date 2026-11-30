@@ -46,7 +46,7 @@ final class MailboxLaunchPassServiceSourceTests: XCTestCase {
     /// Revert-check: `passes: .all` in `ConversationListViewModel.init` fails this.
     func testTheList_runsThePerLaunchPassesOnly() throws {
         let source = try repositorySource("esc-chatmail/ViewModels/ConversationListViewModel.swift")
-        XCTAssertTrue(source.contains("deviceIsConstrained: resolvedDependencies.launchRepairDeviceIsConstrained,\n            passes: .perLaunch\n"))
+        XCTAssertTrue(source.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue,\n            passes: .perLaunch\n"))
     }
 
     private func section(of source: String, from start: String, to end: String) -> String? {
