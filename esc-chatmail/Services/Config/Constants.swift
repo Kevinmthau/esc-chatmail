@@ -338,7 +338,9 @@ struct NetworkConfig {
     /// place of the read session's 60 s, which no attachment of more than about 5 MB could meet
     /// on a 1 Mbit/s link. 20 minutes moves about 25 MB of response at 200 kbit/s. It stays
     /// under the orphan sweep's grace period (`AttachmentDownloader.orphanSweepRecentFileGracePeriod`,
-    /// one hour), so a transfer's staging files are never swept while it runs.
+    /// one hour), so a transfer's staging files are never swept while it runs. It is the outer
+    /// bound: each transfer also has a deadline scaled to its size, never longer than this
+    /// (`AttachmentTransferDeadline`).
     static let attachmentTransferResourceTimeout: TimeInterval = 20 * 60
 
     /// Maximum retry attempts for API requests
