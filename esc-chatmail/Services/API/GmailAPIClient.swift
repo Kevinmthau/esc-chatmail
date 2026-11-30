@@ -87,6 +87,9 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// so that a test can advance the breaker's time without the backoff
     /// sleeps advancing it too, and the reverse.
     let circuitBreakerClock: any SyncClock
+    /// Spreads every wait the retry engine sleeps by up to a quarter, never
+    /// below it (`RetryJitter`). `.system` in the app; a test pins a sample.
+    let retryJitter: RetryJitter
     /// Where a read's response date goes (`ServerClockEstimate`), for the `after:` floors
     /// sync draws from Gmail's time. Never fed by messages.send.
     let serverClock: ServerClockEstimate
@@ -119,6 +122,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
         transferSession: URLSession? = nil,
         retryClock: any SyncClock = SystemSyncClock(),
         circuitBreakerClock: any SyncClock = SystemSyncClock(),
+        retryJitter: RetryJitter = .system,
         serverClock: ServerClockEstimate = .shared,
         sendUploadDirectory: URL = GmailMultipartSendUpload.defaultDirectory
     ) {
@@ -128,6 +132,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
         self.retryStrategy = retryStrategy
         self.retryClock = retryClock
         self.circuitBreakerClock = circuitBreakerClock
+        self.retryJitter = retryJitter
         let resolvedSession = session ?? Self.createSession()
         self.session = resolvedSession
         self.sendSession = sendSession ?? Self.createSendSession(basedOn: resolvedSession)
@@ -505,6 +510,12 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                         delay = retryDelay * 2
                         Log.warning("Rate limited, using exponential backoff: \(delay) seconds", category: .api)
                     }
+                    // What is slept: the delay plus jitter, never less, so a
+                    // Retry-After stays the floor (architecture review 2026-11,
+                    // networking#5). The budget check and the tracker read it;
+                    // the next backoff doubles from `delay`, so jitter never
+                    // compounds.
+                    let sleptDelay = retryJitter.spread(delay)
 
                     // Breaker/budget checks precede recordBackoff so only
                     // delays actually slept are recorded — otherwise N
@@ -517,8 +528,8 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
 
                     // Check if delay would exceed remaining time budget
                     let remainingTime = NetworkConfig.maxTotalRetryTime - circuitBreakerClock.now().timeIntervalSince(startTime)
-                    if delay > remainingTime {
-                        Log.warning("Circuit breaker: delay (\(delay)s) exceeds remaining time budget (\(remainingTime)s)", category: .api)
+                    if sleptDelay > remainingTime {
+                        Log.warning("Circuit breaker: delay (\(sleptDelay)s) exceeds remaining time budget (\(remainingTime)s)", category: .api)
                         throw APIError.rateLimited(retryAfter: headerRetryAfter)
                     }
 
@@ -530,9 +541,9 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                     // loop reports the rejection, not `APIError.timeout`
                     // (see the 401 path).
                     lastError = lastError ?? APIError.rateLimited(retryAfter: headerRetryAfter)
-                    await rateLimitTracker.recordBackoff(delay)
+                    await rateLimitTracker.recordBackoff(sleptDelay)
                     try await sleepBeforeRetry(
-                        delay: delay,
+                        delay: sleptDelay,
                         behavior: behavior,
                         lastFailure: APIError.rateLimited(retryAfter: headerRetryAfter)
                     )
@@ -544,14 +555,15 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                     // A 5xx is ambiguous for non-idempotent requests: the server may
                     // have processed the request before failing. Never resend.
                     if behavior.allowsRetransmission, attempt < allowedAttempts {
+                        let sleptDelay = retryJitter.spread(retryDelay)
                         // Check time budget before sleeping
                         let remainingTime = NetworkConfig.maxTotalRetryTime - circuitBreakerClock.now().timeIntervalSince(startTime)
-                        if retryDelay > remainingTime {
+                        if sleptDelay > remainingTime {
                             Log.warning("Circuit breaker: retry delay exceeds remaining time budget", category: .api)
                             throw APIError.serverError(httpResponse.statusCode)
                         }
                         try await sleepBeforeRetry(
-                            delay: retryDelay,
+                            delay: sleptDelay,
                             behavior: behavior,
                             lastFailure: APIError.serverError(httpResponse.statusCode)
                         )
@@ -681,15 +693,18 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 }
 
                 if attempt < allowedAttempts {
+                    // Every retried error, the 403 Gmail names a rate limit
+                    // included, waits its backoff plus jitter.
+                    let sleptDelay = retryJitter.spread(retryDelay)
                     // Check time budget before sleeping
                     let remainingTime = NetworkConfig.maxTotalRetryTime - circuitBreakerClock.now().timeIntervalSince(startTime)
-                    if retryDelay > remainingTime {
+                    if sleptDelay > remainingTime {
                         Log.warning("Circuit breaker: retry delay exceeds remaining time budget", category: .api)
                         throw lastError ?? URLError(.timedOut)
                     }
-                    Log.info("Retrying in \(retryDelay) seconds...", category: .api)
+                    Log.info("Retrying in \(sleptDelay) seconds...", category: .api)
                     try await sleepBeforeRetry(
-                        delay: retryDelay,
+                        delay: sleptDelay,
                         behavior: behavior,
                         lastFailure: error
                     )
