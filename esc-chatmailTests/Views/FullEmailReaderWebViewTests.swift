@@ -507,8 +507,8 @@ final class FullEmailReaderWebViewTests: XCTestCase {
     // MARK: WebContent process termination
 
     // Revert-check: fails if `FullEmailReaderWebView.Coordinator.webViewWebContentProcessDidTerminate`
-    // stops calling `discard` (the pool keeps a checked-out entry for the dead view, which blocks
-    // every warm and prepaint of the message until LRU eviction), stops calling `onLoadFailed`
+    // stops calling `discard` (the pool keeps a checked-out entry for the dead view, which refuses
+    // every later hand-over of the message's view until LRU eviction), stops calling `onLoadFailed`
     // (the placeholder stays gone over a blank view), or
     // stops reloading (the reader stays blank, because `needsReload` compares only the recorded
     // signature). Each was reverted on its own.

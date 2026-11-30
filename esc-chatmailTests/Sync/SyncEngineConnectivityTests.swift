@@ -60,7 +60,8 @@ final class SyncEngineConnectivityTests: XCTestCase {
         guard case .skippedNoNetwork = foreground else {
             return XCTFail("Expected the run to be skipped, got \(foreground)")
         }
-        XCTAssertEqual(background, .failed)
+        // Its own answer, so the caller knows no slice ran (`ranASlice`); handled as `.failed`.
+        XCTAssertEqual(background, .skippedNoNetwork)
         XCTAssertEqual(engine.syncStatus, "Network unavailable")
         XCTAssertEqual(apiClient.getProfileCallCount, 0, "No request on a path known to be down")
         let isRunning = await coordinator.isRunning()

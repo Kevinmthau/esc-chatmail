@@ -74,7 +74,9 @@ final class SyncEngineStorageAdmissionTests: XCTestCase {
         guard case .skippedInsufficientStorage = foreground else {
             return XCTFail("Expected the foreground run to be refused, got \(foreground)")
         }
-        XCTAssertEqual(background, .deferredForInsufficientStorage)
+        // Its own answer, so the caller knows no slice ran (`ranASlice`); handled as a full
+        // disk that stopped a run is.
+        XCTAssertEqual(background, .skippedInsufficientStorage)
         XCTAssertTrue(engine.isBlockedByInsufficientStorage)
         XCTAssertEqual(engine.syncStatus, SyncEngine.insufficientStorageStatus)
         XCTAssertEqual(apiClient.getProfileCallCount, 0, "No request may follow a refusal")

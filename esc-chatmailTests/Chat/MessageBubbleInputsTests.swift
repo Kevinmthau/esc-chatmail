@@ -185,9 +185,9 @@ private final class InertBubbleFullEmailOpener: FullEmailOpening {
         nil
     }
 
-    func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {}
+    func warm(request: OriginalEmailWarmRequest, message: Message?) async {}
 
-    func prewarmOnOpen(message: Message, width: CGFloat?) {}
+    func prewarmOnOpen(message: Message) {}
 }
 
 /// A source warmer that warms nothing, for bubbles that are compared and never mounted.

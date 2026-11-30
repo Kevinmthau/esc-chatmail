@@ -3130,6 +3130,22 @@ final class AuthSessionTests: XCTestCase {
         }
     }
 
+    // Nor does it keep what a contact pass owed the previous session's conversations, which the
+    // store no longer holds (contacts-person#3's third review, P3).
+    // Revert-check: `ContactUnificationOwedAddresses.forget(in: userDefaults)` in the empty-store
+    // branch of `prepareLocalStoreForAuthenticatedAccount` (the record outlives the store).
+    func testAccountPreparation_emptyStoreForAnAccountTheKeychainDoesNotName_forgetsTheAddressesAContactPassOwes() async throws {
+        let defaults = makeDefaults()
+        ContactUnificationOwedAddresses(defaults: defaults).record(["bob@b.example"])
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "first@example.com"])
+        let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("second@example.com", entry: .interactiveSignIn)
+
+        XCTAssertNil(defaults.object(forKey: ContactUnificationOwedAddresses.defaultsKey))
+    }
+
     // The account the keychain names keeps its own: its store was lost, not handed over.
     // Revert-check: clearing for every empty store (dropping the `keychainNamesAccount` condition
     // there) fails this test.
@@ -3152,7 +3168,8 @@ final class AuthSessionTests: XCTestCase {
         SyncConfig.deferredMissedMessageIdsKey,
         SyncConfig.missedMessageReconciliationCursorKey,
         SyncConfig.lastSuccessfulSyncTimeKey,
-        SyncConfig.lastReconciliationTimeKey
+        SyncConfig.lastReconciliationTimeKey,
+        SyncConfig.lastAppRefreshOverranKey
     ]
 
     private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
@@ -3161,6 +3178,7 @@ final class AuthSessionTests: XCTestCase {
         defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastReconciliationTimeKey)
+        defaults.set(true, forKey: SyncConfig.lastAppRefreshOverranKey)
     }
 
     // An install upgraded from a build before the marker, signed in, has its store left out of
@@ -3227,6 +3245,41 @@ final class AuthSessionTests: XCTestCase {
 
         XCTAssertEqual(resetScript.attemptCount, 1)
         XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
+    }
+
+    /// What a contact pass still owes the stored conversations goes with the store's reset.
+    // Revert-check: `ContactUnificationOwedAddresses.forget(in: userDefaults)` in
+    // `performDurableLocalCleanup` (the owed addresses outlive the store they describe).
+    func testSignOut_forgetsTheAddressesAContactPassOwes() async {
+        let defaults = makeDefaults()
+        ContactUnificationOwedAddresses(defaults: defaults).record(["bob@b.example"])
+        let session = makeAuthSession(userDefaults: defaults)
+
+        await session.signOut()
+
+        XCTAssertNil(defaults.object(forKey: ContactUnificationOwedAddresses.defaultsKey))
+    }
+
+    /// A restore rejected with revoked credentials keeps the store, and so what a contact pass
+    /// owes its conversations: the next pass after a sign-in over it still finishes them.
+    // Revert-check: forgetting the record in `clearAccountScopedSyncDefaults`, which
+    // `clearFailedGoogleSession` calls beside the kept store (the record is gone).
+    func testRestoreWithRevokedCredentials_keepsTheAddressesAContactPassOwes() async {
+        let defaults = makeDefaults()
+        let owed = ContactUnificationOwedAddresses(defaults: defaults)
+        owed.record(["bob@b.example"])
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        let outcome = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .terminalNoSession)
+        XCTAssertEqual(owed.addresses(), ["bob@b.example"])
     }
 
     // HONEST SCOPE: nothing in `clearFailedGoogleSession` or `clearAccountScopedSyncDefaults`

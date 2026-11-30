@@ -119,12 +119,17 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         XCTAssertTrue(fixture.manager.webViewForTesting(messageId: fixture.messageId) === first)
     }
 
-    /// An idle entry for the message is replaced, and torn down as an eviction would.
+    /// An idle entry for the message, an earlier reader's at another width, is replaced, and torn
+    /// down as an eviction would.
+    ///
+    /// Revert-check: dropping `teardown(existing)` from `adoptClosedReaderWebView` leaves the
+    /// replaced view its delegate and fails this.
     func testHandOver_replacesAnIdleEntryOfTheMessage() async throws {
         let fixture = try await makeFixture()
         defer { fixture.manager.clear() }
-        await fixture.manager.warm(request: fixture.request, message: nil, width: 390)
-        let pooled = try XCTUnwrap(fixture.manager.webViewForTesting(messageId: fixture.messageId))
+        let pooled = makeReaderWebView()
+        XCTAssertTrue(fixture.handOver(pooled), "Precondition: the first reader's view is kept")
+        XCTAssertNotNil(pooled.navigationDelegate, "Precondition: the pool's delegate is set")
         let reader = makeReaderWebView(width: 412)
 
         XCTAssertTrue(fixture.handOver(reader, width: 412))
@@ -168,14 +173,13 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
     }
     #endif
 
-    /// A remote-image fallback for the message drops the kept view and builds none: the hand-over
-    /// records no width for the fallback's re-warm, which would render the email off screen again
-    /// and fetch its remote images while nobody looks. The payload is prepared again.
+    /// A remote-image fallback for the message drops the kept view and builds none: the fallback's
+    /// re-warm is a warm, and no warm renders the email off screen, which would fetch its remote
+    /// images while nobody looks. The payload is prepared again.
     ///
-    /// HONEST SCOPE: this pins a decision, so no production line's removal fails it; recording
-    /// the reader's width in `adoptClosedReaderWebView`
-    /// (`rememberRemoteImageFallbackWarmContext(request:message:width:)`) does, because the
-    /// re-warm then builds a view. The absence is read over a bounded window.
+    /// HONEST SCOPE: no warm can build a view since `web-content-rendering#6`'s step 3 took the
+    /// width out of `warm`, so the absence pins that structure, and it is read over a bounded
+    /// window. Dropping `removeEntry(messageId:)` from `handleRemoteImageFallbackDidWarm` fails it.
     func testRemoteImageFallback_afterAHandOver_dropsTheKeptViewAndBuildsNone() async throws {
         let fixture = try await makeFixture()
         defer { fixture.manager.clear() }
@@ -261,7 +265,7 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
             subject: "Subject"
         )
         let manager = makeManager(backgroundEventSource: backgroundEventSource)
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
         let prepared = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: nil, width: 390))
         guard case .html(let html) = prepared.artifact.body else {
             throw XCTSkip("Expected an HTML artifact")

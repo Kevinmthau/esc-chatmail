@@ -715,38 +715,38 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
-    /// A page of a search (`ConversationWindowProvider.fetchPage` under search text), the
-    /// in-memory scan begun after the window's last row (architecture review 2026-11,
-    /// conversation-list-ui#2): its listing of the candidates holds the keyset term (and its
-    /// reads of their rows are by key), so it reads only the
-    /// rows after the edge, and it finds them as the window does, the unarchived conversations
-    /// through an index and never ZCONVERSATION from one end. Its rows are the ones a fetch
-    /// of the longer window puts after the first. The text terms still read every unarchived
-    /// conversation past the edge, as the search always has; that is not asserted here.
+    /// A page of a search (`ConversationWindowProvider.scanStoredRows` after the window's last
+    /// row, off the main thread; architecture review 2026-11, conversation-list-ui#2): its
+    /// listing of the candidates holds the edge's keyset term (and its reads of their rows are
+    /// by key), so it reads only the rows after the edge, and it finds them as the window does,
+    /// the unarchived conversations through an index and never ZCONVERSATION from one end. Its
+    /// rows are the ones a scan of the longer window puts after the first. The text terms still
+    /// read every unarchived conversation past the edge, as the search always has; that is not
+    /// asserted here.
     ///
     /// HONEST SCOPE: the plan has no one line that reverts it; a keyset term the archive
     /// index cannot serve beside, or a model version that drops that index, is what it would
     /// catch. That the page reads past the edge at all is pinned by
     /// `ConversationListViewModelPagingTests.testLoadMoreUnderASearch_asksOnlyForRowsPastTheEdge`.
     @MainActor
-    func testConversationListSearchPage_readsOnlyRowsPastTheEdge() throws {
+    func testConversationListSearchPage_readsOnlyRowsPastTheEdge() async throws {
         for statistics in Self.bothStatistics {
             let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
             let context = stack.makeMainQueueViewContext()
             let provider = ConversationWindowProvider()
             let searchText = "e"
-            let matches: (Conversation) -> Bool = { conversation in
+            let matches: @Sendable (Conversation) -> Bool = { conversation in
                 [conversation.displayName, conversation.snippet].contains { text in
                     text?.range(of: searchText, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                 }
             }
-            let longer = try provider.fetchWindow(
+            let longer = try await provider.scannedWindow(
                 in: context,
                 limit: provider.initialLimit + provider.pageSize,
                 searchText: searchText,
                 filter: .all,
-                matchesVisibility: matches
-            )
+                scanMatches: matches
+            ).rows
             XCTAssertEqual(
                 longer.count,
                 provider.initialLimit + provider.pageSize,
@@ -755,14 +755,14 @@ final class ScaleQueryPlanTests: XCTestCase {
             let edge = ConversationListItem.SortKey(conversation: longer[provider.initialLimit - 1])
 
             var page: ConversationWindowProvider.Window?
-            let plans = try SQLiteQueryPlanRecorder.record {
-                page = try provider.fetchPage(
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                page = try await provider.scannedWindow(
                     in: context,
-                    after: edge,
                     limit: provider.pageSize,
                     searchText: searchText,
                     filter: .all,
-                    matchesVisibility: matches
+                    after: edge,
+                    scanMatches: matches
                 )
             }
 
@@ -788,20 +788,21 @@ final class ScaleQueryPlanTests: XCTestCase {
         return Int(sql[range.upperBound...].prefix { $0.isNumber })
     }
 
-    /// A page under Contacts (`ConversationWindowProvider.fetchPage`), whose rows the store
-    /// cannot pick, lists its candidates past the edge in bounded segments: the first
-    /// statement a LIMIT no larger than five pages and each later one twice the one before
-    /// (the keyset pages' third review), the keyset term in each, no OFFSET, and the unarchived
-    /// conversations found through an index, never ZCONVERSATION from one end; the rows are
-    /// then read by key. The OFFSET batches the keyset pages first had passed over a row when
-    /// a save landed between two of them, and one statement listing every candidate past the
-    /// edge listed the whole of a dense set at every keystroke and page (the keyset pages'
-    /// second review). The contact set is three correspondents of this store, whose
-    /// conversations are few, so the page's one match lies past the first segment.
+    /// A page under Contacts (`ConversationWindowProvider.scanStoredRows` after the window's
+    /// last row, off the main thread), whose rows the store cannot pick, lists its candidates
+    /// past the edge in bounded segments: the first statement a LIMIT no larger than five
+    /// pages and each later one twice the one before (the keyset pages' third review), the
+    /// keyset term in each, no OFFSET, and the unarchived conversations found through an
+    /// index, never ZCONVERSATION from one end; the rows are then read by key. The OFFSET
+    /// batches the keyset pages first had passed over a row when a save landed between two of
+    /// them, and one statement listing every candidate past the edge listed the whole of a
+    /// dense set at every keystroke and page (the keyset pages' second review). The contact set
+    /// is three correspondents of this store, whose conversations are few, so the page's one
+    /// match lies past the first segment.
     // Revert-check: `request.fetchLimit = limit` in `storedCandidates` (one listing with no
-    // LIMIT); and the OFFSET batches the keyset pages first had (listings with an OFFSET).
+    // LIMIT).
     @MainActor
-    func testConversationListContactsPage_listsItsCandidatesInBoundedSegments() throws {
+    func testConversationListContactsPage_listsItsCandidatesInBoundedSegments() async throws {
         for statistics in Self.bothStatistics {
             let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
             let context = stack.makeMainQueueViewContext()
@@ -812,31 +813,30 @@ final class ScaleQueryPlanTests: XCTestCase {
             let addresses = Set(try context.fetch(request).compactMap { $0.email })
             XCTAssertEqual(addresses.count, 3, "\(statistics): precondition, three correspondents")
             context.reset()
-            let isContact: (Conversation) -> Bool = { conversation in
-                (conversation.participants ?? []).contains { participant in
-                    guard let email = participant.person?.email else { return false }
-                    return addresses.contains(EmailNormalizer.normalize(email))
-                }
-            }
+            let rule = ConversationVisibilityRule(
+                searchText: "",
+                searchCardAddresses: [],
+                filter: .contacts,
+                contactEmails: addresses
+            )
             let provider = ConversationWindowProvider()
-            let window = try provider.fetchWindowReportingCompleteness(
+            let window = try await provider.scannedWindow(
                 in: context,
                 limit: 1,
-                searchText: "",
                 filter: .contacts,
-                matchesVisibility: isContact
+                scanMatches: { rule.matches($0) }
             )
             let windowEnd = try XCTUnwrap(window.rows.last, "\(statistics): precondition, a contact's conversation")
             XCTAssertFalse(window.isComplete, "\(statistics)")
 
             var page: ConversationWindowProvider.Window?
-            let plans = try SQLiteQueryPlanRecorder.record {
-                page = try provider.fetchPage(
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                page = try await provider.scannedWindow(
                     in: context,
-                    after: ConversationListItem.SortKey(conversation: windowEnd),
                     limit: 1,
                     filter: .contacts,
-                    matchesVisibility: isContact
+                    after: ConversationListItem.SortKey(conversation: windowEnd),
+                    scanMatches: { rule.matches($0) }
                 )
             }
 
@@ -870,7 +870,7 @@ final class ScaleQueryPlanTests: XCTestCase {
     /// term back in the window's predicate, or a model version that drops `Person`'s email
     /// index, is what it would catch.
     @MainActor
-    func testConversationListSearch_matchesCardConversationsByKey() throws {
+    func testConversationListSearch_matchesCardConversationsByKey() async throws {
         for statistics in Self.bothStatistics {
             let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
             let context = stack.makeMainQueueViewContext()
@@ -884,15 +884,15 @@ final class ScaleQueryPlanTests: XCTestCase {
             let provider = ConversationWindowProvider()
 
             var window: [Conversation] = []
-            let plans = try SQLiteQueryPlanRecorder.record {
-                window = try provider.fetchWindow(
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                window = try await provider.scannedWindow(
                     in: context,
                     limit: provider.initialLimit,
                     searchText: "zzq-no-title-or-snippet-has-this",
                     searchCardAddresses: addresses,
                     filter: .all,
-                    matchesVisibility: { _ in true }
-                )
+                    scanMatches: { _ in true }
+                ).rows
             }
 
             XCTAssertFalse(window.isEmpty, "\(statistics): the correspondents' conversations are found")

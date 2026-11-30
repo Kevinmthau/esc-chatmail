@@ -1073,6 +1073,150 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertTrue(storedAliases.contains(alias))
     }
 
+    /// The missed-message check's resume cursor is written with the save that holds what
+    /// its listing found, never at list time (architecture review 2026-11, sync-engine#6). A
+    /// run that listed a capped page and then failed its final save leaves the cursor as it
+    /// was, and the next run lists the window again from its newest page and then keeps a
+    /// cursor at the page it did not reach.
+    ///
+    /// Revert-check: the `applyMissedMessageCursorUpdate` call in the run's `commit` closure
+    /// of `IncrementalSyncOrchestrator.performSync`, moved back to list time (applied in
+    /// `SyncReconciliation.checkForMissedMessagesWithDiagnostics` as it returns): the failed
+    /// run leaves a cursor at the second page.
+    @MainActor
+    func testFailedFinalSave_leavesTheMissedMessageCursorAsItWas_andTheNextRunListsTheWindowAgain() async throws {
+        // A last sync just now: the check lists one capped page of 100. And label
+        // reconciliation, which lists too, is not due.
+        defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastReconciliationTimeKey)
+        apiClient.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "listed-\($0)", threadId: "t-listed-\($0)") },
+                nextPageToken: "listed-page-2",
+                resultSizeEstimate: 200
+            )
+        ]
+        // A deletion keeps the run whole: its final save is its only save.
+        let slice = HistoryResponse(
+            history: [
+                HistoryRecord(
+                    id: "5000",
+                    messages: nil,
+                    messagesAdded: nil,
+                    messagesDeleted: [
+                        HistoryMessageDeleted(message: MessageListItem(id: "m-unknown", threadId: "t-unknown"))
+                    ],
+                    labelsAdded: nil,
+                    labelsRemoved: nil
+                )
+            ],
+            nextPageToken: nil,
+            historyId: "2000"
+        )
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: slice)])
+        let failingContext = makeFailingSaveContext()
+
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { failingContext }).performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed final save must abort the run")
+        } catch {
+            // Expected: the scripted save failure surfaces as a thrown error.
+        }
+
+        XCTAssertEqual(apiClient.listMessagesCallCount, 1, "Positive control: the run listed the capped page")
+        XCTAssertGreaterThanOrEqual(failingContext.saveAttempts, 1)
+        XCTAssertNil(
+            defaults.data(forKey: SyncConfig.missedMessageReconciliationCursorKey),
+            "A listing the failed save did not carry moved the cursor"
+        )
+
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: slice)])
+        await ModificationTracker.shared.reset()
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listMessagesCallCount, 2)
+        XCTAssertNil(apiClient.listMessagesLastPageToken, "The next run lists the window from its newest page")
+        let cursorData = try XCTUnwrap(defaults.data(forKey: SyncConfig.missedMessageReconciliationCursorKey))
+        let cursors = try XCTUnwrap(JSONSerialization.jsonObject(with: cursorData) as? [[String: Any]])
+        XCTAssertEqual(cursors.compactMap { $0["pageToken"] as? String }, ["listed-page-2"])
+    }
+
+    /// An app refresh's missed-message check is one list call of at most 100 IDs that
+    /// resumes no stored cursor (architecture review 2026-11, background-energy#1): the up
+    /// to five pages a capped window lists cannot fit the refresh's half minute. The page
+    /// after its newest is kept beside the stored cursor, and the next larger sync lists
+    /// both: the refresh recorded the sync, so that sync's own window starts at it, and
+    /// nothing else would ever list the older page again.
+    ///
+    /// Revert-check: `listsNewestPageOnly: input.defersMissedMessageFetches` in
+    /// `ReconciliationPhase.execute`, dropped: the refresh resumes the stored cursor (a
+    /// second list call, at its page). Return `cursorUpdate: .unchanged` from
+    /// `SyncReconciliation.fetchNewestPageOnly`'s capped page: the foreground sync never
+    /// lists "listed-page-2" and "older-1" is never fetched.
+    @MainActor
+    func testAppRefresh_listsTheNewestPageOnly_andTheNextSyncListsItsOlderPages() async throws {
+        defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let storedCursor = try JSONSerialization.data(withJSONObject: [[
+            "query": "after:0 -label:spam -label:drafts -label:trash",
+            "pageToken": "stored-page",
+            "startedAt": Date().timeIntervalSince1970
+        ]])
+        defaults.set(storedCursor, forKey: SyncConfig.missedMessageReconciliationCursorKey)
+        apiClient.paginatedListMessagesResponses = [
+            "__first_page__": MessagesListResponse(
+                messages: (1...100).map { MessageListItem(id: "listed-\($0)", threadId: "t-listed-\($0)") },
+                nextPageToken: "listed-page-2",
+                resultSizeEstimate: 300
+            ),
+            "stored-page": MessagesListResponse(
+                messages: [MessageListItem(id: "resumed-1", threadId: "t-resumed-1")],
+                nextPageToken: nil,
+                resultSizeEstimate: 1
+            ),
+            "listed-page-2": MessagesListResponse(
+                messages: [MessageListItem(id: "older-1", threadId: "t-older-1")],
+                nextPageToken: nil,
+                resultSizeEstimate: 1
+            )
+        ]
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageId: "m-new"))
+        apiClient.getMessageResponses["m-new"] = makeFullMessage(id: "m-new")
+        apiClient.getMessageResponses["older-1"] = makeFullMessage(id: "older-1")
+
+        _ = try await makeOrchestrator().performSync(
+            allowsExpensiveRecovery: false,
+            allowsDeferrableWork: false,
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listMessagesCallCount, 1)
+        XCTAssertNil(apiClient.listMessagesLastPageToken)
+        XCTAssertLessThanOrEqual(apiClient.listMessagesLastMaxResults ?? .max, SyncConfig.reconciliationPageSize)
+        XCTAssertEqual(deferredMissedIds()?.count, 100, "Positive control: the refresh deferred what it listed")
+        let cursorData = try XCTUnwrap(defaults.data(forKey: SyncConfig.missedMessageReconciliationCursorKey))
+        let cursors = try XCTUnwrap(JSONSerialization.jsonObject(with: cursorData) as? [[String: Any]])
+        XCTAssertEqual(cursors.compactMap { $0["pageToken"] as? String }, ["stored-page", "listed-page-2"])
+
+        // The next foreground sync, with label reconciliation not due, so the list calls
+        // are the missed-message check's alone.
+        defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastReconciliationTimeKey)
+        await ModificationTracker.shared.reset()
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(apiClient.listMessagesPageTokens.contains("listed-page-2"))
+        XCTAssertTrue(apiClient.getMessageCalledIds.contains("older-1"), "The older page's missing message is fetched")
+    }
+
     /// A run inside the send-as list's 24-hour interval fetches no list, so its commit
     /// records no refresh. Re-stamped by every run that saves, the interval would never
     /// end while the app syncs every minute, and the list would never be fetched again.

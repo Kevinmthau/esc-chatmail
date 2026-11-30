@@ -1390,6 +1390,9 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             // and is read only for an empty store, so an ordinary launch reads nothing more.
             if foundEmptyStore, !keychainNamesAccount(normalizedEmail) {
                 clearAccountScopedSyncDefaults()
+                // What a contact pass owed the previous session's conversations, which this
+                // store no longer holds (contacts-person#3's third review, P3).
+                ContactUnificationOwedAddresses.forget(in: userDefaults)
             }
             recordMailboxStart(movesAtNextSignIn: false)
             // The gate has decided this store: a marker left by a recovery
@@ -2011,6 +2014,8 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         // marker so a crash can never expose a reset store with the previous
         // account's recovery windows or continuation cursor.
         clearAccountScopedSyncDefaults()
+        // With the store they describe; never beside a store that is kept.
+        ContactUnificationOwedAddresses.forget(in: userDefaults)
         BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
         // The mailbox that started at the old timestamp is gone. Whatever is
         // synced into the empty store next starts here, not at the app's first
@@ -2456,7 +2461,10 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// account's addresses. With none, the next sign-in's first contact pass
     /// gives every conversation that names one of its addresses its hash
     /// again, once; over a retained store that is a few conversations, and it
-    /// changes only a hash that was wrong.
+    /// changes only a hash that was wrong. Not the addresses a contact pass still owes a
+    /// repair (`ContactUnificationOwedAddresses`): they describe the stored conversations, so
+    /// they go with the store's reset (`performDurableLocalCleanup`) and stay over a store this
+    /// is called beside and keeps (`clearFailedGoogleSession`).
     private func clearAccountScopedSyncDefaults() {
         userDefaults.removeObject(forKey: SyncConfig.lastAttemptedHistorySliceKey)
         userDefaults.removeObject(forKey: SyncConfig.consecutiveFailuresKey)
@@ -2465,6 +2473,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         userDefaults.removeObject(forKey: SyncConfig.lastReconciliationTimeKey)
         userDefaults.removeObject(forKey: SyncConfig.missedMessageReconciliationCursorKey)
         userDefaults.removeObject(forKey: SyncConfig.deferredMissedMessageIdsKey)
+        userDefaults.removeObject(forKey: SyncConfig.lastAppRefreshOverranKey)
         SendAsAliasRefreshPolicy.forgetAllAccounts(in: userDefaults)
         AppliedAccountAddresses.forget(in: userDefaults)
         BodyDamageRepairQueue.forget(in: userDefaults)

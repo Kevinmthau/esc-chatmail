@@ -26,11 +26,13 @@ extension DataCleanupService {
     /// What was applied is kept as the map itself and not as a flag
     /// (`ContactLinkedAddressStore.appliedToConversations`), because the pass
     /// needs to know which addresses changed: it reads only the conversations
-    /// that name one. It is recorded only when the pass completed. A fetch or
-    /// save that failed, aliases not yet known, or an anchored conversation
-    /// the pass could not finish all leave it as it was, so the next sync's
-    /// cleanup tries again; the same pass run twice changes nothing the
-    /// second time.
+    /// that name one. It is recorded once the pass's merges have been made
+    /// (`finishContactUnification`). A fetch or save that failed, or aliases
+    /// not yet known, leave it as it was; an anchored conversation the pass
+    /// could not finish, or a merge it could not make, leaves as it was only
+    /// the components of changed addresses those conversations touch, so the
+    /// next sync's cleanup tries them again; the same pass run twice changes
+    /// nothing the second time.
     ///
     /// Meanwhile new mail is already routed by the adopted map, so a
     /// conversation left on its old hash loses its mail to a second chat.
@@ -75,19 +77,31 @@ extension DataCleanupService {
     /// someone else's for good, since nothing repairs a stored `isFromMe`; with
     /// no change in Contacts the read is one authorization check and no card.
     ///
+    /// The merges are not made here (architecture review 2026-11,
+    /// contacts-person#3): each conversation merge read every message of both
+    /// conversations, and every one of a pass was made in this hold, which every
+    /// send and draft save waits on. The repair here makes every hash, type and
+    /// row write, which must be atomic with the adoption, and hands back the
+    /// merges, which `finishContactUnification` makes after the caller's hold has
+    /// ended, a hold each, before it records what was applied. A pass that could
+    /// not finish part of the changed addresses (a send anchoring a chat, a
+    /// merge cancelled or failed) records the rest as applied, by component
+    /// (`ContactLinkedAddresses.partiallyApplied`), so the next sync reads only
+    /// the conversations of what is left.
+    ///
     /// - Parameter prepared: What `readContactsForUnification` read before the
     ///   hold; nil when the account's addresses could not be read.
-    /// - Returns: Whether it ran a repair; false when nothing had changed or
-    ///   the account's addresses could not be read.
-    @discardableResult
+    /// - Returns: What is left to do once the caller's hold has ended, for
+    ///   `finishContactUnification`; nil when nothing had changed or the
+    ///   account's addresses could not be read.
     func unifyConversationsByContactIfNeeded(
         in context: NSManagedObjectContext,
         prepared: ContactUnificationRead?
-    ) async -> Bool {
+    ) async -> ContactUnificationFollowUp? {
         guard let prepared else {
             // A failed read is not "no account addresses": deciding, or
             // recording, a self set for none would drop this account's record.
-            return false
+            return nil
         }
         let known = prepared.knownAddresses
         // What the router has hashed with until now, read before the adoption:
@@ -118,54 +132,206 @@ extension DataCleanupService {
         )
         // The steady state, and the whole pass without Contacts access: a few
         // comparisons, and no conversation read.
-        guard links != applied || selfChange.needsPass || accountChange.needsPass else { return false }
+        // What an earlier pass could not finish is read again whatever changed since.
+        let owed = owedUnificationAddresses.addresses()
+        guard links != applied || selfChange.needsPass || accountChange.needsPass || !owed.isEmpty else {
+            return nil
+        }
 
         let changedAddresses = links.addressesLinkedDifferently(from: applied)
             .union(selfChange.changedAddresses)
             .union(accountChange.changedAddresses)
-        let outcome = await fixAndMergeIncorrectParticipantHashes(
+            .union(owed)
+        let repair = await repairParticipantHashes(
             in: context,
-            scope: .conversationsNaming(changedAddresses)
+            scope: .conversationsNaming(changedAddresses),
+            defersMerges: true
         )
+        return ContactUnificationFollowUp(
+            links: links,
+            appliedBefore: applied,
+            knownAddresses: known,
+            selfAddresses: selfAddresses,
+            recordsSelfAddresses: selfChange.isRecordable,
+            accountChangeNeedsPass: accountChange.needsPass,
+            recordedAccountAddresses: recordedAccountAddresses,
+            accountContactSelfSets: accountContactSelfSets,
+            changedAddressCount: changedAddresses.count,
+            repair: repair
+        )
+    }
 
-        switch outcome {
-        case .completed:
-            contactLinkStore.markAppliedToConversations(links)
-            if selfChange.isRecordable {
-                contactLinkStore.markSelfAddressesApplied(selfAddresses, knownAddresses: known)
+    /// What a unification pass's adoption left to do once the caller's
+    /// cleanup-sensitive hold has ended (`finishContactUnification`).
+    struct ContactUnificationFollowUp: Sendable {
+        let links: ContactLinkedAddresses
+        /// The map the stored conversations carried before the pass.
+        let appliedBefore: ContactLinkedAddresses
+        let knownAddresses: Set<String>
+        let selfAddresses: Set<String>
+        let recordsSelfAddresses: Bool
+        let accountChangeNeedsPass: Bool
+        let recordedAccountAddresses: Set<String>?
+        let accountContactSelfSets: [Set<String>]
+        let changedAddressCount: Int
+        /// The hash, type and row writes the hold made and saved, and the merges left.
+        let repair: ParticipantHashRepair
+
+        /// What the rows of the conversations the hold left unfinished name, normalized: the
+        /// anchored ones and those of the merges left. `finishContactUnification` records them
+        /// owed only after the hold, so a pass later in the same hold that must know what is
+        /// owed (the participant-set split's duplicate merge) adds these to the record: a
+        /// chat-preview retry's anchor can be released while the hold runs.
+        var unfinishedRowAddresses: Set<String> {
+            var addresses = repair.deferredMerges.reduce(into: Set<String>()) { $0.formUnion($1.rowAddresses) }
+            if case .blockedByProtectedConversation(let anchored) = repair.outcome {
+                addresses.formUnion(anchored)
             }
-            if accountChange.needsPass {
-                appliedAccountAddresses.markApplied(known)
+            return addresses
+        }
+    }
+
+    /// What a contact unification pass earlier in the same hold tells the participant-set
+    /// split's duplicate merge (`splitConversationsByParticipantSetIfNeeded`), which runs before
+    /// the pass's finish has recorded anything.
+    enum ContactUnificationHoldOutcome: Sendable, Equatable {
+        /// The pass's repair committed, or it had nothing to repair: the stored hashes are the
+        /// ones it adopted, but for the conversations whose rows name these addresses, which its
+        /// finish records owed only after the hold.
+        case repaired(unfinishedRowAddresses: Set<String>)
+        /// The pass made no repair: the account's addresses could not be read, or its repair
+        /// committed nothing. A pass an earlier process ended between its hold and its finish
+        /// left hashes no owed record names, which only a repair of this hold brings back in
+        /// line, so the merge cannot tell which conversations a contact pass still owes
+        /// (contacts-person#3's fourth review, probe 9).
+        case notRepaired
+
+        /// - Parameters:
+        ///   - read: What the pass was handed (`readContactsForUnification`); nil when the
+        ///     account's addresses could not be read, and the pass did nothing.
+        ///   - followUp: What the pass returned; nil, with a read, when it had nothing to do.
+        init(read: ContactUnificationRead?, followUp: ContactUnificationFollowUp?) {
+            guard read != nil else {
+                self = .notRepaired
+                return
             }
-            Log.info(
-                "Applied contact-linked addresses to conversations (\(changedAddresses.count) changed address(es))",
-                category: .coreData
-            )
-        case .blockedByProtectedConversation(let unfinishedAddresses):
-            // The account's addresses are recorded by address, so the rest of
-            // them can be: left unrecorded, the first pass of an account (every
-            // one of its addresses in scope) ran again at every sync for as
-            // long as a draft anchored a conversation it could not finish.
-            if accountChange.needsPass,
-               let advanced = AccountAddressChange.addressesApplied(
-                   recorded: recordedAccountAddresses,
-                   current: known,
-                   unfinished: unfinishedAddresses,
-                   contactSelfSets: accountContactSelfSets
-               ) {
-                appliedAccountAddresses.markApplied(advanced)
+            guard let followUp else {
+                self = .repaired(unfinishedRowAddresses: [])
+                return
             }
-            Log.debug(
-                "Contact-linked addresses applied except to a protected conversation; will retry next cleanup",
-                category: .coreData
-            )
+            if followUp.repair.outcome == .incomplete {
+                self = .notRepaired
+            } else {
+                self = .repaired(unfinishedRowAddresses: followUp.unfinishedRowAddresses)
+            }
+        }
+    }
+
+    /// Makes the merges a unification pass left (`ContactUnificationFollowUp`),
+    /// each in a cleanup-sensitive hold of its own (`mergeConversationsSharingHash`),
+    /// then records what the pass applied. Call it after the hold the pass ran in
+    /// has ended, never inside one: each merge takes the gate. A cancelled caller
+    /// stops between two merges, and what is left stays unapplied.
+    ///
+    /// What is recorded follows what was finished. Everything: the adopted map,
+    /// the self set and the account's addresses, as before. Part of it (an
+    /// anchored conversation, a merge that was blocked, failed or not made): the
+    /// adopted map for every component of changed addresses the unfinished
+    /// conversations do not touch (`ContactLinkedAddresses.partiallyApplied`), the
+    /// account's addresses but those they name
+    /// (`AccountAddressChange.addressesApplied`), and no self set. Nothing, when
+    /// the repair's hold could not commit.
+    func finishContactUnification(
+        _ followUp: ContactUnificationFollowUp?,
+        in context: NSManagedObjectContext
+    ) async {
+        guard let followUp else { return }
+        var unfinishedAddresses: Set<String>
+        var isFinished: Bool
+        switch followUp.repair.outcome {
         case .incomplete:
             Log.warning(
                 "Contact-linked addresses could not be applied to conversations; will retry next cleanup",
                 category: .coreData
             )
+            return
+        case .completed:
+            unfinishedAddresses = []
+            isFinished = true
+        case .blockedByProtectedConversation(let addresses):
+            unfinishedAddresses = addresses
+            isFinished = false
         }
-        return true
+
+        for merge in followUp.repair.deferredMerges {
+            // Between two holds: the merges not made leave their components unapplied.
+            guard !Task.isCancelled, let hashing = followUp.repair.hashedWith else {
+                unfinishedAddresses.formUnion(merge.rowAddresses)
+                isFinished = false
+                continue
+            }
+            switch await mergeConversationsSharingHash(merge, hashedWith: hashing, in: context) {
+            case .merged:
+                break
+            case .blockedByProtectedConversation(let addresses):
+                unfinishedAddresses.formUnion(addresses.union(merge.rowAddresses))
+                isFinished = false
+            case .failed:
+                unfinishedAddresses.formUnion(merge.rowAddresses)
+                isFinished = false
+            }
+        }
+
+        let known = followUp.knownAddresses
+        // Read into every later pass's scope until a pass finishes them: the unfinished
+        // conversations' addresses and every address of a component kept as it was.
+        owedUnificationAddresses.record(
+            isFinished
+                ? []
+                : unfinishedAddresses.union(
+                    followUp.links.addressesOfComponents(from: followUp.appliedBefore, touching: unfinishedAddresses)
+                )
+        )
+        if isFinished {
+            contactLinkStore.markAppliedToConversations(followUp.links)
+            if followUp.recordsSelfAddresses {
+                contactLinkStore.markSelfAddressesApplied(followUp.selfAddresses, knownAddresses: known)
+            }
+            if followUp.accountChangeNeedsPass {
+                appliedAccountAddresses.markApplied(known)
+            }
+            Log.info(
+                "Applied contact-linked addresses to conversations (\(followUp.changedAddressCount) changed address(es))",
+                category: .coreData
+            )
+            return
+        }
+
+        let partiallyApplied = ContactLinkedAddresses.partiallyApplied(
+            adopted: followUp.links,
+            previouslyApplied: followUp.appliedBefore,
+            unfinished: unfinishedAddresses
+        )
+        if partiallyApplied != followUp.appliedBefore {
+            contactLinkStore.markAppliedToConversations(partiallyApplied)
+        }
+        // The account's addresses are recorded by address, so the rest of
+        // them can be: left unrecorded, the first pass of an account (every
+        // one of its addresses in scope) ran again at every sync for as
+        // long as a draft anchored a conversation it could not finish.
+        if followUp.accountChangeNeedsPass,
+           let advanced = AccountAddressChange.addressesApplied(
+               recorded: followUp.recordedAccountAddresses,
+               current: known,
+               unfinished: unfinishedAddresses,
+               contactSelfSets: followUp.accountContactSelfSets
+           ) {
+            appliedAccountAddresses.markApplied(advanced)
+        }
+        Log.debug(
+            "Contact-linked addresses applied except to conversations a pass could not finish; will retry next cleanup",
+            category: .coreData
+        )
     }
 
     /// What the pass adopts, read before the cleanup-sensitive gate is taken: the
@@ -222,12 +388,15 @@ extension DataCleanupService {
         let context = coreDataStack.newBackgroundContext()
         // Before the gate: the walk of the address book holds up no send.
         let prepared = await readContactsForUnification(in: context, knownAddresses: knownAddresses)
-        let repaired = await conversationMutationSerializer.performCleanupSensitiveMutation { [self] () async -> Bool in
-            let repaired = await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
+        let followUp = await conversationMutationSerializer.performCleanupSensitiveMutation {
+            [self] () async -> ContactUnificationFollowUp? in
+            let followUp = await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
             _ = await context.performSaveIfNeeded(caller: "DataCleanupService.adoptContactsBeforeRouting")
-            return repaired
+            return followUp
         }
-        if repaired {
+        // Outside the hold: each merge takes one of its own. Before the run routes mail.
+        await finishContactUnification(followUp, in: context)
+        if followUp != nil {
             announceCleanupFinished()
         }
     }
