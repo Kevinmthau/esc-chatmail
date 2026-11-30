@@ -689,6 +689,10 @@ final class MessageActions: ObservableObject {
     ) async -> ConversationWideOutcome? {
         let save = makeBackgroundSave()
         let context = coreDataStack.newBackgroundContext()
+        // Begun outside the `perform` block, so the interval includes its wait for the
+        // context's queue (`AppSignposts`).
+        let interval = AppSignposts.begin("ConversationWideMutation")
+        defer { AppSignposts.end(interval) }
         return await context.perform {
             Self.applyConversationWideMutation(
                 mutation,
