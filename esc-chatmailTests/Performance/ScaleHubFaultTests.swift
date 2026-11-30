@@ -461,15 +461,18 @@ final class ScaleHubFaultTests: XCTestCase {
 
     // MARK: - A send
 
-    /// A New Message, created as the app creates it: on the main-queue view
-    /// context (`GmailSendService.createOptimisticMessage`), with the user's
-    /// own address as its From row (architecture review 2026-11,
-    /// coredata-stack#4). Setting that row's person read every one of the
-    /// user's participations into the view context, on the main thread, until
-    /// model 9 dropped the inverse. The review's other fix, building the
-    /// graph in a private context, was settled against: it conflicts with
-    /// gap-change-propagation-pipeline#1 (the view-context reads after
-    /// creation), and model 9 removes the cost it was for.
+    /// A New Message, created on the main-queue view context
+    /// (`GmailSendService.createOptimisticMessage` on its view-context path,
+    /// which a send with an attachment or with unsaved changes in the view
+    /// context takes), with the user's own address as its From row
+    /// (architecture review 2026-11, coredata-stack#4). Setting that row's
+    /// person read every one of the user's participations into the view
+    /// context, on the main thread, until model 9 dropped the inverse. The
+    /// review's other fix, building the graph in a private context, was
+    /// settled against for this cost, which model 9 removes. A text-only send
+    /// with nothing unsaved is now built there for another reason: a
+    /// main-actor save waits for a concurrent commit's write transaction
+    /// (concurrency-model#3 step 3, `OptimisticSendWriteRoutePolicy`).
     ///
     /// Revert-check: model 9's inverse-less `MessageParticipant.person`. Move
     /// the model 9 directory out of the `.xcdatamodeld` and mark model 8
@@ -491,7 +494,11 @@ final class ScaleHubFaultTests: XCTestCase {
         authSession.userEmail = Self.selfEmail
         authSession.userName = "Me"
         let recipient = ScaleStoreSeeder.personEmail(at: Self.ordinarySenderIndex)
-        let sendService = GmailSendService(viewContext: viewContext, authSession: authSession)
+        let sendService = GmailSendService(
+            viewContext: viewContext,
+            authSession: authSession,
+            optimisticWriteRoute: { _ in .viewContext }
+        )
 
         let handle = try await sendService.createOptimisticMessage(
             to: [recipient],
