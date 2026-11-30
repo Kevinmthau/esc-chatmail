@@ -517,27 +517,55 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertTrue(states.contains { $0.messageIDs == ["c-1", "d-1"] }, "Alex's own chats are merged")
     }
 
-    /// The same chat, its retry still owed, is not merged on its stored hash by the pass that
-    /// merges active duplicates either (`mergeActiveConversationDuplicates`, the 6-hour
-    /// maintenance's and the full cleanup's): it skipped send records and drafts only, and
-    /// merged Bob's chat into Alex's (contacts-person#3's review, probe 3).
-    // Revert-check: `!isAlsoProtected($0)` in `ConversationMerger.mergeActiveConversationDuplicates`
-    // (Bob's mail is merged into Alex's chat).
+    /// A chat a chat-preview retry anchors is not merged by the pass that merges active
+    /// duplicates (`mergeActiveConversationDuplicates`, the 6-hour maintenance's and the full
+    /// cleanup's), which skipped send records and drafts only: here two of Carol's chats on her
+    /// own hash, so only the anchor keeps them apart (contacts-person#3's review, probe 3).
+    // Revert-check: `if anchors.anchors(conversation) { return true }` in
+    // `DataCleanupService.mergeActiveConversationDuplicates` (the anchored chat is merged).
     func testMergeActiveDuplicates_aChatAChatPreviewRetryAnchors_isNotMerged() async throws {
-        let alexA = "alex@a.example"
-        let bob = "bob@b.example"
-        let alexC = "alex@c.example"
-        let bobChat = try seedChat(with: bob, hash: calculateParticipantHash(from: [alexA]), messageIDs: ["bob-1"], startingAt: 100)
-        try seedChat(with: alexC, hash: calculateParticipantHash(from: [alexA]), messageIDs: ["c-1"], startingAt: 300)
+        let anchored = try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-1"], startingAt: 100)
+        try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-2"], startingAt: 300)
         try context.save()
-        anchorByAChatPreviewRetry(bobChat)
-        let service = makeService(contacts: makeContacts(cards: [[alexA, alexC]]))
+        anchorByAChatPreviewRetry(anchored)
+        let service = makeService(contacts: makeContacts(cards: nil))
 
         await service.mergeActiveConversationDuplicates(in: coreDataStack.newBackgroundContext())
 
-        let states = try fetchConversationStates()
-        XCTAssertEqual(states.count, 2)
-        XCTAssertEqual(states.first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+        XCTAssertEqual(try fetchConversationStates().count, 2)
+    }
+
+    /// The anchor is kept through the pass, so Bob's chat stays on the hash Alex's address
+    /// stood for; the retry sweep then releases it, and the duplicate merge runs before any
+    /// contact pass gives it its own hash. Grouped by stored hash, it merged Bob's chat into
+    /// Alex's: the merge leaves out a conversation whose rows give it another hash
+    /// (contacts-person#3's second review, probe 5).
+    // Revert-check: the row-hash test in `DataCleanupService.mergeActiveConversationDuplicates`
+    // (as `false`, Bob's mail is merged into Alex's chat).
+    func testMergeActiveDuplicates_aReleasedChatOnAnotherPersonsHash_isNotMerged() async throws {
+        let alexA = "alex@a.example"
+        let bob = "bob@b.example"
+        let alexC = "alex@c.example"
+        let alexD = "alex@d.example"
+        let bobChat = try seedChat(with: bob, hash: calculateParticipantHash(from: [alexA]), messageIDs: ["bob-1"], startingAt: 100)
+        try seedChat(with: alexC, hash: calculateParticipantHash(from: [alexC]), messageIDs: ["c-1"], startingAt: 300)
+        try seedChat(with: alexD, hash: calculateParticipantHash(from: [alexD]), messageIDs: ["d-1"], startingAt: 500)
+        try context.save()
+        anchorByAChatPreviewRetry(bobChat)
+        let contacts = makeContacts(cards: [[alexA, alexC, alexD]])
+        contacts.markAppliedToConversations(ContactLinkedAddresses(contactAddressLists: [[alexA, bob]]))
+        let service = makeService(contacts: contacts, owedAddresses: makeOwedAddresses())
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+        XCTAssertEqual(
+            try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.participantHash,
+            calculateParticipantHash(from: [alexA]),
+            "Precondition: Bob's chat kept Alex's hash while its retry was owed"
+        )
+
+        migrationFlags.setString(nil, forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        await service.mergeActiveConversationDuplicates(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
     }
 
     /// A card changed from a,b to a,c with a draft on c's chat: the pass gives c's chat a's
@@ -579,6 +607,84 @@ final class ContactUnificationCleanupTests: XCTestCase {
             calculateParticipantHash(from: [c]),
             "c is nobody's linked address again"
         )
+    }
+
+    /// Old card a,b; new card a,c. A draft on the a+c group chat keeps the pass from finishing,
+    /// and b's chat, which carried a's hash, moves to its own. The card is put back and the
+    /// draft deleted: the links read as unchanged, and b's chat must hash as a's again. What is
+    /// owed is every address of the component kept as it was, not only the unfinished chat's
+    /// rows, which left b's chat on b's hash for good (contacts-person#3's second review,
+    /// probe 6).
+    // Revert-check: the `addressesOfComponents` union in `finishContactUnification`'s record of
+    // what is owed (only a and c are owed, and b's chat stays on b's hash).
+    func testUnify_aCardPutBack_bringsBackEveryChatOfTheKeptComponent() async throws {
+        let a = "a@x.example"
+        let b = "b@x.example"
+        let c = "c@x.example"
+        let bChat = try seedChat(with: b, hash: calculateParticipantHash(from: [a]), messageIDs: ["ab-1"], startingAt: 100)
+        let bChatID = bChat.id
+        let group = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [a, c]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 300))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: a, to: group)
+        addConversationParticipant(email: c, to: group)
+        try addMessage(id: "ac-1", date: Date(timeIntervalSince1970: 300), from: a, to: [Self.me, c], in: group)
+        let draft = context.insertTestObject(ChatReplyDraft.self)
+        draft.conversationId = group.id
+        try context.save()
+        let book = AddressBookStub(cards: [[a, c]])
+        let contacts = makeContacts(addressBook: book)
+        contacts.markAppliedToConversations(ContactLinkedAddresses(contactAddressLists: [[a, b]]))
+        let service = makeService(contacts: contacts, owedAddresses: makeOwedAddresses())
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+        XCTAssertEqual(
+            try fetchConversationStates().first { $0.id == bChatID }?.participantHash,
+            calculateParticipantHash(from: [b]),
+            "Precondition: b's chat moved to its own hash"
+        )
+
+        book.cards = [[a, b]]
+        contacts.markContactsChanged()
+        context.delete(draft)
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertEqual(
+            try fetchConversationStates().first { $0.id == bChatID }?.participantHash,
+            calculateParticipantHash(from: [a]),
+            "Under the card put back, b's chat hashes as a's again"
+        )
+    }
+
+    /// A merge's hold starts from the context as the store has it: a change the hold before it
+    /// staged and did not commit (a failed final save leaves one) is not committed by the
+    /// merge's save.
+    // Revert-check: `context.rollback()` at the start of `mergeConversationsSharingHash`'s hold
+    // (the staged title is saved with the merge).
+    func testFinish_aChangeTheContextStagedBeforeTheMerge_isNotSavedByIt() async throws {
+        try seedChat(with: Self.work, hash: Self.hashWork, messageIDs: ["work-1"], startingAt: 100)
+        try seedChat(with: Self.home, hash: Self.hashHome, messageIDs: ["home-1", "home-2"], startingAt: 300)
+        try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-1"], startingAt: 500)
+        try context.save()
+        let service = makeService(contacts: makeContacts(cards: [[Self.work, Self.home]]))
+        let passContext = coreDataStack.newBackgroundContext()
+        let prepared = await service.readContactsForUnification(in: passContext)
+        let followUp = await service.unifyConversationsByContactIfNeeded(in: passContext, prepared: prepared)
+        XCTAssertEqual(followUp?.repair.deferredMerges.count, 1, "Precondition: a merge is owed")
+        let carolChatID = try XCTUnwrap(try context.fetch(Conversation.fetchRequest())
+            .first { $0.participantHash == Self.hashCarol }?.objectID)
+        try await passContext.perform {
+            let carolChat = try passContext.existingObject(with: carolChatID) as? Conversation
+            carolChat?.displayName = "Staged and never saved"
+        }
+
+        await service.finishContactUnification(followUp, in: passContext)
+
+        XCTAssertEqual(try fetchConversationStates().count, 2, "Precondition: the merge was made")
+        XCTAssertFalse(try fetchConversationStates().contains { $0.displayName == "Staged and never saved" })
     }
 
     /// A send-as address added: the chat naming it beside Carol takes Carol's hash, and the

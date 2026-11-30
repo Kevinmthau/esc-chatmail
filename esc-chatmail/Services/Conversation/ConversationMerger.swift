@@ -142,17 +142,18 @@ struct ConversationMerger: Sendable {
     /// Returns the object IDs of winners that absorbed at least one loser, or nil
     /// when the merge could not be completed and persisted.
     ///
-    /// - Parameter loadAlsoProtected: Read on the context's queue beside the send
-    ///   records and drafts: which other conversations must not be merged
-    ///   (`DataCleanupService` passes the chat-preview retry anchors). A
-    ///   conversation such a retry anchors keeps the hash it had while the
+    /// - Parameter loadExcluded: Read on the context's queue beside the send
+    ///   records and drafts: which other conversations are left out of a merge
+    ///   (`DataCleanupService` passes the chat-preview retry anchors, and the
+    ///   conversations whose rows give them another hash than their stored one).
+    ///   A conversation such a retry anchors keeps the hash it had while the
     ///   retry is owed, which can be another person's under the links adopted
     ///   since, and merged on its stored hash it became that person's chat
     ///   (contacts-person#3's review, by a probe).
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext,
-        loadAlsoProtected: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
+        loadExcluded: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
     ) async -> Set<NSManagedObjectID>? {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -184,13 +185,13 @@ struct ConversationMerger: Sendable {
             // orphan it and dangle the send-reconciliation record.
             let pendingSendConversationIds: Set<UUID>
             let pendingActionsByConversationID: [UUID: [PendingAction]]
-            let isAlsoProtected: (Conversation) -> Bool
+            let isExcluded: (Conversation) -> Bool
             do {
                 pendingSendConversationIds = try self.pendingSendConversationIDs(in: context)
                 pendingActionsByConversationID = try PendingAction.referencesByConversationID(
                     in: context
                 )
-                isAlsoProtected = try loadAlsoProtected?(context) ?? { _ in false }
+                isExcluded = try loadExcluded?(context) ?? { _ in false }
             } catch {
                 Log.error(
                     "Failed to fetch protected references before active conversation merge",
@@ -209,7 +210,7 @@ struct ConversationMerger: Sendable {
                 Log.debug("Found \(group.count) duplicate active conversations for participantHash: \(hash.prefix(16))...", category: .conversation)
 
                 let mergeableGroup = group.filter {
-                    !pendingSendConversationIds.contains($0.id) && !isAlsoProtected($0)
+                    !pendingSendConversationIds.contains($0.id) && !isExcluded($0)
                 }
                 guard mergeableGroup.count > 1,
                       let winner = self.selectWinner(from: mergeableGroup) else {

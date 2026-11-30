@@ -234,8 +234,15 @@ extension DataCleanupService {
         }
 
         let known = followUp.knownAddresses
-        // Read into every later pass's scope until a pass finishes them.
-        owedUnificationAddresses.record(isFinished ? [] : unfinishedAddresses)
+        // Read into every later pass's scope until a pass finishes them: the unfinished
+        // conversations' addresses and every address of a component kept as it was.
+        owedUnificationAddresses.record(
+            isFinished
+                ? []
+                : unfinishedAddresses.union(
+                    followUp.links.addressesOfComponents(from: followUp.appliedBefore, touching: unfinishedAddresses)
+                )
+        )
         if isFinished {
             contactLinkStore.markAppliedToConversations(followUp.links)
             if followUp.recordsSelfAddresses {

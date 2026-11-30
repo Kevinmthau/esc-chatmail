@@ -239,9 +239,9 @@ final class ConversationManager: Sendable {
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext,
-        loadAlsoProtected: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
+        loadExcluded: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
     ) async -> Set<NSManagedObjectID>? {
-        await merger.mergeActiveConversationDuplicates(in: context, loadAlsoProtected: loadAlsoProtected)
+        await merger.mergeActiveConversationDuplicates(in: context, loadExcluded: loadExcluded)
     }
 
     // MARK: - Conversation Identity

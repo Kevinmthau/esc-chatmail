@@ -1159,7 +1159,9 @@ extension DataCleanupService {
             Log.warning("Participant-set split migration sweep failed; will retry next cleanup", category: .coreData)
             return
         }
-        guard let mergedWinnerIDs = await mergeActiveConversationDuplicates(in: context) else {
+        // Its hashes come from the messages it re-homed, and the rows are repaired below, so
+        // no row hash is asked about here.
+        guard let mergedWinnerIDs = await mergeActiveConversationDuplicates(in: context, checksRowHashes: false) else {
             await context.perform { context.rollback() }
             Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
             return

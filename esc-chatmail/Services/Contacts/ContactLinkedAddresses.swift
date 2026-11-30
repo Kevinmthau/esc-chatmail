@@ -202,15 +202,28 @@ struct ContactLinkedAddresses: Equatable, Sendable {
         previouslyApplied: ContactLinkedAddresses,
         unfinished: Set<String>
     ) -> ContactLinkedAddresses {
-        let unfinishedComponents = adopted.changedComponents(from: previouslyApplied)
-            .filter { !$0.isDisjoint(with: unfinished) }
-        let kept = unfinishedComponents.reduce(into: Set<String>()) { $0.formUnion($1) }
+        let kept = adopted.addressesOfComponents(from: previouslyApplied, touching: unfinished)
         guard !kept.isEmpty else { return adopted }
         // The groups of both maps are disjoint across components, and the groups outside the
         // changed addresses are the same in both, so these are a map's own groups.
         let groups = adopted.groups.filter { kept.isDisjoint(with: $0) }
             + previouslyApplied.groups.filter { !kept.isDisjoint(with: $0) }
         return ContactLinkedAddresses(contactAddressLists: groups)
+    }
+
+    /// Every address of the components of changed addresses (`changedComponents(from:)`)
+    /// that `unfinished` touches: what `partiallyApplied` keeps as `previouslyApplied` has it,
+    /// and so what a contact pass owes until one finishes it. Their conversations already
+    /// carry this map's hashes, not only the unfinished ones' rows: owed by those rows alone,
+    /// a card put back as it was left another of the component's chats on a hash this map
+    /// gave it (contacts-person#3's review, by a probe).
+    func addressesOfComponents(
+        from previouslyApplied: ContactLinkedAddresses,
+        touching unfinished: Set<String>
+    ) -> Set<String> {
+        changedComponents(from: previouslyApplied)
+            .filter { !$0.isDisjoint(with: unfinished) }
+            .reduce(into: Set<String>()) { $0.formUnion($1) }
     }
 
     // MARK: - Stored form

@@ -3057,6 +3057,41 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: SyncConfig.mailboxStartsAtNextSignInKey) as? Bool, false)
     }
 
+    /// What a contact pass still owes the stored conversations goes with the store's reset.
+    // Revert-check: `ContactUnificationOwedAddresses.forget(in: userDefaults)` in
+    // `performDurableLocalCleanup` (the owed addresses outlive the store they describe).
+    func testSignOut_forgetsTheAddressesAContactPassOwes() async {
+        let defaults = makeDefaults()
+        ContactUnificationOwedAddresses(defaults: defaults).record(["bob@b.example"])
+        let session = makeAuthSession(userDefaults: defaults)
+
+        await session.signOut()
+
+        XCTAssertNil(defaults.object(forKey: ContactUnificationOwedAddresses.defaultsKey))
+    }
+
+    /// A restore rejected with revoked credentials keeps the store, and so what a contact pass
+    /// owes its conversations: the next pass after a sign-in over it still finishes them.
+    // Revert-check: forgetting the record in `clearAccountScopedSyncDefaults`, which
+    // `clearFailedGoogleSession` calls beside the kept store (the record is gone).
+    func testRestoreWithRevokedCredentials_keepsTheAddressesAContactPassOwes() async {
+        let defaults = makeDefaults()
+        let owed = ContactUnificationOwedAddresses(defaults: defaults)
+        owed.record(["bob@b.example"])
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        let outcome = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .terminalNoSession)
+        XCTAssertEqual(owed.addresses(), ["bob@b.example"])
+    }
+
     // HONEST SCOPE: nothing in `clearFailedGoogleSession` or `clearAccountScopedSyncDefaults`
     // touches the marker, so nothing can be removed to make this fail; it pins that neither ever
     // will. A restore rejected with revoked credentials is the case the marker is for: the

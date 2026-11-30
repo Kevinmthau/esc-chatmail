@@ -13,9 +13,14 @@ import Foundation
 /// its conversations already carried the new hashes, so a card put back as it was made the next
 /// pass see no change at all. The owed addresses are read into the scope whatever changed.
 ///
-/// It holds addresses of the mailbox's conversations, so it is account data: a sign-out removes
-/// it (`AuthSession.clearAccountScopedSyncDefaults`, through `forget(in:)`). It is read from its
-/// defaults at every call and kept nowhere else.
+/// It holds addresses of the mailbox's conversations, so it goes with the store: the reset of an
+/// account transition removes it (`AuthSession.performDurableLocalCleanup`, through
+/// `forget(in:)`), and a session cleared over a store it keeps (`clearFailedGoogleSession`)
+/// keeps it. It is read from its defaults at every call and kept nowhere else.
+///
+/// A merge that fails every time stays owed for good, and its addresses' conversations are read
+/// again at every pass, the run's cleanup and the one before routing alike: the cost of a pass
+/// that cannot finish, as for an anchor a reply draft keeps for weeks.
 struct ContactUnificationOwedAddresses: Sendable {
     static let defaultsKey = "conversationHashes.contactUnificationOwedAddresses.v1"
 
