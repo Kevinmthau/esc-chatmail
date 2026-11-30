@@ -1,10 +1,12 @@
 #if os(iOS)
+import WebKit
 import XCTest
 @testable import esc_chatmail
 
 extension XCTestCase {
     /// Renders a preview snapshot through the app's renderer and its scheduler, rendering again
-    /// after a `.timeout` or a `.networkRulesPending` until `timeout` has passed.
+    /// after a failure of WebKit's own processes (`PreviewSnapshotRenderRetry`) until `timeout`
+    /// has passed.
     ///
     /// WebKit's content and GPU processes spawn lazily in the test host, and on a loaded CI runner
     /// that spawn is not bounded by any single render's 5 s production budget. PR #115 added a
@@ -20,8 +22,10 @@ extension XCTestCase {
     /// a `.timeout` is retried until a wall-clock deadline instead of failing the test. So is a
     /// `.networkRulesPending`: the renderer waits a bounded time for the private-network rule list
     /// (`EmailWebContentNetworkRules`) and gives up with it, which on a loaded runner is the same
-    /// startup race. Any other error fails at once, and a renderer that never succeeds still fails
-    /// when the deadline passes. The production timeout is unchanged.
+    /// startup race. So is a render whose WebKit process died or failed under it, which is the
+    /// rest of that race (`PreviewSnapshotRenderRetry` says which errors are that). Any other error
+    /// fails at once, and a renderer that never succeeds still fails when the deadline passes. The
+    /// production timeout is unchanged.
     @MainActor
     func renderRetryingWebKitStartupTimeouts(
         _ request: EmailPreviewSnapshotRequest,
@@ -31,12 +35,53 @@ extension XCTestCase {
         while true {
             do {
                 return try await EmailPreviewSnapshotRenderer.shared.render(request: request)
-            } catch EmailPreviewSnapshotRenderError.timeout where Date() < deadline {
-                continue
-            } catch EmailPreviewSnapshotRenderError.networkRulesPending where Date() < deadline {
+            } catch where Date() < deadline && PreviewSnapshotRenderRetry.rendersAgain(after: error) {
                 continue
             }
         }
+    }
+}
+
+/// Which failed renders `renderRetryingWebKitStartupTimeouts` renders again: those a loaded
+/// runner's WebKit processes cause, never a renderer's verdict or a script's error.
+///
+/// The render session passes on, unwrapped, the errors of WebKit's two completion handlers
+/// (`evaluateJavaScript` for the height, `takeSnapshot`), so an error that is not the renderer's
+/// own and not cancellation came from WebKit. Main's CI run for #562 (run 46214420862,
+/// 2026-11-29) failed `testRender_brokenImageHiddenByAnAncestor_orWithNoSource_isComplete` at
+/// 3 s on such an error: `InvalidTransition { phase: idle, targetPhase: failed(deinit) }`, about a
+/// second after the GPU process idle-exited mid-render, with the previous test's WebContent
+/// process already gone. The only type of that name in the iOS 27.0 simulator's shared cache is
+/// in the system's Gestures framework (`GesturePhaseQueue.InvalidTransition`); CI runs iOS 26,
+/// and which handler it came from was not seen. A WebKit JavaScript error is left out: the
+/// scripts are the app's, and an exception in one fails the same way every time.
+enum PreviewSnapshotRenderRetry {
+    static func rendersAgain(after error: Error) -> Bool {
+        switch error {
+        case EmailPreviewSnapshotRenderError.timeout,
+             EmailPreviewSnapshotRenderError.networkRulesPending:
+            return true
+        case EmailPreviewSnapshotRenderError.navigationFailed(let underlying):
+            return isWebKitError(underlying, code: .webContentProcessTerminated)
+        case is EmailPreviewSnapshotRenderError, is CancellationError:
+            return false
+        default:
+            return !isJavaScriptError(error)
+        }
+    }
+
+    private static func isWebKitError(_ error: Error, code: WKError.Code) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == WKErrorDomain && nsError.code == code.rawValue
+    }
+
+    private static func isJavaScriptError(_ error: Error) -> Bool {
+        [
+            WKError.Code.javaScriptExceptionOccurred,
+            .javaScriptResultTypeIsUnsupported,
+            .javaScriptInvalidFrameTarget,
+            .javaScriptAppBoundDomain
+        ].contains { isWebKitError(error, code: $0) }
     }
 }
 #endif
