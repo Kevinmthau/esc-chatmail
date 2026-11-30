@@ -1238,9 +1238,7 @@ extension DataCleanupService {
                 return nil
             }
             let hasRollbackCapableSend = outboundSendRecords.contains { record in
-                record.remoteCommittedThreadId == nil &&
-                    (record.remoteCommittedMessageId == nil ||
-                        record.remoteCommittedMessageId == OutboundSendRemoteState.inFlightMessageID)
+                record.recordState == .preAdmission || record.recordState == .inFlight
             }
             guard !hasRollbackCapableSend else {
                 // A send rollback owns the pending conversation's membership and

@@ -2277,7 +2277,7 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
         references: [String],
         originalMessage: QuotedMessage?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         queue.sync {
@@ -2325,7 +2325,7 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
         subject: String?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
         inlineAttachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         queue.sync {
