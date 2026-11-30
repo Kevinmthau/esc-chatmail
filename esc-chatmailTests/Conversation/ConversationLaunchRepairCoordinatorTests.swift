@@ -909,7 +909,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     ///
     /// Revert-check: dropping the `if !checkpoint.isMainScanComplete` condition in
     /// `ConversationLaunchRepairCoordinator.hasUnfinishedMailboxWidePasses` (so any unlatched
-    /// chat-preview pass counts) fails the deferred-only assertion.
+    /// chat-preview pass counts) fails the deferred-only assertion, and dropping its
+    /// `bodyDamageScanMigrationKey` term the damaged-body scan's.
     func testHasUnfinishedMailboxWidePasses_isMailboxLeftToWalk_notDeferredRetries() throws {
         let coordinator = makeCoordinator(passes: .mailboxWide)
         let previewKeys = [
@@ -921,11 +922,11 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.hasUnfinishedMailboxWidePasses(), "Nothing latched yet")
 
         migrationFlags.set(true, forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey)
-        XCTAssertTrue(coordinator.hasUnfinishedMailboxWidePasses(), "The damaged-body scan, among others")
-        migrationFlags.set(true, forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey)
         for (flag, _) in previewKeys {
             migrationFlags.set(true, forKey: flag)
         }
+        XCTAssertTrue(coordinator.hasUnfinishedMailboxWidePasses(), "The damaged-body scan alone")
+        migrationFlags.set(true, forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey)
         XCTAssertFalse(
             coordinator.hasUnfinishedMailboxWidePasses(),
             "The name refresh over an empty store waits for the first sync, not for time"
