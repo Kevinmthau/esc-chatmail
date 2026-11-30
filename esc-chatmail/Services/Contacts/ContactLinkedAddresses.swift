@@ -150,6 +150,67 @@ struct ContactLinkedAddresses: Equatable, Sendable {
         return changed
     }
 
+    /// The addresses linked differently in the two maps (`addressesLinkedDifferently`),
+    /// split into the parts a repair can finish apart: two changed addresses are in one
+    /// component when a group of either map holds both, directly or through other groups.
+    /// A changed group's addresses are all changed, so every group of either map that holds
+    /// a changed address lies wholly in one component, and the conversations that can come
+    /// to share a hash under one map name addresses of one component (architecture review
+    /// 2026-11, contacts-person#3). Ordered by each component's first address.
+    func changedComponents(from other: ContactLinkedAddresses) -> [Set<String>] {
+        let changed = addressesLinkedDifferently(from: other)
+        var parent = Dictionary(uniqueKeysWithValues: changed.map { ($0, $0) })
+        func root(of address: String) -> String {
+            var current = address
+            while let next = parent[current], next != current {
+                current = next
+            }
+            return current
+        }
+        for group in Array(groupsByAddress.values) + Array(other.groupsByAddress.values) {
+            let members = group.filter { changed.contains($0) }
+            guard let first = members.first else { continue }
+            let firstRoot = root(of: first)
+            for member in members.dropFirst() {
+                let memberRoot = root(of: member)
+                if memberRoot != firstRoot {
+                    parent[memberRoot] = firstRoot
+                }
+            }
+        }
+        var components: [String: Set<String>] = [:]
+        for address in changed {
+            components[root(of: address), default: []].insert(address)
+        }
+        return components.values.sorted { ($0.min() ?? "") < ($1.min() ?? "") }
+    }
+
+    /// The map the stored conversations carry once a repair from `previouslyApplied` to
+    /// `adopted` finished only the components it did not leave `unfinished`: the adopted
+    /// groups everywhere but in those components, and the groups `previouslyApplied` had
+    /// there. The next repair then finds only their addresses linked differently, and reads
+    /// only their conversations again, where a pass a pending send kept from finishing used
+    /// to leave the whole adopted map unapplied and read every changed address's
+    /// conversations again at every sync (architecture review 2026-11, contacts-person#3).
+    ///
+    /// - Parameter unfinished: Addresses of the conversations the repair could not finish;
+    ///   every component holding one is kept as `previouslyApplied` has it.
+    static func partiallyApplied(
+        adopted: ContactLinkedAddresses,
+        previouslyApplied: ContactLinkedAddresses,
+        unfinished: Set<String>
+    ) -> ContactLinkedAddresses {
+        let unfinishedComponents = adopted.changedComponents(from: previouslyApplied)
+            .filter { !$0.isDisjoint(with: unfinished) }
+        let kept = unfinishedComponents.reduce(into: Set<String>()) { $0.formUnion($1) }
+        guard !kept.isEmpty else { return adopted }
+        // The groups of both maps are disjoint across components, and the groups outside the
+        // changed addresses are the same in both, so these are a map's own groups.
+        let groups = adopted.groups.filter { kept.isDisjoint(with: $0) }
+            + previouslyApplied.groups.filter { !kept.isDisjoint(with: $0) }
+        return ContactLinkedAddresses(contactAddressLists: groups)
+    }
+
     // MARK: - Stored form
 
     /// The map as a string to keep in defaults: its groups as JSON. Nil when

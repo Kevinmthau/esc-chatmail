@@ -220,8 +220,14 @@ final class ConversationManager: Sendable {
 
     /// Selects the winner conversation from a group of duplicates.
     /// Returns nil if group is empty (logs error instead of crashing).
-    func selectWinnerConversation(from group: [Conversation]) -> Conversation? {
-        merger.selectWinner(from: group)
+    func selectWinnerConversation(
+        from group: [Conversation],
+        messageCount: ((Conversation) -> Int)? = nil
+    ) -> Conversation? {
+        if let messageCount {
+            return merger.selectWinner(from: group, messageCount: messageCount)
+        }
+        return merger.selectWinner(from: group)
     }
 
     /// Merges messages and data from loser into winner.

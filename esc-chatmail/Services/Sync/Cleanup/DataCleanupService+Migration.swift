@@ -82,6 +82,23 @@ extension DataCleanupService {
         in context: NSManagedObjectContext,
         scope: ParticipantHashRepairScope = .activeConversations
     ) async -> ParticipantHashRepairOutcome {
+        await repairParticipantHashes(in: context, scope: scope, defersMerges: false).outcome
+    }
+
+    /// `fixAndMergeIncorrectParticipantHashes`, and with `defersMerges` the merges of the
+    /// active conversations that came to share a hash left to the caller
+    /// (`ParticipantHashRepair.deferredMerges`), each to be made in a cleanup-sensitive hold
+    /// of its own (`mergeConversationsSharingHash`): the contact unification's, whose merges
+    /// read every message of both conversations and held the gate every send waits on for all
+    /// of them in one save (architecture review 2026-11, contacts-person#3). Every hash, type
+    /// and row write is still made and saved here, in the caller's hold. The outcome then
+    /// speaks of those writes and of the merges a protected conversation keeps from happening,
+    /// never of the deferred ones.
+    func repairParticipantHashes(
+        in context: NSManagedObjectContext,
+        scope: ParticipantHashRepairScope,
+        defersMerges: Bool
+    ) async -> ParticipantHashRepair {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         // Use the same alias source as sync-side identity (AliasManager, which
@@ -89,12 +106,12 @@ extension DataCleanupService {
         // narrower alias set than the router uses would make this pass and the
         // router disagree and flip-flop conversations between hashes.
         let myAliases = await identityAliasProvider(context)
-        guard !myAliases.isEmpty else { return .incomplete }
+        guard !myAliases.isEmpty else { return ParticipantHashRepair(outcome: .incomplete) }
         // The linked addresses are read once, for the same reason: one pass
         // must not hash some conversations with one map and some with another.
         let contactLinks = contactLinkStore.snapshot()
 
-        return await context.perform { [self] () -> ParticipantHashRepairOutcome in
+        return await context.perform { [self] () -> ParticipantHashRepair in
             let conversations: [Conversation]
             do {
                 let inScope = try fetchConversationsForParticipantHashRepair(scope: scope, in: context)
@@ -111,7 +128,7 @@ extension DataCleanupService {
                     category: .coreData,
                     error: error
                 )
-                return .incomplete
+                return ParticipantHashRepair(outcome: .incomplete)
             }
 
             var mergedCount = 0
@@ -131,7 +148,7 @@ extension DataCleanupService {
                     category: .coreData,
                     error: error
                 )
-                return .incomplete
+                return ParticipantHashRepair(outcome: .incomplete)
             }
 
             // Group conversations by their CORRECT participantHash (excluding user's email)
@@ -143,6 +160,9 @@ extension DataCleanupService {
             var protectedActiveAddressesByCorrectHash: [String: Set<String>] = [:]
             var unfinishedAddresses = Set<String>()
             var conversationsWithFoldedRows: [Conversation] = []
+            // What each conversation's rows name, for the merges a caller makes later.
+            var rowAddressesByConversation: [NSManagedObjectID: Set<String>] = [:]
+            var deferredMerges: [ParticipantHashRepair.DeferredMerge] = []
 
             for conv in conversations {
                 // List conversations are keyed by their "l|" List-Id hash, not
@@ -242,6 +262,7 @@ extension DataCleanupService {
                 // more: one participant set can have several archived epochs.
                 if conv.archivedAt == nil {
                     byCorrectHash[correctHash, default: []].append(conv)
+                    rowAddressesByConversation[conv.objectID] = rowIdentity.rowAddresses
                 }
                 conv.conversationType = correctIdentity.type
 
@@ -262,6 +283,15 @@ extension DataCleanupService {
 
             // Merge groups with multiple conversations
             for (hash, group) in byCorrectHash where group.count > 1 {
+                if defersMerges {
+                    deferredMerges.append(ParticipantHashRepair.DeferredMerge(
+                        participantHash: hash,
+                        rowAddresses: group.reduce(into: Set<String>()) { addresses, conversation in
+                            addresses.formUnion(rowAddressesByConversation[conversation.objectID] ?? [])
+                        }
+                    ))
+                    continue
+                }
                 Log.debug("Merging \(group.count) conversations with corrected participantHash: \(hash.prefix(16))...", category: .coreData)
 
                 guard let winner = conversationManager.selectWinnerConversation(from: group) else {
@@ -299,7 +329,7 @@ extension DataCleanupService {
                         "Participant hash repair save failed; skipping deletion merge",
                         category: .coreData
                     )
-                    return .incomplete
+                    return ParticipantHashRepair(outcome: .incomplete)
                 }
 
                 if !deletedObjectIDs.isEmpty {
@@ -313,9 +343,12 @@ extension DataCleanupService {
                 let duration = CFAbsoluteTimeGetCurrent() - startTime
                 Log.info("Fixed and merged \(mergedCount) conversations with incorrect participantHashes in \(String(format: "%.3f", duration))s", category: .coreData)
             }
-            return isBlockedByProtectedConversation
-                ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
-                : .completed
+            return ParticipantHashRepair(
+                outcome: isBlockedByProtectedConversation
+                    ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
+                    : .completed,
+                deferredMerges: deferredMerges.sorted { $0.participantHash < $1.participantHash }
+            )
         }
     }
 

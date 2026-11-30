@@ -238,7 +238,15 @@ struct ConversationMerger: Sendable {
     /// Selects the winner conversation from a group of duplicates.
     /// Winner prefers visible conversations, then the one with most messages, or if equal, the most recent.
     /// Returns nil if the group is empty (logs error instead of crashing).
-    func selectWinner(from group: [Conversation]) -> Conversation? {
+    ///
+    /// - Parameter messageCount: How many messages a conversation holds. By default its
+    ///   `messages` set, which reads every message of every conversation in the group; a
+    ///   caller that can count them in the store passes that count instead
+    ///   (`DataCleanupService.mergeConversationsSharingHash`).
+    func selectWinner(
+        from group: [Conversation],
+        messageCount: (Conversation) -> Int = { $0.messages?.count ?? 0 }
+    ) -> Conversation? {
         guard let first = group.first else {
             Log.error("selectWinner called with empty group - this indicates a logic error in the caller", category: .conversation)
             return nil
@@ -249,8 +257,8 @@ struct ConversationMerger: Sendable {
             let bVisibilityRank = visibilityRank(for: b)
             if aVisibilityRank != bVisibilityRank { return aVisibilityRank < bVisibilityRank }
 
-            let aCount = a.messages?.count ?? 0
-            let bCount = b.messages?.count ?? 0
+            let aCount = messageCount(a)
+            let bCount = messageCount(b)
             if aCount != bCount { return aCount < bCount }
             let aDate = a.lastMessageDate ?? .distantPast
             let bDate = b.lastMessageDate ?? .distantPast

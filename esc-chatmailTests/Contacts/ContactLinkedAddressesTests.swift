@@ -198,6 +198,83 @@ final class ContactLinkedAddressesTests: XCTestCase {
         )
     }
 
+    // MARK: - Components a repair can finish apart
+
+    /// Two cards that changed independently are two components, and a card that did not
+    /// change is in none (architecture review 2026-11, contacts-person#3).
+    // Revert-check: the union of a group's members in `changedComponents(from:)` (each
+    // changed address its own component).
+    func testChangedComponents_independentChanges_areOnePartEach() {
+        let before = ContactLinkedAddresses(contactAddressLists: [["k@x.example", "k2@x.example"]])
+        let after = ContactLinkedAddresses(contactAddressLists: [
+            [Self.work, Self.home],
+            ["k@x.example", "k2@x.example"],
+            ["pat@x.example", "pat.work@x.example"]
+        ])
+
+        XCTAssertEqual(
+            after.changedComponents(from: before),
+            [[Self.home, Self.work], ["pat.work@x.example", "pat@x.example"]]
+        )
+    }
+
+    /// A regroup (a1 and a2 on a card before, a2 and a3 now) changes the three addresses
+    /// through groups of both maps: one component, so the chats of a1 and of a3, which no
+    /// one map's group links, are finished or left together.
+    // Revert-check: `other.groupsByAddress.values` among the groups `changedComponents(from:)`
+    // joins by (a1 is a component of its own).
+    func testChangedComponents_regroup_joinsTheAddressesOfBothMaps() {
+        let before = ContactLinkedAddresses(contactAddressLists: [["a1@x.example", "a2@x.example"]])
+        let after = ContactLinkedAddresses(contactAddressLists: [["a2@x.example", "a3@x.example"]])
+
+        XCTAssertEqual(
+            after.changedComponents(from: before),
+            [["a1@x.example", "a2@x.example", "a3@x.example"]]
+        )
+    }
+
+    /// A repair that could not finish one component records the adopted groups everywhere
+    /// else, and that component as before, so the next pass finds only its addresses changed.
+    // Revert-check: the filters on `kept` in `partiallyApplied` (as `adopted`, Morgan's
+    // component reads as applied and is never repaired again).
+    func testPartiallyApplied_keepsTheUnfinishedComponentAsBefore() {
+        let before = ContactLinkedAddresses(contactAddressLists: [["k@x.example", "k2@x.example"]])
+        let after = ContactLinkedAddresses(contactAddressLists: [
+            [Self.work, Self.home],
+            ["k@x.example", "k2@x.example"],
+            ["pat@x.example", "pat.work@x.example"]
+        ])
+
+        let recorded = ContactLinkedAddresses.partiallyApplied(
+            adopted: after,
+            previouslyApplied: before,
+            unfinished: [Self.work, "carol@example.com"]
+        )
+
+        XCTAssertEqual(recorded.groups, [["k2@x.example", "k@x.example"], ["pat.work@x.example", "pat@x.example"]])
+        XCTAssertEqual(after.addressesLinkedDifferently(from: recorded), [Self.work, Self.home])
+        XCTAssertEqual(
+            ContactLinkedAddresses.partiallyApplied(adopted: after, previouslyApplied: before, unfinished: ["carol@example.com"]),
+            after,
+            "Unfinished addresses no component holds leave the whole adopted map applied"
+        )
+    }
+
+    /// The regroup's component is kept whole: a3's chat unfinished keeps a1 and a2 linked as
+    /// before, never a mix of the two maps' groups.
+    func testPartiallyApplied_regroup_keepsTheWholeComponent() {
+        let before = ContactLinkedAddresses(contactAddressLists: [["a1@x.example", "a2@x.example"]])
+        let after = ContactLinkedAddresses(contactAddressLists: [["a2@x.example", "a3@x.example"]])
+
+        let recorded = ContactLinkedAddresses.partiallyApplied(
+            adopted: after,
+            previouslyApplied: before,
+            unfinished: ["a3@x.example"]
+        )
+
+        XCTAssertEqual(recorded, before)
+    }
+
     // MARK: - Stored form
 
     func testEncoded_roundTrip_givesTheSameMap() {

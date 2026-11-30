@@ -372,6 +372,133 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(contacts.appliedToConversations(), Self.oneCard)
     }
 
+    /// Two people's cards link their addresses, and one of Morgan's chats anchors a
+    /// pending send. The pass merges Pat's two chats and records Pat's link as applied;
+    /// only Morgan's component is left, so the next pass, with the send still pending,
+    /// reads Morgan's chats alone. It used to leave the whole adopted map unapplied and
+    /// read every changed address's chats again at every sync (architecture review
+    /// 2026-11, contacts-person#3).
+    // Revert-check: `markAppliedToConversations(partiallyApplied)` in
+    // `finishContactUnification` (nothing is recorded, and the second pass reads Pat's
+    // chat again).
+    func testUnify_aComponentASendAnchors_isLeft_andTheRestIsRecordedAsApplied() async throws {
+        let pat = "pat@x.example"
+        let patWork = "pat.work@x.example"
+        let workChat = try seedChat(with: Self.work, hash: Self.hashWork, messageIDs: ["work-1"], startingAt: 100)
+        let homeChat = try seedChat(with: Self.home, hash: Self.hashHome, messageIDs: ["home-1"], startingAt: 300)
+        try seedChat(with: pat, hash: calculateParticipantHash(from: [pat]), messageIDs: ["pat-1"], startingAt: 500)
+        try seedChat(with: patWork, hash: calculateParticipantHash(from: [patWork]), messageIDs: ["pat-work-1"], startingAt: 700)
+        let record = context.insertTestObject(OutboundSendMutationRecord.self)
+        record.id = UUID().uuidString
+        record.createdAt = Date()
+        record.conversationId = workChat.id
+        try context.save()
+        let morgansChats: Set<NSManagedObjectID> = [workChat.objectID, homeChat.objectID]
+        let contacts = makeContacts(cards: [[Self.work, Self.home], [pat, patWork]])
+        let service = makeService(contacts: contacts)
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 3, "Pat's chats are one; Morgan's anchored chat is merged with nothing")
+        XCTAssertTrue(states.contains { $0.messageIDs == ["pat-1", "pat-work-1"] })
+        XCTAssertEqual(
+            contacts.appliedToConversations(),
+            ContactLinkedAddresses(contactAddressLists: [[pat, patWork]]),
+            "Pat's link is applied, Morgan's is not"
+        )
+
+        let recording = FetchRecordingContext(
+            recordedEntityName: "Conversation",
+            coordinator: stack.persistentContainer.persistentStoreCoordinator,
+            concurrencyType: .privateQueueConcurrencyType
+        )
+        await service.unifyConversationsByContactIfNeeded(in: recording)
+
+        XCTAssertEqual(
+            Self.conversationsNamedByScopedReads(in: recording),
+            morgansChats,
+            "The next pass reads Morgan's chats alone"
+        )
+    }
+
+    /// The merges are made after the adoption's hold, each in a hold of its own, so a send
+    /// can anchor to one of the chats between the two. The merge's hold reads the
+    /// protections again, leaves the anchored chat, and its component stays unapplied.
+    // Revert-check (one at a time): the protection test (`isProtected`) in
+    // `mergeConversationsSharingHash`'s hold (the anchored chat is merged away while the send
+    // record still names it); and `defersMerges: true` in `unifyConversationsByContactIfNeeded`
+    // (the chats are merged in the adoption's hold, and the precondition fails).
+    func testUnify_aSendThatAnchorsBetweenTheAdoptionAndItsMerge_keepsItsChat() async throws {
+        let workChat = try seedChat(with: Self.work, hash: Self.hashWork, messageIDs: ["work-1"], startingAt: 100)
+        let workChatID = workChat.id
+        try seedChat(with: Self.home, hash: Self.hashHome, messageIDs: ["home-1"], startingAt: 300)
+        try context.save()
+        let contacts = makeContacts(cards: [[Self.work, Self.home]])
+        let service = makeService(contacts: contacts)
+        let passContext = coreDataStack.newBackgroundContext()
+        let prepared = await service.readContactsForUnification(in: passContext)
+
+        let followUp = await service.unifyConversationsByContactIfNeeded(in: passContext, prepared: prepared)
+
+        XCTAssertEqual(followUp?.repair.deferredMerges.map(\.participantHash), [Self.hashHome])
+        XCTAssertEqual(try fetchConversationStates().count, 2, "Precondition: the adoption's hold merged nothing")
+        let record = context.insertTestObject(OutboundSendMutationRecord.self)
+        record.id = UUID().uuidString
+        record.createdAt = Date()
+        record.conversationId = workChatID
+        try context.save()
+
+        await service.finishContactUnification(followUp, in: passContext)
+
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2)
+        XCTAssertEqual(states.first { $0.id == workChatID }?.messageIDs, ["work-1"])
+        XCTAssertTrue(contacts.appliedToConversations().isEmpty, "Morgan's component is not applied")
+    }
+
+    /// A cancelled caller makes no merge: it stops between two holds, and the merges not
+    /// made leave their components unapplied for the next pass.
+    // Revert-check: `guard !Task.isCancelled` in `finishContactUnification` (the chats are
+    // merged in the cancelled task, and the link recorded).
+    func testFinishContactUnification_cancelled_makesNoMerge_andRecordsNothing() async throws {
+        try seedChat(with: Self.work, hash: Self.hashWork, messageIDs: ["work-1"], startingAt: 100)
+        try seedChat(with: Self.home, hash: Self.hashHome, messageIDs: ["home-1"], startingAt: 300)
+        try context.save()
+        let contacts = makeContacts(cards: [[Self.work, Self.home]])
+        let service = makeService(contacts: contacts)
+        let passContext = coreDataStack.newBackgroundContext()
+        let prepared = await service.readContactsForUnification(in: passContext)
+        let followUp = await service.unifyConversationsByContactIfNeeded(in: passContext, prepared: prepared)
+        XCTAssertEqual(followUp?.repair.deferredMerges.count, 1, "Precondition: a merge is owed")
+        let testStack: TestCoreDataStack = stack
+
+        let finish = Task {
+            await service.finishContactUnification(followUp, in: testStack.newBackgroundContext())
+        }
+        finish.cancel()
+        await finish.value
+
+        XCTAssertEqual(try fetchConversationStates().count, 2)
+        XCTAssertTrue(contacts.appliedToConversations().isEmpty)
+    }
+
+    /// The conversations the pass's scoped read asked for (`SELF IN` the conversations that
+    /// name a changed address, with their rows prefetched).
+    private static func conversationsNamedByScopedReads(in context: FetchRecordingContext) -> Set<NSManagedObjectID> {
+        Set(context.executedRequests
+            .filter { ($0.relationshipKeyPathsForPrefetching ?? []).contains("participants") }
+            .flatMap { request -> [NSManagedObjectID] in
+                guard let comparison = request.predicate as? NSComparisonPredicate,
+                      comparison.predicateOperatorType == .in else {
+                    return []
+                }
+                let value = comparison.rightExpression.constantValue
+                if let ids = value as? Set<NSManagedObjectID> { return Array(ids) }
+                return value as? [NSManagedObjectID] ?? []
+            })
+    }
+
     /// An anchored chat that holds both of the person's addresses takes the
     /// shared hash, and nothing else about it is written: a send in flight
     /// keeps the rows it was addressed from.
