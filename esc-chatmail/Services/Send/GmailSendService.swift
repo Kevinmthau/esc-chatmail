@@ -9,6 +9,7 @@ import CoreData
 /// - `GmailSendModels.swift` - SendResult, AttachmentInfo, SendError types
 /// - `GmailSendService+Attachments.swift` - Attachment handling
 /// - `GmailSendService+OptimisticUpdates.swift` - Optimistic UI message management
+/// - `GmailSendService+OffMainOptimisticGraph.swift` - The optimistic graph built and saved off the main actor
 final class GmailSendService: ObservableObject {
 
     // MARK: - Properties
@@ -23,6 +24,10 @@ final class GmailSendService: ObservableObject {
     let anchorTurnDidEnqueue: (@Sendable () async -> Void)?
     /// The readings an optimistic send's stamp starts from (`OptimisticSendStampPolicy`).
     let stampClock: OptimisticSendClock
+    /// Which context an optimistic send's graph is written through
+    /// (`OptimisticSendWriteRoutePolicy` in the app). A test records the answer, or keeps every
+    /// send on the view context.
+    let optimisticWriteRoute: @MainActor @Sendable (OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute
     /// The compose drafts whose sends' optimistic saves deleted them, by optimistic message ID,
     /// for a rollback to the composer to write back in its own save (`ComposeDraftHandOff`).
     /// Forgotten at transmission admission, after which no send is rolled back, and when the
@@ -37,7 +42,10 @@ final class GmailSendService: ObservableObject {
         authSession: AuthSession? = nil,
         conversationMutationSerializer: ConversationRollupMutationSerializer = .shared,
         anchorTurnDidEnqueue: (@Sendable () async -> Void)? = nil,
-        stampClock: OptimisticSendClock = OptimisticSendClock()
+        stampClock: OptimisticSendClock = OptimisticSendClock(),
+        optimisticWriteRoute: @escaping @MainActor @Sendable (OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute = {
+            OptimisticSendWriteRoutePolicy.route(for: $0)
+        }
     ) {
         self.viewContext = viewContext
         self.apiClient = apiClient ?? GmailAPIClient.shared
@@ -45,6 +53,7 @@ final class GmailSendService: ObservableObject {
         self.conversationMutationSerializer = conversationMutationSerializer
         self.anchorTurnDidEnqueue = anchorTurnDidEnqueue
         self.stampClock = stampClock
+        self.optimisticWriteRoute = optimisticWriteRoute
     }
 
     // MARK: - Public API

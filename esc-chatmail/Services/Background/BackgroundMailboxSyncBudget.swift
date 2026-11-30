@@ -2,12 +2,23 @@ import Foundation
 
 enum BackgroundMailboxSyncBudget: Equatable, Sendable {
     case appRefresh
+    /// An app refresh after one that expired or ran long
+    /// (`AppRefreshSlicePolicy`): one history page instead of three, and
+    /// otherwise an app refresh.
+    case shortenedAppRefresh
     case processing
+
+    /// An app refresh, shortened or not.
+    var isAppRefresh: Bool {
+        self != .processing
+    }
 
     var historyPageLimit: Int {
         switch self {
         case .appRefresh:
             return SyncConfig.maxHistoryPagesPerAppRefreshSlice
+        case .shortenedAppRefresh:
+            return SyncConfig.maxHistoryPagesPerShortenedAppRefreshSlice
         case .processing:
             return SyncConfig.maxHistoryPagesPerProcessingSlice
         }
@@ -15,7 +26,7 @@ enum BackgroundMailboxSyncBudget: Equatable, Sendable {
 
     var historyPageSize: Int {
         switch self {
-        case .appRefresh:
+        case .appRefresh, .shortenedAppRefresh:
             return SyncConfig.maxHistoryResultsPerAppRefreshRequest
         case .processing:
             return SyncConfig.maxHistoryResultsPerProcessingRequest

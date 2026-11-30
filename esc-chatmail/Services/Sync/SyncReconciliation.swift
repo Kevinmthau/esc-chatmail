@@ -58,6 +58,33 @@ struct SyncReconciliationDiagnostics: Sendable, Equatable {
 struct MissedMessageReconciliationResult: Sendable, Equatable {
     let missingIds: [String]
     let diagnostics: SyncReconciliationDiagnostics
+    /// What the check would write to its resume cursor, for the run to apply
+    /// once it has saved (`SyncReconciliation.applyMissedMessageCursorUpdate`).
+    var cursorUpdate: MissedMessageCursorUpdate = .unchanged
+}
+
+/// A resume point of the missed-message check: the next page of a capped
+/// listing, kept until a later check lists it.
+fileprivate struct MissedMessageReconciliationCursor: Codable, Equatable, Sendable {
+    let query: String
+    let pageToken: String
+    let startedAt: TimeInterval
+}
+
+/// What a missed-message check would write to its resume cursor
+/// (`SyncConfig.missedMessageReconciliationCursorKey`). The run applies it
+/// only once its save has succeeded, beside its other success state, and a
+/// run that ends without that save leaves the stored cursor as it was, so
+/// the next check lists the same pages again (architecture review 2026-11,
+/// sync-engine#6). Until then the check wrote it at list time: a run that
+/// listed a capped page, moved the cursor to the next one and then died
+/// before saving never stored the IDs that page named, and no later check
+/// listed them again.
+struct MissedMessageCursorUpdate: Sendable, Equatable {
+    /// Nil leaves the stored cursor alone; empty clears it.
+    fileprivate let cursors: [MissedMessageReconciliationCursor]?
+
+    static let unchanged = MissedMessageCursorUpdate(cursors: nil)
 }
 
 enum LabelReconciliationOutcome: Sendable, Equatable {
@@ -107,26 +134,23 @@ final class SyncReconciliation: Sendable {
 
     // MARK: - Missed Message Detection
 
-    /// Checks for messages that might have been missed by history sync
-    /// - Parameters:
-    ///   - context: Core Data context to check against
-    ///   - installTimestamp: App install timestamp to avoid fetching pre-install messages
-    /// - Returns: Message IDs that exist in Gmail but not locally
-    func checkForMissedMessages(
-        in context: NSManagedObjectContext,
-        installTimestamp: TimeInterval
-    ) async -> [String] {
-        await checkForMissedMessagesWithDiagnostics(
-            in: context,
-            installTimestamp: installTimestamp
-        ).missingIds
-    }
-
+    /// Lists the window's recent IDs and answers those the store lacks. It
+    /// writes no cursor: the result's `cursorUpdate` is for the run to apply
+    /// once it has saved.
+    ///
+    /// - Parameter listsNewestPageOnly: one list call of at most
+    ///   `SyncConfig.reconciliationPageSize` IDs that resumes no stored cursor
+    ///   (an app refresh, whose half minute cannot hold up to five pages of
+    ///   listing; background-energy#1). Where that page has a next one, the
+    ///   update keeps the stored cursors and adds one at it, which the next
+    ///   larger sync's check resumes (`fetchNewestPageOnly`).
     func checkForMissedMessagesWithDiagnostics(
         in context: NSManagedObjectContext,
-        installTimestamp: TimeInterval
+        installTimestamp: TimeInterval,
+        listsNewestPageOnly: Bool = false
     ) async -> MissedMessageReconciliationResult {
         var diagnostics = SyncReconciliationDiagnostics()
+        var cursorUpdate = MissedMessageCursorUpdate.unchanged
 
         do {
             let now = serverTime.conservativeNow()
@@ -150,10 +174,16 @@ final class SyncReconciliation: Sendable {
                 )
             )
 
-            let fetchResult = try await fetchRecentMessageIds(
-                query: query,
-                maxCount: maxMessagesToCheck
-            )
+            let fetchResult = listsNewestPageOnly
+                ? try await fetchNewestPageOnly(
+                    query: query,
+                    maxCount: min(maxMessagesToCheck, SyncConfig.reconciliationPageSize)
+                )
+                : try await fetchRecentMessageIds(
+                    query: query,
+                    maxCount: maxMessagesToCheck
+                )
+            cursorUpdate = fetchResult.cursorUpdate
             diagnostics.missedMessageCandidatesChecked = fetchResult.ids.count
             diagnostics.cappedReconciliation = fetchResult.wasCapped
             diagnostics.cappedAtMessageCount = fetchResult.wasCapped ? fetchResult.ids.count : 0
@@ -161,7 +191,11 @@ final class SyncReconciliation: Sendable {
 
             guard !fetchResult.ids.isEmpty else {
                 log.debug("No recent messages to check for reconciliation")
-                return MissedMessageReconciliationResult(missingIds: [], diagnostics: diagnostics)
+                return MissedMessageReconciliationResult(
+                    missingIds: [],
+                    diagnostics: diagnostics,
+                    cursorUpdate: cursorUpdate
+                )
             }
 
             log.debug("Checking \(fetchResult.ids.count) recent Gmail messages against local DB")
@@ -173,22 +207,98 @@ final class SyncReconciliation: Sendable {
                 log.info("Found \(missingIds.count) messages in Gmail but not locally")
             }
 
-            return MissedMessageReconciliationResult(missingIds: missingIds, diagnostics: diagnostics)
+            return MissedMessageReconciliationResult(
+                missingIds: missingIds,
+                diagnostics: diagnostics,
+                cursorUpdate: cursorUpdate
+            )
+        } catch let failure as ResumeFailure {
+            log.error("Reconciliation check failed", error: failure.underlying)
+            // What was listed before the failure is checked as any listing is.
+            // The run still records the sync, so the next check lists only from
+            // then on, and the window's newest page, which no cursor names, would
+            // never be listed again; the failed cursor is kept for the rest.
+            diagnostics.missedMessageCandidatesChecked = failure.listedIds.count
+            diagnostics.resumedMissedMessageWindow = true
+            let missingIds = await findMissingMessages(ids: failure.listedIds, in: context)
+            diagnostics.missedMessagesFound = missingIds.count
+            return MissedMessageReconciliationResult(
+                missingIds: missingIds,
+                diagnostics: diagnostics,
+                cursorUpdate: failure.cursorUpdate
+            )
         } catch {
             log.error("Reconciliation check failed", error: error)
             return MissedMessageReconciliationResult(missingIds: [], diagnostics: diagnostics)
         }
     }
 
+    /// Writes a check's cursor update. Call only once the run that made the
+    /// check has saved (`MissedMessageCursorUpdate`).
+    func applyMissedMessageCursorUpdate(_ update: MissedMessageCursorUpdate) {
+        guard let cursors = update.cursors else { return }
+        saveMissedMessageReconciliationCursors(cursors)
+    }
+
     private struct RecentMessageIDFetchResult {
         let ids: [String]
         let wasCapped: Bool
         let resumedFromCursor: Bool
+        let cursorUpdate: MissedMessageCursorUpdate
+    }
+
+    /// A resumed listing that failed part-way, with the IDs it listed before
+    /// the failure and the cursors the check would keep after it.
+    private struct ResumeFailure: Error {
+        let underlying: Error
+        let listedIds: [String]
+        let cursorUpdate: MissedMessageCursorUpdate
+    }
+
+    /// The newest page alone, in one list call. Where it has a next page, the
+    /// update keeps the stored cursors and adds one at that page. The refresh
+    /// records the sync, so the next check lists only from then on, and
+    /// without the cursor nothing would list the window's older pages again.
+    /// It is added even beside a stored cursor of the same query: that one
+    /// continues an earlier listing of the same window, whose pages, while no
+    /// sync was recorded, can stop short of this page's next (compaction drops
+    /// an exact duplicate). No stored cursor is resumed: that is the larger
+    /// sync's.
+    private func fetchNewestPageOnly(query: String, maxCount: Int) async throws -> RecentMessageIDFetchResult {
+        guard maxCount > 0 else {
+            return RecentMessageIDFetchResult(ids: [], wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
+        }
+        let (messageIds, nextPageToken) = try await messageFetcher.listMessages(
+            query: query,
+            pageToken: nil,
+            maxResults: maxCount
+        )
+        var seenIds = Set<String>()
+        let ids = messageIds.filter { seenIds.insert($0).inserted }
+        guard let nextPageToken, !nextPageToken.isEmpty else {
+            return RecentMessageIDFetchResult(ids: ids, wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
+        }
+        let cursors = loadMissedMessageReconciliationCursors() + [
+            MissedMessageReconciliationCursor(
+                query: query,
+                pageToken: nextPageToken,
+                startedAt: Date().timeIntervalSince1970
+            )
+        ]
+        log.warning(
+            "Reconciliation capped at \(ids.count) recent messages in an app refresh; a later sync lists the remaining pages"
+        )
+        return RecentMessageIDFetchResult(
+            ids: ids,
+            wasCapped: true,
+            resumedFromCursor: false,
+            cursorUpdate: MissedMessageCursorUpdate(cursors: cursors)
+        )
     }
 
     private func fetchRecentMessageIds(query: String, maxCount: Int) async throws -> RecentMessageIDFetchResult {
         guard maxCount > 0 else {
-            return RecentMessageIDFetchResult(ids: [], wasCapped: false, resumedFromCursor: false)
+            return RecentMessageIDFetchResult(ids: [], wasCapped: false, resumedFromCursor: false, cursorUpdate: .unchanged)
         }
 
         let pendingCursors = loadMissedMessageReconciliationCursors()
@@ -207,7 +317,7 @@ final class SyncReconciliation: Sendable {
             startPageToken: nil,
             maxCount: effectiveMaxCount
         )
-        saveMissedMessageReconciliationCursor(
+        let cursorUpdate = Self.cursorUpdate(
             query: query,
             nextPageToken: fetchResult.nextPageToken,
             startedAt: Date().timeIntervalSince1970
@@ -222,7 +332,8 @@ final class SyncReconciliation: Sendable {
         return RecentMessageIDFetchResult(
             ids: fetchResult.ids,
             wasCapped: fetchResult.nextPageToken != nil,
-            resumedFromCursor: false
+            resumedFromCursor: false,
+            cursorUpdate: cursorUpdate
         )
     }
 
@@ -286,11 +397,11 @@ final class SyncReconciliation: Sendable {
         }
 
         guard remaining > 0 else {
-            saveMissedMessageReconciliationCursors(cursors + [currentOverflowCursor].compactMap { $0 })
             return RecentMessageIDFetchResult(
                 ids: newestWindow.ids,
                 wasCapped: true,
-                resumedFromCursor: false
+                resumedFromCursor: false,
+                cursorUpdate: MissedMessageCursorUpdate(cursors: cursors + [currentOverflowCursor].compactMap { $0 })
             )
         }
 
@@ -315,14 +426,17 @@ final class SyncReconciliation: Sendable {
             } catch {
                 let nextIndex = cursors.index(after: index)
                 let remainingCursors = nextIndex < cursors.endIndex ? cursors[nextIndex...] : cursors[cursors.endIndex...]
-                saveResumeCursorsAfterResumeFailure(
-                    error: error,
-                    priorCursors: Array(cursors[..<index]),
-                    failedCursor: cursor,
-                    remainingCursors: remainingCursors,
-                    currentOverflowCursor: currentOverflowCursor
+                throw ResumeFailure(
+                    underlying: error,
+                    listedIds: ids,
+                    cursorUpdate: resumeCursorsAfterResumeFailure(
+                        error: error,
+                        priorCursors: Array(cursors[..<index]),
+                        failedCursor: cursor,
+                        remainingCursors: remainingCursors,
+                        currentOverflowCursor: currentOverflowCursor
+                    )
                 )
-                throw error
             }
 
             ids = combinedUniqueIds(ids, resumedWindow.ids)
@@ -342,7 +456,6 @@ final class SyncReconciliation: Sendable {
         if let currentOverflowCursor {
             cursorsToSave.append(currentOverflowCursor)
         }
-        saveMissedMessageReconciliationCursors(cursorsToSave)
 
         if !cursorsToSave.isEmpty {
             log.warning(
@@ -355,17 +468,18 @@ final class SyncReconciliation: Sendable {
         return RecentMessageIDFetchResult(
             ids: ids,
             wasCapped: !cursorsToSave.isEmpty,
-            resumedFromCursor: true
+            resumedFromCursor: true,
+            cursorUpdate: MissedMessageCursorUpdate(cursors: cursorsToSave)
         )
     }
 
-    private func saveResumeCursorsAfterResumeFailure(
+    private func resumeCursorsAfterResumeFailure(
         error: Error,
         priorCursors: [MissedMessageReconciliationCursor],
         failedCursor: MissedMessageReconciliationCursor,
         remainingCursors: ArraySlice<MissedMessageReconciliationCursor>,
         currentOverflowCursor: MissedMessageReconciliationCursor?
-    ) {
+    ) -> MissedMessageCursorUpdate {
         var cursorsToSave = priorCursors
         if !isInvalidReconciliationCursorError(error) {
             cursorsToSave.append(failedCursor)
@@ -374,7 +488,7 @@ final class SyncReconciliation: Sendable {
         if let currentOverflowCursor {
             cursorsToSave.append(currentOverflowCursor)
         }
-        saveMissedMessageReconciliationCursors(cursorsToSave)
+        return MissedMessageCursorUpdate(cursors: cursorsToSave)
     }
 
     private func reconciliationBudget(_ baseCount: Int, hasPendingCursor: Bool) -> Int {
@@ -396,12 +510,6 @@ final class SyncReconciliation: Sendable {
         return combined
     }
 
-    private struct MissedMessageReconciliationCursor: Codable {
-        let query: String
-        let pageToken: String
-        let startedAt: TimeInterval
-    }
-
     private func loadMissedMessageReconciliationCursors() -> [MissedMessageReconciliationCursor] {
         guard let data = defaults.data(forKey: SyncConfig.missedMessageReconciliationCursorKey) else {
             return []
@@ -416,34 +524,27 @@ final class SyncReconciliation: Sendable {
                 decodedCursors = [try decoder.decode(MissedMessageReconciliationCursor.self, from: data)]
             }
 
-            let validCursors = compactReconciliationCursors(decodedCursors.filter(isValidReconciliationCursor))
-            if validCursors.count != decodedCursors.count {
-                saveMissedMessageReconciliationCursors(validCursors)
-            }
-            return validCursors
+            // The stale ones are dropped from what this check keeps, and go
+            // from the store with its update, not now.
+            return compactReconciliationCursors(decodedCursors.filter(isValidReconciliationCursor))
         } catch {
-            clearMissedMessageReconciliationCursor()
             return []
         }
     }
 
-    private func saveMissedMessageReconciliationCursor(
+    /// The update for a listing from the newest page: a cursor at its next
+    /// page, or none.
+    private static func cursorUpdate(
         query: String,
         nextPageToken: String?,
         startedAt: TimeInterval
-    ) {
+    ) -> MissedMessageCursorUpdate {
         guard let nextPageToken, !nextPageToken.isEmpty else {
-            clearMissedMessageReconciliationCursor()
-            return
+            return MissedMessageCursorUpdate(cursors: [])
         }
-
-        let cursor = MissedMessageReconciliationCursor(
-            query: query,
-            pageToken: nextPageToken,
-            startedAt: startedAt
-        )
-
-        saveMissedMessageReconciliationCursors([cursor])
+        return MissedMessageCursorUpdate(cursors: [
+            MissedMessageReconciliationCursor(query: query, pageToken: nextPageToken, startedAt: startedAt)
+        ])
     }
 
     private func saveMissedMessageReconciliationCursors(_ cursors: [MissedMessageReconciliationCursor]) {

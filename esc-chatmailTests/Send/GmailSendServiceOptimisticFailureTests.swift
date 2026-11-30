@@ -23,15 +23,20 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
     private var coreDataStack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
     private var sendService: GmailSendService!
+    /// The route each of `sendService`'s optimistic sends took, as the app's policy chose it.
+    private var writeRoutes: OptimisticWriteRouteRecorder!
 
     override func setUp() {
         super.setUp()
         coreDataStack = TestCoreDataStack()
         viewContext = coreDataStack.makeMainQueueViewContext()
-        sendService = GmailSendService(viewContext: viewContext)
+        let writeRoutes = OptimisticWriteRouteRecorder()
+        self.writeRoutes = writeRoutes
+        sendService = GmailSendService(viewContext: viewContext, optimisticWriteRoute: { writeRoutes.route(for: $0) })
     }
 
     override func tearDown() {
+        writeRoutes = nil
         sendService = nil
         viewContext = nil
         coreDataStack = nil
@@ -406,10 +411,12 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             ),
             session: StubURLProtocol.makeSession()
         )
+        let writeRoutes = self.writeRoutes!
         let productionSendService = GmailSendService(
             viewContext: viewContext,
             apiClient: productionAPIClient,
-            authSession: authSession
+            authSession: authSession,
+            optimisticWriteRoute: { writeRoutes.route(for: $0) }
         )
         let recipient = "ambiguous-cancellation@example.com"
         let handle = try await productionSendService.createOptimisticMessage(
@@ -465,6 +472,8 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         )
         XCTAssertEqual(try optimisticMutationRecordCount(in: viewContext), 1)
         XCTAssertEqual(coldStartAPIClient.sendMessageCallCount, 0)
+        // The graph this ran on is the off-main writer's (`OptimisticSendWriteRoutePolicy`).
+        XCTAssertEqual(writeRoutes.routes, [.offMainWriter])
     }
 
     // Revert-check: fails if `ConnectionErrorDetector.isPreTransmissionError` stops
@@ -786,10 +795,12 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         }
         let authSession = AuthSession()
         authSession.userEmail = "me@example.com"
+        let writeRoutes = self.writeRoutes!
         let productionSendService = GmailSendService(
             viewContext: viewContext,
             apiClient: apiClient,
-            authSession: authSession
+            authSession: authSession,
+            optimisticWriteRoute: { writeRoutes.route(for: $0) }
         )
         let handle = try await productionSendService.createOptimisticMessage(
             to: [recipient],
@@ -866,6 +877,8 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertEqual(try durableMutationRecordCount(), 0)
         XCTAssertNil(try durableMessageState(id: handle.optimisticMessageID))
         XCTAssertNotNil(try durableMessageState(id: remoteMessageID))
+        // The graph this ran on is the off-main writer's (`OptimisticSendWriteRoutePolicy`).
+        XCTAssertEqual(writeRoutes.routes, [.offMainWriter])
     }
 
     func testAPICommitAfterSyncStagesConsumptionBeforeSaveConvergesAtomically() async throws {
@@ -880,7 +893,8 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         // _mergeDeletionWithStoreChangesForObject:withRecord:]).
         coreDataStack = TestCoreDataStack(storeKind: .sqlite)
         viewContext = coreDataStack.makeMainQueueViewContext()
-        sendService = GmailSendService(viewContext: viewContext)
+        let writeRoutes = self.writeRoutes!
+        sendService = GmailSendService(viewContext: viewContext, optimisticWriteRoute: { writeRoutes.route(for: $0) })
 
         let recipient = "api-reconcile-during-sync@example.com"
         let remoteMessageID = "gmail-api-reconcile-race-id"
@@ -967,6 +981,8 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertNil(try durableMessageState(id: handle.optimisticMessageID))
         XCTAssertNotNil(try durableMessageState(id: remoteMessageID))
         XCTAssertEqual(try durableMessageCount(id: remoteMessageID), 1)
+        // The graph this ran on is the off-main writer's (`OptimisticSendWriteRoutePolicy`).
+        XCTAssertEqual(writeRoutes.routes, [.offMainWriter])
     }
 
     func testExactSyncEchoHandsOffOptimisticAttachmentFilesBeforeDeletingGraph() async throws {
@@ -2731,5 +2747,196 @@ private final class StubRemoteSentMessageProcessor: MessageProcessor, @unchecked
         sendAsAliases: [SendAsAlias] = []
     ) async -> ProcessedMessage? {
         processedMessage
+    }
+}
+
+// MARK: - A graph the off-main writer made
+
+/// Each outcome after an optimistic send's creation, on a graph the off-main writer made
+/// (architecture review 2026-11, concurrency-model#3 step 3, Part B): the reply here is text
+/// only, to a stored conversation, with nothing unsaved in the view context, so
+/// `OptimisticSendWriteRoutePolicy` sends it to the writer, and each test checks it did. The
+/// writer merges its save into the view context before the handle returns, so what follows
+/// works on the view context's rows as after today's save. The outcomes already on such a graph
+/// elsewhere in this suite: the sync echo's replacement
+/// (`testSyncEchoConsumesMutationBeforeAPIResponse_successIsIdempotent`,
+/// `testAPICommitAfterSyncStagesConsumptionBeforeSaveConvergesAtomically`) and a post-barrier
+/// ambiguity (`testProductionServerAmbiguity_coldRecoveryRetainsOptimisticSendWithoutRetry`).
+extension GmailSendServiceOptimisticFailureTests {
+    func testWriterGraph_preBarrierFailure_retainAsNotSent_keepsTheNotSentBubbleWithoutADraft() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+        let failure = GmailSendService.SendError.apiError("Token refresh failed")
+        let failingService = PreBarrierFailingSendService(base: sendService, failure: .immediately(failure))
+
+        let operation = ComposeSendOrchestrator(
+            sendService: failingService,
+            syncPerformer: NoOpIncrementalSyncPerformer()
+        ).executeInBackground(
+            input: fixture.input,
+            attachmentReferences: [],
+            optimisticMessageID: fixture.optimisticMessageID,
+            preTransmissionFailureDisposition: .retainAsNotSent
+        )
+        try await operation.waitForTransmissionAdmission()
+        await operation.task.value
+
+        XCTAssertEqual(failingService.sendReplyCallCount, 1)
+        let retained = try XCTUnwrap(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(retained.bodyText, "Reply that never left")
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .notSent)
+        let record = try XCTUnwrap(optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+        XCTAssertEqual(record.remoteCommittedMessageId, OutboundSendRemoteState.notSentMessageID)
+        XCTAssertNil(try ChatReplyDraftStore(context: viewContext).fetch(conversationID: fixture.conversationID))
+    }
+
+    /// `.rollBackToComposer`'s own step: the message leaves, and the reply goes back into the
+    /// draft slot through `saveMergingUnsentReply`, in one save.
+    func testWriterGraph_rollbackBeforeTransmission_deletesTheMessageAndMergesTheReplyIntoTheDraft() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+
+        let outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: fixture.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
+
+        XCTAssertEqual(outcome, .rolledBack)
+        XCTAssertNil(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(try optimisticMutationRecordCount(in: viewContext), 0)
+        let draft = try XCTUnwrap(ChatReplyDraftStore(context: viewContext).load(conversationID: fixture.conversationID))
+        XCTAssertEqual(draft.0.text, "Reply that never left")
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    /// `archiveStateIsOptimisticOnly`: an archive the user made during preflight survives the
+    /// rollback of a writer-made graph.
+    func testWriterGraph_rollbackBeforeTransmission_keepsArchiveTheUserMadeDuringPreflight() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+        let conversation = try XCTUnwrap(
+            sendService.fetchMessageSync(byID: fixture.optimisticMessageID)?.conversation
+        )
+        XCTAssertNil(conversation.archivedAt)
+        let userArchivedAt = Date()
+        conversation.archivedAt = userArchivedAt
+        conversation.hasInbox = false
+        try saveViewContext()
+
+        let outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: fixture.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
+
+        XCTAssertEqual(outcome, .rolledBack)
+        XCTAssertNil(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(conversation.archivedAt, userArchivedAt)
+        XCTAssertFalse(conversation.hasInbox)
+        XCTAssertEqual(try optimisticMutationRecordCount(in: viewContext), 0)
+    }
+
+    /// `PreTransmissionRollbackOutcome.retainedAsNotSent`: a rollback that cannot write the draft
+    /// keeps the bubble, and admission still succeeds.
+    func testWriterGraph_rollbackWhoseDraftCannotBeWritten_retainsNotSentAndResolvesAdmission() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+        let record = try XCTUnwrap(optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+        record.replyEnvelopeData = Data("not an envelope".utf8)
+        try saveViewContext()
+        let failingService = PreBarrierFailingSendService(
+            base: sendService,
+            failure: .immediately(CancellationError())
+        )
+
+        let operation = ComposeSendOrchestrator(
+            sendService: failingService,
+            syncPerformer: NoOpIncrementalSyncPerformer()
+        ).executeInBackground(
+            input: fixture.input,
+            attachmentReferences: [],
+            optimisticMessageID: fixture.optimisticMessageID,
+            preTransmissionFailureDisposition: .retainAsNotSent
+        )
+        try await operation.waitForTransmissionAdmission()
+        await operation.task.value
+
+        let retained = try XCTUnwrap(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .notSent)
+        XCTAssertNil(try ChatReplyDraftStore(context: viewContext).fetch(conversationID: fixture.conversationID))
+    }
+
+    /// A definite rejection after the barrier keeps the graph as "Not sent".
+    func testWriterGraph_postBarrierDefiniteRejection_retainsNotSent() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+        try sendService.recordRemoteSendAdmission(optimisticMessageID: fixture.optimisticMessageID)
+
+        sendService.retainDefinitelyUnsentOptimisticMessage(
+            byID: fixture.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
+
+        let retained = try XCTUnwrap(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(retained.bodyText, "Reply that never left")
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .notSent)
+        XCTAssertNotNil(try optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+    }
+
+    /// An ambiguous end after the barrier keeps the graph as "Delivery unknown", with no retry.
+    func testWriterGraph_postBarrierAmbiguity_isDeliveryUnknown() async throws {
+        let fixture = try await makeWriterTextReplyFixture()
+        try sendService.recordRemoteSendAdmission(optimisticMessageID: fixture.optimisticMessageID)
+
+        try sendService.recordAmbiguousRemoteSend(optimisticMessageID: fixture.optimisticMessageID)
+
+        let retained = try XCTUnwrap(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .deliveryUnknown)
+        XCTAssertNotNil(try optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+    }
+
+    private struct WriterTextReplyFixture {
+        let conversationID: UUID
+        let optimisticMessageID: String
+        let input: ComposeSendOrchestrator.SendInput
+    }
+
+    /// A durable optimistic chat reply, text only, to a stored conversation, which the writer
+    /// made.
+    private func makeWriterTextReplyFixture() async throws -> WriterTextReplyFixture {
+        let conversation = ConversationBuilder()
+            .withDisplayName("Friend")
+            .visible()
+            .recentlyActive()
+            .build(in: viewContext)
+        try saveViewContext()
+        let metadata = OutboundMessageRequest.ReplyMetadata(
+            recipientEmails: ["friend@example.com"],
+            fromEmail: "me@example.com",
+            fromName: "Me",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            inReplyTo: "<plans@example.com>",
+            references: ["<plans@example.com>"],
+            originalMessage: nil
+        )
+        let handle = try await sendService.createOptimisticMessage(
+            to: metadata.recipientEmails,
+            body: "Reply that never left",
+            subject: metadata.subject,
+            threadId: metadata.threadId,
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: metadata
+        )
+        XCTAssertEqual(writeRoutes.routes, [.offMainWriter], "The fixture's graph is the writer's")
+        XCTAssertFalse(viewContext.hasChanges)
+        XCTAssertNotNil(try optimisticMutationRecord(in: viewContext, id: handle.optimisticMessageID)?.replyEnvelopeData)
+        return WriterTextReplyFixture(
+            conversationID: conversation.id,
+            optimisticMessageID: handle.optimisticMessageID,
+            input: ComposeSendOrchestrator.SendInput(
+                recipientEmails: metadata.recipientEmails,
+                body: "Reply that never left",
+                htmlBody: nil,
+                subject: metadata.subject,
+                attachmentInfos: [],
+                inlineAttachmentInfos: [],
+                replyMetadata: metadata
+            )
+        )
     }
 }

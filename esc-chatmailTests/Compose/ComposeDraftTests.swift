@@ -308,6 +308,62 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(stored.attachments.map(\.id), [attachment.id])
     }
 
+    /// A text-only compose send whose draft is stored, with nothing unsaved in the view context
+    /// and no stored conversation to name yet, qualifies for the off-main writer in every term
+    /// but one: it hands its draft over. It takes the view context, whose graph save deletes the
+    /// draft; on the writer the draft stayed beside its send and opened again, and its Send
+    /// would have delivered the message twice.
+    ///
+    /// Revert-check: drop `!inputs.carriesComposeDraft` from
+    /// `OptimisticSendWriteRoutePolicy.route(for:)` (the writer takes it and the draft stays).
+    func testTextOnlyComposeSend_withAStoredDraft_takesTheViewContext_andItsSaveDeletesTheDraft() async throws {
+        let draftID = UUID()
+        try store.save(snapshot(), attachments: [], draftID: draftID)
+        XCTAssertFalse(context.hasChanges, "Positive control: nothing unsaved")
+        let routes = RouteLog()
+        let service = GmailSendService(viewContext: context, optimisticWriteRoute: { routes.answer($0) })
+
+        try await sendCompose(attachment: nil, draftID: draftID, with: service)
+
+        XCTAssertEqual(routes.inputs, [OptimisticSendWriteRouteInputs(
+            viewContextHasChanges: false,
+            attachmentCount: 0,
+            anchorIsUnsaved: false,
+            carriesComposeDraft: true
+        )])
+        XCTAssertEqual(routes.answers, [.viewContext])
+        let fresh = stack.makeMainQueueViewContext()
+        XCTAssertTrue(try ComposeDraftStore(context: fresh).fetchAll().isEmpty)
+        XCTAssertEqual(try fresh.count(for: Message.fetchRequest()), 1)
+    }
+
+    /// The same send rolled back before the barrier writes its draft back in the rollback's
+    /// save, as any compose send's rollback to the composer does.
+    ///
+    /// Revert-check: drop `!inputs.carriesComposeDraft` from
+    /// `OptimisticSendWriteRoutePolicy.route(for:)` (on the writer the draft is never handed to
+    /// the rollback, and is still stored beside the send before it).
+    func testTextOnlyComposeSend_withAStoredDraft_rolledBackBeforeTheBarrier_writesTheDraftBack() async throws {
+        let draftID = UUID()
+        try store.save(snapshot(body: "Back to the composer"), attachments: [], draftID: draftID)
+        let routes = RouteLog()
+        let service = GmailSendService(viewContext: context, optimisticWriteRoute: { routes.answer($0) })
+        let handle = try await sendCompose(attachment: nil, draftID: draftID, with: service, body: "Back to the composer")
+        XCTAssertTrue(
+            try ComposeDraftStore(context: stack.makeMainQueueViewContext()).fetchAll().isEmpty,
+            "The send's save took the draft"
+        )
+
+        service.rollbackOptimisticMessageBeforeTransmission(byID: handle.optimisticMessageID, fallbackAttachmentReferences: [])
+
+        let fresh = stack.makeMainQueueViewContext()
+        let restored = try XCTUnwrap(try ComposeDraftStore(context: fresh).loadNewest())
+        XCTAssertEqual(restored.draftID, draftID)
+        XCTAssertEqual(restored.snapshot.body, "Back to the composer")
+        XCTAssertEqual(try fresh.count(for: Message.fetchRequest()), 0)
+        XCTAssertEqual(routes.answers, [.viewContext])
+    }
+
     // MARK: - The sheet
 
     /// What the user types is saved once the sheet has been still for the debounce.
@@ -745,5 +801,20 @@ private final class FailingSaveViewContext: NSManagedObjectContext, @unchecked S
             throw NSError(domain: NSCocoaErrorDomain, code: NSValidationMissingMandatoryPropertyError)
         }
         try super.save()
+    }
+}
+
+/// The write route each optimistic send was asked about, with the inputs it was asked with, and
+/// the app's answer (`OptimisticSendWriteRoutePolicy`).
+@MainActor
+private final class RouteLog {
+    private(set) var inputs: [OptimisticSendWriteRouteInputs] = []
+    private(set) var answers: [OptimisticSendWriteRoute] = []
+
+    func answer(_ inputs: OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute {
+        self.inputs.append(inputs)
+        let answer = OptimisticSendWriteRoutePolicy.route(for: inputs)
+        answers.append(answer)
+        return answer
     }
 }

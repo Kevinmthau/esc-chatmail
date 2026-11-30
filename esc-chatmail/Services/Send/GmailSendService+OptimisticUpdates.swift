@@ -67,7 +67,7 @@ extension GmailSendService {
                 onEnqueued: anchorTurnDidEnqueue
             ) { [self] in
                 await adoptStoredArchiveState(of: anchor.storedConversationIDs)
-                return try await createOptimisticMessageWithoutCleanupInterleaving(
+                return try await createOptimisticMessageThroughItsWriteRoute(
                     to: recipients,
                     body: body,
                     subject: subject,
@@ -83,6 +83,146 @@ extension GmailSendService {
                 )
             }
         }
+    }
+
+    /// The route is decided here, inside the gate and the turns, from the objects themselves
+    /// (`OptimisticSendWriteRoutePolicy`), in the main-actor turn that then starts the path it
+    /// chose. The view-context path is today's, unchanged. A compose send that hands its stored
+    /// draft over always takes it: only that path deletes the draft in the graph's save and
+    /// writes it back on a rollback to the composer.
+    @MainActor
+    private func createOptimisticMessageThroughItsWriteRoute(
+        to recipients: [String],
+        body: String,
+        subject: String?,
+        threadId: String?,
+        attachments: [OutboundMessageRequest.AttachmentContext],
+        chatPreviewText: String?,
+        senderEmail: String?,
+        senderName: String?,
+        anchor: OptimisticSendAnchor,
+        replyMetadata: OutboundMessageRequest.ReplyMetadata?,
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
+    ) async throws -> OptimisticSendHandle {
+        let inputs = optimisticSendWriteRouteInputs(
+            anchor: anchor,
+            attachments: attachments,
+            carriesComposeDraft: composeDraft != nil
+        )
+        switch optimisticWriteRoute(inputs) {
+        case .viewContext:
+            return try await createOptimisticMessageWithoutCleanupInterleaving(
+                to: recipients,
+                body: body,
+                subject: subject,
+                threadId: threadId,
+                attachments: attachments,
+                chatPreviewText: chatPreviewText,
+                senderEmail: senderEmail,
+                senderName: senderName,
+                anchor: anchor,
+                replyMetadata: replyMetadata,
+                forwardEnvelope: forwardEnvelope,
+                composeDraft: composeDraft
+            )
+        case .offMainWriter:
+            return try await createOptimisticMessageOffMain(
+                to: recipients,
+                body: body,
+                subject: subject,
+                threadId: threadId,
+                chatPreviewText: chatPreviewText,
+                senderEmail: senderEmail,
+                senderName: senderName,
+                anchor: anchor,
+                replyMetadata: replyMetadata,
+                forwardEnvelope: forwardEnvelope
+            )
+        }
+    }
+
+    /// What the write route is decided from (`OptimisticSendWriteRoutePolicy`): the view
+    /// context's unsaved changes, the send's attachments, and whether the conversation it names
+    /// is a row the store does not have yet. A participant-hash anchor names no row before the
+    /// lookup, and an unsaved conversation it could find is an unsaved change.
+    @MainActor
+    private func optimisticSendWriteRouteInputs(
+        anchor: OptimisticSendAnchor,
+        attachments: [OutboundMessageRequest.AttachmentContext],
+        carriesComposeDraft: Bool
+    ) -> OptimisticSendWriteRouteInputs {
+        let anchorIsUnsaved: Bool
+        switch anchor.target {
+        case .existingConversation(let objectID):
+            anchorIsUnsaved = objectID.isTemporaryID || viewContext.registeredObject(for: objectID)?.isInserted == true
+        case .participantHash:
+            anchorIsUnsaved = false
+        }
+        return OptimisticSendWriteRouteInputs(
+            viewContextHasChanges: viewContext.hasChanges,
+            attachmentCount: attachments.count,
+            anchorIsUnsaved: anchorIsUnsaved,
+            carriesComposeDraft: carriesComposeDraft
+        )
+    }
+
+    /// The writer path (`GmailSendService+OffMainOptimisticGraph.swift`): everything its graph
+    /// is built from, read here on the main actor, in the gate and the turns, as the view-context
+    /// path reads it, then the write. The stamp's readings are taken here and used in the write,
+    /// across its await, which the turns still cover.
+    @MainActor
+    private func createOptimisticMessageOffMain(
+        to recipients: [String],
+        body: String,
+        subject: String?,
+        threadId: String?,
+        chatPreviewText: String?,
+        senderEmail: String?,
+        senderName: String?,
+        anchor: OptimisticSendAnchor,
+        replyMetadata: OutboundMessageRequest.ReplyMetadata?,
+        forwardEnvelope: StoredForwardEnvelope?
+    ) async throws -> OptimisticSendHandle {
+        let target: OffMainOptimisticGraphRequest.Target
+        switch anchor.target {
+        case .existingConversation(let objectID):
+            target = .existingConversation(objectID)
+        case .participantHash(let participantHash, let myAliases):
+            target = .participantHash(participantHash, myAliases: myAliases)
+        }
+        let envelopeData: Data?
+        do {
+            if let forwardEnvelope {
+                envelopeData = try forwardEnvelope.encoded()
+            } else if let replyMetadata {
+                envelopeData = try JSONEncoder().encode(StoredReplyEnvelope(replyMetadata))
+            } else {
+                envelopeData = nil
+            }
+        } catch {
+            Log.error("Failed to persist optimistic send state", category: .message, error: error)
+            throw SendError.optimisticCreationFailed
+        }
+        let request = OffMainOptimisticGraphRequest(
+            target: target,
+            messageID: UUID().uuidString,
+            recipients: recipients,
+            body: body,
+            subject: subject,
+            threadId: threadId,
+            chatPreviewText: optimisticChatPreviewText(from: chatPreviewText),
+            senderEmail: senderEmail ?? authSession.userEmail,
+            senderName: senderName ?? authSession.userName,
+            conversationDisplayName: optimisticConversationDisplayName(for: recipients),
+            now: OptimisticSendStampPolicy.startingNow(
+                device: stampClock.deviceNow(),
+                estimatedServer: stampClock.estimatedServerNow()
+            ),
+            envelopeData: envelopeData,
+            removesReplyDraft: forwardEnvelope == nil && replyMetadata != nil
+        )
+        return try await writeOptimisticGraphOffMain(request)
     }
 
     /// Where this send will look for its conversation, and the stored
@@ -1870,7 +2010,7 @@ private struct OptimisticSendAnchor: Sendable {
     let storedConversationIDs: Set<NSManagedObjectID>
 }
 
-private struct OptimisticSendMutationSnapshot {
+struct OptimisticSendMutationSnapshot {
     let optimisticMessageID: String
     let conversationID: UUID?
     let conversationURI: String?
