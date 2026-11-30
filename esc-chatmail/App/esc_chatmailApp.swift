@@ -351,6 +351,10 @@ struct esc_chatmailApp: App {
     private func configureBackgroundTasks() {
         #if os(iOS)
         BackgroundSyncManager.shared.registerBackgroundTasks()
+        // The mailbox-wide launch passes' power-only processing task: registered here, before
+        // anything can submit it, which only `MailboxLaunchPassService` does once a session
+        // has started the passes.
+        _ = LaunchRepairBackgroundTask.shared
         #endif
         // Constructing the singleton registers the three maintenance launch
         // handlers. BGTaskScheduler only delivers a task whose handler was

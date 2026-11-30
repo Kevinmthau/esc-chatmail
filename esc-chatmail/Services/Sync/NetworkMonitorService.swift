@@ -31,7 +31,7 @@ import Network
 /// for the rest of the process. Only `deinit` cancels it, for an instance
 /// nothing holds any more; `shared` is never released.
 ///
-/// `@unchecked Sendable`: `lock` guards `status` and `subscribers`.
+/// `@unchecked Sendable`: `lock` guards `status`, `isConstrained` and `subscribers`.
 /// `NWPathMonitor` delivers updates on `queue`, and subscribers are yielded to
 /// outside the lock.
 final class NetworkMonitorService: SyncNetworkPathMonitoring, @unchecked Sendable {
@@ -49,6 +49,8 @@ final class NetworkMonitorService: SyncNetworkPathMonitoring, @unchecked Sendabl
     private let lock = NSLock()
     /// nil until the first path update.
     private var status: NWPath.Status?
+    /// Low Data Mode on the last path reported; false until the first.
+    private var isConstrained = false
     private var subscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     /// Starts a system `NWPathMonitor`.
@@ -56,7 +58,7 @@ final class NetworkMonitorService: SyncNetworkPathMonitoring, @unchecked Sendabl
         let monitor = NWPathMonitor()
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.pathDidChange(to: path.status, isExpensive: path.isExpensive)
+            self?.pathDidChange(to: path.status, isExpensive: path.isExpensive, isConstrained: path.isConstrained)
         }
         monitor.start(queue: DispatchQueue(label: "NetworkMonitor"))
     }
@@ -76,6 +78,10 @@ final class NetworkMonitorService: SyncNetworkPathMonitoring, @unchecked Sendabl
         lock.withLock { Self.isUsable(status) }
     }
 
+    var isPathConstrained: Bool {
+        lock.withLock { isConstrained }
+    }
+
     /// A status not reported yet is usable, as `OutboundNetworkPathMonitor`
     /// reads it.
     static func isUsable(_ status: NWPath.Status?) -> Bool {
@@ -85,15 +91,16 @@ final class NetworkMonitorService: SyncNetworkPathMonitoring, @unchecked Sendabl
 
     /// Records a path update, in the handler's own call, and yields to every
     /// subscriber when it turns a known-unsatisfied path usable.
-    func pathDidChange(to newStatus: NWPath.Status, isExpensive: Bool = false) {
+    func pathDidChange(to newStatus: NWPath.Status, isExpensive: Bool = false, isConstrained: Bool = false) {
         let edgeSubscribers: [AsyncStream<Void>.Continuation] = lock.withLock {
             let wasUsable = Self.isUsable(status)
             status = newStatus
+            self.isConstrained = isConstrained
             guard !wasUsable, Self.isUsable(newStatus) else { return [] }
             return Array(subscribers.values)
         }
         edgeSubscribers.forEach { $0.yield() }
-        Log.debug("Network status: \(newStatus), expensive: \(isExpensive)", category: .general)
+        Log.debug("Network status: \(newStatus), expensive: \(isExpensive), constrained: \(isConstrained)", category: .general)
     }
 
     func usablePathReturns() -> AsyncStream<Void> {

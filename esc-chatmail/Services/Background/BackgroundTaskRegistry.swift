@@ -239,7 +239,9 @@ final class BackgroundTaskRegistry {
     /// as `setTaskCompleted` returns.
     ///
     /// The next request is submitted before the completion, for the same
-    /// reason.
+    /// reason, except for a task registered not to be
+    /// (`BackgroundTaskConfiguration.reschedulesAfterEachRun`), whose handler
+    /// submits it again itself where it has work left.
     ///
     /// Closure-based, as `BackgroundSyncManager.runBackgroundTaskOperation`
     /// is, because `BGTask` has no public initializer for a test to use.
@@ -283,7 +285,9 @@ final class BackgroundTaskRegistry {
         Task {
             let handlerOutcome = await worker.value
             // Reschedule for next time
-            self.schedule(identifier)
+            if self.taskConfigurations[identifier]?.reschedulesAfterEachRun ?? true {
+                self.schedule(identifier)
+            }
             completionLatch.complete(success: handlerOutcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
                 journal.record(
@@ -300,12 +304,14 @@ final class BackgroundTaskRegistry {
     }
 
     /// The journal's word for a handler's outcome: a run that left the store closed is
-    /// `storeMigrationDeferred`, though iOS is told success.
+    /// `storeMigrationDeferred`, and one that declined for a sign-out `signedOut`, though iOS
+    /// is told success for both.
     static func journalOutcome(for handlerOutcome: BackgroundTaskHandlerOutcome) -> BackgroundRunOutcome {
         switch handlerOutcome {
         case .succeeded: return .maintenanceSucceeded
         case .failed: return .maintenanceFailed
         case .storeMigrationDeferred: return .storeMigrationDeferred
+        case .signedOut: return .signedOut
         }
     }
 

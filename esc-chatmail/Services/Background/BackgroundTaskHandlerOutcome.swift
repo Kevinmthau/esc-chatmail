@@ -9,6 +9,9 @@ enum BackgroundTaskHandlerOutcome: Equatable, Sendable {
     /// The launch's preparation left the store closed (`BackgroundLaunchReadiness
     /// .storeMigrationDeferred`): nothing done, reported as success, journaled with the reason.
     case storeMigrationDeferred(BackgroundStoreAdmission.DeclineReason)
+    /// The device is signed out for good, a sign-out interrupted before its store reset
+    /// included (`AuthSession.isDurablySignedOut()`): nothing done, reported as success.
+    case signedOut
 
     /// The reason a run that left the store closed gives its journal entry.
     var storeDeferralReason: BackgroundStoreAdmission.DeclineReason? {
@@ -19,7 +22,7 @@ enum BackgroundTaskHandlerOutcome: Equatable, Sendable {
     /// What the system is told.
     var reportsSuccess: Bool {
         switch self {
-        case .succeeded, .storeMigrationDeferred:
+        case .succeeded, .storeMigrationDeferred, .signedOut:
             return true
         case .failed:
             return false

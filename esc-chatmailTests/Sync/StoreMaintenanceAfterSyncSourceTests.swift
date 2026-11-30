@@ -61,10 +61,11 @@ final class StoreMaintenanceAfterSyncSourceTests: XCTestCase {
     // What the completion answers is run for real in
     // `ForegroundSyncCoordinatorTests.testCompletion_answersWhetherAContinuationWasQueued`.
     //
-    // Revert-check: `completion(result.hasDurableContinuation)` back to
-    // `completion(result.needsFollowUp)`. A held run then queues up to three
-    // forced runs at once, which spend the escape hatch's strikes in one
-    // chain (architecture review 2026-11, sync-engine#2). What the signal is
+    // Revert-check: `needsFollowUp` read here in place of the summary's
+    // `hasDurableContinuation` (`ForegroundSyncRunSummary.init(_:)`, whose
+    // mapping `ForegroundSyncRunSummaryTests` pins). A held run then queues up
+    // to three forced runs at once, which spend the escape hatch's strikes in
+    // one chain (architecture review 2026-11, sync-engine#2). What the signal is
     // for each kind of run is pinned in `IncrementalSyncCursorTests`
     // (`testFetchFailuresFreezeCursorBelowEscapeThreshold`,
     // `testTruncatedSliceThatHolds_hasNoDurableContinuation` and their
@@ -78,7 +79,7 @@ final class StoreMaintenanceAfterSyncSourceTests: XCTestCase {
             "The foreground queues a continuation on a staged token, never on a held run"
         )
         let completion = try XCTUnwrap(
-            foreground.range(of: "let continuationQueued = completion(result.hasDurableContinuation)")
+            foreground.range(of: "let continuationQueued = completion(ForegroundSyncRunSummary(result))")
         )
         let yield = try XCTUnwrap(foreground.range(of: "guard !continuationQueued else { return }"))
         let maintenance = try XCTUnwrap(foreground.range(of: "runStoreMaintenanceAfterSync()"))

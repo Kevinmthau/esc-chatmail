@@ -151,6 +151,42 @@ struct ChatReplyDraftStore {
         )
     }
 
+    /// Writes a composer's draft over a stored draft that composer never
+    /// loaded, keeping the stored one: its text first, then the composer's,
+    /// and the composer's destination where it has one.
+    ///
+    /// `saveMergingUnsentReply` with the roles swapped, for a composer opened
+    /// while a reply of the chat was unpersisted, whose saves were held until
+    /// that send ended (`ChatViewModel.saveReplyDraftHeldForUnpersistedSend`).
+    /// By then the stored draft can be that reply, failed and merged in with
+    /// no composer on screen, and the composer's text is the newer one: the
+    /// result is what the composer's save followed by that merge would have
+    /// left. Throws, writing nothing, when the stored draft cannot be read.
+    func saveKeepingStoredDraft(
+        _ newer: StoredChatReplyDraft,
+        attachments: [Attachment],
+        conversationID: UUID,
+        persist: Bool = true
+    ) throws {
+        let stored = try load(conversationID: conversationID)
+        let draft = stored.map { stored in
+            ChatReplyRestorePolicy.mergedDraft(
+                unsent: stored.0,
+                stored: newer,
+                storedHasAttachments: !attachments.isEmpty
+            )
+        } ?? newer
+        try save(
+            draft,
+            attachments: ChatReplyRestorePolicy.restoredAttachments(
+                unsent: stored?.1 ?? [],
+                addedSinceSend: attachments
+            ),
+            conversationID: conversationID,
+            persist: persist
+        )
+    }
+
     /// Called inside the optimistic-message transaction, after its attachments
     /// have been adopted. A crash leaves either the draft or the durable send.
     func remove(conversationID: UUID) throws {
