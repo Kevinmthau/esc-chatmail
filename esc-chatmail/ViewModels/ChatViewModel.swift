@@ -1311,7 +1311,12 @@ final class ChatViewModel: ObservableObject {
         }
         if let presented = composerDirectory.presentedComposer(for: conversationObjectID),
            presented !== self {
-            presented.adoptUnsentReply(snapshot, typedSinceSend: typedSinceSend, notice: notice)
+            presented.adoptUnsentReply(
+                snapshot,
+                typedSinceSend: typedSinceSend,
+                notice: notice,
+                isNewerThanComposer: isNewerThanStoredDraft
+            )
             unpersistedSend?.end()
             return
         }
@@ -1338,7 +1343,15 @@ final class ChatViewModel: ObservableObject {
         for reply in replies {
             if let presented = composerDirectory.presentedComposer(for: conversationObjectID),
                presented !== self {
-                presented.adoptUnsentReply(reply.snapshot, typedSinceSend: reply.typedSinceSend, notice: reply.notice)
+                // A composer opened while this waited for the gate. A held
+                // save's text is newer than the stored draft it may have
+                // loaded, so it goes after that, as in the store.
+                presented.adoptUnsentReply(
+                    reply.snapshot,
+                    typedSinceSend: reply.typedSinceSend,
+                    notice: reply.notice,
+                    isNewerThanComposer: reply.isNewerThanStoredDraft
+                )
                 continue
             }
             guard conversation.managedObjectContext === viewContext, !conversation.isDeleted else {
@@ -1363,19 +1376,39 @@ final class ChatViewModel: ObservableObject {
 
     /// Takes a reply that another view model for this conversation, whose
     /// screen is gone, could not send (or text it received after a send tap).
+    ///
+    /// `isNewerThanComposer` is a held draft save's hand-off
+    /// (`saveReplyDraftHeldForUnpersistedSend`), and its text goes after
+    /// what this composer holds, which can be the stored draft it loaded: an
+    /// older reply that failed while the hand-off waited for the gate. That
+    /// is the order the store's merge keeps
+    /// (`ChatReplyDraftStore.saveKeepingStoredDraft`), and the composer
+    /// keeps its own destination, as it does for typed text in
+    /// `restoreUnsentReply`. Restored as an unsent reply, the held text went
+    /// first.
     private func adoptUnsentReply(
         _ snapshot: ChatReplySendSnapshot,
         typedSinceSend: String,
-        notice: UnsentReplyNotice
+        notice: UnsentReplyNotice,
+        isNewerThanComposer: Bool = false
     ) {
-        restoreUnsentReply(ChatReplySendSnapshot(
-            replyText: ChatReplyRestorePolicy.restoredText(
-                unsentText: snapshot.replyText,
-                typedSinceSend: typedSinceSend
-            ),
-            attachments: snapshot.attachments,
-            target: snapshot.target
-        ))
+        let text = ChatReplyRestorePolicy.restoredText(
+            unsentText: snapshot.replyText,
+            typedSinceSend: typedSinceSend
+        )
+        if isNewerThanComposer, composerState.hasDraftContent {
+            replyText = ChatReplyRestorePolicy.mergedStoredText(unsentText: replyText, storedText: text)
+            composerState.attachments = ChatReplyRestorePolicy.restoredAttachments(
+                unsent: composerState.attachments,
+                addedSinceSend: snapshot.attachments
+            )
+        } else {
+            restoreUnsentReply(ChatReplySendSnapshot(
+                replyText: text,
+                attachments: snapshot.attachments,
+                target: snapshot.target
+            ))
+        }
         if case .notSent(let alertMessage) = notice {
             sendErrorAlert = ChatSendErrorAlert(
                 title: "Reply Not Sent",
@@ -1581,6 +1614,13 @@ final class ChatViewModel: ObservableObject {
         // debounce saved. The save is still owed, and is made when the send
         // ends (`saveReplyDraftHeldForUnpersistedSend`). The composer that is
         // sending never gets here (`isSending`).
+        //
+        // A trade-off, chosen: until the send ends, what this composer holds
+        // is in memory only, so a process killed in that window loses it,
+        // where before it lost the reply being sent. The window is narrow:
+        // this save queues behind the send's own turn in the cleanup gate, so
+        // it is refused only while the send is still preparing (read from the
+        // code, not measured).
         guard !composerDirectory.hasUnpersistedSend(for: conversationObjectID) else {
             replyDraftSaveIsOwed = true
             composerChangedSinceDraftRead = true
@@ -1647,7 +1687,9 @@ final class ChatViewModel: ObservableObject {
     /// - Off screen: merged into the stored draft after what it holds
     ///   (`handOffUnsentReply`, `isNewerThanStoredDraft`). The stored draft
     ///   can hold a failed reply this composer never saw, which a save would
-    ///   replace. An empty composer has nothing to add.
+    ///   replace. An empty composer has nothing to add. A composer opened
+    ///   while the hand-off waits for the gate takes the text instead, after
+    ///   what it loaded (`adoptUnsentReply`, `isNewerThanComposer`).
     func saveReplyDraftHeldForUnpersistedSend() {
         guard composerDirectory.ownsDraft(
             generation: composerPresentationGeneration,

@@ -3705,6 +3705,87 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    func testReplyDraft_chatOpenedBeforeHeldSaveIsHandedOver_putsTheHeldTextAfterTheFailedReply() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        coordinator.suspendsBeforePersistence = true
+        coordinator.sendErrorBeforePersistence = MockChatSendError.preflightFailed
+        viewModel.replyText = "Not sent"
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+
+        // Opened, typed into and left while the first reply is unpersisted:
+        // its save is held for the send.
+        var held: ChatViewModel? = fixture.reopenChat()
+        held?.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        held?.replyText = "Typed while it was sending"
+        held?.composerDidDisappear()
+        await held?.waitForScheduledReplyDraftSave()
+        held = nil
+
+        // The send fails with no composer on screen. Its merge into the stored
+        // draft waits behind a held queue, and a second holder is queued
+        // behind the merge, so that the hand-off of the held save, which the
+        // merge's end queues, waits behind that second holder.
+        let firstQueue = await holdDraftWriteQueue(of: serializer)
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNil(result)
+        await waitUntil(timeout: 3) { tracker.hasOutstandingWrites }
+        let (secondEnqueued, secondEnqueuedContinuation) = AsyncStream<Void>.makeStream()
+        let (secondHeld, secondHeldContinuation) = AsyncStream<Void>.makeStream()
+        let (secondRelease, secondReleaseContinuation) = AsyncStream<Void>.makeStream()
+        let secondHolder = Task {
+            await serializer.performCleanupSensitiveMutation(onEnqueued: {
+                secondEnqueuedContinuation.finish()
+            }) {
+                secondHeldContinuation.finish()
+                for await _ in secondRelease {}
+            }
+        }
+        for await _ in secondEnqueued {}
+        firstQueue.release()
+        await firstQueue.holder.value
+        for await _ in secondHeld {}
+        XCTAssertEqual(
+            try draftStore.load(conversationID: fixture.conversation.id)?.0.text,
+            "Not sent",
+            "The failed reply must be merged first, or this is not the case under test"
+        )
+
+        // The chat is opened before the hand-off runs. Nothing is owed any
+        // more and no send is unpersisted, so the composer loads the failed
+        // reply from the store.
+        let reopened = fixture.reopenChat()
+        XCTAssertEqual(reopened.replyText, "Not sent")
+
+        // The hand-off then finds this composer on screen and gives it the
+        // held text.
+        secondReleaseContinuation.finish()
+        await secondHolder.value
+        await waitUntil { !tracker.hasOutstandingWrites }
+        await reopened.waitForScheduledReplyDraftSave()
+
+        // Revert-check: dropping `isNewerThanComposer: reply.isNewerThanStoredDraft`
+        // from the adopt branch of `ChatViewModel.mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`
+        // puts the newer text first: "Typed while it was sending\nNot sent",
+        // in the composer and in the store.
+        XCTAssertEqual(reopened.replyText, "Not sent\nTyped while it was sending")
+        XCTAssertEqual(
+            try draftStore.load(conversationID: fixture.conversation.id)?.0.text,
+            "Not sent\nTyped while it was sending"
+        )
+    }
+
     // MARK: - Archive / Report Spam during a reply send
 
     /// A chat whose Archive and Report Spam run through a real `MessageActions`

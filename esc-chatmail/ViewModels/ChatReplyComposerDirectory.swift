@@ -34,15 +34,23 @@ import CoreData
 /// that window restored that text, so the sent reply reappeared, ready to be
 /// sent twice, or was doubled when a failed send handed it over too.
 ///
-/// Nor may any composer write the stored draft in that window, because it
-/// is the reply's only durable copy. A draft save that finds a send of the
-/// conversation unpersisted writes nothing and is held here
+/// Nor may a composer's draft save write the stored draft in that window,
+/// because it is the reply's only durable copy. A draft save that finds a
+/// send of the conversation unpersisted writes nothing and is held here
 /// (`holdDraftSave`), and the last of those sends to end makes it
 /// (`endUnpersistedSend`). Until 2026-11-29 a composer opened in the window
 /// started empty and saved anyway: the chat's load gives it an automatic
 /// reply target (`ChatViewModel.initializeReplyingTo`), the debounce saved
 /// that change 350 ms later, and the empty save removed the stored copy, so
 /// a process killed before the send persisted lost the reply.
+///
+/// Only saves are held. Two other writers of the stored draft are not fenced
+/// yet, and a composer opened in the window can reach both (read from the
+/// code, not run): Discard Draft (`ChatViewModel.discardReplyDraft`, through
+/// `ChatReplyDraftStore.discard`) deletes the reply being sent with the
+/// attachments no message owns yet, and Edit and resend of a failed message
+/// (`ChatViewModel.editFailedReply`, through `ChatReplyDraftStore.recover`)
+/// writes the failed message's text over it.
 ///
 /// And it is what the Mac's quit asks about drafts: it makes the saves the
 /// on-screen composers' debounce still owes (`flushPresentedDraftsForTermination`),
