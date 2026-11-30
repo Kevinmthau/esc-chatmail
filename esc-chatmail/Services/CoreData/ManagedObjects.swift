@@ -31,6 +31,9 @@ public class ChatReplyDraft: NSManagedObject {
 public class UnsentComposeDraft: NSManagedObject {
     @NSManaged public var id: UUID
     @NSManaged public var data: Data?
+    /// The forwarded email a Forward draft shows (`StoredComposeDraft.Forward`), apart from
+    /// `data` because it is fixed for the sheet's life and written once (`ComposeDraftStore`).
+    @NSManaged public var forwardData: Data?
     @NSManaged public var updatedAt: Date?
     @NSManaged public var attachments: Set<Attachment>?
 }

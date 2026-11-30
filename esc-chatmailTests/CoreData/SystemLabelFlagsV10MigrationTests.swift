@@ -1,5 +1,4 @@
 import CoreData
-import SQLite3
 import XCTest
 @testable import esc_chatmail
 
@@ -139,21 +138,27 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
         )
     }
 
-    /// Model 10's unsent-draft entity (`UnsentComposeDraft`) is added with nothing
-    /// renumbered: the migration makes its table and the attachments' key to it, and the
-    /// label join table keeps its name, its rows and its root page. Core Data numbers
-    /// entities by name, so a new entity named before others renumbers them: named
-    /// `ComposeDraft`, it made `Z_7MESSAGES` `Z_8MESSAGES`, and the migration copied every
-    /// join row into it.
+    /// Model 10's unsent-draft entity (`UnsentComposeDraft`) is added with nothing renumbered:
+    /// the migration makes its table, and the label join table keeps its name, its root page
+    /// and every row. Core Data numbers entities by name, so a new entity named before others
+    /// renumbers them: named `ComposeDraft`, it made `Z_7MESSAGES` `Z_8MESSAGES`, and the
+    /// migration copied every join row into it. The load's conversion is left out here, since
+    /// it removes the system labels' join rows. Whether `ZATTACHMENT`, which gains the key to
+    /// the draft, is rebuilt is logged (`V10-DRAFT-MIGRATION`) and not asserted: iOS 26
+    /// rebuilt it for model 9 (`InverselessSelfEdgeV9MigrationTests`), and the iOS 27.0
+    /// simulator alters it in place.
     ///
     /// Revert-check: name the entity `ComposeDraft` again in model 10 (`Z_7MESSAGES` is gone).
     func testV9Store_migrates_addingTheDraftTable_andRenumberingNoEntity() async throws {
         let storeURL = try makeV9Store()
-        let tablesBefore = try tableNames(inStoreAt: storeURL)
-        XCTAssertTrue(tablesBefore.contains("Z_7MESSAGES"), "Positive control: model 9's label join table")
+        let rootPagesBefore = try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
+        XCTAssertNotNil(rootPagesBefore["Z_7MESSAGES"], "Positive control: model 9's label join table")
+        let joinRowsBefore = try StoreSchemaInspection.rowCount(ofTable: "Z_7MESSAGES", inStoreAt: storeURL)
+        XCTAssertGreaterThan(joinRowsBefore, 0)
 
         let stack = CoreDataStack(
-            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL)
+            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
+            convertSystemLabels: { _, _, _ in SystemLabelFlagConversion.Outcome() }
         )
         let container = stack.persistentContainer
         try await stack.waitForStoreToLoad(timeout: 10)
@@ -161,34 +166,12 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
             try container.persistentStoreCoordinator.remove(store)
         }
 
-        let tablesAfter = try tableNames(inStoreAt: storeURL)
-        XCTAssertEqual(tablesAfter.subtracting(tablesBefore), ["ZUNSENTCOMPOSEDRAFT"])
-        XCTAssertTrue(tablesAfter.contains("Z_7MESSAGES"), "The label join table keeps its name")
-    }
-
-    private func tableNames(inStoreAt storeURL: URL) throws -> Set<String> {
-        var handle: OpaquePointer?
-        let opened = sqlite3_open_v2(storeURL.path, &handle, SQLITE_OPEN_READONLY, nil)
-        defer { sqlite3_close(handle) }
-        guard opened == SQLITE_OK, let handle else {
-            throw NSError(domain: "SystemLabelFlagsV10MigrationTests", code: Int(opened))
-        }
-        var statement: OpaquePointer?
-        let prepared = sqlite3_prepare_v2(
-            handle,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z%'",
-            -1,
-            &statement,
-            nil
-        )
-        defer { sqlite3_finalize(statement) }
-        XCTAssertEqual(prepared, SQLITE_OK)
-        var names: Set<String> = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let name = sqlite3_column_text(statement, 0) else { continue }
-            names.insert(String(cString: name))
-        }
-        return names
+        let rootPagesAfter = try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
+        XCTAssertEqual(Set(rootPagesAfter.keys).subtracting(rootPagesBefore.keys), ["ZUNSENTCOMPOSEDRAFT"])
+        XCTAssertEqual(rootPagesAfter["Z_7MESSAGES"], rootPagesBefore["Z_7MESSAGES"], "The label join table is neither renamed nor copied")
+        XCTAssertEqual(try StoreSchemaInspection.rowCount(ofTable: "Z_7MESSAGES", inStoreAt: storeURL), joinRowsBefore)
+        let rebuilt = StoreSchemaInspection.rebuiltTables(before: rootPagesBefore, after: rootPagesAfter)
+        print("V10-DRAFT-MIGRATION rebuilt tables: \(rebuilt)")
     }
 
     /// Revert-check: the `systemRows` check in

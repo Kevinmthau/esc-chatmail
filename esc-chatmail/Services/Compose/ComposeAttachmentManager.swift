@@ -136,9 +136,13 @@ final class ComposeAttachmentManager: ObservableObject {
     func removeAttachment(_ attachment: Attachment) {
         guard let index = attachments.firstIndex(of: attachment) else { return }
         let removed = attachments.remove(at: index)
-        deleteDraftAttachment(removed)
+        deleteDraftAttachment(removed, removedByTheUser: true)
     }
 
+    /// Deletes the attachments the sheet holds and lets the sheet's leases go, except the ones
+    /// the stored compose draft owns (`Attachment.composeDraft`): a draft kept over a quit or a
+    /// teardown is opened again with them. A draft the user discards is removed first
+    /// (`ComposeViewModel.discard`), which takes them off it, so this then deletes them too.
     func clear() {
         for attachment in attachments + inlineAttachments { deleteDraftAttachment(attachment) }
         attachments.removeAll()
@@ -206,14 +210,26 @@ final class ComposeAttachmentManager: ObservableObject {
         }
     }
 
-    private func deleteDraftAttachment(_ attachment: Attachment) {
+    /// Deletes an attachment the sheet holds that no message or reply draft owns: its row and,
+    /// for a file the app made (`local_`), its files and lease. One the stored compose draft
+    /// owns (`composeDraft`) is left whole, unless the user removed it from the sheet: then its
+    /// row goes and its files stay, because the store names them until the sheet's next draft
+    /// save commits the deletion, and the orphan sweeps remove them after. Until 2026-11-30 a
+    /// Mac quit kept the stored draft and deleted its files here, and the draft opened again
+    /// with an attachment that had no file (architecture review 2026-11,
+    /// outbound-and-actions#5's review).
+    private func deleteDraftAttachment(_ attachment: Attachment, removedByTheUser: Bool = false) {
         guard !attachment.isDeleted,
               attachment.managedObjectContext === viewContext,
               attachment.message == nil,
               attachment.replyDraft == nil else { return }
+        let storedDraftOwnsIt = attachment.composeDraft != nil
+        guard !storedDraftOwnsIt || removedByTheUser else { return }
         if let attachmentID = attachment.attachmentId, attachmentID.hasPrefix("local_") {
-            AttachmentPaths.deleteFile(at: attachment.localURLValue)
-            AttachmentPaths.deleteFile(at: attachment.previewURLValue)
+            if !storedDraftOwnsIt {
+                AttachmentPaths.deleteFile(at: attachment.localURLValue)
+                AttachmentPaths.deleteFile(at: attachment.previewURLValue)
+            }
             leaseRegistry.remove(sessionID: sessionID, attachmentID: attachmentID)
         }
         viewContext.delete(attachment)

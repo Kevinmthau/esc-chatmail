@@ -41,7 +41,13 @@ final class ComposeViewModel: ObservableObject {
     private(set) var lastSentConversationReference: ConversationReference?
     private var hasSetupMode = false
     private var forwardSetupFailed = false
+    /// The user discarded the sheet while it was sending: the send's end removes the draft.
     private var discardAfterSend = false
+    /// The sheet ended while it was sending, without the user's discard: the send's end keeps
+    /// the draft (`keepStoredDraftAndLetGo`).
+    private var endedDuringSend = false
+    /// Set once the sheet has ended: the user's discard, a send that took the draft over, or a
+    /// teardown that kept it. Nothing is saved or sent after it.
     private var hasDiscarded = false
     /// The appearance the preview was last asked for. A build publishes only while it is
     /// still this one, because a build cannot be cancelled and builds finish in any order.
@@ -534,7 +540,14 @@ final class ComposeViewModel: ObservableObject {
     /// discard or a sign-out writes nothing that was sent, discarded or another account's.
     private func writeDraftWithoutCleanupInterleaving() throws {
         guard isPresentedOnScreen, sheetDirectory.presented === self,
-              !isSending, !hasDiscarded, !forwardSetupFailed,
+              !isSending, !hasDiscarded else { return }
+        try writeSheetAsItsDraft()
+    }
+
+    /// The draft as the sheet holds it, or its removal where the sheet holds nothing of the
+    /// user's. Call inside the cleanup-sensitive gate.
+    private func writeSheetAsItsDraft() throws {
+        guard hasSetupMode, !forwardSetupFailed,
               currentAccountEmail() == draftAccountEmail else { return }
         if hasUserEdits {
             try draftStore.save(currentDraftSnapshot(), attachments: draftOwnedAttachments, draftID: draftID)
@@ -543,15 +556,47 @@ final class ComposeViewModel: ObservableObject {
         }
     }
 
-    /// Removes the sheet's stored draft: it was cancelled or swiped away. Not while the app
-    /// quits, when SwiftUI takes the sheet down unasked.
-    private func removeStoredDraft() {
-        guard !sheetDirectory.isTerminating else { return }
+    /// The sheet ended without the user's discard: its last edits are saved, and its attachments
+    /// go except the ones the stored draft owns, which it is opened again with. Its save runs
+    /// unless another sheet is on screen by then, whose draft is the one kept.
+    private func keepStoredDraftAndLetGo() {
         draftSaveTask?.cancel()
         let write = draftWriteTracker.beginWrite()
-        draftSaveTask = Task { [weak self] in
+        // The sheet is gone, and its attachments must be let go whatever becomes of it.
+        draftSaveTask = Task { [self] in
             defer { write.end() }
-            await self?.discardStoredDraft()
+            do {
+                try await draftSerializer.performThrowingCleanupSensitiveMutation { [self] in
+                    try await writeFinalDraftWithoutCleanupInterleaving()
+                }
+            } catch is CancellationError {
+            } catch {
+                Log.error("Failed to save the compose draft as its sheet ended", category: .message, error: error)
+            }
+            attachmentManager.clear()
+        }
+    }
+
+    /// The ended sheet's last save, unless another sheet is on screen, whose draft is the one
+    /// kept.
+    private func writeFinalDraftWithoutCleanupInterleaving() throws {
+        guard sheetDirectory.presented == nil || sheetDirectory.presented === self else { return }
+        try writeSheetAsItsDraft()
+    }
+
+    /// The user discarded the sheet: its stored draft is removed, which takes its attachments
+    /// off it, and then every attachment the sheet holds is deleted. The removal waits while the
+    /// app quits, when nothing removes the stored draft.
+    private func removeStoredDraftAndAttachments() {
+        draftSaveTask?.cancel()
+        let write = draftWriteTracker.beginWrite()
+        // Held to the end, so the attachments are deleted after the draft is gone.
+        draftSaveTask = Task { [self] in
+            defer { write.end() }
+            if !sheetDirectory.isTerminating {
+                await discardStoredDraft()
+            }
+            attachmentManager.clear()
         }
     }
 
@@ -629,17 +674,35 @@ final class ComposeViewModel: ObservableObject {
         if sheetDirectory.presented === self {
             sheetDirectory.presented = nil
         }
-        discard()
+        presentationEnded()
     }
 
+    /// The sheet is gone, and the user did not discard it: swiped away, or taken down unasked
+    /// (a sign-out or a revoked session closing the mailbox, a chat popped under its Forward,
+    /// the app quitting). SwiftUI tells none of these from a swipe, so each keeps the stored
+    /// draft, with the sheet's last edits (`keepStoredDraftAndLetGo`): a draft kept that was
+    /// not wanted costs far less than text lost. Only the user's own discard removes it. After
+    /// a discard or a send, which ended the sheet already, it does nothing.
+    func presentationEnded() {
+        if isSending {
+            endedDuringSend = true
+            return
+        }
+        guard !hasDiscarded else { return }
+        hasDiscarded = true
+        keepStoredDraftAndLetGo()
+    }
+
+    /// The user's own discard: Cancel, the close button, the Mac's confirmed discard. The stored
+    /// draft goes, and the sheet's attachments with it. During a send it waits for the send's
+    /// end, which writes the draft back first when it rolls back to the composer.
     func discard() {
         if isSending {
             discardAfterSend = true
         } else {
             guard !hasDiscarded else { return }
             hasDiscarded = true
-            attachmentManager.clear()
-            removeStoredDraft()
+            removeStoredDraftAndAttachments()
         }
     }
 
@@ -650,10 +713,14 @@ final class ComposeViewModel: ObservableObject {
         isSending = true
         defer {
             isSending = false
-            if discardAfterSend, !hasDiscarded {
-                hasDiscarded = true
-                attachmentManager.clear()
-                removeStoredDraft()
+            if !hasDiscarded {
+                if discardAfterSend {
+                    hasDiscarded = true
+                    removeStoredDraftAndAttachments()
+                } else if endedDuringSend {
+                    hasDiscarded = true
+                    keepStoredDraftAndLetGo()
+                }
             }
         }
         errorAlert = nil

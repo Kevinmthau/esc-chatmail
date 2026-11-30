@@ -44,10 +44,11 @@ enum StoreSchemaInspection {
         }
     }
 
-    /// The tables whose root page changed between two readings: the ones a migration copied
-    /// into a new table, where one it altered in place keeps its page.
+    /// The tables of the first reading whose root page changed by the second: the ones a
+    /// migration copied into a new table, where one it altered in place keeps its page. A table
+    /// the migration made is not among them.
     static func rebuiltTables(before: [String: Int64], after: [String: Int64]) -> [String] {
-        after.filter { table, rootPage in before[table] != rootPage }.keys.sorted()
+        after.filter { table, rootPage in before[table].map { $0 != rootPage } ?? false }.keys.sorted()
     }
 
     /// The indexes `model` declares, as SQLite names them, by table: each
@@ -159,6 +160,23 @@ enum StoreSchemaInspection {
             indexes[String(cString: table), default: []].insert(String(cString: name))
         }
         return indexes
+    }
+
+    /// How many rows `table` holds. `table` is a name the test spells, never input.
+    static func rowCount(ofTable table: String, inStoreAt storeURL: URL) throws -> Int {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(storeURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(handle) }
+        guard opened == SQLITE_OK, let handle else {
+            throw SQLiteOpenFailure(code: opened)
+        }
+        var statement: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM \"\(table)\"", -1, &statement, nil)
+        defer { sqlite3_finalize(statement) }
+        guard prepared == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW else {
+            throw SQLiteOpenFailure(code: prepared)
+        }
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     struct SQLiteOpenFailure: Error {

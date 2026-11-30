@@ -150,6 +150,87 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertTrue(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).fetchAll().isEmpty)
     }
 
+    /// An admission whose marker write throws leaves the send before the barrier, and its
+    /// rollback to the composer writes the draft back: a draft or a send, never neither
+    /// (the reviewer's probe B, where the forward's recovered message is missing).
+    ///
+    /// Revert-check: forget the hand-off before `recordRemoteSendState` in
+    /// `GmailSendService.recordRemoteSendAdmission` (no draft and no message are left).
+    func testAdmissionWhoseMarkerWriteFails_thenTheRollback_writesTheDraftBack() async throws {
+        let draftID = UUID()
+        let forwardSnapshot = StoredComposeDraft(
+            kind: .forward,
+            recipients: [.init(email: Self.recipient, displayName: nil)],
+            recipientInput: "",
+            subject: "Fwd: x",
+            body: "Note",
+            forward: .init(plainTextBody: "Original", htmlBody: nil, recoveredMessageID: "missing-source")
+        )
+        try store.save(forwardSnapshot, attachments: [], draftID: draftID)
+        let service = GmailSendService(viewContext: context)
+        let handle = try await service.createOptimisticMessage(
+            to: [Self.recipient],
+            body: "Note",
+            subject: "Fwd: x",
+            attachments: [],
+            optimisticConversation: .participantHash(calculateParticipantHash(from: [normalizedEmail(Self.recipient)])),
+            forwardEnvelope: StoredForwardEnvelope(
+                recipientEmails: [Self.recipient],
+                subject: "Fwd: x",
+                authoredBody: "Note",
+                forwardedPlainTextBody: "Original",
+                forwardedHTMLBody: nil,
+                replacingUnsentMessageID: "missing-source"
+            ),
+            composeDraft: ComposeDraftHandOff(draftID: draftID, snapshot: forwardSnapshot)
+        )
+        XCTAssertTrue(try store.fetchAll().isEmpty, "Positive control: the optimistic save took the draft")
+
+        XCTAssertThrowsError(
+            try service.recordRemoteSendAdmission(optimisticMessageID: handle.optimisticMessageID),
+            "Positive control: the marker write is refused"
+        )
+        service.rollbackOptimisticMessageBeforeTransmission(byID: handle.optimisticMessageID, fallbackAttachmentReferences: [])
+
+        let fresh = stack.makeMainQueueViewContext()
+        let restored = try XCTUnwrap(try ComposeDraftStore(context: fresh).loadNewest())
+        XCTAssertEqual(restored.draftID, draftID)
+        XCTAssertEqual(restored.snapshot, forwardSnapshot)
+        XCTAssertEqual(try fresh.count(for: Message.fetchRequest()), 0)
+    }
+
+    /// A Forward's draft writes the forwarded email once a row: a later save writes the sheet's
+    /// own fields and neither encodes nor writes the forwarded email again, whatever it is
+    /// handed (the sheet hands the same one every time).
+    ///
+    /// Revert-check: drop the `record.forwardData == nil` condition from
+    /// `ComposeDraftStore.write` (the later save writes the other forward over the first).
+    func testForwardDraft_writesTheForwardedEmailOnce() throws {
+        let draftID = UUID()
+        let first = StoredComposeDraft.Forward(plainTextBody: "Original", htmlBody: "<p>Original</p>", recoveredMessageID: nil)
+        let other = StoredComposeDraft.Forward(plainTextBody: "Other", htmlBody: "<p>Other</p>", recoveredMessageID: nil)
+        func forwardSnapshot(body: String, forward: StoredComposeDraft.Forward) -> StoredComposeDraft {
+            StoredComposeDraft(
+                kind: .forward,
+                recipients: [.init(email: Self.recipient, displayName: nil)],
+                recipientInput: "",
+                subject: "Fwd: x",
+                body: body,
+                forward: forward
+            )
+        }
+        try store.save(forwardSnapshot(body: "First", forward: first), attachments: [], draftID: draftID)
+        let record = try XCTUnwrap(try store.fetch(draftID: draftID))
+        XCTAssertNotNil(record.forwardData)
+
+        try store.save(forwardSnapshot(body: "Second", forward: other), attachments: [], draftID: draftID, persist: false)
+
+        XCTAssertEqual(Set(record.changedValues().keys), ["data", "updatedAt"])
+        try context.save()
+        let reopened = try XCTUnwrap(try ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(reopened.snapshot, forwardSnapshot(body: "Second", forward: first))
+    }
+
     // MARK: - The sheet
 
     /// What the user types is saved once the sheet has been still for the debounce.
@@ -173,7 +254,7 @@ final class ComposeDraftTests: XCTestCase {
     /// a sheet no longer on screen.
     ///
     /// Revert-check: drop `currentAccountEmail() == draftAccountEmail` from
-    /// `ComposeViewModel.writeDraftWithoutCleanupInterleaving` (the first save writes).
+    /// `ComposeViewModel.writeSheetAsItsDraft` (the first save writes).
     func testSave_afterTheAccountChanged_orOfASheetTakenDown_writesNothing() async throws {
         let sheet = makeSheet()
         sheet.viewModel.presentationDidAppear()
@@ -194,35 +275,133 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertTrue(try store.fetchAll().isEmpty, "A sheet another has replaced writes nothing")
     }
 
-    /// Cancel or swipe-away removes the stored draft; the same teardown while the app quits does
-    /// not, because SwiftUI takes the sheet down unasked then.
+    /// The Mac's quit keeps the stored draft whole: SwiftUI takes the sheet down as the app quits,
+    /// and the draft is opened again at the next launch with its attachment's row and file.
+    /// Until the review the teardown kept the row's draft and deleted the attachment's file
+    /// (the reviewer's probe A).
     ///
-    /// Revert-check: drop the `isTerminating` guard from `ComposeViewModel.removeStoredDraft`
-    /// (the quit removes the draft).
-    func testDiscard_removesTheDraft_butNotWhileTheAppQuits() async throws {
-        let quitting = makeSheet()
-        quitting.viewModel.presentationDidAppear()
-        quitting.viewModel.setupForMode()
-        quitting.viewModel.body = "Kept over the quit"
-        quitting.viewModel.scheduleDraftSave()
-        await quitting.viewModel.pendingDraftSave?.value
-        XCTAssertEqual(try store.loadNewest()?.snapshot.body, "Kept over the quit", "Positive control: saved")
+    /// Revert-check: drop the `storedDraftOwnsIt` guard from
+    /// `ComposeAttachmentManager.deleteDraftAttachment` (the row is deleted and the file gone).
+    func testQuitTeardown_keepsTheDraft_withItsAttachmentsRowAndFile() async throws {
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        let (attachment, fileURL) = try makeLocalAttachment(named: "notes.txt")
+        sheet.viewModel.addAttachment(attachment)
+        sheet.viewModel.body = "Kept over the quit"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertEqual(try store.loadNewest()?.attachments.map(\.objectID), [attachment.objectID], "Positive control: saved with it")
 
-        quitting.directory.flushForTermination()
-        await quitting.viewModel.pendingDraftSave?.value
-        quitting.viewModel.presentationDidDisappear(isPresented: false)
-        await quitting.viewModel.pendingDraftSave?.value
+        sheet.directory.flushForTermination()
+        await sheet.viewModel.pendingDraftSave?.value
+        sheet.viewModel.presentationDidDisappear(isPresented: false)
+        await sheet.viewModel.pendingDraftSave?.value
+
         XCTAssertEqual(try store.loadNewest()?.snapshot.body, "Kept over the quit")
+        XCTAssertFalse(attachment.isDeleted)
+        XCTAssertEqual(try store.loadNewest()?.attachments.map(\.objectID), [attachment.objectID])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
 
-        let cancelled = makeSheet()
-        cancelled.viewModel.presentationDidAppear()
-        cancelled.viewModel.setupForMode()
-        cancelled.viewModel.body = "Thrown away"
-        cancelled.viewModel.scheduleDraftSave()
-        await cancelled.viewModel.pendingDraftSave?.value
-        cancelled.viewModel.discard()
-        await cancelled.viewModel.pendingDraftSave?.value
+    /// A sheet that goes without the user's discard (a swipe, or a teardown: a sign-out, a
+    /// revoked session, a chat popped under its Forward) keeps its stored draft, with the edits
+    /// made since the last save: SwiftUI tells none of them from a swipe, and a draft kept
+    /// costs less than text lost.
+    ///
+    /// Revert-check: call `discard()` in place of `keepStoredDraftAndLetGo()` in
+    /// `ComposeViewModel.presentationEnded` (the draft is removed); and drop the
+    /// `writeSheetAsItsDraft()` call from `keepStoredDraftAndLetGo` (the stored body is the
+    /// earlier one).
+    func testTeardownWithoutTheUsersDiscard_keepsTheDraft_withTheLastEdits() async throws {
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        let (attachment, fileURL) = try makeLocalAttachment(named: "photo.jpg")
+        sheet.viewModel.addAttachment(attachment)
+        sheet.viewModel.body = "First words"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        sheet.viewModel.body = "First words, and the last ones"
+
+        sheet.viewModel.presentationDidDisappear(isPresented: false)
+        await sheet.viewModel.pendingDraftSave?.value
+
+        let kept = try XCTUnwrap(try store.loadNewest())
+        XCTAssertEqual(kept.snapshot.body, "First words, and the last ones")
+        XCTAssertEqual(kept.attachments.map(\.objectID), [attachment.objectID])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    /// The user's discard removes the stored draft, and then the attachment the draft owned,
+    /// its file included: the removal takes it off the draft first, so nothing spares it.
+    ///
+    /// Revert-check: run `attachmentManager.clear()` before `discardStoredDraft()` in
+    /// `ComposeViewModel.removeStoredDraftAndAttachments` (the draft owns the attachment then,
+    /// so its file is spared and left).
+    func testDiscard_removesTheDraft_andThenTheAttachmentItOwned() async throws {
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        let (attachment, fileURL) = try makeLocalAttachment(named: "notes.txt")
+        sheet.viewModel.addAttachment(attachment)
+        sheet.viewModel.body = "Thrown away"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertNotNil(try store.loadNewest(), "Positive control: saved")
+
+        sheet.viewModel.discard()
+        await sheet.viewModel.pendingDraftSave?.value
+
         XCTAssertTrue(try store.fetchAll().isEmpty)
+        XCTAssertTrue(attachment.isDeleted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    /// Once the app has begun quitting nothing removes the stored draft, not even a discard.
+    ///
+    /// Revert-check: drop the `isTerminating` check from
+    /// `ComposeViewModel.removeStoredDraftAndAttachments` (the draft is removed).
+    func testDiscardWhileTheAppQuits_keepsTheDraft() async throws {
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        sheet.viewModel.body = "Kept over the quit"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+
+        sheet.directory.flushForTermination()
+        await sheet.viewModel.pendingDraftSave?.value
+        sheet.viewModel.discard()
+        await sheet.viewModel.pendingDraftSave?.value
+
+        XCTAssertEqual(try store.loadNewest()?.snapshot.body, "Kept over the quit")
+    }
+
+    /// An attachment the user removes from a sheet whose stored draft owns it: its row goes,
+    /// and its file stays until the next save commits that, because the store names the file
+    /// until then; the orphan sweeps take it after.
+    ///
+    /// Revert-check: drop the `if !storedDraftOwnsIt` around the file deletion in
+    /// `ComposeAttachmentManager.deleteDraftAttachment` (the file is gone while the store still
+    /// names it).
+    func testRemovingAStoredAttachment_deletesItsRow_leavingItsFileToTheSweep() async throws {
+        let sheet = makeSheet()
+        sheet.viewModel.presentationDidAppear()
+        sheet.viewModel.setupForMode()
+        let (attachment, fileURL) = try makeLocalAttachment(named: "notes.txt")
+        sheet.viewModel.addAttachment(attachment)
+        sheet.viewModel.body = "Hello"
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+
+        sheet.viewModel.removeAttachment(attachment)
+
+        XCTAssertTrue(attachment.isDeleted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        sheet.viewModel.scheduleDraftSave()
+        await sheet.viewModel.pendingDraftSave?.value
+        XCTAssertEqual(try store.loadNewest()?.attachments ?? [], [])
     }
 
     /// A re-opened draft fills its sheet, attachments included, and all of it counts as the
@@ -341,6 +520,23 @@ final class ComposeDraftTests: XCTestCase {
             optimisticConversation: .participantHash(calculateParticipantHash(from: [normalizedEmail(Self.recipient)])),
             composeDraft: ComposeDraftHandOff(draftID: draftID, snapshot: snapshot(body: body))
         )
+    }
+
+    /// An attachment the user added, with a file in the app's attachments folder, removed when
+    /// the test ends.
+    private func makeLocalAttachment(named filename: String) throws -> (Attachment, URL) {
+        let attachmentID = "local_compose-draft-\(UUID().uuidString)"
+        let path = AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "txt")
+        AttachmentPaths.setupDirectories()
+        XCTAssertTrue(AttachmentPaths.saveData(Data("hello".utf8), to: path))
+        let fileURL = try XCTUnwrap(AttachmentPaths.fullURL(for: path))
+        addTeardownBlock { try? FileManager.default.removeItem(at: fileURL) }
+        let attachment = AttachmentBuilder()
+            .withId(attachmentID)
+            .withFilename(filename)
+            .withLocalURL(path)
+            .build(in: context)
+        return (attachment, fileURL)
     }
 
     /// The account a sheet's writes are checked against, changeable mid-test.

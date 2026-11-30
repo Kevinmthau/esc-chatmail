@@ -407,8 +407,6 @@ extension GmailSendService {
     /// cold recovery conservatively converts it to delivery-unknown.
     @MainActor
     func recordRemoteSendAdmission(optimisticMessageID: String) throws {
-        // Past the barrier nothing is rolled back to the composer: the draft stays gone.
-        composeDraftsAwaitingAdmission[optimisticMessageID] = nil
         guard try recordRemoteSendState(
             optimisticMessageID: optimisticMessageID,
             .marker(.inFlight),
@@ -416,6 +414,10 @@ extension GmailSendService {
         ) else {
             throw SendError.optimisticCreationFailed
         }
+        // Past the barrier nothing is rolled back to the composer: the draft stays gone. Only
+        // once the marker is written: a marker write that throws leaves the send before the
+        // barrier, whose rollback to the composer must still write the draft back.
+        composeDraftsAwaitingAdmission[optimisticMessageID] = nil
         refreshRemoteSendStateInViewContext(optimisticMessageID: optimisticMessageID)
     }
 

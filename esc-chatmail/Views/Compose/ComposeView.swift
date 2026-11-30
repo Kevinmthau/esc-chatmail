@@ -218,8 +218,10 @@ struct ComposeView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { viewModel.scheduleDraftSave() }
         }
+        // Gone without the user's discard (a swipe, or a teardown nothing asked for): the
+        // stored draft is kept. Cancel discards before it dismisses.
         .onChange(of: isPresented) { _, presented in
-            if !presented { viewModel.discard() }
+            if !presented { viewModel.presentationEnded() }
         }
         .alert(item: $viewModel.errorAlert) { alert in
             Alert(

@@ -7,7 +7,10 @@ import Foundation
 /// kill, a crash or a Mac quit with the sheet open lost them.
 ///
 /// The attachments are not in it: they are `Attachment` rows the draft owns
-/// (`Attachment.composeDraft`), so the daily row sweep and the orphan file sweep keep them.
+/// (`Attachment.composeDraft`), so the daily row sweep and the orphan file sweep keep them. Nor
+/// is the forwarded email (`forward`), which is fixed for the sheet's life and can be a whole
+/// HTML body: it is stored apart (`UnsentComposeDraft.forwardData`) and encoded once a row,
+/// where `data` is encoded again at each save.
 struct StoredComposeDraft: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         case newMessage
@@ -38,7 +41,12 @@ struct StoredComposeDraft: Codable, Equatable, Sendable {
     let recipientInput: String
     let subject: String
     let body: String
-    let forward: Forward?
+    /// Not in `data` (`CodingKeys`): see the type's comment.
+    var forward: Forward?
+
+    private enum CodingKeys: String, CodingKey {
+        case version, kind, recipients, recipientInput, subject, body
+    }
 
     init(
         kind: Kind,
@@ -107,9 +115,16 @@ struct ComposeDraftStore {
     func loadNewest() throws -> RestoredComposeDraft? {
         for record in try fetchAll() {
             guard let data = record.data,
-                  let snapshot = try? JSONDecoder().decode(StoredComposeDraft.self, from: data),
+                  var snapshot = try? JSONDecoder().decode(StoredComposeDraft.self, from: data),
                   snapshot.version == StoredComposeDraft.currentVersion else {
                 continue
+            }
+            if snapshot.kind == .forward {
+                guard let forwardData = record.forwardData,
+                      let forward = try? JSONDecoder().decode(StoredComposeDraft.Forward.self, from: forwardData) else {
+                    continue
+                }
+                snapshot.forward = forward
             }
             let attachments = Array(record.attachments ?? [])
                 .filter { !$0.isDeleted && $0.message == nil }
@@ -163,6 +178,12 @@ struct ComposeDraftStore {
         if record.isInserted || record.id != draftID { record.id = draftID }
         if record.data != data {
             record.data = data
+            record.updatedAt = Date()
+        }
+        // The forwarded email does not change while the sheet is open: written when the row
+        // has none, never encoded or compared again (a whole HTML body, on the main actor).
+        if let forward = snapshot.forward, record.forwardData == nil {
+            record.forwardData = try encoder.encode(forward)
             record.updatedAt = Date()
         }
         let owned = Set(attachments.filter { !$0.isDeleted && $0.message == nil && $0.managedObjectContext === context })
