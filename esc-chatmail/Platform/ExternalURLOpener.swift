@@ -36,7 +36,7 @@ enum ExternalURLOpener {
         switch platform {
         case .macOS:
             guard opensOnEveryPlatform else {
-                Log.warning("Refused email link with a scheme the Mac does not open: \(Log.redact(url: url))", category: .ui)
+                Log.warning("Refused email link with a scheme the Mac does not open: \(url: url)", category: .ui)
                 return
             }
         case .iOS:

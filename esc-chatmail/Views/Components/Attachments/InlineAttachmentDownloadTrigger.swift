@@ -30,7 +30,7 @@ struct InlineAttachmentDownloadTrigger: View {
                     guard !Task.isCancelled else { return }
                     guard let attachment = try? viewContext.existingObject(with: model.objectID) as? Attachment,
                           !attachment.isDeleted else { continue }
-                    await deps.attachmentDownloader.downloadAttachmentIfNeeded(for: attachment)
+                    await deps.attachmentDownloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
                 }
             }
     }

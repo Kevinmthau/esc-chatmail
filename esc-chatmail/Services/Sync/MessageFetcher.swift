@@ -67,6 +67,10 @@ struct AbandonedRetryFetchResult {
     /// (`SyncFailureTracker.stageAbandonedRetryOutcome`; architecture review
     /// 2026-11, sync-persist-path#6).
     let transientlyFailedIds: [String]
+    /// Those of `transientlyFailedIds` whose GET was refused for a rate limit,
+    /// for a caller that reports the run's rate-limit evidence (the damaged-body
+    /// repair: `IncrementalSyncResult.rateLimitEvidence`).
+    var rateLimitedIds: [String] = []
 
     static let empty = AbandonedRetryFetchResult(fetched: [], goneIds: [], failedIds: [], transientlyFailedIds: [])
 }
@@ -356,11 +360,13 @@ final class MessageFetcher: @unchecked Sendable {
             throw runAbortError
         }
 
+        let transientlyFailedIds = result.retriableFailedIds + result.exhaustedRetryIds
         return AbandonedRetryFetchResult(
             fetched: chronologicallySorted(result.successfulMessages),
             goneIds: result.notFoundIds,
             failedIds: result.permanentlyFailedIds,
-            transientlyFailedIds: result.retriableFailedIds + result.exhaustedRetryIds
+            transientlyFailedIds: transientlyFailedIds,
+            rateLimitedIds: transientlyFailedIds.filter(result.rateLimitedIds.contains)
         )
     }
 
@@ -397,7 +403,7 @@ final class MessageFetcher: @unchecked Sendable {
         goneIds.append(contentsOf: initialResult.notFoundIds)
 
         for id in initialResult.permanentlyFailedIds {
-            Log.warning("Non-retriable error for message \(Log.hashIdentifier(id))", category: .sync)
+            Log.warning("Non-retriable error for message \(hashed: id)", category: .sync)
         }
 
         persistenceReport.merge(
@@ -456,7 +462,7 @@ final class MessageFetcher: @unchecked Sendable {
             }
 
             for id in retryResult.permanentlyFailedIds {
-                Log.warning("Permanently failed to fetch message \(Log.hashIdentifier(id)) after \(attempt) attempts", category: .sync)
+                Log.warning("Permanently failed to fetch message \(hashed: id) after \(attempt) attempts", category: .sync)
             }
 
             permanentlyFailed.append(contentsOf: retryResult.permanentlyFailedIds)

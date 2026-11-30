@@ -45,8 +45,18 @@ export function base64UrlDecodeToString(data: string): string | null {
   return utf8Decoder.decode(bytes)
 }
 
-/** Standard (non-URL-safe) base64 text decode used by the raw-source sanitizer. */
+/** Standard (non-URL-safe) base64 decoded as UTF-8 text: `base64DecodeBytes` read as UTF-8. */
 export function base64DecodeText(text: string): string | null {
+  const bytes = base64DecodeBytes(text)
+  return bytes === null ? null : utf8Decoder.decode(bytes)
+}
+
+/**
+ * Standard (non-URL-safe) base64 as bytes, for a raw-source inner part, which
+ * reads them by its charset (port of `TransferEncodingDecoder.base64Bytes`):
+ * whitespace removed and padding restored, any other unknown character refused.
+ */
+export function base64DecodeBytes(text: string): Uint8Array | null {
   const compact = text.replace(/[\n\t ]/g, '')
   if (compact.length === 0) return null
 
@@ -63,7 +73,7 @@ export function base64DecodeText(text: string): string | null {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i)
   }
-  return utf8Decoder.decode(bytes)
+  return bytes
 }
 
 /** The value of one ASCII hex digit byte, or null for any other byte. */

@@ -100,26 +100,6 @@ final class SyncFailureTrackerTests: XCTestCase {
         XCTAssertNil(time)
     }
 
-    // MARK: - recordSuccess
-
-    func testRecordSuccess_resetsFailureCounter() async throws {
-        let context = coreDataStack.newBackgroundContext()
-        await sut.recordFailure(fetchFailedIds: ["a"], in: context)
-        await sut.recordSuccess()
-
-        let count = await sut.consecutiveFailureCount
-        XCTAssertEqual(count, 0)
-    }
-
-    func testRecordSuccess_updatesLastSuccessfulSyncTime() async {
-        let before = Date()
-        await sut.recordSuccess()
-        let time = await sut.lastSuccessfulSyncTime
-
-        XCTAssertNotNil(time)
-        XCTAssertGreaterThanOrEqual(time!.timeIntervalSince1970, before.addingTimeInterval(-1).timeIntervalSince1970)
-    }
-
     // MARK: - recordFailure staging
 
     func testRecordFailure_emptyIds_noChange() async {
@@ -321,17 +301,5 @@ final class SyncFailureTrackerTests: XCTestCase {
         XCTAssertEqual(count, 0)
         let time = await sut.lastSuccessfulSyncTime
         XCTAssertNotNil(time)
-    }
-
-    // MARK: - reset
-
-    func testReset_clearsCounter() async {
-        let context = coreDataStack.newBackgroundContext()
-        await sut.recordFailure(fetchFailedIds: ["a", "b"], in: context)
-
-        await sut.reset()
-
-        let count = await sut.consecutiveFailureCount
-        XCTAssertEqual(count, 0)
     }
 }

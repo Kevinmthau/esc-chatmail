@@ -209,9 +209,10 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// Derived from `session`'s configuration, as `sendSession` is, so an injected
     /// `StubURLProtocol` session keeps its protocol classes and no test reaches the network. Its
     /// idle timer is `NetworkConfig.attachmentTransferIdleTimeout` and its whole-transfer cap
-    /// `attachmentTransferResourceTimeout`, one number, not one scaled to the attachment's size as
-    /// the review proposed: a resource timeout belongs to a session's configuration, so scaling
-    /// it would take a session, and its connection pool, for every download. It does not wait
+    /// `attachmentTransferResourceTimeout`, one number: a resource timeout belongs to a session's
+    /// configuration, so scaling it would take a session, and its connection pool, for every
+    /// download. The cap scaled to an attachment's size is the downloader's, a deadline around
+    /// each transfer under this one (`AttachmentTransferDeadline`). It does not wait
     /// for connectivity, so an attachment
     /// shown offline fails at once and is asked for again at its next showing. Never a
     /// background configuration: a sign-out drains every download
@@ -619,7 +620,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                             // `authenticationError` below.
                             throw cancellation
                         } catch {
-                            Log.error("Token refresh failed during 401 recovery: \(error.localizedDescription)", category: .api)
+                            Log.error("Token refresh failed during 401 recovery: \(error: error)", category: .api)
                             throw APIError.authenticationError
                         }
                         // Even a forced refresh can come back with the token
@@ -682,7 +683,7 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 }
 
                 lastError = error
-                Log.error("\(behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(Log.redact(error: error))", category: .api)
+                Log.error("\(unredacted: behavior.logContext) failed (attempt \(attempt)/\(allowedAttempts)): \(error: error)", category: .api)
 
                 // Non-idempotent requests may only be resent when a response proves the
                 // server rejected them (rate limiting), or when transport proves they

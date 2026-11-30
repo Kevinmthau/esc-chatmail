@@ -462,7 +462,7 @@ final class SyncEngine: ObservableObject, Sendable {
             // the success arm).
             recordRunStoppedOnFullDisk()
             await syncRunCoordinator.endRun(syncRunTask.run)
-            log.error("\(syncType) sync stopped: not enough storage", error: error)
+            log.error("\(unredacted: syncType) sync stopped: not enough storage", error: error)
             uiState.update(isSyncing: false, status: Self.insufficientStorageStatus)
             return .insufficientStorage
         } catch {
@@ -477,7 +477,7 @@ final class SyncEngine: ObservableObject, Sendable {
             if let limit = SyncRateLimitBackoff.limit(namedBy: error) {
                 recordRunLimited(retryAfter: limit.retryAfter)
             }
-            log.error("\(syncType) sync failed", error: error)
+            log.error("\(unredacted: syncType) sync failed", error: error)
             uiState.update(isSyncing: false, status: "Sync failed: \(formatSyncError(error))")
             await syncRunCoordinator.endRun(syncRunTask.run)
             return .failed

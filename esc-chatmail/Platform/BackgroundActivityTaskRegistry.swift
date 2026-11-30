@@ -84,7 +84,7 @@ final class BackgroundActivityTaskRegistry: BackgroundTaskRegistering {
 
     private func schedule(_ identifier: String) {
         guard let registration = registrations[identifier] else {
-            Log.warning("Cannot schedule unknown background activity: \(identifier)", category: .background)
+            Log.warning("Cannot schedule unknown background activity: \(unredacted: identifier)", category: .background)
             return
         }
 

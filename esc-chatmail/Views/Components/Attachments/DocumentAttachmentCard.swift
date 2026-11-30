@@ -179,7 +179,7 @@ struct DocumentAttachmentCard: View {
     private func triggerDownloadIfNeeded() {
         if attachment.state == .queued || attachment.state == .failed || attachment.needsRedownloadToDraw {
             Task {
-                await downloader.downloadAttachmentIfNeeded(for: attachment)
+                await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
             }
         }
     }

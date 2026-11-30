@@ -78,7 +78,7 @@ struct DeliveryUnknownProbe {
                     throw apiError
                 }
                 log.error(
-                    "Delivery-unknown lookup failed for \(Log.hashIdentifier(candidate.optimisticMessageID)); no verdict",
+                    "Delivery-unknown lookup failed for \(hashed: candidate.optimisticMessageID); no verdict",
                     error: error
                 )
                 answer = .failed

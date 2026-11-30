@@ -233,6 +233,7 @@ actor MessagePersister {
         myAliases: Set<String>,
         sendAsAliases: [SendAsAlias] = [],
         modificationTransaction: ModificationTracker.Transaction? = nil,
+        createsMissingMessages: Bool = true,
         in context: NSManagedObjectContext
     ) async throws -> MessagePersistenceReport {
         guard !gmailMessages.isEmpty else { return .empty }
@@ -291,6 +292,7 @@ actor MessagePersister {
                 remoteCommittedSendMutation: remoteCommittedSendMutations[
                     Self.messageId(of: outcome)
                 ],
+                createsMissingMessages: createsMissingMessages,
                 in: context
             )
             report.record(Self.messageId(of: outcome), disposition)
@@ -439,7 +441,7 @@ actor MessagePersister {
                 // FETCHES likewise record nothing — see MessageFetcher).
                 throw error
             }
-            Log.warning("Body fetch failed for message \(Log.hashIdentifier(gmailMessage.id)): \(Log.redact(error: error))", category: .sync)
+            Log.warning("Body fetch failed for message \(hashed: gmailMessage.id): \(error: error)", category: .sync)
             return .bodyFetchFailed(id: gmailMessage.id)
         }
 
@@ -576,6 +578,7 @@ actor MessagePersister {
         modificationTransaction: ModificationTracker.Transaction?,
         reroutedSourceRollupBuffer: MessagePersisterReroutedSourceRollupBuffer? = nil,
         remoteCommittedSendMutation: RemoteCommittedSendMutationResolution?,
+        createsMissingMessages: Bool = true,
         in context: NSManagedObjectContext
     ) async throws -> MessagePersistDisposition {
         switch prepared {
@@ -595,14 +598,14 @@ actor MessagePersister {
             return .excluded
 
         case .unprocessable(let id):
-            Log.warning("Failed to process message: \(Log.hashIdentifier(id))", category: .sync)
+            Log.warning("Failed to process message: \(hashed: id)", category: .sync)
             return .unprocessable
 
         case .bodyFetchFailed(let id):
             // Transient body-fetch failure: persisting would freeze an empty
             // body behind an advancing cursor, so block the cursor instead
             // and let the next sync retry the whole message.
-            Log.warning("Large body fetch failed for message \(Log.hashIdentifier(id)); deferring persistence", category: .sync)
+            Log.warning("Large body fetch failed for message \(hashed: id); deferring persistence", category: .sync)
             return .failed
 
         case .processed(let processedMessage):
@@ -625,7 +628,10 @@ actor MessagePersister {
             case .bodyWriteFailed(let failure):
                 return try Self.dispositionAfterBodyWriteFailure(failure)
             case .notPresent:
-                break
+                // An update-only save (the damaged-body repair) never creates a
+                // row: one deleted since it was queued stays deleted, as the
+                // mailbox starts at sign-in. Nothing is stored, deliberately.
+                guard createsMissingMessages else { return .excluded }
             }
 
             // Create new message
@@ -652,7 +658,7 @@ actor MessagePersister {
                 // rather than spending the escape hatch on a per-message `.failed`.
                 throw SyncResourceAbort.insufficientStorage
             } catch {
-                Log.error("Failed to create message \(processedMessage.id): \(error)", category: .sync)
+                Log.error("Failed to create message \(hashed: processedMessage.id): \(error: error)", category: .sync)
                 return .failed
             }
         }
