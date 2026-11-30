@@ -10,7 +10,9 @@ import CoreData
 /// "A graph the off-main writer made" section.
 ///
 /// Every view context here is a main-queue one, which the test stack does not merge into by
-/// itself: what the view context has of a writer's save came from the writer's own merge.
+/// itself: what the view context has of a writer's save came from the writer's own merge. A
+/// view context that merges by itself, as the app's does, is
+/// `GmailSendServiceOffMainGraphOpenChatTests`'.
 @MainActor
 final class GmailSendServiceOffMainGraphTests: XCTestCase {
     nonisolated private static let fixedNow = Date(timeIntervalSinceReferenceDate: 816_000_000)
@@ -226,7 +228,12 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
     /// so its save writes nothing stale back over the send's stamp.
     ///
     /// Revert-check: dropping the `viewContext.mergeChanges(fromContextDidSave:)` call in
-    /// `ViewContextMergingWriter.write` fails this.
+    /// `ViewContextMergingWriter.mergeOnce` fails the assertions on the loaded conversation's
+    /// `lastMessageDate`.
+    ///
+    /// HONEST SCOPE: the stored values hold without that merge too: the stack's merge policy
+    /// keeps the store's value of every property the view context did not change, so the view
+    /// context's save writes the send's stamp back unchanged either way.
     func testWriterReply_thenAViewContextDraftSave_keepsTheWritersRows() async throws {
         let harness = try makeHarness()
         let conversation = try harness.storedConversation()

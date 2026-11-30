@@ -2,10 +2,12 @@ import XCTest
 import CoreData
 @testable import esc_chatmail
 
-/// A write through a fresh private context, merged into the view context before it returns
-/// (architecture review 2026-11, concurrency-model#3 step 3, Part B). The view context is a
-/// main-queue one (`makeMainQueueViewContext`), which the test stack does not merge into by
-/// itself, so whatever the view context has of a write came from the writer's own merge.
+/// A write through a fresh private context, merged into the view context once before it
+/// returns (architecture review 2026-11, concurrency-model#3 step 3, Part B). The view context is
+/// a main-queue one (`makeMainQueueViewContext`), which the test stack does not merge into by
+/// itself, so whatever the view context has of a write came from the writer's own merge; the
+/// last section turns on the view context's automatic merge, as the app's view context has it,
+/// where that merge is the one and the writer must make none of its own.
 @MainActor
 final class ViewContextMergingWriterTests: XCTestCase {
     private var stack: TestCoreDataStack!
@@ -50,7 +52,11 @@ final class ViewContextMergingWriterTests: XCTestCase {
     /// the write returns, so a later view-context save writes nothing stale back.
     ///
     /// Revert-check: dropping the `viewContext.mergeChanges(fromContextDidSave:)` call in
-    /// `ViewContextMergingWriter.write` fails the first assertion, and the last.
+    /// `ViewContextMergingWriter.mergeOnce` fails the first assertion.
+    ///
+    /// HONEST SCOPE: the stored values after the view context's save hold without the merge too:
+    /// the stack's merge policy keeps the store's value of every property the view context did
+    /// not change, so that save writes nothing stale back either way.
     func testWrite_updatedRow_isCurrentInTheViewContext_andALaterViewContextSaveKeepsIt() async throws {
         let conversation = ConversationBuilder().withDisplayName("Before").visible().build(in: viewContext)
         try viewContext.save()
@@ -70,9 +76,9 @@ final class ViewContextMergingWriterTests: XCTestCase {
         XCTAssertEqual(stored.snippet, "changed on the view context")
     }
 
-    /// The merge reaches the view context's observers as an insertion, as the stack's automatic
+    /// The merge reaches the view context's observers as one insertion, as the stack's automatic
     /// merge does: the open chat's tail append reads it from `objectsDidChange`.
-    func testWrite_postsTheInsertion_toTheViewContextsObservers() async throws {
+    func testWrite_postsTheInsertionOnce_toTheViewContextsObservers() async throws {
         let inserted = InsertedIDs()
         let observer = NotificationCenter.default.addObserver(
             forName: .NSManagedObjectContextObjectsDidChange,
@@ -90,7 +96,7 @@ final class ViewContextMergingWriterTests: XCTestCase {
             return conversation.objectID
         }
 
-        XCTAssertTrue(inserted.ids.contains(objectID))
+        XCTAssertEqual(inserted.ids.filter { $0 == objectID }.count, 1)
     }
 
     /// A write that throws saves nothing and leaves the view context as it was.
@@ -108,6 +114,82 @@ final class ViewContextMergingWriterTests: XCTestCase {
         } catch is Refusal {}
 
         XCTAssertEqual(try storedConversationCount(), 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    // MARK: - A view context that merges by itself, as the app's does
+
+    /// The app's view context merges every save of its store by itself
+    /// (`automaticallyMergesChangesFromParent`, `CoreDataStack`): that merge is the one, so the
+    /// view context's observers hear of the insert once, before the write returns. Merged again
+    /// by the writer, an open chat counted the message twice and reloaded its window instead of
+    /// appending the row (`GmailSendServiceOffMainGraphOpenChatTests`).
+    ///
+    /// Revert-check: deleting the `guard !merges.hasMerged(savedObjectIDs) else { return }` in
+    /// `ViewContextMergingWriter.mergeOnce` (so the writer always merges) fails this.
+    func testWrite_withAViewContextThatMergesByItself_postsTheInsertionOnce_beforeItReturns() async throws {
+        viewContext.automaticallyMergesChangesFromParent = true
+        let inserted = InsertedIDs()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextObjectsDidChange,
+            object: viewContext,
+            queue: nil
+        ) { notification in
+            let objects = notification.userInfo?[NSInsertedObjectsKey] as? Set<NSManagedObject> ?? []
+            inserted.add(objects.map(\.objectID))
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let objectID = try await ViewContextMergingWriter(viewContext: viewContext).write { context in
+            let conversation = ConversationBuilder().visible().build(in: context)
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+
+        XCTAssertEqual(inserted.ids.filter { $0 == objectID }.count, 1)
+        // And nothing more arrives after it: the automatic merge was the one.
+        await viewContext.perform(schedule: .enqueued) {}
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(inserted.ids.filter { $0 == objectID }.count, 1)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    /// A change to a row the view context had loaded reaches it once, through its own merge,
+    /// and the row reads it when the write returns.
+    ///
+    /// Revert-check: deleting the `guard !merges.hasMerged(savedObjectIDs) else { return }` in
+    /// `ViewContextMergingWriter.mergeOnce` fails the merge count.
+    func testWrite_withAViewContextThatMergesByItself_updatedRowIsCurrent_andMergedOnce() async throws {
+        let conversation = ConversationBuilder().withDisplayName("Before").visible().build(in: viewContext)
+        try viewContext.save()
+        let objectID = conversation.objectID
+        viewContext.automaticallyMergesChangesFromParent = true
+        let merges = InsertedIDs()
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSManagedObjectContext.didMergeChangesObjectIDsNotification,
+            object: viewContext,
+            queue: nil
+        ) { notification in
+            var ids: [NSManagedObjectID] = []
+            for value in (notification.userInfo ?? [:]).values {
+                if let set = value as? Set<NSManagedObjectID> {
+                    ids.append(contentsOf: set)
+                } else if let set = value as? NSSet {
+                    ids.append(contentsOf: set.compactMap { $0 as? NSManagedObjectID })
+                }
+            }
+            merges.add(Array(Set(ids)))
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        try await ViewContextMergingWriter(viewContext: viewContext).write { context in
+            let written = try XCTUnwrap(context.existingObject(with: objectID) as? Conversation)
+            written.displayName = "After"
+        }
+
+        XCTAssertEqual(conversation.displayName, "After")
+        await viewContext.perform(schedule: .enqueued) {}
+        XCTAssertEqual(merges.ids.filter { $0 == objectID }.count, 1)
         XCTAssertFalse(viewContext.hasChanges)
     }
 
