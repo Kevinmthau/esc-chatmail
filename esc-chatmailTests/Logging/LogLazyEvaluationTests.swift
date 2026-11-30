@@ -46,34 +46,26 @@ final class LogLazyEvaluationTests: XCTestCase {
         XCTAssertEqual(evaluations, 1)
     }
 
-    /// A warning or an error is a `LogMessage`, and stays lazy through
-    /// `ScopedLogger` too: a category the configuration filters out builds
-    /// nothing.
+    /// A warning or an error is a `LogMessage` taken as an autoclosure and handed on to
+    /// `Log.log`'s own autoclosure unevaluated, as a debug line is, so a category or level the
+    /// configuration filters out builds nothing, through `ScopedLogger` too. Pinned from
+    /// source: the behavioral test this replaces assigned the process-global
+    /// `LoggerConfiguration.current`, which every log call reads unsynchronized
+    /// (security-privacy#4's review).
     ///
-    /// Revert-check: the `@autoclosure` of `ScopedLogger.warning`'s message
-    /// (an eager `LogMessage` parameter evaluates the counter).
-    func testWarning_filteredOut_doesNotEvaluateTheLogMessage() {
-        let saved = LoggerConfiguration.current
-        LoggerConfiguration.current = LoggerConfiguration(
-            minimumLevel: .debug,
-            includeLocation: false,
-            includeTimestamp: false,
-            mirrorToStdout: false,
-            enabledCategories: [.general],
-            enabledDiagnostics: []
-        )
-        defer { LoggerConfiguration.current = saved }
+    /// HONEST SCOPE: from source. That `Log.log` evaluates its autoclosure only after its
+    /// guards is `testDebug_belowMinimumLevel_doesNotEvaluateMessage`'s.
+    ///
+    /// Revert-check: an eager `_ message: LogMessage` on `ScopedLogger.warning` fails this.
+    func testWarningAndError_takeTheirLogMessageLazily() throws {
+        let log = try repositorySource("esc-chatmail/Services/Logging/Log.swift")
+        let scoped = try repositorySource("esc-chatmail/Services/Logging/ScopedLogger.swift")
 
-        var evaluations = 0
-        func message() -> LogMessage {
-            evaluations += 1
-            return "warning message"
-        }
-
-        Log.warning(message(), category: .sync)
-        LogCategory.sync.logger.warning(message())
-        LogCategory.sync.logger.error(message())
-
-        XCTAssertEqual(evaluations, 0)
+        XCTAssertEqual(log.components(separatedBy: "_ message: @autoclosure () -> LogMessage,").count - 1, 2)
+        XCTAssertTrue(log.contains("log(level: .warning, message: message().rendered,"))
+        XCTAssertTrue(log.contains("log(level: .error, message: message().rendered,"))
+        XCTAssertTrue(log.contains("        message: @autoclosure () -> String,\n        category: LogCategory,"))
+        XCTAssertTrue(scoped.contains("func warning(_ message: @autoclosure () -> LogMessage,"))
+        XCTAssertTrue(scoped.contains("func error(_ message: @autoclosure () -> LogMessage,"))
     }
 }

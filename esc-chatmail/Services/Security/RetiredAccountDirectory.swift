@@ -56,7 +56,7 @@ enum RetiredAccountDirectory {
             try fileManager.moveItem(at: directory, to: tombstone)
         } catch {
             Log.warning(
-                "Could not rename \(unredacted: directory.lastPathComponent) out of use; emptying it in place",
+                "Could not rename \(unredacted: directory.lastPathComponent) out of use; emptying it in place: \(error: error)",
                 category: .auth
             )
             try removeContents(of: directory, fileManager: fileManager)

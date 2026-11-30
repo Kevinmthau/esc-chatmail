@@ -72,15 +72,56 @@ final class LogMessageTests: XCTestCase {
             "mutating func appendInterpolation(_ value: some LogSafe) {",
             "mutating func appendInterpolation(_ value: (some LogSafe)?) {"
         ])
+        // Any declaration whose inheritance list names `LogSafe` (`enum X: String, LogSafe`,
+        // `struct X: LogSafe`, `extension X: Hashable, LogSafe`), not only `extension X: LogSafe`:
+        // a String enum that conforms logs its raw value through the `RawRepresentable` default.
+        let declaration = try NSRegularExpression(
+            pattern: #"^\s*(?:(?:public|internal|fileprivate|private|final|indirect)\s+)*(?:class|struct|enum|actor|extension)\s+[^{]*:[^{]*\bLogSafe\b"#
+        )
         let conformances = try repositorySwiftFilePaths(under: "esc-chatmail").flatMap { path in
             try repositorySource(path).components(separatedBy: "\n")
-                .filter { $0.hasPrefix("extension ") && $0.contains(": LogSafe") }
-                .map { "\(path)|\($0)" }
+                .filter { line in
+                    !line.hasPrefix("extension LogSafe")
+                        && declaration.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+                }
+                .map { "\(path)|\($0.trimmingCharacters(in: .whitespaces))" }
         }
         XCTAssertEqual(
             conformances,
             ["esc-chatmail/Services/Logging/LogMessage.swift|extension UUID: LogSafe {"],
             "A new LogSafe type holds no mail, address, name, URL or Gmail identifier: read it, then add it here"
         )
+    }
+
+    /// Nothing outside `LogMessage.swift` builds a `LogMessage` by a door the labels do not
+    /// guard, or adds one (architecture review 2026-11, security-privacy#4's review). The
+    /// protocol's own initializers take a plain `String` (`LogMessage(stringLiteral: s)`,
+    /// `.init(unicodeScalarLiteral:)`, `.init(extendedGraphemeClusterLiteral:)`), and so does a
+    /// hand-built interpolation (`appendLiteral(s)`, `init(stringInterpolation:)`); and an
+    /// `appendInterpolation(_ value: String)` in another file's extension would open the type
+    /// everywhere. None of them can be hidden, so none may be used in the app.
+    ///
+    /// Revert-check: put `MessageProcessor`'s large-body warning in a
+    /// `LogMessage(stringLiteral: "…")` with the raw IDs, and this fails, naming it.
+    func testNoOtherFile_buildsOrExtendsALogMessage() throws {
+        let doors = [
+            "stringLiteral:",
+            "unicodeScalarLiteral:",
+            "extendedGraphemeClusterLiteral:",
+            "stringInterpolation:",
+            "StringInterpolation(",
+            "appendLiteral(",
+            "appendInterpolation(",
+            "extension LogMessage"
+        ]
+        var found: [String] = []
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail")
+            where path != "esc-chatmail/Services/Logging/LogMessage.swift" {
+            let source = try repositorySource(path)
+            for door in doors where source.contains(door) {
+                found.append("\(path): \(door)")
+            }
+        }
+        XCTAssertEqual(found, [], "A LogMessage is built by a literal, an interpolation's labels, or unredacted:")
     }
 }

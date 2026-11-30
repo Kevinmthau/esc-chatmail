@@ -226,41 +226,51 @@ final class LogRedactionTests: XCTestCase {
         XCTAssertTrue(mismatch.isEmpty, mismatch.joined(separator: "\n\n"))
     }
 
-    /// Every warning and error that passes a value through `unredacted:`, the one escape from
-    /// `LogMessage`'s labels (architecture review 2026-11, security-privacy#4). Each value
-    /// here is one the app makes: a call site's name, a fixed word, an enum's raw value, a
-    /// count, geometry, or text already reduced (a summary of counts, a redacted error code).
-    /// None is mail, an address, a name, a URL or an identifier Gmail assigned. A new
+    /// Every line of the app that passes a value through `unredacted:`, the one escape from
+    /// `LogMessage`'s labels (architecture review 2026-11, security-privacy#4), whether in a
+    /// log call or not: a `LogMessage(unredacted: …)` built ahead of the call is a line here
+    /// too. Each value is one the app makes: a call site's name, a fixed word, an enum's raw
+    /// value, a count, geometry, or text already reduced (a summary of counts, a redacted error
+    /// code). None is mail, an address, a name, a URL or an identifier Gmail assigned. A new
     /// `unredacted:` is a failure here until it is read and added; a removed one is a stale
-    /// entry.
+    /// entry. Lines are counted, not collected in a set, so a second copy of a reviewed line
+    /// is a new entry.
     ///
     /// Revert-check: put `MessageProcessor`'s large-body warning back on
     /// `\(unredacted: attachmentId)` and this fails, naming it.
     func testUnredactedLogSites_areTheReviewedOnes() throws {
-        var found = Set<String>()
-        for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
-            let source = try repositorySource(path)
-            for statement in Self.logStatements(in: source) where statement.contains("unredacted:") {
-                found.insert("\(path)|\(statement)")
+        var found: [String] = []
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail")
+            where path != "esc-chatmail/Services/Logging/LogMessage.swift" {
+            for line in try repositorySource(path).components(separatedBy: "\n") where line.contains("unredacted:") {
+                found.append("\(path)|\(line.trimmingCharacters(in: .whitespaces))")
             }
         }
-        let unexpected = found.subtracting(Self.reviewedUnredactedLogSites)
-        let stale = Self.reviewedUnredactedLogSites.subtracting(found)
-        XCTAssertEqual(unexpected.sorted(), [], "Read each new unredacted: value before adding it here")
-        XCTAssertEqual(stale.sorted(), [], "Remove the entries no longer in the app")
+        var unexpected = found.sorted()
+        var stale: [String] = []
+        for entry in Self.reviewedUnredactedLogSites.sorted() {
+            if let index = unexpected.firstIndex(of: entry) {
+                unexpected.remove(at: index)
+            } else {
+                stale.append(entry)
+            }
+        }
+        XCTAssertEqual(unexpected, [], "Read each new unredacted: value before adding it here")
+        XCTAssertEqual(stale, [], "Remove the entries no longer in the app")
     }
 
-    private static let reviewedUnredactedLogSites: Set<String> = [
-        "esc-chatmail/App/AppStartupBootstrap.swift|Log.warning( \"Background launch left the store closed (\\(unredacted: reason.rawValue)): store model \\(unredacted: storeOrdinal.map { String($0) } ?? \"unstamped\"), this build's \\(unredacted: StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? \"unknown\")\", category: .coreData )",
+    private static let reviewedUnredactedLogSites: [String] = [
+        "esc-chatmail/App/AppStartupBootstrap.swift|\"Background launch left the store closed (\\(unredacted: reason.rawValue)): store model \\(unredacted: storeOrdinal.map { String($0) } ?? \"unstamped\"), this build's \\(unredacted: StoreModelCompatibility.currentModelOrdinal().map { String($0) } ?? \"unknown\")\",",
         "esc-chatmail/Platform/BackgroundActivityTaskRegistry.swift|Log.warning(\"Cannot schedule unknown background activity: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/API/GmailAPIClient.swift|Log.error(\"\\(unredacted: behavior.logContext) failed (attempt \\(attempt)/\\(allowedAttempts)): \\(error: error)\", category: .api)",
-        "esc-chatmail/Services/Background/BackgroundRunJournal.swift|Log.warning( \"Background task \\(unredacted: task) ended \\(unredacted: outcome.rawValue)\\(unredacted: expired ? \" (expired)\" : \"\") after \\(seconds)s\", category: .background )",
+        "esc-chatmail/Services/Background/BackgroundRunJournal.swift|\"Background task \\(unredacted: task) ended \\(unredacted: outcome.rawValue)\\(unredacted: expired ? \" (expired)\" : \"\") after \\(seconds)s\",",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Failed to schedule task: \\(unredacted: identifier)\", category: .background, error: error)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for appRefresh: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for processing: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"Cannot schedule unknown task: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"No handler for task: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/Concurrency/GateStallWatch.swift|report: { message in Log.warning(LogMessage(unredacted: message), category: .performance) }",
+        "esc-chatmail/Services/Config/Constants.swift|Log.error(\"Missing required configuration: \\(unredacted: key)\", category: .auth)",
         "esc-chatmail/Services/Contacts/ContactsResolver.swift|Log.warning(\"Contacts authorization failed for \\(unredacted: operation): \\(error: error)\", category: .general)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.error(\"Core Data save error in \\(unredacted: caller): \\(error: error)\", category: .coreData)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.error(\"Core Data save error in \\(unredacted: caller): \\(error: error)\", category: .coreData)",
@@ -272,8 +282,8 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService+SQLite.swift|Log.error(LogMessage(unredacted: failureMessage), category: .coreData, error: error)",
         "esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService.swift|Log.warning(LogMessage(unredacted: summary.text), category: .coreData)",
         "esc-chatmail/Services/HTMLContent/HTMLContentRecoveryService.swift|Log.warning(\"Failed to recover HTML for \\(hashed: messageId): \\(unredacted: errorCode)\", category: .ui)",
-        "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|Log.warning( \"Could not keep a MetricKit \\(unredacted: kind.rawValue) record: \\(error: error)\", category: .performance )",
-        "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|Log.warning( \"MetricKit \\(unredacted: kind.rawValue) payload of \\(projected.count) bytes exceeds the store's cap; not kept\", category: .performance )",
+        "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|\"Could not keep a MetricKit \\(unredacted: kind.rawValue) record: \\(error: error)\",",
+        "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|\"MetricKit \\(unredacted: kind.rawValue) payload of \\(projected.count) bytes exceeds the store's cap; not kept\",",
         "esc-chatmail/Services/Observability/DiagnosticsRecordStore.swift|Log.warning(\"MetricKit \\(unredacted: kind.rawValue) payload had nothing to keep\", category: .performance)",
         "esc-chatmail/Services/Observability/MetricKitDiagnosticsRecorder.swift|Log.warning(\"MetricKit delivered \\(payloads.count) diagnostic payload(s): \\(unredacted: summary)\", category: .performance)",
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.error(\"Failed to load messages to \\(unredacted: mutation.operation)\", category: .coreData, error: error)",
@@ -285,22 +295,22 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/PendingActions/MessageActions.swift|Log.warning(\"No messages to \\(unredacted: mutation.operation)\", category: .message)",
         "esc-chatmail/Services/PendingActions/PendingActionProcessor.swift|Log.error(\"Failed to update action status to '\\(unredacted: status)'\", category: .sync, error: error)",
         "esc-chatmail/Services/PendingActions/PendingActionProcessor.swift|Log.warning(\"PendingAction not found for status update to '\\(unredacted: status)'\", category: .sync)",
+        "esc-chatmail/Services/Security/AuthSession.swift|\"Launch restore kept the session: the mailbox could not be checked (\\(unredacted: stageName))\",",
         "esc-chatmail/Services/Security/AuthSession.swift|Log.error(\"Failed to roll back account work after \\(unredacted: failureContext)\", category: .auth, error: error)",
         "esc-chatmail/Services/Security/AuthSession.swift|Log.error(LogMessage(unredacted: failureMessage), category: .coreData, error: error)",
-        "esc-chatmail/Services/Security/AuthSession.swift|Log.warning( \"Launch restore kept the session: the mailbox could not be checked (\\(unredacted: stageName))\", category: .auth )",
-        "esc-chatmail/Services/Security/MacUnitTestHostGuard.swift|Log.error( \"Mac test host: refusing to run tests. \\(unredacted: reason) Run them with DESTINATION='platform=macOS' ./Scripts/codex-test.sh.\", category: .general )",
+        "esc-chatmail/Services/Security/MacUnitTestHostGuard.swift|\"Mac test host: refusing to run tests. \\(unredacted: reason) Run them with DESTINATION='platform=macOS' ./Scripts/codex-test.sh.\",",
+        "esc-chatmail/Services/Security/RetiredAccountDirectory.swift|\"Could not rename \\(unredacted: directory.lastPathComponent) out of use; emptying it in place: \\(error: error)\",",
         "esc-chatmail/Services/Security/RetiredAccountDirectory.swift|Log.error(\"Refusing to remove \\(unredacted: tombstone.lastPathComponent): not a tombstone\", category: .auth)",
-        "esc-chatmail/Services/Security/RetiredAccountDirectory.swift|Log.warning( \"Could not rename \\(unredacted: directory.lastPathComponent) out of use; emptying it in place\", category: .auth )",
         "esc-chatmail/Services/Security/SandboxEvidence.swift|Log.warning(\"Sandbox evidence disagrees: \\(unredacted: disagreement).\", category: .general)",
-        "esc-chatmail/Services/Security/SandboxTripwire.swift|Log.error( \"Sandbox tripwire: \\(unredacted: operation.rawValue) refused to delete files. This process is not signed into an App Sandbox (entitlement \\(unredacted: String(describing: evidence.entitlement)), \\(unredacted: SandboxTripwirePolicy.containerIdentifierEnvironmentKey) \\(unredacted: evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? \"absent\" : \"set\")), so its Documents and Application Support folders are the user's own. Nothing was deleted.\", category: operation.logCategory )",
+        "esc-chatmail/Services/Security/SandboxTripwire.swift|\"Sandbox tripwire: \\(unredacted: operation.rawValue) refused to delete files. This process is not signed into an App Sandbox (entitlement \\(unredacted: String(describing: evidence.entitlement)), \\(unredacted: SandboxTripwirePolicy.containerIdentifierEnvironmentKey) \\(unredacted: evidence.environment[SandboxTripwirePolicy.containerIdentifierEnvironmentKey] == nil ? \"absent\" : \"set\")), so its Documents and Application Support folders are the user's own. Nothing was deleted.\",",
         "esc-chatmail/Services/Sync/DataCleanupService.swift|Log.error(\"Cleanup hold save failed in \\(unredacted: caller); rolling back\", category: .coreData, error: error)",
         "esc-chatmail/Services/Sync/Phases/ReconciliationPhase.swift|log.warning(\"\\(unredacted: message)\")",
         "esc-chatmail/Services/Sync/SyncEngine.swift|log.error(\"\\(unredacted: syncType) sync failed\", error: error)",
         "esc-chatmail/Services/Sync/SyncEngine.swift|log.error(\"\\(unredacted: syncType) sync stopped: not enough storage\", error: error)",
-        "esc-chatmail/Services/Utilities/BackupExclusion.swift|Log.warning( \"Could not \\(unredacted: excluded ? \"exclude\" : \"include\") \\(hashed: url.lastPathComponent) \\(unredacted: excluded ? \"from\" : \"in\") backups: \\(error: error)\", category: category )",
-        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|Log.warning( \"ChatView initial anchor: newest row still not realized after a nudge; nudging the transcript again; \\(unredacted: trackedGeometryDescription)\", category: .ui )",
-        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|Log.warning( \"ChatView parked past content end; correcting (\\(self.consecutivePastContentEndCorrections) of \\(maximumCorrections)); \\(unredacted: self.trackedGeometryDescription)\", category: .ui )",
-        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|Log.warning( \"ChatView parked past content end; correction bound reached; \\(unredacted: trackedGeometryDescription)\", category: .ui )",
+        "esc-chatmail/Services/Utilities/BackupExclusion.swift|\"Could not \\(unredacted: excluded ? \"exclude\" : \"include\") \\(hashed: url.lastPathComponent) \\(unredacted: excluded ? \"from\" : \"in\") backups: \\(error: error)\",",
+        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|\"ChatView initial anchor: newest row still not realized after a nudge; nudging the transcript again; \\(unredacted: trackedGeometryDescription)\",",
+        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|\"ChatView parked past content end; correcting (\\(self.consecutivePastContentEndCorrections) of \\(maximumCorrections)); \\(unredacted: self.trackedGeometryDescription)\",",
+        "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|\"ChatView parked past content end; correction bound reached; \\(unredacted: trackedGeometryDescription)\",",
         "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|Log.warning(\"\\(unredacted: logMessage); \\(unredacted: trackedGeometryDescription)\", category: .ui)",
         "esc-chatmail/Views/Chat/ChatMessagesCoordinator.swift|Log.warning(LogMessage(unredacted: message), category: .ui)"
     ]
