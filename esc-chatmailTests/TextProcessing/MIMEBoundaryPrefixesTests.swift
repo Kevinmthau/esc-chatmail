@@ -61,6 +61,70 @@ final class MIMEBoundaryPrefixesTests: XCTestCase {
         XCTAssertFalse(output.isEmpty)
         XCTAssertLessThan(elapsed, .seconds(10))
     }
+
+    // MARK: - Depth
+
+    /// A boundary's length is the sender's, and sync ingest runs on 512 KB threads: the trie of a
+    /// 100,000-character boundary is built, walked and freed on one.
+    ///
+    /// Revert-check: the trie stored as a chain of class nodes, each holding its children in a
+    /// `[Character: Node]` (19bdd7cb). Its release recursed one deinit per character and
+    /// overflowed this thread's stack at about 1,500 characters (SIGBUS). Run that revert only as
+    /// a command-line build, never in the test host, which it would crash.
+    func testTrie_ofABoundaryOf100000Characters_isBuiltMatchedAndFreedOnA512KBThread() {
+        let boundary = String(repeating: "x", count: 100_000)
+        let matched = ThreadResult<Bool>()
+
+        runOnA512KBThread {
+            var prefixes: MIMEBoundaryPrefixes? = MIMEBoundaryPrefixes([boundary])
+            let didMatch = prefixes?.matches("--" + boundary) ?? false
+            // The release, on this thread.
+            prefixes = nil
+            matched.set(didMatch)
+        }
+
+        XCTAssertEqual(matched.value, true)
+    }
+
+    /// The same boundary declared by a source, read by the sanitizer on a 512 KB thread, as sync
+    /// ingest reads it.
+    ///
+    /// Revert-check: as above; the command-line build crashed the same way.
+    func testExtractDisplayText_aBoundaryOf100000Characters_isReadOnA512KBThread() {
+        let source = "Content-Type: multipart/mixed; boundary=" + String(repeating: "x", count: 100_000)
+            + "\n\nhello\n"
+        let text = ThreadResult<String>()
+
+        runOnA512KBThread {
+            text.set(RawEmailSourceSanitizer.extractDisplayText(from: source))
+        }
+
+        XCTAssertNotNil(text.value)
+    }
+
+    /// Runs `body` on a thread with the 512 KB stack a sync task's thread has, and waits for it.
+    private func runOnA512KBThread(_ body: @escaping @Sendable () -> Void) {
+        let finished = expectation(description: "the 512 KB thread finished")
+        let thread = Thread {
+            body()
+            finished.fulfill()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        wait(for: [finished], timeout: 120)
+    }
+}
+
+/// A value set on another thread and read once it has finished. Lock-guarded.
+private final class ThreadResult<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+
+    var value: Value? { lock.withLock { stored } }
+
+    func set(_ value: Value) {
+        lock.withLock { stored = value }
+    }
 }
 
 /// Lines and boundaries of the rule's pieces in random order, seeded so a failure reproduces.
