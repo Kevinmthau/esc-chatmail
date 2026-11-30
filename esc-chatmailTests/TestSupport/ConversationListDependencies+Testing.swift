@@ -30,8 +30,9 @@ extension ConversationListDependencies {
     ///     fresh `InMemoryMigrationFlagStore`, so one-shot launch guards start
     ///     unset for every test.
     ///   - bodyDamageRepairQueue: Where the launch damage scan queues its finds.
-    ///     Defaults to one over a defaults suite of its own, never `.standard`,
-    ///     which in a Mac test host is the installed app's preferences.
+    ///     Defaults to one in memory (`InMemoryBodyDamageRepairQueueStorage`):
+    ///     never `.standard`, which in a Mac test host is the installed app's
+    ///     preferences, nor a defaults suite, which would leave a plist there.
     ///   - contactEmailLoader: Loader for the default filter service's contact
     ///     cache. Defaults to an inert empty loader so tests never touch the
     ///     real Contacts store. Ignored when `filterService` is supplied.
@@ -108,9 +109,8 @@ extension ConversationListDependencies {
             launchRepairTaskPriority: launchRepairTaskPriority,
             // Never the test machine's own power or thermal state.
             launchRepairDeviceIsConstrained: { _ in false },
-            bodyDamageRepairQueue: bodyDamageRepairQueue ?? BodyDamageRepairQueue(
-                defaults: UserDefaults(suiteName: "ConversationListDependencies.forTesting.\(UUID().uuidString)")!
-            ),
+            bodyDamageRepairQueue: bodyDamageRepairQueue
+                ?? BodyDamageRepairQueue(storage: InMemoryBodyDamageRepairQueueStorage()),
             makeConversationSearchService: { resolvedSearchService },
             makeConversationSelectionService: { resolvedSelectionService },
             makeConversationFilterService: { resolvedFilterService }

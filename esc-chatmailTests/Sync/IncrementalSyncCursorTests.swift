@@ -4330,10 +4330,38 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
 
         XCTAssertEqual(Set(apiClient.getMessageCalledIds), Set(["m-timeout"] + gone), "Positive control: ten were fetched")
-        XCTAssertEqual(queue.storedEntries(), [
-            .init(id: "m-next", failedAttempts: 0),
-            .init(id: "m-timeout", failedAttempts: 0)
-        ])
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-next", "m-timeout"])
+        XCTAssertEqual(queue.storedEntries().map(\.failedAttempts), [0, 0])
+        XCTAssertNotNil(queue.storedEntries().last?.notBefore, "The timed-out entry waits")
+    }
+
+    /// An entry whose refetch fails transiently on every run is not fetched again before its wait
+    /// has passed: before the wait, the only queued entry timed out on three runs in a row and was
+    /// fetched by each, which is about a GET a minute in the foreground for good, ahead of each
+    /// run's final save (gap-mime-decoding-i18n#5's second review). The wait is the abandoned
+    /// drain's, 15 minutes at first; `BodyDamageRepairQueueTests` pins it ending and growing.
+    ///
+    /// Revert-check: dropping the `waitHasPassed` term from `BodyDamageRepairQueue.next` fails
+    /// this (the second run fetches it again).
+    @MainActor
+    func testRun_entryThatTimesOutOnEveryRun_isNotFetchedAgainBeforeItsWait() async throws {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-timeout"])
+        apiClient.getMessageErrors["m-timeout"] = APIError.timeout
+
+        for _ in 0..<2 {
+            apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+            _ = try await makeOrchestrator().performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+        }
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-timeout"], "Fetched by the first run alone")
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-timeout"], "Still queued")
+        XCTAssertEqual(queue.storedEntries().first?.failedAttempts, 0)
+        let notBefore = try XCTUnwrap(queue.storedEntries().first?.notBefore)
+        XCTAssertGreaterThan(notBefore.timeIntervalSinceNow, 10 * 60, "It waits about 15 minutes")
     }
 
     /// A repair GET refused for a rate limit is the run's rate-limit evidence, as a refused
@@ -4356,7 +4384,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
 
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-limited"], "Positive control: the repair asked")
         XCTAssertEqual(result.rateLimitEvidence, .limited)
-        XCTAssertEqual(queue.storedEntries(), [.init(id: "m-limited", failedAttempts: 0)])
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-limited"])
+        XCTAssertEqual(queue.storedEntries().first?.failedAttempts, 0)
     }
 
     /// A queued message a live pending action still has to change in Gmail waits, queued:

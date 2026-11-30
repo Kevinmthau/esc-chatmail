@@ -70,11 +70,45 @@ final class BodyDamageRepairQueueTests: XCTestCase {
 
         queue.settle(resolved: [], failed: ["c"], deferred: ["a"])
 
-        XCTAssertEqual(queue.storedEntries(), [
-            .init(id: "b", failedAttempts: 0),
-            .init(id: "c", failedAttempts: 1),
-            .init(id: "a", failedAttempts: 0)
-        ])
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["b", "c", "a"])
+        XCTAssertEqual(queue.storedEntries().map(\.failedAttempts), [0, 1, 0])
+    }
+
+    /// A deferred entry is not handed out again before its wait, which starts at 15 minutes and
+    /// grows with how long the entry has been failing, to 12 hours, as the abandoned drain's
+    /// (`SyncFailureTracker.transientRetryBackoffInterval`): with no wait, an entry that always
+    /// timed out was fetched by every run, about once a minute in the foreground, for good
+    /// (gap-mime-decoding-i18n#5's review). A wait further off than the longest one is a clock set
+    /// back and holds nothing, and a failure that spends an attempt ends the wait.
+    ///
+    /// Revert-check: dropping the `waitHasPassed` term from `BodyDamageRepairQueue.next` fails
+    /// this.
+    func testDeferredEntry_waitsAndItsWaitGrowsWithHowLongItHasFailed() {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        queue.enqueue(["a"])
+
+        queue.settle(resolved: [], failed: [], deferred: ["a"], now: start)
+        XCTAssertEqual(queue.next(limit: 10, now: start), [])
+        XCTAssertEqual(queue.next(limit: 10, now: start.addingTimeInterval(15 * 60 - 1)), [])
+        XCTAssertEqual(queue.next(limit: 10, now: start.addingTimeInterval(15 * 60)), ["a"])
+
+        let anHourLater = start.addingTimeInterval(3_600)
+        queue.settle(resolved: [], failed: [], deferred: ["a"], now: anHourLater)
+        XCTAssertEqual(queue.storedEntries().first?.transientlyFailingSince, start, "Failing since the first")
+        XCTAssertEqual(queue.next(limit: 10, now: anHourLater.addingTimeInterval(3_599)), [], "An hour failing waits an hour")
+        XCTAssertEqual(queue.next(limit: 10, now: anHourLater.addingTimeInterval(3_600)), ["a"])
+        XCTAssertEqual(
+            queue.next(limit: 10, now: anHourLater.addingTimeInterval(-13 * 3_600)),
+            ["a"],
+            "A clock set back past the longest wait holds nothing"
+        )
+
+        queue.settle(resolved: [], failed: ["a"], now: anHourLater)
+        XCTAssertEqual(queue.next(limit: 10, now: anHourLater), ["a"], "An answered failure ends the wait")
+        XCTAssertNil(queue.storedEntries().first?.notBefore)
+        XCTAssertNil(queue.storedEntries().first?.transientlyFailingSince)
+        XCTAssertEqual(queue.storedEntries().first?.failedAttempts, 1)
     }
 
     /// The queue goes at an account transition, and the scan's latch and cursor with it, so

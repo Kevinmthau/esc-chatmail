@@ -819,9 +819,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     }
 
     /// A list's view model hands the launch repair the queue its dependencies carry, and the
-    /// test bundle's is over a suite of its own: the Mac plan's sidebar suites run the scan
-    /// from `onAppear`, and a Mac test host's `.standard` is the installed app's preferences
-    /// (gap-mime-decoding-i18n#5's review).
+    /// test bundle's is in memory: the Mac plan's sidebar suites run the scan from `onAppear`,
+    /// and in a Mac test host `.standard` is the installed app's preferences and a defaults suite
+    /// a plist in its container (gap-mime-decoding-i18n#5's review).
     ///
     /// HONEST SCOPE: the view model's hand-over is pinned from source; its coordinator is
     /// private.
@@ -830,7 +830,7 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     /// `ConversationListViewModel.init` (the launch repair then reads `.standard`).
     func testListDependencies_carryTheRepairQueue_andTheTestBundlesIsNotStandard() throws {
         let dependencies = ConversationListDependencies.forTesting(stack: stack, viewContext: viewContext)
-        XCTAssertFalse(dependencies.bodyDamageRepairQueue.defaults === UserDefaults.standard)
+        XCTAssertTrue(dependencies.bodyDamageRepairQueue.storage is InMemoryBodyDamageRepairQueueStorage)
 
         let viewModel = try repositorySource("esc-chatmail/ViewModels/ConversationListViewModel.swift")
         XCTAssertTrue(viewModel.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue"))

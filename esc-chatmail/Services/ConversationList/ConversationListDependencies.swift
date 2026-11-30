@@ -20,9 +20,9 @@ struct ConversationListDependencies {
         LaunchPassPowerPolicy.currentDeviceShouldStop($0)
     }
     /// Where the launch repair's damage scan queues what it finds: the app's
-    /// defaults, which the incremental sync drains. Tests pass one over a suite
-    /// of their own (`forTesting`), because a Mac test host's `.standard` is the
-    /// installed app's real preferences.
+    /// defaults, which the incremental sync drains. Tests pass one in memory
+    /// (`forTesting`), because a Mac test host's `.standard` is the installed
+    /// app's real preferences.
     var bodyDamageRepairQueue = BodyDamageRepairQueue()
     let makeConversationSearchService: @MainActor () -> ConversationSearchService
     let makeConversationSelectionService: @MainActor () -> ConversationSelectionService
