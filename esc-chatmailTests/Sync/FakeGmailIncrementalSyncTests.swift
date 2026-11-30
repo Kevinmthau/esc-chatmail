@@ -1,0 +1,387 @@
+import XCTest
+import CoreData
+@testable import esc_chatmail
+
+/// Incremental sync end to end against a Gmail fake (`FakeGmailMailbox`): the real
+/// `GmailAPIClient` (its URLs, token preflight, retries, status mapping and decoding),
+/// `MessageFetcher` and its pacer, `IncrementalSyncOrchestrator` and the persister, on a SQLite
+/// test store (architecture review 2026-11, testing-ci-release#2). Every other sync suite
+/// answers above the client (`MockGmailAPIClient`), so a request the client built wrong, or an
+/// answer it read wrong, passed them all.
+///
+/// Each run is wired as `IncrementalSyncCursorTests` wires it, with every defaults-backed
+/// dependency on a suite of the test's own, and the mailbox is a fresh one for each test. Its
+/// requests are checked in `tearDown`: one it could not answer fails the test.
+///
+/// HONEST SCOPE: the fake's answers are Gmail's API reference read by hand, never a capture of
+/// Gmail (see `FakeGmailMailbox` for what it does not model). The initial sync is not driven:
+/// `InitialSyncOrchestrator` reads `UserDefaults.standard`, which a test host shares. And no
+/// body is written to disk (`saveHTML` writes nothing), as in the cursor suite.
+final class FakeGmailIncrementalSyncTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var suiteName: String!
+    private var testStack: TestCoreDataStack!
+    private var coreDataStack: CoreDataStack!
+    private var mailbox: FakeGmailMailbox!
+    private var client: GmailAPIClient!
+    private var failureTracker: SyncFailureTracker!
+    private var serverTime: FakeServerTimeSource!
+    private var sendUploadDirectory: URL!
+
+    private static let myEmail = "me@example.com"
+    private static let alice = "alice@example.com"
+
+    override func setUp() async throws {
+        try await super.setUp()
+        suiteName = "FakeGmailIncrementalSyncTests-\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        // SQLite: the post-sync cleanup issues batch deletes, which the in-memory store refuses.
+        testStack = TestCoreDataStack(storeKind: .sqlite)
+        coreDataStack = CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        mailbox = FakeGmailMailbox(emailAddress: Self.myEmail)
+        FakeGmailURLProtocol.serve(mailbox)
+        sendUploadDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FakeGmailIncrementalSyncTests-\(UUID().uuidString)", isDirectory: true)
+        client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            retryStrategy: NetworkRetryStrategy(maxRetries: 3, initialDelay: 0.01, maxDelay: 0.02),
+            session: FakeGmailURLProtocol.makeSession(),
+            retryClock: FakeSyncClock(),
+            serverClock: ServerClockEstimate(),
+            sendUploadDirectory: sendUploadDirectory
+        )
+        serverTime = FakeServerTimeSource(serverOffsetFromDevice: 0)
+        failureTracker = SyncFailureTracker(defaults: defaults, coreDataStack: coreDataStack, serverTime: serverTime)
+        await ModificationTracker.shared.reset()
+        try await seedAccountAndLabels(historyId: mailbox.historyId)
+    }
+
+    override func tearDown() async throws {
+        XCTAssertEqual(mailbox?.unhandledRequests ?? [], [], "Every request the run made is one Gmail's fake answers")
+        FakeGmailURLProtocol.stopServing()
+        await ModificationTracker.shared.reset()
+        defaults?.removePersistentDomain(forName: suiteName)
+        if let sendUploadDirectory {
+            try? FileManager.default.removeItem(at: sendUploadDirectory)
+        }
+        defaults = nil
+        suiteName = nil
+        failureTracker = nil
+        serverTime = nil
+        client = nil
+        mailbox = nil
+        sendUploadDirectory = nil
+        coreDataStack = nil
+        testStack = nil
+        try await super.tearDown()
+    }
+
+    // MARK: - Scenarios
+
+    /// Mail that arrives in Gmail is read through `history.list`, fetched in full and stored,
+    /// and the cursor takes the history ID Gmail answered with.
+    // Revert-check: `account.historyId = historyId` in `AccountPersister.setAccountHistoryId`
+    // (the cursor stays at the starting history ID).
+    @MainActor
+    func testMailDeliveredInGmail_isStoredByARun_andTheCursorTakesGmailsHistoryId() async throws {
+        mailbox.deliver(makeMessage(id: "m1", subject: "Lunch?", body: "Are you free at noon?", labels: ["INBOX", "UNREAD"]))
+
+        let result = try await runSync()
+
+        XCTAssertEqual(result.newMessagesCount, 1)
+        let stored = try fetchMessages()
+        XCTAssertEqual(stored.map(\.id), ["m1"])
+        XCTAssertEqual(stored.first?.subject, "Lunch?")
+        XCTAssertEqual(stored.first?.senderEmail, Self.alice)
+        XCTAssertEqual(stored.first?.isUnread, true)
+        XCTAssertEqual(stored.first?.isFromMe, false)
+        XCTAssertEqual(stored.first?.labelIDs, ["INBOX", "UNREAD"])
+        XCTAssertEqual(stored.first?.conversationHasInbox, true)
+        XCTAssertEqual(stored.first?.bodyText?.contains("Are you free at noon?"), true, "The body was read from Gmail's base64url")
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+        XCTAssertEqual(fetchCount(of: "m1", format: "full"), 1, "Fetched in full once")
+        XCTAssertEqual(fetchCount(of: "m1", format: "metadata"), 1, "Label reconciliation read its labels")
+    }
+
+    /// A message archived in Gmail leaves the inbox at the next run.
+    @MainActor
+    func testArchiveInGmail_takesTheMessageOutOfTheInbox() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        try await runSync()
+        XCTAssertEqual(try fetchMessages().first?.conversationHasInbox, true, "Precondition: in the inbox")
+
+        mailbox.changeLabels(ofMessage: "m1", removing: ["INBOX"])
+        try await runSync()
+
+        let stored = try fetchMessages()
+        XCTAssertEqual(stored.first?.labelIDs, [])
+        XCTAssertEqual(stored.first?.conversationHasInbox, false)
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    /// A message read in Gmail is read at the next run.
+    @MainActor
+    func testReadInGmail_marksTheStoredMessageRead() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX", "UNREAD"]))
+        try await runSync()
+        XCTAssertEqual(try fetchMessages().first?.isUnread, true, "Precondition: unread")
+
+        mailbox.changeLabels(ofMessage: "m1", removing: ["UNREAD"])
+        try await runSync()
+
+        XCTAssertEqual(try fetchMessages().first?.isUnread, false)
+    }
+
+    /// A message deleted for good in Gmail is removed from the store at the next run.
+    @MainActor
+    func testDeleteInGmail_removesTheStoredMessage() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        mailbox.deliver(makeMessage(id: "m2", labels: ["INBOX"]))
+        try await runSync()
+        XCTAssertEqual(Set(try fetchMessages().map(\.id)), ["m1", "m2"], "Precondition: both stored")
+
+        mailbox.delete(messageID: "m1")
+        try await runSync()
+
+        XCTAssertEqual(try fetchMessages().map(\.id), ["m2"])
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    /// A message that arrived and was deleted between two runs is in the history as both, and
+    /// Gmail answers its fetch with a 404: nothing is stored, and the cursor still advances.
+    @MainActor
+    func testMailAddedAndDeletedBetweenRuns_isNotStored_andTheCursorAdvances() async throws {
+        mailbox.deliver(makeMessage(id: "gone", labels: ["INBOX"]))
+        mailbox.delete(messageID: "gone")
+
+        try await runSync()
+
+        XCTAssertEqual(try fetchMessages().map(\.id), [])
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    /// A fetch Gmail refuses for its rate is asked again, and the message stored.
+    // Revert-check: `MessageFetcher.rateLimitedRetryDelays` as `[]` (the refused fetch is not
+    // asked again, and nothing is stored).
+    @MainActor
+    func testRateLimitedFetch_isAskedAgain_andTheMessageStored() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        mailbox.enqueue(.status(429), for: .getMessage(id: "m1"))
+
+        try await runSync()
+
+        XCTAssertEqual(try fetchMessages().map(\.id), ["m1"])
+        XCTAssertEqual(fetchCount(of: "m1", format: "full"), 2, "Refused once, then answered")
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    /// A fetch that keeps failing holds the cursor where it was, so the next run reads the same
+    /// history again and stores the message once Gmail answers.
+    @MainActor
+    func testFetchThatFailsHoldsTheCursor_andTheNextRunStoresTheMessage() async throws {
+        let startingHistoryId = mailbox.historyId
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        mailbox.enqueue(.status(500), for: .getMessage(id: "m1"), times: 20)
+
+        _ = try? await runSync()
+
+        XCTAssertEqual(try fetchMessages().map(\.id), [], "Precondition: not stored while Gmail fails")
+        XCTAssertEqual(fetchAccountHistoryId(), startingHistoryId)
+
+        mailbox.clearFaults()
+        try await runSync()
+
+        XCTAssertEqual(try fetchMessages().map(\.id), ["m1"])
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    /// A cursor whose history Gmail no longer keeps is recovered: `history.list` answers 404, the
+    /// run lists the mail since the last sync and fetches what it lacks, and the cursor takes the
+    /// history ID Gmail's profile gave when the listing began.
+    @MainActor
+    func testExpiredHistory_isRecoveredByListingTheMailSinceTheLastSync() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        try await runSync()
+        mailbox.deliver(makeMessage(id: "m2", labels: ["INBOX"]))
+        mailbox.expireHistory()
+
+        try await runSync()
+
+        XCTAssertEqual(Set(try fetchMessages().map(\.id)), ["m1", "m2"])
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+        XCTAssertGreaterThanOrEqual(mailbox.requestCount(.profile), 1, "The recovery's watermark is the profile's")
+    }
+
+    /// A reply sent through the client goes up as `messages.send`'s multipart upload, which the
+    /// fake reads back into a message, and the next run stores it as the user's own, in the
+    /// chat of the person it answers.
+    // Revert-check: `Metadata(threadId: threadId)` in `GmailMultipartSendUpload.write` as
+    // `Metadata(threadId: nil)` (Gmail starts a thread of its own for the reply).
+    @MainActor
+    func testReplySentThroughTheClient_isInGmail_andTheNextRunStoresItAsTheUsersOwn() async throws {
+        mailbox.deliver(makeMessage(id: "m1", subject: "Lunch?", body: "Are you free at noon?", labels: ["INBOX"]))
+        try await runSync()
+
+        let mime = [
+            "From: \(Self.myEmail)",
+            "To: Alice Smith <\(Self.alice)>",
+            "Subject: Re: Lunch?",
+            "Message-ID: <reply-1@example.com>",
+            "In-Reply-To: <m1@test.example.com>",
+            "MIME-Version: 1.0",
+            "Content-Type: text/plain; charset=UTF-8",
+            "Content-Transfer-Encoding: 8bit",
+            "",
+            "Yes, noon works.",
+            ""
+        ].joined(separator: "\r\n")
+        let response = try await client.sendMessage(mimeData: Data(mime.utf8), threadId: "t-m1", beforeTransmission: {})
+
+        XCTAssertEqual(mailbox.sentMessageIDs, [response.id])
+        XCTAssertEqual(response.threadId, "t-m1")
+        XCTAssertEqual(mailbox.labels(ofMessage: response.id), ["SENT"])
+
+        try await runSync()
+
+        let stored = try fetchMessages()
+        let reply = try XCTUnwrap(stored.first { $0.id == response.id })
+        let original = try XCTUnwrap(stored.first { $0.id == "m1" })
+        XCTAssertTrue(reply.isFromMe)
+        XCTAssertEqual(reply.subject, "Re: Lunch?")
+        XCTAssertEqual(reply.bodyText?.contains("Yes, noon works."), true)
+        XCTAssertEqual(reply.conversationID, original.conversationID, "The reply is in Alice's chat")
+        XCTAssertNotNil(reply.conversationID)
+    }
+
+    // MARK: - Running
+
+    @MainActor
+    @discardableResult
+    private func runSync() async throws -> IncrementalSyncResult {
+        try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("The account has a cursor; the initial sync must not run") }
+        )
+    }
+
+    @MainActor
+    private func makeOrchestrator() -> IncrementalSyncOrchestrator {
+        let conversationManager = ConversationManager(currentUserEmail: { Self.myEmail })
+        let messagePersister = MessagePersister(
+            coreDataStack: coreDataStack,
+            messageProcessor: MessageProcessor(),
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
+            conversationManager: conversationManager
+        )
+        let messageFetcher = MessageFetcher(apiClient: client, clock: FakeSyncClock())
+        return IncrementalSyncOrchestrator(
+            messageFetcher: messageFetcher,
+            messagePersister: messagePersister,
+            historyProcessor: HistoryProcessor(coreDataStack: coreDataStack),
+            conversationManager: conversationManager,
+            dataCleanupService: DataCleanupService(
+                coreDataStack: coreDataStack,
+                conversationManager: conversationManager,
+                migrationFlags: InMemoryMigrationFlagStore(),
+                identityAliasProvider: { _ in [Self.myEmail] },
+                maintenanceScheduleDefaults: defaults
+            ),
+            reconciliation: SyncReconciliation(
+                messageFetcher: messageFetcher,
+                failureTracker: failureTracker,
+                defaults: defaults,
+                serverTime: serverTime
+            ),
+            coreDataStack: coreDataStack,
+            failureTracker: failureTracker,
+            aliasRefreshPolicy: SendAsAliasRefreshPolicy(userDefaults: defaults),
+            defaults: defaults,
+            serverTime: serverTime,
+            clock: FakeSyncClock()
+        )
+    }
+
+    // MARK: - Fixtures
+
+    private func makeMessage(
+        id: String,
+        subject: String = "Hello",
+        body: String = "Hello there.",
+        labels: [String]
+    ) -> GmailMessage {
+        GmailMessageBuilder()
+            .withId(id)
+            .withThreadId("t-\(id)")
+            .withLabels(labels)
+            .withFrom(Self.alice, name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject(subject)
+            .withSnippet(body)
+            .withMessageId("<\(id)@test.example.com>")
+            .withBodyText(body)
+            .withInternalDate(Date())
+            .build()
+    }
+
+    private func seedAccountAndLabels(historyId: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        await context.perform {
+            _ = AccountBuilder()
+                .withEmail(Self.myEmail)
+                .withHistoryId(historyId)
+                .build(in: context)
+            for labelID in FakeGmailMailbox.systemLabelIDs {
+                _ = LabelBuilder().withId(labelID).withName(labelID).build(in: context)
+            }
+        }
+        try await coreDataStack.saveAsync(context: context)
+    }
+
+    private struct StoredMessage {
+        let id: String
+        let subject: String?
+        let senderEmail: String?
+        let bodyText: String?
+        let isUnread: Bool
+        let isFromMe: Bool
+        let labelIDs: Set<String>
+        let conversationID: UUID?
+        let conversationHasInbox: Bool?
+    }
+
+    /// The stored messages, oldest first, as the store holds them now.
+    private func fetchMessages() throws -> [StoredMessage] {
+        let context = coreDataStack.newBackgroundContext()
+        return try context.performAndWait {
+            let request = Message.fetchRequest()
+            request.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: true), NSSortDescriptor(key: "id", ascending: true)]
+            return try context.fetch(request).map { message in
+                StoredMessage(
+                    id: message.id,
+                    subject: message.subject,
+                    senderEmail: message.senderEmail,
+                    bodyText: message.bodyText,
+                    isUnread: message.isUnread,
+                    isFromMe: message.isFromMe,
+                    labelIDs: Set((message.labels ?? []).map(\.id)),
+                    conversationID: message.conversation?.id,
+                    conversationHasInbox: message.conversation?.hasInbox
+                )
+            }
+        }
+    }
+
+    /// How many times the run asked Gmail for one message in one format.
+    private func fetchCount(of id: String, format: String) -> Int {
+        mailbox.requests.filter { $0.route == .getMessage(id: id) && $0.queryItems["format"] == format }.count
+    }
+
+    private func fetchAccountHistoryId() -> String? {
+        let context = coreDataStack.newBackgroundContext()
+        return context.performAndWait {
+            let request = Account.fetchRequest()
+            request.fetchLimit = 1
+            return (try? context.fetch(request).first)?.historyId
+        }
+    }
+}
