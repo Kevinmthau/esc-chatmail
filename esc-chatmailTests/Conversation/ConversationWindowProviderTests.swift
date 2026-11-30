@@ -541,6 +541,92 @@ final class ConversationWindowProviderTests: XCTestCase {
         XCTAssertFalse(window.isComplete)
     }
 
+    /// A save moves a candidate the page has listed and not yet read to the top. Read with its
+    /// new place it sorts before the edge; appended, it sat past rows that sort after it, and
+    /// its merge, which finds the same key there, never moved it (this change's second
+    /// review, reproduced by a probe). It is left out of the page, and its merge places it.
+    // Revert-check: `isPastTheEdge(conversation)` in `fetchFilteredWindow`'s check (Sam is in
+    // the page, before Xena).
+    func testFilteredPage_aRowASaveMovesBeforeTheEdge_isLeftToItsMerge() throws {
+        let sqliteStack = TestCoreDataStack(storeKind: .sqlite)
+        let setup = sqliteStack.makeMainQueueViewContext()
+        func row(_ name: String, date: TimeInterval) -> Conversation {
+            ConversationBuilder()
+                .withDisplayName(name)
+                .withSnippet("snippet")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: date))
+                .build(in: setup)
+        }
+        _ = row("W0 match", date: 1_000)
+        let lastOfTheWindow = row("W1 match", date: 999)
+        _ = row("Xena match", date: 998)
+        let sam = row("Sam match", date: 997)
+        _ = row("Yan match", date: 996)
+        try setup.save()
+        let edge = ConversationListItem.SortKey(conversation: lastOfTheWindow)
+        let samID = sam.objectID
+        // The list's context, which has read none of the rows yet.
+        let context = ChangingAfterFetchContext(
+            entityName: "Conversation",
+            coordinator: sqliteStack.persistentContainer.persistentStoreCoordinator
+        )
+        context.changeAfterNextFetch(through: sqliteStack.newBackgroundContext()) { other in
+            let storedSam = try other.existingObject(with: samID) as? Conversation
+            storedSam?.lastMessageDate = Date(timeIntervalSince1970: 50_000)
+        }
+
+        let page = try makeProvider().fetchPage(
+            in: context,
+            after: edge,
+            limit: 2,
+            filter: .contacts,
+            matchesVisibility: { $0.displayName?.hasSuffix("match") == true }
+        )
+
+        XCTAssertEqual(page.rows.compactMap(\.displayName), ["Xena match", "Yan match"])
+    }
+
+    /// The candidates are listed a bounded segment at a time, each after the last candidate
+    /// the one before listed, at its stored place: 10, 10 and 5 here at limit 2, and never an
+    /// offset. One statement listing every candidate past the edge cost a whole listing of a
+    /// dense search's or Contacts' rows at every keystroke and page (this change's second
+    /// review: 49,900 rows in about 100 ms for a dense Contacts set of 50,000).
+    // Revert-check: `request.fetchLimit = limit` in `storedCandidates` (one listing of all 25).
+    func testFilteredWindow_listsItsCandidatesInBoundedSegments() throws {
+        let sqliteStack = TestCoreDataStack(storeKind: .sqlite)
+        let setup = sqliteStack.makeMainQueueViewContext()
+        for index in 0..<25 {
+            _ = ConversationBuilder()
+                .withDisplayName("Row \(index)")
+                .visible()
+                .withLastMessageDate(Date(timeIntervalSince1970: TimeInterval(1_000 - index)))
+                .build(in: setup)
+        }
+        try setup.save()
+        let context = FetchRecordingContext(
+            recordedEntityName: "Conversation",
+            coordinator: sqliteStack.persistentContainer.persistentStoreCoordinator
+        )
+
+        let window = try makeProvider().fetchWindowReportingCompleteness(
+            in: context,
+            limit: 2,
+            searchText: "",
+            filter: .contacts,
+            matchesVisibility: { $0.displayName == "Row 22" }
+        )
+
+        XCTAssertEqual(window.rows.compactMap(\.displayName), ["Row 22"])
+        XCTAssertTrue(window.isComplete)
+        let listings = context.executedRequests.filter { $0.resultType == .dictionaryResultType }
+        let formats = listings.map { $0.predicate?.predicateFormat ?? "" }
+        XCTAssertEqual(listings.count, 3, "Segments of 10, 10 and 5: \(formats)")
+        XCTAssertTrue(listings.allSatisfy { $0.fetchLimit == 10 && $0.fetchOffset == 0 })
+        XCTAssertFalse(formats.first?.contains("id > ") ?? true, "The window's first segment starts at the first row")
+        XCTAssertTrue(formats.dropFirst().allSatisfy { $0.contains("id > ") }, "\(formats)")
+    }
+
     /// The check reads the list's context, whose copy of a stored row can be older than the
     /// statement that listed it: here Bob's copy is dated earlier than the store has him, so
     /// it sorts after Carol, a match the check stopped before reading. Placed by that copy, he

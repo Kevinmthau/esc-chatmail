@@ -782,19 +782,25 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// The row count a statement's `LIMIT` asks for, nil when it has none.
+    private static func limit(of sql: String) -> Int? {
+        guard let range = sql.range(of: " LIMIT ") else { return nil }
+        return Int(sql[range.upperBound...].prefix { $0.isNumber })
+    }
+
     /// A page under Contacts (`ConversationWindowProvider.fetchPage`), whose rows the store
-    /// cannot pick, lists its candidates past the edge in one statement: the keyset term in
-    /// it, no OFFSET, and the unarchived conversations found through an index, never
-    /// ZCONVERSATION from one end; the rows are then read by key. The OFFSET batches it
-    /// replaced listed candidates again in every batch, each statement sorting every row past
-    /// the edge again (20 statements for a page of a skewed Contacts set, against 7 for the
-    /// full reload before keyset paging, in this change's review), and a save between two of
-    /// them passed over a row. The contact set is three correspondents of this store, whose
-    /// conversations are few, so the page's one match lies past the first chunk.
-    // Revert-check: the OFFSET batches `fetchFilteredWindow` read before (the page makes
-    // several statements that sort the rows past the edge).
+    /// cannot pick, lists its candidates past the edge in bounded segments: each statement a
+    /// LIMIT no larger than five pages, the keyset term in it, no OFFSET, and the unarchived
+    /// conversations found through an index, never ZCONVERSATION from one end; the rows are
+    /// then read by key. The OFFSET batches the keyset pages first had passed over a row when
+    /// a save landed between two of them, and one statement listing every candidate past the
+    /// edge listed the whole of a dense set at every keystroke and page (the keyset pages'
+    /// second review). The contact set is three correspondents of this store, whose
+    /// conversations are few, so the page's one match lies past the first segment.
+    // Revert-check: `request.fetchLimit = limit` in `storedCandidates` (one listing with no
+    // LIMIT); and the OFFSET batches the keyset pages first had (listings with an OFFSET).
     @MainActor
-    func testConversationListContactsPage_listsItsCandidatesInOneStatement() throws {
+    func testConversationListContactsPage_listsItsCandidatesInBoundedSegments() throws {
         for statistics in Self.bothStatistics {
             let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
             let context = stack.makeMainQueueViewContext()
@@ -837,8 +843,10 @@ final class ScaleQueryPlanTests: XCTestCase {
             let listings = plans.filter {
                 $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && !$0.reads("ZCONVERSATIONPARTICIPANT")
             }
-            XCTAssertEqual(listings.count, 1, "\(statistics): one listing of the candidates:\n\(listings)")
+            XCTAssertFalse(listings.isEmpty, "\(statistics):\n\(plans)")
             for listing in listings {
+                let listed = try XCTUnwrap(Self.limit(of: listing.sql), "\(statistics): a LIMIT: \(listing.sql)")
+                XCTAssertLessThanOrEqual(listed, 5 * provider.pageSize, "\(statistics): \(listing.sql)")
                 XCTAssertTrue(listing.sql.contains("ZID >"), "\(statistics): the keyset term: \(listing.sql)")
                 XCTAssertFalse(listing.sql.contains(" OFFSET "), "\(statistics): \(listing.sql)")
                 XCTAssertEqual(listing.scans(of: "ZCONVERSATION"), [], "\(statistics): \(listing)")

@@ -133,19 +133,20 @@ struct ConversationWindowProvider {
         guard limit > 0 else { return Window(rows: [], isComplete: false) }
         guard canMatchCurrentFilter else { return Window(rows: [], isComplete: true) }
 
+        let basePredicate = predicate(
+            searchText: searchText,
+            conversationsOfCards: try conversationIDs(withParticipantAddresses: searchCardAddresses, in: context),
+            filter: filter
+        )
         let pagePredicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            predicate(
-                searchText: searchText,
-                conversationsOfCards: try conversationIDs(withParticipantAddresses: searchCardAddresses, in: context),
-                filter: filter
-            ),
+            basePredicate,
             edge.storePredicateForRowsAfter
         ])
 
         let hasSearchText = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if filter.needsInMemoryCandidateScan(hasSearchText: hasSearchText) {
             return try fetchFilteredWindow(
-                predicate: pagePredicate,
+                predicate: basePredicate,
                 after: edge,
                 in: context,
                 limit: limit,
@@ -193,20 +194,31 @@ struct ConversationWindowProvider {
     /// The stored rows of a query the list re-checks in memory, after `edge` where it is a
     /// page, checked until `limit` pass, with the context's own unsaved visible rows merged in.
     ///
-    /// The candidates are read in one statement, in the window's order: each stored row's
-    /// ID and its place as the store holds it (`storedCandidates`). Their rows are then read
-    /// a chunk at a time as the check reaches them. The order is fixed once, so a save that
-    /// lands while the check runs cannot shift the rows it has not reached: the batches read
-    /// by OFFSET that this replaced passed over an unchanged row whenever a save moved one
-    /// they had read out of the rows past the edge, and a page after it started past the row
-    /// for good (architecture review 2026-11, conversation-list-ui#2; found in this change's
-    /// review). Each of those batches also sorted every row past the edge again.
+    /// The candidates are listed in segments, in the window's order: each stored row's ID
+    /// and its place as the store holds it (`storedCandidates`), at most the segment's size
+    /// a statement, each segment the rows after the last candidate the one before listed, at
+    /// that candidate's place as the store gave it. Their rows are then read a segment at a
+    /// time as the check reaches them. A save that lands while the check runs shifts nothing:
+    /// the batches read by OFFSET that this replaced passed over an unchanged row whenever a
+    /// save moved one they had read out of the rows past the edge, and a page after it started
+    /// past the row for good (architecture review 2026-11, conversation-list-ui#2; found in
+    /// this change's review), and a cursor read off the context's copies can be older than the
+    /// store's order. Each of those batches also sorted every row past the edge again; one
+    /// statement listing every candidate past the edge (this change's first fix) cost a whole
+    /// listing of a dense search's or Contacts' rows at every keystroke and page.
     ///
-    /// Where the check stopped at `limit`, the window ends at the last candidate it read,
-    /// at that candidate's place in the statement: past it are stored rows nothing read,
-    /// and a row whose copy on `context` now sorts after that place (a change not merged
-    /// into the statement's answer, or one that landed after it) would end the window past
-    /// them. Such a row comes with a later page, or with its merge.
+    /// A stored row read with a place before the edge (a save moved it there after its
+    /// segment was listed) is left out, as an unsaved one is: appended, it sat past rows that
+    /// sort after it, and its merge, which finds the same key there, never moved it. Left out,
+    /// its merge places it. A row listed twice (a save moved it later between two segments)
+    /// is kept once (`conversationsByID` below), and one already in the window from an earlier
+    /// page is dropped by `ConversationListStore.appendPage`.
+    ///
+    /// Where the check stopped before the store's end (at `limit`), the window ends at the
+    /// last candidate it read, at that candidate's place in its segment: past it are stored
+    /// rows nothing read, and a row whose copy on `context` now sorts after that place (a
+    /// change not merged into the listing's answer, or one that landed after it) would end
+    /// the window past them. Such a row comes with a later page, or with its merge.
     ///
     /// Complete when the check ran out of candidates before `limit` passed it and the
     /// context's pending visible rows, all of them, still fit beside the stored ones: a
@@ -226,43 +238,60 @@ struct ConversationWindowProvider {
         let pendingConversations = pendingObjects.compactMap { $0 as? Conversation }
         let pendingIDs = Set(pendingConversations.map(\.objectID))
 
-        let candidates = try storedCandidates(matching: predicate, in: context)
-        let chunkSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
+        let segmentSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
+        let isPastTheEdge: (Conversation) -> Bool = { conversation in
+            edge.map { $0 < ConversationListItem.SortKey(conversation: conversation) } ?? true
+        }
         var persistedVisibleConversations: [Conversation] = []
         var lastReadKey = edge
-        var start = 0
+        var reachedTheEnd = false
 
-        read: while start < candidates.count {
-            let chunk = candidates[start..<min(start + chunkSize, candidates.count)]
-            // Rows the context holds unsaved changes to are its own: merged below.
-            let rows = try materialized(
-                chunk.map(\.objectID).filter { !pendingIDs.contains($0) },
+        read: while true {
+            let (segment, listedCount) = try storedCandidates(
+                matching: lastReadKey.map {
+                    NSCompoundPredicate(andPredicateWithSubpredicates: [predicate, $0.storePredicateForRowsAfter])
+                } ?? predicate,
+                limit: segmentSize,
                 in: context
             )
-            for candidate in chunk {
+            // Rows the context holds unsaved changes to are its own: merged below.
+            let rows = try materialized(
+                segment.map(\.objectID).filter { !pendingIDs.contains($0) },
+                in: context
+            )
+            for candidate in segment {
                 lastReadKey = candidate.key
+                // A row a save moved before the edge since the segment was listed is read
+                // with its new place: left out, its merge places it (this change's second
+                // review), where appended it sat past rows that sort after it.
                 guard let conversation = rows[candidate.objectID],
                       Self.isListable(conversation),
+                      isPastTheEdge(conversation),
                       matchesVisibility(conversation) else {
                     continue
                 }
                 persistedVisibleConversations.append(conversation)
                 if persistedVisibleConversations.count == limit { break read }
             }
-            start += chunkSize
+            // Counted as listed, a row with no UUID among them: a short segment is the end.
+            guard listedCount == segmentSize else {
+                reachedTheEnd = true
+                break
+            }
+            // A full segment of rows with no UUID gives no place to go on from.
+            guard !segment.isEmpty else { break }
         }
 
-        let stoppedAtTheLimit = persistedVisibleConversations.count == limit
-        let windowEnd = stoppedAtTheLimit ? lastReadKey : nil
         let isWithinWhatWasRead: (Conversation) -> Bool = { conversation in
-            guard let windowEnd else { return true }
-            return !(windowEnd < ConversationListItem.SortKey(conversation: conversation))
+            guard !reachedTheEnd else { return true }
+            guard let lastReadKey else { return false }
+            return !(lastReadKey < ConversationListItem.SortKey(conversation: conversation))
         }
         let allPendingVisibleConversations = pendingConversations
             .filter { conversation in
                 Self.isListable(conversation) &&
                     conversation.archivedAt == nil &&
-                    (edge.map { $0 < ConversationListItem.SortKey(conversation: conversation) } ?? true) &&
+                    isPastTheEdge(conversation) &&
                     matchesVisibility(conversation)
             }
             .sorted(by: sortsBefore(_:_:))
@@ -285,7 +314,7 @@ struct ConversationWindowProvider {
             // `limit` unsaved visible rows and no stored match read as complete (PR 527's
             // re-review). Pending IDs are left out of the stored rows, so the two counts
             // are of different rows.
-            isComplete: !stoppedAtTheLimit
+            isComplete: reachedTheEnd
                 && allPendingVisibleConversations.count + persistedVisibleConversations.count <= limit
         )
     }
@@ -297,13 +326,14 @@ struct ConversationWindowProvider {
         let key: ConversationListItem.SortKey
     }
 
-    /// Every stored row `predicate` matches, in the window's order, read in one statement as
-    /// IDs with the sort values the store holds: never the context's copies, and no pending
-    /// change, which a dictionary result cannot carry (the caller merges those).
+    /// The first `limit` stored rows `predicate` matches, in the window's order, read in one
+    /// statement as IDs with the sort values the store holds: never the context's copies, and
+    /// no pending change, which a dictionary result cannot carry (the caller merges those).
     private func storedCandidates(
         matching predicate: NSPredicate,
+        limit: Int,
         in context: NSManagedObjectContext
-    ) throws -> [StoredCandidate] {
+    ) throws -> (candidates: [StoredCandidate], listedCount: Int) {
         let objectID = NSExpressionDescription()
         objectID.name = "objectID"
         objectID.expression = NSExpression.expressionForEvaluatedObject()
@@ -314,8 +344,10 @@ struct ConversationWindowProvider {
         request.propertiesToFetch = [objectID, "pinned", "lastMessageDate", "id"]
         request.sortDescriptors = Self.windowSortDescriptors
         request.predicate = predicate
+        request.fetchLimit = limit
         request.includesPendingChanges = false
-        return try context.fetch(request).compactMap { row in
+        let rows = try context.fetch(request)
+        let candidates = rows.compactMap { row -> StoredCandidate? in
             // A row with no UUID is not one the list can show (`isListable`).
             guard let objectID = row["objectID"] as? NSManagedObjectID,
                   let stableID = row["id"] as? UUID else {
@@ -330,6 +362,7 @@ struct ConversationWindowProvider {
                 )
             )
         }
+        return (candidates, rows.count)
     }
 
     /// The conversations with these IDs on `context`, read with their participants in one
