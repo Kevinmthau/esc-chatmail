@@ -273,9 +273,9 @@ private enum ProductionParticipantCacheAccountTransition {
 /// send-as addresses). Both are built from the stored `Account` row, so they are
 /// invalidated wherever that row goes: in `performDurableLocalCleanup`, right after
 /// `resetCoreDataStore`, which every store reset of an account transition goes through
-/// (the removal paths and a sign-in over another account's store alike), and at the four
-/// removal paths' own earlier call. The launch-time resets go another way and invalidate
-/// nothing (the launch screen's Reset Mailbox, the recovery ladder's
+/// (the removal paths and a sign-in over another account's store alike), and once earlier in
+/// the body the four removal paths share (`removeAccountState`). The launch-time resets go
+/// another way and invalidate nothing (the launch screen's Reset Mailbox, the recovery ladder's
 /// `resetStoreAfterLoadFailure`, the fresh-install cleanup's `destroyAndReloadAsync`):
 /// each runs before any session is published, in a process whose alias actors have loaded
 /// nothing yet, which is why one call site here is enough. Until
@@ -2079,7 +2079,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     @discardableResult
     private func removeAccountState(
         clearingSession sessionClear: AccountRemovalSessionClear,
-        beforeGoogleSignOut: () -> Void = {},
+        beforeGoogleSignOut: @MainActor () -> Void = {},
         destructiveCleanup: @MainActor () async -> Bool,
         beforeEndingQuiescence: (@MainActor () async -> Void)? = nil
     ) async -> Bool {

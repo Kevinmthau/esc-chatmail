@@ -222,21 +222,28 @@ final class AuthSessionTests: XCTestCase {
 
     // The four removal paths run one body, in one order, inside quiescence
     // (`AuthSession.removeAccountState`; architecture review 2026-11, invariant-enforcement#1):
-    // the same steps from the pending-action reset to the downloads' cleanup, then the destructive
-    // cleanup. The disconnect's token is captured between the drains and the Google sign-out, and
-    // revoked once the cleanup's answer is known and before quiescence ends.
+    // every step of it is recorded, from the drain of the outbound sends to the downloads'
+    // cleanup, then the destructive cleanup. The session, the account's sync defaults, the
+    // sign-in flag and the continuation state are read at the Google sign-out (all still there)
+    // and at the sweep in the body (all gone), which pins their clears between the two: the sweep
+    // must run after `isAuthenticated` is false. The disconnect's token is captured between the
+    // drains and the Google sign-out, and revoked once the cleanup's answer is known and before
+    // quiescence ends.
     // Revert-check, one at a time: move a step inside `removeAccountState` (every path's
-    // sequence changes); write one path's body out again without one of its steps (that path's
-    // sequence differs); capture the disconnect's token before the shared body (the token from
-    // before the drains is revoked) or after `signOutGoogleSession()` (the one the sign-out left);
-    // run `beforeEndingQuiescence` after `endQuiescence()` (the revoke sees the boundary free).
+    // sequence changes), the session clear below the sweep or `clearAccountScopedSyncDefaults()`
+    // after the cleanup included (the sweep reads the state still there); write one path's body
+    // out again without one of its steps (that path's sequence differs); capture the
+    // disconnect's token before the shared body (the token from before the drains is revoked) or
+    // after `signOutGoogleSession()` (the one the sign-out left); run `beforeEndingQuiescence`
+    // after `endQuiescence()` (the revoke sees the boundary free).
     func testRemovalPaths_runOneBodyInOneOrder_insideQuiescence() async throws {
         let sharedBody = [
+            "outbound-drained(held)",
             "pending-retries-reset(held)",
             "sync-storage-reset",
             "participant-caches-cleared(held)",
-            "google-sign-out",
-            "sweep",
+            "google-sign-out[signed-in, sync-defaults, sign-in-flag, continuation]",
+            "sweep[signed-out, no-sync-defaults, no-sign-in-flag, no-continuation]",
             "conversation-caches-cleared",
             "alias-caches-invalidated(held)",
             "downloads-cleaned(held)",
@@ -246,12 +253,39 @@ final class AuthSessionTests: XCTestCase {
             let coordinator = SyncRunCoordinator()
             let keychain = MockKeychainService()
             let holder = RemovalPathSessionHolder()
+            let defaults = makeDefaults()
+            // What the body clears, set before it runs. `BackgroundSyncStateManager`'s key is
+            // private, so it is spelled out.
+            defaults.set(Date(), forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+            defaults.set(true, forKey: "hasCompletedSignIn")
+            defaults.set(Data([1]), forKey: "backgroundSync.continuationState")
+            let outbound = OutboundTaskRegistry(admissionOpen: true)
+            let reservation = try XCTUnwrap(outbound.reserve())
+            let preparation = Task<Void, Error> { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } catch {
+                    cleanup.record("outbound-drained" + (await coordinator.isBoundaryHeld() ? "(held)" : "(free)"))
+                    outbound.finish(reservation)
+                }
+            }
+            outbound.ownPreparation(preparation, for: reservation)
+            /// The session's state and the defaults the body clears, as a step sees them.
+            @MainActor func state() -> String {
+                [
+                    holder.session?.isAuthenticated == true ? "signed-in" : "signed-out",
+                    defaults.object(forKey: SyncConfig.lastSuccessfulSyncTimeKey) != nil ? "sync-defaults" : "no-sync-defaults",
+                    defaults.bool(forKey: "hasCompletedSignIn") ? "sign-in-flag" : "no-sign-in-flag",
+                    defaults.object(forKey: "backgroundSync.continuationState") != nil ? "continuation" : "no-continuation",
+                ].joined(separator: ", ")
+            }
             let session = makeAuthSession(
                 keychainService: keychain,
                 signOutGoogleSession: {
-                    cleanup.record("google-sign-out")
+                    cleanup.record("google-sign-out[\(state())]")
                     holder.session?.accessToken = "token-the-sign-out-left"
                 },
+                userDefaults: defaults,
                 clearConversationCaches: { cleanup.record("conversation-caches-cleared") },
                 clearParticipantCaches: {
                     let boundary = await coordinator.isBoundaryHeld() ? "(held)" : "(free)"
@@ -268,25 +302,25 @@ final class AuthSessionTests: XCTestCase {
                 invalidateAccountAliasCaches: {
                     cleanup.record("alias-caches-invalidated" + (await coordinator.isBoundaryHeld() ? "(held)" : "(free)"))
                 },
-                cancelBackgroundTaskRequests: { cleanup.record("sweep") },
+                cancelBackgroundTaskRequests: { cleanup.record("sweep[\(state())]") },
                 resetCoreDataStore: {
                     cleanup.record("store-reset" + (await coordinator.isBoundaryHeld() ? "(held)" : "(free)"))
                 },
                 syncRunCoordinator: coordinator,
+                outboundTaskRegistry: outbound,
                 revokeGoogleToken: { token in
                     cleanup.record("token-revoked:\(token)" + (await coordinator.isBoundaryHeld() ? "(held)" : "(free)"))
                 }
             )
             holder.session = session
+            session.isAuthenticated = true
 
             switch path {
             case "signOut":
-                session.isAuthenticated = true
                 session.accessToken = "token-before-the-removal"
                 let didSignOut = await session.signOut()
                 XCTAssertTrue(didSignOut)
             case "signOutAndDisconnect":
-                session.isAuthenticated = true
                 session.accessToken = "token-before-the-removal"
                 try await session.signOutAndDisconnect()
             case "resumedAccountRemoval":
