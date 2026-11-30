@@ -16,24 +16,9 @@ protocol FullEmailOpening: AnyObject {
         width: CGFloat?
     ) -> EmailReaderPreparedArtifact?
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat
-    )
+    func warm(request: OriginalEmailWarmRequest, message: Message?) async
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat,
-        expectedAccountGeneration: FullEmailAccountWorkGeneration?
-    )
-
-    func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async
-
-    func prewarmOnOpen(message: Message, width: CGFloat?)
+    func prewarmOnOpen(message: Message)
 
     func releaseIdleWebViews()
 }
@@ -49,9 +34,11 @@ extension FullEmailOpening {
     /// the reader hands that view to the pool as it closes (`adoptClosedReaderWebView`), so a
     /// reopen is still adopted.
     ///
-    /// Deliberately an extension method and not a requirement, so no conformer can give it a width.
+    /// No warm builds a web view since `web-content-rendering#6`'s step 3 took the width out of
+    /// `warm` (and the explicit-open prepaint with it); this keeps the row's call site naming
+    /// what it asks for.
     func warmVisibleRow(request: OriginalEmailWarmRequest, message: Message?) async {
-        await warm(request: request, message: message, width: nil)
+        await warm(request: request, message: message)
     }
 }
 
@@ -60,31 +47,9 @@ extension FullEmailOpening {
 
     func registerOpenSession(_ session: FullEmailOpenSession) {}
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat
-    ) {}
+    func prewarmOnOpen(message: Message) {}
 
-    func prepaintAfterExplicitOpen(
-        request: OriginalEmailWarmRequest,
-        message: Message,
-        artifact: EmailReaderArtifact,
-        width: CGFloat,
-        expectedAccountGeneration: FullEmailAccountWorkGeneration?
-    ) {
-        prepaintAfterExplicitOpen(
-            request: request,
-            message: message,
-            artifact: artifact,
-            width: width
-        )
-    }
-
-    func prewarmOnOpen(message: Message, width: CGFloat?) {}
-
-    func warm(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) async {}
+    func warm(request: OriginalEmailWarmRequest, message: Message?) async {}
 
     func releaseIdleWebViews() {}
 }

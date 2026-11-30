@@ -36,7 +36,7 @@ final class FullEmailReaderCoordinator {
         if prepared == nil {
             // Backstop for a tap that beats visible-row warming. This is a fire-and-forget follow-up:
             // the session above is already presentable and does not wait for WebKit preparation.
-            fullEmailOpener.prewarmOnOpen(message: message, width: nil)
+            fullEmailOpener.prewarmOnOpen(message: message)
         }
 
         return session

@@ -126,12 +126,9 @@ final class FullEmailRemoteImageFallbackBookkeepingTests: XCTestCase {
     func testRememberedWarmContextSurvivesFallbackGenerationBump() {
         var bookkeeping = FullEmailRemoteImageFallbackBookkeeping()
         let request = makeRequest()
-        let context = FullEmailRemoteImageFallbackBookkeeping.WarmContext(
-            request: request,
-            width: 390
-        )
+        let context = FullEmailRemoteImageFallbackBookkeeping.WarmContext(request: request)
 
-        bookkeeping.rememberWarmContext(request: request, width: 390)
+        bookkeeping.rememberWarmContext(request: request)
         bookkeeping.markFallbackWarmed(messageId: "message-1")
 
         XCTAssertEqual(bookkeeping.warmContext(for: "message-1"), context)
@@ -141,7 +138,7 @@ final class FullEmailRemoteImageFallbackBookkeepingTests: XCTestCase {
         var bookkeeping = FullEmailRemoteImageFallbackBookkeeping()
         let request = makeRequest()
 
-        bookkeeping.rememberWarmContext(request: request, width: 390)
+        bookkeeping.rememberWarmContext(request: request)
         bookkeeping.removeWarmContext(messageId: "message-1")
         bookkeeping.markFallbackWarmed(messageId: "message-1")
 
@@ -151,8 +148,8 @@ final class FullEmailRemoteImageFallbackBookkeepingTests: XCTestCase {
     func testRemoveAllWarmContextsDropsReplacementRewarmInputs() {
         var bookkeeping = FullEmailRemoteImageFallbackBookkeeping()
 
-        bookkeeping.rememberWarmContext(request: makeRequest(messageId: "message-1"), width: 390)
-        bookkeeping.rememberWarmContext(request: makeRequest(messageId: "message-2"), width: 390)
+        bookkeeping.rememberWarmContext(request: makeRequest(messageId: "message-1"))
+        bookkeeping.rememberWarmContext(request: makeRequest(messageId: "message-2"))
         bookkeeping.removeAllWarmContexts()
 
         XCTAssertNil(bookkeeping.warmContext(for: "message-1"))
@@ -343,7 +340,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         let manager = FullEmailWebViewManager(loader: makeLoader(contentHandler: contentHandler))
         let request = makeRequest(messageId: messageId)
 
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
 
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
         XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
@@ -385,83 +382,32 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
     /// A row on screen warms the prepared HTML and builds no off-screen WebView, which would load the
     /// original's remote images and open pixels for mail the user has not opened
-    /// (architecture review 2026-11, `security-privacy#3`). The second warm, of another message at
-    /// a width, is the control: with adoption on, the same manager does build an entry for it.
+    /// (architecture review 2026-11, `security-privacy#3`). The control is a reader's view handed
+    /// over for another warmed message, which the same manager keeps.
     ///
-    /// Revert-check: giving `FullEmailOpening.warmVisibleRow` a width (`warm(…, width: 390)`) fails
-    /// this.
-    /// HONEST SCOPE: no network request is observed here; what is pinned is that no WebView exists.
-    func testWarmVisibleRow_adoptionEnabled_storesPreparedPayloadAndBuildsNoWebView() async throws {
-        let previousDisable = getenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey).map { String(cString: $0) }
-        _ = unsetenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey)
-        defer {
-            if let previousDisable {
-                _ = setenv(FullEmailWebViewAdoptionPolicy.disableEnvironmentKey, previousDisable, 1)
-            }
-        }
-        XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-
-        let messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "FullEmailWebViewManagerTests-\(UUID().uuidString)"
-        )
-        let contentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
-        defer {
-            try? FileManager.default.removeItem(at: messagesDirectory)
-        }
+    /// Revert-check: dropping `preparedPayloads.store` from `FullEmailWebViewManager.warm` fails
+    /// the payload half.
+    /// HONEST SCOPE: no warm can build a web view since `web-content-rendering#6`'s step 3 took the
+    /// width out of `warm`, so the absence half guards that structure, not a branch; no network
+    /// request is observed here.
+    func testWarmVisibleRow_storesPreparedPayloadAndBuildsNoWebView() async throws {
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
         let rowMessageId = "visible-row-\(UUID().uuidString)"
-        let controlMessageId = "visible-row-control-\(UUID().uuidString)"
-        _ = contentHandler.saveHTML(simpleHTML(title: "Visible row"), for: rowMessageId)
-        _ = contentHandler.saveHTML(simpleHTML(title: "Control"), for: controlMessageId)
+        _ = fixture.contentHandler.saveHTML(simpleHTML(title: "Visible row"), for: rowMessageId)
 
-        let manager = FullEmailWebViewManager(loader: makeLoader(contentHandler: contentHandler))
-        defer { manager.clear() }
+        await fixture.manager.warmVisibleRow(request: makeRequest(messageId: rowMessageId), message: nil)
 
-        await manager.warmVisibleRow(request: makeRequest(messageId: rowMessageId), message: nil)
+        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: rowMessageId))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
 
-        XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: rowMessageId))
-        XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
-
-        await manager.warm(request: makeRequest(messageId: controlMessageId), message: nil, width: 390)
-
+        let control = try await fixture.prepare(html: simpleHTML(title: "Control"))
+        try await fixture.handOver(control)
         XCTAssertTrue(
-            manager.hasPrerenderedWebViewEntryForTesting(messageId: controlMessageId),
-            "Control: a warm given a width does build a WebView in this host"
+            fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: control.messageId),
+            "Control: this manager keeps a reader's view"
         )
-        XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
-    }
-
-    func testPrepaintAfterExplicitOpenCreatesWebViewEntryByDefault() {
-        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-            XCTAssertTrue(
-                FullEmailWebViewAdoptionPolicy.isEnabled(
-                    arguments: [],
-                    environment: [:]
-                )
-            )
-
-            let testStack = TestCoreDataStack()
-            let messageId = "explicit-open-prepaint-\(UUID().uuidString)"
-            let message = MessageBuilder()
-                .withId(messageId)
-                .withSubject("Subject")
-                .withSender(email: "sender@example.com", name: "Sender")
-                .withBody("Body \(messageId)")
-                .build(in: testStack.viewContext)
-            let request = makeRequest(messageId: messageId)
-            let artifact = makeArtifact(message: message, html: simpleHTML(title: "Explicit prepaint"))
-            let manager = FullEmailWebViewManager()
-            defer { manager.clear() }
-
-            manager.prepaintAfterExplicitOpen(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: 390
-            )
-
-            XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
-            XCTAssertTrue(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
-        }
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: rowMessageId))
     }
 
     #if os(iOS)
@@ -477,97 +423,47 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     // event cannot be raised from a test, so nothing covers the Mac branch of
     // `MemoryPressureEventSource.start` delivering to this pool; breaking that
     // branch fails no test.
-    func testMemoryWarning_fromInjectedEventSource_clearsIdlePool() {
-        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-            let center = NotificationCenter()
-            let testStack = TestCoreDataStack()
-            let messageId = "memory-warning-clear-\(UUID().uuidString)"
-            let message = MessageBuilder()
-                .withId(messageId)
-                .withSubject("Subject")
-                .withSender(email: "sender@example.com", name: "Sender")
-                .withBody("Body \(messageId)")
-                .build(in: testStack.viewContext)
-            let manager = FullEmailWebViewManager(
-                memoryPressureEventSource: MemoryPressureEventSource(notificationCenter: center)
-            )
-            defer { manager.clear() }
+    func testMemoryWarning_fromInjectedEventSource_clearsIdlePool() async throws {
+        let center = NotificationCenter()
+        let fixture = FullEmailWebViewPoolFixture(
+            memoryPressureEventSource: MemoryPressureEventSource(notificationCenter: center)
+        )
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: simpleHTML(title: "Memory warning"))
+        try await fixture.handOver(prepared)
+        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: prepared.messageId))
+        XCTAssertTrue(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
 
-            manager.prepaintAfterExplicitOpen(
-                request: makeRequest(messageId: messageId),
-                message: message,
-                artifact: makeArtifact(message: message, html: simpleHTML(title: "Memory warning")),
-                width: 390
-            )
-            XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
-            XCTAssertTrue(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
+        center.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
 
-            center.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
-
-            XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
-            XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
-        }
+        XCTAssertFalse(fixture.manager.hasPreparedPayloadForTesting(messageId: prepared.messageId))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
     }
     #endif
 
-    func testPrepaintAfterExplicitOpenCreatesWebViewEntryWhenAdoptionEnabled() {
-        // The legacy enable flag is now a no-op; adoption is on regardless, so prepaint still
-        // creates the off-screen WebView entry.
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                let testStack = TestCoreDataStack()
-                let messageId = "explicit-open-enabled-\(UUID().uuidString)"
-                let message = MessageBuilder()
-                    .withId(messageId)
-                    .withSubject("Subject")
-                    .withSender(email: "sender@example.com", name: "Sender")
-                    .withBody("Body \(messageId)")
-                    .build(in: testStack.viewContext)
-                let request = makeRequest(messageId: messageId)
-                let artifact = makeArtifact(message: message, html: simpleHTML(title: "Explicit prepaint"))
-                let manager = FullEmailWebViewManager()
-                defer { manager.clear() }
-
-                manager.prepaintAfterExplicitOpen(
-                    request: request,
-                    message: message,
-                    artifact: artifact,
-                    width: 390
-                )
-
-                XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
-                XCTAssertTrue(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
+    /// The adoption kill switch keeps the pool from holding any view: a reader's view is refused.
+    ///
+    /// Revert-check: dropping `EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption`
+    /// from `adoptClosedReaderWebView`'s guard fails this.
+    func testHandOver_adoptionExplicitlyDisabled_isRefused() async throws {
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: simpleHTML(title: "Kill switch"))
+        let key = FullEmailWebViewAdoptionPolicy.disableEnvironmentKey
+        let previous = getenv(key).map { String(cString: $0) }
+        _ = setenv(key, "1", 1)
+        defer {
+            if let previous {
+                _ = setenv(key, previous, 1)
+            } else {
+                _ = unsetenv(key)
             }
         }
-    }
+        XCTAssertTrue(FullEmailWebViewAdoptionPolicy.explicitlyDisablesPrerenderedWebViewAdoption)
 
-    func testPrepaintAfterExplicitOpenDoesNotCreateWebViewEntryWhenAdoptionExplicitlyDisabled() {
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-            XCTAssertTrue(FullEmailWebViewAdoptionPolicy.explicitlyDisablesPrerenderedWebViewAdoption)
-
-            let testStack = TestCoreDataStack()
-            let messageId = "explicit-open-disabled-\(UUID().uuidString)"
-            let message = MessageBuilder()
-                .withId(messageId)
-                .withSubject("Subject")
-                .withSender(email: "sender@example.com", name: "Sender")
-                .withBody("Body \(messageId)")
-                .build(in: testStack.viewContext)
-            let request = makeRequest(messageId: messageId)
-            let artifact = makeArtifact(message: message, html: simpleHTML(title: "Explicit prepaint"))
-            let manager = FullEmailWebViewManager()
-            defer { manager.clear() }
-
-            manager.prepaintAfterExplicitOpen(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: 390
-            )
-
-            XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
-            XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
-        }
+        XCTAssertFalse(fixture.offerHandOver(prepared, webView: fixture.makeReaderWebView()))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
+        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: prepared.messageId))
     }
 
     func testPayloadOnlyEvictionDropsRemoteImageFallbackWarmContext() async throws {
@@ -588,8 +484,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
         await manager.warm(
             request: makeRequest(messageId: firstMessageId),
-            message: nil,
-            width: 390
+            message: nil
         )
 
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: firstMessageId))
@@ -597,8 +492,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
         await manager.warm(
             request: makeRequest(messageId: secondMessageId),
-            message: nil,
-            width: 390
+            message: nil
         )
 
         XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: firstMessageId))
@@ -614,41 +508,18 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     // split is what keeps ordinary capacity eviction from navigating a
     // released WebView.
     func testOrdinaryEvictionReleasesWebViewWithoutBlankDocumentNavigation() async throws {
-        let testStack = TestCoreDataStack()
-        let firstMessageId = "webview-eviction-first-\(UUID().uuidString)"
-        let secondMessageId = "webview-eviction-second-\(UUID().uuidString)"
         let firstMarker = "RETAINED_EVICTED_DOM_\(UUID().uuidString)"
-        let firstMessage = MessageBuilder()
-            .withId(firstMessageId)
-            .withSubject("First")
-            .withSender(email: "first@example.com", name: "First")
-            .withBody("First body")
-            .build(in: testStack.viewContext)
-        let secondMessage = MessageBuilder()
-            .withId(secondMessageId)
-            .withSubject("Second")
-            .withSender(email: "second@example.com", name: "Second")
-            .withBody("Second body")
-            .build(in: testStack.viewContext)
-        let firstHTML = simpleHTML(title: firstMarker)
-        let manager = FullEmailWebViewManager(capacity: 1)
-        defer { manager.clear() }
+        let fixture = FullEmailWebViewPoolFixture(capacity: 1)
+        defer { fixture.remove() }
+        let first = try await fixture.prepare(html: simpleHTML(title: firstMarker))
+        let retainedWebView = try await fixture.handOver(first, loadingContent: firstMarker)
+        let firstMessageId = first.messageId
 
-        manager.prepaintAfterExplicitOpen(
-            request: makeRequest(messageId: firstMessageId),
-            message: firstMessage,
-            artifact: makeArtifact(message: firstMessage, html: firstHTML),
-            width: 390
-        )
-        let retainedWebView = try XCTUnwrap(manager.webViewForTesting(messageId: firstMessageId))
-        try await waitForBody(in: retainedWebView) { $0.contains(firstMarker) }
-
-        manager.prepaintAfterExplicitOpen(
-            request: makeRequest(messageId: secondMessageId),
-            message: secondMessage,
-            artifact: makeArtifact(message: secondMessage, html: simpleHTML(title: "Second")),
-            width: 390
-        )
+        // Warming the second message evicts the first with capacity 1, the eviction under test.
+        let second = try await fixture.prepare(html: simpleHTML(title: "Second"))
+        try await fixture.handOver(second)
+        let manager = fixture.manager
+        let secondMessageId = second.messageId
 
         XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: firstMessageId))
         XCTAssertTrue(manager.hasPrerenderedWebViewEntryForTesting(messageId: secondMessageId))
@@ -681,7 +552,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         let manager = FullEmailWebViewManager(loader: makeLoader(contentHandler: contentHandler))
         let request = makeRequest(messageId: messageId)
         let oldGeneration = try XCTUnwrap(manager.captureAccountWorkGeneration())
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
 
         // The shared registry is process-global: reopen it even if an assertion
@@ -691,42 +562,15 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         }
         await manager.clearForAccountTransition()
         XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
+        XCTAssertNil(manager.captureAccountWorkGeneration(), "Closed: no generation to capture")
 
-        let testStack = TestCoreDataStack()
-        let message = MessageBuilder()
-            .withId(messageId)
-            .withSubject("Subject")
-            .withSender(email: "sender@example.com", name: "Sender")
-            .withBody("Body")
-            .build(in: testStack.viewContext)
-        let artifact = makeArtifact(message: message, html: simpleHTML(title: "Blocked"))
-        manager.prepaintAfterExplicitOpen(
-            request: request,
-            message: message,
-            artifact: artifact,
-            width: 390,
-            expectedAccountGeneration: oldGeneration
-        )
-        XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
+        await manager.warm(request: request, message: nil)
+        XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId), "A warm while closed stores nothing")
 
         manager.reopenAccountWork()
-        manager.prepaintAfterExplicitOpen(
-            request: request,
-            message: message,
-            artifact: artifact,
-            width: 390,
-            expectedAccountGeneration: oldGeneration
-        )
-        XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
-
         let newGeneration = try XCTUnwrap(manager.captureAccountWorkGeneration())
-        manager.prepaintAfterExplicitOpen(
-            request: request,
-            message: message,
-            artifact: artifact,
-            width: 390,
-            expectedAccountGeneration: newGeneration
-        )
+        XCTAssertNotEqual(newGeneration, oldGeneration)
+        await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
         manager.clear()
     }
@@ -799,45 +643,22 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
             .withSender(email: "sender@example.com", name: "Sender")
             .withBody("Body")
             .build(in: testStack.viewContext)
-        let html = simpleHTML(title: oldAccountMarker)
-        let request = makeRequest(messageId: messageId)
-        let artifact = makeArtifact(message: message, html: html)
-        let manager = FullEmailWebViewManager()
-
-        manager.prepaintAfterExplicitOpen(
-            request: request,
-            message: message,
-            artifact: artifact,
-            width: 390
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(
+            messageId: messageId,
+            html: simpleHTML(title: oldAccountMarker),
+            message: message
         )
+        try await fixture.handOver(prepared, loadingContent: oldAccountMarker)
+        let manager = fixture.manager
+        let html = prepared.html
 
-        var renderedOldDOM = false
-        for _ in 0..<100 {
-            if let webView = manager.webViewForTesting(messageId: messageId),
-               let value = try? await webView.evaluateJavaScript("document.body.innerText"),
-               let bodyText = value as? String,
-               bodyText.contains(oldAccountMarker) {
-                renderedOldDOM = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(renderedOldDOM, "The regression must begin with the old account DOM loaded")
-
-        manager.markInitialLoadFinishedForTesting(messageId: messageId)
-        let checkout = try XCTUnwrap(
-            manager.checkout(
-                messageId: messageId,
-                sourceSignature: artifact.sourceSignature,
-                wrappedHTML: html,
-                message: message,
-                width: 390
-            )
-        )
+        let checkout = try XCTUnwrap(fixture.checkout(prepared))
         XCTAssertTrue(checkout.cidHandler.message === message)
         let reader = FullEmailReaderWebView(
             htmlContent: html,
-            sourceSignature: artifact.sourceSignature,
+            sourceSignature: prepared.sourceSignature,
             readerWidth: 390,
             message: message,
             webViewAdoptionProvider: manager
@@ -885,10 +706,10 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     // removed (the entry stays, still marked finished, and checkout hands the dead view out as
     // ready), or `handleWarmWebContentTermination` stops removing the entry (it stays tracked,
     // unready, and keeps every later warm of the same key from replacing it).
-    func testWebContentTermination_ofWarmIdleEntry_dropsEntryKeepsPayloadAndNeverChecksOut() throws {
-        let fixture = makePrepaintedFixture(id: "terminated-idle")
+    func testWebContentTermination_ofWarmIdleEntry_dropsEntryKeepsPayloadAndNeverChecksOut() async throws {
+        let fixture = try await makePooledFixture(id: "terminated-idle")
         let manager = fixture.manager
-        defer { manager.clear() }
+        defer { fixture.pool.remove() }
         manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
         let webView = try XCTUnwrap(manager.webViewForTesting(messageId: fixture.messageId))
         let delegate = try XCTUnwrap(webView.navigationDelegate, "Precondition: the pool's delegate")
@@ -900,33 +721,15 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         XCTAssertNil(fixture.checkout())
     }
 
-    // Revert-check: fails if `handleWarmWebContentTermination` is removed: a warm that never
-    // finished keeps its same-key entry, so the next prepaint keeps the dead view and the message
-    // is never warmed again until the pool forgets it.
-    func testWebContentTermination_whileStillWarming_letsTheNextPrepaintStartAFreshView() throws {
-        let fixture = makePrepaintedFixture(id: "terminated-warming")
-        let manager = fixture.manager
-        defer { manager.clear() }
-        let deadWebView = try XCTUnwrap(manager.webViewForTesting(messageId: fixture.messageId))
-        XCTAssertFalse(manager.isWarmedForTesting(messageId: fixture.messageId))
-
-        deadWebView.navigationDelegate?.webViewWebContentProcessDidTerminate?(deadWebView)
-        fixture.prepaint()
-
-        let freshWebView = try XCTUnwrap(manager.webViewForTesting(messageId: fixture.messageId))
-        XCTAssertFalse(freshWebView === deadWebView)
-        XCTAssertTrue(freshWebView.navigationDelegate != nil)
-    }
-
     // Revert-check: fails if `discard` tears the checked-out entry down (`teardown` of a
     // checked-out entry is the fail-closed scrub, which takes the CID association from the view
     // the reader still shows), if it matches the entry by message ID alone instead of the view's
     // identity, or if it stops removing the entry (the reader's dismantle would check the dead
     // view back in).
-    func testDiscard_checkedOutView_dropsTheEntryByIdentityOnlyAndKeepsTheReadersView() throws {
-        let fixture = makePrepaintedFixture(id: "discard-checked-out")
+    func testDiscard_checkedOutView_dropsTheEntryByIdentityOnlyAndKeepsTheReadersView() async throws {
+        let fixture = try await makePooledFixture(id: "discard-checked-out")
         let manager = fixture.manager
-        defer { manager.clear() }
+        defer { fixture.pool.remove() }
         manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
         let checkout = try XCTUnwrap(fixture.checkout())
 
@@ -950,10 +753,10 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     // HONEST SCOPE: in the app the reader is a checked-out view's delegate, so the pool's delegate
     // cannot hear of its termination; the test leaves the pool's delegate on the view to make that
     // state, which is the guard's only way in.
-    func testCheckin_ofAViewTerminatedWhileCheckedOut_dropsItInsteadOfRehosting() throws {
-        let fixture = makePrepaintedFixture(id: "terminated-checked-out")
+    func testCheckin_ofAViewTerminatedWhileCheckedOut_dropsItInsteadOfRehosting() async throws {
+        let fixture = try await makePooledFixture(id: "terminated-checked-out")
         let manager = fixture.manager
-        defer { manager.clear() }
+        defer { fixture.pool.remove() }
         manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
         let checkout = try XCTUnwrap(fixture.checkout())
 
@@ -976,9 +779,9 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     // which a terminated entry outlives its removal. iOS only because the view is put in a window,
     // as the reader would: WebKit left the snapshot of a view in no window pending (iOS 27.0).
     func testFinishAfterTermination_neverMarksTheEntryReady() async throws {
-        let fixture = makePrepaintedFixture(id: "finish-after-termination")
+        let fixture = try await makePooledFixture(id: "finish-after-termination")
         let manager = fixture.manager
-        defer { manager.clear() }
+        defer { fixture.pool.remove() }
         manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
         let checkout = try XCTUnwrap(fixture.checkout())
         let scene = try XCTUnwrap(
@@ -1006,40 +809,25 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     }
     #endif
 
-    private struct PrepaintedFixture {
-        let manager: FullEmailWebViewManager
-        let messageId: String
-        let message: Message
-        let request: OriginalEmailWarmRequest
-        let artifact: EmailReaderArtifact
-        let html: String
+    private struct PooledFixture {
+        let pool: FullEmailWebViewPoolFixture
+        let prepared: FullEmailWebViewPoolFixture.Prepared
         let stack: TestCoreDataStack
 
-        @MainActor
-        func prepaint() {
-            manager.prepaintAfterExplicitOpen(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: 390
-            )
-        }
+        var manager: FullEmailWebViewManager { pool.manager }
+        var messageId: String { prepared.messageId }
+        var message: Message? { prepared.message }
 
         @MainActor
         func checkout() -> FullEmailWebViewManager.Checkout? {
-            manager.checkout(
-                messageId: messageId,
-                sourceSignature: artifact.sourceSignature,
-                wrappedHTML: html,
-                message: message,
-                width: 390
-            )
+            pool.checkout(prepared)
         }
     }
 
-    /// A manager with an explicit-open prepaint of one message, which makes its off-screen web
-    /// view with the pool's own navigation delegate.
-    private func makePrepaintedFixture(id: String) -> PrepaintedFixture {
+    /// A manager whose pool holds one message's view, handed over as a reader that rendered it
+    /// live closes: the only way the app makes a pool entry, which gets the pool's own navigation
+    /// delegate.
+    private func makePooledFixture(id: String) async throws -> PooledFixture {
         let testStack = TestCoreDataStack()
         let messageId = "\(id)-\(UUID().uuidString)"
         let message = MessageBuilder()
@@ -1048,22 +836,18 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
             .withSender(email: "sender@example.com", name: "Sender")
             .withBody("Body \(messageId)")
             .build(in: testStack.viewContext)
-        let html = simpleHTML(title: "Termination \(id)")
-        let fixture = PrepaintedFixture(
-            manager: FullEmailWebViewManager(),
+        let pool = FullEmailWebViewPoolFixture()
+        let prepared = try await pool.prepare(
             messageId: messageId,
-            message: message,
-            request: makeRequest(messageId: messageId),
-            artifact: makeArtifact(message: message, html: html),
-            html: html,
-            stack: testStack
+            html: simpleHTML(title: "Termination \(id)"),
+            message: message
         )
-        fixture.prepaint()
+        try await pool.handOver(prepared)
         XCTAssertTrue(
-            fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId),
-            "Precondition: the prepaint made an off-screen web view"
+            pool.manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId),
+            "Precondition: the hand-over made the pool's entry"
         )
-        return fixture
+        return PooledFixture(pool: pool, prepared: prepared, stack: testStack)
     }
 
     private func makeLoader(contentHandler: HTMLContentHandler) -> OriginalEmailSourceLoader {
@@ -1122,21 +906,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
             hasHTMLSource: true,
             producedAt: Date(timeIntervalSince1970: 0)
         )
-    }
-
-    private func waitForBody(
-        in webView: WKWebView,
-        satisfying predicate: (String) -> Bool
-    ) async throws {
-        for _ in 0..<100 {
-            if let value = try? await webView.evaluateJavaScript("document.body.innerText"),
-               let bodyText = value as? String,
-               predicate(bodyText) {
-                return
-            }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTFail("Timed out waiting for the expected pre-rendered full-email DOM")
     }
 
     /// Polls `condition` until it holds or `timeout` elapses. The cancellation

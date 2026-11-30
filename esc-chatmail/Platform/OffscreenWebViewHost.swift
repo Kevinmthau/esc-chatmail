@@ -29,10 +29,6 @@ final class OffscreenWebViewHost {
         view.removeFromSuperview()
     }
 
-    func preferredHeight() -> CGFloat {
-        ensureWindow()?.bounds.height ?? FullEmailWebViewMetrics.activeWindowScene()?.screen.bounds.height ?? 0
-    }
-
     /// A window that is part of the active scene but positioned beyond the screen edge.
     private func ensureWindow() -> UIWindow? {
         if let window {
@@ -88,10 +84,6 @@ final class OffscreenWebViewHost {
 
     func remove(_ view: WKWebView) {
         view.removeFromSuperview()
-    }
-
-    func preferredHeight() -> CGFloat {
-        ensureWindow().contentView?.bounds.height ?? 0
     }
 
     /// A borderless window far off every screen that ignores the mouse and is never ordered in,

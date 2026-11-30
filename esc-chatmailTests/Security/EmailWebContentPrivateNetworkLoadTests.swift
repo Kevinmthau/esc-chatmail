@@ -252,52 +252,10 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
         try await assertNoLoopbackConnection(after: webView)
     }
 
-    /// A visible row's or an open's warm builds no web view while the list compiles, and keeps
-    /// the payload.
-    ///
-    /// Revert-check: removing the `canMakeEntryWithNetworkRules` guard from `warm` fails this.
-    func testWarm_whileTheListCompiles_buildsNoView() async throws {
-        let messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "EmailWebContentPrivateNetworkLoadTests-\(UUID().uuidString)"
-        )
-        let contentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
-        defer { try? FileManager.default.removeItem(at: messagesDirectory) }
-        let messageId = "private-network-warm-\(UUID().uuidString)"
-        _ = contentHandler.saveHTML("<html><body><p>Warm</p></body></html>", for: messageId)
-        let recovery = PrivateNetworkNoRecovery()
-        let loader = OriginalEmailSourceLoader(
-            canonicalContentLoader: CanonicalEmailContentLoader(contentHandler: contentHandler, recoveryService: recovery),
-            htmlContentLoader: HTMLContentLoader(
-                contentHandler: contentHandler,
-                sanitizer: .shared,
-                remoteImageAttachmentFallback: HTMLRemoteImageAttachmentFallback(
-                    requestExecutor: { _ in throw URLError(.unsupportedURL) }
-                ),
-                recoveryService: recovery
-            ),
-            renderedMessageCache: RenderedMessageCache()
-        )
-        let manager = FullEmailWebViewManager(loader: loader, networkRules: neverCompilingRules())
-        defer { manager.clear() }
-
-        await manager.warm(
-            request: OriginalEmailWarmRequest(
-                messageId: messageId,
-                bodyStorageURI: nil,
-                bodyText: nil,
-                senderEmail: "sender@example.com",
-                subject: "Subject"
-            ),
-            message: nil,
-            width: 390
-        )
-
-        XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
-        XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: messageId))
-    }
-
     /// A pooled view made while the list could not be compiled loaded without it; once a retry
-    /// has compiled the list, the pool does not hand that view out, and drops it.
+    /// has compiled the list, the pool does not hand that view out, and drops it. The view is a
+    /// reader's, handed over as it closed while the list was unavailable, the one way the app
+    /// makes a pooled view.
     ///
     /// Revert-check: making `FullEmailWebViewManager.isUsable` answer true fails this.
     func testPool_viewMadeWithoutTheList_isNotHandedOutOnceTheListIsReady() async throws {
@@ -318,25 +276,20 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
         )
         _ = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
         XCTAssertEqual(rules.state, .unavailable, "Precondition: failed open")
-        let fixture = makePoolFixture(networkRules: rules)
-        defer { fixture.manager.clear() }
-        fixture.prepaint()
-        XCTAssertTrue(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
-        fixture.manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
+        let fixture = FullEmailWebViewPoolFixture(networkRules: rules)
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: page)
+        let readerView = fixture.makeReaderWebView(networkRules: rules)
+        XCTAssertFalse(rules.isAttached(to: readerView.configuration.userContentController), "Precondition: made without the list")
+        try await fixture.handOver(prepared, webView: readerView)
+        XCTAssertTrue(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
 
         clock.addTimeInterval(61)
         _ = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
         XCTAssertEqual(rules.state, .ready, "Precondition: the retry compiled the list")
 
-        let checkout = fixture.manager.checkout(
-            messageId: fixture.messageId,
-            sourceSignature: fixture.artifact.sourceSignature,
-            wrappedHTML: page,
-            message: fixture.message,
-            width: 390
-        )
-        XCTAssertNil(checkout)
-        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
+        XCTAssertNil(fixture.checkout(prepared))
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
     }
 
     // MARK: - Document navigations
@@ -423,33 +376,6 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-    }
-
-    /// The pool makes no web view while the list compiles, so it never hands out a view warmed
-    /// without it; the payload is kept.
-    ///
-    /// Revert-check: removing the `canMakeEntryWithNetworkRules` guard from
-    /// `prepaintAfterExplicitOpen` fails this.
-    func testPool_whileTheListCompiles_prerendersNothing() {
-        let fixture = makePoolFixture(networkRules: neverCompilingRules())
-        defer { fixture.manager.clear() }
-
-        fixture.prepaint()
-
-        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: fixture.messageId))
-        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
-    }
-
-    /// Revert-check: as for the reader's test; the pool's views come from the same configuration.
-    func testPool_prerenderedView_reachesNoLoopbackHost() async throws {
-        let fixture = makePoolFixture(networkRules: rules)
-        defer { fixture.manager.clear() }
-
-        fixture.prepaint()
-
-        let webView = try XCTUnwrap(fixture.manager.webViewForTesting(messageId: fixture.messageId))
-        XCTAssertTrue(rules.isAttached(to: webView.configuration.userContentController))
-        try await assertNoLoopbackConnection(after: webView)
     }
 
     // MARK: - Preview and snapshot
@@ -557,67 +483,8 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
             }
         }
     }
-
-    private struct PoolFixture {
-        let manager: FullEmailWebViewManager
-        let messageId: String
-        let message: Message
-        let request: OriginalEmailWarmRequest
-        let artifact: EmailReaderArtifact
-        let stack: TestCoreDataStack
-
-        @MainActor
-        func prepaint() {
-            manager.prepaintAfterExplicitOpen(
-                request: request,
-                message: message,
-                artifact: artifact,
-                width: 390
-            )
-        }
-    }
-
-    private func makePoolFixture(networkRules: EmailWebContentNetworkRules) -> PoolFixture {
-        let stack = TestCoreDataStack()
-        let messageId = "private-network-pool-\(UUID().uuidString)"
-        let message = MessageBuilder()
-            .withId(messageId)
-            .withSubject("Subject")
-            .withSender(email: "sender@example.com", name: "Sender")
-            .withBody("Body \(messageId)")
-            .build(in: stack.viewContext)
-        let html = page
-        let artifact = EmailReaderArtifact(
-            messageID: messageId,
-            sourceSignature: "sha256:\(messageId)",
-            body: .html(html),
-            metadata: EmailMetadataSnapshot(message: message),
-            inlineAttachmentAvailabilitySignature: InlineCIDAttachmentAvailabilityFingerprint.make(
-                html: html,
-                message: message
-            ),
-            sourceKind: .html,
-            sourceLocation: .messageFile,
-            hasHTMLSource: true,
-            producedAt: Date(timeIntervalSince1970: 0)
-        )
-        let request = OriginalEmailWarmRequest(
-            messageId: messageId,
-            bodyStorageURI: nil,
-            bodyText: "Body \(messageId)",
-            senderEmail: "sender@example.com",
-            subject: "Subject"
-        )
-        return PoolFixture(
-            manager: FullEmailWebViewManager(networkRules: networkRules),
-            messageId: messageId,
-            message: message,
-            request: request,
-            artifact: artifact,
-            stack: stack
-        )
-    }
 }
+
 /// Allows every navigation, as the delegates allowed `.other` before the guard.
 private final class AllowingNavigationDelegate: NSObject, WKNavigationDelegate {
     func webView(
@@ -626,13 +493,6 @@ private final class AllowingNavigationDelegate: NSObject, WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         decisionHandler(.allow)
-    }
-}
-
-/// Recovers nothing: the warm test uses only HTML saved to its own directory.
-private struct PrivateNetworkNoRecovery: HTMLContentRecovering {
-    func recoverHTMLContent(messageId: String) async -> String? {
-        nil
     }
 }
 #endif

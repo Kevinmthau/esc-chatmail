@@ -7,7 +7,6 @@ import WebKit
 struct FullEmailRemoteImageFallbackBookkeeping: Equatable {
     struct WarmContext: Equatable {
         let request: OriginalEmailWarmRequest
-        let width: CGFloat?
     }
 
     private var generations: [String: Int] = [:]
@@ -25,8 +24,8 @@ struct FullEmailRemoteImageFallbackBookkeeping: Equatable {
         generations[messageId, default: 0] &+= 1
     }
 
-    mutating func rememberWarmContext(request: OriginalEmailWarmRequest, width: CGFloat?) {
-        warmContexts[request.messageId] = WarmContext(request: request, width: width)
+    mutating func rememberWarmContext(request: OriginalEmailWarmRequest) {
+        warmContexts[request.messageId] = WarmContext(request: request)
     }
 
     func warmContext(for messageId: String) -> WarmContext? {
@@ -41,9 +40,4 @@ struct FullEmailRemoteImageFallbackBookkeeping: Equatable {
         warmContexts.removeAll()
     }
 
-    /// Keeps every remembered warm request and drops its width, so a fallback re-warm prepares the
-    /// payload again and builds no web view (`FullEmailWebViewManager.releaseIdleWebViews`).
-    mutating func forgetWarmWidths() {
-        warmContexts = warmContexts.mapValues { WarmContext(request: $0.request, width: nil) }
-    }
 }
