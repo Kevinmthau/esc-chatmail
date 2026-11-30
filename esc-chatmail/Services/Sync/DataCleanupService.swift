@@ -286,7 +286,10 @@ struct DataCleanupService: Sendable {
             // Before every pass that hashes: it adopts the linked addresses
             // the rest of this hold hashes with.
             let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
-            await splitConversationsByParticipantSetIfNeeded(in: context)
+            await splitConversationsByParticipantSetIfNeeded(
+                in: context,
+                owedByThisHold: unification?.unfinishedRowAddresses ?? []
+            )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             await repairAddressShapedPersonDisplayNamesIfNeeded(in: context)
             await peelQuoteWrappedDisplayNamesIfNeeded(in: context)
@@ -324,7 +327,10 @@ struct DataCleanupService: Sendable {
             // First: it adopts the linked addresses every later pass of this
             // run hashes with. In steady state it reads no conversation.
             let unification = await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
-            await splitConversationsByParticipantSetIfNeeded(in: context)
+            await splitConversationsByParticipantSetIfNeeded(
+                in: context,
+                owedByThisHold: unification?.unfinishedRowAddresses ?? []
+            )
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             // After the RFC 2047 pass, which decodes the senderName values
             // this one reads.

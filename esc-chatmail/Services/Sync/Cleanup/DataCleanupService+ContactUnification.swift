@@ -176,6 +176,19 @@ extension DataCleanupService {
         let changedAddressCount: Int
         /// The hash, type and row writes the hold made and saved, and the merges left.
         let repair: ParticipantHashRepair
+
+        /// What the rows of the conversations the hold left unfinished name, normalized: the
+        /// anchored ones and those of the merges left. `finishContactUnification` records them
+        /// owed only after the hold, so a pass later in the same hold that must know what is
+        /// owed (the participant-set split's duplicate merge) adds these to the record: a
+        /// chat-preview retry's anchor can be released while the hold runs.
+        var unfinishedRowAddresses: Set<String> {
+            var addresses = repair.deferredMerges.reduce(into: Set<String>()) { $0.formUnion($1.rowAddresses) }
+            if case .blockedByProtectedConversation(let anchored) = repair.outcome {
+                addresses.formUnion(anchored)
+            }
+            return addresses
+        }
     }
 
     /// Makes the merges a unification pass left (`ContactUnificationFollowUp`),

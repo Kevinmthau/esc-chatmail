@@ -1115,7 +1115,14 @@ extension DataCleanupService {
     /// Idempotent: interim saves are safe because a re-run skips every message
     /// whose conversation already carries its strict hash. The flag is written
     /// only after the final phase saves successfully.
-    func splitConversationsByParticipantSetIfNeeded(in context: NSManagedObjectContext) async {
+    ///
+    /// - Parameter owedByThisHold: What a contact pass earlier in the same hold left
+    ///   unfinished (`ContactUnificationFollowUp.unfinishedRowAddresses`), owed beside the
+    ///   record, which is written only after the hold.
+    func splitConversationsByParticipantSetIfNeeded(
+        in context: NSManagedObjectContext,
+        owedByThisHold: Set<String> = []
+    ) async {
         guard !migrationFlags.bool(forKey: Self.participantSetSplitMigrationKey) else { return }
 
         // Aliases are load-bearing for identity hashes: they must match what the
@@ -1160,11 +1167,26 @@ extension DataCleanupService {
             return
         }
         // Its hashes come from the messages it re-homed, and the rows are repaired below, so
-        // no row hash is asked about here.
-        guard let mergedWinnerIDs = await mergeActiveConversationDuplicates(in: context, checksRowHashes: false) else {
-            await context.perform { context.rollback() }
-            Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
-            return
+        // only a conversation a contact pass still owes is asked about here. With the owed
+        // record unreadable nothing is merged: the 6-hour merge, which asks every
+        // conversation, merges what is left once the rows below are repaired.
+        let mergedWinnerIDs: Set<NSManagedObjectID>
+        if let owed = owedUnificationAddresses.storedAddresses() {
+            guard let merged = await mergeActiveConversationDuplicates(
+                in: context,
+                rowCheck: .owedConversations(
+                    owed: owed.union(owedByThisHold),
+                    hashedWith: ParticipantHashRepair.Hashing(myAliases: myAliases, contactLinks: contactLinks)
+                )
+            ) else {
+                await context.perform { context.rollback() }
+                Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
+                return
+            }
+            mergedWinnerIDs = merged
+        } else {
+            Log.warning("Participant-set duplicate merge skipped: the owed contact addresses are unreadable", category: .coreData)
+            mergedWinnerIDs = []
         }
         guard await rebuildParticipantRowsForRehomedConversations(
             candidateIDs: rowRepairCandidateIDs.union(mergedWinnerIDs),

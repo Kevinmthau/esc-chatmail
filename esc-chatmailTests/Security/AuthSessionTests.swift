@@ -2960,6 +2960,22 @@ final class AuthSessionTests: XCTestCase {
         }
     }
 
+    // Nor does it keep what a contact pass owed the previous session's conversations, which the
+    // store no longer holds (contacts-person#3's third review, P3).
+    // Revert-check: `ContactUnificationOwedAddresses.forget(in: userDefaults)` in the empty-store
+    // branch of `prepareLocalStoreForAuthenticatedAccount` (the record outlives the store).
+    func testAccountPreparation_emptyStoreForAnAccountTheKeychainDoesNotName_forgetsTheAddressesAContactPassOwes() async throws {
+        let defaults = makeDefaults()
+        ContactUnificationOwedAddresses(defaults: defaults).record(["bob@b.example"])
+        let keychain = MockKeychainService()
+        keychain.preloadStrings([KeychainService.Key.googleUserEmail.rawValue: "first@example.com"])
+        let session = makeAuthSession(keychainService: keychain, userDefaults: defaults, fetchStoredAccountEmails: { [] })
+
+        try await session.prepareLocalStoreForAuthenticatedAccount("second@example.com", entry: .interactiveSignIn)
+
+        XCTAssertNil(defaults.object(forKey: ContactUnificationOwedAddresses.defaultsKey))
+    }
+
     // The account the keychain names keeps its own: its store was lost, not handed over.
     // Revert-check: clearing for every empty store (dropping the `keychainNamesAccount` condition
     // there) fails this test.

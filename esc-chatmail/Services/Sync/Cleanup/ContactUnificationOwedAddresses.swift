@@ -15,8 +15,9 @@ import Foundation
 ///
 /// It holds addresses of the mailbox's conversations, so it goes with the store: the reset of an
 /// account transition removes it (`AuthSession.performDurableLocalCleanup`, through
-/// `forget(in:)`), and a session cleared over a store it keeps (`clearFailedGoogleSession`)
-/// keeps it. It is read from its defaults at every call and kept nowhere else.
+/// `forget(in:)`), as does a sign-in that finds an empty store the keychain does not name
+/// (`prepareLocalStoreForAuthenticatedAccount`), and a session cleared over a store it keeps
+/// (`clearFailedGoogleSession`) keeps it. It is read from its defaults at every call and kept nowhere else.
 ///
 /// A merge that fails every time stays owed for good, and its addresses' conversations are read
 /// again at every pass, the run's cleanup and the one before routing alike: the cost of a pass
@@ -47,9 +48,19 @@ struct ContactUnificationOwedAddresses: Sendable {
         self.defaults = storage
     }
 
-    /// The owed addresses, normalized; empty when nothing is owed.
+    /// The owed addresses, normalized; empty when nothing is owed or the record cannot be
+    /// read (`storedAddresses()`).
     func addresses() -> Set<String> {
-        Self.normalized(defaults?.stringArray(forKey: Self.defaultsKey) ?? [])
+        storedAddresses() ?? []
+    }
+
+    /// The owed addresses, normalized, or nil where a value is stored that is not a list of
+    /// addresses: for a reader to which nothing owed and an unreadable record are not the same
+    /// answer (the participant-set split's duplicate merge, which skips the merge then).
+    func storedAddresses() -> Set<String>? {
+        guard let defaults, let stored = defaults.object(forKey: Self.defaultsKey) else { return [] }
+        guard let addresses = stored as? [String] else { return nil }
+        return Self.normalized(addresses)
     }
 
     /// Replaces what is owed with `addresses`; empty removes the record.

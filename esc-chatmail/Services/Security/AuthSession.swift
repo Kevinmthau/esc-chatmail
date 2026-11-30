@@ -1438,6 +1438,9 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             // and is read only for an empty store, so an ordinary launch reads nothing more.
             if foundEmptyStore, !keychainNamesAccount(normalizedEmail) {
                 clearAccountScopedSyncDefaults()
+                // What a contact pass owed the previous session's conversations, which this
+                // store no longer holds (contacts-person#3's third review, P3).
+                ContactUnificationOwedAddresses.forget(in: userDefaults)
             }
             recordMailboxStart(movesAtNextSignIn: false)
             // The gate has decided this store: a marker left by a recovery

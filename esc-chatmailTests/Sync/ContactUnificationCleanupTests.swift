@@ -568,6 +568,101 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
     }
 
+    /// The same state with the account's aliases not known: no row hash can be asked about,
+    /// and grouped by stored hash alone the merge put Bob's chat into Alex's. It merges
+    /// nothing then (contacts-person#3's third review, probe 7).
+    // Revert-check: the `return nil` for unknown aliases in
+    // `DataCleanupService.mergeActiveConversationDuplicates`, as a merge that asks no row
+    // (`owed = myAliases.isEmpty ? [] : nil`; Bob's mail is merged into Alex's chat).
+    func testMergeActiveDuplicates_withTheAccountsAliasesUnknown_mergesNothing() async throws {
+        let contacts = try await leaveBobsChatOnAlexsHash(owedAddresses: makeOwedAddresses())
+
+        let merged = await makeService(contacts: contacts, aliases: [])
+            .mergeActiveConversationDuplicates(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertNil(merged)
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+        XCTAssertTrue(states.contains { $0.messageIDs == ["c-1", "d-1"] }, "Alex's own chats are as the pass left them")
+    }
+
+    /// The same state, then the participant-set split, whose duplicate merge asks no row hash of
+    /// the conversations it re-homed, their rows being stale until it repairs them: it merged
+    /// Bob's chat into Alex's. It leaves out a conversation whose rows name an address a contact
+    /// pass owes and give it another hash (contacts-person#3's third review, probe 8).
+    // Revert-check: `owed: owed.union(owedByThisHold)` in
+    // `splitConversationsByParticipantSetIfNeeded` as `owed: []` (Bob's mail is merged into
+    // Alex's chat).
+    func testParticipantSetSplit_aChatAContactPassOwes_isNotMergedOnAnotherPersonsHash() async throws {
+        let owed = makeOwedAddresses()
+        let contacts = try await leaveBobsChatOnAlexsHash(owedAddresses: owed)
+        migrationFlags.set(false, forKey: DataCleanupService.participantSetSplitMigrationKey)
+
+        await makeService(contacts: contacts, owedAddresses: owed)
+            .splitConversationsByParticipantSetIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(migrationFlags.bool(forKey: DataCleanupService.participantSetSplitMigrationKey), "The split completed")
+        XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+    }
+
+    /// What a contact pass earlier in the same hold left unfinished is owed to the split's
+    /// merge too: the record is written only after the hold, and a chat-preview retry's anchor
+    /// can be released while the hold runs. Here the pass's follow-up is never finished, so the
+    /// record owes nothing, and the anchor goes between the pass and the split.
+    // Revert-check (one at a time): `.union(owedByThisHold)` in
+    // `splitConversationsByParticipantSetIfNeeded`; and `addresses.formUnion(anchored)` in
+    // `ContactUnificationFollowUp.unfinishedRowAddresses` (both: Bob's mail is merged into
+    // Alex's chat).
+    // HONEST SCOPE: the two cleanup runs' passing of `unfinishedRowAddresses` to the split is not
+    // driven here; nothing can release the anchor inside their hold.
+    func testParticipantSetSplit_whatThisHoldsContactPassLeftUnfinished_isOwedToItsMerge() async throws {
+        let alexA = "alex@a.example"
+        let bob = "bob@b.example"
+        let bobChat = try seedChat(with: bob, hash: calculateParticipantHash(from: [alexA]), messageIDs: ["bob-1"], startingAt: 100)
+        try seedChat(with: "alex@c.example", hash: calculateParticipantHash(from: ["alex@c.example"]), messageIDs: ["c-1"], startingAt: 300)
+        try context.save()
+        anchorByAChatPreviewRetry(bobChat)
+        let contacts = makeContacts(cards: [[alexA, "alex@c.example"]])
+        contacts.markAppliedToConversations(ContactLinkedAddresses(contactAddressLists: [[alexA, bob]]))
+        let service = makeService(contacts: contacts)
+        let holdContext = coreDataStack.newBackgroundContext()
+        let prepared = await service.readContactsForUnification(in: holdContext)
+        let unification = await service.unifyConversationsByContactIfNeeded(in: holdContext, prepared: prepared)
+        let followUp = try XCTUnwrap(unification)
+        XCTAssertTrue(followUp.unfinishedRowAddresses.contains(bob), "Precondition: Bob's chat is left unfinished")
+
+        migrationFlags.setString(nil, forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        migrationFlags.set(false, forKey: DataCleanupService.participantSetSplitMigrationKey)
+        await service.splitConversationsByParticipantSetIfNeeded(
+            in: holdContext,
+            owedByThisHold: followUp.unfinishedRowAddresses
+        )
+
+        XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+    }
+
+    /// An owed record that cannot be read is not "nothing owed": the split's merge is skipped,
+    /// and the split still completes, leaving what it did not merge to the 6-hour merge.
+    // Revert-check: `guard let addresses = stored as? [String] else { return nil }` in
+    // `ContactUnificationOwedAddresses.storedAddresses()` as `return []` (the merge runs with
+    // nothing owed, and Bob's mail is merged into Alex's chat).
+    func testParticipantSetSplit_withTheOwedRecordUnreadable_skipsItsMerge() async throws {
+        let suiteName = "ContactUnificationCleanupTests.owed.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let owed = ContactUnificationOwedAddresses(defaults: defaults)
+        let contacts = try await leaveBobsChatOnAlexsHash(owedAddresses: owed)
+        defaults.set("not a list of addresses", forKey: ContactUnificationOwedAddresses.defaultsKey)
+        XCTAssertNil(owed.storedAddresses(), "Precondition: the record is unreadable")
+        migrationFlags.set(false, forKey: DataCleanupService.participantSetSplitMigrationKey)
+
+        await makeService(contacts: contacts, owedAddresses: owed)
+            .splitConversationsByParticipantSetIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(migrationFlags.bool(forKey: DataCleanupService.participantSetSplitMigrationKey), "The split completed")
+        XCTAssertEqual(try fetchConversationStates().first { $0.messageIDs.contains("bob-1") }?.messageIDs, ["bob-1"])
+    }
+
     /// A card changed from a,b to a,c with a draft on c's chat: the pass gives c's chat a's
     /// hash in place and cannot merge it, so its component keeps the old groups. The card is
     /// then put back to a,b and the draft deleted: the links read as unchanged, and only what
@@ -2164,6 +2259,37 @@ final class ContactUnificationCleanupTests: XCTestCase {
                 }
             }
         )
+    }
+
+    /// The state a pass leaves when a chat-preview retry anchors a chat on another person's
+    /// hash: Bob's chat on the hash Alex's address stood for while a card linked them, kept
+    /// there by the anchor through the pass that unlinked them and owed, Alex's two chats merged
+    /// on that hash, and the anchor then released (contacts-person#3's second review, probe 5).
+    /// - Returns: The contacts the pass adopted, for the services the test makes next.
+    private func leaveBobsChatOnAlexsHash(
+        owedAddresses: ContactUnificationOwedAddresses
+    ) async throws -> ContactLinkedAddressStore {
+        let alexA = "alex@a.example"
+        let bob = "bob@b.example"
+        let bobChat = try seedChat(with: bob, hash: calculateParticipantHash(from: [alexA]), messageIDs: ["bob-1"], startingAt: 100)
+        try seedChat(with: "alex@c.example", hash: calculateParticipantHash(from: ["alex@c.example"]), messageIDs: ["c-1"], startingAt: 300)
+        try seedChat(with: "alex@d.example", hash: calculateParticipantHash(from: ["alex@d.example"]), messageIDs: ["d-1"], startingAt: 500)
+        try context.save()
+        anchorByAChatPreviewRetry(bobChat)
+        let contacts = makeContacts(cards: [[alexA, "alex@c.example", "alex@d.example"]])
+        contacts.markAppliedToConversations(ContactLinkedAddresses(contactAddressLists: [[alexA, bob]]))
+        await makeService(contacts: contacts, owedAddresses: owedAddresses)
+            .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+        let states = try fetchConversationStates()
+        XCTAssertEqual(
+            states.first { $0.messageIDs.contains("bob-1") }?.participantHash,
+            calculateParticipantHash(from: [alexA]),
+            "Precondition: Bob's chat kept Alex's hash while its retry was owed"
+        )
+        XCTAssertTrue(states.contains { $0.messageIDs == ["c-1", "d-1"] }, "Precondition: Alex's chats are merged")
+        XCTAssertTrue(owedAddresses.addresses().contains(bob), "Precondition: Bob's chat is owed")
+        migrationFlags.setString(nil, forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        return contacts
     }
 
     /// A record of owed addresses of the test's own, in a defaults suite removed after it.
