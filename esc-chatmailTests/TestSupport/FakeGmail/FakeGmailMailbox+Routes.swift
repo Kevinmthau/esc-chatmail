@@ -15,19 +15,32 @@ extension FakeGmailMailbox {
         guard let url = request.url else { return unhandledAnswer("a request with no URL") }
         let method = request.httpMethod ?? "GET"
         let query = Self.queryItems(of: url)
-        let route = Self.route(method: method, path: url.path)
-        let fault: Fault? = lock.withLock {
-            requestLog.append(RecordedRequest(method: method, route: route, queryItems: query))
-            guard let route, var queued = faults[route], !queued.isEmpty else { return nil }
+        let route = Self.route(method: method, url: url)
+        let authorization = request.value(forHTTPHeaderField: "Authorization")
+        let (fault, isRevoked): (Fault?, Bool) = lock.withLock {
+            requestLog.append(
+                RecordedRequest(
+                    method: method,
+                    route: route,
+                    queryItems: query,
+                    authorization: authorization,
+                    contentType: request.value(forHTTPHeaderField: "Content-Type")
+                )
+            )
+            let isRevoked = revokedAccessTokens.contains { authorization == "Bearer \($0)" }
+            guard !isRevoked, let route, var queued = faults[route], !queued.isEmpty else { return (nil, isRevoked) }
             let first = queued.removeFirst()
             faults[route] = queued
-            return first
+            return (first, false)
         }
-        guard let route else { return unhandledAnswer("\(method) \(url.path)") }
+        guard let route else { return unhandledAnswer("\(method) \(url.absoluteString)") }
+        if isRevoked {
+            return errorAnswer(401)
+        }
         if let fault {
             switch fault {
-            case .status(let statusCode, let retryAfter):
-                return errorAnswer(statusCode, retryAfter: retryAfter)
+            case .status(let statusCode, let retryAfter, let reason):
+                return errorAnswer(statusCode, retryAfter: retryAfter, reason: reason)
             case .transport(let code):
                 return .transport(code)
             }
@@ -97,7 +110,7 @@ extension FakeGmailMailbox {
         }
         guard let pageSize = Self.pageSize(query["maxResults"], maximum: 500),
               let offset = Self.offset(ofPageToken: query["pageToken"]) else {
-            return errorAnswer(400)
+            return unhandledAnswer("messages.list maxResults=\(query["maxResults"] ?? "none") pageToken=\(query["pageToken"] ?? "none")")
         }
         let includeSpamTrash = query["includeSpamTrash"] == "true"
         let matching: [StoredMessage] = lock.withLock {
@@ -152,7 +165,9 @@ extension FakeGmailMailbox {
         guard let start = Int(query["startHistoryId"] ?? ""),
               let pageSize = Self.pageSize(query["maxResults"], maximum: 500),
               let offset = Self.offset(ofPageToken: query["pageToken"]) else {
-            return errorAnswer(400)
+            return unhandledAnswer(
+                "history.list startHistoryId=\(query["startHistoryId"] ?? "none") maxResults=\(query["maxResults"] ?? "none") pageToken=\(query["pageToken"] ?? "none")"
+            )
         }
         let (records, latest, oldest): ([HistoryRecord], Int, Int) = lock.withLock {
             (historyRecords.filter { (Int($0.id) ?? 0) > start }, currentHistoryId, oldestListableHistoryId)
@@ -222,7 +237,11 @@ extension FakeGmailMailbox {
 
     // MARK: - Routing
 
-    static func route(method: String, path: String) -> Route? {
+    /// The endpoint a request asks for, by method, scheme, host and path: nil for anything else,
+    /// which the mailbox records as unhandled.
+    static func route(method: String, url: URL) -> Route? {
+        guard url.scheme == "https", url.host == "gmail.googleapis.com", url.port == nil else { return nil }
+        let path = url.path
         let api = "/gmail/v1/users/me/"
         let upload = "/upload/gmail/v1/users/me/"
         if path.hasPrefix(upload) {
@@ -256,17 +275,20 @@ extension FakeGmailMailbox {
         return .http(statusCode: 200, headers: headers, body: body)
     }
 
-    /// Gmail's error body for `statusCode`, with the reason the client reads on a 403 or a 429.
-    func errorAnswer(_ statusCode: Int, retryAfter: Int? = nil) -> Answer {
-        let (status, reason, message): (String, String, String) = switch statusCode {
+    /// Gmail's error body for `statusCode`, with the reason the client reads on a 403 or a 429:
+    /// `reason` where a test names one, else the status's usual one. A 403 is a rate limit only
+    /// where the test says so (`reason: "rateLimitExceeded"`).
+    func errorAnswer(_ statusCode: Int, retryAfter: Int? = nil, reason namedReason: String? = nil) -> Answer {
+        let (status, usualReason, message): (String, String, String) = switch statusCode {
         case 400: ("INVALID_ARGUMENT", "badRequest", "Invalid argument")
         case 401: ("UNAUTHENTICATED", "authError", "Invalid Credentials")
-        case 403: ("PERMISSION_DENIED", "rateLimitExceeded", "Rate Limit Exceeded")
+        case 403: ("PERMISSION_DENIED", "insufficientPermissions", "Request had insufficient authentication scopes.")
         case 404: ("NOT_FOUND", "notFound", "Requested entity was not found.")
         case 429: ("RESOURCE_EXHAUSTED", "rateLimitExceeded", "Too many concurrent requests for user.")
         case 503: ("UNAVAILABLE", "backendError", "The service is currently unavailable.")
         default: ("INTERNAL", "backendError", "Backend Error")
         }
+        let reason = namedReason ?? usualReason
         let body = GmailErrorResponse(
             error: GmailErrorResponse.GmailErrorDetail(
                 code: statusCode,
@@ -308,7 +330,8 @@ extension FakeGmailMailbox {
         return items
     }
 
-    /// Gmail's page size: 100 when absent, refused above `maximum` or below 1.
+    /// Gmail's page size: 100 when absent. Nil above `maximum` or below 1, which the mailbox
+    /// records as unhandled: how Gmail refuses one is not modelled.
     private static func pageSize(_ value: String?, maximum: Int) -> Int? {
         guard let value else { return 100 }
         guard let size = Int(value), (1...maximum).contains(size) else { return nil }
@@ -319,7 +342,8 @@ extension FakeGmailMailbox {
         "fake-page-\(offset)"
     }
 
-    /// Nil for a token the mailbox did not give out.
+    /// Nil for a token the mailbox did not give out, which it records as unhandled: how Gmail
+    /// refuses an unknown or stale token is not modelled.
     private static func offset(ofPageToken token: String?) -> Int? {
         guard let token else { return 0 }
         guard token.hasPrefix("fake-page-") else { return nil }

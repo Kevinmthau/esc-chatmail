@@ -7,7 +7,8 @@ import XCTest
 /// `FakeGmailIncrementalSyncTests` drives whole runs over the same fake.
 ///
 /// HONEST SCOPE: the fake answers as Gmail's API reference reads; nothing here was compared with
-/// Gmail itself.
+/// Gmail itself. Its answers are the app's own `Codable` models encoded again, so a field name a
+/// model spells differently from Gmail cannot fail here (`FakeGmailMailbox`).
 final class GmailAPIClientFakeGmailTests: XCTestCase {
     private var mailbox: FakeGmailMailbox!
     private var tokenManager: MockTokenManager!
@@ -19,7 +20,6 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
     override func setUp() {
         super.setUp()
         mailbox = FakeGmailMailbox(emailAddress: Self.myEmail)
-        FakeGmailURLProtocol.serve(mailbox)
         tokenManager = MockTokenManager()
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("GmailAPIClientFakeGmailTests-\(UUID().uuidString)", isDirectory: true)
@@ -27,7 +27,7 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
         client = GmailAPIClient(
             tokenManager: tokenManager,
             retryStrategy: NetworkRetryStrategy(maxRetries: 3, initialDelay: 0.01, maxDelay: 0.02),
-            session: FakeGmailURLProtocol.makeSession(),
+            session: FakeGmailURLProtocol.makeSession(serving: mailbox),
             retryClock: FakeSyncClock(),
             serverClock: ServerClockEstimate(),
             sendUploadDirectory: directory
@@ -36,7 +36,9 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
 
     override func tearDown() {
         XCTAssertEqual(mailbox?.unhandledRequests ?? [], [], "Every request is one Gmail's fake answers")
-        FakeGmailURLProtocol.stopServing()
+        if let mailbox {
+            FakeGmailURLProtocol.stopServing(mailbox)
+        }
         if let directory {
             try? FileManager.default.removeItem(at: directory)
         }
@@ -47,21 +49,31 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
         super.tearDown()
     }
 
-    /// The delivery-unknown probe's search reaches a trashed message by its Message-ID, which the
-    /// API leaves out of a plain listing.
+    /// The delivery-unknown probe's search, with the probe's own query, reaches a trashed message
+    /// by its Message-ID, which a listing with the same query leaves out. In the fake only
+    /// `includeSpamTrash` reaches Trash (`FakeGmailQuery`), so the parameter is what this pins.
+    // Revert-check: the `includeSpamTrash` query item in `GmailAPIClient.searchAllMessages` (the
+    // search finds nothing).
     func testSearchAllMessages_findsATrashedMessageByItsMessageID_whichAPlainListLeavesOut() async throws {
-        mailbox.deliver(makeMessage(id: "m1", messageID: "<probe@example.com>", labels: ["TRASH"]))
+        let messageID = MimeBuilder.messageId(forOptimisticMessageID: "optimistic-1")
+        mailbox.deliver(makeMessage(id: "m1", messageID: messageID, labels: ["TRASH"]))
+        let query = DeliveryUnknownProbePolicy.query(forOptimisticMessageID: "optimistic-1")
 
-        let search = try await client.searchAllMessages(query: "rfc822msgid:probe@example.com in:anywhere", maxResults: 10)
-        let plain = try await client.listMessages(query: "rfc822msgid:probe@example.com")
+        let search = try await client.searchAllMessages(query: query, maxResults: 10)
+        let plain = try await client.listMessages(query: query)
 
         XCTAssertEqual(search.messages?.map(\.id), ["m1"])
         XCTAssertNil(plain.messages)
-        XCTAssertEqual(mailbox.requests.last?.queryItems["includeSpamTrash"], nil)
         XCTAssertEqual(mailbox.requests.first?.queryItems["includeSpamTrash"], "true")
+        XCTAssertEqual(mailbox.requests.last?.queryItems["includeSpamTrash"], nil)
     }
 
-    /// Sync's `after:` window leaves out spam, drafts and trash, and lists the newest first.
+    /// Sync's `after:` window, built as sync builds it, leaves out spam, drafts and trash, and
+    /// lists the newest first.
+    ///
+    /// HONEST SCOPE: the order and the exclusions are the fake's reading of Gmail
+    /// (`FakeGmailQuery`); what this adds is that the query sync builds
+    /// (`SyncTimeCalculator.buildSyncQuery`) goes out whole and is one the fake knows.
     func testListMessages_withSyncsWindow_listsTheNewestFirst_andLeavesOutSpamDraftsAndTrash() async throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         mailbox.deliver(makeMessage(id: "old", labels: ["INBOX"], date: start.addingTimeInterval(-60)))
@@ -70,7 +82,7 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
         mailbox.deliver(makeMessage(id: "spam", labels: ["SPAM"], date: start.addingTimeInterval(180)))
         mailbox.deliver(makeMessage(id: "draft", labels: ["DRAFT"], date: start.addingTimeInterval(240)))
 
-        let page = try await client.listMessages(query: "after:\(Int(start.timeIntervalSince1970)) -label:spam -label:drafts -label:trash")
+        let page = try await client.listMessages(query: SyncTimeCalculator.buildSyncQuery(startTime: start.timeIntervalSince1970))
 
         XCTAssertEqual(page.messages?.map(\.id), ["b", "a"])
         XCTAssertNil(page.nextPageToken)
@@ -148,16 +160,22 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), bytes)
     }
 
-    /// A 401 is answered with a refresh of the token the request carried, and the request is
-    /// sent again with the new one.
-    func testUnauthorizedAnswer_refreshesTheRejectedToken_andAsksAgain() async throws {
-        mailbox.enqueue(.status(401), for: .profile)
+    /// A token Gmail refuses (401) is refreshed, and the request is sent again with the new
+    /// token: the fake refuses every request that still carries the revoked one.
+    // Revert-check: `currentRequest.setValue("Bearer \(newToken)", …)` in
+    // `GmailAPIClient.performRetryingRequest`'s 401 branch, with `rejectedToken` (the resend is
+    // refused too, and the call throws).
+    func testUnauthorizedAnswer_refreshesTheRejectedToken_andAsksAgainWithTheNewOne() async throws {
+        mailbox.revokeAccessToken(tokenManager.currentToken)
 
         let profile = try await client.getProfile()
 
         XCTAssertEqual(profile.emailAddress, Self.myEmail)
         XCTAssertEqual(profile.historyId, mailbox.historyId)
-        XCTAssertEqual(mailbox.requestCount(.profile), 2)
+        XCTAssertEqual(
+            mailbox.requests.filter { $0.route == .profile }.map(\.authorization),
+            ["Bearer mock-access-token-12345", "Bearer mock-refreshed-token-67890"]
+        )
         XCTAssertEqual(tokenManager.rejectedAccessTokens, ["mock-access-token-12345"])
     }
 

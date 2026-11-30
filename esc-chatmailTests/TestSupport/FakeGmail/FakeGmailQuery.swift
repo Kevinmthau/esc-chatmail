@@ -9,10 +9,15 @@ import Foundation
 /// Its rules, which are the fake's reading of Gmail's and not measured against it:
 /// - `after:` and `before:` take seconds since 1970 and compare `internalDate`: at or after the
 ///   first, before the second.
-/// - `label:`, `in:` and `is:` name a system label (`inbox`, `sent`, `spam`, `trash`, `drafts`,
-///   `unread`, `starred`, `important`); a leading `-` asks for its absence.
+/// - `label:` names a system label (`inbox`, `sent`, `spam`, `trash`, `drafts`, `unread`,
+///   `starred`, `important`); `in:` only a place (`inbox`, `sent`, `spam`, `trash`, `drafts`,
+///   `anywhere`), and `is:` only a state (`unread`, `starred`, `important`), as Gmail's search
+///   operators take them. A leading `-` asks for the label's absence.
 /// - Spam and trash are left out, as the API leaves them out, unless the request sets
-///   `includeSpamTrash`, or the query asks for `in:anywhere`, or names spam or trash itself.
+///   `includeSpamTrash` or the query names spam or trash itself. `in:anywhere` is accepted and
+///   matches every message, but reaches no Spam or Trash here: Gmail's search may read it so,
+///   and the app does not rely on it (`DeliveryUnknownProbePolicy` sends `includeSpamTrash`), so
+///   the fake leaves `includeSpamTrash` the only way in, which a test of the probe's search pins.
 struct FakeGmailQuery {
     struct Unsupported: Error, CustomStringConvertible {
         let term: String
@@ -38,6 +43,10 @@ struct FakeGmailQuery {
         "starred": "STARRED",
         "important": "IMPORTANT"
     ]
+    /// What `in:` takes, `anywhere` apart.
+    private static let places: Set<String> = ["inbox", "sent", "spam", "trash", "drafts"]
+    /// What `is:` takes.
+    private static let states: Set<String> = ["unread", "starred", "important"]
 
     private let terms: [Term]
 
@@ -65,7 +74,7 @@ struct FakeGmailQuery {
             case .rfc822MessageID(let wanted):
                 guard Self.messageID(of: entry.message) == wanted else { return false }
             case .anywhere:
-                reachesSpamTrash = true
+                continue
             }
         }
         return reachesSpamTrash || labels.isDisjoint(with: ["SPAM", "TRASH"])
@@ -89,7 +98,13 @@ struct FakeGmailQuery {
         case ("in", false) where value.lowercased() == "anywhere":
             return .anywhere
         case ("label", _), ("in", _), ("is", _):
-            guard let id = labelIDsByName[value.lowercased()] else { throw Unsupported(term: token) }
+            let name = value.lowercased()
+            let accepted = switch key {
+            case "in": places.contains(name)
+            case "is": states.contains(name)
+            default: true
+            }
+            guard accepted, let id = labelIDsByName[name] else { throw Unsupported(term: token) }
             return .label(id, negated: negated)
         default:
             throw Unsupported(term: token)

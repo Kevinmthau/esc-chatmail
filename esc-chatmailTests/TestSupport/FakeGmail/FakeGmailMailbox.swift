@@ -19,16 +19,27 @@ import Foundation
 /// What it does not model, so a test of it is no claim about Gmail: threading (a message keeps
 /// the thread ID it was delivered with, and a send takes the one it names or a new one), quotas,
 /// labels a user made, drafts, and any search term but the ones the app sends (`FakeGmailQuery`,
-/// which refuses the rest). A request it cannot answer (an endpoint, a format or a search term
-/// it does not know) is recorded in `unhandledRequests`, which a test asserts empty, and answered
-/// with a 400, so it never passes for an answer.
+/// which refuses the rest). A request it cannot answer (an endpoint, a host, a format, a search
+/// term, or a parameter whose refusal by Gmail it would have to invent, such as a `maxResults`
+/// out of range, a page token it did not give out, or a `startHistoryId` that is no number) is
+/// recorded in `unhandledRequests`, which a test asserts empty, and answered with a 400, so it
+/// never passes for an answer.
+///
+/// HONEST SCOPE: its answers are the app's own `Codable` models (`GmailMessage`,
+/// `HistoryResponse` and the rest) encoded again, so a field name a model spells differently
+/// from Gmail round-trips here and cannot fail a test of the fake; only a capture of Gmail's own
+/// JSON could catch one. Its errors are Gmail's error body as the API reference describes it,
+/// with the reason a test names, and only a 429 or a 403 named as a rate limit is one.
 ///
 /// `@unchecked Sendable`: every stored property but the `let`s is read and written under `lock`.
 final class FakeGmailMailbox: @unchecked Sendable {
     /// An answer a route gives in place of its own, once.
     enum Fault: Sendable {
-        /// An HTTP status with Gmail's error body, and a Retry-After header in seconds where given.
-        case status(Int, retryAfter: Int? = nil)
+        /// An HTTP status with Gmail's error body, a Retry-After header in seconds where given,
+        /// and the error's `reason` where given, else the status's usual one
+        /// (`errorAnswer`): a 403 is `insufficientPermissions` unless the test names
+        /// `rateLimitExceeded`.
+        case status(Int, retryAfter: Int? = nil, reason: String? = nil)
         /// A transport failure: no response at all.
         case transport(URLError.Code)
     }
@@ -53,6 +64,9 @@ final class FakeGmailMailbox: @unchecked Sendable {
         /// Nil for a request it could not route.
         let route: Route?
         let queryItems: [String: String]
+        /// The request's `Authorization` header, as sent: `Bearer <token>`.
+        let authorization: String?
+        let contentType: String?
     }
 
     struct StoredMessage {
@@ -83,6 +97,9 @@ final class FakeGmailMailbox: @unchecked Sendable {
     var sendAsEntries: [SendAs]
     var attachmentData: [String: Data] = [:]
     var faults: [Route: [Fault]] = [:]
+    /// Access tokens every request carrying them is refused with a 401, as Gmail refuses a token
+    /// that has expired or been revoked.
+    var revokedAccessTokens: Set<String> = []
     var requestLog: [RecordedRequest] = []
     var unhandled: [String] = []
     var sentCount = 0
@@ -171,6 +188,11 @@ final class FakeGmailMailbox: @unchecked Sendable {
     /// Drops every fault not yet given: each route answers for itself again.
     func clearFaults() {
         lock.withLock { faults = [:] }
+    }
+
+    /// Refuses `token` from now on: every request that carries it is answered 401.
+    func revokeAccessToken(_ token: String) {
+        lock.withLock { _ = revokedAccessTokens.insert(token) }
     }
 
     // MARK: - What a test reads back

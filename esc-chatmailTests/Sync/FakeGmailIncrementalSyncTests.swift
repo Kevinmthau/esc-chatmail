@@ -14,7 +14,8 @@ import CoreData
 /// requests are checked in `tearDown`: one it could not answer fails the test.
 ///
 /// HONEST SCOPE: the fake's answers are Gmail's API reference read by hand, never a capture of
-/// Gmail (see `FakeGmailMailbox` for what it does not model). The initial sync is not driven:
+/// Gmail (see `FakeGmailMailbox` for what it does not model), and are the app's own `Codable`
+/// models encoded again, so a field name a model spells differently from Gmail cannot fail here. The initial sync is not driven:
 /// `InitialSyncOrchestrator` reads `UserDefaults.standard`, which a test host shares. And no
 /// body is written to disk (`saveHTML` writes nothing), as in the cursor suite.
 final class FakeGmailIncrementalSyncTests: XCTestCase {
@@ -39,13 +40,12 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         testStack = TestCoreDataStack(storeKind: .sqlite)
         coreDataStack = CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
         mailbox = FakeGmailMailbox(emailAddress: Self.myEmail)
-        FakeGmailURLProtocol.serve(mailbox)
         sendUploadDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FakeGmailIncrementalSyncTests-\(UUID().uuidString)", isDirectory: true)
         client = GmailAPIClient(
             tokenManager: MockTokenManager(),
             retryStrategy: NetworkRetryStrategy(maxRetries: 3, initialDelay: 0.01, maxDelay: 0.02),
-            session: FakeGmailURLProtocol.makeSession(),
+            session: FakeGmailURLProtocol.makeSession(serving: mailbox),
             retryClock: FakeSyncClock(),
             serverClock: ServerClockEstimate(),
             sendUploadDirectory: sendUploadDirectory
@@ -58,7 +58,9 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
 
     override func tearDown() async throws {
         XCTAssertEqual(mailbox?.unhandledRequests ?? [], [], "Every request the run made is one Gmail's fake answers")
-        FakeGmailURLProtocol.stopServing()
+        if let mailbox {
+            FakeGmailURLProtocol.stopServing(mailbox)
+        }
         await ModificationTracker.shared.reset()
         defaults?.removePersistentDomain(forName: suiteName)
         if let sendUploadDirectory {
@@ -157,13 +159,18 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         try await runSync()
 
         XCTAssertEqual(try fetchMessages().map(\.id), [])
+        XCTAssertEqual(fetchCount(of: "gone", format: "full"), 1, "Asked for once, and answered 404")
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 
-    /// A fetch Gmail refuses for its rate is asked again, and the message stored.
+    /// A fetch Gmail refuses for its rate is asked again by the history slice's fetch, and the
+    /// message stored. Both fetches come before the run's first listing: the run's
+    /// missed-message check lists the message and fetches it too, so a fetcher that never asked
+    /// again, or a history slice that never asked at all, stored it there (the Gmail fake's
+    /// review, which probed both).
     // Revert-check: the wait budget's `retriesRateLimitedPasses` in `MessageFetcher`'s retry
-    // loop, as an app refresh's (`|| true`): the refused fetch is not asked again and holds the
-    // cursor, though the run's missed-message check still lists and stores the message.
+    // loop, as an app refresh's (`|| true`): the refused fetch is not asked again, and the
+    // second fetch is the missed-message check's, after its listing.
     @MainActor
     func testRateLimitedFetch_isAskedAgain_andTheMessageStored() async throws {
         mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
@@ -172,7 +179,16 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         try await runSync()
 
         XCTAssertEqual(try fetchMessages().map(\.id), ["m1"])
-        XCTAssertEqual(fetchCount(of: "m1", format: "full"), 2, "Refused once, then answered")
+        let requests = mailbox.requests
+        let firstListing = requests.firstIndex { $0.route == .listMessages } ?? requests.endIndex
+        let fullFetches = requests.indices.filter {
+            requests[$0].route == .getMessage(id: "m1") && requests[$0].queryItems["format"] == "full"
+        }
+        XCTAssertEqual(fullFetches.count, 2, "Refused once, then answered")
+        XCTAssertTrue(
+            fullFetches.allSatisfy { $0 < firstListing },
+            "Both fetches are the history slice's, before the first listing: \(fullFetches) against \(firstListing)"
+        )
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 
@@ -229,6 +245,7 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
             "Subject: Re: Lunch?",
             "Message-ID: <reply-1@example.com>",
             "In-Reply-To: <m1@test.example.com>",
+            "References: <m1@test.example.com>",
             "MIME-Version: 1.0",
             "Content-Type: text/plain; charset=UTF-8",
             "Content-Transfer-Encoding: 8bit",
