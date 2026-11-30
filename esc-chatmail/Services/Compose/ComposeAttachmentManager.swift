@@ -15,21 +15,31 @@ struct ForwardAttachmentSnapshot: Equatable {
 
 /// Protects unsaved compose files and rows from maintenance until discard or send handoff.
 /// Cleanup executes its synchronous delete while holding the same lock as registration.
+///
+/// A lease names its attachment's ID and the paths known when it was taken, and the file
+/// sweep also keeps any file stored under a leased ID's name (`fileStems`): an attachment the
+/// user picks is added as a placeholder whose files are written and named on its row only
+/// after it was leased (the photo import, `DocumentAttachmentImporter`).
 final class ComposeAttachmentLeaseRegistry: @unchecked Sendable {
     static let shared = ComposeAttachmentLeaseRegistry()
 
     struct Resources {
         let attachmentIDs: Set<String>
         let filePaths: Set<String>
+        /// The stored-file names of the leased attachments (`AttachmentPaths.storageFileStem`):
+        /// an original or preview whose name, less its extension, is one is a leased file.
+        let fileStems: Set<String>
     }
 
     private let lock = NSLock()
     private var sessions: [UUID: [String: Set<String>]] = [:]
     private var fileCleanupSnapshots: [UUID: Set<String>] = [:]
 
+    /// Adds to what the session's lease of the attachment protects: protecting it again with
+    /// other paths keeps the earlier ones.
     func protect(sessionID: UUID, attachmentID: String, filePaths: Set<String>) {
         lock.withLock {
-            sessions[sessionID, default: [:]][attachmentID] = filePaths
+            sessions[sessionID, default: [:]][attachmentID, default: []].formUnion(filePaths)
             for cleanupID in Array(fileCleanupSnapshots.keys) {
                 fileCleanupSnapshots[cleanupID, default: []].formUnion(filePaths)
             }
@@ -66,7 +76,8 @@ final class ComposeAttachmentLeaseRegistry: @unchecked Sendable {
             let attachments = sessions.values.flatMap { $0 }
             return try body(Resources(
                 attachmentIDs: Set(attachments.map(\.key)),
-                filePaths: Set(attachments.flatMap(\.value)).union(fileCleanupSnapshots.values.flatMap { $0 })
+                filePaths: Set(attachments.flatMap(\.value)).union(fileCleanupSnapshots.values.flatMap { $0 }),
+                fileStems: Set(attachments.map { AttachmentPaths.storageFileStem(idOrUUID: $0.key) })
             ))
         }
     }
@@ -98,6 +109,23 @@ final class ComposeAttachmentManager: ObservableObject {
 
     func addAttachment(_ attachment: Attachment) {
         attachments.append(attachment)
+        protectDraftFiles(of: attachment)
+    }
+
+    /// Leases a file the user added to this draft until send or discard (architecture review
+    /// 2026-11, outbound-and-actions#5). Only forward and recovered copies were leased, so a
+    /// picked photo or document was kept only by the orphan sweep's hour of grace and by a
+    /// stored row naming it, and its row is unsaved until the send (or saved with no owner by
+    /// an unrelated save of the view context, which the daily row sweep then deleted): a sheet
+    /// open past the hour lost its files. Taken when the placeholder is added, before its
+    /// files have names; the sweep keeps them by the leased ID (`Resources.fileStems`).
+    private func protectDraftFiles(of attachment: Attachment) {
+        guard let attachmentID = attachment.attachmentId, attachmentID.hasPrefix("local_") else { return }
+        leaseRegistry.protect(
+            sessionID: sessionID,
+            attachmentID: attachmentID,
+            filePaths: Set([attachment.localURL, attachment.previewURL].compactMap { $0 })
+        )
     }
 
     func setImportInProgress(_ isInProgress: Bool, id: UUID) {

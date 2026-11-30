@@ -1722,6 +1722,9 @@ final class AttachmentDownloader: ObservableObject {
     ) {
         leases.withProtectedResources { resources in
             guard !resources.filePaths.contains(relativePath) else { return }
+            // A file of a leased placeholder, written after its lease was taken.
+            let stem = (relativePath as NSString).lastPathComponent
+            guard !resources.fileStems.contains((stem as NSString).deletingPathExtension) else { return }
             FileSystemErrorHandler.removeItem(at: url, category: .attachment)
         }
     }
