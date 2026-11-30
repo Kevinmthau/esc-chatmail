@@ -62,6 +62,28 @@ final class MIMEBoundaryPrefixesTests: XCTestCase {
         XCTAssertLessThan(elapsed, .seconds(10))
     }
 
+    // MARK: - Size
+
+    /// A radix trie: a boundary is a run of its own bytes, so the trie has at most two nodes for
+    /// each pattern, and the root, however long the boundaries are.
+    ///
+    /// Revert-check: an edge of one `Character` for each `Character` again (the new-leaf branch
+    /// of `MIMEBoundaryPrefixes.insert` adding `rest.prefix(1)` and walking on), the flat trie of
+    /// e51ab82d's shape, whose 100,000-character boundary has 100,003 nodes. It still answers as
+    /// the loop does, so only this test fails.
+    func testTrie_hasAtMostTwoNodesForEachBoundary_andTheRoot() {
+        XCTAssertEqual(MIMEBoundaryPrefixes([String(repeating: "x", count: 100_000)]).nodeCount, 2)
+        var generator = BoundaryTextGenerator(seed: 0x5EED)
+        for _ in 0..<2_000 {
+            let boundaries = Set((0..<Int(generator.random() % 6)).map { _ in generator.boundary() })
+            XCTAssertLessThanOrEqual(
+                MIMEBoundaryPrefixes(boundaries).nodeCount,
+                2 * boundaries.count + 1,
+                boundaries.sorted().debugDescription
+            )
+        }
+    }
+
     // MARK: - Depth
 
     /// A boundary's length is the sender's, and sync ingest runs on 512 KB threads: the trie of a
@@ -138,6 +160,9 @@ private struct BoundaryTextGenerator: RandomNumberGenerator {
     private static let pieces: [String] = [
         "-", "--", "b", "b0", "b1", "x", "ab", "12", "=", "_", ".", "/", " ", "\u{301}", "e\u{301}", "é",
         "\u{200D}", "😀", "K", "\u{212A}", "ß", "ss",
+        // Single regional indicators, which pair by their count from the left: a run cut between
+        // two of them must read on as the whole pattern does.
+        "\u{1F1FA}", "\u{1F1F8}",
     ]
 
     mutating func boundary() -> String {
