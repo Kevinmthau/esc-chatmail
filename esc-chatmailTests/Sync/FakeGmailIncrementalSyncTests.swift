@@ -97,7 +97,9 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         XCTAssertEqual(stored.first?.senderEmail, Self.alice)
         XCTAssertEqual(stored.first?.isUnread, true)
         XCTAssertEqual(stored.first?.isFromMe, false)
-        XCTAssertEqual(stored.first?.labelIDs, ["INBOX", "UNREAD"])
+        XCTAssertEqual(stored.first?.hasInboxLabel, true)
+        XCTAssertEqual(stored.first?.systemLabelIDs, ["INBOX", "UNREAD"])
+        XCTAssertEqual(stored.first?.userLabelIDs, [])
         XCTAssertEqual(stored.first?.conversationHasInbox, true)
         XCTAssertEqual(stored.first?.bodyText?.contains("Are you free at noon?"), true, "The body was read from Gmail's base64url")
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
@@ -116,7 +118,8 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         try await runSync()
 
         let stored = try fetchMessages()
-        XCTAssertEqual(stored.first?.labelIDs, [])
+        XCTAssertEqual(stored.first?.hasInboxLabel, false)
+        XCTAssertEqual(stored.first?.systemLabelIDs, [])
         XCTAssertEqual(stored.first?.conversationHasInbox, false)
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
@@ -132,6 +135,31 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         try await runSync()
 
         XCTAssertEqual(try fetchMessages().first?.isUnread, false)
+    }
+
+    /// Labels added in Gmail reach the stored message through the history's `labelsAdded`: a
+    /// system label as its flag (model 10, `SystemLabel`), a user label as its row. STARRED is
+    /// read from nowhere else in a run (label reconciliation asks after INBOX and UNREAD only, and
+    /// the message is not fetched again), so its flag is the history's alone.
+    // Revert-check: `present: operation == .add` in `LabelOperationProcessor.process` as
+    // `present: false` (the star is not set); and the user-label arm's `addToLabels` dropped
+    // (Label_7 is not joined).
+    @MainActor
+    func testLabelsAddedInGmail_setTheSystemFlag_andJoinTheUserLabel() async throws {
+        try await seedUserLabel(id: "Label_7", name: "Receipts")
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        try await runSync()
+        XCTAssertEqual(try fetchMessages().first?.systemLabelIDs, ["INBOX"], "Precondition: in the inbox, not starred")
+
+        mailbox.changeLabels(ofMessage: "m1", adding: ["STARRED", "Label_7"])
+        try await runSync()
+
+        let stored = try fetchMessages()
+        XCTAssertEqual(stored.first?.hasStarredLabel, true)
+        XCTAssertEqual(stored.first?.systemLabelIDs, ["INBOX", "STARRED"])
+        XCTAssertEqual(stored.first?.userLabelIDs, ["Label_7"])
+        XCTAssertEqual(fetchCount(of: "m1", format: "full"), 1, "Not fetched again: the history carried the change")
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 
     /// A message deleted for good in Gmail is removed from the store at the next run.
@@ -348,9 +376,18 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
                 .withEmail(Self.myEmail)
                 .withHistoryId(historyId)
                 .build(in: context)
-            for labelID in FakeGmailMailbox.systemLabelIDs {
-                _ = LabelBuilder().withId(labelID).withName(labelID).build(in: context)
-            }
+            // No `Label` row for Gmail's system labels (`FakeGmailMailbox.systemLabelIDs`):
+            // model 10 stores each as a flag on its messages (`SystemLabel`), and
+            // `LabelPersister.saveLabels` stores no row for one.
+        }
+        try await coreDataStack.saveAsync(context: context)
+    }
+
+    /// A user label's row, as `LabelPersister.saveLabels` stores one from Gmail's list.
+    private func seedUserLabel(id: String, name: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        await context.perform {
+            _ = LabelBuilder().withId(id).withName(name).build(in: context)
         }
         try await coreDataStack.saveAsync(context: context)
     }
@@ -362,7 +399,12 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         let bodyText: String?
         let isUnread: Bool
         let isFromMe: Bool
-        let labelIDs: Set<String>
+        let hasInboxLabel: Bool
+        let hasStarredLabel: Bool
+        /// The system labels the row holds: its flags, and UNREAD from `isUnread` (model 10).
+        let systemLabelIDs: Set<String>
+        /// The user labels the row is joined to.
+        let userLabelIDs: Set<String>
         let conversationID: UUID?
         let conversationHasInbox: Bool?
     }
@@ -381,7 +423,10 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
                     bodyText: message.bodyText,
                     isUnread: message.isUnread,
                     isFromMe: message.isFromMe,
-                    labelIDs: Set((message.labels ?? []).map(\.id)),
+                    hasInboxLabel: message.hasInboxLabel,
+                    hasStarredLabel: message.hasStarredLabel,
+                    systemLabelIDs: message.systemLabelIDs,
+                    userLabelIDs: Set((message.labels ?? []).map(\.id)),
                     conversationID: message.conversation?.id,
                     conversationHasInbox: message.conversation?.hasInbox
                 )
