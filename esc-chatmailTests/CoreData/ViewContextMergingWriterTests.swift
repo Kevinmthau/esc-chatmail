@@ -147,9 +147,9 @@ final class ViewContextMergingWriterTests: XCTestCase {
         }
 
         XCTAssertEqual(inserted.ids.filter { $0 == objectID }.count, 1)
-        // And nothing more arrives after it: the automatic merge was the one.
+        // And nothing more arrives after it: a block enqueued now runs after any merge the
+        // view context was handed during the write, so the automatic merge was the one.
         await viewContext.perform(schedule: .enqueued) {}
-        try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(inserted.ids.filter { $0 == objectID }.count, 1)
         XCTAssertFalse(viewContext.hasChanges)
     }

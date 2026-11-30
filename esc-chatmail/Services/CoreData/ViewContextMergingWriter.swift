@@ -28,6 +28,10 @@ import Foundation
 ///   Whether a merge landed is read from the view context's did-merge notifications, which list
 ///   every row a merge carried, inserted, updated or deleted, registered or not.
 /// - A write that throws saves nothing and leaves nothing in the view context.
+///
+/// HONEST SCOPE: no test reaches the fallback, where the view context merges by itself and its
+/// merge has not landed after the enqueued block (`mergeOnce`'s warning): no probe made it
+/// happen, and nothing in a test can hold back Core Data's automatic merge.
 @MainActor
 struct ViewContextMergingWriter {
     let viewContext: NSManagedObjectContext
