@@ -21,6 +21,10 @@ final class BackgroundSyncManager {
     private let authoritativeSyncReadiness: @Sendable () async -> BackgroundLaunchReadiness
     private let authoritativeSyncIsAuthenticated: @MainActor @Sendable () -> Bool
     private let authoritativeSyncIsDurablySignedOut: @MainActor @Sendable () -> Bool
+    /// Sends queued actions before the sync, as many and for as long as the budget allows
+    /// (`PendingActionsManager.drainForBackgroundTask(limit:timeLimit:)`). What it answers is
+    /// journaled and nothing else: never the task's success, its backoff or the cursor.
+    private let drainPendingActions: @Sendable (BackgroundMailboxSyncBudget) async -> BackgroundPendingActionDrainOutcome
     /// Where each run's outcome is recorded (`BackgroundRunJournal`).
     private let runJournal: BackgroundRunJournal
     private let now: @Sendable () -> Date
@@ -53,6 +57,15 @@ final class BackgroundSyncManager {
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = {
             AuthSession.shared.isDurablySignedOut()
         },
+        drainPendingActions: @escaping @Sendable (BackgroundMailboxSyncBudget) async -> BackgroundPendingActionDrainOutcome = { budget in
+            // The unit-test host's shared queue and run boundary are the tests' own: a suite
+            // that drives the worker passes a drain of its own.
+            guard !RuntimeEnvironment.isRunningUnitTests else { return .gated }
+            return await PendingActionsManager.shared.drainForBackgroundTask(
+                limit: budget.pendingActionDrainLimit,
+                timeLimit: budget.pendingActionDrainTimeLimit
+            )
+        },
         beginSceneBackgroundAssertion: @escaping @MainActor @Sendable (
             _ onExpiration: @escaping @MainActor @Sendable () -> Void
         ) -> (@MainActor @Sendable () -> Void) = { onExpiration in
@@ -75,6 +88,7 @@ final class BackgroundSyncManager {
         self.authoritativeSyncReadiness = authoritativeSyncReadiness
         self.authoritativeSyncIsAuthenticated = authoritativeSyncIsAuthenticated
         self.authoritativeSyncIsDurablySignedOut = authoritativeSyncIsDurablySignedOut
+        self.drainPendingActions = drainPendingActions
         self.beginSceneBackgroundAssertion = beginSceneBackgroundAssertion
         self.runJournal = runJournal
         self.now = now
@@ -294,7 +308,7 @@ final class BackgroundSyncManager {
             // engine until expiration can cancel this exact worker.
             await workerStartGate.waitUntilOpen()
             guard let self = self else {
-                return RunResult(outcome: .cancelled, storeDeferralReason: nil)
+                return RunResult(outcome: .cancelled, storeDeferralReason: nil, pendingActionDrain: nil)
             }
             return await self.performAuthoritativeSyncRun(
                 budget: budget,
@@ -319,6 +333,7 @@ final class BackgroundSyncManager {
                     endedAt: now(),
                     outcome: result.outcome,
                     storeDeferralReason: result.storeDeferralReason,
+                    pendingActionDrain: result.pendingActionDrain,
                     reported: reported,
                     expired: didExpire
                 )
@@ -372,6 +387,8 @@ final class BackgroundSyncManager {
         let outcome: BackgroundRunOutcome
         /// Why the store was left closed, for a `storeMigrationDeferred` run.
         let storeDeferralReason: BackgroundStoreAdmission.DeclineReason?
+        /// What the drain of the pending-action queue did, for a run that reached it.
+        let pendingActionDrain: BackgroundPendingActionDrainRecord?
     }
 
     /// `performAuthoritativeSyncOutcome`, with the reason a run that left the store closed
@@ -381,12 +398,18 @@ final class BackgroundSyncManager {
         schedulingGate: BackgroundTaskSchedulingGate? = nil
     ) async -> RunResult {
         var storeDeferralReason: BackgroundStoreAdmission.DeclineReason?
+        var pendingActionDrain: BackgroundPendingActionDrainRecord?
         let outcome = await performAuthoritativeSyncOutcome(
             budget: budget,
             schedulingGate: schedulingGate,
-            onStoreDeferral: { storeDeferralReason = $0 }
+            onStoreDeferral: { storeDeferralReason = $0 },
+            onPendingActionDrain: { pendingActionDrain = BackgroundPendingActionDrainRecord($0) }
         )
-        return RunResult(outcome: outcome, storeDeferralReason: storeDeferralReason)
+        return RunResult(
+            outcome: outcome,
+            storeDeferralReason: storeDeferralReason,
+            pendingActionDrain: pendingActionDrain
+        )
     }
 
     /// `performAuthoritativeSync`, saying how the run ended (`BackgroundRunJournal`). Its
@@ -394,7 +417,8 @@ final class BackgroundSyncManager {
     func performAuthoritativeSyncOutcome(
         budget: BackgroundMailboxSyncBudget = .processing,
         schedulingGate: BackgroundTaskSchedulingGate? = nil,
-        onStoreDeferral: (BackgroundStoreAdmission.DeclineReason) -> Void = { _ in }
+        onStoreDeferral: (BackgroundStoreAdmission.DeclineReason) -> Void = { _ in },
+        onPendingActionDrain: (BackgroundPendingActionDrainOutcome) -> Void = { _ in }
     ) async -> BackgroundRunOutcome {
         if Task.isCancelled {
             // Handlers re-arm their ordinary cadence before launching the
@@ -464,10 +488,24 @@ final class BackgroundSyncManager {
             return wasDurablySignedOut ? .signedOut : .noSessionYet
         }
 
+        // The refresh's time is judged from here, the drain's included: a drain that took
+        // most of the window and left the sync too little is an overrun like any other
+        // (`AppRefreshSlicePolicy`; background-energy#3 review, P2).
+        let sliceStartedAt = now()
+        // Queued actions first, with the session the check above found (architecture
+        // review 2026-11, background-energy#3; Kevin, 2026-11-30), so Gmail and the user's
+        // other devices see them at this wake. Before the sync, whose run would hold the
+        // boundary the drain will not wait for, and whose history then carries their echoes.
+        // Bounded by the budget's count and time, one attempt a request, and stopped by this
+        // task's expiry; what it answers is journaled and changes nothing below.
+        let drained = await drainPendingActions(budget)
+        onPendingActionDrain(drained)
+        Log.info("Background pending-action drain: \(drained)", category: .background)
+        guard !Task.isCancelled else { return .cancelled }
+
         BackgroundSyncStateManager.clearContinuationState(in: defaults)
         let executor = await MainActor.run { authoritativeSyncExecutorProvider() }
         guard !Task.isCancelled else { return .cancelled }
-        let sliceStartedAt = now()
         let result = await executor.performIncrementalSyncForBackground(budget: budget)
         if budget.isAppRefresh {
             // Only an expiration cancels the worker. An answer given with no slice (blocked by

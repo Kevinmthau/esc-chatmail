@@ -85,6 +85,90 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertEqual(callCount, 1)
     }
 
+    /// Queued actions go out before the sync, with the budget's count (ten in an app refresh,
+    /// fifty in a processing task; Kevin, 2026-11-30), and what the drain answers changes
+    /// nothing: a drain stopped by a failure still leaves a clean sync reporting success. A
+    /// device with no usable session drains nothing.
+    ///
+    /// Revert-check: dropping the `drainPendingActions` call from
+    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome` fails this, and so does moving
+    /// it after the executor's sync (the order) or above the session check (the signed-out
+    /// run drains).
+    func testWorker_drainsQueuedActionsBeforeTheSync_withTheBudgetsCount() async {
+        let events = DrainOrderRecorder()
+        let executor = await MainActor.run {
+            BackgroundMailboxSyncExecutorSpy(result: .completed, onPerform: { events.append("sync") })
+        }
+        let manager = makeManager(
+            authoritativeSyncExecutor: executor,
+            drainPendingActions: { budget in
+                events.append("drain \(budget.pendingActionDrainLimit)")
+                return .ran(attempted: 1, stop: .transientFailure)
+            }
+        )
+
+        let refresh = await manager.performAuthoritativeSync(budget: .appRefresh)
+        let processing = await manager.performAuthoritativeSync(budget: .processing)
+
+        XCTAssertTrue(refresh)
+        XCTAssertTrue(processing)
+        XCTAssertEqual(events.values, ["drain 10", "sync", "drain 50", "sync"])
+
+        let signedOut = makeManager(
+            authoritativeSyncExecutor: executor,
+            authoritativeSyncIsAuthenticated: { false },
+            drainPendingActions: { budget in
+                events.append("drain \(budget.pendingActionDrainLimit)")
+                return .gated
+            }
+        )
+        _ = await signedOut.performAuthoritativeSync(budget: .processing)
+        XCTAssertEqual(events.values.count, 4, "No session, no drain")
+    }
+
+    /// The drain's time counts in the refresh's verdict: a drain that takes most of the window
+    /// and leaves the sync a short slice is an overrun, which shortens the next refresh, and
+    /// the journal entry says what the drain did (background-energy#3 review, P2 and P3-3).
+    ///
+    /// Revert-check: `let sliceStartedAt = now()` back below the drain in
+    /// `BackgroundSyncManager.performAuthoritativeSyncOutcome` fails the verdict, and dropping
+    /// `onPendingActionDrain(drained)` the journal's record.
+    func testAppRefreshWhoseDrainRanLong_isAnOverrun_andIsJournaled() async {
+        let clock = LockedClock(start: Date(timeIntervalSince1970: 1_800_000_000))
+        let journal = BackgroundRunJournal(defaults: defaults)
+        let executor = await MainActor.run {
+            ClosureBackgroundMailboxSyncExecutorSpy { _, _ in
+                clock.advance(by: 5)
+                return .completed
+            }
+        }
+        let manager = makeManager(
+            authoritativeSyncExecutor: executor,
+            drainPendingActions: { _ in
+                clock.advance(by: AppRefreshSlicePolicy.overlongRunDuration)
+                return .ran(attempted: 3, stop: .deadlineReached)
+            },
+            runJournal: journal,
+            now: { clock.now }
+        )
+
+        let probe = BackgroundTaskCompletionProbe()
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { _ in },
+            onComplete: { probe.record($0) }
+        )
+        await waitUntil { probe.outcomes.count == 1 }
+
+        XCTAssertEqual(probe.outcomes, [true], "The drain's answer changes nothing reported")
+        XCTAssertEqual(manager.nextAppRefreshBudget(), .shortenedAppRefresh)
+        XCTAssertEqual(
+            journal.entries().last?.pendingActionDrain,
+            BackgroundPendingActionDrainRecord(result: .ran, attempted: 3, stop: .deadlineReached)
+        )
+    }
+
     // Revert-check: fails if authoritative handoff stops clearing the retired
     // checkpoint or moves cleanup until after the executor has started.
     func testModelV3Executor_clearsLegacyContinuationBeforeSyncing() async {
@@ -2200,6 +2284,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         launchReadiness: (@Sendable () async -> BackgroundLaunchReadiness)? = nil,
         authoritativeSyncIsAuthenticated: @escaping @MainActor @Sendable () -> Bool = { true },
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = { false },
+        drainPendingActions: @escaping @Sendable (BackgroundMailboxSyncBudget) async -> BackgroundPendingActionDrainOutcome = { _ in .gated },
         runJournal: BackgroundRunJournal? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         reportExpiry: @escaping @Sendable (String) -> Void = { _ in }
@@ -2220,6 +2305,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
             authoritativeSyncReadiness: readiness,
             authoritativeSyncIsAuthenticated: authoritativeSyncIsAuthenticated,
             authoritativeSyncIsDurablySignedOut: authoritativeSyncIsDurablySignedOut,
+            drainPendingActions: drainPendingActions,
             beginSceneBackgroundAssertion: { onExpiration in
                 assertions.begin(onExpiration: onExpiration)
                 return { assertions.end() }
@@ -2271,6 +2357,14 @@ final class BackgroundSyncManagerTests: XCTestCase {
             outboundTaskRegistry: OutboundTaskRegistry()
         )
     }
+}
+
+/// The order of the drain and the sync. `lock` guards `_values`.
+private final class DrainOrderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _values: [String] = []
+    var values: [String] { lock.withLock { _values } }
+    func append(_ value: String) { lock.withLock { _values.append(value) } }
 }
 
 @MainActor

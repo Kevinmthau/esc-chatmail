@@ -452,7 +452,9 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
         handleStatus: (Int?, Data) async throws -> T
     ) async throws -> T {
         let transport = requestSession ?? session
-        let retries = maxRetries ?? retryStrategy.maxRetries
+        // The task's limit, where it sets a lower one (`GmailRequestAttemptLimit`: a
+        // background task's drain of the pending-action queue makes one attempt).
+        let retries = GmailRequestAttemptLimit.attempts(requested: maxRetries ?? retryStrategy.maxRetries)
         let startTime = circuitBreakerClock.now()
         var lastError: Error?
         var retryDelay = retryStrategy.initialDelay
