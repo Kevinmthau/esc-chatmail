@@ -65,15 +65,27 @@ final class CoreDataStack: @unchecked Sendable {
     /// background launch declines a store that already failed with this build.
     /// Nil for a stack a test injects a container into, unless it passes one.
     private let loadFailureRecord: StoreLoadFailureRecord?
+    /// Names a store whose update started and has not finished
+    /// (`StoreUpdateRecord`): the load's conversion writes it before it
+    /// changes anything, and a load that attaches the store, which is
+    /// reported only after the conversion, removes it. Nil for a stack a test
+    /// injects a container into, unless it passes one.
+    private let storeUpdateRecord: StoreUpdateRecord?
     /// The load's conversion of a store's system labels to flags
     /// (`SystemLabelFlagConversion`), run before the load is reported. A test
     /// replaces it to make it fail.
     private let convertSystemLabels: SystemLabelConversion
 
-    typealias SystemLabelConversion = @Sendable (URL?, NSPersistentStoreCoordinator) throws -> SystemLabelFlagConversion.Outcome
+    /// The store's URL, its coordinator, and what to call with the store's
+    /// identifier before the conversion changes anything.
+    typealias SystemLabelConversion = @Sendable (
+        URL?,
+        NSPersistentStoreCoordinator,
+        _ beforeConverting: (String?) -> Void
+    ) throws -> SystemLabelFlagConversion.Outcome
 
     static let productionSystemLabelConversion: SystemLabelConversion = {
-        try SystemLabelFlagConversion.convertIfNeeded(storeAt: $0, in: $1)
+        try SystemLabelFlagConversion.convertIfNeeded(storeAt: $0, in: $1, beforeConverting: $2)
     }
 
     init() {
@@ -83,6 +95,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = { StoreRecoveryResetMarker.mark(in: .standard) }
         self.loadFailureRecord = .shared
+        self.storeUpdateRecord = .shared
         self.convertSystemLabels = Self.productionSystemLabelConversion
     }
 
@@ -99,6 +112,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = { StoreModelCompatibility.currentModelOrdinal() }
         self.markStoreRemovedByRecovery = {}
         self.loadFailureRecord = nil
+        self.storeUpdateRecord = nil
         self.convertSystemLabels = Self.productionSystemLabelConversion
         self._isStoreLoaded = true
         self._isContainerCreated = true
@@ -114,6 +128,7 @@ final class CoreDataStack: @unchecked Sendable {
         currentModelOrdinal: @escaping @Sendable () -> Int? = { StoreModelCompatibility.currentModelOrdinal() },
         markStoreRemovedByRecovery: @escaping @Sendable () -> Void = {},
         loadFailureRecord: StoreLoadFailureRecord? = nil,
+        storeUpdateRecord: StoreUpdateRecord? = nil,
         convertSystemLabels: @escaping SystemLabelConversion = CoreDataStack.productionSystemLabelConversion
     ) {
         self.injectedContainerForTesting = container
@@ -122,6 +137,7 @@ final class CoreDataStack: @unchecked Sendable {
         self.currentModelOrdinal = currentModelOrdinal
         self.markStoreRemovedByRecovery = markStoreRemovedByRecovery
         self.loadFailureRecord = loadFailureRecord
+        self.storeUpdateRecord = storeUpdateRecord
         self.convertSystemLabels = convertSystemLabels
     }
 #endif
@@ -448,6 +464,7 @@ final class CoreDataStack: @unchecked Sendable {
                 Self.leaveStoreFilesOutOfBackups(for: storeDescription)
                 self.loadAttempts = 0
                 self.loadFailureRecord?.clear()
+                self.storeUpdateRecord?.clear()
                 self.setStoreLoaded(true)
                 Log.info("Core Data store loaded successfully: \(storeDescription)", category: .coreData)
                 if let storeURL = storeDescription.url {
@@ -468,10 +485,20 @@ final class CoreDataStack: @unchecked Sendable {
     /// mailbox state was still on the joins: every unconverted message would
     /// read as out of the inbox, and a later conversion would set the flag
     /// from a join a sync had since made stale.
+    ///
+    /// Before it changes anything the conversion has the update record name
+    /// the store (`StoreUpdateRecord`): the migration has already committed
+    /// model 10's header, so a kill from here on leaves a store whose header
+    /// reads as compatible, and only the record makes the next launch update
+    /// it with its guards. The record goes once the load is reported.
     private func convertSystemLabelsBeforeAnyRead(in container: NSPersistentContainer, storeURL: URL?) -> Bool {
         let coordinator = container.persistentStoreCoordinator
+        let storeUpdateRecord = self.storeUpdateRecord
         do {
-            let outcome = try convertSystemLabels(storeURL, coordinator)
+            let outcome = try convertSystemLabels(storeURL, coordinator) { storeIdentifier in
+                guard let storeIdentifier else { return }
+                storeUpdateRecord?.markStarted(storeIdentifier: storeIdentifier)
+            }
             if outcome.convertedAnything {
                 let counts = SystemLabel.allCases
                     .map { "\($0.rawValue)=\(outcome.flaggedMessageCounts[$0] ?? 0)" }

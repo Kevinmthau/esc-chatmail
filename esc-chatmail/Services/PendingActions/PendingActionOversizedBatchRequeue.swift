@@ -78,10 +78,7 @@ extension PendingActionsManager {
             do {
                 var requeuedCount = 0
                 for action in try context.fetch(request) {
-                    guard let payload = action.payloadValue,
-                          let data = payload.data(using: .utf8),
-                          let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let messageIds = decoded["messageIds"] as? [String],
+                    guard let messageIds = PendingActionPayload(json: action.payloadValue)?.messageIds,
                           messageIds.count > batchLimit else {
                         continue
                     }

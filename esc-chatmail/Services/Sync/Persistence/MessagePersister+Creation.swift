@@ -72,6 +72,11 @@ extension MessagePersister {
             throw failure
         }
         let savedBodyStorageURI = saveResult?.savedURL?.absoluteString
+        // Before routing or inserting too, beside the body: an inline part that finds no room
+        // throws here, with nothing inserted (architecture review 2026-11,
+        // attachments-storage-disk#5). Written after the insert, a full disk stored the message
+        // and dropped the part's bytes, inside a `perform` nothing could throw out of.
+        let inlinePartFiles = try writeInlineParts(of: processedMessage)
         let conversationObjectID: NSManagedObjectID
         if let anchoredListConversationObjectID =
             remoteCommittedSendMutation?.anchoredListConversationObjectID {
@@ -191,7 +196,12 @@ extension MessagePersister {
             )
 
             for attachmentInfo in processedMessage.attachmentInfo {
-                self.createAttachment(attachmentInfo, for: message, in: context)
+                self.createAttachment(
+                    attachmentInfo,
+                    for: message,
+                    writtenInlineParts: inlinePartFiles,
+                    in: context
+                )
             }
 
             self.handoffOptimisticAttachmentStorage(

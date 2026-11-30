@@ -22,7 +22,11 @@ import Foundation
 ///   A listing older than `SyncConfig.pagedSyncResumeMaxAge` is not resumed,
 ///   because its watermark may have left Gmail's history.
 /// - Once listing is complete (`nextPageToken == nil`) a resumed run lists
-///   nothing and goes straight to the completion retry.
+///   nothing and goes straight to the completion retry. A held completion
+///   whose failures reached the ledger stages that too (`heldCompletion`), so
+///   a message that keeps failing costs the next attempt the retry of the
+///   ledger and not the whole window again (architecture review 2026-11,
+///   sync-engine#5).
 struct PagedSyncProgress: Equatable, Sendable, Codable {
     /// The profile's `historyId` read before the listing's first page.
     let watermarkHistoryId: String
@@ -88,6 +92,30 @@ struct PagedSyncProgress: Equatable, Sendable, Codable {
             goneIds: result.goneIds,
             persistence: persistence,
             resolvedTrackedIds: result.resolvedTrackedIds.union(resolvedTrackedIds)
+        )
+    }
+
+    /// The progress a held completion stages: the listing has ended, the
+    /// watermark and the listing's start stay, and no failure is carried. It
+    /// is staged only where the run's failures reached the ledger as deferred
+    /// rows, which the next attempt's completion retry fetches; where the
+    /// ledger could not be read to stage them (`hasUnstagedFailingSet`), the
+    /// held completion freezes the window alone, so the retry lists it again,
+    /// since nothing would otherwise name the failures and the advance would
+    /// pass them unstored. No failure is carried because the ledger has them:
+    /// a recovery adds carried failures to its own without asking Gmail again,
+    /// and an initial sync retries them with the ledger's, once each. Until
+    /// 2026-11-29 every held completion staged the window alone, and every
+    /// retry listed the whole window again from its first page and fetched
+    /// every message of it.
+    static func heldCompletion(watermarkHistoryId: String, listingStartedAt: TimeInterval) -> PagedSyncProgress {
+        PagedSyncProgress(
+            watermarkHistoryId: watermarkHistoryId,
+            listingStartedAt: listingStartedAt,
+            nextPageToken: nil,
+            fetchFailedIds: [],
+            persistenceFailedIds: [],
+            resolvedTrackedIds: []
         )
     }
 

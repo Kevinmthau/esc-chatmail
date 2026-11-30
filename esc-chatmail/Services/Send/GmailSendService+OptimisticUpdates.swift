@@ -398,7 +398,7 @@ extension GmailSendService {
         }
 
         if viewContext.hasChanges {
-            try viewContext.save()
+            try AppSignposts.measure("PreTransmissionSave") { try viewContext.save() }
         }
     }
 
@@ -631,6 +631,9 @@ extension GmailSendService {
         var replacedObjectIDs: [NSManagedObjectID] = []
         var updatedObjectIDs: [NSManagedObjectID] = []
         let myEmail = authSession.userEmail ?? ""
+        // The marker's main-actor commit and its merge into the view context (`AppSignposts`).
+        let markerInterval = AppSignposts.begin("SendMarkerSave")
+        defer { AppSignposts.end(markerInterval) }
         try context.performAndWait {
             guard let record = Self.fetchOptimisticSendMutationRecords(
                 messageID: optimisticMessageID,
@@ -1548,7 +1551,7 @@ extension GmailSendService {
             }
 
             if viewContext.hasChanges {
-                try viewContext.save()
+                try AppSignposts.measure("OptimisticSendGraphSave") { try viewContext.save() }
             }
             if let composeDraft {
                 composeDraftsAwaitingAdmission[snapshot.optimisticMessageID] = composeDraft

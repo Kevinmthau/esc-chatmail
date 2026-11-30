@@ -2978,6 +2978,7 @@ final class AuthSessionTests: XCTestCase {
     }
 
     private static let previousSessionsSyncDefaultKeys = [
+        SyncConfig.lastAttemptedHistorySliceKey,
         SyncConfig.deferredMissedMessageIdsKey,
         SyncConfig.missedMessageReconciliationCursorKey,
         SyncConfig.lastSuccessfulSyncTimeKey,
@@ -2985,6 +2986,7 @@ final class AuthSessionTests: XCTestCase {
     ]
 
     private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
+        defaults.set("previous-account|1000|", forKey: SyncConfig.lastAttemptedHistorySliceKey)
         defaults.set(["previous-account-message"], forKey: SyncConfig.deferredMissedMessageIdsKey)
         defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
@@ -3328,6 +3330,53 @@ final class AuthSessionTests: XCTestCase {
             defaults.object(forKey: AppliedAccountAddresses.defaultsKey),
             "A sign-out must not leave the account's addresses in the preferences"
         )
+    }
+
+    // Revert-check: fails if `clearAccountScopedSyncDefaults()` stops calling
+    // `BodyDamageRepairQueue.forget(in:)`. The queue holds the account's Gmail message IDs.
+    func testSignOut_bodyDamageRepairQueue_isRemoved() async {
+        let defaults = makeDefaults()
+        BodyDamageRepairQueue(defaults: defaults).enqueue(["m-1"])
+        XCTAssertNotNil(
+            defaults.object(forKey: BodyDamageRepairQueue.key),
+            "Precondition: the queue is in the injected defaults"
+        )
+        let session = makeAuthSession(userDefaults: defaults)
+
+        await session.signOut()
+
+        XCTAssertNil(
+            defaults.object(forKey: BodyDamageRepairQueue.key),
+            "A sign-out must not leave the account's message IDs in the preferences"
+        )
+    }
+
+    // Revert-check: fails if `BodyDamageRepairQueue.forget(in:)` stops removing the damage
+    // scan's latch and cursor. A rejected restore (`clearFailedGoogleSession`) keeps the
+    // store but forgets the queue, so with the scan still latched the store's damaged rows
+    // were never queued again (gap-mime-decoding-i18n#5's review).
+    func testRestoreRejectedCredential_forgetsTheRepairQueue_andUnlatchesTheDamageScan() async {
+        let defaults = makeDefaults()
+        BodyDamageRepairQueue(defaults: defaults).enqueue(["m-1"])
+        defaults.set(true, forKey: BodyDamageScan.migrationKey)
+        defaults.set("cursor", forKey: BodyDamageScan.cursorKey)
+        let session = makeAuthSession(
+            hasPreviousGoogleSignIn: { true },
+            restorePreviousGoogleSignIn: { completion in
+                completion(nil, NSError(domain: kGIDSignInErrorDomain, code: -4))
+            },
+            userDefaults: defaults
+        )
+
+        let outcome = await session.restorePreviousSignIn()
+
+        XCTAssertEqual(outcome, .terminalNoSession, "Precondition: the credential-rejecting path")
+        XCTAssertNil(defaults.object(forKey: BodyDamageRepairQueue.key))
+        XCTAssertFalse(
+            defaults.bool(forKey: BodyDamageScan.migrationKey),
+            "The next launch scans the kept store again"
+        )
+        XCTAssertNil(defaults.object(forKey: BodyDamageScan.cursorKey))
     }
 
     func testAccountPreparationReplacesStoreWhenMatchingAndForeignAccountRowsCoexist() async throws {

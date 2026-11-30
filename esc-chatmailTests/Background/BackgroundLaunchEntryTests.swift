@@ -148,7 +148,8 @@ final class BackgroundLaunchEntryTests: XCTestCase {
                     verdict: StoreMigrationPreflight.verdict(
                         forStoreAt: storeURL,
                         currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-                        currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+                        currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                        unfinishedUpdate: { _ in false }
                     ),
                     recordedFailure: { record.matchingEntry(storeIdentifier: $0) }
                 )
@@ -209,6 +210,41 @@ final class BackgroundLaunchEntryTests: XCTestCase {
         XCTAssertEqual(
             BackgroundStoreAdmission.forProductionStore(storeURL: storeURL, failureRecord: record),
             .declined(.earlierLoadFailure, storeOrdinal: 9)
+        )
+    }
+
+    /// The production admission over a store whose header already names this model but whose
+    /// update did not finish (a kill during the load's conversion, after the migration
+    /// committed the header): declined as a store to migrate, as one with an older header is,
+    /// so the rest of the update never runs inside a background task's budget.
+    ///
+    /// Revert-check: the `unfinishedUpdate` argument in
+    /// `BackgroundStoreAdmission.forProductionStore` (answer false there, and the store is
+    /// admitted).
+    func testProductionAdmission_compatibleStoreWithAnUnfinishedUpdate_declinesAsOneToMigrate() throws {
+        let storeURL = try makeStore(stampedWithVersion: nil)
+        let storeIdentifier = try XCTUnwrap(
+            try NSPersistentStoreCoordinator.metadataForPersistentStore(
+                ofType: NSSQLiteStoreType,
+                at: storeURL,
+                options: [NSSQLitePragmasOption: Self.rollbackJournal]
+            )[NSStoreUUIDKey] as? String
+        )
+        let suiteName = "BackgroundLaunchEntryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let failureRecord = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
+
+        XCTAssertEqual(
+            BackgroundStoreAdmission.forProductionStore(storeURL: storeURL, failureRecord: failureRecord, updateRecord: updateRecord),
+            .admitted
+        )
+        updateRecord.markStarted(storeIdentifier: storeIdentifier)
+
+        XCTAssertEqual(
+            BackgroundStoreAdmission.forProductionStore(storeURL: storeURL, failureRecord: failureRecord, updateRecord: updateRecord),
+            .declined(.needsMigration, storeOrdinal: nil)
         )
     }
 
