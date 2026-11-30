@@ -117,7 +117,7 @@ extension TokenManager {
                 }
 
                 // Log retry attempt
-                Log.warning("Token refresh attempt \(attempt + 1) failed: \(error)", category: .auth)
+                Log.warning("Token refresh attempt \(attempt + 1) failed: \(error: error)", category: .auth)
             }
         }
 

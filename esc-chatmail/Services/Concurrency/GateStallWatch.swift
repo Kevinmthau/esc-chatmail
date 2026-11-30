@@ -36,7 +36,7 @@ struct GateStallWatch: Sendable {
         threshold: 5,
         sleep: { seconds in try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) },
         now: { ContinuousClock.now },
-        report: { message in Log.warning(message, category: .performance) }
+        report: { message in Log.warning(LogMessage(unredacted: message), category: .performance) }
     )
 
     /// Watches one wait. `describe` is asked once the threshold has passed, and answers the
