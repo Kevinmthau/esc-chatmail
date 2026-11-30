@@ -144,7 +144,7 @@ final class SyncWindowCheckpointStoreTests: XCTestCase {
 
         let held = try await store.load(accountEmail: Self.email, in: coreDataStack.newBackgroundContext())
         XCTAssertEqual(held?.windowStart, 1_700_000_000, "The window survives a held completion")
-        XCTAssertNil(held?.progress, "A held completion lists its window again from the first page")
+        XCTAssertNil(held?.progress, "A freeze with no progress keeps none")
     }
 
     /// A row an earlier build wrote (version 1, no progress) still reads as

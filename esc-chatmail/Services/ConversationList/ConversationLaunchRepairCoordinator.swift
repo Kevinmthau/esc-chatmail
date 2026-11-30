@@ -27,9 +27,10 @@ final class ConversationLaunchRepairCoordinator {
         /// The list titles, and the missing previews with their stranded-shell sweep: what the
         /// list shows wrong until they run. The list's coordinator runs them, on its appearance.
         static let perLaunch = Passes(rawValue: 1 << 0)
-        /// The V6 name refresh, the two persisted chat-preview passes and the verdict backfill:
-        /// flag-keyed walks of the whole mailbox, which a version bump starts again. The app
-        /// runs them (`MailboxLaunchPassService`), once the session can reach the mailbox.
+        /// The V6 name refresh, the two persisted chat-preview passes, the verdict backfill and
+        /// the damaged-body scan: flag-keyed walks of the whole mailbox, which a version bump
+        /// starts again. The app runs them (`MailboxLaunchPassService`), once the session can
+        /// reach the mailbox.
         static let mailboxWide = Passes(rawValue: 1 << 1)
 
         static let all: Passes = [.perLaunch, .mailboxWide]
@@ -67,8 +68,11 @@ final class ConversationLaunchRepairCoordinator {
     let passes: Passes
     /// Asked before each lease of every pass (`LaunchPassPowerPolicy`).
     private let deviceIsConstrained: @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool
+    /// Where the damage scan queues what it finds (`BodyDamageRepairQueue`).
+    private let bodyDamageRepairQueue: BodyDamageRepairQueue
     private var isChatPreviewRepairRunning = false
     private var isRichContentVerdictBackfillRunning = false
+    private var isBodyDamageScanRunning = false
     private let taskManager = ViewModelTaskManager()
     private var cancellables = Set<AnyCancellable>()
 
@@ -108,6 +112,9 @@ final class ConversationLaunchRepairCoordinator {
     ///   - deviceIsConstrained: Whether a leased pass of a kind stops for now
     ///     (`LaunchPassPowerPolicy`). Production reads `ProcessInfo`; tests pass
     ///     a value of their own, so a hot or low-power test machine changes nothing.
+    ///   - bodyDamageRepairQueue: Where the damage scan queues its finds, in
+    ///     the defaults the incremental sync drains them from. A test passes
+    ///     one over a suite of its own.
     ///   - passes: The passes this coordinator runs (`Passes`). The app gives the list
     ///     `.perLaunch` and `MailboxLaunchPassService` `.mailboxWide`; tests of the passes
     ///     themselves take `.all`.
@@ -123,10 +130,12 @@ final class ConversationLaunchRepairCoordinator {
         deviceIsConstrained: @escaping @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool = {
             LaunchPassPowerPolicy.currentDeviceShouldStop($0)
         },
+        bodyDamageRepairQueue: BodyDamageRepairQueue = BodyDamageRepairQueue(),
         passes: Passes = .all
     ) {
         self.passes = passes
         self.storage = storage
+        self.bodyDamageRepairQueue = bodyDamageRepairQueue
         self.conversationManager = conversationManager
         self.syncWaiter = syncWaiter
         self.notificationCenter = notificationCenter
@@ -147,6 +156,7 @@ final class ConversationLaunchRepairCoordinator {
         repairMissingConversationPreviews()
         repairPersistedChatPreviews()
         backfillRichContentVerdicts()
+        scanForDamagedBodies()
     }
 
     /// Cancels any in-flight pass. An incomplete repair clears its running
@@ -684,6 +694,110 @@ final class ConversationLaunchRepairCoordinator {
         } catch {
             await context.perform { context.rollback() }
             Log.error("Rich content verdict backfill will retry after an incomplete batch", category: .conversation, error: error)
+            return nil
+        }
+    }
+
+    // MARK: - Damaged bodies
+
+    /// The scan's latch and cursor (`BodyDamageScan.migrationKey`, `cursorKey`),
+    /// which an account transition removes with the queue.
+    nonisolated static let bodyDamageScanMigrationKey = BodyDamageScan.migrationKey
+    nonisolated static let bodyDamageScanCursorKey = BodyDamageScan.cursorKey
+    private static let bodyDamageScanTaskKey = "scanForDamagedBodies"
+
+    /// Received rows examined per lease. The scan reads two columns of each and
+    /// the bodies of these rows alone, and writes nothing to the store, so its
+    /// lease is short. Unmeasured: tune with a trace if needed.
+    static let bodyDamageScanBatchSize = 500
+
+#if DEBUG
+    func waitForBodyDamageScanCompletion() async {
+        await taskManager.waitForCompletion(of: Self.bodyDamageScanTaskKey)
+    }
+#endif
+
+    /// Walks the stored received mail once for each decoder version and queues
+    /// the rows whose bodies show a wrong charset decode (`BodyDamageScan`), which
+    /// later incremental syncs fetch again, update-only (architecture review
+    /// 2026-11, gap-mime-decoding-i18n#5). Bodies are stored decoded with no
+    /// charset or decoder version beside them, so the marks are what finds them.
+    ///
+    /// Each slice is read under a lease and queued before the lease is released,
+    /// after `batchMayWrite`, so a sign-out that begins meanwhile is not handed
+    /// the old account's IDs into its emptied queue. An account transition removes
+    /// the flag and cursor with the queue (`BodyDamageRepairQueue.forget(in:)`), so
+    /// a store kept across one is scanned again. Not re-armed by `.syncCompleted`,
+    /// as the verdict backfill is: a slice that failed or a transition stopped waits
+    /// for the next launch, which costs the queue a delay and nothing else.
+    func scanForDamagedBodies() {
+        guard passes.contains(.mailboxWide) else { return }
+        guard !isBodyDamageScanRunning,
+              !storage.migrationFlags.bool(forKey: Self.bodyDamageScanMigrationKey) else {
+            return
+        }
+        isBodyDamageScanRunning = true
+        taskManager.run(
+            Self.bodyDamageScanTaskKey,
+            priority: repairTaskPriority
+        ) { [weak self] in
+            guard let self else { return }
+            defer { isBodyDamageScanRunning = false }
+            guard let request = await accountWorkCoordinator.makeAccountWorkRequest() else { return }
+            await runBodyDamageScan(request: request)
+        }
+    }
+
+    private func runBodyDamageScan(request: AccountWorkRequest) async {
+        var cursor = BodyDamageScan.Cursor.decode(
+            storage.migrationFlags.string(forKey: Self.bodyDamageScanCursorKey)
+        )
+        while !Task.isCancelled {
+            // Never wait for sync while holding a lease (see the verdict backfill).
+            await syncWaiter.waitForCurrentSyncToComplete()
+            guard !stopsForDeviceState(.mailboxWalk),
+                  !Task.isCancelled,
+                  let lease = await accountWorkCoordinator.acquireAccountWorkLease(
+                      kind: .maintenance,
+                      for: request
+                  ) else {
+                return
+            }
+            let batch = await prepareAndQueueBodyDamageBatch(lease: lease, request: request, after: cursor)
+            await accountWorkCoordinator.endRun(lease)
+            guard let batch, !batch.didDrain else { return }
+            cursor = batch.cursor
+            await Task.yield()
+        }
+    }
+
+    /// One slice: read, queue what it found, then record the cursor or latch the
+    /// flag, all before the caller releases the lease. A refused or failed slice
+    /// queues nothing and moves nothing.
+    private func prepareAndQueueBodyDamageBatch(
+        lease: SyncRun,
+        request: AccountWorkRequest,
+        after cursor: BodyDamageScan.Cursor?
+    ) async -> BodyDamageScan.Batch? {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
+        let context = storage.makeBackgroundContext()
+        do {
+            let batch = try await BodyDamageScan.prepareBatch(
+                in: context,
+                after: cursor,
+                limit: Self.bodyDamageScanBatchSize
+            )
+            guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
+            bodyDamageRepairQueue.enqueue(batch.damagedMessageIDs)
+            if batch.didDrain {
+                storage.migrationFlags.set(true, forKey: Self.bodyDamageScanMigrationKey)
+                storage.migrationFlags.setString(nil, forKey: Self.bodyDamageScanCursorKey)
+            } else {
+                storage.migrationFlags.setString(batch.cursor?.encoded, forKey: Self.bodyDamageScanCursorKey)
+            }
+            return batch
+        } catch {
+            Log.error("Damaged-body scan will retry after an incomplete slice", category: .conversation, error: error)
             return nil
         }
     }

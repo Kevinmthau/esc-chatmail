@@ -11,7 +11,7 @@ final class ActionExecutorContractTests: XCTestCase {
             type: .markRead,
             messageId: nil,
             sourceConversationId: UUID(),
-            payload: ["messageIds": ["msg-1", "msg-2"]]
+            payload: PendingActionPayload(messageIds: ["msg-1", "msg-2"])
         )
 
         XCTAssertEqual(apiClient.modifyMessageCallCount, 0)
@@ -30,7 +30,7 @@ final class ActionExecutorContractTests: XCTestCase {
             type: .markRead,
             messageId: nil,
             sourceConversationId: UUID(),
-            payload: ["messageIds": messageIds]
+            payload: PendingActionPayload(messageIds: messageIds)
         )
 
         XCTAssertEqual(apiClient.modifyMessageCallCount, 0)
@@ -56,7 +56,7 @@ final class ActionExecutorContractTests: XCTestCase {
             type: .archiveConversation,
             messageId: nil,
             sourceConversationId: UUID(),
-            payload: ["messageIds": messageIds]
+            payload: PendingActionPayload(messageIds: messageIds)
         )
 
         XCTAssertEqual(apiClient.modifyMessageCallCount, 0)
@@ -77,7 +77,7 @@ final class ActionExecutorContractTests: XCTestCase {
             type: .reportSpam,
             messageId: nil,
             sourceConversationId: UUID(),
-            payload: ["messageIds": messageIds]
+            payload: PendingActionPayload(messageIds: messageIds)
         )
 
         XCTAssertEqual(apiClient.modifyMessageCallCount, 0)
@@ -89,7 +89,7 @@ final class ActionExecutorContractTests: XCTestCase {
 
     func testMockActionExecutor_batchActionAcceptsNilSourceConversationId() async throws {
         let executor = MockActionExecutor()
-        let payload: [String: Any] = ["messageIds": ["msg-1", "msg-2"]]
+        let payload = PendingActionPayload(messageIds: ["msg-1", "msg-2"])
 
         try await executor.execute(
             type: .archiveConversation,
@@ -103,6 +103,6 @@ final class ActionExecutorContractTests: XCTestCase {
         XCTAssertEqual(executed[0].type, .archiveConversation)
         XCTAssertNil(executed[0].messageId)
         XCTAssertNil(executed[0].sourceConversationId)
-        XCTAssertEqual(executed[0].payload?["messageIds"] as? [String], ["msg-1", "msg-2"])
+        XCTAssertEqual(executed[0].payload?.messageIds, ["msg-1", "msg-2"])
     }
 }

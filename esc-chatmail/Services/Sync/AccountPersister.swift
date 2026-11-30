@@ -30,15 +30,19 @@ enum AccountPersisterError: LocalizedError {
 }
 
 extension MessagePersister {
-    /// Saves or updates account information
+    /// Saves or updates account information. It never writes the history
+    /// cursor: that is `setAccountHistoryId`'s alone, staged at a run's final
+    /// save point behind its advance plan. Until 2026-11 a `saveHistoryId`
+    /// parameter defaulting to true wrote the profile's ID here with no plan,
+    /// and every caller passed false (architecture review 2026-11,
+    /// invariant-enforcement#5).
     /// - Throws: AccountPersisterError.entityCreationFailed if Account entity cannot be created,
     ///           AccountPersisterError.fetchFailed if existing account lookup fails
     func saveAccount(
         profile: GmailProfile,
         aliases: [String],
         sendAsAliases: [SendAsAlias]? = nil,
-        in context: NSManagedObjectContext,
-        saveHistoryId: Bool = true
+        in context: NSManagedObjectContext
     ) async throws {
         try await context.perform {
             let validSendAsAliases = sendAsAliases.map(SendAsAlias.deduplicated)
@@ -55,9 +59,6 @@ extension MessagePersister {
                             accountEmail: profile.emailAddress,
                             aliases: aliases
                         )
-                    }
-                    if saveHistoryId {
-                        existing.historyId = profile.historyId
                     }
                     Log.debug("Updated existing account: \(Log.redact(email: profile.emailAddress))", category: .sync)
                     return
@@ -76,14 +77,13 @@ extension MessagePersister {
             }
             account.id = profile.emailAddress
             account.email = profile.emailAddress
-            account.historyId = saveHistoryId ? profile.historyId : nil
+            account.historyId = nil
             account.aliasesArray = aliases
             account.sendAsAliasesArray = validSendAsAliases ?? Self.fallbackSendAsAliases(
                 accountEmail: profile.emailAddress,
                 aliases: aliases
             )
-            let savedHistoryId = saveHistoryId ? profile.historyId : "nil"
-            Log.info("Created new account: \(Log.redact(email: profile.emailAddress)) with historyId: \(savedHistoryId)", category: .sync)
+            Log.info("Created new account: \(Log.redact(email: profile.emailAddress)) with no history cursor yet", category: .sync)
         }
     }
 

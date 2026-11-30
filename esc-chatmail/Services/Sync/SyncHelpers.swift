@@ -28,6 +28,16 @@ final class SyncUIState: ObservableObject {
 struct SyncPhaseTimer {
     let name: String
     let startedAt: CFAbsoluteTime
+    /// The phase's signpost interval (`AppSignposts`), nil for a timer a test made. An explicit
+    /// initializer, never a defaulted stored property: CI's Swift 6.2 would make the memberwise
+    /// one private, which `SyncTimingRecorderTests` calls.
+    let interval: AppSignposts.Interval?
+
+    init(name: String, startedAt: CFAbsoluteTime, interval: AppSignposts.Interval? = nil) {
+        self.name = name
+        self.startedAt = startedAt
+        self.interval = interval
+    }
 }
 
 struct SyncPhaseTiming: Equatable {
@@ -82,21 +92,43 @@ enum SyncRunOutcome {
     }
 }
 
+/// A sync run's timings: each phase and the run as an interval of `AppSignposts` (named by
+/// literals, with nothing else), and one summary line at the end, at info, or at warning where
+/// the run went over its budget (`SyncRunDurationPolicy`; architecture review 2026-11,
+/// observability-errors#5). A Release build drops info, so the warning is the only one a field
+/// log keeps.
 struct SyncTimingRecorder {
     let syncType: String
     let runStartedAt: CFAbsoluteTime
+    /// What the run's total is judged against; nil judges nothing (an initial sync).
+    let budget: SyncRunDurationPolicy.Budget?
+    private let runInterval: AppSignposts.Interval
     private(set) var phases: [SyncPhaseTiming] = []
 
-    init(syncType: String, runStartedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+    init(
+        syncType: String,
+        runStartedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        budget: SyncRunDurationPolicy.Budget? = nil
+    ) {
         self.syncType = syncType
         self.runStartedAt = runStartedAt
+        self.budget = budget
+        runInterval = AppSignposts.begin("SyncRun")
     }
 
-    func start(_ name: String) -> SyncPhaseTimer {
-        SyncPhaseTimer(name: name, startedAt: CFAbsoluteTimeGetCurrent())
+    /// Phase names are literals, as signpost names must be.
+    func start(_ name: StaticString) -> SyncPhaseTimer {
+        SyncPhaseTimer(
+            name: "\(name)",
+            startedAt: CFAbsoluteTimeGetCurrent(),
+            interval: AppSignposts.begin(name)
+        )
     }
 
     mutating func finish(_ timer: SyncPhaseTimer, detail: String? = nil) {
+        if let interval = timer.interval {
+            AppSignposts.end(interval)
+        }
         let duration = CFAbsoluteTimeGetCurrent() - timer.startedAt
         phases.append(SyncPhaseTiming(name: timer.name, duration: duration, detail: detail))
 
@@ -108,8 +140,14 @@ struct SyncTimingRecorder {
     }
 
     func finishRun(outcome: SyncRunOutcome) {
+        AppSignposts.end(runInterval)
         let totalDuration = CFAbsoluteTimeGetCurrent() - runStartedAt
-        Log.info(summary(totalDuration: totalDuration, outcome: outcome), category: .sync)
+        let line = summary(totalDuration: totalDuration, outcome: outcome)
+        if let budget, SyncRunDurationPolicy.isOverBudget(totalDuration, budget: budget) {
+            Log.warning(LogMessage(unredacted: line + SyncRunDurationPolicy.overBudgetSuffix(budget)), category: .sync)
+        } else {
+            Log.info(line, category: .sync)
+        }
     }
 
     func summary(totalDuration: TimeInterval, outcome: SyncRunOutcome) -> String {

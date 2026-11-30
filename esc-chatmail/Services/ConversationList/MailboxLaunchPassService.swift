@@ -1,10 +1,11 @@
 import Foundation
 
 /// The app's owner of the mailbox-wide launch passes (architecture review 2026-11,
-/// startup-lifecycle#5): the V6 name refresh, the two persisted chat-preview passes and the
-/// verdict backfill (`ConversationLaunchRepairCoordinator.Passes.mailboxWide`). Each is keyed
-/// by a flag a version bump clears (`CacheVersioning.chatPreviewDerivationVersion`,
-/// `richContentVerdictEpoch`), and after one it walks every received body again. Until
+/// startup-lifecycle#5): the V6 name refresh, the two persisted chat-preview passes, the
+/// verdict backfill and the damaged-body scan (`ConversationLaunchRepairCoordinator.Passes
+/// .mailboxWide`). Each is keyed by a flag a version bump clears
+/// (`CacheVersioning.chatPreviewDerivationVersion`, `richContentVerdictEpoch`,
+/// `BodyDamageScan.migrationKey`), and after one it walks every received body again. Until
 /// 2026-11-30 they were the list view model's, started from the list's `onAppear`, so they
 /// advanced only while the list had appeared; now the session starting starts them.
 ///
@@ -44,6 +45,7 @@ final class MailboxLaunchPassService {
             notificationCenter: dependencies.notificationCenter,
             repairTaskPriority: dependencies.launchRepairTaskPriority,
             deviceIsConstrained: dependencies.launchRepairDeviceIsConstrained,
+            bodyDamageRepairQueue: dependencies.bodyDamageRepairQueue,
             passes: .mailboxWide
         ))
     }
