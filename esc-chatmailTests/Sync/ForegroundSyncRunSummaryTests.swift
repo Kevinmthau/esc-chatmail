@@ -18,7 +18,8 @@ final class ForegroundSyncRunSummaryTests: XCTestCase {
         XCTAssertTrue(ForegroundSyncRunSummary(truncated).hasDurableContinuation)
     }
 
-    /// Only a run with no message, no history record, no warning and nothing to follow is quiet.
+    /// Only a run with no message, no history record, no warning, no failed missed-message fetch
+    /// and nothing to follow is quiet.
     ///
     /// Revert-check: dropping any one term of `IncrementalSyncResult.foundNothing` fails the
     /// case named after it.
@@ -29,6 +30,7 @@ final class ForegroundSyncRunSummaryTests: XCTestCase {
         XCTAssertFalse(result(newMessages: 1).foundNothing, "a new message")
         XCTAssertFalse(result(labelChanges: 1).foundNothing, "a history record")
         XCTAssertFalse(result(hadWarnings: true).foundNothing, "a recovery or a failed fetch")
+        XCTAssertFalse(result(missedMessageFetchFailed: true).foundNothing, "a failed missed-message fetch")
         XCTAssertFalse(result(needsFollowUp: true).foundNothing, "a held run")
         XCTAssertFalse(result(hasDurableContinuation: true).foundNothing, "a staged continuation")
     }
@@ -37,6 +39,7 @@ final class ForegroundSyncRunSummaryTests: XCTestCase {
         newMessages: Int = 0,
         labelChanges: Int = 0,
         hadWarnings: Bool = false,
+        missedMessageFetchFailed: Bool = false,
         needsFollowUp: Bool = false,
         hasDurableContinuation: Bool = false
     ) -> IncrementalSyncResult {
@@ -45,7 +48,8 @@ final class ForegroundSyncRunSummaryTests: XCTestCase {
             labelChangesProcessed: labelChanges,
             hadWarnings: hadWarnings,
             needsFollowUp: needsFollowUp,
-            hasDurableContinuation: hasDurableContinuation
+            hasDurableContinuation: hasDurableContinuation,
+            missedMessageFetchFailed: missedMessageFetchFailed
         )
     }
 }

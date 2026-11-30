@@ -69,10 +69,12 @@ final class ForegroundSyncCoordinator {
     /// persisted, so a monotonic instant is enough.
     private var lastSyncTriggerAt: ContinuousClock.Instant?
     private let monotonicNow: @MainActor () -> ContinuousClock.Instant
-    /// Quiet runs in a row (`ForegroundSyncRunSummary.foundNothing`), which lengthen the
-    /// periodic interval while the app is not in front (`SyncCadencePolicy`). Back to zero on a
-    /// run that found anything, on every forced request, and at every `start` and `stop`, so a
-    /// new session, the next account's included, starts at the base interval.
+    /// Quiet runs in a row while the app is not in front (`ForegroundSyncRunSummary
+    /// .foundNothing`), which lengthen the periodic interval there (`SyncCadencePolicy`). Back
+    /// to zero on a run that found anything, on every forced request, and at every `start` and
+    /// `stop`, so a new session, the next account's included, starts at the base interval. A
+    /// forced request's own quiet completion counts again, so not in front the next periodic
+    /// sync after a quiet forced one comes two intervals later, not one.
     private(set) var quietRunStreak = 0
     /// What `SyncCadencePolicy` decides from, read at each tick of the loop.
     private let cadenceConditions: @MainActor () -> SyncCadencePolicy.Conditions
@@ -384,7 +386,9 @@ final class ForegroundSyncCoordinator {
         }
 
         // A forced request (a sent reply's echo, a pull-to-refresh, a continuation) is a sign
-        // the mailbox is moving: the loop comes back to the base interval.
+        // the mailbox is moving: the loop comes back to the base interval. Its own run, if
+        // quiet and not in front, counts once more when it completes. The network's return is
+        // not forced (`startUsablePathObservation`): it syncs at once and resets nothing.
         if force {
             quietRunStreak = 0
         }
@@ -432,12 +436,22 @@ final class ForegroundSyncCoordinator {
     /// A quiet run lengthens the periodic interval while the app is not in front, and any other
     /// brings it back to the base interval (`SyncCadencePolicy`). A run asked for before the
     /// session last stopped counts for nothing: `stop` reset the streak for the session after it.
+    ///
+    /// A quiet run counts only while the app is not in front. Counted in front too, the streak
+    /// of a quiet session was already at its cap when the user switched away, and the first sync
+    /// after came at the cap, skipping the 1, 2, 4 minute ramp Kevin chose: mail arriving just
+    /// after the switch waited about five minutes.
+    ///
+    /// A run that throws, or that the engine refuses, has no completion and leaves the streak as
+    /// it was, so with the streak at its cap a failing run is tried again at the cap: on purpose,
+    /// so that a Gmail that keeps failing is not asked every minute while the app is not in
+    /// front.
     private func noteCompletedRun(_ summary: ForegroundSyncRunSummary, stopsWhenRequested: UInt64) {
         guard sessionStopCount == stopsWhenRequested else { return }
-        if summary.foundNothing {
-            quietRunStreak = min(quietRunStreak + 1, SyncCadencePolicy.maximumCountedQuietRuns)
-        } else {
+        if !summary.foundNothing {
             quietRunStreak = 0
+        } else if !cadenceConditions().isInFront {
+            quietRunStreak = min(quietRunStreak + 1, SyncCadencePolicy.maximumCountedQuietRuns)
         }
     }
 

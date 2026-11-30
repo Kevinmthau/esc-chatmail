@@ -70,8 +70,11 @@ final class ForegroundSyncCoordinatorCadenceTests: XCTestCase {
         await waitForCalls(2)
     }
 
-    /// A forced request (here a sent reply's sync) brings the loop back to the base interval,
-    /// whatever its run reports later.
+    /// A forced request (here a sent reply's sync) brings the loop back to the base interval.
+    ///
+    /// HONEST SCOPE: this pins the window before the forced run's own completion. That run, if
+    /// quiet and not in front, counts once more when it completes, so the next periodic sync
+    /// after it comes two intervals later, not one.
     ///
     /// Revert-check: dropping `if force { quietRunStreak = 0 }` in `requestSyncIfNeeded` fails
     /// this.
@@ -130,18 +133,41 @@ final class ForegroundSyncCoordinatorCadenceTests: XCTestCase {
         XCTAssertEqual(coordinator.quietRunStreak, 0)
     }
 
-    /// In front, every tick asks, however quiet the mailbox and however recent the last run: the
-    /// cadence the app had, with the minimum gap (here none) deciding.
+    /// In front, every tick asks, whatever the streak and however recent the last run: the
+    /// cadence the app had, with the minimum gap (here none) deciding. The streak here was
+    /// earned out of front.
     func testTick_inFront_asksAtEveryTick() async {
-        conditions.isInFront = true
         let coordinator = makeCoordinator()
         await startWithFirstRun(coordinator)
         for _ in 0..<4 {
             syncEngine.completeRequest(at: 0, hasDurableContinuation: false, foundNothing: true)
         }
         XCTAssertEqual(coordinator.quietRunStreak, SyncCadencePolicy.maximumCountedQuietRuns)
+        conditions.isInFront = true
 
         await tick(coordinator, after: .seconds(1))
+
+        await waitForCalls(2)
+    }
+
+    /// Quiet runs in front are not counted, so the first periodic sync after the app leaves the
+    /// front comes one interval after the last, the start of the ramp Kevin chose, not at its cap.
+    ///
+    /// Revert-check: counting a quiet run whatever `cadenceConditions().isInFront` says in
+    /// `noteCompletedRun` fails this.
+    func testQuietRunsInFront_areNotCounted_soLeavingTheFrontStartsTheRamp() async {
+        conditions.isInFront = true
+        let coordinator = makeCoordinator()
+        await startWithFirstRun(coordinator)
+        for _ in 0..<4 {
+            syncEngine.completeRequest(at: 0, hasDurableContinuation: false, foundNothing: true)
+        }
+        XCTAssertEqual(coordinator.quietRunStreak, 0)
+        syncEngine.completeRequest(at: 0, hasDurableContinuation: false, foundNothing: false)
+        XCTAssertEqual(coordinator.quietRunStreak, 0, "A run that found something still resets it")
+
+        conditions.isInFront = false
+        await tick(coordinator, after: base)
 
         await waitForCalls(2)
     }

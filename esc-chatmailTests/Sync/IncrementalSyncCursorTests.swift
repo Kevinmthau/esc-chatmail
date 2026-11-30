@@ -4054,6 +4054,49 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(counter, 0)
     }
 
+    /// A run whose history slice found nothing but whose missed-message check
+    /// failed to fetch mail Gmail has and the device lacks is no quiet run:
+    /// the foreground's periodic loop asks again at the base interval rather
+    /// than lengthening it (`SyncCadencePolicy`; adaptive cadence review P2).
+    /// The control: the same run with the fetch succeeding reads as quiet.
+    ///
+    /// Revert-check: dropping `missedMessageFetchFailed:` from the result the
+    /// success path of `IncrementalSyncOrchestrator.performSync` builds fails
+    /// this.
+    @MainActor
+    func testQuietSliceWithAFailedMissedFetch_isNotAQuietRun() async throws {
+        configureQuietHistory()
+        apiClient.listMessagesResponse = MessagesListResponse(
+            messages: [MessageListItem(id: "missed-1", threadId: "t-missed-1")],
+            nextPageToken: nil,
+            resultSizeEstimate: 1
+        )
+        apiClient.getMessageErrors["missed-1"] = APIError.serverError(503)
+
+        let failed = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(apiClient.getMessageCalledIds.contains("missed-1"), "Positive control: the check tried it")
+        XCTAssertEqual(failed.newMessagesCount, 0)
+        XCTAssertEqual(failed.labelChangesProcessed, 0)
+        XCTAssertFalse(failed.hadWarnings, "Not a warning: a term of its own")
+        XCTAssertTrue(failed.missedMessageFetchFailed)
+        XCTAssertFalse(failed.foundNothing)
+
+        apiClient.getMessageErrors["missed-1"] = nil
+        apiClient.getMessageResponses["missed-1"] = makeFullMessage(id: "missed-1")
+        configureQuietHistory()
+        await ModificationTracker.shared.reset()
+        let fetched = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+        XCTAssertFalse(fetched.missedMessageFetchFailed)
+        XCTAssertTrue(fetched.foundNothing, "The control: the fetch succeeded")
+    }
+
     /// The skip is for an unchanged row only: a clean run after a held one
     /// still resets the counter, and saves to do it.
     ///

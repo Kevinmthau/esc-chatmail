@@ -11,8 +11,15 @@ import Foundation
 ///   while the device is constrained (Low Power Mode, a serious or critical thermal state, or a
 ///   Low Data Mode path).
 /// - **Not in front** (the Mac with another app active, or MushMail hidden): the interval doubles
-///   after each quiet run, 1, 2, 4, then 5 base intervals at most, or from 2 up to 15 at most
-///   while constrained.
+///   after each quiet run there, 1, 2, 4, then 5 base intervals at most, or from 2 up to 15 at
+///   most while constrained. Quiet runs in front are not counted, so leaving the front starts
+///   the ramp at one.
+///
+/// Every bound holds within half a base interval (±30 s in the app), measured from the last
+/// sync's start, depending on where between two ticks that start fell (another trigger can
+/// start a sync off the tick): the tolerance that lets a tick one interval after a run ask also
+/// lets a constrained sync in front come 90 s after the last start, and stretches the 5-minute
+/// cap to about 5.5 minutes.
 ///
 /// Three things fail silently.
 /// - The loop never stops for it. A tick that is not due only lets the tick pass: the Mac's
@@ -21,7 +28,10 @@ import Foundation
 /// - The streak comes back to zero on anything that is not a quiet run (`ForegroundSyncCoordinator`
 ///   resets it on a run that found anything or holds its cursor, on every forced request, and at
 ///   every start and stop of the session, so an account transition starts the next account at the
-///   base interval), or a long interval outlives the reason it was taken.
+///   base interval), or a long interval outlives the reason it was taken. A run that throws or is
+///   refused leaves it as it was, so a failing Gmail is asked at the interval reached, on
+///   purpose; a forced request's own quiet completion counts it up again; and the network's
+///   return syncs at once without a reset.
 /// - In front and unconstrained every tick is due, whatever the time since the last sync, and
 ///   the session's minimum gap decides as it did before the policy: a sync started 40 s before a
 ///   tick by another trigger does not hold that tick back.
