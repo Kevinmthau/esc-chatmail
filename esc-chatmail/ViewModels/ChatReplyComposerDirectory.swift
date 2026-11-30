@@ -44,13 +44,20 @@ import CoreData
 /// that change 350 ms later, and the empty save removed the stored copy, so
 /// a process killed before the send persisted lost the reply.
 ///
-/// Only saves are held. Two other writers of the stored draft are not fenced
-/// yet, and a composer opened in the window can reach both (read from the
-/// code, not run): Discard Draft (`ChatViewModel.discardReplyDraft`, through
-/// `ChatReplyDraftStore.discard`) deletes the reply being sent with the
-/// attachments no message owns yet, and Edit and resend of a failed message
-/// (`ChatViewModel.editFailedReply`, through `ChatReplyDraftStore.recover`)
-/// writes the failed message's text over it.
+/// Nor may the other writers a composer opened in the window can reach.
+/// Discard Draft discards only what the composer shows
+/// (`ChatViewModel.discardReplyDraft`): `ChatReplyDraftStore.discard` deleted
+/// the reply being sent with the attachments no message owns yet, which are
+/// its attachments. Edit and resend of a failed message is refused
+/// (`ChatViewModel.editFailedReply`): `ChatReplyDraftStore.recover` reuses the
+/// one draft slot and wrote the failed message's text over the reply. And an
+/// unsent reply handed to the stored draft while another send of the
+/// conversation is unpersisted, a second reply that failed in preflight with
+/// no composer on screen, is held here with its view model
+/// (`holdUnsentReplies`) and merged when the last such send ends: that
+/// send's transaction removes the slot whole (`ChatReplyDraftStore.remove`),
+/// and merged into it earlier the second reply went with it. Until
+/// 2026-11-29 all three wrote the slot in the window.
 ///
 /// And it is what the Mac's quit asks about drafts: it makes the saves the
 /// on-screen composers' debounce still owes (`flushPresentedDraftsForTermination`),
@@ -76,8 +83,8 @@ final class ChatReplyComposerDirectory {
     @MainActor
     final class UnpersistedSend {
         private let directory: ChatReplyComposerDirectory
-        private let conversationObjectID: NSManagedObjectID
-        private var hasEnded = false
+        fileprivate let conversationObjectID: NSManagedObjectID
+        fileprivate private(set) var hasEnded = false
 
         fileprivate init(directory: ChatReplyComposerDirectory, conversationObjectID: NSManagedObjectID) {
             self.directory = directory
@@ -105,6 +112,11 @@ final class ChatReplyComposerDirectory {
     /// composer whose screen is gone may have nothing else keeping it, or
     /// the text typed into it in that window.
     private var composersHoldingDraftSaves: [NSManagedObjectID: [ChatViewModel]] = [:]
+    /// The composers holding unsent replies whose merge into the stored
+    /// draft found another send of the conversation unpersisted
+    /// (`holdUnsentReplies`), until the last such send ends. Held strongly,
+    /// for the reason above: the replies are in nothing else.
+    private var composersHoldingUnsentReplies: [NSManagedObjectID: [ChatViewModel]] = [:]
 
     /// Makes `composer` the on-screen composer and the draft owner for the
     /// conversation, superseding any earlier one. Returns its generation.
@@ -185,10 +197,26 @@ final class ChatReplyComposerDirectory {
 
     /// Whether the conversation's stored draft may still hold a reply that is
     /// being sent (see the type comment). A composer created meanwhile starts
-    /// empty instead of restoring it, and no composer's save writes the
-    /// stored draft (`ChatViewModel.writeComposerToReplyDraft`).
+    /// empty instead of restoring it, no composer's save writes the stored
+    /// draft (`ChatViewModel.writeComposerToReplyDraft`), and neither does a
+    /// Discard Draft (`ChatViewModel.discardReplyDraft`) or an Edit and resend
+    /// (`ChatViewModel.editFailedReply`).
     func hasUnpersistedSend(for conversationObjectID: NSManagedObjectID) -> Bool {
         (unpersistedSendCounts[conversationObjectID] ?? 0) > 0
+    }
+
+    /// Whether a reply send of the conversation other than `sends` is
+    /// unpersisted: one whose transaction will remove the stored draft
+    /// whole, whatever an unsent reply of `sends` merged into it meanwhile
+    /// (`ChatViewModel.mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`).
+    func hasUnpersistedSend(
+        for conversationObjectID: NSManagedObjectID,
+        besides sends: [UnpersistedSend]
+    ) -> Bool {
+        let counted = sends.filter { send in
+            !send.hasEnded && send.conversationObjectID == conversationObjectID
+        }.count
+        return (unpersistedSendCounts[conversationObjectID] ?? 0) > counted
     }
 
     /// A save of `composer` read it while a send of the conversation was
@@ -200,6 +228,18 @@ final class ChatReplyComposerDirectory {
         guard !held.contains(where: { $0 === composer }) else { return }
         held.append(composer)
         composersHoldingDraftSaves[conversationObjectID] = held
+    }
+
+    /// Unsent replies of `composer` found another send of the conversation
+    /// unpersisted and were not merged into the stored draft. The last such
+    /// send to end merges them
+    /// (`ChatViewModel.mergeUnsentRepliesHeldForUnpersistedSend`). Called only
+    /// while one is, which `endUnpersistedSend` relies on to come.
+    func holdUnsentReplies(of composer: ChatViewModel, for conversationObjectID: NSManagedObjectID) {
+        var held = composersHoldingUnsentReplies[conversationObjectID] ?? []
+        guard !held.contains(where: { $0 === composer }) else { return }
+        held.append(composer)
+        composersHoldingUnsentReplies[conversationObjectID] = held
     }
 
     /// Every conversation a composer is using: one on screen, a draft owner that left the
@@ -221,10 +261,14 @@ final class ChatReplyComposerDirectory {
     fileprivate func endUnpersistedSend(for conversationObjectID: NSManagedObjectID) {
         let remaining = (unpersistedSendCounts[conversationObjectID] ?? 0) - 1
         unpersistedSendCounts[conversationObjectID] = remaining > 0 ? remaining : nil
-        // Counted down first: the saves made here must find no send held.
-        guard remaining <= 0,
-              let held = composersHoldingDraftSaves.removeValue(forKey: conversationObjectID) else { return }
-        for composer in held {
+        // Counted down first: the writes made here must find no send held.
+        guard remaining <= 0 else { return }
+        // The unsent replies first: each was a composer's content at a send
+        // tap, and a held save reads its composer as it is now.
+        for composer in composersHoldingUnsentReplies.removeValue(forKey: conversationObjectID) ?? [] {
+            composer.mergeUnsentRepliesHeldForUnpersistedSend()
+        }
+        for composer in composersHoldingDraftSaves.removeValue(forKey: conversationObjectID) ?? [] {
             composer.saveReplyDraftHeldForUnpersistedSend()
         }
     }
