@@ -8,16 +8,16 @@ import WebKit
 
 /// Configuration, settings, and navigation policy for the full original-email WebView.
 ///
-/// Factored out so the live `FullEmailReaderWebView` and the pre-rendered `FullEmailWebViewManager`
-/// produce byte-identical renders. If they diverged, a pre-rendered instance would re-layout (and
-/// flash) the moment it was adopted into the full-view reader, defeating the point of warming.
+/// The one definition of the settings the live `FullEmailReaderWebView` is made with and of its
+/// navigation policy, which `FullEmailWebViewManager`'s off-screen navigation delegate also asks.
+/// The pool renders nothing of its own: its views are readers' views, handed over as a reader
+/// closes and adopted by the next reader of the same email.
 enum FullInteractiveEmailWebView {
     /// Builds the `WKWebViewConfiguration` for full original-email rendering.
     ///
-    /// The private-network rule list is attached here when it is compiled, so the reader and the
-    /// pool get it together and an adopted view renders as a live one would. While it compiles,
-    /// the pool pre-renders nothing and the reader's coordinator attaches it before its first load
-    /// (`EmailWebContentNetworkRules`).
+    /// The private-network rule list is attached here when it is compiled. While it compiles, the
+    /// reader's coordinator attaches it before its first load (`EmailWebContentNetworkRules`), and
+    /// the pool, which keeps only readers' views, hands out none made without it once it is ready.
     @MainActor
     static func makeConfiguration(
         cidHandler: CIDSchemeHandler,

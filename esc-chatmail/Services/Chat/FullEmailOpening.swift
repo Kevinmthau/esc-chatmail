@@ -6,8 +6,6 @@ import WebKit
 
 @MainActor
 protocol FullEmailOpening: AnyObject {
-    func captureAccountWorkGeneration() -> FullEmailAccountWorkGeneration?
-
     func registerOpenSession(_ session: FullEmailOpenSession)
 
     func preparedOpenArtifact(
@@ -43,8 +41,6 @@ extension FullEmailOpening {
 }
 
 extension FullEmailOpening {
-    func captureAccountWorkGeneration() -> FullEmailAccountWorkGeneration? { nil }
-
     func registerOpenSession(_ session: FullEmailOpenSession) {}
 
     func prewarmOnOpen(message: Message) {}

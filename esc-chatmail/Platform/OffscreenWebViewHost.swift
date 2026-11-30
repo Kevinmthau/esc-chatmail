@@ -5,9 +5,10 @@ import AppKit
 #endif
 import WebKit
 
-/// Hosts `FullEmailWebViewManager`'s pre-rendering WebViews in a window the user never sees, so
-/// WebKit actually lays out and paints content (a windowless WebView may defer rasterization until
-/// first display, which would reintroduce a paint when adopted).
+/// Hosts the views `FullEmailWebViewManager` keeps between readers (a closed reader's view, until
+/// the next reader of the same email adopts it) in a window the user never sees, so WebKit keeps
+/// the content laid out and painted (a windowless WebView may defer rasterization until first
+/// display, which would reintroduce a paint when adopted). It renders nothing of its own.
 @MainActor
 final class OffscreenWebViewHost {
     #if canImport(UIKit)
@@ -89,10 +90,11 @@ final class OffscreenWebViewHost {
     /// A borderless window far off every screen that ignores the mouse and is never ordered in,
     /// so it never shows, takes focus, or appears in the Window menu.
     ///
-    /// To macOS a window off every screen is not visible, so WebKit reports the warm page as
-    /// `hidden` until it is adopted. The WebKit spike found that warming still completes (50–160
-    /// ms) and `finalizeWarm`'s snapshot still returns; whether the first frame after adoption
-    /// flashes is still to be checked in a real launch.
+    /// To macOS a window off every screen is not visible, so WebKit reports a page held here as
+    /// `hidden` until it is adopted. The WebKit spike, which loaded pages in this window when the
+    /// pool still rendered its own, found that a load still completes (50–160 ms) and a snapshot
+    /// still returns; whether the first frame after adoption flashes is still to be checked in a
+    /// real launch.
     private func ensureWindow() -> NSWindow {
         if let window {
             return window

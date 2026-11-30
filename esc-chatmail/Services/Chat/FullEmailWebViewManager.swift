@@ -7,18 +7,14 @@ import WebKit
 // `LayoutAwareWKWebView` and the pool's `OffscreenWebViewHost` live in `esc-chatmail/Platform/`,
 // because their UIKit and AppKit versions differ.
 //
-// This file holds the pool (`FullEmailWebViewManager`), the generation token only it may issue and
-// its private navigation delegate. The types that once shared it each have a file of their own in
-// this directory (architecture review 2026-11, web-content-rendering#6, step 3):
+// This file holds the pool (`FullEmailWebViewManager`) and its private navigation delegate. The
+// types that once shared it each have a file of their own in this directory (architecture review
+// 2026-11, web-content-rendering#6, step 3):
 // `FullInteractiveEmailWebView`, `EmailReaderRenderingConfiguration`,
 // `FullEmailWebViewAdoptionPolicy`, `FullEmailWebViewPreRenderKey`, `FullEmailOpenPayload`,
 // `FullEmailOpenPayloadReuseDecision`, `FullEmailOpenPayloadReuseValidator`, the `FullEmailOpening`
 // and `FullEmailWebViewAdopting` protocols, `FullEmailReaderAccountBoundaryRegistry`,
 // `FullEmailBlankDocumentAwaiter` and the three bookkeeping structs.
-
-struct FullEmailAccountWorkGeneration: Equatable, Sendable {
-    fileprivate let value: UInt64
-}
 
 // MARK: - Manager
 
@@ -52,13 +48,15 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         let webView: LayoutAwareWKWebView
         let cidHandler: CIDSchemeHandler
         let delegate: WarmNavigationDelegate
+        /// Set at adoption, since a handed-over view was painted by the reader; cleared only with
+        /// `isTerminated`, by a termination or a discard.
         var didFinishInitialLoad = false
         /// True while the instance is displayed in the reader. It stays tracked so checkin can find
-        /// it, but warming and checkout skip it.
+        /// it, but checkout skips it.
         var isCheckedOut = false
         /// The view's WebContent process died, so it shows nothing. A terminated entry is never
-        /// ready again: a snapshot that completes after the death does not mark it finished, and
-        /// checkin drops it rather than re-hosting it.
+        /// ready again: nothing but adoption, which makes a new entry, marks one ready, and checkin
+        /// drops it rather than re-hosting it.
         var isTerminated = false
         /// The private-network rule list was attached when the view was made. One made while the
         /// list could not be compiled loaded without it, and is not handed out once the list is
@@ -104,6 +102,12 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     private var bookkeeping: FullEmailWebViewPoolBookkeeping
     private var remoteImageFallbackBookkeeping = FullEmailRemoteImageFallbackBookkeeping()
     private var remoteImageFallbackMessages: [String: Message] = [:]
+    /// The pool's account fence. Its own async work (`warm`, `prewarmOnOpen`'s task, the
+    /// remote-image fallback's re-warm) captures `accountGeneration` before its first await and
+    /// stores nothing once `isCurrentAccountGeneration` says no. No caller outside the pool carries
+    /// a generation of it: the token it once issued (`FullEmailAccountWorkGeneration`) had no
+    /// caller after `web-content-rendering#2`'s step 4 and nothing that checked it, and was removed
+    /// in `web-content-rendering#6`'s step 3.
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
     private var activeWarmOperations: Set<UUID> = []
@@ -171,11 +175,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     }
 
     // MARK: Warming
-
-    func captureAccountWorkGeneration() -> FullEmailAccountWorkGeneration? {
-        guard acceptsAccountWork else { return nil }
-        return FullEmailAccountWorkGeneration(value: accountGeneration)
-    }
 
     func registerOpenSession(_ session: FullEmailOpenSession) {
         openSessions = openSessions.filter { $0.value.value != nil }
@@ -558,9 +557,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         )
         entry.didFinishInitialLoad = true
         entry.hasNetworkRules = hasNetworkRules
-        delegate.onFinish = { [weak self, weak entry] in
-            self?.finalizeWarm(entry)
-        }
         delegate.onTerminate = { [weak self, weak entry] in
             self?.handleWarmWebContentTermination(entry)
         }
@@ -770,39 +766,12 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption && entries[messageId] != nil
     }
 
-    /// Marks a warmed instance ready only after forcing a render pass. `WKNavigationDelegate.didFinish`
-    /// fires on load completion, not paint completion; taking a snapshot guarantees the content has
-    /// actually been rasterized, so adopting it into the on-screen reader composites an already-painted
-    /// view with no first-paint flash. Snapshot errors are non-fatal — the content still loaded.
-    private func finalizeWarm(_ entry: Entry?) {
-        guard let entry, !entry.didFinishInitialLoad, !entry.isTerminated else {
-            return
-        }
-
-        let bounds = entry.webView.bounds
-        guard bounds.width > 1, bounds.height > 1 else {
-            entry.didFinishInitialLoad = true
-            return
-        }
-
-        entry.webView.layoutIfNeeded()
-        let configuration = WKSnapshotConfiguration()
-        configuration.rect = bounds
-        entry.webView.takeSnapshot(with: configuration) { [weak entry] _, _ in
-            // A snapshot error is non-fatal for a live view, but one the process died under is not
-            // a paint: a terminated entry stays not ready.
-            guard let entry, !entry.isTerminated else { return }
-            entry.didFinishInitialLoad = true
-        }
-    }
-
-    /// A pooled view's WebContent process died while the pool's own delegate held it (warming, or
-    /// warm and idle off screen). The entry is dropped so it is never handed out as ready, and so a
-    /// warm that never finished cannot block the next warm of that message, which keeps a same-key
-    /// entry. Nothing is warmed again here: a warm is new account work, made only by a caller that
-    /// captured the account generation. No warm builds a web view, so a pooled view that died comes
-    /// back only when a reader that rendered the message live hands its view over again. The
-    /// prepared payload and its LRU slot are kept.
+    /// A pooled view's WebContent process died while the pool's own delegate held it (idle off
+    /// screen, between a hand-over and the next checkout). The entry is dropped so it is never
+    /// handed out as ready. Nothing is warmed again here: a warm is new account work, made only by
+    /// a caller that captured the account generation. No warm builds a web view, so a pooled view
+    /// that died comes back only when a reader that rendered the message live hands its view over
+    /// again. The prepared payload and its LRU slot are kept.
     ///
     /// A checked-out entry is the reader's, which is then the view's delegate and drops it through
     /// `discard`; one marked here only because it was checked out at the time is dropped by
@@ -992,17 +961,18 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
 
 // MARK: - Warm navigation delegate
 
-/// Minimal navigation delegate a pooled view carries while it is off screen. It only needs to allow
-/// a load and report its end and a WebContent termination; link handling is the live coordinator's
-/// job once the instance is adopted (the off-screen instance is non-interactive).
+/// Minimal navigation delegate a pooled view carries while it is off screen. It only needs to
+/// refuse a navigation the reader's policy would not allow and report a WebContent termination;
+/// link handling is the live coordinator's job once the instance is adopted (the off-screen
+/// instance is non-interactive). It reports no load's end: a pooled view is the reader's own,
+/// already painted when it is handed over, and ready from then on (`adoptClosedReaderWebView`).
+/// Until `web-content-rendering#6`'s step 3 a load's end ran `finalizeWarm`, which marked a view
+/// the pool had rendered itself ready after a snapshot; with that render gone it returned early in
+/// every state an adopted entry can be in, because only a termination or a discard clears
+/// `didFinishInitialLoad`, and both set `isTerminated`.
 @MainActor
 private final class WarmNavigationDelegate: NSObject, WKNavigationDelegate {
-    var onFinish: (() -> Void)?
     var onTerminate: (() -> Void)?
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        onFinish?()
-    }
 
     /// Implementing this is what keeps WebKit from reloading a dead view by itself, which for a
     /// load still in progress fetched its base URL, the sender's site, from the network (measured

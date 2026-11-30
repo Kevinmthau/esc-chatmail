@@ -27,8 +27,7 @@ struct FullEmailOpenPayload: Equatable, Sendable {
     let htmlFingerprint: String
     let referencedInlineContentIDs: Set<String>
     /// The message file's signature the warm saw before reading the body
-    /// (`WarmedOriginalEmailHTML.messageFileSignature`); nil for any other source or a payload
-    /// built from an artifact.
+    /// (`WarmedOriginalEmailHTML.messageFileSignature`); nil for any other source.
     let messageFileSignature: String?
 
     init(
@@ -68,51 +67,6 @@ struct FullEmailOpenPayload: Equatable, Sendable {
             sourceSignature: sourceSignature,
             hasHTMLSource: hasHTMLSource
         )
-    }
-
-    func withCheckoutAvailability(_ checkoutAvailability: CheckoutAvailability) -> FullEmailOpenPayload {
-        FullEmailOpenPayload(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            html: html,
-            presentation: presentation,
-            sourceKind: sourceKind,
-            sourceLocation: sourceLocation,
-            hasHTMLSource: hasHTMLSource,
-            checkoutAvailability: checkoutAvailability,
-            htmlFingerprint: htmlFingerprint,
-            referencedInlineContentIDs: referencedInlineContentIDs,
-            messageFileSignature: messageFileSignature
-        )
-    }
-
-    /// `htmlFingerprint` and `referencedInlineContentIDs` are the artifact body's, when the caller
-    /// already has them (a prepared payload for the same content); without them they are worked
-    /// out here. `messageFileSignature` is the prepared payload's for the same content, or nil.
-    init(
-        artifact: EmailReaderArtifact,
-        checkoutAvailability: CheckoutAvailability,
-        htmlFingerprint: String? = nil,
-        referencedInlineContentIDs: Set<String>? = nil,
-        messageFileSignature: String? = nil
-    ) {
-        self.messageId = artifact.messageID
-        self.sourceSignature = artifact.sourceSignature
-        switch artifact.body {
-        case .html(let html):
-            self.html = html
-        case .plainText:
-            self.html = ""
-        }
-        self.presentation = .html
-        self.sourceKind = artifact.sourceKind
-        self.sourceLocation = artifact.sourceLocation
-        self.hasHTMLSource = artifact.hasHTMLSource
-        self.checkoutAvailability = checkoutAvailability
-        self.htmlFingerprint = htmlFingerprint ?? ReaderContentFingerprint.make(html)
-        self.referencedInlineContentIDs = referencedInlineContentIDs
-            ?? InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
-        self.messageFileSignature = messageFileSignature
     }
 
     func artifact(

@@ -551,7 +551,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         _ = contentHandler.saveHTML(simpleHTML(title: "Old account"), for: messageId)
         let manager = FullEmailWebViewManager(loader: makeLoader(contentHandler: contentHandler))
         let request = makeRequest(messageId: messageId)
-        let oldGeneration = try XCTUnwrap(manager.captureAccountWorkGeneration())
         await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
 
@@ -562,16 +561,75 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         }
         await manager.clearForAccountTransition()
         XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId))
-        XCTAssertNil(manager.captureAccountWorkGeneration(), "Closed: no generation to capture")
+        XCTAssertFalse(manager.acceptsAccountWorkForTesting, "Closed")
 
         await manager.warm(request: request, message: nil)
         XCTAssertFalse(manager.hasPreparedPayloadForTesting(messageId: messageId), "A warm while closed stores nothing")
 
         manager.reopenAccountWork()
-        let newGeneration = try XCTUnwrap(manager.captureAccountWorkGeneration())
-        XCTAssertNotEqual(newGeneration, oldGeneration)
+        XCTAssertTrue(manager.acceptsAccountWorkForTesting, "Reopened")
         await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId))
+        manager.clear()
+    }
+
+    /// An account close that lands while a warm is suspended in its body read, after the warm's
+    /// early `acceptsAccountWork` guard: the close waits for the warm (its drain), and the warm,
+    /// resumed with the pool closed, stores nothing. In the app the loader's own account checks
+    /// would also refuse the read, because the close of the HTML boundary comes with it; here only
+    /// the pool closes, so the pool's own checks are what is tested.
+    ///
+    /// Revert-check: fails with both of `FullEmailWebViewManager.warm`'s after-await account checks
+    /// removed (the `isCurrentAccountGeneration(generation)` beside the loader's answer and the
+    /// guard after the cancellation check); either one alone holds. The test above cannot tell: its
+    /// warm after the close stops at the early guard.
+    func testAccountClose_whileAWarmIsSuspendedInItsRead_storesNothing() async throws {
+        let messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "FullEmailWebViewManagerSuspendedWarmClose-\(UUID().uuidString)"
+        )
+        let contentHandler = HTMLContentHandler(messagesDirectory: messagesDirectory)
+        defer {
+            try? FileManager.default.removeItem(at: messagesDirectory)
+        }
+        let messageId = "suspended-warm-close-\(UUID().uuidString)"
+        _ = contentHandler.saveHTML(simpleHTML(title: "Old account"), for: messageId)
+        let canonicalLoader = SuspendingCanonicalLoader(
+            base: CanonicalEmailContentLoader(
+                contentHandler: contentHandler,
+                recoveryService: NoopHTMLContentRecoveryService()
+            )
+        )
+        let manager = FullEmailWebViewManager(
+            loader: makeLoader(contentHandler: contentHandler, canonicalContentLoader: canonicalLoader)
+        )
+        let request = makeRequest(messageId: messageId)
+        // A failed wait must not leave the warm, and with it the close, suspended; and the shared
+        // registry is process-global, as in the test above.
+        addTeardownBlock { @MainActor in
+            canonicalLoader.release()
+            FullEmailReaderAccountBoundaryRegistry.shared.reopenAccountWork()
+        }
+
+        let warm = Task { await manager.warm(request: request, message: nil) }
+        await waitUntil { canonicalLoader.isSuspended }
+        let close = Task { await manager.clearForAccountTransition() }
+        await waitUntil { !manager.acceptsAccountWorkForTesting }
+        XCTAssertEqual(manager.activeWarmOperationCountForTesting, 1, "Precondition: the warm is still in its read")
+
+        canonicalLoader.release()
+        await warm.value
+        await close.value
+
+        XCTAssertFalse(
+            manager.hasPreparedPayloadForTesting(messageId: messageId),
+            "A warm the close overtook stores nothing"
+        )
+        manager.reopenAccountWork()
+        XCTAssertTrue(manager.acceptsAccountWorkForTesting, "Precondition: the drained pool reopens")
+        XCTAssertFalse(
+            manager.hasPreparedPayloadForTesting(messageId: messageId),
+            "Nothing of the closed account is there after the reopen"
+        )
         manager.clear()
     }
 
@@ -749,7 +807,8 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
     }
 
     // Revert-check: fails if `checkin` loses its `isTerminated` guard: the dead view is re-hosted
-    // as the message's entry, never ready again and keeping every later warm of the same key.
+    // as the message's entry, never ready again, so every open misses the pool until a later
+    // hand-over replaces it.
     // HONEST SCOPE: in the app the reader is a checked-out view's delegate, so the pool's delegate
     // cannot hear of its termination; the test leaves the pool's delegate on the view to make that
     // state, which is the guard's only way in.
@@ -770,44 +829,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         XCTAssertFalse(manager.checkin(messageId: fixture.messageId, webView: checkout.webView))
         XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: fixture.messageId))
     }
-
-    #if os(iOS)
-    // Revert-check: fails if both of `finalizeWarm`'s `isTerminated` checks are removed (the early
-    // guard and the snapshot completion's; either one alone holds): a load that finishes after the
-    // death starts a snapshot whose completion marks the dead entry ready, so checkout would hand
-    // it out. HONEST SCOPE: the same manufactured state as the checkin test above, the only one in
-    // which a terminated entry outlives its removal. iOS only because the view is put in a window,
-    // as the reader would: WebKit left the snapshot of a view in no window pending (iOS 27.0).
-    func testFinishAfterTermination_neverMarksTheEntryReady() async throws {
-        let fixture = try await makePooledFixture(id: "finish-after-termination")
-        let manager = fixture.manager
-        defer { fixture.pool.remove() }
-        manager.markInitialLoadFinishedForTesting(messageId: fixture.messageId)
-        let checkout = try XCTUnwrap(fixture.checkout())
-        let scene = try XCTUnwrap(
-            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        )
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        window.isHidden = false
-        defer { window.isHidden = true }
-        window.addSubview(checkout.webView)
-        let delegate = try XCTUnwrap(checkout.webView.navigationDelegate)
-        delegate.webViewWebContentProcessDidTerminate?(checkout.webView)
-
-        delegate.webView?(checkout.webView, didFinish: nil)
-        // Snapshots of a view complete in order, so this one returns after any `finalizeWarm` began.
-        // Bounded, so a WebKit that leaves it pending fails the test rather than hanging the run.
-        let snapshotReturned = expectation(description: "The later snapshot returned")
-        checkout.webView.takeSnapshot(with: nil) { _, _ in
-            snapshotReturned.fulfill()
-        }
-        await fulfillment(of: [snapshotReturned], timeout: 10)
-
-        XCTAssertFalse(manager.isWarmedForTesting(messageId: fixture.messageId))
-        checkout.webView.removeFromSuperview()
-    }
-    #endif
 
     private struct PooledFixture {
         let pool: FullEmailWebViewPoolFixture
@@ -850,10 +871,13 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         return PooledFixture(pool: pool, prepared: prepared, stack: testStack)
     }
 
-    private func makeLoader(contentHandler: HTMLContentHandler) -> OriginalEmailSourceLoader {
+    private func makeLoader(
+        contentHandler: HTMLContentHandler,
+        canonicalContentLoader: (any CanonicalEmailContentLoading)? = nil
+    ) -> OriginalEmailSourceLoader {
         let recoveryService = NoopHTMLContentRecoveryService()
         return OriginalEmailSourceLoader(
-            canonicalContentLoader: CanonicalEmailContentLoader(
+            canonicalContentLoader: canonicalContentLoader ?? CanonicalEmailContentLoader(
                 contentHandler: contentHandler,
                 recoveryService: recoveryService
             ),
@@ -1100,6 +1124,113 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
                 ]
             )
         )
+    }
+}
+
+/// The real canonical loader, with every body read held until `release()`, so a test can land an
+/// account close while a warm is suspended after its first await. `@unchecked Sendable`:
+/// `suspended`, `released` and `continuation` are kept under `lock`; `base` is set once.
+private final class SuspendingCanonicalLoader: CanonicalEmailContentLoading, @unchecked Sendable {
+    private let base: CanonicalEmailContentLoader
+    private let lock = NSLock()
+    private var suspended = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(base: CanonicalEmailContentLoader) {
+        self.base = base
+    }
+
+    /// A read has reached the hold (and is waiting there, unless already released).
+    var isSuspended: Bool {
+        lock.withLock { suspended }
+    }
+
+    func release() {
+        let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
+            released = true
+            let waiting = continuation
+            continuation = nil
+            return waiting
+        }
+        waiting?.resume()
+    }
+
+    private func waitForRelease() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumesNow: Bool = lock.withLock {
+                suspended = true
+                guard !released else { return true }
+                self.continuation = continuation
+                return false
+            }
+            if resumesNow {
+                continuation.resume()
+            }
+        }
+    }
+
+    func loadCanonicalEmailContent(
+        messageId: String,
+        bodyStorageURI: String?,
+        bodyText: String?,
+        allowRecovery: Bool
+    ) async -> CanonicalEmailContent? {
+        await waitForRelease()
+        return await base.loadCanonicalEmailContent(
+            messageId: messageId,
+            bodyStorageURI: bodyStorageURI,
+            bodyText: bodyText,
+            allowRecovery: allowRecovery
+        )
+    }
+
+    func loadCanonicalEmailContent(
+        messageId: String,
+        bodyStorageURI: String?,
+        bodyText: String?,
+        allowRecovery: Bool,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) async -> CanonicalEmailContent? {
+        await waitForRelease()
+        return await base.loadCanonicalEmailContent(
+            messageId: messageId,
+            bodyStorageURI: bodyStorageURI,
+            bodyText: bodyText,
+            allowRecovery: allowRecovery,
+            expectedAccountGeneration: expectedAccountGeneration
+        )
+    }
+
+    func recoverCanonicalEmailContent(messageId: String, bodyText: String?) async -> CanonicalEmailContent? {
+        await base.recoverCanonicalEmailContent(messageId: messageId, bodyText: bodyText)
+    }
+
+    func recoverCanonicalEmailContent(
+        messageId: String,
+        bodyText: String?,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) async -> CanonicalEmailContent? {
+        await base.recoverCanonicalEmailContent(
+            messageId: messageId,
+            bodyText: bodyText,
+            expectedAccountGeneration: expectedAccountGeneration
+        )
+    }
+
+    func currentHTMLSourceSignature(messageId: String, bodyStorageURI: String?) -> String? {
+        base.currentHTMLSourceSignature(messageId: messageId, bodyStorageURI: bodyStorageURI)
+    }
+
+    func currentMessageFileSignature(messageId: String) -> String? {
+        base.currentMessageFileSignature(messageId: messageId)
+    }
+
+    func currentMessageFileSignature(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) -> String? {
+        base.currentMessageFileSignature(messageId: messageId, expectedAccountGeneration: expectedAccountGeneration)
     }
 }
 
