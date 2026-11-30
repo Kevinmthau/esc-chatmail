@@ -123,6 +123,7 @@
         "SandboxTripwirePolicyTests",
         "SandboxTripwireTests",
         "StoreBackupExclusionTests",
+        "SyncCadencePolicyTests",
         "WKWebViewPlatformTests",
         "WebViewRepresentableTests"
       ],

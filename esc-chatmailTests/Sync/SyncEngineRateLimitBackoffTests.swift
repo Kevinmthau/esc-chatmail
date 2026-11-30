@@ -317,7 +317,7 @@ private final class CountingForegroundSync: ForegroundSyncPerforming {
     }
 
     func triggerIncrementalSyncIfPossible(
-        completion: @escaping @MainActor @Sendable (Bool) -> Bool
+        completion: @escaping @MainActor @Sendable (ForegroundSyncRunSummary) -> Bool
     ) async -> ForegroundSyncRequestResult {
         requestCount += 1
         let result = await engine.triggerIncrementalSyncIfPossible(completion: completion)

@@ -97,7 +97,7 @@ final class SyncEngineConnectivityTests: XCTestCase {
     }
 
     /// Revert-check: the status written in
-    /// `NetworkMonitorService.pathDidChange(to:isExpensive:)` (the path stays
+    /// `NetworkMonitorService.pathDidChange(to:isExpensive:isConstrained:)` (the path stays
     /// unsatisfied and the second run is skipped).
     func testIncrementalSync_afterThePathComesBack_starts() async {
         let path = NetworkMonitorService(manualStatus: .unsatisfied)

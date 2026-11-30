@@ -26,13 +26,32 @@ final class NetworkMonitorServiceTests: XCTestCase {
         XCTAssertFalse(NetworkMonitorService(manualStatus: .unsatisfied).isPathUsable)
     }
 
+    /// Low Data Mode is the last update's, for the foreground cadence
+    /// (`SyncCadencePolicy`), and is no reason to refuse a run: a constrained
+    /// path still syncs, less often. A path not reported yet is not constrained.
+    ///
+    /// Revert-check: dropping `self.isConstrained = isConstrained` from
+    /// `NetworkMonitorService.pathDidChange(to:isExpensive:isConstrained:)`
+    /// fails this.
+    func testIsPathConstrained_followsTheLastUpdate_andRefusesNoRun() {
+        let monitor = NetworkMonitorService(manualStatus: nil)
+        XCTAssertFalse(monitor.isPathConstrained, "Not reported yet")
+
+        monitor.pathDidChange(to: .satisfied, isConstrained: true)
+        XCTAssertTrue(monitor.isPathConstrained)
+        XCTAssertTrue(monitor.isPathUsable)
+
+        monitor.pathDidChange(to: .satisfied, isConstrained: false)
+        XCTAssertFalse(monitor.isPathConstrained)
+    }
+
     /// The status is the last update's as soon as the update's call returns.
     /// It was written through a new `Task` for each update, which run in no
     /// set order, so the flag could be left reading "no network" on a link
     /// that was up.
     ///
     /// Revert-check: the synchronous write in
-    /// `NetworkMonitorService.pathDidChange(to:isExpensive:)` (moved into a
+    /// `NetworkMonitorService.pathDidChange(to:isExpensive:isConstrained:)` (moved into a
     /// `Task`, a read right after an update sees the one before it).
     func testPathDidChange_isReadInTheSameCall() {
         let monitor = NetworkMonitorService(manualStatus: .satisfied)
@@ -49,7 +68,7 @@ final class NetworkMonitorServiceTests: XCTestCase {
     /// path that was usable already returns nothing.
     ///
     /// Revert-check: the `guard !wasUsable` in
-    /// `NetworkMonitorService.pathDidChange(to:isExpensive:)` (every update
+    /// `NetworkMonitorService.pathDidChange(to:isExpensive:isConstrained:)` (every update
     /// yields, so the first-report and still-up updates are heard too), and
     /// `Array(subscribers.values)` there (as the first subscriber alone, the
     /// second hears nothing).

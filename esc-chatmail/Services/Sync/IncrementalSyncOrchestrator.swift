@@ -32,6 +32,32 @@ struct IncrementalSyncResult: Sendable {
     /// recovery, the initial-sync fallback, the app refresh's deferrals), whose
     /// GETs this does not read: they leave the wait as it was, never end it.
     var rateLimitEvidence: SyncRateLimitBackoff.Evidence = .none
+    /// The missed-message check found mail Gmail has and the device lacks, and a fetch of it
+    /// failed (`ReconciliationPhase`'s `failedMissedIds`; the IDs are kept for the next sync,
+    /// `SyncReconciliation.settleMissedMessageFetches`). Neither a warning nor a held cursor:
+    /// the slice's own result stands. False on every path that runs no reconciliation.
+    var missedMessageFetchFailed = false
+
+    /// A quiet run: no new message, no history record, no warning, no failed missed-message
+    /// fetch and nothing to follow. What lets the foreground's periodic loop lengthen its
+    /// interval while the app is not in front (`SyncCadencePolicy`); anything else brings it
+    /// back to the base interval.
+    ///
+    /// A warning counts as something found: a history recovery reports no counts but did list
+    /// the mailbox, and a held run or a failed fetch is mail the loop should ask about again at
+    /// the base interval. So is a failed missed-message fetch, which is neither a warning nor a
+    /// held cursor (`missedMessageFetchFailed`). An initial-sync fallback that
+    /// completed reports no warning and reads as quiet; one that did not is held and is not.
+    /// What the missed-message check and label reconciliation repair is not counted, since the
+    /// result does not report it: a run in which only they changed something reads as quiet.
+    var foundNothing: Bool {
+        newMessagesCount == 0
+            && labelChangesProcessed == 0
+            && !hadWarnings
+            && !missedMessageFetchFailed
+            && !needsFollowUp
+            && !hasDurableContinuation
+    }
 }
 
 enum IncrementalSyncAccountError: LocalizedError, Equatable {
@@ -804,7 +830,8 @@ final class IncrementalSyncOrchestrator {
                 // an `.unlimited` here would end the engine's wait.
                 rateLimitEvidence: fetchResult.rateLimitedFailedIds.isEmpty && bodyDamageOutcome.rateLimitedIds.isEmpty
                     ? .unlimited
-                    : .limited
+                    : .limited,
+                missedMessageFetchFailed: !reconciliationResult.failedMissedIds.isEmpty
             )
 
         } catch let error as APIError {

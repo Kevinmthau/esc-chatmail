@@ -206,7 +206,7 @@ After PR 371 the Mac app compiled with 0 errors. PRs B, D and E were compile-che
   - Pause while the system sleeps, using the `NSWorkspace` sleep and wake notifications.
   - Don't let a minimized or hidden window's scene phase stop sync.
 
-  `ForegroundSyncCoordinator` already syncs every 60 s with a 30 s minimum gap, the same cadence as the web scheduler.
+  `ForegroundSyncCoordinator` already syncs every 60 s with a 30 s minimum gap, the same cadence as the web scheduler. Since 2026-11-30 (architecture review 2026-11, `background-energy#4`; Kevin's call) that holds while MushMail is the active app. While another app is active or MushMail is hidden, the interval doubles after each run that found nothing, up to 5 minutes. Low Power Mode, heat or Low Data Mode make it at least 2 minutes, and up to 15 while MushMail is not in front (`SyncCadencePolicy`). The loop never stops, and coming back to the app syncs at once.
 - **Background-time leases.** `OutboundSendBackgroundLease` and `SceneBackgroundAssertionLatch` wrap `UIApplication.beginBackgroundTask`. macOS doesn't suspend apps, so on the Mac the lease becomes a `ProcessInfo.beginActivity`, which keeps App Nap and idle sleep from stalling a send, with no expiration.
   - That means `backgroundTimeExpiredWithoutTeardown` never fires on macOS.
   - Don't add a Mac substitute that rolls sends back.

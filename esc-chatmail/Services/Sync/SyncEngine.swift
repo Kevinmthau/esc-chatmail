@@ -296,7 +296,7 @@ final class SyncEngine: ObservableObject, Sendable {
     /// expiration, is cancelled and rolls back, where it used to freeze at
     /// suspension holding the boundary. On the Mac it is nothing.
     func triggerIncrementalSyncIfPossible(
-        completion: @escaping @MainActor @Sendable (Bool) -> Bool
+        completion: @escaping @MainActor @Sendable (ForegroundSyncRunSummary) -> Bool
     ) async -> ForegroundSyncRequestResult {
         let resultRecorder = IncrementalSyncResultRecorder()
         switch await prepareIncrementalSync(kind: .foregroundIncremental, resultRecorder: resultRecorder) {
@@ -320,8 +320,9 @@ final class SyncEngine: ObservableObject, Sendable {
                 }
                 // Only a staged continuation token is queued at once, never a
                 // held run (`hasDurableContinuation`, sync-engine#2): a held run
-                // waits for the periodic loop, as do its strikes.
-                let continuationQueued = completion(result.hasDurableContinuation)
+                // waits for the periodic loop, as do its strikes. Whether the run
+                // found anything sets the loop's interval (`SyncCadencePolicy`).
+                let continuationQueued = completion(ForegroundSyncRunSummary(result))
                 // The continuation is the rest of the mail this run did not
                 // reach. Asked for now, the maintenance took the exclusive
                 // run ahead of it, and the continuation waited for every
