@@ -67,6 +67,21 @@ final class PeriodicCleanupTaskTests: XCTestCase {
         XCTAssertEqual(count, 0, "Should not have run any cleanups after cancel")
     }
 
+    // Revert-check: the `replaced?.cancel()` in `PeriodicCleanupTask.start`. Without it the first
+    // loop keeps running beside the second, and, since the loop reads the handler through the
+    // object, calls the second start's handler as well.
+    func testStart_aSecondTime_cancelsTheTaskTheFirstStarted() {
+        let task = PeriodicCleanupTask()
+        let first = task.start(handler: MockCleanupHandler(), interval: .hours(1), runImmediately: false)
+        let second = task.start(handler: MockCleanupHandler(), interval: .hours(1), runImmediately: false)
+
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertFalse(second.isCancelled)
+
+        task.cancel()
+        XCTAssertTrue(second.isCancelled)
+    }
+
     // MARK: - Interval Tests
 
     func testIntervalMinutesConversion() {

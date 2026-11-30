@@ -24,14 +24,13 @@ protocol PeriodicCleanupHandler: AnyObject, Sendable {
 /// }
 /// ```
 ///
-/// `@unchecked Sendable`, with no lock: `start` is called once, before anything else touches the
-/// object, from the task each owner's initializer starts (`DiskImageCache`, `PersonCache`,
-/// `EmailPreviewSnapshotCache`). It writes `handler` before it creates the cleanup `Task`, which
-/// reads `handler` and never `task`; it assigns `task` after creating it, and only `cancel` reads
-/// `task`, from `deinit`, when nothing else holds the object. Calling `start` a second time, or
-/// `cancel` from anywhere else, would race those two properties: give it a lock before doing
-/// either.
+/// `@unchecked Sendable`: `task` and `handler` are read and written under `lock`, so `start` may
+/// be called again, which cancels the task it replaces, and `cancel` from anywhere. Until
+/// 2026-11-29 neither was locked, which held only while `start` was called once, before anything
+/// else touched the object, and `cancel` only from `deinit` (architecture review 2026-11,
+/// concurrency-model#6). The cleanup `Task` reads `handler` through the lock and never `task`.
 final class PeriodicCleanupTask: @unchecked Sendable {
+    private let lock = NSLock()
     private var task: Task<Void, Never>?
     private weak var handler: (any PeriodicCleanupHandler)?
 
@@ -52,42 +51,59 @@ final class PeriodicCleanupTask: @unchecked Sendable {
 
     init() {}
 
-    /// Starts the periodic cleanup task
+    /// Starts the periodic cleanup task, cancelling the one an earlier call started.
     /// - Parameters:
     ///   - handler: The handler that performs cleanup
     ///   - interval: The interval between cleanup operations
     ///   - runImmediately: Whether to run cleanup immediately before starting the periodic loop
+    /// - Returns: The task started, for a test to watch.
+    @discardableResult
     func start(
         handler: any PeriodicCleanupHandler,
         interval: Interval,
         runImmediately: Bool = true
-    ) {
-        self.handler = handler
+    ) -> Task<Void, Never> {
+        let (started, replaced): (Task<Void, Never>, Task<Void, Never>?) = lock.withLock {
+            let replaced = task
+            // Written before the task is made, which reads it.
+            self.handler = handler
+            let started = Task { [weak self] in
+                // Optional initial cleanup
+                if runImmediately {
+                    await handler.performCleanup()
+                }
 
-        task = Task { [weak self] in
-            // Optional initial cleanup
-            if runImmediately {
-                await handler.performCleanup()
-            }
-
-            // Periodic cleanup loop
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: interval.nanoseconds)
-                    await self?.handler?.performCleanup()
-                } catch {
-                    // Task was cancelled
-                    break
+                // Periodic cleanup loop
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: interval.nanoseconds)
+                        await self?.currentHandler()?.performCleanup()
+                    } catch {
+                        // Task was cancelled
+                        break
+                    }
                 }
             }
+            task = started
+            return (started, replaced)
         }
+        replaced?.cancel()
+        return started
     }
 
     /// Cancels the periodic cleanup task
     func cancel() {
-        task?.cancel()
-        task = nil
-        handler = nil
+        let cancelled: Task<Void, Never>? = lock.withLock {
+            let cancelled = task
+            task = nil
+            handler = nil
+            return cancelled
+        }
+        cancelled?.cancel()
+    }
+
+    private func currentHandler() -> (any PeriodicCleanupHandler)? {
+        lock.withLock { handler }
     }
 
     deinit {

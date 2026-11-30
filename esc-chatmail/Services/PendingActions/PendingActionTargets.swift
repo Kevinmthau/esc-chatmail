@@ -14,14 +14,14 @@ enum PendingActionTargets {
     static func messageIDs(
         actionType: PendingAction.ActionType?,
         messageId: String?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) -> Set<String> {
         var directMessageIDs = Set<String>()
         if let messageId, !messageId.isEmpty {
             directMessageIDs.insert(messageId)
         }
         let payloadMessageIDs = Set(
-            (payload?["messageIds"] as? [String] ?? []).filter { !$0.isEmpty }
+            (payload?.messageIds ?? []).filter { !$0.isEmpty }
         )
 
         guard let actionType else {
@@ -45,14 +45,11 @@ enum PendingActionTargets {
         messageId: String?,
         payloadString: String?
     ) -> Set<String> {
-        let payload: [String: Any]?
-        if let payloadString,
-           let data = payloadString.data(using: .utf8) {
-            payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        } else {
-            payload = nil
-        }
-        return messageIDs(actionType: actionType, messageId: messageId, payload: payload)
+        messageIDs(
+            actionType: actionType,
+            messageId: messageId,
+            payload: PendingActionPayload(json: payloadString)
+        )
     }
 
     /// Every message a live action still has to change in Gmail, in the
