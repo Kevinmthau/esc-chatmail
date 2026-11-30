@@ -100,7 +100,7 @@ final class WallClockCadenceTests: XCTestCase {
     func testEveryPendingAction_executesAsALabelChange_andNeverSends() async throws {
         let labelIDs: Set<String> = ["INBOX", "UNREAD", "STARRED", "SPAM"]
         for type in Self.everyActionType {
-            for payload in [nil, ["messageIds": ["message-1", "message-2"]] as [String: Any]?] {
+            for payload in [nil, PendingActionPayload(messageIds: ["message-1", "message-2"])] {
                 let apiClient = MockGmailAPIClient()
                 let executor = GmailActionExecutor(apiClientProvider: { apiClient })
                 do {

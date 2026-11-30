@@ -439,6 +439,23 @@ final class AttachmentDownloader: ObservableObject {
     private let storeAttachmentClone: @Sendable (String, String) -> AttachmentWriteResult
     /// What moves a downloaded file into the original's path: `AttachmentPaths.storeDownloadedFile`.
     private let storeDownloadedFile: @Sendable (URL, String) -> AttachmentWriteResult
+    /// The two transfers that may run at a time, a person's request first
+    /// (`AttachmentDownloadSlots`; architecture review 2026-11, attachments-storage-disk#2).
+    private let downloadSlots: AttachmentDownloadSlots
+    /// The deadline of one transfer by the attachment's reported size
+    /// (`AttachmentTransferDeadline.seconds(forByteSize:sharedBy:)`), at a share of the link by
+    /// `downloadSlots`' own capacity unless a test gives another. Readable for tests.
+    let transferDeadline: @Sendable (Int64) -> TimeInterval
+    /// The slot ticket of each download still waiting for a slot, so a person asking for the
+    /// same attachment moves its wait forward.
+    private var queuedSlotTickets: [AttachmentDownloadKey: UUID] = [:]
+    /// The downloads a person asked for while a view's download of them was under way, which
+    /// that download waits for its slot as (`asked`) if it has not queued yet.
+    private var askedDownloadKeys: Set<AttachmentDownloadKey> = []
+
+    /// How many downloads a person asked for while a view's download of them was under way,
+    /// for tests.
+    var askedDownloadKeyCount: Int { askedDownloadKeys.count }
 
     /// Orphans younger than this survive the sweep and are judged by a later
     /// one. Every writer (a download, CID persistence, inline recovery) writes
@@ -477,7 +494,9 @@ final class AttachmentDownloader: ObservableObject {
         },
         storeDownloadedFile: @escaping @Sendable (URL, String) -> AttachmentWriteResult = { file, path in
             AttachmentPaths.storeDownloadedFile(at: file, as: path)
-        }
+        },
+        downloadSlots: AttachmentDownloadSlots = AttachmentDownloadSlots(),
+        transferDeadline: (@Sendable (Int64) -> TimeInterval)? = nil
     ) {
         self.apiClient = apiClient ?? GmailAPIClient.shared
         self.coreDataStack = coreDataStack
@@ -488,6 +507,13 @@ final class AttachmentDownloader: ObservableObject {
         self.writeAttachmentData = writeAttachmentData
         self.storeAttachmentClone = storeAttachmentClone
         self.storeDownloadedFile = storeDownloadedFile
+        self.downloadSlots = downloadSlots
+        // A slot's share of the link by the capacity these slots run at, not the app's default:
+        // with one slot the transfer has the whole link.
+        let transfersSharingTheLink = downloadSlots.capacity
+        self.transferDeadline = transferDeadline ?? { byteSize in
+            AttachmentTransferDeadline.seconds(forByteSize: byteSize, sharedBy: transfersSharingTheLink)
+        }
         prepareDownloadDirectories()
     }
 
@@ -725,7 +751,8 @@ final class AttachmentDownloader: ObservableObject {
         attachmentObjectID: NSManagedObjectID,
         messageId: String,
         in context: NSManagedObjectContext,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority = .asked
     ) async {
         guard isActive(generation) else { return }
         let attachmentId = await context.perform {
@@ -765,7 +792,8 @@ final class AttachmentDownloader: ObservableObject {
             attachmentObjectID: attachmentObjectID,
             messageId: messageId,
             in: context,
-            generation: generation
+            generation: generation,
+            priority: priority
         )
     }
 
@@ -774,7 +802,8 @@ final class AttachmentDownloader: ObservableObject {
         attachmentObjectID: NSManagedObjectID,
         messageId: String,
         in context: NSManagedObjectContext,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority
     ) async {
         guard isActive(generation) else { return }
         let downloadKey = AttachmentDownloadKey(
@@ -783,6 +812,18 @@ final class AttachmentDownloader: ObservableObject {
         )
         if activeDownloadKeys.contains(downloadKey) {
             Log.debug("Download already in progress for attachment: \(attachmentId)", category: .attachment)
+            // A person asking for an attachment a view had queued moves that wait forward: the
+            // key is marked for the owner's wait if it has not queued yet, and a queued wait is
+            // promoted. Nothing is awaited before the wait below: an owner that ended during an
+            // await here would resume its waiters before this one had registered, and this one
+            // would wait for good.
+            if priority == .asked {
+                askedDownloadKeys.insert(downloadKey)
+                if let ticket = queuedSlotTickets[downloadKey] {
+                    let downloadSlots = self.downloadSlots
+                    Task { await downloadSlots.promote(ticket) }
+                }
+            }
             await waitForActiveDownload(downloadKey)
             return
         }
@@ -790,6 +831,7 @@ final class AttachmentDownloader: ObservableObject {
         activeDownloadKeys.insert(downloadKey)
         downloadProgressByKey[downloadKey] = 0.0
         defer {
+            askedDownloadKeys.remove(downloadKey)
             // `Set.remove` of an absent key still publishes; a cancel may
             // already have removed it.
             if activeDownloadKeys.contains(downloadKey) {
@@ -894,11 +936,44 @@ final class AttachmentDownloader: ObservableObject {
             guard let attachmentsDirectory = AttachmentPaths.fullURL(for: AttachmentPaths.attachmentsFolder) else {
                 return
             }
-            let downloadedFile = try await apiClient.downloadAttachmentFile(
-                messageId: messageId,
-                attachmentId: attachmentId,
-                into: attachmentsDirectory
-            )
+            // At most two transfers at a time, a person's request first, each under a deadline
+            // scaled to the attachment's size (`AttachmentDownloadSlots`,
+            // `AttachmentTransferDeadline`; architecture review 2026-11,
+            // attachments-storage-disk#2). The slot is taken here, after the wait for another
+            // download of this attachment above, and given back as soon as the transfer ends,
+            // whatever it ends with: it is never held across a wait a sign-out's drain would
+            // then have to outlast.
+            // Reserved before it is published, so a promote that comes after its wait has ended
+            // finds no reservation and leaves nothing behind (`AttachmentDownloadSlots.reserveTicket`).
+            // A join during this await is served by `askedDownloadKeys` below.
+            let ticket = await downloadSlots.reserveTicket()
+            queuedSlotTickets[downloadKey] = ticket
+            let slotPriority: AttachmentDownloadSlots.Priority =
+                askedDownloadKeys.contains(downloadKey) ? .asked : priority
+            do {
+                try await downloadSlots.acquire(slotPriority, ticket: ticket)
+            } catch {
+                queuedSlotTickets.removeValue(forKey: downloadKey)
+                throw error
+            }
+            queuedSlotTickets.removeValue(forKey: downloadKey)
+            let apiClient = self.apiClient
+            let transfer: Result<URL, Error>
+            do {
+                transfer = .success(try await AttachmentTransferDeadline.run(
+                    seconds: transferDeadline(attachmentInfo.byteSize)
+                ) {
+                    try await apiClient.downloadAttachmentFile(
+                        messageId: messageId,
+                        attachmentId: attachmentId,
+                        into: attachmentsDirectory
+                    )
+                })
+            } catch {
+                transfer = .failure(error)
+            }
+            await downloadSlots.release()
+            let downloadedFile = try transfer.get()
             // Moved into place below; anything left of it, on any path out of here, is removed.
             defer { try? FileManager.default.removeItem(at: downloadedFile) }
             guard isActive(generation) else {
@@ -1358,16 +1433,23 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
     
-    func downloadAttachmentIfNeeded(for attachment: Attachment) async {
+    /// `priority` is `shown` for a view drawing the attachment as it appears, and `asked`, the
+    /// default, for a person asking for it: Quick Look, a forward, the Mac's Open and Save
+    /// (`AttachmentDownloadSlots`).
+    func downloadAttachmentIfNeeded(
+        for attachment: Attachment,
+        priority: AttachmentDownloadSlots.Priority = .asked
+    ) async {
         guard let task = startDownloadOperation({ [weak self] generation in
-            await self?.performDownloadAttachmentIfNeeded(for: attachment, generation: generation)
+            await self?.performDownloadAttachmentIfNeeded(for: attachment, generation: generation, priority: priority)
         }) else { return }
         await awaitDownloadOperation(task)
     }
 
     private func performDownloadAttachmentIfNeeded(
         for attachment: Attachment,
-        generation: AttachmentDownloadGenerationToken
+        generation: AttachmentDownloadGenerationToken,
+        priority: AttachmentDownloadSlots.Priority
     ) async {
         guard isActive(generation) else { return }
         // Check if download needed: queued, failed, or file missing from disk
@@ -1421,7 +1503,8 @@ final class AttachmentDownloader: ObservableObject {
             attachmentObjectID: attachmentObjectID,
             messageId: message.id,
             in: context,
-            generation: generation
+            generation: generation,
+            priority: priority
         )
     }
     

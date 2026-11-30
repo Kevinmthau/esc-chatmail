@@ -1328,17 +1328,15 @@ final class PendingActionsManagerTests: XCTestCase {
         await manager.clearLocalModifications(
             actionType: .archiveConversation,
             messageId: "directly-protected",
-            payload: [
-                "messageIds": [
-                    "directly-protected",
-                    "payload-protected",
-                    "processing-protected",
-                    "completed-does-not-protect",
-                    "abandoned-does-not-protect",
-                    "clearable",
-                    "newer-mutation"
-                ]
-            ],
+            payload: PendingActionPayload(messageIds: [
+                "directly-protected",
+                "payload-protected",
+                "processing-protected",
+                "completed-does-not-protect",
+                "abandoned-does-not-protect",
+                "clearable",
+                "newer-mutation"
+            ]),
             completedActionCreatedAt: completedActionDate
         )
 
@@ -1378,7 +1376,7 @@ final class PendingActionsManagerTests: XCTestCase {
         await manager.clearLocalModifications(
             actionType: .markRead,
             messageId: "unused-direct-target",
-            payload: ["messageIds": ["executed-payload-target"]],
+            payload: PendingActionPayload(messageIds: ["executed-payload-target"]),
             completedActionCreatedAt: completedActionDate
         )
 
@@ -2511,7 +2509,7 @@ private final class AccountScopedFailureOnceActionExecutor: ActionExecutorProtoc
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         let shouldThrow = lock.withLock {
             if let messageId {
@@ -2541,7 +2539,7 @@ private actor SuspendedAccountScopedFailureOnceActionExecutor: ActionExecutorPro
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         if let messageId {
             executedMessageIDs.append(messageId)
@@ -2579,7 +2577,7 @@ private final class SuccessThenAuthenticationFailureActionExecutor: ActionExecut
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         let shouldFail = lock.withLock {
             executeCallCount += 1
@@ -2603,7 +2601,7 @@ private final class QuotaExhaustedActionExecutor: ActionExecutorProtocol, @unche
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         lock.withLock { _executeCallCount += 1 }
         throw APIError.quotaExhausted("Daily Limit Exceeded")
@@ -2617,7 +2615,7 @@ private actor QuotaOnceThenSuccessActionExecutor: ActionExecutorProtocol {
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         if let messageId {
             executedMessageIds.append(messageId)
@@ -2653,7 +2651,7 @@ private final class TransientFailureActionExecutor: ActionExecutorProtocol, @unc
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         let count = lock.withLock { () -> Int in
             _executedMessageIds.append(messageId ?? "")
@@ -2765,7 +2763,7 @@ private final class RecordingActionExecutor: ActionExecutorProtocol, @unchecked 
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         if let messageId {
             lock.withLock { _executedMessageIds.append(messageId) }
@@ -2792,13 +2790,13 @@ private final class ExecutionFieldsRecordingActionExecutor: ActionExecutorProtoc
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         let execution = Execution(
             type: type,
             messageId: messageId,
             sourceConversationId: sourceConversationId,
-            payloadMessageIds: payload?["messageIds"] as? [String]
+            payloadMessageIds: payload?.messageIds
         )
         lock.withLock { _executions.append(execution) }
     }
@@ -2823,7 +2821,7 @@ private actor LeaseObservingActionExecutor: ActionExecutorProtocol {
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         guard let mutationRun = await lifecycleProbe.retryMutationRun else {
             return
@@ -2948,7 +2946,7 @@ private actor SuspendedCancellableActionExecutor: ActionExecutorProtocol {
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         executeCallCount += 1
         guard executeCallCount == 1 else { return }
@@ -3007,7 +3005,7 @@ private final class ScriptedTransientActionExecutor: ActionExecutorProtocol, @un
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         let id = messageId ?? ""
         let fails = lock.withLock { () -> Bool in

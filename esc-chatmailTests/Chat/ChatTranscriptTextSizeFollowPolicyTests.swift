@@ -21,6 +21,7 @@ final class ChatTranscriptTextSizeFollowPolicyTests: XCTestCase {
         XCTAssertFalse(arms(wasBottomAnchorVisible: false), "wasBottomAnchorVisible")
         XCTAssertFalse(arms(isTranscriptRevealed: false), "isTranscriptRevealed")
         XCTAssertFalse(arms(isChatVisible: false), "isChatVisible")
+        XCTAssertFalse(arms(isShowingLatestWindow: false), "isShowingLatestWindow")
         XCTAssertFalse(arms(isUserScrollTakeoverActive: true), "isUserScrollTakeoverActive")
         XCTAssertFalse(arms(isUserScrollInteractionActive: true), "isUserScrollInteractionActive")
         XCTAssertFalse(arms(isScrollPhaseUserDriven: true), "isScrollPhaseUserDriven")
@@ -64,6 +65,7 @@ final class ChatTranscriptTextSizeFollowPolicyTests: XCTestCase {
         wasBottomAnchorVisible: Bool = true,
         isTranscriptRevealed: Bool = true,
         isChatVisible: Bool = true,
+        isShowingLatestWindow: Bool = true,
         isUserScrollTakeoverActive: Bool = false,
         isUserScrollInteractionActive: Bool = false,
         isScrollPhaseUserDriven: Bool = false
@@ -72,6 +74,7 @@ final class ChatTranscriptTextSizeFollowPolicyTests: XCTestCase {
             wasBottomAnchorVisible: wasBottomAnchorVisible,
             isTranscriptRevealed: isTranscriptRevealed,
             isChatVisible: isChatVisible,
+            isShowingLatestWindow: isShowingLatestWindow,
             isUserScrollTakeoverActive: isUserScrollTakeoverActive,
             isUserScrollInteractionActive: isUserScrollInteractionActive,
             isScrollPhaseUserDriven: isScrollPhaseUserDriven

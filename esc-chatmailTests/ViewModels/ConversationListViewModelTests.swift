@@ -237,14 +237,15 @@ final class ConversationListViewModelTests: XCTestCase {
         )
     }
 
-    /// A page under a search fails. A search re-checks its rows in memory, so it does not
-    /// page by keyset: its page is a full reload at a raised limit, and the failure is that
-    /// reload's, outside a query change. The search's rows stay on screen, the limit is put
-    /// back, and the next sync's end owes and makes the reload with paging open
-    /// (architecture review 2026-11, conversation-list-ui#6; PR 545's review).
-    // Revert-check: `listStore.markOpen()` in `reloadConversationWindowFromStore`'s failure
-    // branch (answering with `replaceAll(with: [], isComplete: true)` and a publish, the
-    // conversation-list-ui#6 bug, blanks the search's rows and latches the window).
+    /// A page under a search fails. The page is the search's in-memory scan begun after the
+    /// edge (conversation-list-ui#2), and its failure is the page's, outside a query change.
+    /// The search's rows stay on screen, the limit is put back, and the next sync's end owes
+    /// and makes the reload with paging open (architecture review 2026-11,
+    /// conversation-list-ui#6; PR 545's review).
+    // Revert-check: `windowReloadOwed = true` in `fillWindowFromStore`'s failure branch (the
+    // failed page owes no reload, which the assertion after it reads, and the sync's end
+    // reads nothing). The last assertion alone would not catch it: a failed page never closes
+    // the edge, so paging is open again either way (this change's review).
     // HONEST SCOPE: a scripted fetch error, not real SQLite I/O.
     func testFailedPagingFetchUnderASearch_keepsTheSearchsRows_andPagesAgainAfterTheNextSync() async throws {
         let first = makeConversation(name: "Alice", snippet: "project one", date: 400)
@@ -289,12 +290,14 @@ final class ConversationListViewModelTests: XCTestCase {
             [first.objectID, second.objectID],
             "A failed page under a search keeps the search's rows on screen"
         )
+        XCTAssertTrue(viewModel.windowReloadOwed, "The failed page owes a reload")
 
         failing.failsFetches = false
         let fetchesBeforeTheRetry = failing.succeededFetches
         notificationCenter.post(name: .syncCompleted, object: nil)
         await waitUntil { failing.succeededFetches > fetchesBeforeTheRetry }
 
+        XCTAssertFalse(viewModel.windowReloadOwed, "The sync's end made the owed reload")
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [first.objectID, second.objectID])
         let last = try XCTUnwrap(viewModel.filteredConversationItems.last, "The search's rows are gone")
         viewModel.loadMoreIfNeeded(currentItem: last)
@@ -705,6 +708,53 @@ final class ConversationListViewModelTests: XCTestCase {
         viewModel.searchText = "Smith"
 
         await waitForFilteredConversationIDs([bobChat.objectID], in: viewModel)
+    }
+
+    /// A conversation a search matches through a Contacts card's name alone, past the first
+    /// window: the page under the search must ask for the card's conversations too, as the
+    /// window does, or paging never reaches it (this change's review: dropping the card
+    /// addresses from the page left every test passing).
+    // Revert-check: `searchCardAddresses: searchService.cardAddresses` in
+    // `fillWindowFromStore`'s page call (the pages end after the title matches).
+    func testSearchPages_reachACardsConversationPastTheFirstWindow() async throws {
+        let bob = PersonBuilder().withEmail("bob@x.example").build(in: viewContext)
+        let titleMatches = (0..<3).map { index in
+            makeConversation(name: "Smith report \(index)", snippet: "weekly", date: TimeInterval(500 - index))
+        }
+        let bobChat = makeConversation(name: "bob@x.example", snippet: "lunch?", date: 300, participant: bob)
+        _ = makeConversation(name: "Alice", snippet: "hello", date: 200)
+        try viewContext.save()
+        let viewModel = makeViewModel(
+            searchService: ConversationSearchService(
+                debounceInterval: 10_000_000,
+                cardAddressLookup: { query in
+                    query.localizedCaseInsensitiveContains("smith") ? ["bob@x.example"] : []
+                }
+            ),
+            windowProvider: ConversationWindowProvider(
+                configuration: ConversationListWindowConfiguration(
+                    initialLimit: 2,
+                    pageSize: 1,
+                    preloadThreshold: 1,
+                    contactFilterCandidateMultiplier: 5
+                )
+            )
+        )
+        viewModel.onAppear(in: viewContext)
+        viewModel.searchText = "Smith"
+        await waitForFilteredConversationIDs([titleMatches[0].objectID, titleMatches[1].objectID], in: viewModel)
+        // The card lookup answers after the first reload; its second reload is the same window.
+        await waitUntil { viewModel.searchService.cardAddresses == ["bob@x.example"] }
+
+        for _ in 0..<3 {
+            let last = try XCTUnwrap(viewModel.filteredConversationItems.last)
+            viewModel.loadMoreIfNeeded(currentItem: last)
+        }
+
+        XCTAssertEqual(
+            filteredConversationIDs(in: viewModel),
+            titleMatches.map(\.objectID) + [bobChat.objectID]
+        )
     }
 
     func testSearchFetchesMatchingConversationOutsideCurrentWindow() async throws {

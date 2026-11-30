@@ -4436,6 +4436,428 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
     }
 
+    // MARK: - Damaged body repair (gap-mime-decoding-i18n#5)
+
+    /// A queued message whose stored body shows a wrong decode is fetched again and its row
+    /// rewritten by the run, which still saves and advances as before, and leaves the queue.
+    /// No ledger row is written for it.
+    ///
+    /// Revert-check: the Phase 2c `repairDamagedBodies` call in
+    /// `IncrementalSyncOrchestrator.performSync` (made `.empty`, the row keeps U+FFFD and the
+    /// ID stays queued).
+    @MainActor
+    func testRun_refetchesAQueuedDamagedBody_andSettlesTheQueue() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        try await setBodyText("Caf\u{FFFD} cr\u{FFFD}me", forMessage: "m-damaged")
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-damaged"] = GmailMessageBuilder()
+            .withId("m-damaged")
+            .withThreadId("t-m-damaged")
+            .withLabels(["INBOX"])
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Menu")
+            .withInternalDate(Date(timeIntervalSince1970: 1_700_000_000))
+            .withBodyText("Café crème")
+            .build()
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-damaged"])
+        let bodyText = try await storedBodyText(ofMessage: "m-damaged")
+        XCTAssertEqual(bodyText.map(BodyDamage.isDamaged), false, "The row was rewritten: \(String(describing: bodyText))")
+        XCTAssertTrue(bodyText?.contains("Café crème") == true)
+        XCTAssertEqual(queue.count, 0, "A rewritten row leaves the queue")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "The run saved and advanced as before")
+        let ledgerRows = try await abandonedRowCount()
+        XCTAssertEqual(ledgerRows, 0, "The repair writes nothing to the failure ledger")
+    }
+
+    /// A queued message that is no longer stored is not created: the repair is update-only,
+    /// and the mailbox starts at sign-in.
+    ///
+    /// Revert-check: the `createsMissingMessages` guard in `MessagePersister.persist`
+    /// (dropped, the message is created).
+    @MainActor
+    func testRun_queuedMessageNoLongerStored_isNotCreated() async throws {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-deleted"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-deleted"] = makeFullMessage(id: "m-deleted")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-deleted"], "Positive control: it was fetched")
+        let bodyText = try await storedBodyText(ofMessage: "m-deleted")
+        XCTAssertNil(bodyText)
+        let stored = try await storedMessageExists("m-deleted")
+        XCTAssertFalse(stored, "An update-only refetch never creates a row")
+        XCTAssertEqual(queue.count, 0, "It leaves the queue")
+    }
+
+    /// An app refresh leaves the queue alone, as it leaves the abandoned drain.
+    ///
+    /// Revert-check: the `allowsDeferrableWork` term of Phase 2c (dropped, the refresh fetches).
+    @MainActor
+    func testAppRefresh_leavesTheDamagedBodyQueueAlone() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-damaged"] = makeFullMessage(id: "m-damaged")
+
+        _ = try await makeOrchestrator().performSync(
+            allowsDeferrableWork: false,
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, [])
+        XCTAssertEqual(queue.next(limit: 10), ["m-damaged"])
+    }
+
+    /// A transient refetch failure (here a timeout) spends none of the entry's attempts and
+    /// moves it behind the others: the queue hands out its first entries every run, so three
+    /// minutes of 5xx would otherwise drop them for good behind a latched scan
+    /// (gap-mime-decoding-i18n#5's review). The run takes ten: the timed-out first entry ends
+    /// behind the eleventh, which this run did not reach.
+    ///
+    /// Revert-check: add `result.transientlyFailedIds` back to `failedIds` in
+    /// `repairDamagedBodies`' outcome (the entry spends an attempt and keeps its place).
+    @MainActor
+    func testRun_transientRepairFailure_spendsNoAttempt_andMovesTheEntryBehindTheOthers() async throws {
+        let gone = (0..<9).map { "m-gone-\($0)" }
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-timeout"] + gone + ["m-next"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageErrors["m-timeout"] = APIError.timeout
+        for id in gone {
+            apiClient.getMessageErrors[id] = APIError.notFound(id)
+        }
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(Set(apiClient.getMessageCalledIds), Set(["m-timeout"] + gone), "Positive control: ten were fetched")
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-next", "m-timeout"])
+        XCTAssertEqual(queue.storedEntries().map(\.failedAttempts), [0, 0])
+        XCTAssertNotNil(queue.storedEntries().last?.notBefore, "The timed-out entry waits")
+    }
+
+    /// An entry whose refetch fails transiently on every run is not fetched again before its wait
+    /// has passed: before the wait, the only queued entry timed out on three runs in a row and was
+    /// fetched by each, which is about a GET a minute in the foreground for good, ahead of each
+    /// run's final save (gap-mime-decoding-i18n#5's second review). The wait is the abandoned
+    /// drain's, 15 minutes at first; `BodyDamageRepairQueueTests` pins it ending and growing.
+    ///
+    /// Revert-check: dropping the `waitHasPassed` term from `BodyDamageRepairQueue.next` fails
+    /// this (the second run fetches it again).
+    @MainActor
+    func testRun_entryThatTimesOutOnEveryRun_isNotFetchedAgainBeforeItsWait() async throws {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-timeout"])
+        apiClient.getMessageErrors["m-timeout"] = APIError.timeout
+
+        for _ in 0..<2 {
+            apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+            _ = try await makeOrchestrator().performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+        }
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-timeout"], "Fetched by the first run alone")
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-timeout"], "Still queued")
+        XCTAssertEqual(queue.storedEntries().first?.failedAttempts, 0)
+        let notBefore = try XCTUnwrap(queue.storedEntries().first?.notBefore)
+        XCTAssertGreaterThan(notBefore.timeIntervalSinceNow, 10 * 60, "It waits about 15 minutes")
+    }
+
+    /// A repair GET refused for a rate limit is the run's rate-limit evidence, as a refused
+    /// slice GET is, so a run in which Gmail limited the app does not end the engine's wait
+    /// (`SyncRateLimitBackoff`); the entry spends no attempt.
+    ///
+    /// Revert-check: drop `bodyDamageOutcome.rateLimitedIds.isEmpty` from the result's
+    /// `rateLimitEvidence` in `IncrementalSyncOrchestrator` (the run reports `.unlimited`).
+    @MainActor
+    func testRun_rateLimitedRepair_reportsItsFetchesEndedRateLimited() async throws {
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-limited"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageErrors["m-limited"] = APIError.rateLimited(retryAfter: nil)
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-limited"], "Positive control: the repair asked")
+        XCTAssertEqual(result.rateLimitEvidence, .limited)
+        XCTAssertEqual(queue.storedEntries().map(\.id), ["m-limited"])
+        XCTAssertEqual(queue.storedEntries().first?.failedAttempts, 0)
+    }
+
+    /// A queued message a live pending action still has to change in Gmail waits, queued:
+    /// the refetch would write Gmail's state from before the action, and the update path keeps
+    /// the local state only while the row's 30-minute marker is fresh. Here a mark read whose
+    /// marker lapsed two hours ago, and a conversation archive that names its message in its
+    /// payload; a queued message no action names is fetched as before.
+    ///
+    /// Revert-check: drop `.union(waitingOnActions)` from `repairDamagedBodies`' `excluding:`
+    /// in `IncrementalSyncOrchestrator` (both are fetched: the read row comes back unread and
+    /// the archived one back in the inbox).
+    @MainActor
+    func testRun_queuedMessagesALiveActionNames_waitQueued() async throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try await seedRepairRow(id: "m-read", date: date, inbox: true, unread: false)
+        try await setLocalModifiedAt(Date().addingTimeInterval(-2 * 3_600), forMessage: "m-read")
+        try await seedRepairRow(id: "m-archived", date: date, inbox: false, unread: false)
+        try await seedRepairRow(id: "m-free", date: date, inbox: true, unread: false)
+        let context = coreDataStack.newBackgroundContext()
+        await context.perform {
+            _ = PendingActionBuilder().markAsRead().forMessage("m-read").pending().build(in: context)
+        }
+        try await coreDataStack.saveAsync(context: context)
+        try await seedConversationArchive(naming: ["m-archived"])
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-read", "m-archived", "m-free"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        for id in ["m-read", "m-archived", "m-free"] {
+            apiClient.getMessageResponses[id] = makeRefetchedMessage(id: id, labels: ["INBOX", "UNREAD"])
+        }
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-free"], "Positive control: a message no action names is fetched")
+        let read = try await fetchRepairRowState(id: "m-read")
+        XCTAssertEqual(read?.unread, false, "The queued mark read keeps the row read")
+        let archived = try await fetchRepairRowState(id: "m-archived")
+        XCTAssertEqual(archived?.inbox, false, "The queued archive keeps the row out of the inbox")
+        XCTAssertEqual(queue.storedEntries(), [
+            .init(id: "m-read", failedAttempts: 0),
+            .init(id: "m-archived", failedAttempts: 0)
+        ], "They wait, queued, with no attempt spent")
+    }
+
+    /// A queued star waits too: a star changes neither INBOX nor UNREAD, so label
+    /// reconciliation's read of the live actions leaves it out, but the refetch writes every
+    /// label, and would take off the STARRED label Gmail has not had yet.
+    ///
+    /// Revert-check: read `PendingActionTargets.liveTargetMessageIDs` in place of
+    /// `everyLiveTargetMessageID` in `repairDamagedBodies` (the row is fetched).
+    @MainActor
+    func testRun_queuedMessageWithAPendingStar_waitsQueued() async throws {
+        try await seedRepairRow(id: "m-starred", date: Date(timeIntervalSince1970: 1_700_000_000), inbox: true, unread: false)
+        try await addLabel("STARRED", toMessage: "m-starred")
+        let context = coreDataStack.newBackgroundContext()
+        await context.perform {
+            _ = PendingActionBuilder()
+                .withActionType(PendingAction.ActionType.star.rawValue)
+                .forMessage("m-starred")
+                .pending()
+                .build(in: context)
+        }
+        try await coreDataStack.saveAsync(context: context)
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-starred"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-starred"] = makeRefetchedMessage(id: "m-starred", labels: ["INBOX"])
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, [])
+        let labels = try await storedLabelIDs(ofMessage: "m-starred")
+        XCTAssertTrue(labels.contains("STARRED"), "The queued star stays: \(labels.sorted())")
+        XCTAssertEqual(queue.storedEntries(), [.init(id: "m-starred", failedAttempts: 0)])
+    }
+
+    /// The queue is settled only once the run has saved: a run whose save fails leaves it as
+    /// it was, so a later run fetches the same rows again. The code was right; nothing pinned
+    /// it (gap-mime-decoding-i18n#5's review).
+    ///
+    /// Revert-check: settle the queue at the end of `repairDamagedBodies`, before the run's
+    /// save, in place of the commit closure (the entry leaves though its rewrite died).
+    @MainActor
+    func testFailedSave_leavesTheDamagedBodyQueueAsItWas() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        try await setBodyText("Caf\u{FFFD} cr\u{FFFD}me", forMessage: "m-damaged")
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.getMessageResponses["m-damaged"] = makeRefetchedMessage(id: "m-damaged", labels: ["INBOX"])
+        let failingContext = makeFailingSaveContext()
+
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { failingContext }).performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed save must abort the run")
+        } catch {
+            // Expected: the scripted save failure surfaces as a thrown error.
+        }
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-damaged"], "Positive control: the repair fetched it")
+        XCTAssertEqual(queue.storedEntries(), [.init(id: "m-damaged", failedAttempts: 0)])
+        let bodyText = try await storedBodyText(ofMessage: "m-damaged")
+        XCTAssertEqual(bodyText, "Caf\u{FFFD} cr\u{FFFD}me", "The rewrite died with the save")
+    }
+
+    /// The repair waits for a terminal slice, as the history-recovery repair does: a slice
+    /// still catching up commits its own mail first, and the queue is left as it was.
+    ///
+    /// Revert-check: drop `historyResult.nextPageToken == nil` from Phase 2c's gate in
+    /// `IncrementalSyncOrchestrator` (the queued message is fetched).
+    @MainActor
+    func testTruncatedHistorySlice_leavesTheDamagedBodyQueueAlone() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: nil, nextPageToken: "p-next", historyId: "2000"))
+        ])
+        apiClient.getMessageResponses["m-damaged"] = makeFullMessage(id: "m-damaged")
+
+        _ = try await makeOrchestrator().performSync(
+            historyPageLimit: 1,
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-damaged"))
+        XCTAssertEqual(queue.storedEntries(), [.init(id: "m-damaged", failedAttempts: 0)])
+    }
+
+    /// Nor does it run on a slice that will retry a failed fetch, whose cursor is held.
+    ///
+    /// Revert-check: drop `!fetchResult.hasFailures` from Phase 2c's gate in
+    /// `IncrementalSyncOrchestrator` (the queued message is fetched).
+    @MainActor
+    func testSliceWithAFailedFetch_leavesTheDamagedBodyQueueAlone() async throws {
+        try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)
+        let queue = BodyDamageRepairQueue(defaults: defaults)
+        queue.enqueue(["m-damaged"])
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageId: "m-stuck"))
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+        apiClient.getMessageResponses["m-damaged"] = makeFullMessage(id: "m-damaged")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(apiClient.getMessageCalledIds.contains("m-stuck"), "Positive control: the slice's fetch failed")
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-damaged"))
+        XCTAssertEqual(queue.storedEntries(), [.init(id: "m-damaged", failedAttempts: 0)])
+    }
+
+    /// A stored message as Gmail serves it again, its body read right this time.
+    private func makeRefetchedMessage(id: String, labels: [String]) -> GmailMessage {
+        GmailMessageBuilder()
+            .withId(id)
+            .withThreadId("t-\(id)")
+            .withLabels(labels)
+            .withFrom("alice@example.com", name: "Alice Smith")
+            .withTo([Self.myEmail])
+            .withSubject("Menu")
+            .withInternalDate(Date(timeIntervalSince1970: 1_700_000_000))
+            .withBodyText("Café crème")
+            .build()
+    }
+
+    private func setLocalModifiedAt(_ date: Date, forMessage id: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            let message = try XCTUnwrap(context.fetch(request).first)
+            message.localModifiedAt = date
+            try context.save()
+        }
+    }
+
+    private func addLabel(_ labelID: String, toMessage id: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            let message = try XCTUnwrap(context.fetch(request).first)
+            let labels = Label.fetchRequest()
+            labels.predicate = NSPredicate(format: "id == %@", labelID)
+            let label = try context.fetch(labels).first ?? {
+                let label = context.insertTestObject(Label.self)
+                label.id = labelID
+                label.name = labelID
+                return label
+            }()
+            message.addToLabels(label)
+            try context.save()
+        }
+    }
+
+    private func storedLabelIDs(ofMessage id: String) async throws -> Set<String> {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            let message = try XCTUnwrap(context.fetch(request).first)
+            return Set((message.labels ?? []).map(\.id))
+        }
+    }
+
+    private func setBodyText(_ text: String, forMessage id: String) async throws {
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            let message = try XCTUnwrap(context.fetch(request).first)
+            message.bodyText = text
+            try context.save()
+        }
+    }
+
+    private func storedBodyText(ofMessage id: String) async throws -> String? {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            return try context.fetch(request).first?.bodyText
+        }
+    }
+
+    private func storedMessageExists(_ id: String) async throws -> Bool {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(id)
+            return try context.count(for: request) > 0
+        }
+    }
+
+    private func abandonedRowCount() async throws -> Int {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            try context.count(for: AbandonedSyncMessage.fetchRequest())
+        }
+    }
+
     // MARK: - Fixture
 
     /// Moves a held recovery's listing start back past `SyncConfig.pagedSyncResumeMaxAge`,

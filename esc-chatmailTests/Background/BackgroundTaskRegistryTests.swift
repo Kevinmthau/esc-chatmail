@@ -155,6 +155,43 @@ final class BackgroundTaskRegistryTests: XCTestCase {
         XCTAssertTrue(run.handlerReturnedBeforeCompletion)
     }
 
+    // An expired maintenance task leaves one warning naming it, with no sync budget
+    // (architecture review 2026-11, observability-errors#5).
+    // Revert-check: dropping the `reportExpiryOnce(…)` call from
+    // `BackgroundTaskRegistry.runTaskOperation`'s expiration handler reports nothing.
+    func testRunTaskOperation_expiry_isReportedOnce() async {
+        let spy = BackgroundTaskRegistrySchedulerSpy()
+        let reports = ExpiryReports()
+        let registry = spy.makeRegistry(reportExpiry: { reports.append($0) })
+        registry.register(config: .dailyProcessing(identifier: "com.esc.inboxchat.task.expiring"), handler: { .succeeded })
+        let handlerStarted = expectation(description: "handler started")
+        let completed = expectation(description: "task completed")
+        var expire: (() -> Void)?
+
+        registry.runTaskOperation(
+            identifier: "com.esc.inboxchat.task.expiring",
+            handler: {
+                handlerStarted.fulfill()
+                let deadline = Date().addingTimeInterval(5)
+                while !Task.isCancelled, Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 2_000_000)
+                }
+                return .succeeded
+            },
+            installExpirationHandler: { expire = $0 },
+            onComplete: { _ in completed.fulfill() }
+        )
+        await fulfillment(of: [handlerStarted], timeout: 2)
+        expire?()
+        expire?()
+        await fulfillment(of: [completed], timeout: 4)
+
+        XCTAssertEqual(reports.all.count, 1, "\(reports.all)")
+        let report = reports.all.first ?? ""
+        XCTAssertTrue(report.hasPrefix("Background task task.expiring expired after "), report)
+        XCTAssertFalse(report.contains("budget"), report)
+    }
+
     // Revert-check: the order of `self.schedule(identifier)` and
     // `completionLatch.complete(success:)` in `runTaskOperation`. iOS may
     // suspend the process as soon as the task is completed, so the next

@@ -207,42 +207,16 @@ final class AttachmentPreviewCloneTests: XCTestCase {
         XCTAssertEqual(row.previewURL, previewPath)
     }
 
-    // Revert-check: the `.original` case in `MessagePersister.persistInlineAttachmentData`.
-    // Save the bytes again with `saveData` and the stored preview shares no blocks.
+    // Revert-check: the `.original` case in `MessagePersister.writeInlineParts`, the new
+    // message's writer. Write the bytes again through `writeInlinePartFile` and the stored
+    // preview shares no blocks.
     @MainActor
     func testInlinePartStoredWithItsMessage_storesItsPreviewAsAClone() async throws {
         let png = try TestImageData.encoded(as: .png, pixelSizes: [CGSize(width: 40, height: 30)])
         let messageID = "clone-inline-\(UUID().uuidString)"
-        var headers = ProcessedHeaders()
-        headers.from = "Sender <sender@example.com>"
-        headers.to = [EmailAddress(email: "recipient@example.com", displayName: nil)]
-        let processed = ProcessedMessage(
-            id: messageID,
-            gmThreadId: "thread-\(messageID)",
-            snippet: "Image",
-            cleanedSnippet: "Image",
-            internalDate: Date(),
-            headers: headers,
-            htmlBody: nil,
-            plainTextBody: "Image",
-            labelIds: ["INBOX"],
-            isUnread: true,
-            isNewsletter: false,
-            hasAttachments: true,
-            attachmentInfo: [
-                AttachmentInfo(
-                    id: "local_inline_clone_test",
-                    filename: "inline.png",
-                    mimeType: "image/png",
-                    size: png.count,
-                    contentId: "clone-inline",
-                    inlineData: png
-                )
-            ]
-        )
 
         try await MessagePersister(photoPrefetcher: { _ in }).createNewMessage(
-            processed,
+            makeInlineProcessedMessage(id: messageID, inlinePNG: png),
             labelIds: nil,
             myAliases: [normalizedEmail("recipient@example.com")],
             in: viewContext
@@ -257,7 +231,74 @@ final class AttachmentPreviewCloneTests: XCTestCase {
         XCTAssertEqual(APFSCloneProbe.mayShareBlocks(try XCTUnwrap(AttachmentPaths.fullURL(for: previewPath))), true)
     }
 
+    // Revert-check: the `.original` case in `MessagePersister.persistInlineAttachmentData`, the
+    // writer of a part added to a stored message. Save the bytes again with `saveData` and the
+    // stored preview shares no blocks.
+    @MainActor
+    func testInlinePartAddedToAStoredMessage_storesItsPreviewAsAClone() async throws {
+        let png = try TestImageData.encoded(as: .png, pixelSizes: [CGSize(width: 40, height: 30)])
+        let messageID = "clone-inline-update-\(UUID().uuidString)"
+        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let myAliases: Set<String> = [normalizedEmail("recipient@example.com")]
+        try await persister.createNewMessage(
+            makeInlineProcessedMessage(id: messageID, inlinePNG: nil),
+            labelIds: nil,
+            myAliases: myAliases,
+            in: viewContext
+        )
+        try viewContext.save()
+
+        let didUpdate = await persister.updateExistingMessage(
+            makeInlineProcessedMessage(id: messageID, inlinePNG: png),
+            labelIds: nil,
+            myAliases: myAliases,
+            in: viewContext
+        )
+
+        XCTAssertTrue(didUpdate)
+        let request = Message.fetchRequest()
+        request.predicate = NSPredicate(format: "id == %@", messageID)
+        let attachment = try XCTUnwrap(try viewContext.fetch(request).first?.attachmentsArray.first)
+        let previewPath = try XCTUnwrap(attachment.previewURL)
+        pathsToRemove.append(contentsOf: [previewPath, try XCTUnwrap(attachment.localURL)])
+        XCTAssertEqual(AttachmentPaths.loadData(from: previewPath), png)
+        XCTAssertEqual(APFSCloneProbe.mayShareBlocks(try XCTUnwrap(AttachmentPaths.fullURL(for: previewPath))), true)
+    }
+
     // MARK: - Helpers
+
+    /// A received message with one inline PNG part (`inlinePNG`), or with none.
+    private func makeInlineProcessedMessage(id messageID: String, inlinePNG png: Data?) -> ProcessedMessage {
+        var headers = ProcessedHeaders()
+        headers.from = "Sender <sender@example.com>"
+        headers.to = [EmailAddress(email: "recipient@example.com", displayName: nil)]
+        return ProcessedMessage(
+            id: messageID,
+            gmThreadId: "thread-\(messageID)",
+            snippet: "Image",
+            cleanedSnippet: "Image",
+            internalDate: Date(),
+            headers: headers,
+            htmlBody: nil,
+            plainTextBody: "Image",
+            labelIds: ["INBOX"],
+            isUnread: true,
+            isNewsletter: false,
+            hasAttachments: png != nil,
+            attachmentInfo: png.map { png in
+                [
+                    AttachmentInfo(
+                        id: "local_inline_clone_test",
+                        filename: "inline.png",
+                        mimeType: "image/png",
+                        size: png.count,
+                        contentId: "clone-inline",
+                        inlineData: png
+                    )
+                ]
+            } ?? []
+        )
+    }
 
     private struct QueuedImage {
         let objectID: NSManagedObjectID

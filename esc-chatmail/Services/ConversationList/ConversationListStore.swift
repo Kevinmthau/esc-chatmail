@@ -96,6 +96,10 @@ struct ConversationListStore {
         guard case .open(after: .some) = edge else { return [] }
         var appended: [ConversationListItem] = []
         for conversation in conversations {
+            // A page can hold a row the window has already: a search's or a contact
+            // filter's page lists a row again that a save moved past the edge after an
+            // earlier page read it (`ConversationWindowProvider.fetchFilteredWindow`). The
+            // window keeps the one it has, and the move reaches it as a live change.
             guard let item = ConversationListItem(conversation: conversation),
                   itemsByID[item.id] == nil else { continue }
             itemsByID[item.id] = item
