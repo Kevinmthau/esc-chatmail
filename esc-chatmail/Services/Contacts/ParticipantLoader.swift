@@ -21,6 +21,32 @@ final class ParticipantLoader {
     private let currentUserAliasesProvider: ((NSManagedObjectContext?, String) async -> Set<String>)?
     private let rollupCache: ParticipantRollupCache
     private let resolver: ParticipantInfoResolver
+    /// Makes the context a saved conversation's snapshot is read on, from the passed
+    /// context's coordinator (`snapshotReadContext`): by default a private-queue context on
+    /// it (`makePrivateSnapshotContext`). Nil reads on the passed context.
+    private let makeSnapshotContext: (NSPersistentStoreCoordinator) -> NSManagedObjectContext?
+    /// The snapshot read under way for each conversation, so a row and a chat header
+    /// asking at once read it once (`fetchConversationParticipantSnapshot`).
+    private var snapshotsInFlight: [SnapshotKey: InFlightSnapshotRead] = [:]
+
+    private struct SnapshotKey: Hashable {
+        let conversationObjectID: NSManagedObjectID
+        let currentUserEmail: String
+        /// The aliases the read leaves out: a caller that knows a newer set does not take a
+        /// read made with the old one.
+        let currentUserAliases: Set<String>
+        let fallbackDisplayName: String?
+    }
+
+    /// A snapshot read under way, and the rollup tracker's mark when it was asked for. A
+    /// later caller joins it only while the tracker's mark is still that one: a read that
+    /// began before an invalidation handed its result to a load that asked after it, which
+    /// then stored it under its own, later mark, so the rollup cache took a name from before
+    /// the change as current (architecture review 2026-11, conversation-list-ui#1's review).
+    private struct InFlightSnapshotRead {
+        let mark: ParticipantRollupDependencyMark
+        let task: Task<ConversationParticipantSnapshot, Never>
+    }
 
     init(
         personCache: PersonCache = .shared,
@@ -32,8 +58,10 @@ final class ParticipantLoader {
         photoLoader: (@Sendable ([String]) async -> [ProfilePhoto])? = nil,
         rollupDependencyTracker: any ParticipantRollupDependencyTracking = ParticipantRollupDependencyTracker.shared,
         participantRollupCacheTTL: TimeInterval = 300,
-        maxParticipantRollupCacheEntries: Int = 600
+        maxParticipantRollupCacheEntries: Int = 600,
+        makeSnapshotContext: @escaping (NSPersistentStoreCoordinator) -> NSManagedObjectContext? = ParticipantLoader.makePrivateSnapshotContext(on:)
     ) {
+        self.makeSnapshotContext = makeSnapshotContext
         self.currentUserAliasesProvider = currentUserAliasesProvider
         self.rollupCache = ParticipantRollupCache(
             rollupDependencyTracker: rollupDependencyTracker,
@@ -314,10 +342,19 @@ final class ParticipantLoader {
     /// jacob.laycock@…), so a sender the header named showed as "Unknown Contact" there. The
     /// sheet's own email list also excluded only the primary address, so it listed the user's
     /// send-as aliases, which the header leaves out.
+    ///
+    /// The participants are resolved `batchSize` at a time, as a list's senders are
+    /// (`resolveSenders`), and `onProgress` is given those resolved so far after each batch
+    /// but the last: a group of hundreds of To and Cc addresses opened a sheet that stayed
+    /// empty until the last of them was asked of Contacts (architecture review 2026-11,
+    /// gap-message-shape-extremes#2). Once the calling task is cancelled the rest is not
+    /// resolved, and the result is short: the caller checks before it uses it.
     func resolveParticipants(
         inConversation conversationObjectID: NSManagedObjectID,
         context: NSManagedObjectContext,
-        currentUserEmail: String
+        currentUserEmail: String,
+        batchSize: Int = ParticipantLoader.senderResolutionBatchSize,
+        onProgress: (([ResolvedParticipant]) -> Void)? = nil
     ) async -> [ResolvedParticipant] {
         let currentUserAliases = await loadCurrentUserAliases(
             currentUserEmail: currentUserEmail,
@@ -334,7 +371,9 @@ final class ParticipantLoader {
         return await resolver.resolveParticipants(
             for: snapshot.emails,
             storedDisplayNamesByEmail: snapshot.storedDisplayNamesByEmail,
-            headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail
+            headerDisplayNamesByEmail: snapshot.headerDisplayNamesByEmail,
+            inBatchesOf: batchSize,
+            onProgress: { onProgress?($0) }
         )
     }
 
@@ -366,14 +405,17 @@ final class ParticipantLoader {
             currentUserEmail: currentUserEmail,
             context: context
         )
-        let senders: (emails: [String], headerDisplayNamesByEmail: [String: String]) = await context.perform {
-            guard let conversation = try? context.existingObject(with: conversationObjectID) as? Conversation,
+        // Read off the main thread like the snapshot (`snapshotReadContext`): a list's
+        // senders are every message's, through a DISTINCT fetch over all of them.
+        let readContext = await snapshotReadContext(for: conversationObjectID, passed: context)
+        let senders: (emails: [String], headerDisplayNamesByEmail: [String: String]) = await readContext.perform {
+            guard let conversation = try? readContext.existingObject(with: conversationObjectID) as? Conversation,
                   !conversation.isDeleted else {
                 return ([], [:])
             }
 
             let emails = ConversationParticipantExtractor.nonMeSenderEmails(
-                in: context,
+                in: readContext,
                 conversation: conversation,
                 currentUserEmail: currentUserEmail,
                 currentUserAliases: currentUserAliases
@@ -381,7 +423,7 @@ final class ParticipantLoader {
             return (
                 emails,
                 ConversationParticipantExtractor.headerDisplayNamesByEmail(
-                    in: context,
+                    in: readContext,
                     conversation: conversation,
                     participantEmails: emails
                 )
@@ -397,9 +439,11 @@ final class ParticipantLoader {
         )
     }
 
-    /// How many of a mailing list's senders `resolveSenders` resolves before it hands over
-    /// what it has. Small enough that the first rows come after a few Contacts queries, and
-    /// more than the senders of nearly every list, so those are still resolved in one go.
+    /// How many of a mailing list's senders (`resolveSenders`), or of a group's participants
+    /// (`resolveParticipants(inConversation:…)`), are resolved before what there is is handed
+    /// over. Small enough that the first rows come after a few Contacts queries, and more than
+    /// the senders of nearly every list and the people of nearly every group, so those are
+    /// still resolved in one go.
     nonisolated static let senderResolutionBatchSize = 25
 
     /// Extracts non-me participant emails from a conversation, deduplicated
@@ -430,7 +474,103 @@ final class ParticipantLoader {
 
     // MARK: - Private Helpers
 
+    /// The context the private-queue snapshot read is made on by default: a context of
+    /// its own on the passed context's coordinator, with the app's merge policy (a context
+    /// built by hand must set it; this one is never saved). It is handed the coordinator,
+    /// which `snapshotReadContext` reads on the passed context's queue, and reads no property
+    /// of the passed context itself.
+    nonisolated static func makePrivateSnapshotContext(on coordinator: NSPersistentStoreCoordinator) -> NSManagedObjectContext {
+        let snapshotContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        snapshotContext.persistentStoreCoordinator = coordinator
+        snapshotContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        return snapshotContext
+    }
+
+    /// Where a conversation's snapshot is read. A saved conversation is read on a
+    /// private-queue context (`makeSnapshotContext`), off the main thread: the snapshot
+    /// walks the participants and makes a DISTINCT fetch of the From names over every
+    /// message of the conversation, with no limit, and the list and the chat header pass
+    /// the view context, so until 2026-11-28 that ran on the main thread for every row
+    /// that missed the rollup cache and every chat opened (architecture review 2026-11,
+    /// conversation-list-ui#1; scalability `row-header-distinct-sender-scan`).
+    ///
+    /// The passed context reads it where the store cannot answer: a temporary ID, a child
+    /// context (its parent's unsaved changes are not in the store, and `hasChanges` below
+    /// asks the child alone), and a conversation the passed context holds unsaved changes
+    /// to. That last routing is defensive: no caller is known to reach it. An optimistic
+    /// send obtains permanent IDs and saves the view context in one synchronous main-actor
+    /// stretch (`GmailSendService.createOptimisticMessage`), so the list and the chat never
+    /// see its conversation unsaved; and an edit of an existing Person's name does not mark
+    /// the conversation changed, so such an edit is not read until it is saved, as a sync's
+    /// is not.
+    ///
+    /// The passed context's `parent` and coordinator are read inside its `perform`, with the
+    /// question about the conversation: read outside it they are on its queue only for a
+    /// main-queue context. Every caller passes the view context today, and nothing pins this:
+    /// a private-queue context's `parent` read from the main thread did not trap under
+    /// `-com.apple.CoreData.ConcurrencyDebug 1` (iOS 27.0 simulator, 2026-11-29). A child
+    /// context's coordinator is the root's, not nil, so it is asked apart.
+    private func snapshotReadContext(
+        for conversationObjectID: NSManagedObjectID,
+        passed context: NSManagedObjectContext
+    ) async -> NSManagedObjectContext {
+        guard !conversationObjectID.isTemporaryID else { return context }
+        let passed = await context.perform {
+            (
+                isChild: context.parent != nil,
+                coordinator: context.persistentStoreCoordinator,
+                hasUnsavedChanges: context.registeredObject(for: conversationObjectID)?.hasChanges == true
+            )
+        }
+        guard !passed.isChild,
+              !passed.hasUnsavedChanges,
+              let coordinator = passed.coordinator,
+              let snapshotContext = makeSnapshotContext(coordinator) else {
+            return context
+        }
+        return snapshotContext
+    }
+
+    /// The snapshot of one conversation, read once for concurrent callers: a row and the
+    /// chat header asking for the same conversation share the read in flight, while the
+    /// rollup tracker has not moved since it was asked for (`InFlightSnapshotRead`).
     private func fetchConversationParticipantSnapshot(
+        conversationObjectID: NSManagedObjectID,
+        in context: NSManagedObjectContext,
+        currentUserEmail: String,
+        currentUserAliases: Set<String>,
+        fallbackDisplayName: String?
+    ) async -> ConversationParticipantSnapshot {
+        let key = SnapshotKey(
+            conversationObjectID: conversationObjectID,
+            currentUserEmail: EmailNormalizer.normalize(currentUserEmail),
+            currentUserAliases: currentUserAliases,
+            fallbackDisplayName: fallbackDisplayName
+        )
+        let mark = rollupCache.dependencyMark()
+        if let inFlight = snapshotsInFlight[key], inFlight.mark == mark {
+            return await inFlight.task.value
+        }
+        let read = Task { @MainActor [self] in
+            let readContext = await snapshotReadContext(for: conversationObjectID, passed: context)
+            return await Self.readSnapshot(
+                conversationObjectID: conversationObjectID,
+                in: readContext,
+                currentUserEmail: currentUserEmail,
+                currentUserAliases: currentUserAliases,
+                fallbackDisplayName: fallbackDisplayName
+            )
+        }
+        snapshotsInFlight[key] = InFlightSnapshotRead(mark: mark, task: read)
+        let snapshot = await read.value
+        // Only this read's own entry: a newer read for the key may have replaced it.
+        if snapshotsInFlight[key]?.task == read {
+            snapshotsInFlight[key] = nil
+        }
+        return snapshot
+    }
+
+    private nonisolated static func readSnapshot(
         conversationObjectID: NSManagedObjectID,
         in context: NSManagedObjectContext,
         currentUserEmail: String,

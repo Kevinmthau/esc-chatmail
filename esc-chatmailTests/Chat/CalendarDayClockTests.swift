@@ -115,15 +115,19 @@ final class CalendarDayClockTests: XCTestCase {
         XCTAssertEqual(timeZoneRereads, 0)
     }
 
-    /// Only the rows' timestamp leaf reads the day, and only the two lists set it, on their
-    /// `List` through the modifier that holds the clock: never the open chat or the split view
-    /// around it, whose rows must not change after they mount, never through
-    /// `ConversationSnapshot`, and never from a clock the list view holds, whose publish re-runs
-    /// that view's body and with it the iOS list's `navigationDestination`.
+    /// Only the timestamp leaves read the day: the rows' (`ConversationRowTimestamp`), and in the
+    /// transcript the bubbles' (`MessageMetadata`) and the time lines' labels
+    /// (`ChatTimestampSeparator`; gap-wall-clock-time#5's rest). The two lists set it on their
+    /// `List`, and the transcript on its own scroll view, each through the modifier that holds
+    /// the clock: never the open chat's body or the split view around it, whose rows must not
+    /// change after they mount, never through `ConversationSnapshot`, and never from a clock
+    /// the list view holds, whose publish re-runs that view's body and with it the iOS list's
+    /// `navigationDestination`.
     ///
-    /// HONEST SCOPE: from source. SwiftUI's redraw of the leaf at a new day is not observed
-    /// here; nothing in the test host shows a list across midnight.
-    func testDay_isReadByTheRowTimestampAlone_andSetOnTheTwoLists() throws {
+    /// HONEST SCOPE: from source. SwiftUI's redraw of a leaf at a new day is not observed here,
+    /// and that a new day re-evaluates no bubble around its timestamp is SwiftUI's environment
+    /// tracking, not measured; nothing in the test host shows a list or a chat across midnight.
+    func testDay_isReadByTheTimestampLeavesAlone_andSetOnTheListsAndTheTranscript() throws {
         // Revert-check: the row drawing `Text(TimestampFormatter.format(date))` itself again
         // fails this, and so does a list holding the clock as a `@StateObject` again.
         let leaf = try repositorySource("esc-chatmail/Views/Chat/ConversationRowTimestamp.swift")
@@ -135,7 +139,9 @@ final class CalendarDayClockTests: XCTestCase {
 
         for list in [
             "esc-chatmail/Views/Main/ConversationListView.swift",
-            "esc-chatmail/Platform/MacConversationSidebar.swift"
+            "esc-chatmail/Platform/MacConversationSidebar.swift",
+            // The transcript's own, on its scroll view (gap-wall-clock-time#5's rest).
+            "esc-chatmail/Views/Chat/ChatMessagesView.swift"
         ] {
             XCTAssertTrue(try repositorySource(list).contains(".calendarDayClock()"), list)
         }
@@ -154,9 +160,18 @@ final class CalendarDayClockTests: XCTestCase {
             }
         }
         XCTAssertEqual(readers, [
+            "esc-chatmail/Views/Chat/ChatTimestampSeparator.swift",
             "esc-chatmail/Views/Chat/ConversationRowTimestamp.swift",
-            "esc-chatmail/Views/Components/CalendarDayClockModifier.swift"
+            "esc-chatmail/Views/Components/CalendarDayClockModifier.swift",
+            "esc-chatmail/Views/Components/MessageMetadata.swift"
         ])
+        // The transcript's leaves draw their labels from the day, never a bare `format(date)`.
+        // Revert-check: `MessageMetadata` drawing `Text(TimestampFormatter.format(date))` again
+        // fails this.
+        let metadata = try repositorySource("esc-chatmail/Views/Components/MessageMetadata.swift")
+        XCTAssertTrue(metadata.contains("TimestampFormatter.format(date, now: Date(), calendar: calendarDay.calendar)"))
+        let separator = try repositorySource("esc-chatmail/Views/Chat/ChatTimestampSeparator.swift")
+        XCTAssertTrue(separator.contains("calendar: calendarDay.calendar,"))
     }
 
     // MARK: - Helpers
