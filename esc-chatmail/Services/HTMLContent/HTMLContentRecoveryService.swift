@@ -244,7 +244,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
                 source: "provider_fetch",
                 detail: "provider=gmail format=full failure_reason=recovery_timed_out_\(Int(recoveryNetworkTimeout.rounded()))s"
             )
-            Log.warning("Recovery for message \(messageId) timed out after \(Int(recoveryNetworkTimeout.rounded()))s", category: .ui)
+            Log.warning("Recovery for message \(hashed: messageId) timed out after \(Int(recoveryNetworkTimeout.rounded()))s", category: .ui)
             return .failed
         }
     }
@@ -513,7 +513,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
                 duration: CFAbsoluteTimeGetCurrent() - fetchStart,
                 detail: "provider=gmail format=full failure_reason=\(errorCode)"
             )
-            Log.warning("Failed to recover HTML for \(messageId): \(errorCode)", category: .ui)
+            Log.warning("Failed to recover HTML for \(hashed: messageId): \(unredacted: errorCode)", category: .ui)
             return .failed
         }
     }
@@ -688,7 +688,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
             let attachmentData = try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
             return TransferEncodingDecoder.fetchedBodyText(attachmentData, headers: headers)
         } catch {
-            Log.warning("Failed to fetch large body \(attachmentId) for message \(messageId): \(error)", category: .ui)
+            Log.warning("Failed to fetch large body \(hashed: attachmentId) for message \(hashed: messageId): \(error: error)", category: .ui)
             return nil
         }
     }

@@ -619,7 +619,7 @@ actor SyncFailureTracker {
                     } else if failedSet.contains(record.gmailMessageId) {
                         let retryCount = record.retryCount + 1
                         if retryCount >= cap {
-                            Log.warning("Giving up on abandoned message \(Log.hashIdentifier(record.gmailMessageId)) after \(retryCount) retries; kept as exhausted", category: .sync)
+                            Log.warning("Giving up on abandoned message \(hashed: record.gmailMessageId) after \(retryCount) retries; kept as exhausted", category: .sync)
                             record.retryCount = cap
                             record.state = AbandonedSyncMessage.State.exhausted.rawValue
                             record.reason = "Drain retries exhausted"
