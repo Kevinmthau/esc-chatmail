@@ -30,9 +30,13 @@ struct SyncFailureStrikes: Equatable, Sendable {
 /// - No known last strike, or a clock that reads earlier than it, counts. A
 ///   clock set back by hours would otherwise keep every run "too soon" until
 ///   it caught up, and the hold would become that wedge.
-/// - Only the incremental slice path is spaced. A held initial sync or history
-///   recovery re-lists its whole window on every rerun, so spacing their
-///   strikes without spacing their reruns would multiply those listings.
+/// - Only the incremental slice path is spaced. That was chosen while a held
+///   initial sync or history recovery re-listed its whole window on every
+///   rerun, when spacing their strikes without spacing their reruns would have
+///   multiplied those listings. Since sync-engine#5 a held rerun lists nothing
+///   and retries the ledger alone (`PagedSyncProgress.heldCompletion`), so
+///   spacing them too is possible and is an open decision; until it is made,
+///   an outage can spend their three strikes in about three periodic runs.
 enum SyncFailureStrikePolicy {
     enum Spacing: Equatable, Sendable {
         /// Every failing run is a strike (history recovery).

@@ -32,9 +32,10 @@ struct SyncWindowCheckpoint: Equatable, Sendable {
 ///
 /// The same row carries the run's page progress (`PagedSyncProgress`, step 8),
 /// staged by each page's completion into that page's save. A held completion
-/// stages the window again without it (the retry lists the window again from
-/// its first page, its failures now in the ledger), and the advancing save
-/// clears the row.
+/// stages it with its listing ended where its failures reached the ledger
+/// (`PagedSyncProgress.heldCompletion`: the retry lists nothing and retries
+/// the ledger), else the window alone (the retry lists it again from its
+/// first page), and the advancing save clears the row.
 ///
 /// `pendingMessageIdsJSON` is the kind-discriminated payload slot in the
 /// immutable v3 schema; `startHistoryId` and `pageToken` are always nil, so
