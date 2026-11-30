@@ -494,17 +494,17 @@ final class PerformanceRegressionTests: XCTestCase {
     private static func makeThreadFetchRequest(for conversation: Conversation) -> NSFetchRequest<Message> {
         let request = NSFetchRequest<Message>(entityName: "Message")
         request.sortDescriptors = [NSSortDescriptor(keyPath: \Message.internalDate, ascending: true)]
-        request.predicate = NSPredicate(
-            format: "conversation == %@ AND NOT (ANY labels.id == %@)",
-            conversation,
-            "DRAFT"
-        )
+        // DRAFT is a flag since model 10 (`SystemLabel`), and the transcript reads no
+        // `labels`, so nothing joins or prefetches them.
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate(format: "conversation == %@", conversation),
+            MessagePredicates.excludingDrafts
+        ])
         request.fetchBatchSize = CoreDataConfig.fetchBatchSize
         request.relationshipKeyPathsForPrefetching = [
             "participants",
             "participants.person",
-            "attachments",
-            "labels"
+            "attachments"
         ]
         return request
     }

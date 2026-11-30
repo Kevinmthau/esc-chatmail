@@ -33,7 +33,15 @@ import CoreData
 ///   stale one. IMPORTANT, CHAT and the categories set nothing either:
 ///   nothing reads them from the store.
 /// - It runs only on a SQLite store, which batch requests need. An in-memory
-///   store is always new, so it has nothing to convert.
+///   store is always new, so it has nothing to convert. A store the load
+///   reported and the coordinator does not hold is a failure, never a store
+///   with nothing to convert: answered empty, the load would attach a store
+///   still on the joins.
+/// - The store is named in the update record (`StoreUpdateRecord`, through
+///   `beforeConverting`) before the first flag is set. The migration has
+///   already committed model 10's header, so without the record a kill from
+///   here on leaves a store every launch reads as compatible, and the rest of
+///   the conversion runs with none of the update's guards.
 ///
 /// Measured on a v9 S2 store (120,000 messages, 97,031 in INBOX, 277,080 label
 /// join rows), migrated and converted as the load does it (throwaway probe,
@@ -62,24 +70,29 @@ enum SystemLabelFlagConversion {
 
     /// Converts the store at `storeURL` in `coordinator` if it still holds a
     /// system `Label` row. Call before anything else uses the store; it
-    /// blocks the calling thread. Throws when a read or a batch request
-    /// failed, after which the store is part converted and the next run
-    /// finishes it.
+    /// blocks the calling thread. Throws when the coordinator does not hold
+    /// the store, or a read or a batch request failed, after which the store
+    /// is part converted and the next run finishes it.
+    ///
+    /// - Parameter beforeConverting: Called with the store's identifier
+    ///   (`NSStoreUUIDKey`) once there is something to convert, before
+    ///   anything is changed.
     static func convertIfNeeded(
         storeAt storeURL: URL?,
-        in coordinator: NSPersistentStoreCoordinator
+        in coordinator: NSPersistentStoreCoordinator,
+        beforeConverting: (String?) -> Void = { _ in }
     ) throws -> Outcome {
-        guard let storeURL,
-              let store = coordinator.persistentStore(for: storeURL),
-              store.type == NSSQLiteStoreType else {
-            return Outcome()
+        guard let storeURL, let store = coordinator.persistentStore(for: storeURL) else {
+            throw CoreDataError.storeNotAttached
         }
+        guard store.type == NSSQLiteStoreType else { return Outcome() }
         let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         context.persistentStoreCoordinator = coordinator
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         context.undoManager = nil
 
         return try context.performAndWait {
+            try CoreDataStack.requireAttachedStore(in: context)
             let systemRows = NSFetchRequest<NSManagedObjectID>(entityName: "Label")
             systemRows.predicate = NSPredicate(format: "id IN %@", SystemLabel.reservedIDs)
             systemRows.resultType = .managedObjectIDResultType
@@ -87,6 +100,7 @@ enum SystemLabelFlagConversion {
             guard try !context.fetch(systemRows).isEmpty else {
                 return Outcome()
             }
+            beforeConverting(store.identifier)
 
             var outcome = Outcome()
             for label in SystemLabel.allCases {

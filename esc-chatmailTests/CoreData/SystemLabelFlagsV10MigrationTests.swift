@@ -15,7 +15,9 @@ import XCTest
 /// before. The conversion can be run again: on a converted store it changes
 /// nothing, and on one a kill left part done it sets only the flags still
 /// NO. A conversion that fails detaches the store and latches a load error a
-/// retry can clear.
+/// retry can clear. The store keeps its identifier through the migration,
+/// which the update record is keyed by (`StoreUpdateRecord`), and every index
+/// model 10 declares.
 ///
 /// HONEST SCOPE: the v9 store is written with model 9's own model, with
 /// entity-name insertion and KVC, as `InverselessSelfEdgeV9MigrationTests`
@@ -54,6 +56,9 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
     /// every flag NO and its system rows and joins in place.
     func testV9Store_loadedThroughTheStack_migratesAndConvertsSystemLabelsToFlags() async throws {
         let storeURL = try makeV9Store()
+        let v9Identifier = try XCTUnwrap(try storeHeader(at: storeURL)[NSStoreUUIDKey] as? String)
+        let v9Indexes = try StoreSchemaInspection.indexNames(inStoreAt: storeURL)
+        let v9RootPages = try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
 
         let stack = CoreDataStack(
             unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL)
@@ -108,6 +113,29 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
                 ["inbox-unread", "sent", "read-locally", "unlabelled"]
             )
         }
+
+        // The update record is keyed by the identifier the header held before the migration.
+        XCTAssertEqual(container.persistentStoreCoordinator.persistentStores.first?.identifier, v9Identifier)
+
+        // Model 10 adds columns and declares no new index. On the iOS 27.0 simulator ZMESSAGE
+        // is altered in place; a runtime that rebuilds it (iOS 26 rebuilt ZATTACHMENT for
+        // model 9) may drop an OS's per-column twins, and nothing else.
+        for store in container.persistentStoreCoordinator.persistentStores {
+            try container.persistentStoreCoordinator.remove(store)
+        }
+        let v10Indexes = try StoreSchemaInspection.indexNames(inStoreAt: storeURL)
+        let rebuilt = StoreSchemaInspection.rebuiltTables(
+            before: v9RootPages,
+            after: try StoreSchemaInspection.tableRootPages(inStoreAt: storeURL)
+        )
+        let report = StoreSchemaInspection.indexChangeReport(before: v9Indexes, after: v10Indexes, rebuiltTables: rebuilt)
+        print("V10-MIGRATION \(report)")
+        StoreSchemaInspection.assertMigrationKeptIndexes(
+            declaredBy: container.managedObjectModel,
+            before: v9Indexes,
+            after: v10Indexes,
+            report: report
+        )
     }
 
     /// Revert-check: the `systemRows` check in
@@ -122,7 +150,9 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
         let coordinator = stack.persistentContainer.persistentStoreCoordinator
         try await stack.waitForStoreToLoad(timeout: 10)
 
-        let again = try SystemLabelFlagConversion.convertIfNeeded(storeAt: storeURL, in: coordinator)
+        let again = try SystemLabelFlagConversion.convertIfNeeded(storeAt: storeURL, in: coordinator) { _ in
+            XCTFail("A converted store has nothing to name in the update record")
+        }
 
         XCTAssertEqual(again, SystemLabelFlagConversion.Outcome())
         XCTAssertFalse(again.convertedAnything)
@@ -138,7 +168,7 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
         let storeURL = try makeV9Store()
         let stack = CoreDataStack(
             unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
-            convertSystemLabels: { _, _ in SystemLabelFlagConversion.Outcome() }
+            convertSystemLabels: { _, _, _ in SystemLabelFlagConversion.Outcome() }
         )
         let container = stack.persistentContainer
         try await stack.waitForStoreToLoad(timeout: 10)
@@ -185,11 +215,15 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
         let failures = FailureBudget(count: 1)
         let stack = CoreDataStack(
             unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
-            convertSystemLabels: { url, coordinator in
+            convertSystemLabels: { url, coordinator, beforeConverting in
                 if failures.spend() {
                     throw NSError(domain: NSSQLiteErrorDomain, code: 10)
                 }
-                return try SystemLabelFlagConversion.convertIfNeeded(storeAt: url, in: coordinator)
+                return try SystemLabelFlagConversion.convertIfNeeded(
+                    storeAt: url,
+                    in: coordinator,
+                    beforeConverting: beforeConverting
+                )
             }
         )
         let container = stack.persistentContainer
@@ -214,6 +248,129 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
             inInbox.predicate = SystemLabel.inbox.predicate()
             XCTAssertEqual(try context.count(for: inInbox), 2)
         }
+    }
+
+    /// The conversion names the store in the update record once it has something to convert
+    /// and before it changes anything, so a kill at any point of it leaves the store named.
+    ///
+    /// Revert-check: the `beforeConverting(store.identifier)` call in
+    /// `SystemLabelFlagConversion.convertIfNeeded` (never called); moved after the batch
+    /// delete, it is called with the flags set and the rows gone.
+    func testConversion_namesTheStoreBeforeChangingAnything() async throws {
+        let storeURL = try makeV9Store()
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
+            convertSystemLabels: { _, _, _ in SystemLabelFlagConversion.Outcome() }
+        )
+        let container = stack.persistentContainer
+        try await stack.waitForStoreToLoad(timeout: 10)
+        let storeIdentifier = try XCTUnwrap(container.persistentStoreCoordinator.persistentStores.first?.identifier)
+        let observer = container.newBackgroundContext()
+        var named: [String?] = []
+        var stateWhenNamed: (inboxFlags: Int, systemRows: Int)?
+
+        _ = try SystemLabelFlagConversion.convertIfNeeded(
+            storeAt: storeURL,
+            in: container.persistentStoreCoordinator
+        ) { identifier in
+            named.append(identifier)
+            stateWhenNamed = observer.performAndWait {
+                let inInbox = NSFetchRequest<Message>(entityName: "Message")
+                inInbox.predicate = SystemLabel.inbox.predicate()
+                let systemRows = NSFetchRequest<Label>(entityName: "Label")
+                systemRows.predicate = NSPredicate(format: "id IN %@", SystemLabel.reservedIDs)
+                return ((try? observer.count(for: inInbox)) ?? -1, (try? observer.count(for: systemRows)) ?? -1)
+            }
+        }
+
+        XCTAssertEqual(named, [storeIdentifier])
+        XCTAssertEqual(stateWhenNamed?.inboxFlags, 0, "No flag was set yet")
+        XCTAssertEqual(stateWhenNamed?.systemRows, 7, "No system row was removed yet")
+    }
+
+    /// A load whose conversion stops part-way (a kill, here a failure) leaves a store whose
+    /// header already names model 10: read alone, the preflight calls it compatible, and the
+    /// rest of the update would run with none of its guards. The update record names it, so
+    /// the preflight reads it as one to migrate, and the load that finishes the conversion
+    /// removes the record.
+    ///
+    /// Revert-check: the `storeUpdateRecord?.markStarted` call in
+    /// `CoreDataStack.convertSystemLabelsBeforeAnyRead` (nothing is named after the failure);
+    /// and `storeUpdateRecord?.clear()` in `CoreDataStack.startClaimedStoreLoad` (the record
+    /// outlives the load that finished).
+    func testLoad_conversionStoppedPartWay_leavesTheStoreNamed_andTheLoadThatFinishesItClearsIt() async throws {
+        let storeURL = try makeV9Store()
+        let suiteName = "SystemLabelFlagsV10MigrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
+        let failures = FailureBudget(count: 1)
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
+            storeUpdateRecord: updateRecord,
+            convertSystemLabels: { url, coordinator, beforeConverting in
+                if failures.spend() {
+                    beforeConverting(url.flatMap { coordinator.persistentStore(for: $0)?.identifier })
+                    throw NSError(domain: NSSQLiteErrorDomain, code: 10)
+                }
+                return try SystemLabelFlagConversion.convertIfNeeded(
+                    storeAt: url,
+                    in: coordinator,
+                    beforeConverting: beforeConverting
+                )
+            }
+        )
+        let container = stack.persistentContainer
+        do {
+            try await stack.waitForStoreToLoad(timeout: 10)
+            XCTFail("The load should have failed")
+        } catch CoreDataError.storeLoadFailed {}
+
+        let header = try storeHeader(at: storeURL)
+        let storeIdentifier = try XCTUnwrap(header[NSStoreUUIDKey] as? String)
+        XCTAssertEqual(updateRecord.entry()?.storeIdentifier, storeIdentifier)
+        func verdict(_ unfinishedUpdate: @escaping (String) -> Bool) -> StoreMigrationPreflight.Verdict {
+            StoreMigrationPreflight.verdict(
+                forStoreMetadata: header,
+                currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
+                currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+                unfinishedUpdate: unfinishedUpdate
+            )
+        }
+        XCTAssertEqual(verdict { _ in false }, .compatible(storeIdentifier: storeIdentifier), "The migration committed model 10's header")
+        guard case .needsMigration = verdict({ updateRecord.isUnfinished(storeIdentifier: $0) }) else {
+            return XCTFail("A store whose update did not finish must read as one to migrate")
+        }
+
+        stack.retryLoadAfterFailure()
+        try await stack.waitForStoreToLoad(timeout: 10)
+
+        XCTAssertNil(updateRecord.entry())
+        let context = container.newBackgroundContext()
+        try await context.perform {
+            let inInbox = NSFetchRequest<Message>(entityName: "Message")
+            inInbox.predicate = SystemLabel.inbox.predicate()
+            XCTAssertEqual(try context.count(for: inInbox), 2)
+        }
+    }
+
+    /// A store the load reported and the coordinator does not hold is a failure: answered as
+    /// nothing to convert, the load would attach a store still on the joins.
+    ///
+    /// Revert-check: the `throw` in `SystemLabelFlagConversion.convertIfNeeded`'s store
+    /// lookup (answer `Outcome()` there).
+    func testConversion_storeTheCoordinatorDoesNotHold_throws() async throws {
+        let storeURL = try makeV9Store()
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL),
+            convertSystemLabels: { _, _, _ in SystemLabelFlagConversion.Outcome() }
+        )
+        let coordinator = stack.persistentContainer.persistentStoreCoordinator
+        try await stack.waitForStoreToLoad(timeout: 10)
+        let elsewhere = storeURL.deletingLastPathComponent().appendingPathComponent("Elsewhere.sqlite")
+
+        XCTAssertThrowsError(try SystemLabelFlagConversion.convertIfNeeded(storeAt: elsewhere, in: coordinator))
+        XCTAssertThrowsError(try SystemLabelFlagConversion.convertIfNeeded(storeAt: nil, in: coordinator))
     }
 
     // MARK: - Helpers
@@ -290,6 +447,15 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
             }
         }
         return storeURL
+    }
+
+    /// The store file's header, read with the store detached.
+    private func storeHeader(at storeURL: URL) throws -> [String: Any] {
+        try NSPersistentStoreCoordinator.metadataForPersistentStore(
+            ofType: NSSQLiteStoreType,
+            at: storeURL,
+            options: nil
+        )
     }
 
     private func loadModel(named name: String) throws -> NSManagedObjectModel {

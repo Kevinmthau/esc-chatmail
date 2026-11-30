@@ -585,14 +585,16 @@ extension VirtualScrollState {
             .count
     }
 
-    /// The flags as last saved; an unsaved message has none, and is read as
-    /// it is. A NULL flag is NO (`SystemLabel`).
+    /// The flags as last saved. Where the context holds no saved value of
+    /// them (an unsaved message, or a deleted one it never read), the message
+    /// is read as it is, as `labels` was before model 10. A NULL flag is NO
+    /// (`SystemLabel`): it is `NSNull` among the committed values.
     private func wasVisibleInChatBeforeDeletion(_ message: Message) -> Bool {
         let excludedKeys = SystemLabel.chatExcluded.map(\.attributeName)
-        guard !message.objectID.isTemporaryID else {
+        let committed = message.committedValues(forKeys: excludedKeys)
+        guard excludedKeys.allSatisfy({ committed[$0] != nil }) else {
             return isVisibleInChat(message)
         }
-        let committed = message.committedValues(forKeys: excludedKeys)
         return !excludedKeys.contains { (committed[$0] as? Bool) == true }
     }
 

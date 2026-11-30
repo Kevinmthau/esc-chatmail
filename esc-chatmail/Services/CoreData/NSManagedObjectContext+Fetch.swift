@@ -284,29 +284,29 @@ enum MessagePredicates {
         )
     }
 
-    /// A system label's flag (`SystemLabel`), else a join with the user label.
-    static func hasLabel(_ labelId: String) -> NSPredicate {
-        if let systemLabel = SystemLabel(rawValue: labelId) {
-            return systemLabel.predicate()
-        }
-        return NSPredicate(format: "ANY labels.id == %@", labelId)
+    /// The messages that carry a system label: its flag (`SystemLabel`).
+    ///
+    /// Takes the label's type, not an ID: an ID that is reserved and has no
+    /// flag (UNREAD, IMPORTANT, CHAT, the categories) has no row and no join
+    /// since model 10, so as `ANY labels.id == …` it would match nothing and
+    /// raise nothing. UNREAD is `isUnread` (`unread`); the others are not
+    /// stored. A user label's predicate is a join of its own, which nothing
+    /// asks for yet.
+    static func hasLabel(_ label: SystemLabel) -> NSPredicate {
+        label.predicate()
     }
 
-    /// A system label's flag (`SystemLabel`), else a SUBQUERY: `NONE` over
-    /// `labels` dropped messages with no labels on SQLite (see
-    /// `notInExcludedMailbox`).
-    static func notHavingLabel(_ labelId: String) -> NSPredicate {
-        if let systemLabel = SystemLabel(rawValue: labelId) {
-            return systemLabel.predicate(present: false)
-        }
-        return NSPredicate(format: "SUBQUERY(labels, $label, $label.id == %@).@count == 0", labelId)
+    /// The messages that do not carry a system label, those whose flag is
+    /// NULL included (`SystemLabel.predicate(present:)`).
+    static func notHavingLabel(_ label: SystemLabel) -> NSPredicate {
+        label.predicate(present: false)
     }
 
     static let unread = NSPredicate(format: "isUnread == YES")
     static let read = NSPredicate(format: "isUnread == NO")
-    static let inbox = hasLabel("INBOX")
-    static let drafts = hasLabel("DRAFT")
-    static let excludingDrafts = notHavingLabel("DRAFT")
+    static let inbox = hasLabel(.inbox)
+    static let drafts = hasLabel(.draft)
+    static let excludingDrafts = notHavingLabel(.draft)
 
     static func olderThan(_ date: Date) -> NSPredicate {
         NSPredicate(format: "internalDate < %@", date as CVarArg)

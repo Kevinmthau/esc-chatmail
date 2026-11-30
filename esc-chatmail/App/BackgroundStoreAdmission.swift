@@ -58,16 +58,19 @@ enum BackgroundStoreAdmission: Equatable, Sendable {
     }
 
     /// The app's store: its default URL (read without creating the container), this build's
-    /// model, and the shared failure record. The two parameters are for tests; the bootstrap
-    /// takes the defaults.
+    /// model, and the shared failure and update records. A store whose update started and was
+    /// not seen to finish (`StoreUpdateRecord`) is declined as one to migrate, though its header
+    /// already names this model. The parameters are for tests; the bootstrap takes the defaults.
     static func forProductionStore(
         storeURL: URL = CoreDataStack.defaultStoreURL,
-        failureRecord: StoreLoadFailureRecord = .shared
+        failureRecord: StoreLoadFailureRecord = .shared,
+        updateRecord: StoreUpdateRecord = .shared
     ) -> BackgroundStoreAdmission {
         let verdict = StoreMigrationPreflight.verdict(
             forStoreAt: storeURL,
             currentModelVersionHashes: StoreMigrationPreflight.currentModelVersionHashes(),
-            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal()
+            currentModelOrdinal: StoreModelCompatibility.currentModelOrdinal(),
+            unfinishedUpdate: { updateRecord.isUnfinished(storeIdentifier: $0) }
         )
         return decide(verdict: verdict) { storeIdentifier in
             failureRecord.matchingEntry(storeIdentifier: storeIdentifier)
