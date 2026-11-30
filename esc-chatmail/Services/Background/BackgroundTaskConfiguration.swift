@@ -17,6 +17,12 @@ struct BackgroundTaskConfiguration {
     /// Whether the task requires external power
     let requiresExternalPower: Bool
 
+    /// Whether the registry submits the task again after each run (`BackgroundTaskRegistry
+    /// .runTaskOperation`). False for a task submitted only while it has work, whose handler
+    /// submits it again itself where it has more (`onDemandProcessing`). The Mac's
+    /// `BackgroundActivityTaskRegistry` registers no such task.
+    let reschedulesAfterEachRun: Bool
+
     /// Task types supported by iOS. The Mac's `BackgroundActivityTaskRegistry`
     /// runs both as `NSBackgroundActivityScheduler` activities.
     enum TaskType {
@@ -37,7 +43,27 @@ struct BackgroundTaskConfiguration {
             taskType: .processing,
             interval: 24 * 60 * 60,  // 1 day
             requiresNetworkConnectivity: requiresNetwork,
-            requiresExternalPower: requiresPower
+            requiresExternalPower: requiresPower,
+            reschedulesAfterEachRun: true
+        )
+    }
+
+    /// A processing task submitted only while it has work: the registry does not submit it
+    /// again after a run, and its handler does so itself where work is left
+    /// (`LaunchRepairBackgroundTask`).
+    static func onDemandProcessing(
+        identifier: String,
+        interval: TimeInterval,
+        requiresNetwork: Bool,
+        requiresPower: Bool
+    ) -> BackgroundTaskConfiguration {
+        BackgroundTaskConfiguration(
+            identifier: identifier,
+            taskType: .processing,
+            interval: interval,
+            requiresNetworkConnectivity: requiresNetwork,
+            requiresExternalPower: requiresPower,
+            reschedulesAfterEachRun: false
         )
     }
 
@@ -51,7 +77,8 @@ struct BackgroundTaskConfiguration {
             taskType: .appRefresh,
             interval: interval,
             requiresNetworkConnectivity: true,
-            requiresExternalPower: false
+            requiresExternalPower: false,
+            reschedulesAfterEachRun: true
         )
     }
 }

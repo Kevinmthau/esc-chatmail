@@ -239,7 +239,9 @@ final class BackgroundTaskRegistry {
     /// as `setTaskCompleted` returns.
     ///
     /// The next request is submitted before the completion, for the same
-    /// reason.
+    /// reason, except for a task registered not to be
+    /// (`BackgroundTaskConfiguration.reschedulesAfterEachRun`), whose handler
+    /// submits it again itself where it has work left.
     ///
     /// Closure-based, as `BackgroundSyncManager.runBackgroundTaskOperation`
     /// is, because `BGTask` has no public initializer for a test to use.
@@ -283,7 +285,9 @@ final class BackgroundTaskRegistry {
         Task {
             let handlerOutcome = await worker.value
             // Reschedule for next time
-            self.schedule(identifier)
+            if self.taskConfigurations[identifier]?.reschedulesAfterEachRun ?? true {
+                self.schedule(identifier)
+            }
             completionLatch.complete(success: handlerOutcome.reportsSuccess) { reported, didExpire in
                 // Before `setTaskCompleted`, after which iOS may suspend the process.
                 journal.record(

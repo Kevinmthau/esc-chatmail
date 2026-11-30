@@ -165,6 +165,49 @@ final class ConversationLaunchRepairCoordinator {
         taskManager.cancelAll()
     }
 
+    /// Whether a mailbox-wide pass still has mailbox to walk: the V6 name refresh over a store
+    /// that has conversations, a chat-preview pass whose main scan has not completed, or the
+    /// verdict backfill, each with its flag unlatched. A chat-preview pass whose scan has
+    /// completed and only waits for conversations a retained failed send defers is not one:
+    /// those wait for the user, not for time, and its sync-completion re-runs check them. What
+    /// `MailboxLaunchPassService` asks before it keeps the iOS background task submitted
+    /// (`LaunchRepairBackgroundTask`). False for a coordinator that runs no mailbox-wide pass.
+    func hasUnfinishedMailboxWidePasses() -> Bool {
+        guard passes.contains(.mailboxWide) else { return false }
+        if !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) {
+            return true
+        }
+        for pass in chatPreviewPasses() where !storage.migrationFlags.bool(forKey: pass.migrationKey) {
+            let checkpoint = ChatPreviewRepair.Checkpoint.decode(
+                storage.migrationFlags.string(forKey: pass.checkpointKey)
+            )
+            if !checkpoint.isMainScanComplete { return true }
+        }
+        return !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) &&
+            storeHasConversations()
+    }
+
+    /// Returns once every mailbox-wide pass this coordinator is running has ended, or at once
+    /// when the caller is cancelled, whatever the passes are doing: a pass can be parked on the
+    /// account-work lease, which no cancellation reaches (`acquireAccountWorkLease`), and a
+    /// background task's expiry must not wait for it. Cancels nothing.
+    func waitForMailboxWidePassesToEnd() async {
+        for task in runningMailboxWidePassTasks() {
+            guard !Task.isCancelled else { return }
+            await awaitValueUnlessCancelled(of: task, cancellationValue: ())
+        }
+    }
+
+    /// The tasks of the mailbox-wide passes running now. Read before `cancel()` by a caller that
+    /// waits for cancelled passes to unwind: `cancel()` lets go of the tasks it cancels.
+    func runningMailboxWidePassTasks() -> [Task<Void, Never>] {
+        [
+            Self.conversationNameRefreshTaskKey,
+            Self.chatPreviewRepairTaskKey,
+            Self.richContentVerdictBackfillTaskKey
+        ].compactMap { taskManager.task(for: $0) }
+    }
+
     /// Re-arms the launch preview repair when a sync run finishes before the
     /// repair has completed: the launch pass can legitimately drain an empty
     /// store before the first sync registers (fresh install), so the first
