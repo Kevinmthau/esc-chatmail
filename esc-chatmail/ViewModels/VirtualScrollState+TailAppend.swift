@@ -185,8 +185,13 @@ extension VirtualScrollState {
     /// waits, and a burst of arrivals takes one count, 50 ms after the last
     /// (`taskManager.run` replaces the waiting check). A mismatch reloads through
     /// the dataset-reconcile task, which an append refuses to run over. An arrival
-    /// saved but not yet merged when the count is read makes the counts differ once,
-    /// which costs a reload and nothing else. The count took a median of 0.5 ms at
+    /// saved but not yet merged when the count is read costs two reloads: the check's,
+    /// which includes it, and then one more, because the arrival's merge, refused as a
+    /// row the window already holds, counts it again and overshoots the count. That
+    /// arrival is then not handed to auto-read, and the second reload keeps only the
+    /// latest `visibleItemCount` rows; it needs the check's reload to publish before the
+    /// arrival's merge, which automatic merging normally orders the other way (the
+    /// review's reading, not reproduced). The count took a median of 0.5 ms at
     /// 2,000 messages and 2.4 ms at 20,000 (a throwaway hosted probe on a SQLite
     /// store, iOS 27.0 simulator, 2026-11-29).
     func scheduleAppendedArrivalCountCheck() {
