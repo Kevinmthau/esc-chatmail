@@ -60,8 +60,7 @@ enum DeliveryUnknownProbePolicy {
     /// What the policy reads off an `OutboundSendMutationRecord`.
     struct Candidate: Equatable, Sendable {
         let optimisticMessageID: String
-        let remoteCommittedMessageId: String?
-        let remoteCommittedThreadId: String?
+        let recordState: OutboundSendRecordState
         let admittedAt: Date?
         let deliveryProbedAt: Date?
     }
@@ -84,8 +83,7 @@ enum DeliveryUnknownProbePolicy {
     /// carried another Message-ID, so a search for the deterministic one proves
     /// nothing about them), and never one asked within `reprobeInterval`.
     static func isEligible(_ candidate: Candidate, runStartedAt: Date) -> Bool {
-        guard candidate.remoteCommittedMessageId == OutboundSendRemoteState.ambiguousMessageID,
-              candidate.remoteCommittedThreadId == nil,
+        guard candidate.recordState == .ambiguous,
               let admittedAt = candidate.admittedAt,
               runStartedAt.timeIntervalSince(admittedAt) >= quietPeriod else {
             return false

@@ -191,7 +191,7 @@ final class GmailAPIClientTokenPreflightTests: XCTestCase {
         tokenManager.getTokenError = TokenManagerError.invalidCredentials
 
         do {
-            _ = try await client.sendMessage(mimeData: Data("raw".utf8))
+            _ = try await client.sendMessage(mimeData: Data("raw".utf8), beforeTransmission: {})
             XCTFail("Expected a pre-transmission failure")
         } catch GmailMessageSendError.transmissionNotStarted(let underlying) {
             guard case .credentialsRevoked? = underlying as? APIError else {

@@ -60,6 +60,11 @@ struct PersonFactory {
         context.userInfo.removeObject(forKey: cacheUserInfoKey)
     }
 
+    /// How many Persons the context's cache holds, for a test of who drops it.
+    static func cachedPersonCount(in context: NSManagedObjectContext) -> Int {
+        (context.userInfo[cacheUserInfoKey] as? NSMutableDictionary)?.count ?? 0
+    }
+
     private static func fetchPerson(email: String, in context: NSManagedObjectContext) -> Person? {
         let request = Person.fetchRequest()
         request.predicate = NSPredicate(format: "email == %@", email)
