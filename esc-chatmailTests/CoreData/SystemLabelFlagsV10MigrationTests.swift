@@ -291,8 +291,8 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
     /// A load whose conversion stops part-way (a kill, here a failure) leaves a store whose
     /// header already names model 10: read alone, the preflight calls it compatible, and the
     /// rest of the update would run with none of its guards. The update record names it, so
-    /// the preflight reads it as one to migrate, and the load that finishes the conversion
-    /// removes the record.
+    /// the preflight reads it as an unfinished update, and the load that finishes the
+    /// conversion removes the record.
     ///
     /// Revert-check: the `storeUpdateRecord?.markStarted` call in
     /// `CoreDataStack.convertSystemLabelsBeforeAnyRead` (nothing is named after the failure);
@@ -338,8 +338,8 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
             )
         }
         XCTAssertEqual(verdict { _ in false }, .compatible(storeIdentifier: storeIdentifier), "The migration committed model 10's header")
-        guard case .needsMigration = verdict({ updateRecord.isUnfinished(storeIdentifier: $0) }) else {
-            return XCTFail("A store whose update did not finish must read as one to migrate")
+        guard case .unfinishedUpdate = verdict({ updateRecord.isUnfinished(storeIdentifier: $0) }) else {
+            return XCTFail("A store whose update did not finish must read as an unfinished update")
         }
 
         stack.retryLoadAfterFailure()

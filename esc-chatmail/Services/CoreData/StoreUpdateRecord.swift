@@ -12,7 +12,7 @@ import Foundation
 /// the rest with no update screen, no background time and no free-space floor
 /// (`ForegroundStoreLoader`), and a background launch would run it inside a task's budget, which
 /// is what `BackgroundStoreAdmission` exists to stop. So the preflight reads a store named here
-/// as one to migrate (`StoreMigrationPreflight.verdict`'s `unfinishedUpdate`).
+/// as one whose update has not finished (`StoreMigrationPreflight.Verdict.unfinishedUpdate`).
 ///
 /// One entry, for the store as its header names it (`NSStoreUUIDKey`, which a lightweight
 /// migration keeps: `SystemLabelFlagsV10MigrationTests` checks it). Written by the foreground
@@ -21,8 +21,10 @@ import Foundation
 /// store this entry does not name (a Reset Mailbox's new one) is not affected, and its first
 /// load removes the entry.
 ///
-/// The device's and not the account's: it holds a store's identifier and a date, no mail, so a
-/// sign-out leaves it. Hosted unit tests get a throwaway defaults suite from `.shared`.
+/// The device's and not the account's: it holds a store's identifier and a date, no mail, and
+/// nothing of the account boundary removes it. A sign-out's or a Reset Mailbox's store reset
+/// does, through the load that attaches the new store, as any such load does. Hosted unit tests
+/// get a throwaway defaults suite from `.shared`.
 ///
 /// `@unchecked Sendable`: `lock` serializes every read and write of the stored entry; the
 /// stored properties are immutable.

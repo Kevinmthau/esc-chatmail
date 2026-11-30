@@ -232,12 +232,56 @@ final class ForegroundStoreLoaderTests: XCTestCase {
         }
     }
 
+    /// The reviewer's case: a record left a moment too long names a store whose conversion had
+    /// finished (killed between the delete's commit and the record's removal), on a device
+    /// with no room for a migration. The store opens: nothing holds it to the floor, nothing is
+    /// left to convert, and the load removes the record.
+    ///
+    /// Revert-check: handle `.unfinishedUpdate` with `.needsMigration` in
+    /// `ForegroundStoreLoadPolicy.plan` (the attempt is refused for space and the record stays).
+    func testStaleRecordOverAFinishedStore_onAFullDevice_opensIt_andClearsTheRecord() async throws {
+        let (storeURL, storeIdentifier) = try makeStoreWithAnUnconvertedSystemLabel(holdingTheJoin: false)
+        let record = StoreLoadFailureRecord(defaults: defaults, buildVersion: "100")
+        let updateRecord = StoreUpdateRecord(defaults: defaults)
+        updateRecord.markStarted(storeIdentifier: storeIdentifier)
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: TestCoreDataStack.makeUnloadedSQLiteContainer(storeURL: storeURL),
+            availableStorageBytes: { 0 },
+            loadFailureRecord: record,
+            storeUpdateRecord: updateRecord
+        )
+        let model = AppLoadingModel(
+            requestRetry: {},
+            resetStore: { .notResettable },
+            permitReloadAfterDeterministicFailure: { stack.permitReloadAfterDeterministicFailure() },
+            availableCapacityBytes: { 0 },
+            isProtectedDataAvailable: { true }
+        )
+        let loader = ForegroundStoreLoader(
+            stack: stack,
+            loadingModel: model,
+            failureRecord: record,
+            updateRecord: updateRecord,
+            backgroundTime: StoreUpdateBackgroundTime(provider: RecordingGrants()),
+            storeURL: storeURL,
+            availableBytes: { 0 }
+        )
+
+        let loaded = await loader.attempt()
+
+        XCTAssertTrue(loaded, "\(String(describing: model.storeLoadFailure))")
+        XCTAssertNil(model.storeLoadFailure)
+        XCTAssertNil(updateRecord.entry())
+        XCTAssertNil(record.entry(), "No space refusal was recorded")
+    }
+
     // MARK: - Helpers
 
     /// A store on this model, so its header reads as compatible, still holding an INBOX `Label`
-    /// row joined to its message, as a conversion killed before its delete leaves it. The join
-    /// is set through KVC, which `Message.addToLabels(_:)` would have turned into the flag.
-    private func makeStoreWithAnUnconvertedSystemLabel() throws -> (URL, String) {
+    /// row joined to its message, as a conversion killed before its delete leaves it, or, not
+    /// `holdingTheJoin`, the same store converted. The join is set through KVC, which
+    /// `Message.addToLabels(_:)` would have turned into the flag.
+    private func makeStoreWithAnUnconvertedSystemLabel(holdingTheJoin: Bool = true) throws -> (URL, String) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ForegroundStoreLoaderTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -257,7 +301,13 @@ final class ForegroundStoreLoaderTests: XCTestCase {
             message.setValue("m-1", forKey: "id")
             message.setValue("thread-1", forKey: "gmThreadId")
             message.setValue(Date(timeIntervalSince1970: 1_800_000_000), forKey: "internalDate")
-            message.setValue(Set([inbox]), forKey: "labels")
+            if holdingTheJoin {
+                message.setValue(Set([inbox]), forKey: "labels")
+            } else {
+                // A finished conversion: the flag set, and no system row.
+                message.setValue(true, forKey: "hasInboxLabel")
+                context.delete(inbox)
+            }
             try context.save()
         }
         for store in seed.persistentStoreCoordinator.persistentStores {
