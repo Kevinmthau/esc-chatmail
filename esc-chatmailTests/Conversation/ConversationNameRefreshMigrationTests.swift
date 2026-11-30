@@ -552,6 +552,9 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
     /// one runner (`ConversationLaunchRepairCoordinator.Passes`).
     ///
     /// Revert-check: giving `ConversationListViewModel`'s coordinator `passes: .all` fails this.
+    ///
+    /// HONEST SCOPE: that no pass ran is read after a fixed 300 ms wait, not awaited: a pass that
+    /// starts late enough would be missed.
     func testListAppearance_runsNoMailboxWidePass() async throws {
         _ = ConversationBuilder()
             .withDisplayName("Unknown Contact")

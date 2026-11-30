@@ -138,8 +138,9 @@ final class ConversationLaunchRepairCoordinator {
         bindSyncCompletionRepairRearm()
     }
 
-    /// Runs the launch passes. Called from the list's `onAppear`; each pass
-    /// owns its own per-launch guard, so repeat calls are cheap no-ops.
+    /// Runs this coordinator's launch passes (`passes`): the list's from its
+    /// `onAppear`, the app's (`MailboxLaunchPassService`) as the session starts.
+    /// Each pass owns its own per-launch guard, so repeat calls are cheap no-ops.
     func runLaunchRepairsIfNeeded() {
         refreshConversationNames()
         repairListConversationTitles()
@@ -161,12 +162,20 @@ final class ConversationLaunchRepairCoordinator {
     /// done for the launch — incremental syncs post this notification on every
     /// run, and re-sweeping each time would repeat the archive/repair fetches
     /// forever; per-page rollups already keep synced pages presentable.
+    ///
+    /// The V6 name refresh is re-armed here too while its flag is unlatched: it
+    /// skips an empty store (a fresh sign-in's, before its first sync saves) and
+    /// a start that finds an earlier run still unwinding, and since 2026-11-30
+    /// the session's start is its only other trigger, where the list's
+    /// appearance used to be one as well. Its running guard keeps it single, and
+    /// a latched flag makes this a flag read.
     private func bindSyncCompletionRepairRearm() {
         notificationCenter.publisher(for: .syncCompleted)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.hasObservedSyncCompletionThisLaunch = true
+                self.refreshConversationNames()
                 self.repairMissingConversationPreviews()
                 self.repairPersistedChatPreviews()
                 self.backfillRichContentVerdicts()

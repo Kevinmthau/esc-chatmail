@@ -475,6 +475,8 @@ struct esc_chatmailApp: App {
     private func handleReauthenticationRequirementChange(_ isRequired: Bool) {
         if isRequired {
             dependencies.foregroundSyncCoordinator.stop(reason: "reauthenticationRequired")
+            // Stopped as they were started, with the session.
+            dependencies.mailboxLaunchPasses.cancel()
         } else if dependencies.authSession.canAccessMailbox,
                   AppLifecyclePolicy.allowsForegroundSyncStartOnAuthChange(platform: .current, scenePhase: scenePhase) {
             reconcileAbandonedOptimisticSendsIfAuthenticated()

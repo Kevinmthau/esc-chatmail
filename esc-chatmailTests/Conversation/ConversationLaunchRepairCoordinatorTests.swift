@@ -244,6 +244,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     /// `ConversationLaunchRepairCoordinator.refreshConversationNames` fails the first
     /// `XCTAssertEqual`, and the `passes.contains(.perLaunch)` guard from
     /// `repairListConversationTitles` the second.
+    ///
+    /// HONEST SCOPE: that a pass did not start is read after a fixed 200 ms wait, not awaited:
+    /// a pass that starts late enough would be missed.
     func testEachCoordinator_runsOnlyItsOwnPasses() async throws {
         _ = ConversationBuilder().withDisplayName("Unknown Contact").visible().build(in: viewContext)
         try viewContext.save()
@@ -417,6 +420,29 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         }
 
         XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired under a lease")
+    }
+
+    /// A name refresh the session's start skipped over an empty store (a fresh sign-in, before
+    /// its first sync saves) runs once a sync completes, as the preview passes do: the
+    /// session's start is otherwise its only trigger.
+    ///
+    /// Revert-check: dropping `self.refreshConversationNames()` from the `.syncCompleted` sink in
+    /// `ConversationLaunchRepairCoordinator.bindSyncCompletionRepairRearm` fails this.
+    func testSyncCompletion_rearmsTheNameRefreshTheStartSkipped() async throws {
+        let coordinator = makeCoordinator(passes: .mailboxWide)
+        coordinator.runLaunchRepairsIfNeeded()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+
+        let conversation = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        notificationCenter.post(name: .syncCompleted, object: nil)
+
+        await waitUntil {
+            self.migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey)
+        }
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice@example.com")
+        withExtendedLifetime(coordinator) {}
     }
 
     // MARK: - An account transition while a pass waits for sync (concurrency-model#5)
