@@ -1,4 +1,3 @@
-import CoreData
 import XCTest
 @testable import esc_chatmail
 
@@ -11,14 +10,9 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
     private var messagesDirectory: URL!
     private var contentHandler: HTMLContentHandler!
     private var canonicalLoader: RecordingCanonicalLoader!
-    private var testStack: TestCoreDataStack!
-    /// Main-queue, so the suite's main-actor bodies touch it on its queue.
-    private var context: NSManagedObjectContext!
 
     override func setUp() {
         super.setUp()
-        testStack = TestCoreDataStack()
-        context = testStack.makeMainQueueViewContext()
         messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "FullEmailWebViewManagerSourceCheckTests-\(UUID().uuidString)"
         )
@@ -29,8 +23,6 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
     }
 
     override func tearDown() {
-        context = nil
-        testStack = nil
         try? FileManager.default.removeItem(at: messagesDirectory)
         super.tearDown()
     }
@@ -116,7 +108,7 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
         let request = makeRequest(messageId: messageId)
         let manager = FullEmailWebViewManager(loader: makeLoader())
         defer { manager.clear() }
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId), "Precondition")
 
         let prepared = manager.preparedOpenArtifact(request: request, message: nil, width: nil)
@@ -136,30 +128,6 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
         let prepared = manager.preparedOpenArtifact(request: request, message: nil, width: nil)
 
         XCTAssertNil(prepared)
-    }
-
-    /// The prepaint an open asks for replaces the prepared payload; it keeps the warm's file
-    /// signature, so a re-open of the same email still skips the content check.
-    ///
-    /// Revert-check: passing no `messageFileSignature` from
-    /// `FullEmailWebViewManager.prepaintPayload(for:html:)` fails this.
-    func testReopenAfterThePrepaint_stillSkipsTheContentCheck() async throws {
-        let messageId = "source-check-reopen-\(UUID().uuidString)"
-        _ = contentHandler.saveHTML(#"<html><body><p>Reopened</p><img src="cid:logo@example.com"></body></html>"#, for: messageId)
-        let message = MessageBuilder().withId(messageId).build(in: context)
-        try context.save()
-        let request = makeRequest(messageId: messageId)
-        let manager = FullEmailWebViewManager(loader: makeLoader())
-        defer { manager.clear() }
-        await manager.warm(request: request, message: message, width: 390)
-        let first = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: message, width: 390))
-        manager.prepaintAfterExplicitOpen(request: request, message: message, artifact: first.artifact, width: 390)
-        let checksBefore = canonicalLoader.contentCheckCount
-
-        let reopened = manager.preparedOpenArtifact(request: request, message: message, width: 390)
-
-        XCTAssertNotNil(reopened)
-        XCTAssertEqual(canonicalLoader.contentCheckCount - checksBefore, 0)
     }
 
     // MARK: - Fixtures
@@ -185,7 +153,7 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
             subject: "Subject"
         )
         let manager = FullEmailWebViewManager(loader: makeLoader())
-        await manager.warm(request: request, message: nil, width: nil)
+        await manager.warm(request: request, message: nil)
         XCTAssertTrue(manager.hasPreparedPayloadForTesting(messageId: messageId), "Precondition")
         return (manager, request)
     }

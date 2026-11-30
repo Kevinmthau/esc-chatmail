@@ -325,14 +325,9 @@ extension PendingActionsManager {
         }
     }
 
-    /// Parses a JSON payload string into a dictionary.
-    func parsePayload(_ payloadString: String?) -> [String: Any]? {
-        guard let payloadString = payloadString,
-              let data = payloadString.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return parsed
+    /// The action's stored JSON payload, typed (`PendingActionPayload`); nil where it has none.
+    func parsePayload(_ payloadString: String?) -> PendingActionPayload? {
+        PendingActionPayload(json: payloadString)
     }
 
     /// Updates the status of a pending action.
@@ -427,7 +422,7 @@ extension PendingActionsManager {
     func clearLocalModifications(
         actionType: PendingAction.ActionType,
         messageId: String?,
-        payload: [String: Any]?,
+        payload: PendingActionPayload?,
         completedActionCreatedAt: Date
     ) async {
         let completedTargetIDs = PendingActionTargets.messageIDs(

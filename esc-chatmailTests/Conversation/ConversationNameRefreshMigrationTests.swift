@@ -36,7 +36,10 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         super.tearDown()
     }
 
-    func testOnAppear_refreshesNamesWithoutRecomputingRollupsOrReorderingConversations() async throws {
+    /// The list's appearance and the session's start, as the app makes them: the list runs the
+    /// per-launch passes, and the app's runner the mailbox-wide ones, the name refresh among them
+    /// (`MailboxLaunchPassService`).
+    func testSessionStart_refreshesNamesWithoutRecomputingRollupsOrReorderingConversations() async throws {
         // This test verifies merge-driven behavior: the view model's row
         // snapshots refresh when the background migration's save merges into
         // the view context, so it opts that context into automerge. On a
@@ -79,7 +82,9 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         try viewContext.save()
 
         let viewModel = makeViewModel()
+        let mailboxPasses = makeMailboxLaunchPassService()
         viewModel.onAppear(in: viewContext)
+        mailboxPasses.start()
 
         XCTAssertEqual(filteredConversationIDs(in: viewModel), [bob.objectID, alice.objectID])
 
@@ -123,8 +128,8 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
             .build(in: viewContext)
         try viewContext.save()
 
-        let viewModel = makeViewModel()
-        viewModel.refreshConversationNames()
+        let coordinator = makeMailboxWideCoordinator()
+        coordinator.refreshConversationNames()
 
         await waitUntil {
             self.migrationFlags.bool(
@@ -142,9 +147,9 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
     func testRefreshConversationNames_leavesMigrationArmedWhenStoreIsEmpty() async throws {
         // A fresh install runs this before the initial sync lands anything;
         // burning the flag on an empty store would skip the refresh forever.
-        let viewModel = makeViewModel()
+        let coordinator = makeMailboxWideCoordinator()
 
-        viewModel.refreshConversationNames()
+        coordinator.refreshConversationNames()
 
         XCTAssertFalse(
             migrationFlags.bool(
@@ -160,7 +165,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
             .build(in: viewContext)
         try viewContext.save()
 
-        viewModel.refreshConversationNames()
+        coordinator.refreshConversationNames()
 
         await waitUntil {
             self.migrationFlags.bool(
@@ -541,6 +546,60 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         XCTAssertEqual(refreshed.inboxUnreadCount, 9)
         XCTAssertEqual(refreshed.latestInboxDate, syncedDate)
         XCTAssertEqual(refreshed.archivedAt, archivedDate)
+    }
+
+    /// The list runs none of the mailbox-wide passes: the app's runner owns them, so each has
+    /// one runner (`ConversationLaunchRepairCoordinator.Passes`).
+    ///
+    /// Revert-check: giving `ConversationListViewModel`'s coordinator `passes: .all` fails this.
+    ///
+    /// HONEST SCOPE: that no pass ran is read after a fixed 300 ms wait, not awaited: a pass that
+    /// starts late enough would be missed.
+    func testListAppearance_runsNoMailboxWidePass() async throws {
+        _ = ConversationBuilder()
+            .withDisplayName("Unknown Contact")
+            .visible()
+            .withParticipant(makePerson(email: "alice@example.com"))
+            .build(in: viewContext)
+        try viewContext.save()
+
+        let viewModel = makeViewModel()
+        viewModel.onAppear(in: viewContext)
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationListViewModel.conversationNameRefreshMigrationKey))
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey))
+    }
+
+    private func makeListDependencies(currentUserEmail: String = "me@example.com") -> ConversationListDependencies {
+        .forTesting(
+            stack: stack,
+            viewContext: viewContext,
+            migrationFlags: migrationFlags,
+            contactEmailLoader: { _ in [] },
+            conversationManager: makeConversationManager(currentUserEmail: currentUserEmail),
+            searchService: ConversationSearchService(debounceInterval: 10_000_000)
+        )
+    }
+
+    /// The app's runner of the mailbox-wide passes, over this suite's store and flags.
+    private func makeMailboxLaunchPassService() -> MailboxLaunchPassService {
+        MailboxLaunchPassService(dependencies: makeListDependencies())
+    }
+
+    /// The name refresh alone, on a coordinator of the mailbox-wide passes.
+    private func makeMailboxWideCoordinator() -> ConversationLaunchRepairCoordinator {
+        let dependencies = makeListDependencies()
+        return ConversationLaunchRepairCoordinator(
+            storage: dependencies.storage,
+            conversationManager: dependencies.conversationManager,
+            syncWaiter: dependencies.syncWaiter,
+            notificationCenter: dependencies.notificationCenter,
+            repairTaskPriority: dependencies.launchRepairTaskPriority,
+            deviceIsConstrained: dependencies.launchRepairDeviceIsConstrained,
+            passes: .mailboxWide
+        )
     }
 
     private func makeViewModel(currentUserEmail: String = "me@example.com") -> ConversationListViewModel {

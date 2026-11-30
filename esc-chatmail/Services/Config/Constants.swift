@@ -155,6 +155,16 @@ struct SyncConfig {
     /// Maximum number of abandoned messages drained (one attempt each) per incremental sync
     static let maxAbandonedMessagesPerSync = 50
 
+    /// Most stored messages with a damaged body fetched again per incremental sync
+    /// (`BodyDamageRepairQueue`, one attempt each). Small: a foreground sync runs every
+    /// minute, and the queue waits on nothing.
+    static let maxBodyDamageRepairsPerSync = 10
+
+    /// UserDefaults key for the stored messages whose bodies show a wrong charset decode,
+    /// queued by the launch scan for a refetch (`BodyDamageRepairQueue`, JSON). Account data:
+    /// removed by `AuthSession.clearAccountScopedSyncDefaults`.
+    static let bodyDamageRepairQueueKey = "bodyDamageRepairQueue"
+
     /// Base drain backoff after an abandoned message's first failed retry (15 minutes)
     static let abandonedRetryBackoffBase: TimeInterval = 900
 
@@ -200,6 +210,9 @@ struct SyncConfig {
     /// failed to fetch or store (`settleMissedMessageFetches`). Account
     /// data: removed by `AuthSession.clearAccountScopedSyncDefaults`.
     static let deferredMissedMessageIdsKey = "deferredMissedMessageIds"
+    /// The history slice a run last started fetching (`HistorySliceAttemptMarker`).
+    /// Account data, removed in `AuthSession.clearAccountScopedSyncDefaults`.
+    static let lastAttemptedHistorySliceKey = "lastAttemptedHistorySlice"
 
     /// The most deferred missed-message IDs kept; the newest are kept. One
     /// check finds at most `maxReconciliationMessages`. An ID dropped here

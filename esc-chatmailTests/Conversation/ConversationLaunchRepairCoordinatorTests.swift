@@ -32,6 +32,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
     private let deviceState = LaunchPassDeviceStateStub()
     /// The suite's own account boundary, so a test's quiescence reaches no other suite.
     private var accountWork: SyncRunCoordinator!
+    /// The damage scan's queue, in a defaults suite of the test's own.
+    private var bodyDamageDefaultsSuite: String!
+    private var bodyDamageRepairQueue: BodyDamageRepairQueue!
 
     override func setUp() {
         super.setUp()
@@ -44,9 +47,14 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         notificationCenter = NotificationCenter()
         syncWaiter = MockForegroundSyncEngine()
         accountWork = SyncRunCoordinator()
+        bodyDamageDefaultsSuite = "ConversationLaunchRepairCoordinatorTests-\(UUID().uuidString)"
+        bodyDamageRepairQueue = BodyDamageRepairQueue(defaults: UserDefaults(suiteName: bodyDamageDefaultsSuite)!)
     }
 
     override func tearDown() {
+        UserDefaults(suiteName: bodyDamageDefaultsSuite)?.removePersistentDomain(forName: bodyDamageDefaultsSuite)
+        bodyDamageRepairQueue = nil
+        bodyDamageDefaultsSuite = nil
         accountWork = nil
         syncWaiter = nil
         notificationCenter = nil
@@ -148,6 +156,11 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             true,
             forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
         )
+        // The damaged-body scan waits for sync before each slice too.
+        migrationFlags.set(
+            true,
+            forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey
+        )
 
         let coordinator = makeCoordinator()
         coordinator.runLaunchRepairsIfNeeded()
@@ -233,6 +246,44 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             [pendingShellID]
         )
         withExtendedLifetime(coordinator) {}
+    }
+
+    /// Each coordinator runs only its own passes, so each pass has one runner: the list's
+    /// (`.perLaunch`) starts none of the mailbox-wide ones, and the app's (`.mailboxWide`) none
+    /// of the per-launch ones. A pass that starts waits for sync before its first batch, which is
+    /// what this counts; each coordinator's own pass is the control.
+    ///
+    /// Revert-check: dropping the `passes.contains(.mailboxWide)` guard from
+    /// `ConversationLaunchRepairCoordinator.refreshConversationNames` (or `scanForDamagedBodies`)
+    /// fails the first `XCTAssertEqual`, and the `passes.contains(.perLaunch)` guard from
+    /// `repairListConversationTitles` the second.
+    ///
+    /// HONEST SCOPE: that a pass did not start is read after a fixed 200 ms wait, not awaited:
+    /// a pass that starts late enough would be missed.
+    func testEachCoordinator_runsOnlyItsOwnPasses() async throws {
+        _ = ConversationBuilder().withDisplayName("Unknown Contact").visible().build(in: viewContext)
+        try viewContext.save()
+
+        let perLaunch = makeCoordinator(passes: .perLaunch)
+        perLaunch.refreshConversationNames()
+        perLaunch.repairPersistedChatPreviews()
+        perLaunch.backfillRichContentVerdicts()
+        perLaunch.scanForDamagedBodies()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, 0, "The list's coordinator starts no mailbox-wide pass")
+        perLaunch.repairListConversationTitles()
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls >= 1 }
+        await perLaunch.waitForListConversationTitleRepairCompletion()
+
+        let waitsBefore = syncWaiter.waitForCurrentSyncToCompleteCalls
+        let mailboxWide = makeCoordinator(passes: .mailboxWide)
+        mailboxWide.repairListConversationTitles()
+        mailboxWide.repairMissingConversationPreviews()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, waitsBefore, "The app's coordinator starts no per-launch pass")
+        mailboxWide.refreshConversationNames()
+        await waitUntil { self.syncWaiter.waitForCurrentSyncToCompleteCalls > waitsBefore }
+        await mailboxWide.waitForConversationNameRefreshCompletion()
     }
 
     // Revert-check: the guard-let on repairIdentifierDerivedListConversationTitles' nil return in ConversationLaunchRepairCoordinator.repairListConversationTitles — reverted to treating a failed scan as a zero-candidate scan, the first run latches hasCompletedListConversationTitleRepair and the re-run poll below never observes a second sync wait.
@@ -383,6 +434,29 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         }
 
         XCTAssertEqual(try fetchConversation(broken.objectID).snippet, "Repaired under a lease")
+    }
+
+    /// A name refresh the session's start skipped over an empty store (a fresh sign-in, before
+    /// its first sync saves) runs once a sync completes, as the preview passes do: the
+    /// session's start is otherwise its only trigger.
+    ///
+    /// Revert-check: dropping `self.refreshConversationNames()` from the `.syncCompleted` sink in
+    /// `ConversationLaunchRepairCoordinator.bindSyncCompletionRepairRearm` fails this.
+    func testSyncCompletion_rearmsTheNameRefreshTheStartSkipped() async throws {
+        let coordinator = makeCoordinator(passes: .mailboxWide)
+        coordinator.runLaunchRepairsIfNeeded()
+        await coordinator.waitForConversationNameRefreshCompletion()
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
+
+        let conversation = makeStaleNamedConversation(email: "alice@example.com")
+        try viewContext.save()
+        notificationCenter.post(name: .syncCompleted, object: nil)
+
+        await waitUntil {
+            self.migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey)
+        }
+        XCTAssertEqual(try fetchConversation(conversation.objectID).displayName, "alice@example.com")
+        withExtendedLifetime(coordinator) {}
     }
 
     // MARK: - An account transition while a pass waits for sync (concurrency-model#5)
@@ -775,11 +849,63 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         return try viewContext.fetch(Conversation.fetchRequest()).filter { $0.displayName?.contains("@") == true }.count
     }
 
+    // MARK: - Damaged-body scan (gap-mime-decoding-i18n#5)
+
+    /// The launch scan queues the received rows whose bodies show a wrong charset decode,
+    /// newest first, then latches its flag; a second call scans nothing.
+    ///
+    /// Revert-check: the `bodyDamageRepairQueue.enqueue` in
+    /// `ConversationLaunchRepairCoordinator.prepareAndQueueBodyDamageBatch` (dropped, nothing is
+    /// queued and the flag still latches).
+    func testScanForDamagedBodies_queuesMarkedReceivedRows_andLatches() async throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let conversation = ConversationBuilder().withLastMessageDate(date).visible().build(in: viewContext)
+        let damaged = MessageBuilder().withId("scan-damaged").withDate(date).inConversation(conversation).build(in: viewContext)
+        damaged.bodyText = "Caf\u{FFFD}"
+        let clean = MessageBuilder().withId("scan-clean").withDate(date.addingTimeInterval(-60)).inConversation(conversation).build(in: viewContext)
+        clean.bodyText = "Café"
+        try viewContext.save()
+        let coordinator = makeCoordinator()
+
+        coordinator.scanForDamagedBodies()
+        await coordinator.waitForBodyDamageScanCompletion()
+
+        XCTAssertEqual(bodyDamageRepairQueue.next(limit: 10), ["scan-damaged"])
+        XCTAssertTrue(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey))
+
+        let leasesBefore = syncWaiter.waitForCurrentSyncToCompleteCalls
+        coordinator.scanForDamagedBodies()
+        await coordinator.waitForBodyDamageScanCompletion()
+        XCTAssertEqual(syncWaiter.waitForCurrentSyncToCompleteCalls, leasesBefore, "A latched scan does not run again")
+    }
+
+    /// A list's view model and the app's runner of the mailbox-wide passes hand the launch
+    /// repair the queue their dependencies carry, and the test bundle's is in memory: in a Mac
+    /// test host `.standard` is the installed app's preferences and a defaults suite a plist in
+    /// its container (gap-mime-decoding-i18n#5's review). Since 2026-11-30 the scan is the app's
+    /// runner's (`MailboxLaunchPassService`), and the list's coordinator runs none of it.
+    ///
+    /// HONEST SCOPE: the hand-overs are pinned from source; the coordinators are private.
+    ///
+    /// Revert-check: drop `bodyDamageRepairQueue:` from the coordinator's construction in
+    /// `ConversationListViewModel.init` or `MailboxLaunchPassService`'s convenience init (the
+    /// launch repair then reads `.standard`).
+    func testListDependencies_carryTheRepairQueue_andTheTestBundlesIsNotStandard() throws {
+        let dependencies = ConversationListDependencies.forTesting(stack: stack, viewContext: viewContext)
+        XCTAssertTrue(dependencies.bodyDamageRepairQueue.storage is InMemoryBodyDamageRepairQueueStorage)
+
+        let viewModel = try repositorySource("esc-chatmail/ViewModels/ConversationListViewModel.swift")
+        XCTAssertTrue(viewModel.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue"))
+        let runner = try repositorySource("esc-chatmail/Services/ConversationList/MailboxLaunchPassService.swift")
+        XCTAssertTrue(runner.contains("bodyDamageRepairQueue: dependencies.bodyDamageRepairQueue"))
+    }
+
     /// - Parameter saveSeam: The passes' saves, which are made off the main actor; nil
     ///   saves through the stack.
     private func makeCoordinator(
         makeBackgroundContext: (() -> NSManagedObjectContext)? = nil,
-        saveSeam: LockedSaveSeam? = nil
+        saveSeam: LockedSaveSeam? = nil,
+        passes: ConversationLaunchRepairCoordinator.Passes = .all
     ) -> ConversationLaunchRepairCoordinator {
         let stack: TestCoreDataStack = self.stack
         return ConversationLaunchRepairCoordinator(
@@ -797,7 +923,9 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
             accountWorkCoordinator: accountWork,
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
-            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) }
+            deviceIsConstrained: { [deviceState] in deviceState.isConstrained($0) },
+            bodyDamageRepairQueue: bodyDamageRepairQueue,
+            passes: passes
         )
     }
 

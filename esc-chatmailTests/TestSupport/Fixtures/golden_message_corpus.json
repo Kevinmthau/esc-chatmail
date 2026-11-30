@@ -1137,6 +1137,30 @@
       "expectedHTMLContains": "HTML_TOKEN_MIME_ONLY",
       "expectedTextContains": "Tickets are now on sale for the 2026 Film Festival",
       "expectedHasRichHTMLContent": true
+    },
+    {
+      "id": "raw_source_inner_parts_read_by_their_charset",
+      "notes": "An embedded raw-source part's decoded bytes are read by the part's own charset (gap-mime-decoding-i18n#1): a windows-1252 quoted-printable =E9 is é, not U+FFFD. Bytes kept outside 0x80-0x9F, where Latin-1 and windows-1252 differ between CoreFoundation and WHATWG.",
+      "input": "Content-Type: multipart/mixed; boundary=\"outer-boundary-1\"\nMIME-Version: 1.0\n\n--outer-boundary-1\nContent-Type: text/html; charset=\"windows-1252\"\nContent-Transfer-Encoding: quoted-printable\n\n<html><body><table><tr><td><h1>Caf=E9 cr=E8me br=FBl=E9e</h1><p>Le menu d'hiver est arriv=E9.</p></td></tr></table></body></html>\n\n--outer-boundary-1--\n",
+      "expectedHTMLContains": "Café crème brûlée",
+      "expectedTextContains": "Le menu d'hiver est arrivé",
+      "expectedHasRichHTMLContent": false
+    },
+    {
+      "id": "raw_source_base64_part_read_by_its_charset",
+      "notes": "An embedded raw-source part in base64 is read by its own charset (gap-mime-decoding-i18n#1): Shift_JIS bytes are Japanese, not U+FFFD.",
+      "input": "Content-Type: multipart/mixed; boundary=\"outer-boundary-2\"\nMIME-Version: 1.0\n\n--outer-boundary-2\nContent-Type: text/html; charset=shift_jis\nContent-Transfer-Encoding: base64\n\nPGh0bWw+PGJvZHk+PHRhYmxlPjx0cj48dGQ+PGgxPpP6lnuM6oLMiMST4DwvaDE+PHA+ie+P6oLN\nk4yLnoLFgreBQjwvcD48L3RkPjwvdHI+PC90YWJsZT48L2JvZHk+PC9odG1sPg==\n\n--outer-boundary-2--\n",
+      "expectedHTMLContains": "日本語の案内",
+      "expectedTextContains": "会場は東京です",
+      "expectedHasRichHTMLContent": false
+    },
+    {
+      "id": "raw_source_qp_part_holding_decoded_text_reads_as_utf8",
+      "notes": "A quoted-printable raw-source part whose text already holds characters past ASCII, which QP cannot write, was decoded once before: it reads as UTF-8 whatever its label (gap-mime-decoding-i18n#1's review), so its literal text is kept and only its stray =E9 escape is U+FFFD, as before the label was read. Read by its windows-1252 label, the literal text became mojibake (DÃ©jÃ  vu).",
+      "input": "Content-Type: multipart/mixed; boundary=\"outer-boundary-3\"\nMIME-Version: 1.0\n\n--outer-boundary-3\nContent-Type: text/html; charset=\"windows-1252\"\nContent-Transfer-Encoding: quoted-printable\n\n<html><body><table><tr><td><h1>Déjà vu caf=E9</h1><p>Le menu d'été est arrivé.</p></td></tr></table></body></html>\n\n--outer-boundary-3--\n",
+      "expectedHTMLContains": "Déjà vu caf�",
+      "expectedTextContains": "Le menu d'été est arrivé",
+      "expectedHasRichHTMLContent": false
     }
   ],
   "richHTMLDetectionCases": [

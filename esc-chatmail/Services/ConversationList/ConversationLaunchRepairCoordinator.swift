@@ -13,8 +13,29 @@ import Combine
 /// The `.syncCompleted` re-arm subscribes in `init` — not in a `start()`
 /// hook — because a sync run that finishes before the list first appears
 /// must still re-arm the repair.
+///
+/// Each instance runs one set of the passes (`Passes`), so each pass has one runner: the list's
+/// coordinator runs the per-launch passes, and the app's, `MailboxLaunchPassService`, the
+/// mailbox-wide ones (architecture review 2026-11, startup-lifecycle#5). Two runners of a pass
+/// would hold two in-memory cursors over the same flag keys.
 @MainActor
 final class ConversationLaunchRepairCoordinator {
+    /// Which of the passes a coordinator runs.
+    struct Passes: OptionSet, Sendable {
+        let rawValue: Int
+
+        /// The list titles, and the missing previews with their stranded-shell sweep: what the
+        /// list shows wrong until they run. The list's coordinator runs them, on its appearance.
+        static let perLaunch = Passes(rawValue: 1 << 0)
+        /// The V6 name refresh, the two persisted chat-preview passes, the verdict backfill and
+        /// the damaged-body scan: flag-keyed walks of the whole mailbox, which a version bump
+        /// starts again. The app runs them (`MailboxLaunchPassService`), once the session can
+        /// reach the mailbox.
+        static let mailboxWide = Passes(rawValue: 1 << 1)
+
+        static let all: Passes = [.perLaunch, .mailboxWide]
+    }
+
     /// Deliberately still V6: healing list titles stored under an older
     /// `ParsedListId` heuristic is owned by the per-launch
     /// `repairListConversationTitles` pass, so heuristic improvements must
@@ -43,10 +64,15 @@ final class ConversationLaunchRepairCoordinator {
     private let accountWorkCoordinator: SyncRunCoordinator
     private let htmlContentHandler: HTMLContentHandler
     private let repairTaskPriority: TaskPriority?
+    /// The passes this coordinator runs; every entry point of another pass returns at once.
+    let passes: Passes
     /// Asked before each lease of every pass (`LaunchPassPowerPolicy`).
     private let deviceIsConstrained: @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool
+    /// Where the damage scan queues what it finds (`BodyDamageRepairQueue`).
+    private let bodyDamageRepairQueue: BodyDamageRepairQueue
     private var isChatPreviewRepairRunning = false
     private var isRichContentVerdictBackfillRunning = false
+    private var isBodyDamageScanRunning = false
     private let taskManager = ViewModelTaskManager()
     private var cancellables = Set<AnyCancellable>()
 
@@ -86,6 +112,12 @@ final class ConversationLaunchRepairCoordinator {
     ///   - deviceIsConstrained: Whether a leased pass of a kind stops for now
     ///     (`LaunchPassPowerPolicy`). Production reads `ProcessInfo`; tests pass
     ///     a value of their own, so a hot or low-power test machine changes nothing.
+    ///   - bodyDamageRepairQueue: Where the damage scan queues its finds, in
+    ///     the defaults the incremental sync drains them from. A test passes
+    ///     one over a suite of its own.
+    ///   - passes: The passes this coordinator runs (`Passes`). The app gives the list
+    ///     `.perLaunch` and `MailboxLaunchPassService` `.mailboxWide`; tests of the passes
+    ///     themselves take `.all`.
     init(
         storage: StorageDependencies,
         conversationManager: ConversationManager,
@@ -97,9 +129,13 @@ final class ConversationLaunchRepairCoordinator {
         repairTaskPriority: TaskPriority? = .utility,
         deviceIsConstrained: @escaping @MainActor (LaunchPassPowerPolicy.PassKind) -> Bool = {
             LaunchPassPowerPolicy.currentDeviceShouldStop($0)
-        }
+        },
+        bodyDamageRepairQueue: BodyDamageRepairQueue = BodyDamageRepairQueue(),
+        passes: Passes = .all
     ) {
+        self.passes = passes
         self.storage = storage
+        self.bodyDamageRepairQueue = bodyDamageRepairQueue
         self.conversationManager = conversationManager
         self.syncWaiter = syncWaiter
         self.notificationCenter = notificationCenter
@@ -111,14 +147,16 @@ final class ConversationLaunchRepairCoordinator {
         bindSyncCompletionRepairRearm()
     }
 
-    /// Runs the launch passes. Called from the list's `onAppear`; each pass
-    /// owns its own per-launch guard, so repeat calls are cheap no-ops.
+    /// Runs this coordinator's launch passes (`passes`): the list's from its
+    /// `onAppear`, the app's (`MailboxLaunchPassService`) as the session starts.
+    /// Each pass owns its own per-launch guard, so repeat calls are cheap no-ops.
     func runLaunchRepairsIfNeeded() {
         refreshConversationNames()
         repairListConversationTitles()
         repairMissingConversationPreviews()
         repairPersistedChatPreviews()
         backfillRichContentVerdicts()
+        scanForDamagedBodies()
     }
 
     /// Cancels any in-flight pass. An incomplete repair clears its running
@@ -134,12 +172,20 @@ final class ConversationLaunchRepairCoordinator {
     /// done for the launch — incremental syncs post this notification on every
     /// run, and re-sweeping each time would repeat the archive/repair fetches
     /// forever; per-page rollups already keep synced pages presentable.
+    ///
+    /// The V6 name refresh is re-armed here too while its flag is unlatched: it
+    /// skips an empty store (a fresh sign-in's, before its first sync saves) and
+    /// a start that finds an earlier run still unwinding, and since 2026-11-30
+    /// the session's start is its only other trigger, where the list's
+    /// appearance used to be one as well. Its running guard keeps it single, and
+    /// a latched flag makes this a flag read.
     private func bindSyncCompletionRepairRearm() {
         notificationCenter.publisher(for: .syncCompleted)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.hasObservedSyncCompletionThisLaunch = true
+                self.refreshConversationNames()
                 self.repairMissingConversationPreviews()
                 self.repairPersistedChatPreviews()
                 self.backfillRichContentVerdicts()
@@ -266,6 +312,7 @@ final class ConversationLaunchRepairCoordinator {
     /// deferred conversations (`ChatPreviewRepair.Checkpoint`), so it no
     /// longer re-derives the mailbox under the gate optimistic sends wait on.
     func repairPersistedChatPreviews() {
+        guard passes.contains(.mailboxWide) else { return }
         let pendingPasses = chatPreviewPasses().filter {
             !storage.migrationFlags.bool(forKey: $0.migrationKey)
         }
@@ -550,6 +597,7 @@ final class ConversationLaunchRepairCoordinator {
     /// before it (newer, or as new with a higher ID), and those rows read as
     /// unknown until a bubble load stamps them.
     func backfillRichContentVerdicts() {
+        guard passes.contains(.mailboxWide) else { return }
         guard !isRichContentVerdictBackfillRunning,
               !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) else {
             return
@@ -650,6 +698,110 @@ final class ConversationLaunchRepairCoordinator {
         }
     }
 
+    // MARK: - Damaged bodies
+
+    /// The scan's latch and cursor (`BodyDamageScan.migrationKey`, `cursorKey`),
+    /// which an account transition removes with the queue.
+    nonisolated static let bodyDamageScanMigrationKey = BodyDamageScan.migrationKey
+    nonisolated static let bodyDamageScanCursorKey = BodyDamageScan.cursorKey
+    private static let bodyDamageScanTaskKey = "scanForDamagedBodies"
+
+    /// Received rows examined per lease. The scan reads two columns of each and
+    /// the bodies of these rows alone, and writes nothing to the store, so its
+    /// lease is short. Unmeasured: tune with a trace if needed.
+    static let bodyDamageScanBatchSize = 500
+
+#if DEBUG
+    func waitForBodyDamageScanCompletion() async {
+        await taskManager.waitForCompletion(of: Self.bodyDamageScanTaskKey)
+    }
+#endif
+
+    /// Walks the stored received mail once for each decoder version and queues
+    /// the rows whose bodies show a wrong charset decode (`BodyDamageScan`), which
+    /// later incremental syncs fetch again, update-only (architecture review
+    /// 2026-11, gap-mime-decoding-i18n#5). Bodies are stored decoded with no
+    /// charset or decoder version beside them, so the marks are what finds them.
+    ///
+    /// Each slice is read under a lease and queued before the lease is released,
+    /// after `batchMayWrite`, so a sign-out that begins meanwhile is not handed
+    /// the old account's IDs into its emptied queue. An account transition removes
+    /// the flag and cursor with the queue (`BodyDamageRepairQueue.forget(in:)`), so
+    /// a store kept across one is scanned again. Not re-armed by `.syncCompleted`,
+    /// as the verdict backfill is: a slice that failed or a transition stopped waits
+    /// for the next launch, which costs the queue a delay and nothing else.
+    func scanForDamagedBodies() {
+        guard passes.contains(.mailboxWide) else { return }
+        guard !isBodyDamageScanRunning,
+              !storage.migrationFlags.bool(forKey: Self.bodyDamageScanMigrationKey) else {
+            return
+        }
+        isBodyDamageScanRunning = true
+        taskManager.run(
+            Self.bodyDamageScanTaskKey,
+            priority: repairTaskPriority
+        ) { [weak self] in
+            guard let self else { return }
+            defer { isBodyDamageScanRunning = false }
+            guard let request = await accountWorkCoordinator.makeAccountWorkRequest() else { return }
+            await runBodyDamageScan(request: request)
+        }
+    }
+
+    private func runBodyDamageScan(request: AccountWorkRequest) async {
+        var cursor = BodyDamageScan.Cursor.decode(
+            storage.migrationFlags.string(forKey: Self.bodyDamageScanCursorKey)
+        )
+        while !Task.isCancelled {
+            // Never wait for sync while holding a lease (see the verdict backfill).
+            await syncWaiter.waitForCurrentSyncToComplete()
+            guard !stopsForDeviceState(.mailboxWalk),
+                  !Task.isCancelled,
+                  let lease = await accountWorkCoordinator.acquireAccountWorkLease(
+                      kind: .maintenance,
+                      for: request
+                  ) else {
+                return
+            }
+            let batch = await prepareAndQueueBodyDamageBatch(lease: lease, request: request, after: cursor)
+            await accountWorkCoordinator.endRun(lease)
+            guard let batch, !batch.didDrain else { return }
+            cursor = batch.cursor
+            await Task.yield()
+        }
+    }
+
+    /// One slice: read, queue what it found, then record the cursor or latch the
+    /// flag, all before the caller releases the lease. A refused or failed slice
+    /// queues nothing and moves nothing.
+    private func prepareAndQueueBodyDamageBatch(
+        lease: SyncRun,
+        request: AccountWorkRequest,
+        after cursor: BodyDamageScan.Cursor?
+    ) async -> BodyDamageScan.Batch? {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
+        let context = storage.makeBackgroundContext()
+        do {
+            let batch = try await BodyDamageScan.prepareBatch(
+                in: context,
+                after: cursor,
+                limit: Self.bodyDamageScanBatchSize
+            )
+            guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
+            bodyDamageRepairQueue.enqueue(batch.damagedMessageIDs)
+            if batch.didDrain {
+                storage.migrationFlags.set(true, forKey: Self.bodyDamageScanMigrationKey)
+                storage.migrationFlags.setString(nil, forKey: Self.bodyDamageScanCursorKey)
+            } else {
+                storage.migrationFlags.setString(batch.cursor?.encoded, forKey: Self.bodyDamageScanCursorKey)
+            }
+            return batch
+        } catch {
+            Log.error("Damaged-body scan will retry after an incomplete slice", category: .conversation, error: error)
+            return nil
+        }
+    }
+
     /// Whether a pass of `kind` stops before its next lease: a mailbox walk under
     /// Low Power Mode or heat, a per-launch repair under heat alone
     /// (`LaunchPassPowerPolicy`). Every leased pass asks it. The stop latches
@@ -700,6 +852,7 @@ final class ConversationLaunchRepairCoordinator {
     /// could not wait for, so it could write to the store while the store was
     /// being replaced.
     func refreshConversationNames() {
+        guard passes.contains(.mailboxWide) else { return }
         // V6: refresh stored conversation display names only. Rollup metadata stays sync-owned.
         guard !isConversationNameRefreshRunning,
               !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) else { return }
@@ -836,6 +989,7 @@ final class ConversationLaunchRepairCoordinator {
     /// review 2026-11, concurrency-model#5): until 2026-11-29 the pass had no
     /// request or lease, and a sign-out could not wait for it.
     func repairListConversationTitles() {
+        guard passes.contains(.perLaunch) else { return }
         guard !isListConversationTitleRepairRunning,
               !hasCompletedListConversationTitleRepair else { return }
         isListConversationTitleRepairRunning = true
@@ -909,6 +1063,7 @@ final class ConversationLaunchRepairCoordinator {
         // re-create both broken states (missing previews and stranded
         // message-less shells) at any time, so a one-shot migration flag
         // leaves later breakage visible forever.
+        guard passes.contains(.perLaunch) else { return }
         guard !isConversationPreviewRepairRunning,
               !hasCompletedConversationPreviewRepair else { return }
         isConversationPreviewRepairRunning = true

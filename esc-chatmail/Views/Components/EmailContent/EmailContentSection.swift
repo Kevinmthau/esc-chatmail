@@ -345,8 +345,7 @@ struct EmailContentSection: View {
         fullEmailOpenPreparationTask = Task { @MainActor in
             await fullEmailOpener.warm(
                 request: request,
-                message: messageForInlineAttachments,
-                width: nil
+                message: messageForInlineAttachments
             )
 
             guard !Task.isCancelled else {

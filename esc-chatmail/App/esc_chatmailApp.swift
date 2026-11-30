@@ -40,6 +40,13 @@ struct esc_chatmailApp: App {
         MacUnitTestHostGuard.exitUnlessPermitted()
         #endif
 
+        // Second, before anything touches the disk: one process at a time in this container.
+        // A second one brings the first forward and exits (`MacSingleInstanceGuard`).
+        // `MacSingleInstanceGuardSourceTests` pins this position from the source text.
+        #if os(macOS)
+        MacSingleInstanceGuard.takeLockOrExit()
+        #endif
+
         logStartupTiming("App init started")
 
         // When hosting unit tests, load the shared Core Data stack now —
@@ -207,6 +214,21 @@ struct esc_chatmailApp: App {
 
     private func initializeApp() async {
         logStartupTiming("initializeApp() started")
+        // An interval for Instruments, and a warning line where the launch went over its
+        // budget, which a Release build otherwise has no trace of (`SyncRunDurationPolicy`;
+        // architecture review 2026-11, observability-errors#5). Judged on every exit.
+        let launchInterval = AppSignposts.begin("InitializeApp")
+        let launchStartedAt = CFAbsoluteTimeGetCurrent()
+        defer {
+            AppSignposts.end(launchInterval)
+            let duration = CFAbsoluteTimeGetCurrent() - launchStartedAt
+            if SyncRunDurationPolicy.isOverBudget(duration, budget: .launch) {
+                Log.warning(
+                    "Launch initialization took \(unredacted: SyncTimingRecorder.formatDuration(duration))\(unredacted: SyncRunDurationPolicy.overBudgetSuffix(.launch))",
+                    category: .general
+                )
+            }
+        }
 
         // Unit tests run hosted inside this process. Keep the app idle so its
         // startup machinery (fresh-install handling, Core Data store load,
@@ -231,6 +253,10 @@ struct esc_chatmailApp: App {
         // flight (`AppStartupBootstrap`'s process-services operation), so a cold
         // background launch, which never reaches here, has them too.
         logStartupTiming("Fresh-install, Core Data and process-services bootstrap complete")
+
+        // Made now, before the restore and the first sync: its `.syncCompleted` re-arm
+        // subscribes as it is made (`MailboxLaunchPassService`).
+        _ = dependencies.mailboxLaunchPasses
 
         // Maintenance scheduling is fire-and-forget: the pending-request fetch
         // is an unbounded, uncancellable XPC round-trip (getPendingTaskRequests
@@ -464,12 +490,15 @@ struct esc_chatmailApp: App {
             armBackgroundTasksForSceneBackground()
         } else if !isAuthenticated {
             dependencies.foregroundSyncCoordinator.stop(reason: "authBecameUnauthenticated")
+            dependencies.mailboxLaunchPasses.cancel()
         }
     }
 
     private func handleReauthenticationRequirementChange(_ isRequired: Bool) {
         if isRequired {
             dependencies.foregroundSyncCoordinator.stop(reason: "reauthenticationRequired")
+            // Stopped as they were started, with the session.
+            dependencies.mailboxLaunchPasses.cancel()
         } else if dependencies.authSession.canAccessMailbox,
                   AppLifecyclePolicy.allowsForegroundSyncStartOnAuthChange(platform: .current, scenePhase: scenePhase) {
             reconcileAbandonedOptimisticSendsIfAuthenticated()
@@ -496,6 +525,10 @@ struct esc_chatmailApp: App {
             reason: reason,
             triggerImmediateSync: triggerImmediateSync
         )
+        if startedSession {
+            // The mailbox-wide launch passes, once the session can reach the mailbox.
+            dependencies.mailboxLaunchPasses.start()
+        }
 
         guard processPendingActionsIfStarted, startedSession else {
             return

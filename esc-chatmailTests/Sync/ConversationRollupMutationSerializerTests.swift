@@ -118,13 +118,14 @@ final class ConversationRollupMutationSerializerTests: XCTestCase {
         XCTAssertFalse(registered, "The read-state check loaded a message the sync context never had")
     }
 
-    func testThrowingMutationReleasesConversationTail() async {
+    func testThrowingMutationReleasesConversationTail() async throws {
         let serializer = ConversationRollupMutationSerializer()
-        let conversationKey = "throwing-sync-mutation"
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
 
         do {
-            _ = try await serializer.performThrowing(
-                conversationKeys: [conversationKey]
+            _ = try await serializer.performThrowingAnchoredSendMutation(
+                conversationIDs: [conversationID]
             ) { () async throws -> Bool in
                 throw ConversationRollupMutationSerializerTestError.expectedFailure
             }
@@ -135,23 +136,24 @@ final class ConversationRollupMutationSerializerTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
 
-        let didRunNextMutation = await serializer.perform(
-            conversationKeys: [conversationKey]
+        let didRunNextMutation = await serializer.performConversationMutation(
+            conversationIDs: [conversationID]
         ) {
             true
         }
         XCTAssertTrue(didRunNextMutation)
     }
 
-    func testCancelledQueuedThrowingMutationSkipsOperationAndReleasesConversationTail() async {
+    func testCancelledQueuedThrowingMutationSkipsOperationAndReleasesConversationTail() async throws {
         let serializer = ConversationRollupMutationSerializer()
-        let conversationKey = "cancelled-sync-mutation"
+        let (stack, conversationID) = try makeConversationObjectID()
+        defer { withExtendedLifetime(stack) {} }
         let firstMutationStarted = SerializerTestGate()
         let allowFirstMutationToFinish = SerializerTestGate()
         let cancelledMutationProbe = SerializerTestProbe()
 
         let firstTask = Task {
-            await serializer.perform(conversationKeys: [conversationKey]) {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
                 await firstMutationStarted.open()
                 await allowFirstMutationToFinish.wait()
             }
@@ -159,8 +161,8 @@ final class ConversationRollupMutationSerializerTests: XCTestCase {
         await firstMutationStarted.wait()
 
         let cancelledTask = Task {
-            try await serializer.performThrowing(
-                conversationKeys: [conversationKey]
+            try await serializer.performThrowingAnchoredSendMutation(
+                conversationIDs: [conversationID]
             ) {
                 await cancelledMutationProbe.recordRun()
                 return true
@@ -183,12 +185,22 @@ final class ConversationRollupMutationSerializerTests: XCTestCase {
         let cancelledMutationDidRun = await cancelledMutationProbe.didRun()
         XCTAssertFalse(cancelledMutationDidRun)
 
-        let didRunNextMutation = await serializer.perform(
-            conversationKeys: [conversationKey]
+        let didRunNextMutation = await serializer.performConversationMutation(
+            conversationIDs: [conversationID]
         ) {
             true
         }
         XCTAssertTrue(didRunNextMutation)
+    }
+
+    /// A conversation's permanent objectID, the key its turn is asked for by, with the stack
+    /// that issued it, which the caller keeps alive while it uses the ID.
+    private func makeConversationObjectID() throws -> (TestCoreDataStack, NSManagedObjectID) {
+        let stack = TestCoreDataStack()
+        let viewContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().build(in: viewContext)
+        try viewContext.obtainPermanentIDs(for: [conversation])
+        return (stack, conversation.objectID)
     }
 
     func testCleanupSensitiveMaintenanceWaitsForOptimisticCreation() async throws {
