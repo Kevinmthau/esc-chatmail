@@ -78,6 +78,22 @@ final class ForegroundStoreUpdateTests: XCTestCase {
         }
     }
 
+    /// A store whose update a kill interrupted after the migration committed is announced and
+    /// held as an update, and never held to the migration's floor: what is left is the load's
+    /// conversion, in place, and a record left a moment too long names a store with nothing to
+    /// do, which a refusal would leave behind a space screen with no Reset Mailbox.
+    ///
+    /// Revert-check: handle `.unfinishedUpdate` with `.needsMigration` in
+    /// `ForegroundStoreLoadPolicy.plan` (the floor refuses it).
+    func testPlan_unfinishedUpdate_isAnnouncedButNeverHeldToTheFloor() {
+        let unfinished = StoreMigrationPreflight.Verdict.unfinishedUpdate(storeOrdinal: 9, storeIdentifier: "store")
+
+        XCTAssertEqual(
+            ForegroundStoreLoadPolicy.plan(verdict: unfinished, requiredBytes: { 1_000 }, availableBytes: { 0 }),
+            .load(migrates: true)
+        )
+    }
+
     // MARK: - Launch screen
 
     // Revert-check: the `StoreMigrationSpaceRefusal` check in

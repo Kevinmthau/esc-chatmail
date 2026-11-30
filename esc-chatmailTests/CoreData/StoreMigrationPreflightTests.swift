@@ -51,12 +51,12 @@ final class StoreMigrationPreflightTests: XCTestCase {
 
     /// A store of this model whose update started and was not seen to finish (the migration
     /// committed the new header, then the process died during the load's conversion) reads as
-    /// one to migrate, with its stamp, and only that store: another store's update changes
-    /// nothing.
+    /// an unfinished update, with its stamp, and only that store: another store's update
+    /// changes nothing.
     ///
     /// Revert-check: the `unfinishedUpdate` check in
     /// `StoreMigrationPreflight.verdict(forStoreMetadata:…)` (the store reads as compatible).
-    func testVerdict_storeOfThisModelWithAnUnfinishedUpdate_needsMigration() throws {
+    func testVerdict_storeOfThisModelWithAnUnfinishedUpdate_isAnUnfinishedUpdate() throws {
         let storeURL = try makeStore()
         // The stamp the build before the update wrote, which the update's next save replaces.
         var stamped = try storeMetadata(at: storeURL)
@@ -79,7 +79,7 @@ final class StoreMigrationPreflightTests: XCTestCase {
             )
         }
 
-        XCTAssertEqual(verdict(unfinished: storeIdentifier), .needsMigration(storeOrdinal: 9, storeIdentifier: storeIdentifier))
+        XCTAssertEqual(verdict(unfinished: storeIdentifier), .unfinishedUpdate(storeOrdinal: 9, storeIdentifier: storeIdentifier))
         XCTAssertEqual(verdict(unfinished: UUID().uuidString), .compatible(storeIdentifier: storeIdentifier))
         XCTAssertTrue(currentModel.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata), "Core Data would open it unmigrated")
     }

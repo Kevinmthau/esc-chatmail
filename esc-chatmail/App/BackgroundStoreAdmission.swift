@@ -23,7 +23,8 @@ import Foundation
 enum BackgroundStoreAdmission: Equatable, Sendable {
     /// Journaled with the run it ended (`BackgroundRunJournal.Entry.storeDeferralReason`).
     enum DeclineReason: String, Codable, Equatable, Sendable {
-        /// Opening the store would migrate it.
+        /// Opening the store would migrate it, or finish an update a kill interrupted
+        /// (`StoreMigrationPreflight.Verdict.unfinishedUpdate`).
         case needsMigration
         /// The store was written by a newer model.
         case newerStore
@@ -48,7 +49,7 @@ enum BackgroundStoreAdmission: Equatable, Sendable {
         case .compatible(let storeIdentifier):
             guard let failure = recordedFailure(storeIdentifier) else { return .admitted }
             return .declined(.earlierLoadFailure, storeOrdinal: failure.storeModelOrdinal)
-        case .needsMigration(let storeOrdinal, _):
+        case .needsMigration(let storeOrdinal, _), .unfinishedUpdate(let storeOrdinal, _):
             return .declined(.needsMigration, storeOrdinal: storeOrdinal)
         case .newer(let storeOrdinal, _):
             return .declined(.newerStore, storeOrdinal: storeOrdinal)
