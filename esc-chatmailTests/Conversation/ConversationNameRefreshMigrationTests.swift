@@ -585,7 +585,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
 
     /// The app's runner of the mailbox-wide passes, over this suite's store and flags.
     private func makeMailboxLaunchPassService() -> MailboxLaunchPassService {
-        MailboxLaunchPassService(dependencies: makeListDependencies())
+        MailboxLaunchPassService(dependencies: makeListDependencies(), backgroundContinuation: nil)
     }
 
     /// The name refresh alone, on a coordinator of the mailbox-wide passes.

@@ -27,6 +27,9 @@ final class BackgroundLaunchEntrySourceTests: XCTestCase {
         XCTAssertTrue(sync.contains("await AppStartupBootstrap.shared.prepareForBackgroundSync()"))
         let maintenance = try code("esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService.swift")
         XCTAssertTrue(maintenance.contains("await AppStartupBootstrap.shared.preparePersistenceForBackgroundTask()"))
+        // The launch passes' task restores no session either (its directory is checked above).
+        let launchRepair = try code("esc-chatmail/Services/Background/LaunchRepairBackgroundTask.swift")
+        XCTAssertTrue(launchRepair.contains("await AppStartupBootstrap.shared.preparePersistenceForBackgroundTask()"))
     }
 
     // Revert-check: `prepareForBackgroundSync` going back to

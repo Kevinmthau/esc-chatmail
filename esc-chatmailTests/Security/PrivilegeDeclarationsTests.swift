@@ -87,7 +87,13 @@ final class PrivilegeDeclarationsTests: XCTestCase {
         XCTAssertEqual(info["UIBackgroundModes"] as? [String], ["fetch", "processing"])
         let identifiers = try XCTUnwrap(info["BGTaskSchedulerPermittedIdentifiers"] as? [String])
         XCTAssertTrue(identifiers.contains(DatabaseMaintenanceService.retiredVacuumTaskIdentifier))
-        XCTAssertEqual(identifiers.count, 5)
+        // The mailbox-wide launch passes' power-only task (`LaunchRepairBackgroundTask`), whose
+        // handler `App.init` registers.
+        XCTAssertTrue(identifiers.contains("com.esc.inboxchat.launchRepair"))
+        #if os(iOS)
+        XCTAssertEqual(LaunchRepairBackgroundTask.identifier, "com.esc.inboxchat.launchRepair")
+        #endif
+        XCTAssertEqual(identifiers.count, 6)
 
         let code = try repositorySwiftFilePaths(under: "esc-chatmail").map { try repositorySource($0) }
         XCTAssertFalse(

@@ -82,6 +82,13 @@ final class ViewModelTaskManager {
         tasks[key] = ManagedTask(id: taskID, task: task)
     }
 
+    /// The task running under `key`, for a caller that waits for it. A caller that must stop
+    /// when it is cancelled waits through `awaitValueUnlessCancelled`, never a bare
+    /// `await task.value`, which waits for the task to end whatever happens to its caller.
+    func task(for key: String) -> Task<Void, Never>? {
+        tasks[key]?.task
+    }
+
     /// Whether a task with this key is scheduled or running: set by `run` and
     /// `runDetached`, cleared once its operation has returned or it was cancelled
     /// through `cancel` or `cancelAll`. A task `run` replaced is cancelled and

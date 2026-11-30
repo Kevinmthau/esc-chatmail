@@ -9,6 +9,7 @@
 		<string>com.esc.inboxchat.database.vacuum</string>
 		<string>com.esc.inboxchat.database.analyze</string>
 		<string>com.esc.inboxchat.database.cleanup</string>
+		<string>com.esc.inboxchat.launchRepair</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>

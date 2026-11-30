@@ -11,6 +11,7 @@ final class BackgroundTaskScheduler {
     private let refreshTaskIdentifier = "com.esc.inboxchat.refresh"
     private let processingTaskIdentifier = "com.esc.inboxchat.processing"
     private let pendingTaskRequestsProvider: PendingTaskRequestsProvider
+    private let cancelTaskRequest: (String) -> Void
 
     /// Callback for app refresh tasks
     var onAppRefresh: ((BGAppRefreshTask) -> Void)?
@@ -18,13 +19,21 @@ final class BackgroundTaskScheduler {
     var onProcessing: ((BGProcessingTask) -> Void)?
 
     private convenience init() {
-        self.init { completion in
+        self.init(pendingTaskRequestsProvider: { completion in
             BGTaskScheduler.shared.getPendingTaskRequests(completionHandler: completion)
-        }
+        })
     }
 
-    init(pendingTaskRequestsProvider: @escaping PendingTaskRequestsProvider) {
+    /// - Parameter cancelTaskRequest: The system's cancel, by identifier. Injected so a test
+    ///   can see what a sign-out cancels without touching `BGTaskScheduler`.
+    init(
+        pendingTaskRequestsProvider: @escaping PendingTaskRequestsProvider,
+        cancelTaskRequest: @escaping (String) -> Void = { identifier in
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+        }
+    ) {
         self.pendingTaskRequestsProvider = pendingTaskRequestsProvider
+        self.cancelTaskRequest = cancelTaskRequest
     }
 
     /// Registers background tasks with the system
@@ -76,18 +85,23 @@ final class BackgroundTaskScheduler {
         await isTaskPending(identifier: processingTaskIdentifier)
     }
 
-    /// Cancels the pending refresh and processing requests. Sign-out relies on
-    /// this to disarm background wakes: both task handlers re-arm at entry
+    /// Cancels the pending refresh and processing requests, and the launch
+    /// repair's (`LaunchRepairBackgroundTask`). Sign-out relies on this to
+    /// disarm background wakes: both sync task handlers re-arm at entry
     /// before `performAuthoritativeSync`'s unauthenticated guard runs, so a
     /// request that survives sign-out wakes the signed-out device on the sync
-    /// cadence indefinitely. The database-maintenance identifiers are
-    /// deliberately not cancelled — they are store-scoped, not account-scoped,
-    /// and `initializeApp` re-arms any that are not still pending at every
-    /// launch.
+    /// cadence indefinitely. The launch repair's is account work too: it walks
+    /// the signed-out account's mailbox, and after a sign-out interrupted
+    /// before its store reset it would do so every night on power (its run
+    /// also declines while signed out). The database-maintenance identifiers
+    /// are deliberately not cancelled — they are store-scoped, not
+    /// account-scoped, and `initializeApp` re-arms any that are not still
+    /// pending at every launch.
     func cancelPendingTaskRequests() {
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshTaskIdentifier)
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: processingTaskIdentifier)
-        Log.debug("Cancelled pending background sync task requests", category: .background)
+        cancelTaskRequest(refreshTaskIdentifier)
+        cancelTaskRequest(processingTaskIdentifier)
+        cancelTaskRequest(LaunchRepairBackgroundTask.identifier)
+        Log.debug("Cancelled pending background sync and launch repair task requests", category: .background)
     }
 
     /// Whether an app-refresh request is already waiting with the system.

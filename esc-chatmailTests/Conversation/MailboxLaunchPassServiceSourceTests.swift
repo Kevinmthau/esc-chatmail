@@ -49,6 +49,25 @@ final class MailboxLaunchPassServiceSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("bodyDamageRepairQueue: resolvedDependencies.bodyDamageRepairQueue,\n            passes: .perLaunch\n"))
     }
 
+    /// On iOS the passes' background task is registered in `App.init`, with the other handlers,
+    /// before anything can submit it, and the app's runner is the one that keeps it submitted;
+    /// the Mac's runner has none.
+    ///
+    /// Revert-check: dropping `_ = LaunchRepairBackgroundTask.shared` from
+    /// `configureBackgroundTasks`, or the task from `Dependencies`' `mailboxLaunchPasses`, fails
+    /// this.
+    func testTheBackgroundTask_isRegisteredAtLaunch_andKeptByTheAppsRunner() throws {
+        let app = try repositorySource("esc-chatmail/App/esc_chatmailApp.swift")
+        let configure = try XCTUnwrap(section(of: app, from: "private func configureBackgroundTasks() {", to: "\n    }\n"))
+        let iosBranch = try XCTUnwrap(section(of: configure, from: "#if os(iOS)", to: "#endif"))
+        XCTAssertTrue(iosBranch.contains("_ = LaunchRepairBackgroundTask.shared"))
+
+        let dependencies = try repositorySource("esc-chatmail/Services/Dependencies/Dependencies.swift")
+        let runner = try XCTUnwrap(section(of: dependencies, from: "private(set) lazy var mailboxLaunchPasses", to: "}()"))
+        XCTAssertTrue(runner.contains("#if os(iOS)\n        let backgroundContinuation: (any MailboxLaunchPassBackgroundContinuation)? = LaunchRepairBackgroundTask.shared\n        #else\n        let backgroundContinuation: (any MailboxLaunchPassBackgroundContinuation)? = nil"))
+        XCTAssertTrue(runner.contains("backgroundContinuation: backgroundContinuation"))
+    }
+
     private func section(of source: String, from start: String, to end: String) -> String? {
         guard let startRange = source.range(of: start),
               let endRange = source.range(of: end, range: startRange.upperBound..<source.endIndex) else {
