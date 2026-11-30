@@ -210,6 +210,9 @@ struct SyncConfig {
     /// failed to fetch or store (`settleMissedMessageFetches`). Account
     /// data: removed by `AuthSession.clearAccountScopedSyncDefaults`.
     static let deferredMissedMessageIdsKey = "deferredMissedMessageIds"
+    /// The history slice a run last started fetching (`HistorySliceAttemptMarker`).
+    /// Account data, removed in `AuthSession.clearAccountScopedSyncDefaults`.
+    static let lastAttemptedHistorySliceKey = "lastAttemptedHistorySlice"
 
     /// The most deferred missed-message IDs kept; the newest are kept. One
     /// check finds at most `maxReconciliationMessages`. An ID dropped here

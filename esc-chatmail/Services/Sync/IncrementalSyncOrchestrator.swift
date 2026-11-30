@@ -389,18 +389,33 @@ final class IncrementalSyncOrchestrator {
                 sourceHistoryId: historyId
             )
 
-            // Phase 2: Fetch new messages. A replay of a held slice leaves out what the held
-            // run already stored (`HeldSliceReplayFilter`, sync-engine#3): those IDs are not
+            // Phase 2: Fetch new messages. A replay of a slice an earlier run attempted (held,
+            // or ended before its save) leaves out what that run already stored
+            // (`SliceReplayFilter`, sync-engine#3, sync-persist-path#3): those IDs are not
             // attempted, so they are in no bucket of the result and not counted as persisted.
+            // The attempt is recorded before anything is stored, so a run that dies from here
+            // on leaves it for the next.
             let messageFetchTimer = timing.start("messageFetch")
-            let replayPartition = await HeldSliceReplayFilter.partition(
+            let slicePosition = HistorySliceAttemptMarker.position(
+                accountEmail: accountData.email,
+                historyId: historyId,
+                pageToken: activeHistoryCheckpoint?.pageToken
+            )
+            let sliceAttempts = HistorySliceAttemptMarker(defaults: defaults)
+            let isReplay = activeStrikes.count > 0 || sliceAttempts.wasAttempted(slicePosition)
+            // Only a slice with messages to fetch is one a replay can save fetches on;
+            // a quiet run writes nothing (background-energy#4).
+            if !historyResult.newMessageIds.isEmpty {
+                sliceAttempts.recordAttempt(slicePosition)
+            }
+            let replayPartition = await SliceReplayFilter.partition(
                 historyResult.newMessageIds,
-                isReplayOfHeldSlice: activeStrikes.count > 0,
+                isReplay: isReplay,
                 lastFailingSetIsStaged: !(await failureTracker.hasUnstagedFailingSet),
                 in: context
             )
             if !replayPartition.skippedStoredIds.isEmpty {
-                log.info("Replaying a held history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
+                log.info("Replaying an attempted history slice; not fetching \(replayPartition.skippedStoredIds.count) messages already stored")
                 // Rolled up as if fetched: a held run that threw after a batch save rolled its
                 // tracker back, and its refetch was what tracked them again.
                 await ModificationTracker.shared.trackModifiedConversations(
@@ -717,6 +732,11 @@ final class IncrementalSyncOrchestrator {
                         recordsSuccessfulSync: !historyResult.wasTruncated
                     )
                     await failureTracker.retireLegacyCounterState()
+                    // The next run lists from the advanced cursor or the staged
+                    // continuation, so this slice is not one to replay.
+                    if advancePlan.shouldAdvance {
+                        sliceAttempts.forgetAttempt()
+                    }
                     // The refresh's time goes with the save that carried its list.
                     // Recorded at the refresh, before any save, a run that failed lost
                     // the list and kept the time, so for the next 24 hours every run
@@ -1227,10 +1247,12 @@ final class IncrementalSyncOrchestrator {
             // policy allows it — this prevents data loss when recovery
             // fetched a partial set of messages.
             //
-            // Every failing recovery is a strike: a held recovery re-lists its
-            // whole window on its rerun, so spacing its strikes without spacing
-            // the reruns would multiply those listings (sync-engine#2). The
-            // strike is still stamped, as the slice path's are.
+            // Every failing recovery is a strike, unspaced. Spacing was left to
+            // the slice path (sync-engine#2) while a held recovery re-listed
+            // its whole window on each rerun; since sync-engine#5 a held rerun
+            // within `pagedSyncResumeMaxAge` lists nothing and retries the
+            // ledger alone, so spacing these too is possible now and is left
+            // as a decision. The strike is still stamped, as the slice path's are.
             let proposedStrikes = hadFailures
                 ? SyncFailureStrikePolicy.proposed(
                     after: priorStrikes,
@@ -1275,11 +1297,21 @@ final class IncrementalSyncOrchestrator {
                 )
                 try await messagePersister.setAccountHistoryId(cursorHistoryId, in: context)
             } else {
-                // A held recovery keeps its frozen window so the retry
-                // re-lists the same span, from its first page: its failures
-                // are in the ledger now, so the page progress goes.
+                // A held recovery keeps its frozen window. Its listing is kept,
+                // ended, only where this run's failing set reached the ledger
+                // (`PagedSyncProgress.heldCompletion`): the retry then lists
+                // nothing, retries the ledger and advances to the first
+                // attempt's watermark. Where the ledger could not be read to
+                // stage them (`hasUnstagedFailingSet`), nothing durable names
+                // the failures, so the window is frozen alone and the retry
+                // lists it again from its first page; this save's checkpoint
+                // carries that across a relaunch, as the in-memory latch would not.
+                let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
                 try await recoveryWindowCheckpointStore.stageFreeze(
                     windowStart: listing.windowStart,
+                    progress: failuresReachedTheLedger
+                        ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
+                        : nil,
                     accountEmail: accountEmail,
                     in: context
                 )

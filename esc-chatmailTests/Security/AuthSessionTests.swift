@@ -2978,6 +2978,7 @@ final class AuthSessionTests: XCTestCase {
     }
 
     private static let previousSessionsSyncDefaultKeys = [
+        SyncConfig.lastAttemptedHistorySliceKey,
         SyncConfig.deferredMissedMessageIdsKey,
         SyncConfig.missedMessageReconciliationCursorKey,
         SyncConfig.lastSuccessfulSyncTimeKey,
@@ -2985,6 +2986,7 @@ final class AuthSessionTests: XCTestCase {
     ]
 
     private static func storePreviousSessionsSyncDefaults(in defaults: UserDefaults) {
+        defaults.set("previous-account|1000|", forKey: SyncConfig.lastAttemptedHistorySliceKey)
         defaults.set(["previous-account-message"], forKey: SyncConfig.deferredMissedMessageIdsKey)
         defaults.set(Data("cursor".utf8), forKey: SyncConfig.missedMessageReconciliationCursorKey)
         defaults.set(Date().timeIntervalSince1970 - 3_600, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
