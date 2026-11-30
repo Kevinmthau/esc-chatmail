@@ -101,7 +101,9 @@ struct ChatReplyDraftStore {
         } else {
             try remove(conversationID: conversationID)
         }
-        if persist, context.hasChanges { try context.save() }
+        if persist, context.hasChanges {
+            try AppSignposts.measure("ChatReplyDraftSave") { try context.save() }
+        }
     }
 
     /// Writes a reply that never became a durable send into the

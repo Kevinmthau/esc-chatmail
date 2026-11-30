@@ -974,6 +974,39 @@ final class BackgroundSyncManagerTests: XCTestCase {
         XCTAssertEqual(entry?.reportedSuccess, false)
     }
 
+    // An expired run leaves one warning naming the task and its sync's budget, however often
+    // the system calls the handler (architecture review 2026-11, observability-errors#5).
+    // Revert-check: dropping the `reportExpiryOnce(…)` call from
+    // `BackgroundSyncManager.runBackgroundTaskOperation`'s expiration handler reports
+    // nothing; reporting through `reportExpiry` directly, not `Once`, reports twice.
+    func testTaskRunner_expiry_isReportedOnceWithItsBudget() async {
+        let readinessGate = BackgroundSyncReadinessGate()
+        let expiration = BackgroundTaskExpirationHandlerProbe()
+        let reports = ExpiryReports()
+        let completion = BackgroundTaskCompletionProbe()
+        let manager = makeManager(
+            authoritativeSyncReadiness: { await readinessGate.waitUntilReleased() },
+            reportExpiry: { reports.append($0) }
+        )
+
+        manager.runBackgroundTaskOperation(
+            budget: .appRefresh,
+            journalName: "appRefresh",
+            installExpirationHandler: { expiration.install($0) },
+            onComplete: { completion.record($0) }
+        )
+        await readinessGate.waitUntilStarted()
+        expiration.fire()
+        expiration.fire()
+        await readinessGate.release(succeeded: true)
+        await waitUntil { completion.outcomes.count == 1 }
+
+        XCTAssertEqual(reports.all.count, 1, "\(reports.all)")
+        let report = reports.all.first ?? ""
+        XCTAssertTrue(report.hasPrefix("Background task appRefresh expired after "), report)
+        XCTAssertTrue(report.hasSuffix(" (budget appRefreshSync 25s)"), report)
+    }
+
     // Revert-check: fails if a run with no session is journaled the same whether the
     // account was signed out for good or is only held after a failed restore.
     func testTaskRunner_noSession_tellsSignedOutFromHeld() async {
@@ -1915,7 +1948,8 @@ final class BackgroundSyncManagerTests: XCTestCase {
         launchReadiness: (@Sendable () async -> BackgroundLaunchReadiness)? = nil,
         authoritativeSyncIsAuthenticated: @escaping @MainActor @Sendable () -> Bool = { true },
         authoritativeSyncIsDurablySignedOut: @escaping @MainActor @Sendable () -> Bool = { false },
-        runJournal: BackgroundRunJournal? = nil
+        runJournal: BackgroundRunJournal? = nil,
+        reportExpiry: @escaping @Sendable (String) -> Void = { _ in }
     ) -> BackgroundSyncManager {
         let executor = authoritativeSyncExecutor
         let assertions = sceneAssertions!
@@ -1937,7 +1971,8 @@ final class BackgroundSyncManagerTests: XCTestCase {
                 assertions.begin(onExpiration: onExpiration)
                 return { assertions.end() }
             },
-            runJournal: runJournal ?? BackgroundRunJournal(defaults: defaults)
+            runJournal: runJournal ?? BackgroundRunJournal(defaults: defaults),
+            reportExpiry: reportExpiry
         )
     }
 
@@ -2382,4 +2417,22 @@ private final class BackgroundJournalSnapshotProbe: @unchecked Sendable {
     }
 }
 
+
+/// The expiry reports a runner was handed. The lock guards `stored`.
+final class ExpiryReports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    func append(_ report: String) {
+        lock.lock()
+        stored.append(report)
+        lock.unlock()
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
 #endif

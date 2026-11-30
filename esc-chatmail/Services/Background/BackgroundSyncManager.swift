@@ -24,6 +24,8 @@ final class BackgroundSyncManager {
     /// Where each run's outcome is recorded (`BackgroundRunJournal`).
     private let runJournal: BackgroundRunJournal
     private let now: @Sendable () -> Date
+    /// Where an expired run's warning goes (`BackgroundTaskExpiryReport`).
+    private let reportExpiry: @Sendable (String) -> Void
     /// Takes a background-execution assertion and returns the closure that
     /// releases it. `armBackgroundTasksForSceneBackground()`'s pending checks
     /// are async, so without the assertion iOS could suspend the process
@@ -62,8 +64,10 @@ final class BackgroundSyncManager {
             return { latch.end() }
         },
         runJournal: BackgroundRunJournal = .shared,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        reportExpiry: @escaping @Sendable (String) -> Void = BackgroundTaskExpiryReport.warning
     ) {
+        self.reportExpiry = reportExpiry
         self.taskScheduler = taskScheduler
         self.stateManager = BackgroundSyncStateManager()
         self.defaults = defaults
@@ -240,6 +244,9 @@ final class BackgroundSyncManager {
         let cancellationLatch = BackgroundTaskCancellationLatch()
         let workerStartGate = BackgroundTaskWorkerStartGate()
 
+        let reportExpiryOnce = BackgroundTaskExpiryReport.Once(report: reportExpiry)
+        let durationBudget: SyncRunDurationPolicy.Budget = budget == .appRefresh ? .appRefreshSync : .processingSync
+
         // Install expiration before launching the worker. The cancellation
         // latch remembers an expiration that beats worker creation, while the
         // scheduling gate closes immediately on the system callback's thread.
@@ -248,6 +255,12 @@ final class BackgroundSyncManager {
             // the worker's eventual completion result to failure.
             lifecycleState.expire()
             cancellationLatch.expire()
+            // After the latches, from the start taken before this was installed.
+            reportExpiryOnce(BackgroundTaskExpiryReport.message(
+                task: journalName,
+                elapsed: now().timeIntervalSince(startedAt),
+                budget: durationBudget
+            ))
         }
 
         let backgroundTask = Task { [weak self] in

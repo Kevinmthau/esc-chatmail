@@ -218,7 +218,10 @@ final class IncrementalSyncOrchestrator {
         initialSyncFallback: @escaping () async throws -> Void
     ) async throws -> IncrementalSyncResult {
         let syncStartTime = Date()
-        var timing = SyncTimingRecorder(syncType: "incremental")
+        var timing = SyncTimingRecorder(
+            syncType: "incremental",
+            budget: SyncRunDurationPolicy.currentSyncBudget
+        )
         let historyCollectionPhase = HistoryCollectionPhase(
             messageFetcher: messageFetcher,
             historyProcessor: historyProcessor,

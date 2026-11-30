@@ -26,6 +26,8 @@ final class BackgroundTaskRegistry {
     /// Where each run's outcome is recorded (`BackgroundRunJournal`).
     private let runJournal: BackgroundRunJournal
     private let now: @Sendable () -> Date
+    /// Where an expired task's warning goes (`BackgroundTaskExpiryReport`).
+    private let reportExpiry: @Sendable (String) -> Void
 
     /// Internal (not private) only so tests can construct an instance with
     /// spy seams. Never build a second instance around the default real
@@ -59,8 +61,10 @@ final class BackgroundTaskRegistry {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
         },
         runJournal: BackgroundRunJournal = .shared,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        reportExpiry: @escaping @Sendable (String) -> Void = BackgroundTaskExpiryReport.warning
     ) {
+        self.reportExpiry = reportExpiry
         self.registerLaunchHandler = registerLaunchHandler
         self.submitTaskRequest = submitTaskRequest
         self.pendingTaskIdentifiers = pendingTaskIdentifiers
@@ -252,11 +256,21 @@ final class BackgroundTaskRegistry {
         let now = self.now
         journal.recordStart(task: Self.journalName(for: identifier), startedAt: startedAt)
 
+        let reportExpiryOnce = BackgroundTaskExpiryReport.Once(report: reportExpiry)
+        let taskName = Self.journalName(for: identifier)
+
         // Installed before the worker exists. The cancellation latch
         // remembers an expiration that arrives first.
         installExpirationHandler {
             completionLatch.expire()
             cancellationLatch.expire()
+            // After the latches, from the start taken before this was installed. A
+            // maintenance task's handler has no sync budget.
+            reportExpiryOnce(BackgroundTaskExpiryReport.message(
+                task: taskName,
+                elapsed: now().timeIntervalSince(startedAt),
+                budget: nil
+            ))
         }
 
         let worker = Task {
