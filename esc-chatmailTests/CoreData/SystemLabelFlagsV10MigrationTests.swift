@@ -1,4 +1,5 @@
 import CoreData
+import SQLite3
 import XCTest
 @testable import esc_chatmail
 
@@ -108,6 +109,58 @@ final class SystemLabelFlagsV10MigrationTests: XCTestCase {
                 ["inbox-unread", "sent", "read-locally", "unlabelled"]
             )
         }
+    }
+
+    /// Model 10's unsent-draft entity (`UnsentComposeDraft`) is added with nothing
+    /// renumbered: the migration makes its table and the attachments' key to it, and the
+    /// label join table keeps its name, its rows and its root page. Core Data numbers
+    /// entities by name, so a new entity named before others renumbers them: named
+    /// `ComposeDraft`, it made `Z_7MESSAGES` `Z_8MESSAGES`, and the migration copied every
+    /// join row into it.
+    ///
+    /// Revert-check: name the entity `ComposeDraft` again in model 10 (`Z_7MESSAGES` is gone).
+    func testV9Store_migrates_addingTheDraftTable_andRenumberingNoEntity() async throws {
+        let storeURL = try makeV9Store()
+        let tablesBefore = try tableNames(inStoreAt: storeURL)
+        XCTAssertTrue(tablesBefore.contains("Z_7MESSAGES"), "Positive control: model 9's label join table")
+
+        let stack = CoreDataStack(
+            unloadedPersistentContainerForTesting: makeContainer(storeURL: storeURL)
+        )
+        let container = stack.persistentContainer
+        try await stack.waitForStoreToLoad(timeout: 10)
+        for store in container.persistentStoreCoordinator.persistentStores {
+            try container.persistentStoreCoordinator.remove(store)
+        }
+
+        let tablesAfter = try tableNames(inStoreAt: storeURL)
+        XCTAssertEqual(tablesAfter.subtracting(tablesBefore), ["ZUNSENTCOMPOSEDRAFT"])
+        XCTAssertTrue(tablesAfter.contains("Z_7MESSAGES"), "The label join table keeps its name")
+    }
+
+    private func tableNames(inStoreAt storeURL: URL) throws -> Set<String> {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(storeURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(handle) }
+        guard opened == SQLITE_OK, let handle else {
+            throw NSError(domain: "SystemLabelFlagsV10MigrationTests", code: Int(opened))
+        }
+        var statement: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(
+            handle,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z%'",
+            -1,
+            &statement,
+            nil
+        )
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(prepared, SQLITE_OK)
+        var names: Set<String> = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let name = sqlite3_column_text(statement, 0) else { continue }
+            names.insert(String(cString: name))
+        }
+        return names
     }
 
     /// Revert-check: the `systemRows` check in

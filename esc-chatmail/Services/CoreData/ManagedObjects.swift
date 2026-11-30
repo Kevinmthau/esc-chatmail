@@ -20,6 +20,21 @@ public class ChatReplyDraft: NSManagedObject {
     @NSManaged public var attachments: Set<Attachment>?
 }
 
+/// The one unsent compose sheet's draft: a New Message, a new email or a Forward
+/// (`ComposeDraftStore`; architecture review 2026-11, outbound-and-actions#5). Its
+/// attachments are owned through `Attachment.composeDraft`.
+///
+/// Named to sort after every other entity: Core Data numbers entities by name, and an
+/// entity named before others renumbers them, which renames the label join table
+/// (`Z_7MESSAGES`) and has the migration rebuild it, every row copied.
+@objc(UnsentComposeDraft)
+public class UnsentComposeDraft: NSManagedObject {
+    @NSManaged public var id: UUID
+    @NSManaged public var data: Data?
+    @NSManaged public var updatedAt: Date?
+    @NSManaged public var attachments: Set<Attachment>?
+}
+
 @objc(Conversation)
 public class Conversation: NSManagedObject, Identifiable {
 }
@@ -58,6 +73,7 @@ public class SyncCheckpoint: NSManagedObject, Identifiable {
 
 extension Attachment {
     @NSManaged public var replyDraft: ChatReplyDraft?
+    @NSManaged public var composeDraft: UnsentComposeDraft?
 
     /// `CaseIterable` for the diagnostics snapshot's counts (`MailboxHealthSnapshotReader`).
     enum State: String, CaseIterable {

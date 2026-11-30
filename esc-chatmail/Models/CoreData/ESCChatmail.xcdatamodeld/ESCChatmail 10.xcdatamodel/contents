@@ -21,6 +21,7 @@
         <attribute name="stateRaw" attributeType="String" defaultValueString="queued"/>
         <attribute name="lastDownloadFailedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="width" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
+        <relationship name="composeDraft" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="UnsentComposeDraft" inverseName="attachments" inverseEntity="UnsentComposeDraft"/>
         <relationship name="replyDraft" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="ChatReplyDraft" inverseName="attachments" inverseEntity="ChatReplyDraft"/>
         <relationship name="message" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Message" inverseName="attachments" inverseEntity="Message"/>
         <fetchIndex name="byLocalURLIndex">
@@ -231,5 +232,11 @@
                 <constraint value="kind"/>
             </uniquenessConstraint>
         </uniquenessConstraints>
+    </entity>
+    <entity name="UnsentComposeDraft" representedClassName="UnsentComposeDraft" syncable="YES">
+        <attribute name="data" optional="YES" attributeType="Binary"/>
+        <attribute name="id" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="updatedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <relationship name="attachments" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="Attachment" inverseName="composeDraft" inverseEntity="Attachment"/>
     </entity>
 </model>
