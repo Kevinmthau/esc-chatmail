@@ -144,8 +144,7 @@ final class InitialSyncOrchestrator {
                 profile: profile,
                 aliases: aliases,
                 sendAsAliases: validSendAsAliases,
-                in: context,
-                saveHistoryId: false
+                in: context
             )
             timing.finish(profileTimer, detail: "aliases=\(aliases.count)")
 
