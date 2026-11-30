@@ -1,8 +1,9 @@
 import Foundation
 
 /// What a background task's drain of the pending-action queue did
-/// (`PendingActionsManager.drainForBackgroundTask(limit:)`). The caller logs it and nothing
-/// else: it never changes the task's success, its backoff or the sync cursor.
+/// (`PendingActionsManager.drainForBackgroundTask(limit:timeLimit:)`). The caller journals it
+/// (`BackgroundPendingActionDrainRecord`) and nothing else: it never changes the task's
+/// success, its backoff or the sync cursor.
 enum BackgroundPendingActionDrainOutcome: Equatable, Sendable {
     /// The queue was held: the credential park, an authentication, quota or transient wait,
     /// or a run of this process already started or scheduled. Nothing was sent.
@@ -17,9 +18,15 @@ enum BackgroundPendingActionDrainOutcome: Equatable, Sendable {
     /// is nil where the queue ran out.
     case ran(attempted: Int, stop: Stop?)
 
-    enum Stop: Equatable, Sendable {
+    enum Stop: String, Codable, Equatable, Sendable {
         /// The limit was reached with more queued.
         case limitReached
+        /// The time limit was reached with more queued, or ended a request in flight, whose
+        /// action was put back untouched.
+        case deadlineReached
+        /// The head is still `processing`, left by a process killed while sending it: the
+        /// rows behind it wait for it, which the stale recovery sends again in time.
+        case unfinishedAction
         /// A retryable failure (5xx, a rate limit, a timeout, a transport error): the action
         /// was put back with its budget untouched, and no retry was armed.
         case transientFailure

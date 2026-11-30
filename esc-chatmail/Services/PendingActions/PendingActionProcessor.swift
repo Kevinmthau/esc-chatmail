@@ -205,6 +205,40 @@ extension PendingActionsManager {
         }
     }
 
+    /// The head of the queue as a background drain reads it.
+    enum DrainHead {
+        case none
+        /// The oldest live row is `processing`: a process was killed while sending it less
+        /// than the stale interval ago (the drain's recovery has already failed older ones).
+        case unfinished
+        case action(PendingActionSnapshot)
+    }
+
+    /// The oldest live row, `processing` included, where `fetchNextPendingAction` passes over
+    /// a `processing` row to the rows behind it. A read that fails is `.none`, as there.
+    func fetchDrainHead(context: NSManagedObjectContext) async -> DrainHead {
+        await context.perform {
+            let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
+            request.predicate = NSPredicate(
+                format: "status == %@ OR (status == %@ AND retryCount < %d) OR status == %@",
+                "pending", "failed", self.maxRetries, "processing"
+            )
+            request.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: true)]
+            request.fetchLimit = 1
+
+            do {
+                guard let head = try context.fetch(request).first else { return .none }
+                if head.value(forKey: "status") as? String == "processing" {
+                    return .unfinished
+                }
+                return .action(PendingActionSnapshot(head))
+            } catch {
+                Log.error("Failed to fetch the pending-action head", category: .sync, error: error)
+                return .none
+            }
+        }
+    }
+
     /// Processes a single pending action and reports whether the processing
     /// run may continue.
     ///

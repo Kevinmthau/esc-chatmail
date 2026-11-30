@@ -15,6 +15,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        StubURLProtocol.reset()
         testStack = TestCoreDataStack()
         context = testStack.makeMainQueueViewContext()
         coordinator = SyncRunCoordinator()
@@ -22,6 +23,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
     }
 
     override func tearDown() {
+        StubURLProtocol.reset()
         monitor = nil
         coordinator = nil
         context = nil
@@ -44,12 +46,12 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         }
         try context.save()
 
-        let limited = await manager.drainForBackgroundTask(limit: 2)
+        let limited = await manager.drainForBackgroundTask(limit: 2, timeLimit: .seconds(60))
 
         XCTAssertEqual(limited, .ran(attempted: 2, stop: .limitReached))
         XCTAssertEqual(executor.executedMessageIds, ["first", "second"])
         XCTAssertEqual(monitor.startCount, 0)
-        let rest = await manager.drainForBackgroundTask(limit: 2)
+        let rest = await manager.drainForBackgroundTask(limit: 2, timeLimit: .seconds(60))
         XCTAssertEqual(rest, .ran(attempted: 1, stop: nil))
         XCTAssertEqual(executor.executedMessageIds, ["first", "second", "third"])
         let boundaryIsFree = await coordinator.beginRun(kind: .pendingActions)
@@ -69,7 +71,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         _ = PendingActionBuilder().markAsUnread().forMessage("behind").pending().createdMinutesAgo(1).build(in: context)
         try context.save()
 
-        let outcome = await manager.drainForBackgroundTask(limit: 10)
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
 
         XCTAssertEqual(outcome, .ran(attempted: 1, stop: .transientFailure))
         XCTAssertEqual(executor.executedMessageIds, ["head"], "Oldest first: the row behind waits")
@@ -78,7 +80,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         XCTAssertEqual(head.value(forKey: "status") as? String, "pending")
 
         executor.failures = [:]
-        let again = await manager.drainForBackgroundTask(limit: 10)
+        let again = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
         XCTAssertEqual(again, .ran(attempted: 2, stop: nil), "No wait was armed")
     }
 
@@ -90,7 +92,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         _ = PendingActionBuilder().markAsRead().forMessage("next").pending().createdMinutesAgo(1).build(in: context)
         try context.save()
 
-        let outcome = await manager.drainForBackgroundTask(limit: 10)
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
 
         XCTAssertEqual(outcome, .ran(attempted: 2, stop: nil))
         XCTAssertEqual(try fetchAction(messageId: "gone").value(forKey: "status") as? String, "abandoned")
@@ -104,12 +106,12 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         _ = PendingActionBuilder().markAsRead().forMessage("head").pending().build(in: context)
         try context.save()
 
-        let outcome = await manager.drainForBackgroundTask(limit: 10)
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
 
         XCTAssertEqual(outcome, .ran(attempted: 1, stop: .accountUnavailable))
         XCTAssertEqual(try fetchAction(messageId: "head").retryCountValue, 0)
         executor.failures = [:]
-        let again = await manager.drainForBackgroundTask(limit: 10)
+        let again = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
         XCTAssertEqual(again, .ran(attempted: 1, stop: nil))
     }
 
@@ -127,7 +129,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         XCTAssertEqual(executor.executedMessageIds, ["head"], "Positive control: the scheduled run parked")
         executor.failures = [:]
 
-        let outcome = await manager.drainForBackgroundTask(limit: 10)
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
 
         XCTAssertEqual(outcome, .gated)
         XCTAssertEqual(executor.executedMessageIds, ["head"])
@@ -145,12 +147,12 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         _ = PendingActionBuilder().markAsRead().forMessage("head").pending().build(in: context)
         try context.save()
 
-        let offline = await makeManager(executor: executor, pathIsUsable: false).drainForBackgroundTask(limit: 10)
+        let offline = await makeManager(executor: executor, pathIsUsable: false).drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
         XCTAssertEqual(offline, .offline)
 
         let maybeHeld = await coordinator.beginRun(kind: .foregroundIncremental)
         let held = try XCTUnwrap(maybeHeld)
-        let busy = await makeManager(executor: executor).drainForBackgroundTask(limit: 10)
+        let busy = await makeManager(executor: executor).drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
         XCTAssertEqual(busy, .boundaryBusy)
         await coordinator.endRun(held)
         XCTAssertEqual(executor.executedMessageIds, [])
@@ -169,7 +171,7 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
 
         let answer = DrainAnswer()
         let drain = Task {
-            let outcome = await manager.drainForBackgroundTask(limit: 10)
+            let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
             await MainActor.run { answer.outcome = outcome }
         }
         try await waitUntil { executor.executedMessageIds == ["head"] }
@@ -185,17 +187,176 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
         XCTAssertNotNil(boundaryIsFree)
     }
 
+    // MARK: - One attempt and a time limit (background-energy#3 review, P2)
+
+    /// Each request of the drain makes one attempt on the real client: a 429's Retry-After and
+    /// a 5xx's backoff are not slept inside it, and the action goes back untouched. Through
+    /// the real `GmailAPIClient` (`StubURLProtocol`), as retry behaviour is tested here.
+    ///
+    /// Revert-check: dropping `GmailRequestAttemptLimit.$current.withValue(1)` around the
+    /// drain's run in `PendingActionsManager.drainForBackgroundTask` fails this: the client
+    /// sleeps the 45 s (on its clock) and sends again, and the 503 costs three requests and
+    /// two sleeps.
+    func testDrain_onTheRealClient_makesOneAttempt_andSleepsNothing() async throws {
+        let clock = FakeSyncClock()
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            session: StubURLProtocol.makeSession(),
+            retryClock: clock,
+            retryJitter: .none
+        )
+        let manager = makeManager(executor: GmailActionExecutor(apiClientProvider: { client }))
+        _ = PendingActionBuilder().markAsRead().forMessage("m1").pending().build(in: context)
+        try context.save()
+
+        StubURLProtocol.script = [
+            .dataWithHeaders(429, Data(), ["Retry-After": "45"]),
+            .data(200, Data(#"{"id":"m1","threadId":"t1"}"#.utf8))
+        ]
+        let limited = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
+        XCTAssertEqual(limited, .ran(attempted: 1, stop: .transientFailure))
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(clock.sleeps, [])
+        XCTAssertEqual(try fetchAction(messageId: "m1").retryCountValue, 0)
+
+        StubURLProtocol.reset()
+        StubURLProtocol.script = [.status(503)]
+        let failing = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
+        XCTAssertEqual(failing, .ran(attempted: 1, stop: .transientFailure))
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(clock.sleeps, [])
+    }
+
+    /// The time limit is asked before each action: here every request answers on the real
+    /// client but takes 9 s of the drain's clock, so the second action is left for later.
+    ///
+    /// Revert-check: dropping `guard monotonicNow() < deadline` from
+    /// `PendingActionsManager.performBackgroundDrainRun` fails this.
+    func testDrain_onTheRealClient_stopsAtItsTimeLimit_betweenActions() async throws {
+        let drainClock = DrainClock()
+        StubURLProtocol.responder = { request in
+            drainClock.advance(by: .seconds(9))
+            return .data(200, Data(#"{"id":"x","threadId":"t"}"#.utf8))
+        }
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            session: StubURLProtocol.makeSession(),
+            retryClock: FakeSyncClock(),
+            retryJitter: .none
+        )
+        let manager = makeManager(
+            executor: GmailActionExecutor(apiClientProvider: { client }),
+            monotonicNow: { drainClock.now }
+        )
+        _ = PendingActionBuilder().markAsRead().forMessage("first").pending().createdMinutesAgo(2).build(in: context)
+        _ = PendingActionBuilder().markAsRead().forMessage("second").pending().createdMinutesAgo(1).build(in: context)
+        try context.save()
+
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(8))
+
+        XCTAssertEqual(outcome, .ran(attempted: 1, stop: .deadlineReached))
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(try fetchAction(messageId: "second").value(forKey: "status") as? String, "pending")
+    }
+
+    /// The time limit ends a request in flight too: the action goes back untouched and the
+    /// drain says why.
+    ///
+    /// Revert-check: dropping the `deadlineTimer` that cancels the run's task in
+    /// `drainForBackgroundTask` fails this (bounded: the request never ends).
+    func testDrain_timeLimit_endsARequestInFlight() async throws {
+        let executor = DrainRecordingExecutor(suspendsUntilCancelled: ["head"])
+        let manager = makeManager(executor: executor)
+        _ = PendingActionBuilder().markAsRead().forMessage("head").pending().build(in: context)
+        try context.save()
+
+        let answer = DrainAnswer()
+        Task {
+            let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .milliseconds(200))
+            await MainActor.run { answer.outcome = outcome }
+        }
+        try await waitUntil { answer.outcome != nil }
+
+        XCTAssertEqual(answer.outcome, .ran(attempted: 1, stop: .deadlineReached))
+        let head = try fetchAction(messageId: "head")
+        XCTAssertEqual(head.retryCountValue, 0)
+        XCTAssertEqual(head.value(forKey: "status") as? String, "pending")
+    }
+
+    // MARK: - The review's P3s
+
+    /// A head a killed process left `processing` holds the rows behind it: passing it, a later
+    /// mark-unread reached Gmail before the earlier mark-read was sent again.
+    ///
+    /// Revert-check: dropping the `processing` clause from `fetchDrainHead`'s predicate (which
+    /// then reads as `fetchNextPendingAction` does) fails this: the row behind is sent.
+    func testDrain_stopsAtAHeadStillProcessing() async throws {
+        let executor = DrainRecordingExecutor()
+        let manager = makeManager(executor: executor)
+        _ = PendingActionBuilder().markAsRead().forMessage("killed-mid-send")
+            .withStatus("processing").withLastAttempt(Date()).createdMinutesAgo(2).build(in: context)
+        _ = PendingActionBuilder().markAsUnread().forMessage("behind").pending().createdMinutesAgo(1).build(in: context)
+        try context.save()
+
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
+
+        XCTAssertEqual(outcome, .ran(attempted: 0, stop: .unfinishedAction))
+        XCTAssertEqual(executor.executedMessageIds, [])
+    }
+
+    /// A drain reads the transient wait without retiring it: an expired timer whose sleep has
+    /// not returned (the device slept) still resumes the queue when it does, after a drain that
+    /// found the boundary busy.
+    ///
+    /// Revert-check: `transientRetryGateIsClosed()` in place of `transientRetryWaitIsPending()`
+    /// in `drainForBackgroundTask`'s guard fails this: the timer's wake-up is lost.
+    func testDrain_leavesAnExpiredTransientTimer_toResumeTheQueue() async throws {
+        let executor = DrainRecordingExecutor(failures: ["head": APIError.serverError(503)])
+        let gate = DrainTestGate()
+        let manager = PendingActionsManager(
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
+            actionExecutor: executor,
+            networkMonitor: monitor,
+            syncPathIsUsable: { true },
+            syncRunCoordinator: coordinator,
+            transientRetryBaseDelay: 0.05,
+            transientRetryMaximumDelay: 0.05,
+            transientRetrySleeper: { _ in
+                // A sleep that did not advance while the device slept, then returns.
+                await gate.wait()
+                return true
+            }
+        )
+        _ = PendingActionBuilder().markAsRead().forMessage("head").pending().build(in: context)
+        try context.save()
+        await manager.processAllPendingActions()
+        XCTAssertEqual(executor.executedMessageIds, ["head"], "Positive control: the scheduled run armed the wait")
+        executor.failures = [:]
+        try await Task.sleep(nanoseconds: 200_000_000) // past the wait's deadline
+
+        let maybeHeld = await coordinator.beginRun(kind: .foregroundIncremental)
+        let held = try XCTUnwrap(maybeHeld)
+        let outcome = await manager.drainForBackgroundTask(limit: 10, timeLimit: .seconds(60))
+        await coordinator.endRun(held)
+        XCTAssertEqual(outcome, .boundaryBusy)
+        await gate.open()
+
+        try await waitUntil { executor.executedMessageIds == ["head", "head"] }
+    }
+
     // MARK: - Helpers
 
     private func makeManager(
-        executor: DrainRecordingExecutor,
-        pathIsUsable: Bool = true
+        executor: ActionExecutorProtocol,
+        pathIsUsable: Bool = true,
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) -> PendingActionsManager {
         PendingActionsManager(
             coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer),
             actionExecutor: executor,
             networkMonitor: monitor,
             syncPathIsUsable: { pathIsUsable },
+            monotonicNow: monotonicNow,
             syncRunCoordinator: coordinator,
             // A scheduled run's waits never end in these tests.
             authenticationRetrySleeper: { _ in await Task.sleepUnlessCancelled(nanoseconds: .max) },
@@ -265,6 +426,31 @@ private final class DrainRecordingExecutor: ActionExecutorProtocol, @unchecked S
             throw CancellationError()
         }
         if let failure { throw failure }
+    }
+}
+
+/// The drain's clock, moved by the stub's responder. `lock` guards `_now`.
+private final class DrainClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _now = ContinuousClock.now
+    var now: ContinuousClock.Instant { lock.withLock { _now } }
+    func advance(by duration: Duration) { lock.withLock { _now += duration } }
+}
+
+/// A gate a test opens once.
+private actor DrainTestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
     }
 }
 

@@ -37,6 +37,10 @@ final class BackgroundRunJournal: @unchecked Sendable {
         /// (`BackgroundStoreAdmission.DeclineReason`), else nil. Absent from entries an earlier
         /// build wrote, which decode with nil.
         var storeDeferralReason: BackgroundStoreAdmission.DeclineReason? = nil
+        /// What the task's drain of the pending-action queue did, for a sync task that reached
+        /// it (`BackgroundPendingActionDrainRecord`), else nil. Absent from entries an earlier
+        /// build wrote, which decode with nil.
+        var pendingActionDrain: BackgroundPendingActionDrainRecord? = nil
     }
 
     static let defaultsKey = "diagnostics.backgroundRunJournal.v1"
@@ -107,6 +111,7 @@ final class BackgroundRunJournal: @unchecked Sendable {
         endedAt: Date,
         outcome: BackgroundRunOutcome,
         storeDeferralReason: BackgroundStoreAdmission.DeclineReason? = nil,
+        pendingActionDrain: BackgroundPendingActionDrainRecord? = nil,
         reported: Bool,
         expired: Bool
     ) {
@@ -117,7 +122,8 @@ final class BackgroundRunJournal: @unchecked Sendable {
             outcome: outcome,
             expired: expired,
             reportedSuccess: reported,
-            storeDeferralReason: storeDeferralReason
+            storeDeferralReason: storeDeferralReason,
+            pendingActionDrain: pendingActionDrain
         ))
         if expired || outcome.isAbnormal {
             let seconds = Int(endedAt.timeIntervalSince(startedAt).rounded())

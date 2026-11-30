@@ -66,4 +66,20 @@ enum BackgroundMailboxSyncBudget: Equatable, Sendable {
             return 50
         }
     }
+
+    /// How long that drain may take, a request in flight included (background-energy#3
+    /// review, P2). An app refresh has about 30 s and its sync needs most of it (its slice is
+    /// judged long past 20 s, `AppRefreshSlicePolicy.overlongRunDuration`). A label change
+    /// answers in well under a second on a working link, so 8 s sends the ten on any link
+    /// worth sending on and leaves the sync about 22 s; a link that stalls one request has
+    /// it cut there and put back. A processing task has minutes, shared with its sync and the
+    /// store maintenance: 60 s sends fifty at about a second each.
+    var pendingActionDrainTimeLimit: Duration {
+        switch self {
+        case .appRefresh, .shortenedAppRefresh:
+            return .seconds(8)
+        case .processing:
+            return .seconds(60)
+        }
+    }
 }
