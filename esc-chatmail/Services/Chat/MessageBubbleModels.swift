@@ -3,7 +3,6 @@ import Foundation
 struct MessageBubbleSenderRequest: Sendable {
     let email: String
     let personDisplayName: String?
-    let personAvatarURL: String?
 
     /// Display name taken directly from the message's From header, when present.
     /// This is separate from Person.displayName so legacy address-derived stored
@@ -13,12 +12,10 @@ struct MessageBubbleSenderRequest: Sendable {
     init(
         email: String,
         personDisplayName: String?,
-        personAvatarURL: String?,
         headerDisplayName: String? = nil
     ) {
         self.email = email
         self.personDisplayName = personDisplayName
-        self.personAvatarURL = personAvatarURL
         self.headerDisplayName = headerDisplayName
     }
 }

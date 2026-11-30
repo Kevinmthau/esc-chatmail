@@ -7,6 +7,21 @@ import CoreData
 /// stale entries). Holds an LRU bound and a TTL, and supports upgrading a cached
 /// photo-free base rollup with photos on demand.
 ///
+/// Two things keep an entry from holding a name from before a change as current
+/// (architecture review 2026-11, gap-change-propagation-pipeline#4). A load stores
+/// nothing when its sources were invalidated after the mark it took before it read
+/// anything (`cacheParticipantInfo(…since:)`): the fingerprint is taken at the store,
+/// after the load's awaited reads, so a load that read the old name and stored after the
+/// change's invalidations recorded that name under the new fingerprint. The check and the
+/// fingerprint the entry records are one call (`fingerprint(for:ifUnchangedSince:)`),
+/// because invalidations come from other threads and one between two calls was not
+/// refused. And the token carries the participants' display-name fingerprint the load
+/// read (`ConversationSnapshot.participantDisplayNameFingerprint(of:)`), which a lookup
+/// that knows the current one passes: the tracker is bumped before the save and by
+/// `CacheCoordinator` after it, neither ordered against the view context's merge, so
+/// a load could still read the old name after the last bump, and only the merge's
+/// own change to the name tells that entry apart.
+///
 /// Extracted from `ParticipantLoader` so the caching policy lives in one focused,
 /// independently testable unit. The dependency tracker and the TTL / max-entries
 /// limits are injected; the photo upgrade is supplied as a closure by the loader
@@ -24,11 +39,18 @@ final class ParticipantRollupCache {
         let participantHash: String
         let fallbackDisplayName: String?
         let headerDisplayNamesByEmail: [String: String]?
+        /// The participants' display-name fingerprint, as `ConversationSnapshot` records it.
+        /// Always set on a stored entry; nil in a lookup that does not know it, which then
+        /// matches any.
+        let participantDisplayNameFingerprint: String?
     }
 
     private struct CachedParticipantRollup {
         let token: ParticipantRollupCacheToken
-        let sourceEmails: [String]
+        /// Every address the entry was built from, the ones a capped walk did not resolve
+        /// included (a change to any of them evicts it), in the tracker's form, worked out
+        /// once at the store for the fingerprint each lookup takes.
+        let dependencyEmails: ParticipantRollupDependencyEmails
         let dependencyFingerprint: ParticipantRollupDependencyFingerprint
         let baseInfo: ParticipantLoader.ParticipantInfo
         var photoInfo: ParticipantLoader.ParticipantInfo?
@@ -59,6 +81,11 @@ final class ParticipantRollupCache {
         self.maxParticipantRollupCacheEntries = maxParticipantRollupCacheEntries
     }
 
+    /// The mark a load takes before it reads anything, for its `cacheParticipantInfo(…since:)`.
+    func dependencyMark() -> ParticipantRollupDependencyMark {
+        rollupDependencyTracker.mark()
+    }
+
     func cachedParticipantInfo(
         conversationObjectID: NSManagedObjectID,
         participantHash: String?,
@@ -67,13 +94,15 @@ final class ParticipantRollupCache {
         fallbackDisplayName: String? = nil,
         includePhotos: Bool = true,
         headerDisplayNamesByEmail: [String: String]? = nil,
+        participantDisplayNameFingerprint: String? = nil,
         evictOnTokenMismatch: Bool = false
     ) -> ParticipantLoader.ParticipantInfo? {
         guard let token = makeCacheToken(
             participantHash: participantHash,
             sourceEmails: nil,
             fallbackDisplayName: fallbackDisplayName,
-            headerDisplayNamesByEmail: headerDisplayNamesByEmail
+            headerDisplayNamesByEmail: headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         ) else {
             return nil
         }
@@ -99,6 +128,7 @@ final class ParticipantRollupCache {
         maxParticipants: Int,
         fallbackDisplayName: String?,
         headerDisplayNamesByEmail: [String: String]? = nil,
+        participantDisplayNameFingerprint: String? = nil,
         evictOnTokenMismatch: Bool = false,
         upgrade: (ParticipantLoader.ParticipantInfo) async -> ParticipantLoader.ParticipantInfo
     ) async -> ParticipantLoader.ParticipantInfo? {
@@ -106,7 +136,8 @@ final class ParticipantRollupCache {
             participantHash: participantHash,
             sourceEmails: nil,
             fallbackDisplayName: fallbackDisplayName,
-            headerDisplayNamesByEmail: headerDisplayNamesByEmail
+            headerDisplayNamesByEmail: headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         ) else {
             return nil
         }
@@ -132,9 +163,11 @@ final class ParticipantRollupCache {
         let upgradedInfo = await upgrade(cachedRollup.baseInfo)
         let now = Date()
 
+        // Stored again under the fingerprint the entry was validated with, not a new one: an
+        // invalidation during the upgrade then evicts it at the next lookup.
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: cachedRollup.token,
-            sourceEmails: cachedRollup.sourceEmails,
+            dependencyEmails: cachedRollup.dependencyEmails,
             dependencyFingerprint: cachedRollup.dependencyFingerprint,
             baseInfo: cachedRollup.baseInfo,
             photoInfo: cacheablePhotoInfo(from: upgradedInfo),
@@ -145,6 +178,8 @@ final class ParticipantRollupCache {
         return upgradedInfo
     }
 
+    /// Stores a load's result, unless one of its sources was invalidated after `dependencyMark`,
+    /// which the load took before it read anything. The caller has its result either way.
     func cacheParticipantInfo(
         conversationObjectID: NSManagedObjectID,
         participantHash: String?,
@@ -153,14 +188,29 @@ final class ParticipantRollupCache {
         fallbackDisplayName: String?,
         sourceEmails: [String],
         headerDisplayNamesByEmail: [String: String] = [:],
+        participantDisplayNameFingerprint: String,
         baseInfo: ParticipantLoader.ParticipantInfo,
-        fullInfo: ParticipantLoader.ParticipantInfo?
+        fullInfo: ParticipantLoader.ParticipantInfo?,
+        since dependencyMark: ParticipantRollupDependencyMark
     ) {
+        // The check and the fingerprint the entry records, in one call: taken apart, an
+        // invalidation from another thread between them was not refused, and the entry
+        // recorded the fingerprint after it over a read from before it.
+        // Normalized once, for the check and for every lookup's fingerprint.
+        let dependencyEmails = ParticipantRollupDependencyEmails(sourceEmails)
+        guard let dependencyFingerprint = rollupDependencyTracker.fingerprint(
+            for: dependencyEmails,
+            ifUnchangedSince: dependencyMark
+        ) else {
+            return
+        }
+
         guard let token = makeCacheToken(
             participantHash: participantHash,
             sourceEmails: sourceEmails,
             fallbackDisplayName: fallbackDisplayName,
-            headerDisplayNamesByEmail: headerDisplayNamesByEmail
+            headerDisplayNamesByEmail: headerDisplayNamesByEmail,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         ) else {
             return
         }
@@ -174,8 +224,8 @@ final class ParticipantRollupCache {
 
         participantRollupCache[cacheKey] = CachedParticipantRollup(
             token: token,
-            sourceEmails: sourceEmails,
-            dependencyFingerprint: rollupDependencyTracker.fingerprint(for: sourceEmails),
+            dependencyEmails: dependencyEmails,
+            dependencyFingerprint: dependencyFingerprint,
             baseInfo: baseInfo,
             photoInfo: cacheablePhotoInfo(from: fullInfo),
             cachedAt: now,
@@ -220,7 +270,7 @@ final class ParticipantRollupCache {
             return nil
         }
 
-        let currentFingerprint = rollupDependencyTracker.fingerprint(for: entry.sourceEmails)
+        let currentFingerprint = rollupDependencyTracker.fingerprint(for: entry.dependencyEmails)
         guard currentFingerprint == entry.dependencyFingerprint else {
             participantRollupCache.removeValue(forKey: cacheKey)
             return nil
@@ -247,7 +297,8 @@ final class ParticipantRollupCache {
         participantHash: String?,
         sourceEmails: [String]?,
         fallbackDisplayName: String?,
-        headerDisplayNamesByEmail: [String: String]? = nil
+        headerDisplayNamesByEmail: [String: String]?,
+        participantDisplayNameFingerprint: String?
     ) -> ParticipantRollupCacheToken? {
         let trimmedParticipantHash = participantHash?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveParticipantHash: String?
@@ -270,7 +321,8 @@ final class ParticipantRollupCache {
         return ParticipantRollupCacheToken(
             participantHash: effectiveParticipantHash,
             fallbackDisplayName: fallbackDisplayName,
-            headerDisplayNamesByEmail: headerDisplayNamesByEmail.map(Self.cacheHeaderDisplayNamesByEmail)
+            headerDisplayNamesByEmail: headerDisplayNamesByEmail.map(Self.cacheHeaderDisplayNamesByEmail),
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         )
     }
 
@@ -280,6 +332,11 @@ final class ParticipantRollupCache {
     ) -> Bool {
         guard cachedToken.participantHash == requestToken.participantHash,
               cachedToken.fallbackDisplayName == requestToken.fallbackDisplayName else {
+            return false
+        }
+
+        if let requestFingerprint = requestToken.participantDisplayNameFingerprint,
+           requestFingerprint != cachedToken.participantDisplayNameFingerprint {
             return false
         }
 

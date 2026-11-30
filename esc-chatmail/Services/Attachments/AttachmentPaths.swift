@@ -70,6 +70,12 @@ struct AttachmentPaths {
         return (relativePath as NSString).lastPathComponent.hasPrefix(remoteStoragePrefix)
     }
 
+    /// The start of every stored path of a file directly in `Attachments` that
+    /// `isRedownloadable` answers true for: that rule's spelling for a store predicate, which
+    /// cannot read a path's last component (`ContentEvictionPolicy`). Narrower than the rule,
+    /// never wider: a `remote_` file in a folder inside `Attachments` does not match it.
+    static let redownloadableOriginalPathPrefix = "\(attachmentsFolder)/\(remoteStoragePrefix)"
+
     /// Gives a file just written or copied to `relativePath` its own backup mark: set where
     /// it can be downloaded again, and otherwise none, with a mark that came with a copy
     /// taken off (`BackupExclusion`). While the file is in `Attachments` the directory's

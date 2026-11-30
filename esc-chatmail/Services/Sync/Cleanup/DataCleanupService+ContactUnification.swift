@@ -54,30 +54,46 @@ extension DataCleanupService {
     /// read live before; the first pass after that brings every conversation
     /// naming an address either rule took as the user's onto the new one.
     ///
-    /// - Parameter knownAddresses: The account's addresses, when the caller
-    ///   has them before the `Account` row is saved (the initial sync); nil
-    ///   reads them from the row.
+    /// The account's own addresses are the rest of the set every hash leaves
+    /// out, and the same pass brings the stored conversations onto them when
+    /// Gmail adds or removes a send-as address (`AccountAddressChange`, against
+    /// `AppliedAccountAddresses`). The router hashes with a new send-as list
+    /// from the run that fetched it, so without this an archived chat whose
+    /// rows name an address that became the user's kept its old hash, and new
+    /// mail from that person opened a chat beside it. They are recorded by
+    /// address, so a pass an anchored conversation kept from finishing records
+    /// all but the addresses that conversation names, or nothing where the
+    /// next pass would then not reach it (`AccountAddressChange.addressesApplied`).
+    ///
+    /// What Contacts say is read before the cleanup-sensitive gate is taken
+    /// (`readContactsForUnification`), and only adopted here, first in the hold:
+    /// the walk of the address book (on a process's first run and after a
+    /// change in Contacts) held up every send and draft save waiting on the gate
+    /// until 2026-11-28 (architecture review 2026-11, contacts-person#3). Every
+    /// run adopts and repairs, an app refresh's included: skipping the pass there
+    /// would store mail from an address just added to the user's own card as
+    /// someone else's for good, since nothing repairs a stored `isFromMe`; with
+    /// no change in Contacts the read is one authorization check and no card.
+    ///
+    /// - Parameter prepared: What `readContactsForUnification` read before the
+    ///   hold; nil when the account's addresses could not be read.
     /// - Returns: Whether it ran a repair; false when nothing had changed or
     ///   the account's addresses could not be read.
     @discardableResult
     func unifyConversationsByContactIfNeeded(
         in context: NSManagedObjectContext,
-        knownAddresses: Set<String>? = nil
+        prepared: ContactUnificationRead?
     ) async -> Bool {
-        let known: Set<String>
-        if let knownAddresses {
-            known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
-        } else if let stored = await accountAddresses(in: context) {
-            known = stored
-        } else {
+        guard let prepared else {
             // A failed read is not "no account addresses": deciding, or
             // recording, a self set for none would drop this account's record.
             return false
         }
+        let known = prepared.knownAddresses
         // What the router has hashed with until now, read before the adoption:
         // after a switch of accounts it is not the applied set.
         let routedBefore = contactLinkStore.selfAddressesSnapshot(forKnown: known)
-        let links = contactLinkStore.refreshIfNeeded(knownAddresses: known)
+        let links = contactLinkStore.adopt(prepared.contacts, knownAddresses: known)
         let applied = contactLinkStore.appliedToConversations()
         let selfAddresses = contactLinkStore.selfAddressesSnapshot(forKnown: known)
         // With no account addresses (no Account row yet) there is no self set
@@ -89,12 +105,24 @@ extension DataCleanupService {
             knownAddresses: known,
             legacyOfLastRead: contactLinkStore.legacySelfAddressesOfLastRead()
         )
+        let recordedAccountAddresses = known.isEmpty ? nil : appliedAccountAddresses.addresses(forKnown: known)
+        let accountContactSelfSets = [
+            selfAddresses,
+            routedBefore,
+            contactLinkStore.appliedSelfAddresses(forKnown: known),
+        ].compactMap { $0 }
+        let accountChange = known.isEmpty ? AccountAddressChange.none : AccountAddressChange(
+            applied: recordedAccountAddresses,
+            current: known,
+            contactSelfSets: accountContactSelfSets
+        )
         // The steady state, and the whole pass without Contacts access: a few
         // comparisons, and no conversation read.
-        guard links != applied || selfChange.needsPass else { return false }
+        guard links != applied || selfChange.needsPass || accountChange.needsPass else { return false }
 
         let changedAddresses = links.addressesLinkedDifferently(from: applied)
             .union(selfChange.changedAddresses)
+            .union(accountChange.changedAddresses)
         let outcome = await fixAndMergeIncorrectParticipantHashes(
             in: context,
             scope: .conversationsNaming(changedAddresses)
@@ -106,11 +134,27 @@ extension DataCleanupService {
             if selfChange.isRecordable {
                 contactLinkStore.markSelfAddressesApplied(selfAddresses, knownAddresses: known)
             }
+            if accountChange.needsPass {
+                appliedAccountAddresses.markApplied(known)
+            }
             Log.info(
                 "Applied contact-linked addresses to conversations (\(changedAddresses.count) changed address(es))",
                 category: .coreData
             )
-        case .blockedByProtectedConversation:
+        case .blockedByProtectedConversation(let unfinishedAddresses):
+            // The account's addresses are recorded by address, so the rest of
+            // them can be: left unrecorded, the first pass of an account (every
+            // one of its addresses in scope) ran again at every sync for as
+            // long as a draft anchored a conversation it could not finish.
+            if accountChange.needsPass,
+               let advanced = AccountAddressChange.addressesApplied(
+                   recorded: recordedAccountAddresses,
+                   current: known,
+                   unfinished: unfinishedAddresses,
+                   contactSelfSets: accountContactSelfSets
+               ) {
+                appliedAccountAddresses.markApplied(advanced)
+            }
             Log.debug(
                 "Contact-linked addresses applied except to a protected conversation; will retry next cleanup",
                 category: .coreData
@@ -122,6 +166,39 @@ extension DataCleanupService {
             )
         }
         return true
+    }
+
+    /// What the pass adopts, read before the cleanup-sensitive gate is taken: the
+    /// account's addresses and what Contacts say (`ContactLinkedAddressStore.readIfNeeded`,
+    /// which adopts nothing).
+    struct ContactUnificationRead: Sendable {
+        let knownAddresses: Set<String>
+        let contacts: ContactLinkedAddressStore.ContactsRead?
+    }
+
+    /// Reads what `unifyConversationsByContactIfNeeded(in:prepared:)` adopts, before
+    /// the caller takes the cleanup-sensitive gate. Nil when the account's addresses
+    /// could not be read.
+    ///
+    /// - Parameter knownAddresses: The account's addresses, when the caller
+    ///   has them before the `Account` row is saved (the initial sync); nil
+    ///   reads them from the row.
+    func readContactsForUnification(
+        in context: NSManagedObjectContext,
+        knownAddresses: Set<String>? = nil
+    ) async -> ContactUnificationRead? {
+        let known: Set<String>
+        if let knownAddresses {
+            known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
+        } else if let stored = await accountAddresses(in: context) {
+            known = stored
+        } else {
+            return nil
+        }
+        return ContactUnificationRead(
+            knownAddresses: known,
+            contacts: contactLinkStore.readIfNeeded(knownAddresses: known)
+        )
     }
 
     /// Runs the adoption pass (`unifyConversationsByContactIfNeeded`) before a
@@ -143,8 +220,10 @@ extension DataCleanupService {
     /// announces at its end beside `.syncCompleted`.
     func adoptContactsBeforeRouting(knownAddresses: Set<String>? = nil) async {
         let context = coreDataStack.newBackgroundContext()
+        // Before the gate: the walk of the address book holds up no send.
+        let prepared = await readContactsForUnification(in: context, knownAddresses: knownAddresses)
         let repaired = await conversationMutationSerializer.performCleanupSensitiveMutation { [self] () async -> Bool in
-            let repaired = await unifyConversationsByContactIfNeeded(in: context, knownAddresses: knownAddresses)
+            let repaired = await unifyConversationsByContactIfNeeded(in: context, prepared: prepared)
             _ = await context.performSaveIfNeeded(caller: "DataCleanupService.adoptContactsBeforeRouting")
             return repaired
         }
@@ -248,6 +327,126 @@ extension DataCleanupService {
             }
             changedAddresses = changed
             needsPass = forced || !changed.isEmpty
+        }
+
+        private static func noteToSelfKey(known: Set<String>, contactAddresses: Set<String>) -> String? {
+            known.union(contactAddresses).sorted().first
+        }
+    }
+
+    /// Which stored conversations a change in the account's own addresses
+    /// moves: an address Gmail lists as a send-as address now, or no longer.
+    ///
+    /// A conversation that names an address that came into the set is given
+    /// the hash the router now makes, archived ones included, and active ones
+    /// that come to share a hash are merged. One that names an address that
+    /// left it is given its new hash too, and moves no message: as with an
+    /// unlinked address, mail from it opens a chat of its own again. A
+    /// conversation stored while an address was the user's has no row for it,
+    /// so it is not reached when the address leaves the set.
+    struct AccountAddressChange: Equatable {
+        /// The addresses whose conversations are given their hash again: every
+        /// conversation with a participant row for one of them.
+        let changedAddresses: Set<String>
+
+        /// Whether the pass has anything to do for the account's addresses,
+        /// and so whether `current` is recorded once it completes.
+        var needsPass: Bool { !changedAddresses.isEmpty }
+
+        /// Nothing to do for the account's addresses.
+        static let none = AccountAddressChange(changedAddresses: [])
+
+        private init(changedAddresses: Set<String>) {
+            self.changedAddresses = changedAddresses
+        }
+
+        /// - Parameters:
+        ///   - applied: The account addresses this account's stored
+        ///     conversations were last brought in line with
+        ///     (`AppliedAccountAddresses`), or nil when none was recorded for
+        ///     it. Until one is, any of the current addresses may have been
+        ///     one the account did not have yet when a conversation naming it
+        ///     was stored (the record is new, and a sign-out removes it), so
+        ///     every one is in scope once: normally only the note-to-self
+        ///     chat has a row for one of them, and giving a conversation the
+        ///     hash it already has changes nothing.
+        ///   - current: The account's address and send-as addresses now.
+        ///   - contactSelfSets: The user's own addresses Contacts add: as
+        ///     adopted now, as routed before this pass, and as last applied.
+        ///     With the account's they make the note-to-self key.
+        init(applied: Set<String>?, current: Set<String>, contactSelfSets: [Set<String>]) {
+            let contactSets = contactSelfSets.isEmpty ? [[]] : contactSelfSets
+            guard let applied else {
+                changedAddresses = current.union(
+                    contactSets.compactMap { Self.noteToSelfKey(known: current, contactAddresses: $0) }
+                )
+                return
+            }
+            var changed = applied.symmetricDifference(current)
+            // A note-to-self chat is keyed on the first of the user's addresses
+            // in sorted order (`makeParticipantSetIdentity`), and its one row is
+            // that address, which need not be one that changed: a send-as
+            // address added that sorts first moves the key, and the chat holding
+            // the old key names only the old one. Both keys are in scope only
+            // where the key moved: where it stayed, the note-to-self chat keeps
+            // its hash, and a conversation that becomes one (its rows name only
+            // an address that became the user's) is in scope through that
+            // address, with the chat it merges into read beside it
+            // (`fetchActiveConversationsOnCorrectedHashes`).
+            for contactAddresses in contactSets {
+                let keyBefore = Self.noteToSelfKey(known: applied, contactAddresses: contactAddresses)
+                let keyNow = Self.noteToSelfKey(known: current, contactAddresses: contactAddresses)
+                guard keyBefore != keyNow else { continue }
+                if let keyBefore { changed.insert(keyBefore) }
+                if let keyNow { changed.insert(keyNow) }
+            }
+            changedAddresses = changed
+        }
+
+        /// What a pass that could not finish the anchored conversations whose
+        /// rows name `unfinished` may record as applied, or nil to leave the
+        /// record as it was.
+        ///
+        /// It is the current addresses, except that each address one of those
+        /// conversations names keeps what was recorded for it, so the next pass
+        /// takes up the changed addresses they name. That holds only where the
+        /// next pass's scope still reaches every unfinished conversation this
+        /// pass's scope did, which it reads off the addresses: each one this
+        /// pass reached through an address of its rows. A note-to-self chat is
+        /// the case it does not: it is in scope because the key moved, and its
+        /// one row is the old key, an address both sets hold, so withholding
+        /// its rows leaves the record equal to the current set, and no later
+        /// pass moved the chat once its anchor was gone, active or archived
+        /// (architecture review 2026-11, data-model#6's re-review). There
+        /// nothing is recorded, and the next pass has this one's scope again.
+        ///
+        /// - Parameters:
+        ///   - recorded: What was recorded for this account before the pass,
+        ///     or nil when nothing was.
+        ///   - current: The account's address and send-as addresses now.
+        ///   - unfinished: The addresses the unfinished conversations' rows
+        ///     name (`ParticipantHashRepairOutcome.blockedByProtectedConversation`).
+        ///   - contactSelfSets: The sets the pass's own scope was made with.
+        static func addressesApplied(
+            recorded: Set<String>?,
+            current: Set<String>,
+            unfinished: Set<String>,
+            contactSelfSets: [Set<String>]
+        ) -> Set<String>? {
+            let owed = unfinished.intersection(
+                AccountAddressChange(applied: recorded, current: current, contactSelfSets: contactSelfSets)
+                    .changedAddresses
+            )
+            let advanced = current.subtracting(unfinished).union((recorded ?? []).intersection(unfinished))
+            // As the next pass reads it: a record sharing no address with the
+            // account's is none (`AppliedAccountAddresses.addresses(forKnown:)`).
+            let nextScope = AccountAddressChange(
+                applied: advanced.isDisjoint(with: current) ? nil : advanced,
+                current: current,
+                contactSelfSets: contactSelfSets
+            ).changedAddresses
+            guard owed.isSubset(of: nextScope) else { return nil }
+            return advanced
         }
 
         private static func noteToSelfKey(known: Set<String>, contactAddresses: Set<String>) -> String? {

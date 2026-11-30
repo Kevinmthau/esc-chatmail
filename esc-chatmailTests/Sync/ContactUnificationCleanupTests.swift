@@ -27,6 +27,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     private var inbox: Label!
 
     private nonisolated static let me = "me@example.com"
+    private nonisolated static let sendAs = "me.work@corp.example"
     /// One person's two addresses. `home` sorts first, so it is the address
     /// that stands for the person in a hash once a card links the two.
     private nonisolated static let work = "morgan@corp.example"
@@ -623,7 +624,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
     /// included.
     ///
     /// Revert-check: the `access == .withdrawn` branch at the top of
-    /// `ContactLinkedAddressStore.refreshIfNeeded`. Without it the pass sees
+    /// `ContactLinkedAddressStore.adopt`. Without it the pass sees
     /// the adopted links unchanged and returns at its first comparison.
     func testUnify_contactsAccessWithdrawn_returnsTheChatToItsOwnHashAndKeepsNoLinks() async throws {
         let workChat = try seedChat(
@@ -869,6 +870,668 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(try fetchConversationStates().first?.participantHash, calculateParticipantHash(from: [first]))
     }
 
+    // MARK: - The account's own addresses
+
+    /// A send-as address added in Gmail is the user's from the run that fetched it, so
+    /// every conversation whose rows name it takes the hash without it: an archived one
+    /// too, which keeps its archive and is merged with nothing, and the active pair it
+    /// splits is merged. The addresses are recorded, so the next pass reads nothing.
+    ///
+    /// The chat naming only Carol names no changed address, so it is not in the pass's
+    /// scope; it is read because the chat beside it takes its hash.
+    ///
+    /// Revert-check: `.union(accountChange.changedAddresses)` in
+    /// `DataCleanupService.unifyConversationsByContactIfNeeded` (the pass has nothing in
+    /// scope and every chat keeps its hash); `fetchActiveConversationsOnCorrectedHashes`
+    /// answering nothing (the active pair stays two chats on one hash); and, for the
+    /// last two assertions, `appliedAccountAddresses.markApplied(known)` (the second
+    /// pass runs again).
+    func testUnify_sendAsAddressAdded_rehashesTheChatsThatNameIt_andRecordsTheAddresses() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        let hashCarolAndAlias = calculateParticipantHash(from: [Self.carol, alias])
+        let archivedDate = Date(timeIntervalSince1970: 50)
+        let archived = ConversationBuilder()
+            .withParticipantHash(hashCarolAndAlias)
+            .withLastMessageDate(Date(timeIntervalSince1970: 10))
+            .archivedOn(archivedDate)
+            .setHidden()
+            .hasInboxMessages(false)
+            .build(in: context)
+        let archivedID = archived.id
+        addConversationParticipant(email: Self.carol, to: archived)
+        addConversationParticipant(email: alias, to: archived)
+        try addMessage(
+            id: "old-1", date: Date(timeIntervalSince1970: 10),
+            from: Self.carol, to: [alias], labels: [], in: archived
+        )
+        let split = ConversationBuilder()
+            .withParticipantHash(hashCarolAndAlias)
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: Self.carol, to: split)
+        addConversationParticipant(email: alias, to: split)
+        try addMessage(id: "to-alias-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [alias], in: split)
+        try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-1"], startingAt: 300)
+        try context.save()
+        let aliasReads = CallCounter()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, alias],
+            aliasReads: aliasReads,
+            appliedAccountAddresses: applied
+        )
+
+        let repaired = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(repaired)
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "The active pair is merged, and the archived chat is merged with nothing")
+        let archivedState = try XCTUnwrap(states.first { $0.id == archivedID })
+        XCTAssertEqual(archivedState.participantHash, Self.hashCarol)
+        XCTAssertEqual(archivedState.archivedAt, archivedDate)
+        let active = try XCTUnwrap(states.first { $0.id != archivedID })
+        XCTAssertEqual(active.participantHash, Self.hashCarol)
+        XCTAssertEqual(active.messageIDs, ["to-alias-1", "carol-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, alias])
+
+        let readsAfterFirstPass = aliasReads.count
+        let repairedAgain = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+        XCTAssertFalse(repairedAgain)
+        XCTAssertEqual(aliasReads.count, readsAfterFirstPass, "Nothing changed, so the second pass reads nothing")
+    }
+
+    /// A send-as address Gmail no longer lists is no longer the user's, so a conversation
+    /// whose rows name it is given the hash with it. Its messages stay where they are.
+    ///
+    /// Revert-check: `applied.symmetricDifference(current)` in
+    /// `DataCleanupService.AccountAddressChange` (written as `current.subtracting(applied)`,
+    /// the removed address is in no scope).
+    func testUnify_sendAsAddressRemoved_rehashesTheChatsThatNameIt() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me, alias])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me]).build(in: context)
+        let chat = ConversationBuilder()
+            .withParticipantHash(Self.hashCarol)
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: Self.carol, to: chat)
+        addConversationParticipant(email: alias, to: chat)
+        try addMessage(id: "to-alias-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [alias], in: chat)
+        try context.save()
+
+        await makeService(contacts: makeContacts(cards: nil), appliedAccountAddresses: applied)
+            .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        let state = try XCTUnwrap(try fetchConversationStates().first)
+        XCTAssertEqual(state.participantHash, calculateParticipantHash(from: [Self.carol, alias]))
+        XCTAssertEqual(state.messageIDs, ["to-alias-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me])
+    }
+
+    /// A note-to-self chat is keyed on the first of the user's addresses in sorted
+    /// order, and its one row is that address. A send-as address added that sorts
+    /// before it moves the key, so the chat naming the old key is given the new one,
+    /// though its row is not the address that changed.
+    ///
+    /// Revert-check: `changed.insert(keyBefore)` in the moved-key loop of
+    /// `DataCleanupService.AccountAddressChange` (the chat's row is then in no scope).
+    func testUnify_sendAsAddressThatSortsFirst_movesTheNoteToSelfChat() async throws {
+        let first = "a.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.me]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: Self.me, to: notes)
+        try addMessage(id: "note-1", date: Date(timeIntervalSince1970: 100), from: Self.me, to: [Self.me], in: notes)
+        try context.save()
+
+        await makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+        .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertEqual(
+            makeParticipantSetIdentity(normalizedEmails: [Self.me], myAliases: [Self.me, first]).participantHash,
+            calculateParticipantHash(from: [first]),
+            "The router's key for note-to-self"
+        )
+        XCTAssertEqual(try fetchConversationStates().first?.participantHash, calculateParticipantHash(from: [first]))
+    }
+
+    /// With nothing recorded for the account (a store this build has not yet passed
+    /// over, or the first sign-in after a sign-out removed the record), any of its
+    /// addresses may be one it did not have when a conversation naming it was stored,
+    /// so the first pass gives every conversation naming one its hash again, once, and
+    /// records the addresses.
+    ///
+    /// Revert-check: the `guard let applied else` branch of
+    /// `DataCleanupService.AccountAddressChange` (scoping nothing there, the chat keeps
+    /// its old hash and nothing is recorded).
+    func testUnify_noAddressesRecorded_rehashesTheChatsNamingAnyOfThemOnce() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: nil)
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        let archived = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.carol, alias]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 10))
+            .archivedOn(Date(timeIntervalSince1970: 50))
+            .setHidden()
+            .hasInboxMessages(false)
+            .build(in: context)
+        addConversationParticipant(email: Self.carol, to: archived)
+        addConversationParticipant(email: alias, to: archived)
+        try addMessage(
+            id: "old-1", date: Date(timeIntervalSince1970: 10),
+            from: Self.carol, to: [alias], labels: [], in: archived
+        )
+        try context.save()
+
+        await makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, alias],
+            appliedAccountAddresses: applied
+        )
+        .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertEqual(try fetchConversationStates().first?.participantHash, Self.hashCarol)
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, alias])
+    }
+
+    /// The addresses are recorded only once the pass completed: a pass that could not
+    /// run (the aliases not known yet) leaves the old record, so the next one tries
+    /// again.
+    ///
+    /// Revert-check: `appliedAccountAddresses.markApplied(known)` inside `.completed` in
+    /// `DataCleanupService.unifyConversationsByContactIfNeeded` (moved ahead of the
+    /// outcome's switch, the record moves though no conversation did).
+    func testUnify_passIncomplete_recordsNoAccountAddresses() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        try context.save()
+
+        let repaired = await makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [],
+            appliedAccountAddresses: applied
+        )
+        .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(repaired, "Positive control: the change was found and a pass was tried")
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me])
+    }
+
+    /// Both note-to-self keys are in scope only where the change moves the key: an
+    /// address added that sorts after the first leaves the note-to-self chat on its
+    /// hash, and putting its key in scope would read it at every such change.
+    ///
+    /// Revert-check: the `guard keyBefore != keyNow` in
+    /// `DataCleanupService.AccountAddressChange` (every change puts the key in scope).
+    func testAccountAddressChange_keyThatStays_isNotInScope_andOneThatMoves_isBothWays() {
+        let after = "zz.me@alias.example"
+        let first = "a.me@alias.example"
+
+        XCTAssertEqual(
+            DataCleanupService.AccountAddressChange(
+                applied: [Self.me], current: [Self.me, after], contactSelfSets: [[]]
+            ).changedAddresses,
+            [after]
+        )
+        XCTAssertEqual(
+            DataCleanupService.AccountAddressChange(
+                applied: [Self.me], current: [Self.me, first], contactSelfSets: [[]]
+            ).changedAddresses,
+            [first, Self.me]
+        )
+    }
+
+    /// After a pass an anchored conversation kept from finishing, each address that
+    /// conversation names keeps what was recorded for it, and every other address is
+    /// recorded as it is now. So the next pass takes up exactly the changed addresses
+    /// the unfinished conversation names: one added, and one removed.
+    ///
+    /// Revert-check: `.union((recorded ?? []).intersection(unfinished))` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the removed address
+    /// would be recorded as gone, which no later pass takes up, so nothing is recorded).
+    func testAccountAddressChange_addressesApplied_keepsTheUnfinishedAddressesAsRecorded() {
+        let removed = "old.me@alias.example"
+        let added = "new.me@alias.example"
+        let current: Set<String> = [Self.me, added]
+
+        let applied = DataCleanupService.AccountAddressChange.addressesApplied(
+            recorded: [Self.me, removed],
+            current: current,
+            unfinished: [Self.carol, removed, added],
+            contactSelfSets: [[]]
+        )
+
+        XCTAssertEqual(applied, [Self.me, removed])
+        XCTAssertEqual(
+            DataCleanupService.AccountAddressChange(
+                applied: applied, current: current, contactSelfSets: [[]]
+            ).changedAddresses,
+            [removed, added]
+        )
+    }
+
+    /// A note-to-self chat is in scope because its key moved, and its one row is the
+    /// old key, which both sets hold: withholding its rows would record the current
+    /// set, and no later pass would move the chat. So nothing is recorded where the next
+    /// pass would not reach an unfinished conversation this one reached: here with a
+    /// send-as address that sorts first, and on a first pass, where the key is an
+    /// address Contacts add.
+    ///
+    /// Revert-check: the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the current set is
+    /// recorded in both cases).
+    func testAccountAddressChange_addressesApplied_recordsNothingTheNextPassWouldNotReach() {
+        let first = "a.me@alias.example"
+        XCTAssertNil(DataCleanupService.AccountAddressChange.addressesApplied(
+            recorded: [Self.me],
+            current: [Self.me, first],
+            unfinished: [Self.me],
+            contactSelfSets: [[]]
+        ))
+
+        let fromContacts = "a.me@icloud.example"
+        XCTAssertNil(DataCleanupService.AccountAddressChange.addressesApplied(
+            recorded: nil,
+            current: [Self.me],
+            unfinished: [fromContacts],
+            contactSelfSets: [[fromContacts]]
+        ))
+    }
+
+    /// A first pass (nothing recorded, so every account address is in scope) that a
+    /// saved draft keeps from finishing a conversation records every address but the
+    /// ones that conversation names, and the pass that finishes once the draft goes
+    /// records them all. Left unrecorded, the first pass ran again at every sync, over
+    /// every conversation naming an account address, for as long as the draft was kept.
+    ///
+    /// Revert-check: the `markApplied` in the `.blockedByProtectedConversation` arm of
+    /// `DataCleanupService.unifyConversationsByContactIfNeeded` (nothing is recorded
+    /// while the draft is kept); and the `unfinishedAddresses.formUnion` for an anchored
+    /// conversation that needs repair in `fixAndMergeIncorrectParticipantHashes` (every
+    /// address is recorded, and once the draft goes no pass comes back to finish the
+    /// chat).
+    func testUnify_firstPassADraftKeepsFromFinishing_recordsAllButTheAddressesItsChatNames() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: nil)
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        // Carol's chat, stored while the alias was not the user's: a group of two.
+        let chat = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.carol, alias]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        chat.conversationType = .group
+        addConversationParticipant(email: Self.carol, to: chat)
+        addConversationParticipant(email: alias, to: chat)
+        try addMessage(id: "to-alias-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [alias], in: chat)
+        let draft = context.insertTestObject(ChatReplyDraft.self)
+        draft.conversationId = chat.id
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, alias],
+            appliedAccountAddresses: applied
+        )
+
+        let repaired = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(repaired)
+        var state = try XCTUnwrap(try fetchConversationStates().first)
+        XCTAssertEqual(state.participantHash, Self.hashCarol, "The draft's chat takes its hash in place")
+        XCTAssertEqual(
+            state.typeRaw, ConversationType.group.rawValue,
+            "Positive control: and nothing else, so the pass did not finish it"
+        )
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me])
+
+        context.delete(draft)
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        state = try XCTUnwrap(try fetchConversationStates().first)
+        XCTAssertEqual(state.typeRaw, ConversationType.oneToOne.rawValue)
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, alias])
+    }
+
+    // MARK: - Note-to-self chats a pass could not finish
+
+    /// A chat-preview retry's anchor keeps its hash, so a note-to-self chat it anchors
+    /// stays on the old key when a send-as address that sorts first moves the key. The
+    /// chat is in scope because the key moved, and its one row is the old key, which
+    /// both sets hold: nothing may be recorded, or no later pass moves it. Once the
+    /// retry has run, the next pass does.
+    ///
+    /// Revert-check: the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the blocked pass
+    /// records the current set, and the chat keeps the old key's hash for good).
+    func testUnify_noteToSelfChatAChatPreviewRetryAnchors_movesOnceTheRetryHasRun() async throws {
+        try await assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(archived: false)
+    }
+
+    /// The archived note-to-self chat, which no 6-hour pass reads, so only the contact
+    /// pass can move it.
+    ///
+    /// Revert-check: as for the active chat, the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied`.
+    func testUnify_archivedNoteToSelfChatAChatPreviewRetryAnchors_movesOnceTheRetryHasRun() async throws {
+        try await assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(archived: true)
+    }
+
+    /// A note-to-self chat a saved draft anchors takes the new key's hash in place, and is
+    /// merged with nothing while the draft is kept: here with the chat whose one row is
+    /// the address that became the user's and moved the key, which is on that hash
+    /// already. The draft's chat names only the old key, so nothing is recorded, and the
+    /// pass after the draft goes merges the two.
+    ///
+    /// Revert-check: the `unfinishedAddresses.formUnion` after the loop in
+    /// `fixAndMergeIncorrectParticipantHashes`, for an active conversation on a hash an
+    /// anchor holds (nothing is unfinished, the current set is recorded, and the two
+    /// chats wait for the 6-hour pass); and the `guard owed.isSubset(of: nextScope)` in
+    /// `DataCleanupService.AccountAddressChange.addressesApplied` (the same).
+    func testUnify_noteToSelfChatADraftAnchors_isMergedWithTheChatOnTheNewKeyOnceReleased() async throws {
+        let first = "a.me@alias.example"
+        let newKey = calculateParticipantHash(from: [first])
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: false, messageID: "note-1")
+        let notesID = notes.id
+        // Mail from the address before it was the user's: its chat is keyed on it,
+        // which is the new note-to-self key.
+        try seedChat(with: first, hash: newKey, messageIDs: ["first-1"], startingAt: 300)
+        let draft = context.insertTestObject(ChatReplyDraft.self)
+        draft.conversationId = notesID
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        var states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "The draft's chat is merged with nothing")
+        XCTAssertEqual(states.first { $0.id == notesID }?.participantHash, newKey, "It takes the new key in place")
+        XCTAssertEqual(states.first { $0.id == notesID }?.messageIDs, ["note-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me], "Nothing recorded")
+
+        context.delete(draft)
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.participantHash, newKey)
+        XCTAssertEqual(states.first?.messageIDs, ["note-1", "first-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first])
+    }
+
+    /// Two chats that become note-to-self, each with a saved draft, both take the new
+    /// key's hash in place, and neither can be merged into the other while both are
+    /// anchored. Both are unfinished, so the record keeps both addresses as they were,
+    /// and the pass after the drafts go merges the two.
+    ///
+    /// Revert-check: the `unfinishedAddresses.formUnion` for two anchors on one hash in
+    /// `fixAndMergeIncorrectParticipantHashes` (nothing is unfinished, the current set is
+    /// recorded, and the two chats wait for the 6-hour pass).
+    func testUnify_twoChatsThatBecomeNoteToSelfWithDrafts_areMergedOnceReleased() async throws {
+        let first = "a.me@alias.example"
+        let newKey = calculateParticipantHash(from: [first])
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: false, messageID: "note-1")
+        let firstChat = try seedChat(with: first, hash: newKey, messageIDs: ["first-1"], startingAt: 300)
+        firstChat.conversationType = .oneToOne
+        var drafts: [ChatReplyDraft] = []
+        for chat in [notes, firstChat] {
+            let draft = context.insertTestObject(ChatReplyDraft.self)
+            draft.conversationId = chat.id
+            drafts.append(draft)
+        }
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        var states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "Neither anchored chat is merged into the other")
+        XCTAssertEqual(Set(states.map(\.participantHash)), [newKey], "Positive control: both take the new key")
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me])
+
+        for draft in drafts {
+            context.delete(draft)
+        }
+        try context.save()
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.messageIDs, ["note-1", "first-1"])
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first])
+    }
+
+    private func assertNoteToSelfChatAnchoredByARetryMovesOnceReleased(
+        archived: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let first = "a.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, first]).build(in: context)
+        let notes = try seedNoteToSelfChat(archived: archived, messageID: "note-1")
+        try context.save()
+        let checkpointKey = ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey
+        migrationFlags.setString(
+            ChatPreviewRepair.Checkpoint(
+                deferredConversations: [ChatPreviewRepair.DeferredConversation(notes)]
+            ).encoded,
+            forKey: checkpointKey
+        )
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, first],
+            appliedAccountAddresses: applied
+        )
+
+        let repaired = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertTrue(repaired, file: file, line: line)
+        XCTAssertEqual(
+            try fetchConversationStates().first?.participantHash, calculateParticipantHash(from: [Self.me]),
+            "Positive control: a retry's anchor keeps its hash", file: file, line: line
+        )
+        XCTAssertEqual(
+            applied.addresses(forKnown: [Self.me]), [Self.me],
+            "Nothing recorded: the next pass has to reach the chat", file: file, line: line
+        )
+
+        migrationFlags.setString(nil, forKey: checkpointKey)
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        let state = try XCTUnwrap(try fetchConversationStates().first, file: file, line: line)
+        XCTAssertEqual(state.participantHash, calculateParticipantHash(from: [first]), file: file, line: line)
+        XCTAssertEqual(state.archivedAt != nil, archived, "It keeps its archive state", file: file, line: line)
+        XCTAssertEqual(applied.addresses(forKnown: [Self.me]), [Self.me, first], file: file, line: line)
+    }
+
+    /// The note-to-self chat as stored before a send-as address that sorts first was
+    /// added: keyed on `me`, its one row `me`.
+    private func seedNoteToSelfChat(archived: Bool, messageID: String) throws -> Conversation {
+        let builder = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.me]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+        let chat = archived
+            ? builder.archivedOn(Date(timeIntervalSince1970: 150)).setHidden().hasInboxMessages(false).build(in: context)
+            : builder.visible().build(in: context)
+        chat.conversationType = .oneToOne
+        addConversationParticipant(email: Self.me, to: chat)
+        try addMessage(
+            id: messageID, date: Date(timeIntervalSince1970: 100),
+            from: Self.me, to: [Self.me], labels: archived ? [] : nil, in: chat
+        )
+        return chat
+    }
+
+    // MARK: - Conversations read beside the scope
+
+    /// The widened read is the Contacts path's too: an address a card makes the user's
+    /// moves the chat that named it beside Carol onto Carol's own chat's hash, and that
+    /// chat, which names no changed address, is read beside it and the two are merged.
+    ///
+    /// Revert-check: `fetchActiveConversationsOnCorrectedHashes` answering nothing (the
+    /// two stay active on one hash until the 6-hour pass).
+    func testUnify_selfAddressAdded_mergesTheChatItSplitFromThePersonsOwnChat() async throws {
+        let icloud = "me@icloud.example"
+        _ = AccountBuilder().withEmail(Self.me).build(in: context)
+        let split = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.carol, icloud]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: Self.carol, to: split)
+        addConversationParticipant(email: icloud, to: split)
+        try addMessage(id: "to-icloud-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [icloud], in: split)
+        try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-1"], startingAt: 300)
+        try context.save()
+        let contacts = makeContacts(addressBook: AddressBookStub(cards: [[Self.me, icloud]]))
+
+        await makeService(contacts: contacts, aliasesFromContacts: true)
+            .unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        XCTAssertEqual(contacts.selfAddressesSnapshot(forKnown: [Self.me]), [Self.me, icloud], "Positive control")
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.participantHash, Self.hashCarol)
+        XCTAssertEqual(states.first?.messageIDs, ["to-icloud-1", "carol-1"])
+    }
+
+    /// A chat read beside the scope keeps every protection: one a saved draft anchors
+    /// is merged with nothing while the draft is kept. It names no changed address, so
+    /// the addresses are still recorded, and once the draft goes the pair waits for the
+    /// 6-hour pass, which merges them: the same end state as before the widened read.
+    ///
+    /// Revert-check: the anchor test (`pendingSendConversationIds.contains(conv.id)`) in
+    /// `fixAndMergeIncorrectParticipantHashes` (the draft's chat is merged away while the
+    /// draft still names it).
+    func testUnify_chatReadBesideTheScopeWithADraft_isMergedByMaintenanceOnceReleased() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        let split = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.carol, alias]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        addConversationParticipant(email: Self.carol, to: split)
+        addConversationParticipant(email: alias, to: split)
+        try addMessage(id: "to-alias-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [alias], in: split)
+        let carolChat = try seedChat(with: Self.carol, hash: Self.hashCarol, messageIDs: ["carol-1"], startingAt: 300)
+        let carolChatID = carolChat.id
+        let draft = context.insertTestObject(ChatReplyDraft.self)
+        draft.conversationId = carolChatID
+        try context.save()
+        let service = makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, alias],
+            appliedAccountAddresses: applied
+        )
+
+        await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+
+        var states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2, "The draft's chat is merged with nothing")
+        XCTAssertEqual(Set(states.map(\.participantHash)), [Self.hashCarol], "Positive control: the split chat moved")
+        XCTAssertEqual(states.first { $0.id == carolChatID }?.messageIDs, ["carol-1"])
+        XCTAssertEqual(
+            applied.addresses(forKnown: [Self.me]), [Self.me, alias],
+            "The unfinished chat names no account address, so the addresses are recorded"
+        )
+
+        context.delete(draft)
+        try context.save()
+        let repairedAgain = await service.unifyConversationsByContactIfNeeded(in: coreDataStack.newBackgroundContext())
+        XCTAssertFalse(repairedAgain, "Nothing changed for the contact pass")
+        XCTAssertEqual(try fetchConversationStates().count, 2, "The pair waits for the 6-hour pass")
+
+        await service.fixAndMergeIncorrectParticipantHashes(in: coreDataStack.newBackgroundContext())
+
+        states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states.first?.messageIDs, ["to-alias-1", "carol-1"])
+    }
+
+    /// Only active chats are read beside the scope: an archived chat on the hash an
+    /// active one takes is never merged, so the widened read leaves it unread, and
+    /// it keeps its archive, its hash and its messages.
+    ///
+    /// Revert-check: `ConversationPredicates.active` in
+    /// `fetchActiveConversationsOnCorrectedHashes` (the archived chat is read). HONEST
+    /// SCOPE: only the read assertion fails without it; read, the archived chat is still
+    /// merged with nothing and changed in nothing, so the state assertions hold either
+    /// way.
+    func testUnify_archivedChatOnTheCorrectedHash_isNotRead() async throws {
+        let alias = "zz.me@alias.example"
+        let applied = makeAppliedAccountAddresses(recorded: [Self.me])
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.me, alias]).build(in: context)
+        let split = ConversationBuilder()
+            .withParticipantHash(calculateParticipantHash(from: [Self.carol, alias]))
+            .withLastMessageDate(Date(timeIntervalSince1970: 100))
+            .visible()
+            .build(in: context)
+        let splitID = split.id
+        addConversationParticipant(email: Self.carol, to: split)
+        addConversationParticipant(email: alias, to: split)
+        try addMessage(id: "to-alias-1", date: Date(timeIntervalSince1970: 100), from: Self.carol, to: [alias], in: split)
+        let archivedDate = Date(timeIntervalSince1970: 50)
+        let archived = ConversationBuilder()
+            .withParticipantHash(Self.hashCarol)
+            .withLastMessageDate(Date(timeIntervalSince1970: 10))
+            .archivedOn(archivedDate)
+            .setHidden()
+            .hasInboxMessages(false)
+            .build(in: context)
+        let archivedID = archived.id
+        addConversationParticipant(email: Self.carol, to: archived)
+        try addMessage(id: "old-1", date: Date(timeIntervalSince1970: 10), from: Self.carol, to: [Self.me], labels: [], in: archived)
+        try context.save()
+        let archivedObjectID = archived.objectID
+        let passContext = ConversationResultRecordingContext(
+            coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
+
+        await makeService(
+            contacts: makeContacts(cards: nil),
+            aliases: [Self.me, alias],
+            appliedAccountAddresses: applied
+        )
+        .unifyConversationsByContactIfNeeded(in: passContext)
+
+        XCTAssertFalse(passContext.returnedConversationIDs.contains(archivedObjectID))
+        let states = try fetchConversationStates()
+        XCTAssertEqual(states.count, 2)
+        XCTAssertEqual(states.first { $0.id == splitID }?.participantHash, Self.hashCarol, "Positive control")
+        let archivedState = try XCTUnwrap(states.first { $0.id == archivedID })
+        XCTAssertEqual(archivedState.archivedAt, archivedDate)
+        XCTAssertEqual(archivedState.messageIDs, ["old-1"])
+    }
+
     // MARK: - Maintenance
 
     /// The 6-hour hash repair hashes with the adopted links as well, so it
@@ -900,7 +1563,113 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(states.first?.messageIDs, ["work-1", "work-2", "home-1"])
     }
 
+    // MARK: - The read before the gate (architecture review 2026-11, contacts-person#3)
+
+    /// The walk of the address book is made before the cleanup-sensitive gate is taken,
+    /// so a send or a draft save waiting on the gate does not wait for it, and the map is
+    /// adopted only inside the gate. Until 2026-11-28 the walk (a process's first run, and
+    /// each run after a change in Contacts) was made with the gate held. For each of the
+    /// three ways a run reaches the pass: before it routes mail, its incremental cleanup,
+    /// and the maintenance run's full cleanup.
+    // Revert-check: the `readContactsForUnification` call before the gate in
+    // `adoptContactsBeforeRouting`, in `runIncrementalCleanup(in:)` and in
+    // `runFullCleanup(in:)`, each on its own (read and adopted inside the hold, through
+    // `unifyConversationsByContactIfNeeded(in:knownAddresses:)`, nothing is read while the
+    // gate is held elsewhere).
+    func testEveryRun_readsContactsBeforeTheGate_andAdoptsOnlyInsideIt() async throws {
+        let entries: [(name: String, run: @Sendable (DataCleanupService) async -> Void)] = [
+            ("adoptContactsBeforeRouting", { await $0.adoptContactsBeforeRouting(knownAddresses: [Self.me]) }),
+            ("runIncrementalCleanup", { await $0.runIncrementalCleanup() }),
+            ("runFullCleanup", { service in
+                await service.runFullCleanup(in: service.coreDataStack.newBackgroundContext())
+            })
+        ]
+        for entry in entries {
+            let book = AddressBookStub(cards: [[Self.work, Self.home]])
+            let contacts = makeContacts(addressBook: book)
+            let serializer = ConversationRollupMutationSerializer()
+            let service = makeService(contacts: contacts, conversationMutationSerializer: serializer)
+            let holderEntered = TestGate()
+            let release = TestGate()
+            let holder = Task {
+                await serializer.performCleanupSensitiveMutation {
+                    await holderEntered.open()
+                    await release.wait()
+                }
+            }
+            await holderEntered.wait()
+
+            let run = Task { await entry.run(service) }
+            await waitUntil { book.readCount == 1 }
+            XCTAssertEqual(book.readCount, 1, "\(entry.name): the address book is read while the gate is held elsewhere")
+            XCTAssertEqual(contacts.snapshot(), .none, "\(entry.name): nothing is adopted outside the gate")
+
+            await release.open()
+            await holder.value
+            await run.value
+            XCTAssertEqual(contacts.snapshot(), Self.oneCard, entry.name)
+        }
+    }
+
+    /// Every run adopts, an app refresh's included (skipping it there would store mail
+    /// from an address just added to the user's own card as someone else's for good), so
+    /// what a run costs with no change in Contacts matters: the authorization check and
+    /// no card read.
+    // Revert-check: `generationOfAdoptedRead == contactsGeneration` in
+    // `ContactLinkedAddressStore.readIfNeeded` (taken as never current, every run walks
+    // the address book: three reads).
+    //
+    // The Account row is the account's address and a send-as address, as production
+    // stores it, and the run before routing passes the same set (the profile's): the
+    // incremental cleanup reads the row, and a set that differed from the one the
+    // adoption was decided for would make the next read walk again (Revert-check:
+    // `+ account.aliasesArray` in `accountAddresses(in:)`: three reads).
+    func testRunsWithNoChangeInContacts_readNoCard() async throws {
+        _ = AccountBuilder().withEmail(Self.me).withAliases([Self.sendAs]).build(in: context)
+        try context.save()
+        let book = AddressBookStub(cards: [[Self.work, Self.home]])
+        let statusChecks = CallCounter()
+        let contacts = ContactLinkedAddressStore(
+            defaults: nil,
+            notificationCenter: NotificationCenter(),
+            contactsAuthorizationStatus: {
+                statusChecks.increment()
+                return book.authorization
+            },
+            loadContactAddressLists: { book.read() },
+            loadMeCardAddresses: { [] }
+        )
+        let service = makeService(contacts: contacts)
+
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
+        await service.runIncrementalCleanup()
+        await service.adoptContactsBeforeRouting(knownAddresses: [Self.me, Self.sendAs])
+
+        XCTAssertEqual(book.readCount, 1, "Only the process's first run reads the cards")
+        XCTAssertGreaterThanOrEqual(statusChecks.count, 3, "Each run asks the authorization")
+    }
+
     // MARK: - Fixture Helpers
+
+    /// Polls `condition` until it holds or `timeout` elapses. The condition is checked
+    /// before the deadline on every pass, so a stall longer than the timeout cannot fail a
+    /// condition that came true during the stall.
+    private func waitUntil(
+        timeout: TimeInterval = 2.0,
+        pollIntervalNanoseconds: UInt64 = 10_000_000,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+    }
 
     private func makeContacts(cards: [[String]]?) -> ContactLinkedAddressStore {
         makeContacts(addressBook: AddressBookStub(cards: cards))
@@ -924,7 +1693,9 @@ final class ContactUnificationCleanupTests: XCTestCase {
         contacts: ContactLinkedAddressStore,
         aliases: Set<String> = [ContactUnificationCleanupTests.me],
         aliasesFromContacts: Bool = false,
-        aliasReads: CallCounter? = nil
+        aliasReads: CallCounter? = nil,
+        appliedAccountAddresses: AppliedAccountAddresses = .inert,
+        conversationMutationSerializer: ConversationRollupMutationSerializer = .shared
     ) -> DataCleanupService {
         DataCleanupService(
             coreDataStack: coreDataStack,
@@ -932,6 +1703,7 @@ final class ContactUnificationCleanupTests: XCTestCase {
                 currentUserEmail: { Self.me },
                 contactLinks: { contacts.snapshot() }
             ),
+            conversationMutationSerializer: conversationMutationSerializer,
             migrationFlags: migrationFlags,
             identityAliasProvider: { _ in
                 aliasReads?.increment()
@@ -939,8 +1711,22 @@ final class ContactUnificationCleanupTests: XCTestCase {
                     ? aliases.union(contacts.selfAddressesSnapshot(forKnown: aliases))
                     : aliases
             },
-            contactLinkStore: contacts
+            contactLinkStore: contacts,
+            appliedAccountAddresses: appliedAccountAddresses
         )
+    }
+
+    /// A record of the test's own, in a defaults suite removed after the test.
+    /// - Parameter recorded: The account addresses already recorded; nil for none.
+    private func makeAppliedAccountAddresses(recorded: Set<String>?) -> AppliedAccountAddresses {
+        let suiteName = "ContactUnificationCleanupTests.applied.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let applied = AppliedAccountAddresses(defaults: defaults)
+        if let recorded {
+            applied.markApplied(recorded)
+        }
+        return applied
     }
 
     /// An active one-to-one chat with `address`: one participant row, and
@@ -1061,6 +1847,24 @@ final class ContactUnificationCleanupTests: XCTestCase {
     }
 }
 
+/// Opens once; every wait before or after returns once it is open.
+private actor TestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+}
+
 /// Counts calls made from a `@Sendable` closure.
 private final class CallCounter: @unchecked Sendable {
     private let lock = NSLock()
@@ -1072,5 +1876,41 @@ private final class CallCounter: @unchecked Sendable {
 
     func increment() {
         lock.withLock { storedCount += 1 }
+    }
+}
+
+/// A private-queue context on the test store that keeps the IDs of every
+/// conversation a fetch of `Conversation` returned through it, so a test can ask
+/// whether the pass read one.
+///
+/// `@unchecked Sendable`: the recorded IDs are guarded by `lock`; Core Data's own
+/// state stays on the context's queue.
+private final class ConversationResultRecordingContext: NSManagedObjectContext, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedIDs = Set<NSManagedObjectID>()
+
+    init(coordinator: NSPersistentStoreCoordinator) {
+        super.init(concurrencyType: .privateQueueConcurrencyType)
+        persistentStoreCoordinator = coordinator
+        mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("not supported in tests")
+    }
+
+    var returnedConversationIDs: Set<NSManagedObjectID> {
+        lock.withLock { storedIDs }
+    }
+
+    /// `executeFetchRequest:error:` is `NS_REFINED_FOR_SWIFT`; the generic
+    /// `fetch(_:)` overlay calls through to this underscored `__execute(_:)`.
+    override func __execute(_ request: NSFetchRequest<NSFetchRequestResult>) throws -> [Any] {
+        let results = try super.__execute(request)
+        if request.entityName == "Conversation" {
+            let ids = results.compactMap { ($0 as? NSManagedObject)?.objectID ?? ($0 as? NSManagedObjectID) }
+            lock.withLock { storedIDs.formUnion(ids) }
+        }
+        return results
     }
 }

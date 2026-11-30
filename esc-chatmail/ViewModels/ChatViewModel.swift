@@ -222,6 +222,7 @@ final class ChatViewModel: ObservableObject {
     private let outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
     private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> Void
+    private let recoverBodyForForwarding: @MainActor (String) async -> Void
     private struct ForwardPreparation {
         let id: UUID
         let messageObjectID: NSManagedObjectID
@@ -365,6 +366,7 @@ final class ChatViewModel: ObservableObject {
         self.outboundReplyContextBuilder = chatDependencies.messaging.outboundReplyContextBuilder
         self.composeForwardModeContextBuilder = chatDependencies.messaging.composeForwardModeContextBuilder
         self.downloadAttachmentForForwarding = chatDependencies.messaging.downloadAttachmentForForwarding
+        self.recoverBodyForForwarding = chatDependencies.messaging.recoverBodyForForwarding
         self.contactManager = chatDependencies.contacts.makeChatContactManager()
 
         // Forward child observable changes to trigger view updates
@@ -910,12 +912,21 @@ final class ChatViewModel: ObservableObject {
         let missingFileIDs = message.attachmentsForForwarding
             .filter(ForwardAttachmentDownloadPolicy.needsDownload)
             .map(\.objectID)
-        guard !missingFileIDs.isEmpty else {
+        // A body the content eviction pass removed is fetched again first (`Message.bodyEvicted`):
+        // the forward quotes the original HTML, and without its file it quoted the plain text.
+        let evictedBodyMessageID = message.bodyEvicted && loadOriginalHTML(for: message) == nil
+            ? message.id
+            : nil
+        guard !missingFileIDs.isEmpty || evictedBodyMessageID != nil else {
             openForwardCompose(for: message)
             return
         }
         let preparationID = UUID()
         let task = Task { [weak self] in
+            if let evictedBodyMessageID, let self {
+                let recover = self.recoverBodyForForwarding
+                await Task { await recover(evictedBodyMessageID) }.value
+            }
             for attachmentID in missingFileIDs {
                 guard !Task.isCancelled, let self else { return }
                 // Asked again after every wait: a sync may have deleted the row meanwhile,
@@ -1966,6 +1977,13 @@ final class ChatViewModel: ObservableObject {
     ///
     /// A read of the cache and nothing else: it loads nothing and publishes nothing. Nil for a
     /// mailing list, whose row loads no participants either.
+    ///
+    /// It names the conversation's display-name fingerprint, as the row's lookup names its
+    /// snapshot's, so an entry built from the participants' names before a rename the view
+    /// context has merged is not drawn as current (architecture review 2026-11,
+    /// gap-change-propagation-pipeline#4). Working it out walks the conversation's
+    /// participants, which the header's fallback name walks in the same body; it is asked only
+    /// until the load lands (`ChatHeaderPolicy.participantInfo` takes it as an autoclosure).
     func cachedParticipantInfo() -> ParticipantLoader.ParticipantInfo? {
         guard Self.shouldLoadResolvedDisplayName(
             conversationType: conversation.conversationType
@@ -1979,7 +1997,10 @@ final class ChatViewModel: ObservableObject {
             currentUserEmail: myEmail,
             maxParticipants: Self.rollupMaxParticipants,
             fallbackDisplayName: conversationDisplayNameHint,
-            includePhotos: true
+            includePhotos: true,
+            participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
+                of: conversation
+            )
         )
     }
 
@@ -2015,6 +2036,12 @@ final class ChatViewModel: ObservableObject {
                     maxParticipants: Self.rollupMaxParticipants
                 )
             }
+
+            // A load the next one replaced runs on (`ViewModelTaskManager.run` cancels it and
+            // does not wait), and it read the names before whatever started the next one, a
+            // rename's notification among them: published after the next load's, the header
+            // would show the old name over the new one.
+            guard !Task.isCancelled else { return }
 
             self.resolvedDisplayName = Self.resolvedDisplayName(
                 conversationType: self.conversation.conversationType,

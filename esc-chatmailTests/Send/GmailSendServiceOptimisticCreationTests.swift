@@ -78,6 +78,41 @@ final class GmailSendServiceOptimisticCreationTests: XCTestCase {
         XCTAssertEqual(try optimisticMutationRecordCount(in: context), 1)
     }
 
+    /// A send leaves no Person in the view context's `PersonFactory` cache, which held the
+    /// user's own Person and the recipients strongly for the process, so every merged save
+    /// that touched them refreshed them on the main thread (architecture review 2026-11,
+    /// gap-change-propagation-pipeline#1). It is dropped whether the send succeeds or fails.
+    // Revert-check: the `defer { PersonFactory.resetCache(in: viewContext) }` in
+    // `GmailSendService.createOptimisticMessageWithoutCleanupInterleaving` (each send leaves
+    // the Persons it wired cached: here the recipient, the suite's session having no sender).
+    func testCreateOptimisticMessage_leavesNoPersonInTheViewContextsFactoryCache() async throws {
+        // Fails its save once it has obtained permanent IDs, after the graph is built.
+        let failingContext = MutationRecordPersistenceFailingContext(concurrencyType: .mainQueueConcurrencyType)
+        failingContext.persistentStoreCoordinator = coreDataStack.persistentContainer.persistentStoreCoordinator
+        failingContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        let failingService = GmailSendService(viewContext: failingContext)
+        let anchor: OptimisticConversationReference = .participantHash(
+            calculateParticipantHash(from: [normalizedEmail("friend@example.com")])
+        )
+
+        _ = try await sendService.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "hello",
+            optimisticConversation: anchor
+        )
+        do {
+            _ = try await failingService.createOptimisticMessage(
+                to: ["friend@example.com"],
+                body: "hello again",
+                optimisticConversation: anchor
+            )
+            XCTFail("Precondition: the second send's save fails")
+        } catch {}
+
+        XCTAssertEqual(PersonFactory.cachedPersonCount(in: viewContext), 0, "after a send")
+        XCTAssertEqual(PersonFactory.cachedPersonCount(in: failingContext), 0, "after a failed send")
+    }
+
     func testCreateOptimisticMessage_preservesRecipientMailboxBeforeSync() async throws {
         let recipients = ["my.name+tag@gmail.com", "Other <other@example.com>"]
         let handle = try await sendService.createOptimisticMessage(

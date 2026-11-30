@@ -57,13 +57,29 @@ struct ConversationSnapshot: Equatable {
         self.lastMessageDate = conversation.lastMessageDate
         self.displayNameHint = conversation.displayName
         self.participantHash = conversation.participantHash
-        let participantFields = conversationType == .list
-            ? (emails: [], fingerprint: "", displayNames: [])
-            : Self.participantFields(from: conversation)
+        let participantFields = Self.participantFields(from: conversation, conversationType: conversationType)
         self.participantEmails = participantFields.emails
         self.participantDisplayNameFingerprint = participantFields.fingerprint
         self.participantDisplayNames = participantFields.displayNames
         self.conversationType = conversationType
+    }
+
+    /// The `participantDisplayNameFingerprint` a snapshot of `conversation` records, for a
+    /// reader that needs it without a snapshot: `ParticipantLoader` keys the rollup cache's
+    /// entries on it, and the rows look them up with their snapshot's
+    /// (architecture review 2026-11, gap-change-propagation-pipeline#4). One definition, so
+    /// the two cannot drift: if they did, every row's lookup would miss without a word.
+    static func participantDisplayNameFingerprint(of conversation: Conversation) -> String {
+        participantFields(from: conversation, conversationType: conversation.conversationType).fingerprint
+    }
+
+    private static func participantFields(
+        from conversation: Conversation,
+        conversationType: ConversationType
+    ) -> (emails: [String], fingerprint: String, displayNames: [ParticipantDisplayName]) {
+        conversationType == .list
+            ? (emails: [], fingerprint: "", displayNames: [])
+            : participantFields(from: conversation)
     }
 
     /// One walk over `conversation.participants` building both

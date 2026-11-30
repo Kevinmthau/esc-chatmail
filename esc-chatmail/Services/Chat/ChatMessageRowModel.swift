@@ -234,7 +234,12 @@ struct ChatMessageRowModel: Equatable {
     let senderGroupingKeyInput: String?
     let senderInfoEmail: String?
     let senderInfoDisplayName: String?
-    let senderInfoAvatarURL: String?
+    /// The Person of the message's From participant, whatever its address, nil where the
+    /// message has none: the only Person a row reads (`senderInfoDisplayName`, and
+    /// `effectiveSenderEmail` where the header names no address;
+    /// `ChatMessageRowModelMapper.shownSender`). The transcript compares a changed Person
+    /// with a row by it (`TranscriptPersonChanges`); nothing draws it.
+    let senderPersonObjectID: NSManagedObjectID?
     let isNewsletter: Bool
     let hasHTMLSource: Bool
     let isForwardedEmail: Bool
@@ -320,7 +325,6 @@ struct ChatMessageRowModel: Equatable {
         return MessageBubbleSenderRequest(
             email: senderInfoEmail,
             personDisplayName: senderInfoDisplayName,
-            personAvatarURL: senderInfoAvatarURL,
             headerDisplayName: senderName
         )
     }
@@ -414,14 +418,12 @@ enum ChatMessageRowModelMapper {
             .first(where: { $0.participantKind == .from })
         let senderPerson = senderParticipant?.person
         let headerSenderEmail = normalizedSenderEmail(message.senderEmail)
-        let effectiveSenderEmail = resolvedSenderEmail(for: message, senderPerson: senderPerson)
-        let effectiveSenderPerson: Person? = senderPerson.flatMap { person in
-            guard let effectiveSenderEmail,
-                  EmailNormalizer.normalize(person.email) == EmailNormalizer.normalize(effectiveSenderEmail) else {
-                return nil
-            }
-            return person
-        }
+        let sender = shownSender(
+            headerSenderEmail: headerSenderEmail,
+            personEmail: senderPerson?.email,
+            personDisplayName: senderPerson?.displayName
+        )
+        let effectiveSenderEmail = sender.email
         let fallbackPreviewText = resolvedFallbackPreviewText(
             cleanedSnippet: message.cleanedSnippet,
             snippet: message.snippet,
@@ -451,8 +453,8 @@ enum ChatMessageRowModelMapper {
             effectiveSenderEmail: effectiveSenderEmail,
             senderGroupingKeyInput: effectiveSenderEmail,
             senderInfoEmail: effectiveSenderEmail,
-            senderInfoDisplayName: effectiveSenderPerson?.displayName,
-            senderInfoAvatarURL: effectiveSenderPerson?.avatarURL,
+            senderInfoDisplayName: sender.displayName,
+            senderPersonObjectID: senderPerson?.objectID,
             isNewsletter: message.isNewsletter,
             hasHTMLSource: message.hasHTMLSource,
             isForwardedEmail: message.isForwardedEmail,
@@ -483,9 +485,8 @@ enum ChatMessageRowModelMapper {
                 snippet: message.snippet,
                 hasHTMLSource: message.hasHTMLSource,
                 senderEmail: effectiveSenderEmail,
-                senderDisplayName: effectiveSenderPerson?.displayName,
+                senderDisplayName: sender.displayName,
                 senderHeaderDisplayName: message.senderName,
-                senderAvatarURL: effectiveSenderPerson?.avatarURL,
                 attachmentSnapshots: attachments.map(\.bubbleSnapshot)
             ),
             displayIdentity: ChatMessageDisplayIdentity.resolve(
@@ -686,15 +687,30 @@ enum ChatMessageRowModelMapper {
         )
     }
 
-    private static func resolvedSenderEmail(
-        for message: Message,
-        senderPerson: Person?
-    ) -> String? {
-        if let senderEmail = normalizedSenderEmail(message.senderEmail) {
-            return senderEmail
-        }
+    /// What a row shows of its sender: the address (`effectiveSenderEmail`), the header's
+    /// where it names one and else the From participant's Person's, and the Person's display
+    /// name (`senderInfoDisplayName`) where the Person has that address, else none.
+    struct ShownSender: Equatable {
+        let email: String?
+        let displayName: String?
+    }
 
-        return senderPerson?.email
+    /// The one definition of `ShownSender`, for the mapper and for the transcript's
+    /// Person-change filter, which asks what a row would show of a changed Person's values
+    /// (`TranscriptPersonChanges`), so the two cannot disagree. `headerSenderEmail` is the
+    /// header's address as the row keeps it (`ChatMessageRowModel.senderEmail`).
+    static func shownSender(
+        headerSenderEmail: String?,
+        personEmail: String?,
+        personDisplayName: String?
+    ) -> ShownSender {
+        let email = headerSenderEmail ?? personEmail
+        guard let email,
+              let personEmail,
+              EmailNormalizer.normalize(personEmail) == EmailNormalizer.normalize(email) else {
+            return ShownSender(email: email, displayName: nil)
+        }
+        return ShownSender(email: email, displayName: personDisplayName)
     }
 
     private static func normalizedSenderEmail(_ senderEmail: String?) -> String? {

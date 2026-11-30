@@ -149,14 +149,83 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
         XCTAssertNil(viewModel.cachedParticipantInfo())
     }
 
+    /// A rename the view context has merged since the row's load: the header's read of the
+    /// cache names the conversation's display-name fingerprint, as the row's lookup names its
+    /// snapshot's, and misses, so the avatar draws from the fallback until the chat's own load
+    /// lands, never from the old name. Nothing is saved: the fixtures' IDs are temporary, and a
+    /// save would make them permanent and miss for that reason alone.
+    ///
+    /// Revert-check: the `participantDisplayNameFingerprint:` argument in
+    /// `ChatViewModel.cachedParticipantInfo()` (without it the lookup matches the entry built
+    /// from the old name).
+    func testCachedParticipantInfo_afterARename_isNotTheEntryWithTheOldName() async throws {
+        let loader = makeLoader(photoURLs: [])
+        let conversation = makeConversation(name: "Ada Old", email: "ada@example.com")
+        let viewModel = makeViewModel(conversation: conversation, loader: loader)
+        await loadAsTheRowDoes(conversation, loader: loader)
+        XCTAssertEqual(viewModel.cachedParticipantInfo()?.avatarDisplayNames, ["Ada Old"])
+
+        let ada = try XCTUnwrap(conversation.participants?.first?.person)
+        ada.displayName = "Ada New"
+
+        XCTAssertNil(viewModel.cachedParticipantInfo())
+    }
+
+    /// A load the next one replaced is cancelled and still runs to its end
+    /// (`ViewModelTaskManager.run` does not wait for it). It read the names before the rename
+    /// that started the next load, so had it published after the next one, the header would
+    /// show the old name over the new.
+    ///
+    /// The replaced load is known to have ended once its entry, keyed on the old names, is in
+    /// the cache: it stores and then returns to the view model's publish with no suspension
+    /// between, all on the main actor, so the poll that finds the entry runs after the publish
+    /// would have.
+    ///
+    /// Revert-check: the `guard !Task.isCancelled` before the publish in
+    /// `ChatViewModel.loadResolvedDisplayName()`.
+    func testLoadResolvedDisplayName_aReplacedLoadFinishingLast_publishesNothing() async throws {
+        let contacts = SuspendingContactsResolving()
+        let loader = makeLoader(photoURLs: [], contactsResolver: contacts)
+        let conversation = makeConversation(name: "Ada Old", email: "ada@example.com")
+        let oldFingerprint = ConversationSnapshot.participantDisplayNameFingerprint(of: conversation)
+        let viewModel = makeViewModel(conversation: conversation, loader: loader)
+
+        viewModel.loadResolvedDisplayName()
+        await contacts.waitUntilFirstLookupStarts()
+
+        let ada = try XCTUnwrap(conversation.participants?.first?.person)
+        ada.displayName = "Ada New"
+        viewModel.loadResolvedDisplayName()
+        await waitUntil { viewModel.participantInfo?.avatarDisplayNames == ["Ada New"] }
+
+        await contacts.releaseFirstLookup()
+        await waitUntil {
+            loader.cachedParticipantInfo(
+                conversationObjectID: conversation.objectID,
+                participantHash: conversation.participantHash,
+                currentUserEmail: Self.myEmail,
+                maxParticipants: 4,
+                fallbackDisplayName: conversation.displayName,
+                includePhotos: true,
+                participantDisplayNameFingerprint: oldFingerprint
+            ) != nil
+        }
+
+        XCTAssertEqual(viewModel.participantInfo?.avatarDisplayNames, ["Ada New"])
+        XCTAssertEqual(viewModel.resolvedDisplayName, "Ada New")
+    }
+
     // MARK: - Fixtures
 
     private static let myEmail = "me@example.com"
 
-    private func makeLoader(photoURLs: [String]) -> ParticipantLoader {
+    private func makeLoader(
+        photoURLs: [String],
+        contactsResolver: any ContactsResolving = NobodyContactsResolver()
+    ) -> ParticipantLoader {
         let myEmail = Self.myEmail
         return ParticipantLoader(
-            contactsResolver: NobodyContactsResolver(),
+            contactsResolver: contactsResolver,
             currentUserAliasesProvider: { _, _ in [myEmail] },
             prefetchDisplayNames: { _ in },
             cachedDisplayNameProvider: { _ in nil },

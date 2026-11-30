@@ -162,18 +162,22 @@ enum PersonDisplayNameResolver {
     /// already-stored title as the hint, so at worst they keep a title that
     /// was already persisted; a literal address join fails
     /// `normalizedCandidate`, so addresses are never upgraded into a title.
+    ///
+    /// Every row's body asks this, on the main thread, so it costs what the participant set
+    /// and the title cost, not their product: the title is normalized once and tested against
+    /// the set of the participants' address-derived forms (architecture review 2026-11,
+    /// gap-message-shape-extremes#2), and it does not run the group heuristic of
+    /// `sanitizedConversationDisplayNameHint`, whose answer it never depended on: a hint that
+    /// is not address-derived is returned whether or not that heuristic accepts it.
     static func displayFallbackConversationName(
         hint: String?,
         participantEmails: [String]
     ) -> String {
-        if let strictHint = sanitizedConversationDisplayNameHint(hint, participantEmails: participantEmails) {
-            return strictHint
-        }
-
         if let candidate = normalizedCandidate(hint),
-           !participantEmails.contains(where: { email in
-               EmailNormalizer.isAddressDerivedDisplayName(candidate, forEmail: email)
-           }) {
+           !EmailNormalizer.isAddressDerivedDisplayName(
+               candidate,
+               amongForms: EmailNormalizer.addressDerivedDisplayNameForms(of: participantEmails)
+           ) {
             return candidate
         }
 
@@ -185,12 +189,11 @@ enum PersonDisplayNameResolver {
         participantEmails: [String]
     ) -> String? {
         guard let candidate = normalizedCandidate(displayName) else { return nil }
-        guard !participantEmails.contains(where: { email in
-            EmailNormalizer.isAddressDerivedDisplayName(candidate, forEmail: email)
-        }) else {
+        let addressForms = EmailNormalizer.addressDerivedDisplayNameForms(of: participantEmails)
+        guard !EmailNormalizer.isAddressDerivedDisplayName(candidate, amongForms: addressForms) else {
             return nil
         }
-        guard !isLikelyAddressDerivedGroupName(candidate, participantEmails: participantEmails) else {
+        guard !isLikelyAddressDerivedGroupName(candidate, addressForms: addressForms) else {
             return nil
         }
         return candidate
@@ -304,11 +307,13 @@ enum PersonDisplayNameResolver {
         return 2
     }
 
+    /// `addressForms` is `EmailNormalizer.addressDerivedDisplayNameForms(of:)` of the
+    /// participants' addresses, empty for none.
     private static func isLikelyAddressDerivedGroupName(
         _ displayName: String,
-        participantEmails: [String]
+        addressForms: Set<String>
     ) -> Bool {
-        guard !participantEmails.isEmpty else { return false }
+        guard !addressForms.isEmpty else { return false }
 
         // A "+N" overflow suffix only comes from the real-names formatters:
         // address-joined fallbacks always contain "@" and never survive
@@ -332,9 +337,7 @@ enum PersonDisplayNameResolver {
         // part or formatted email) count. Full names that merely share a first
         // name with a local part ("Daisy Wong" vs daisy@…) are real names.
         return segments.allSatisfy { segment in
-            participantEmails.contains { email in
-                EmailNormalizer.isAddressDerivedDisplayName(segment, forEmail: email)
-            }
+            EmailNormalizer.isAddressDerivedDisplayName(segment, amongForms: addressForms)
         }
     }
 

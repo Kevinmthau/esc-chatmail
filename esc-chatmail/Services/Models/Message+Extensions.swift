@@ -165,13 +165,16 @@ extension Message {
     @NSManaged public var richContentVerdict: Int16
     @NSManaged public var localModifiedAt: Date?
     /// When the message was last shown to the user (model 9), for the
-    /// attachments-disk line's eviction pass. Nothing writes it yet, so it is
-    /// nil on every row: its writer (a message shown in an open chat or in
-    /// the reader, stamped at most once a day) is still to be built, and until
-    /// it has run an eviction pass that reads nil as never viewed would evict
-    /// mail the user has opened. Nothing in the UI reads it, and it stays out
-    /// of every load signature. Its counterpart for attachments, also for
-    /// eviction and also unwritten, is `Attachment.originalEvicted`.
+    /// attachments-disk line's eviction pass: shown in an open chat or in the
+    /// reader, stamped at most once a day. Written only by a batch update
+    /// against the store (`MessageLastViewedStampWrite`), which reaches no
+    /// context, so a context's copy of a message keeps whatever value it read
+    /// and nothing may read this through a context expecting a stamp; the
+    /// eviction pass reads it in its fetch's predicate. Nil on a message not
+    /// shown since this build's writer first ran.
+    /// Nothing in the UI reads it, and it stays out of every load signature.
+    /// Its counterpart for attachments, for eviction too and not yet written,
+    /// is `Attachment.originalEvicted`.
     @NSManaged public var lastViewedAt: Date?
     @NSManaged public var conversation: Conversation?
     @NSManaged public var labels: Set<Label>?
@@ -275,17 +278,56 @@ extension Message {
         return hasher.finalize()
     }
 
-    private func computeIsLikelyCalendarInvite() -> Bool {
+    /// What `isLikelyCalendarInvite` and `mayBeLikelyCalendarInvite` read: the normalized
+    /// subject, the subject, snippet and body text joined, and whether an attachment is a
+    /// calendar file.
+    private struct CalendarInviteSignalInputs {
+        let normalizedSubject: String
+        let combinedText: String
+        let hasCalendarAttachment: Bool
+    }
+
+    private func calendarInviteSignalInputs() -> CalendarInviteSignalInputs {
         let normalizedSubject = CalendarInviteSignals.normalizedSignalText(subject).lowercased()
         let normalizedSnippet = CalendarInviteSignals.normalizedSignalText(cleanedSnippet ?? snippet).lowercased()
         let normalizedBody = CalendarInviteSignals.normalizedSignalText(
             bodyText.map { RawEmailSourceSanitizer.extractDisplayText(from: $0) }
         ).lowercased()
-        let combinedText = [normalizedSubject, normalizedSnippet, normalizedBody]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        return CalendarInviteSignalInputs(
+            normalizedSubject: normalizedSubject,
+            combinedText: [normalizedSubject, normalizedSnippet, normalizedBody]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n"),
+            hasCalendarAttachment: attachmentsArray.contains { $0.isCalendarInviteAttachment }
+        )
+    }
 
-        let hasCalendarAttachment = attachmentsArray.contains { $0.isCalendarInviteAttachment }
+    /// True wherever `isLikelyCalendarInvite` is, and possibly elsewhere: its signals less the
+    /// date-and-time pattern (`CalendarInviteSignals.dateTimePattern`) and the reservation
+    /// parse, each of which only ever adds to signals this answers true for already (a calendar
+    /// attachment, an invite subject with the invite's structure). That pattern is quadratic in
+    /// the text it searches, the sender's: on the iOS 27.0 simulator 25,000 characters of "may "
+    /// took 13.7 s, 50,000 took 55 s and 100,000 took 224 s, the same for
+    /// `isLikelyCalendarInvite`. For a caller that asks it of rows nobody is looking at, must
+    /// keep its cost bounded, and for which "maybe" is the safe answer: the content eviction
+    /// pass, which keeps such a body (`ContentEvictionPolicy.bubbleReadsTheBody`). Not
+    /// memoized: that caller asks once for each candidate.
+    var mayBeLikelyCalendarInvite: Bool {
+        let inputs = calendarInviteSignalInputs()
+        if inputs.hasCalendarAttachment || CalendarInviteSignals.containsGoogleCalendarMarker(inputs.combinedText) {
+            return true
+        }
+        let hasCalendarStructure =
+            CalendarInviteSignals.structuralTextMarkers.filter { inputs.combinedText.contains($0) }.count >= 2
+        return CalendarInviteSignals.hasInviteSubjectPrefix(inputs.normalizedSubject) && hasCalendarStructure
+    }
+
+    private func computeIsLikelyCalendarInvite() -> Bool {
+        let inputs = calendarInviteSignalInputs()
+        let normalizedSubject = inputs.normalizedSubject
+        let combinedText = inputs.combinedText
+
+        let hasCalendarAttachment = inputs.hasCalendarAttachment
         let hasGoogleCalendarMarker = CalendarInviteSignals.containsGoogleCalendarMarker(combinedText)
         let hasInviteSubjectPrefix = CalendarInviteSignals.hasInviteSubjectPrefix(normalizedSubject)
         let hasCalendarStructure =

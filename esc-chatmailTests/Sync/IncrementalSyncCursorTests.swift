@@ -989,6 +989,172 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertNil(failedSaveCheckpoint)
     }
 
+    /// The send-as list a run fetched is only staged in its context, so the refresh is
+    /// recorded only once the save carrying it has succeeded. A run whose final save
+    /// fails leaves the refresh due, and the next run fetches the list again and records
+    /// it. Until 2026-11-29 the time was recorded at the refresh: the failed run kept it
+    /// and lost the list, and for 24 hours every run read the stored list Gmail had
+    /// replaced (architecture review 2026-11, data-model#6).
+    ///
+    /// Revert-check: the `recordSuccessfulRefresh` in the run's `commit` closure of
+    /// `IncrementalSyncOrchestrator.performSync` moved back to `refreshSendAsAliases`
+    /// (the refresh is recorded though the save failed).
+    @MainActor
+    func testFailedFinalSave_leavesTheSendAsRefreshDue_andTheNextRunRecordsIt() async throws {
+        let alias = "alias.\(UUID().uuidString.prefix(8).lowercased())@example.com"
+        addTeardownBlock {
+            // The run hands its list to the process's alias managers.
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        // A deletion keeps the run whole: its final save is its only save.
+        let slice = HistoryResponse(
+            history: [
+                HistoryRecord(
+                    id: "5000",
+                    messages: nil,
+                    messagesAdded: nil,
+                    messagesDeleted: [
+                        HistoryMessageDeleted(message: MessageListItem(id: "m-unknown", threadId: "t-unknown"))
+                    ],
+                    labelsAdded: nil,
+                    labelsRemoved: nil
+                )
+            ],
+            nextPageToken: nil,
+            historyId: "2000"
+        )
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: slice)])
+        apiClient.sendAsResponse = [
+            SendAs(
+                sendAsEmail: alias,
+                displayName: nil,
+                replyToAddress: nil,
+                signature: nil,
+                isPrimary: false,
+                isDefault: false,
+                treatAsAlias: true,
+                verificationStatus: "accepted"
+            )
+        ]
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        let failingContext = makeFailingSaveContext()
+        let sawStagedListAtSaveTime = LockedFlag()
+        failingContext.onSaveAttempt = { [weak failingContext] _ in
+            guard let failingContext else { return }
+            if failingContext.updatedObjects.contains(where: { ($0 as? Account)?.aliasesArray.contains(alias) == true }) {
+                sawStagedListAtSaveTime.set()
+            }
+        }
+
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { failingContext }).performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed final save must abort the run")
+        } catch {
+            // Expected: the scripted save failure surfaces as a thrown error.
+        }
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 1, "Positive control: the run fetched the list")
+        XCTAssertTrue(sawStagedListAtSaveTime.value, "Positive control: the failed save is the one carrying the list")
+        XCTAssertNil(defaults.object(forKey: refreshKey), "A list the save did not carry is no refresh")
+        XCTAssertTrue(SendAsAliasRefreshPolicy(userDefaults: defaults).shouldRefresh(accountEmail: Self.myEmail))
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 2, "The next run fetches the list again")
+        XCTAssertGreaterThan(defaults.double(forKey: refreshKey), 0)
+        let storedAliases = try await fetchAccountAliases()
+        XCTAssertTrue(storedAliases.contains(alias))
+    }
+
+    /// A run inside the send-as list's 24-hour interval fetches no list, so its commit
+    /// records no refresh. Re-stamped by every run that saves, the interval would never
+    /// end while the app syncs every minute, and the list would never be fetched again.
+    ///
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
+    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the run
+    /// re-stamps a refresh it did not make).
+    @MainActor
+    func testRunInsideTheSendAsInterval_recordsNoRefresh() async throws {
+        addTeardownBlock {
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        let lastRefresh = Date().addingTimeInterval(-60 * 60).timeIntervalSince1970
+        defaults.set(lastRefresh, forKey: refreshKey)
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 0, "Positive control: inside the interval no list is fetched")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "Positive control: the run saved and committed")
+        XCTAssertEqual(
+            defaults.double(forKey: refreshKey), lastRefresh,
+            "A run that fetched no list must not move the refresh's time"
+        )
+    }
+
+    /// A run whose `listSendAs` throws keeps the stored list, which it did not refresh,
+    /// and records no refresh: the next run asks Gmail again.
+    ///
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
+    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the failed
+    /// fetch is recorded as a refresh and the list waits 24 hours).
+    @MainActor
+    func testRunWhoseSendAsFetchFails_recordsNoRefresh() async throws {
+        addTeardownBlock {
+            await AliasManager.shared.invalidate()
+            await SendAsAliasManager.shared.invalidate()
+        }
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        apiClient.listSendAsError = APIError.timeout
+        let refreshKey = "sendAsAliasesLastRefresh.\(Self.myEmail)"
+        XCTAssertNil(defaults.object(forKey: refreshKey), "Precondition: the refresh is due")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.listSendAsCallCount, 1, "Positive control: the run asked for the list")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "Positive control: the run saved and committed")
+        XCTAssertNil(defaults.object(forKey: refreshKey), "A failed fetch is no refresh")
+        XCTAssertTrue(SendAsAliasRefreshPolicy(userDefaults: defaults).shouldRefresh(accountEmail: Self.myEmail))
+    }
+
+    /// A slice whose one record deletes a message the store never had: the run saves and
+    /// advances, and its final save is its only save.
+    private func makeDeletionOnlySlice() -> HistoryResponse {
+        HistoryResponse(
+            history: [
+                HistoryRecord(
+                    id: "5000",
+                    messages: nil,
+                    messagesAdded: nil,
+                    messagesDeleted: [
+                        HistoryMessageDeleted(message: MessageListItem(id: "m-unknown", threadId: "t-unknown"))
+                    ],
+                    labelsAdded: nil,
+                    labelsRemoved: nil
+                )
+            ],
+            nextPageToken: nil,
+            historyId: "2000"
+        )
+    }
+
     /// The failure-side mirror of testFailingRunCommitsDeferredLedgerRowsWithFrozenCursor:
     /// when the final save fails, the staged deferred rows die with the
     /// context (nothing reaches the store), including its checkpointed strike.
@@ -1332,6 +1498,31 @@ final class IncrementalSyncCursorTests: XCTestCase {
         }
         XCTAssertEqual(messageConversationID, conversationID, "The refetch moved the message")
         XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
+    }
+
+    /// A stored conversation whose rollup still says it is in the inbox though its only message
+    /// carries no INBOX label: what a held run that threw after its batch save leaves.
+    private func seedConversationLeftInTheInbox(messageID: String) async throws -> NSManagedObjectID {
+        let context = coreDataStack.newBackgroundContext()
+        let conversationID = try await context.perform {
+            let conversation = ConversationBuilder()
+                .withParticipantHash("p|left-in-the-inbox")
+                .hasInboxMessages(true)
+                .visible()
+                .build(in: context)
+            let message = MessageBuilder()
+                .withId(messageID)
+                .withDate(Date().addingTimeInterval(-60 * 86_400))
+                .inConversation(conversation)
+                .build(in: context)
+            message.labels = []
+            conversation.lastMessageDate = message.internalDate
+            conversation.latestInboxDate = message.internalDate
+            try context.obtainPermanentIDs(for: [conversation])
+            return conversation.objectID
+        }
+        try await coreDataStack.saveAsync(context: context)
+        return conversationID
     }
 
     /// A stored conversation in the inbox whose only message carries INBOX,
@@ -3772,6 +3963,259 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(historyId, "2000")
     }
 
+    // MARK: - Rate limits and held replays (sync-engine#3)
+
+    /// A run whose message GET was still refused for a rate limit when its fetches ended
+    /// says so, and `SyncEngine` waits before the next run (`SyncRateLimitBackoff`). A run
+    /// held by a timeout does not.
+    ///
+    /// Revert-check: the `rateLimitEvidence:` argument of the slice path's result in
+    /// `IncrementalSyncOrchestrator` (the first run reports `.none`).
+    @MainActor
+    func testHeldRun_rateLimitedToTheEnd_reportsItsFetchesEndedRateLimited() async throws {
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageId: "m-stuck"))
+        apiClient.getMessageErrors["m-stuck"] = APIError.rateLimited(retryAfter: nil)
+
+        let limited = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(limited.needsFollowUp)
+        XCTAssertEqual(limited.rateLimitEvidence, .limited)
+
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+        let timedOut = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(timedOut.needsFollowUp)
+        XCTAssertEqual(timedOut.rateLimitEvidence, .unlimited)
+    }
+
+    /// A replay of a held slice does not fetch again what the held run already stored
+    /// (`HeldSliceReplayFilter`): it fetches the rest, and the stored ID is not counted as
+    /// persisted, so it ends no storage backoff.
+    ///
+    /// Revert-check: pass `historyResult.newMessageIds` to the fetch phase in place of
+    /// `replayPartition.idsToFetch` (`m-stored` is fetched again).
+    @MainActor
+    func testReplayOfAHeldSlice_doesNotFetchWhatTheHeldRunStored() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-stuck"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-stored"))
+        XCTAssertTrue(apiClient.getMessageCalledIds.contains("m-stuck"))
+        XCTAssertEqual(result.newMessagesCount, 0)
+        XCTAssertTrue(result.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, Self.startingHistoryId)
+        let rows = await fetchLedgerRows()
+        XCTAssertEqual(rows.map(\.gmailMessageId), ["m-stuck"], "Only the failure is deferred")
+    }
+
+    /// Once the rest of a held slice succeeds the cursor advances: the stored ID it did not
+    /// fetch is stored, not a message passed unfetched, and is still not counted.
+    ///
+    /// HONEST SCOPE: pins the advance with an ID skipped; the skip itself is the test above's.
+    @MainActor
+    func testReplayOfAHeldSlice_whoseRestSucceeds_advancesTheCursor() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-late"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+        apiClient.getMessageResponses["m-late"] = makeFullMessage(id: "m-late")
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-late"])
+        XCTAssertEqual(result.newMessagesCount, 1, "Only the message this run stored is counted")
+        XCTAssertFalse(result.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000")
+        let strikes = try await fetchFailureStrikes()
+        XCTAssertEqual(strikes?.count, 0)
+    }
+
+    /// A slice's first run fetches every ID, stored or not, as before: only a replay of a
+    /// held slice leaves stored ones out.
+    ///
+    /// Revert-check: `isReplayOfHeldSlice: activeStrikes.count > 0` in
+    /// `IncrementalSyncOrchestrator` set to `true` (`m-stored` is not fetched).
+    @MainActor
+    func testFirstRunOnASlice_fetchesAStoredMessage() async throws {
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A stored row a sync ledger row names is fetched again on a replay: a deferred row can
+    /// stand beside a stored row whose body write failed.
+    ///
+    /// Revert-check: drop `ledgerIds` from `HeldSliceReplayFilter.storedIdsSafeToSkip`'s
+    /// candidates (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_fetchesAStoredMessageTheLedgerNames() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        try await seedLedgerRow(id: "m-stored", state: .deferred)
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A stored row an abandoned or an exhausted ledger row names is fetched again on a replay,
+    /// as a deferred one's is: the ledger is read in any state.
+    ///
+    /// Revert-check: `gmailMessageId IN %@` in `HeldSliceReplayFilter`'s ledger read narrowed
+    /// with `AND state == "deferred"` (neither is fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_fetchesStoredMessagesAbandonedOrExhaustedRowsName() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        for id in ["m-abandoned", "m-exhausted"] {
+            try await seedStoredMessage(id: id, internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+            apiClient.getMessageResponses[id] = makeFullMessage(id: id)
+        }
+        // Not due for the drain, which would fetch it whatever the replay does.
+        try await seedLedgerRow(id: "m-abandoned", state: .abandoned, nextRetryAt: Date(timeIntervalSinceNow: 86_400))
+        try await seedLedgerRow(
+            id: "m-exhausted",
+            state: .exhausted,
+            retryCount: Int16(SyncConfig.maxAbandonedMessageRetries)
+        )
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-abandoned", "m-exhausted"]))
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(Set(apiClient.getMessageCalledIds.filter { $0.hasPrefix("m-") }), ["m-abandoned", "m-exhausted"])
+    }
+
+    /// While the failure tracker holds its staging latch (the last failing set never reached
+    /// the ledger) a replay fetches everything: a stored row whose update failed then has no
+    /// ledger row to say so, and skipped it would be dropped without a trace.
+    ///
+    /// Revert-check: `lastFailingSetIsStaged:` passed `true` in `IncrementalSyncOrchestrator`
+    /// (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_whileTheStagingLatchIsSet_fetchesEverything() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        await failureTracker.recordFailure(fetchFailedIds: ["m-stored"], in: try FailingReadStore.makeFailingContext())
+        let latched = await failureTracker.hasUnstagedFailingSet
+        XCTAssertTrue(latched, "The failing set was not staged")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
+    /// A replay rolls up the conversations of the rows it does not fetch. A held run that threw
+    /// after a batch save rolled its tracker back, so what that batch saved was never rolled up;
+    /// the replay's refetch used to track those conversations again, and a skipped row does not.
+    ///
+    /// Revert-check: the `trackModifiedConversations(replayPartition.skippedConversationIDs…)`
+    /// in `IncrementalSyncOrchestrator` (the conversation stays in the inbox with no INBOX
+    /// message).
+    @MainActor
+    func testReplayOfAHeldSlice_rollsUpTheConversationsOfTheRowsItSkips() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        let conversationID = try await seedConversationLeftInTheInbox(messageID: "m-stored")
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored", "m-stuck"]))
+        apiClient.getMessageErrors["m-stuck"] = APIError.timeout
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertFalse(apiClient.getMessageCalledIds.contains("m-stored"))
+        let readContext = coreDataStack.newBackgroundContext()
+        let hasInbox = try await readContext.perform {
+            let conversation = try XCTUnwrap(readContext.existingObject(with: conversationID) as? Conversation)
+            return conversation.hasInbox
+        }
+        XCTAssertFalse(hasInbox, "The skipped row's conversation was rolled up")
+    }
+
+    /// A history recovery's result says nothing about a rate limit, so it cannot end a wait
+    /// Gmail may still hold the account to: only a slice's fetches are read for it.
+    ///
+    /// Revert-check: `rateLimitEvidence`'s default in `IncrementalSyncResult` set to
+    /// `.unlimited`.
+    @MainActor
+    func testHistoryRecovery_reportsNoRateLimitEvidence() async throws {
+        configureCleanRecoveryListing()
+
+        let result = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(result.rateLimitEvidence, .none)
+    }
+
+    /// While any outbound send record exists the replay fetches everything: a record whose
+    /// message ID is still a marker is matched to its echo by the RFC Message-ID in the full
+    /// payload, which only a fetch reads.
+    ///
+    /// Revert-check: the record count's `guard` in `HeldSliceReplayFilter.storedIdsSafeToSkip`
+    /// (`m-stored` is not fetched).
+    @MainActor
+    func testReplayOfAHeldSlice_whileASendRecordExists_fetchesEverything() async throws {
+        try await seedFailureCounter(1, lastStrikeAt: strikeClock.now())
+        try await seedStoredMessage(id: "m-stored", internalDate: Date(timeIntervalSince1970: 1_699_000_000), isFromMe: false)
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let record = OutboundSendMutationRecord(context: context)
+            record.id = "local-send"
+            record.createdAt = Date(timeIntervalSince1970: 1_699_000_000)
+            record.remoteCommittedMessageId = OutboundSendRemoteState.notSentMessageID
+            try context.save()
+        }
+        apiClient.setHistoryResponsesByPageToken(makeSinglePageHistory(messageIds: ["m-stored"]))
+        apiClient.getMessageResponses["m-stored"] = makeFullMessage(id: "m-stored")
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertEqual(apiClient.getMessageCalledIds, ["m-stored"])
+    }
+
     // MARK: - Fixture
 
     private func seedStoredMessage(id: String, internalDate: Date, isFromMe: Bool) async throws {
@@ -3811,6 +4255,15 @@ final class IncrementalSyncCursorTests: XCTestCase {
             account.historyId = historyId
         }
         try await coreDataStack.saveAsync(context: context)
+    }
+
+    private func fetchAccountAliases() async throws -> [String] {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Account.fetchRequest()
+            request.fetchLimit = 1
+            return try context.fetch(request).first?.aliasesArray ?? []
+        }
     }
 
     @MainActor
@@ -4064,6 +4517,29 @@ final class IncrementalSyncCursorTests: XCTestCase {
         }
     }
 
+    /// One history page adding each of `messageIds`, in order, with latestHistoryId "2000".
+    private func makeSinglePageHistory(messageIds: [String]) -> [(pageToken: String?, response: HistoryResponse)] {
+        [
+            (
+                pageToken: nil,
+                response: HistoryResponse(
+                    history: [
+                        HistoryRecord(
+                            id: "5000",
+                            messages: nil,
+                            messagesAdded: messageIds.map { HistoryMessageAdded(message: makeHistoryStub(id: $0)) },
+                            messagesDeleted: nil,
+                            labelsAdded: nil,
+                            labelsRemoved: nil
+                        )
+                    ],
+                    nextPageToken: nil,
+                    historyId: "2000"
+                )
+            )
+        ]
+    }
+
     /// One history page delivering a single new message and latestHistoryId "2000".
     private func makeSinglePageHistory(messageId: String) -> [(pageToken: String?, response: HistoryResponse)] {
         [
@@ -4118,7 +4594,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     private func seedLedgerRow(
         id: String,
         state: AbandonedSyncMessage.State,
-        retryCount: Int16 = 0
+        retryCount: Int16 = 0,
+        nextRetryAt: Date? = nil
     ) async throws {
         let context = coreDataStack.newBackgroundContext()
         try await context.perform {
@@ -4128,6 +4605,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
             record.setValue(Date(timeIntervalSinceNow: -3600), forKey: "abandonedAt")
             record.setValue(retryCount, forKey: "retryCount")
             record.setValue(state.rawValue, forKey: "state")
+            record.setValue(nextRetryAt, forKey: "nextRetryAt")
             try context.save()
         }
     }

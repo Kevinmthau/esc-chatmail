@@ -201,6 +201,15 @@ extension GmailSendService {
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
         forwardEnvelope: StoredForwardEnvelope?
     ) async throws -> OptimisticSendHandle {
+        // The graph's Person rows go through `PersonFactory`, whose cache lives in the view
+        // context's userInfo and holds every Person it hands out strongly: kept, it pinned the
+        // user's own Person and every recipient in the view context for the process, so each
+        // merged save that touched them refreshed them on the main thread and the open chat
+        // re-mapped its rows of them (architecture review 2026-11,
+        // gap-change-propagation-pipeline#1). The send needs it only while it builds the graph.
+        // `CoreDataStack.resetStore` still drops it too, for the store's teardown.
+        defer { PersonFactory.resetCache(in: viewContext) }
+
         // Pre-compute values that don't need Core Data
         let messageId = UUID().uuidString
         let snippet = String(body.prefix(120))

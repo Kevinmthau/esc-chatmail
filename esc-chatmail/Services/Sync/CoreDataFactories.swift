@@ -60,6 +60,11 @@ struct PersonFactory {
         context.userInfo.removeObject(forKey: cacheUserInfoKey)
     }
 
+    /// How many Persons the context's cache holds, for a test of who drops it.
+    static func cachedPersonCount(in context: NSManagedObjectContext) -> Int {
+        (context.userInfo[cacheUserInfoKey] as? NSMutableDictionary)?.count ?? 0
+    }
+
     private static func fetchPerson(email: String, in context: NSManagedObjectContext) -> Person? {
         let request = Person.fetchRequest()
         request.predicate = NSPredicate(format: "email == %@", email)
@@ -93,7 +98,15 @@ struct PersonFactory {
             // on cache hits too, so batches keep improving names.
             if EmailNormalizer.isBetterDisplayName(displayName, than: existing.displayName, forEmail: email) {
                 existing.displayName = displayName
-                PersonDisplayInfoChangeNotification.invalidatePersonCacheAndPostLater(emails: [email])
+                // After the context's save, as the persister's own name updates post: posted
+                // from here, before anything was saved, it told the rows to reload while the
+                // store still held the old name, which is what their reload read (architecture
+                // review 2026-11, gap-change-propagation-pipeline#4). This only stages the
+                // address on the context, whose owner saves it; never save here.
+                PersonDisplayInfoChangeNotification.invalidatePersonCacheAndPostAfterContextSave(
+                    emails: [email],
+                    in: context
+                )
             }
             return existing
         }

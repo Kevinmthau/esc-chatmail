@@ -147,12 +147,15 @@ enum AppLifecyclePolicy {
     /// `hasOutstandingDraftWrites` is asked after the quit has started the
     /// saves the on-screen composers' debounce still owed
     /// (`ChatReplyComposerDirectory.flushPresentedDraftsForTermination`), so a
-    /// change typed within the last 350 ms counts.
+    /// change typed within the last 350 ms counts. `hasStoreUpdateInFlight`: the
+    /// launch is migrating the store (`StoreUpdateBackgroundTime`), which a quit would
+    /// stop part-way.
     static func terminationDecision(
         hasOutstandingSends: Bool,
-        hasOutstandingDraftWrites: Bool
+        hasOutstandingDraftWrites: Bool,
+        hasStoreUpdateInFlight: Bool
     ) -> TerminationDecision {
-        hasOutstandingSends || hasOutstandingDraftWrites
+        hasOutstandingSends || hasOutstandingDraftWrites || hasStoreUpdateInFlight
             ? .terminateAfterOutstandingWork(timeout: outstandingWorkTerminationTimeout)
             : .terminateNow
     }

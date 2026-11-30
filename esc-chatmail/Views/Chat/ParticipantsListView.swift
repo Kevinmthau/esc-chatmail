@@ -9,8 +9,6 @@ struct ParticipantsListView: View {
     @Environment(\.dismiss) private var dismiss
     private let participantLoader: ParticipantLoader
     private let currentUserEmail: String
-    private let invalidateContactsCache: () async -> Void
-    private let clearPersonCache: () async -> Void
 
     /// Cached list of other participants to avoid recomputation on every render.
     @State private var cachedOtherParticipants: [ParticipantListItem] = []
@@ -30,8 +28,6 @@ struct ParticipantsListView: View {
         self.onEditContact = onEditContact
         self.participantLoader = chatDependencies.contacts.participantLoader
         self.currentUserEmail = chatDependencies.session.authSession.userEmail ?? ""
-        self.invalidateContactsCache = chatDependencies.contacts.invalidateContactsCache
-        self.clearPersonCache = chatDependencies.contacts.clearPersonCache
     }
 
     var body: some View {
@@ -70,14 +66,22 @@ struct ParticipantsListView: View {
             // this makes Escape close the sheet too, as it does the reader's.
             .macSheetClosesOnEscape()
             .task(id: contactRefreshGeneration) {
-                if contactRefreshGeneration > 0 {
-                    await invalidateContactsCache()
-                    await clearPersonCache()
-                    guard !Task.isCancelled else { return }
-                }
                 await updateOtherParticipants()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
+            // A change in Contacts reaches the sheet as the coordinator's broadcast, once
+            // it has cleared the resolver's and the photo resolver's caches
+            // (`ContactsAuthorizationCoordinator`); the sheet clears nothing itself
+            // (architecture review 2026-11, contacts-person#4 and #5). On the main queue:
+            // the post can come from a background executor (the resolver's
+            // `invalidateCache(for:)`, a sync's name write), and `@State` changes on main.
+            .onReceive(
+                NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)
+                    .receive(on: DispatchQueue.main)
+            ) { notification in
+                guard ParticipantsListPolicy.refreshes(
+                    changedEmails: PersonDisplayInfoChangeNotification.emails(from: notification),
+                    shownEmails: Set(cachedOtherParticipants.map { EmailNormalizer.normalize($0.email) })
+                ) else { return }
                 contactRefreshGeneration &+= 1
             }
         }
@@ -110,18 +114,39 @@ struct ParticipantsListView: View {
 
         // Value copies of each participant's Person, taken before the resolve suspends: a sync can
         // delete a Person while the sheet resolves or stays open, and a row needs only the email
-        // and the stored name.
+        // and the stored name. Where two rows share a normalized address, the one the display
+        // order puts first stands for it, so its spelling and stored name are the same on every
+        // load, as the title's and the avatars' are: the set's own order changes between loads.
         var storedPersonsByNormalizedEmail: [String: (email: String, displayName: String?)] = [:]
-        for participant in participants {
-            guard let person = participant.person else { continue }
-
-            let normalizedEmail = EmailNormalizer.normalize(person.email)
-            guard !normalizedEmail.isEmpty,
+        for (participant, normalizedEmail) in ConversationParticipantExtractor.displayOrderedParticipants(participants) {
+            guard let person = participant.person,
+                  !normalizedEmail.isEmpty,
                   storedPersonsByNormalizedEmail[normalizedEmail] == nil else {
                 continue
             }
 
             storedPersonsByNormalizedEmail[normalizedEmail] = (person.email, person.displayName)
+        }
+
+        // A row for each resolved participant a stored Person names.
+        let storedPersons = storedPersonsByNormalizedEmail
+        let participantItems = { (resolved: [ParticipantLoader.ResolvedParticipant]) -> [ParticipantListItem] in
+            resolved.compactMap { participant in
+                guard let person = storedPersons[EmailNormalizer.normalize(participant.email)] else {
+                    return nil
+                }
+
+                return ParticipantListItem(
+                    displayName: participant.displayName,
+                    email: person.email,
+                    isExistingContact: participant.contactIdentifier != nil,
+                    contactIdentifier: participant.contactIdentifier,
+                    newContactPrefill: NewContactPrefillPolicy.prefill(
+                        for: participant,
+                        storedDisplayName: person.displayName
+                    )
+                )
+            }
         }
 
         // Resolve from the snapshot the chat header uses (its alias-aware participant list plus
@@ -132,7 +157,20 @@ struct ParticipantsListView: View {
             resolvedParticipants = await participantLoader.resolveParticipants(
                 inConversation: conversation.objectID,
                 context: context,
-                currentUserEmail: currentUserEmail
+                currentUserEmail: currentUserEmail,
+                onProgress: { participantsSoFar in
+                    // A group with hundreds of participants is resolved a batch at a time, as
+                    // a list's senders are, in the same ascending order of address, and drawn
+                    // by the same rule. A load that was cancelled draws nothing: the rows on
+                    // screen are the next load's.
+                    guard !Task.isCancelled else { return }
+                    cachedOtherParticipants = ParticipantsListPolicy.sendersToDraw(
+                        resolvedSoFar: participantItems(participantsSoFar),
+                        shown: cachedOtherParticipants,
+                        id: { $0.id },
+                        normalizedAddress: { EmailNormalizer.normalize($0.email) }
+                    )
+                }
             )
         } else {
             resolvedParticipants = await participantLoader.resolveParticipants(
@@ -144,22 +182,7 @@ struct ParticipantsListView: View {
         }
         guard !Task.isCancelled else { return }
 
-        cachedOtherParticipants = resolvedParticipants.compactMap { participant in
-            guard let person = storedPersonsByNormalizedEmail[EmailNormalizer.normalize(participant.email)] else {
-                return nil
-            }
-
-            return ParticipantListItem(
-                displayName: participant.displayName,
-                email: person.email,
-                isExistingContact: participant.contactIdentifier != nil,
-                contactIdentifier: participant.contactIdentifier,
-                newContactPrefill: NewContactPrefillPolicy.prefill(
-                    for: participant,
-                    storedDisplayName: person.displayName
-                )
-            )
-        }
+        cachedOtherParticipants = participantItems(resolvedParticipants)
     }
 
     /// A mailing list's rows: the senders of its received messages. They are read from the

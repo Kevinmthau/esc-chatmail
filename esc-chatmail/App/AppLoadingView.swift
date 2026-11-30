@@ -51,6 +51,17 @@ struct AppLoadingView: View {
                     }
                 }
                 .padding(.horizontal, 32)
+            } else if model.isUpdatingStore {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Updating your mailbox…")
+                        .font(.headline)
+                    Text("This version of MushMail is updating the mail it keeps on this device. Keep MushMail open until it finishes.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 32)
             } else {
                 ProgressView()
             }

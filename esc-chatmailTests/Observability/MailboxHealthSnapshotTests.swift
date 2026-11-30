@@ -34,9 +34,9 @@ final class MailboxHealthSnapshotTests: XCTestCase {
         try await context.perform { [now] in
             let conversation = ConversationBuilder().build(in: context)
             let message = MessageBuilder().inConversation(conversation).build(in: context)
-            MessageBuilder().inConversation(conversation).build(in: context)
+            MessageBuilder().inConversation(conversation).build(in: context).bodyEvicted = true
             AttachmentBuilder().queued().forMessage(message).build(in: context)
-            AttachmentBuilder().downloaded().forMessage(message).build(in: context)
+            AttachmentBuilder().downloaded().forMessage(message).build(in: context).originalEvicted = true
             AttachmentBuilder().downloaded().forMessage(message).build(in: context)
             AttachmentBuilder().failed().forMessage(message).build(in: context)
             AttachmentBuilder().forMessage(message).build(in: context).stateRaw = "a state no case names"
@@ -65,6 +65,10 @@ final class MailboxHealthSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.availability, .available)
         XCTAssertEqual(snapshot.messages, .value(2))
         XCTAssertEqual(snapshot.conversations, .value(1))
+        // Revert-check: the `evictedBodies` or `evictedOriginals` read in
+        // `MailboxHealthSnapshotReader.read`.
+        XCTAssertEqual(snapshot.evictedBodies, .value(1))
+        XCTAssertEqual(snapshot.evictedOriginals, .value(1))
         XCTAssertEqual(snapshot.attachmentsByState["queued"], .value(1))
         XCTAssertEqual(snapshot.attachmentsByState["downloaded"], .value(2))
         XCTAssertEqual(snapshot.attachmentsByState["failed"], .value(1))

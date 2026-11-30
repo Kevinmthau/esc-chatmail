@@ -712,7 +712,8 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
         return sourceTasks
     }
 
-    private static func updateBodyStorageURIIfNeeded(for message: Message, source: OriginalEmailSource) {
+    /// Internal, not private, for `FullEmailOpenSessionBodyEvictedTests`.
+    static func updateBodyStorageURIIfNeeded(for message: Message, source: OriginalEmailSource) {
         // If we loaded HTML from the per-message file location (or recovered/saved it there),
         // ensure Core Data points at the canonical file URL so the rest of the UI can treat it as
         // having a stable HTML source.

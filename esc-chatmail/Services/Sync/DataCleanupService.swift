@@ -28,7 +28,7 @@ extension Notification.Name {
 /// The service is split across multiple files for organization:
 /// - `DataCleanupService.swift` - Core structure and orchestration
 /// - `DataCleanupService+Migration.swift` - Archive model migration
-/// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change
+/// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change, and the hashes of the user's own addresses when they change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
 /// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
 /// - `DataCleanupService+StoreHygiene.swift` - The steps that end the 6-hour store maintenance
@@ -92,7 +92,9 @@ struct DataCleanupService: Sendable {
         case activeConversations
         /// The conversations, active or archived, that have a participant row
         /// for one of these normalized addresses: a change in the addresses a
-        /// contact card links, which touches nobody else's conversations.
+        /// contact card links, or in the user's own, which touches nobody
+        /// else's conversations. With them, the active conversations already
+        /// on a hash an active one of them takes, so the two are merged.
         case conversationsNaming(Set<String>)
 
         /// Whether a conversation a pending send or a saved reply draft
@@ -123,7 +125,12 @@ struct DataCleanupService: Sendable {
         /// or any anchor in maintenance) it kept a wrong hash. The rest of the
         /// scope was repaired and saved; the pass is due again once the anchor
         /// is released.
-        case blockedByProtectedConversation
+        ///
+        /// `unfinishedAddresses` are the normalized addresses the rows of those
+        /// anchored conversations name, so that a caller recording what it
+        /// applied by address (`AppliedAccountAddresses`) can record the rest
+        /// and take up only these again.
+        case blockedByProtectedConversation(unfinishedAddresses: Set<String>)
         /// Nothing was committed: the account's aliases are not known yet, or
         /// a fetch or the save failed.
         case incomplete
@@ -148,6 +155,12 @@ struct DataCleanupService: Sendable {
     /// tests build a store of their own; the shared one holds nothing under
     /// unit tests.
     let contactLinkStore: ContactLinkedAddressStore
+    /// The account addresses the stored conversations' hashes were last
+    /// brought in line with, so the contact pass can give a conversation that
+    /// names a send-as address added or removed in Gmail its new hash
+    /// (`unifyConversationsByContactIfNeeded`). Injected so tests keep it in a
+    /// suite of their own; the shared one is inert under unit tests.
+    let appliedAccountAddresses: AppliedAccountAddresses
     /// Backing store for `IncrementalCleanupSchedule`, injected so tests can
     /// drive the 6-hour cadence without touching `UserDefaults.standard`.
     /// UserDefaults is thread-safe; `nonisolated(unsafe)` for the same reason
@@ -177,6 +190,10 @@ struct DataCleanupService: Sendable {
     /// Injected so a test can reach a step limit or a cancellation between steps through the
     /// steps' runner.
     let purgeHistoryInSteps: @Sendable (_ cutoff: Date, _ context: NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome
+    /// The content eviction step (`ContentEvictionPass`), last of the store-hygiene steps. Nil
+    /// leaves the step out: the default is the app's pass, which is nil under unit tests, so
+    /// only a test that builds its own pass runs one.
+    let contentEviction: ContentEvictionPass?
 
     // MARK: - Initialization
 
@@ -189,6 +206,7 @@ struct DataCleanupService: Sendable {
             await AliasManager.shared.getAliases(from: context)
         },
         contactLinkStore: ContactLinkedAddressStore = .shared,
+        appliedAccountAddresses: AppliedAccountAddresses = .shared,
         maintenanceScheduleDefaults: UserDefaults = .standard,
         saveCleanupHold: @escaping @Sendable (NSManagedObjectContext) async throws -> Void = { context in
             try await context.perform {
@@ -204,7 +222,8 @@ struct DataCleanupService: Sendable {
         storeHygieneRecord: StoreHygieneRecord = .shared,
         purgeHistoryInSteps: @escaping @Sendable (Date, NSManagedObjectContext) async -> PersistentHistoryPurger.PassOutcome = { cutoff, context in
             await PersistentHistoryPurger.purgeInSteps(olderThan: cutoff, in: context)
-        }
+        },
+        contentEviction: ContentEvictionPass? = ContentEvictionPass.app
     ) {
         self.coreDataStack = coreDataStack
         self.conversationManager = conversationManager
@@ -212,6 +231,7 @@ struct DataCleanupService: Sendable {
         self.migrationFlags = migrationFlags
         self.identityAliasProvider = identityAliasProvider
         self.contactLinkStore = contactLinkStore
+        self.appliedAccountAddresses = appliedAccountAddresses
         self.maintenanceScheduleDefaults = maintenanceScheduleDefaults
         self.saveCleanupHold = saveCleanupHold
         self.announceCleanupFinished = announceCleanupFinished
@@ -219,6 +239,7 @@ struct DataCleanupService: Sendable {
         self.storeHygieneNow = storeHygieneNow
         self.storeHygieneRecord = storeHygieneRecord
         self.purgeHistoryInSteps = purgeHistoryInSteps
+        self.contentEviction = contentEviction
     }
 
     // MARK: - Orchestration
@@ -226,11 +247,13 @@ struct DataCleanupService: Sendable {
     /// Runs full cleanup, including duplicate-conversation removal.
     /// - Parameter context: The Core Data context
     func runFullCleanup(in context: NSManagedObjectContext) async {
+        // Before the gate: the walk of the address book holds up no send.
+        let contactsRead = await readContactsForUnification(in: context)
         await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
             await migrateConversationsToArchiveModel(in: context)
             // Before every pass that hashes: it adopts the linked addresses
             // the rest of this hold hashes with.
-            await unifyConversationsByContactIfNeeded(in: context)
+            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(in: context)
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             await repairAddressShapedPersonDisplayNamesIfNeeded(in: context)
@@ -259,10 +282,12 @@ struct DataCleanupService: Sendable {
         // After the hold's save: it adopts contact links and can rewrite
         // participant rows.
         defer { announceCleanupFinished() }
+        // Before the gate: the walk of the address book holds up no send.
+        let contactsRead = await readContactsForUnification(in: context)
         await conversationMutationSerializer.performCleanupSensitiveMutation { [self] in
             // First: it adopts the linked addresses every later pass of this
             // run hashes with. In steady state it reads no conversation.
-            await unifyConversationsByContactIfNeeded(in: context)
+            await unifyConversationsByContactIfNeeded(in: context, prepared: contactsRead)
             await splitConversationsByParticipantSetIfNeeded(in: context)
             await decodeRFC2047HeaderTextIfNeeded(in: context)
             // After the RFC 2047 pass, which decodes the senderName values

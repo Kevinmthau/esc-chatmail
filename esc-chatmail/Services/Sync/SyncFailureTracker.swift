@@ -67,6 +67,12 @@ actor SyncFailureTracker {
     /// and the next failing run re-records the same frozen window).
     private var deferredStagingFailed = false
 
+    /// Whether the last failing run's set could not be staged (`deferredStagingFailed`): a
+    /// replay then fetches its whole slice (`HeldSliceReplayFilter`), as the latch expects.
+    var hasUnstagedFailingSet: Bool {
+        deferredStagingFailed
+    }
+
     // MARK: - Public API
 
     /// Records a successful sync and resets failure tracking.

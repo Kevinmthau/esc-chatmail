@@ -97,7 +97,14 @@ extension DataCleanupService {
         return await context.perform { [self] () -> ParticipantHashRepairOutcome in
             let conversations: [Conversation]
             do {
-                conversations = try fetchConversationsForParticipantHashRepair(scope: scope, in: context)
+                let inScope = try fetchConversationsForParticipantHashRepair(scope: scope, in: context)
+                conversations = inScope + (try fetchActiveConversationsOnCorrectedHashes(
+                    of: inScope,
+                    scope: scope,
+                    myAliases: myAliases,
+                    contactLinks: contactLinks,
+                    in: context
+                ))
             } catch {
                 Log.error(
                     "Failed to fetch conversations for participant hash repair",
@@ -131,6 +138,10 @@ extension DataCleanupService {
             var byCorrectHash: [String: [Conversation]] = [:]
             var isBlockedByProtectedConversation = false
             var correctHashesOfProtectedActiveConversations = Set<String>()
+            // What the rows of the anchored conversations the pass could not
+            // finish name, by the hash they hold for an active one, and in all.
+            var protectedActiveAddressesByCorrectHash: [String: Set<String>] = [:]
+            var unfinishedAddresses = Set<String>()
             var conversationsWithFoldedRows: [Conversation] = []
 
             for conv in conversations {
@@ -187,12 +198,18 @@ extension DataCleanupService {
                         // fold, a type to set, or a hash it could not give.
                         if rowIdentity.needsRepair(of: conv) {
                             isBlockedByProtectedConversation = true
+                            unfinishedAddresses.formUnion(rowIdentity.rowAddresses)
                         }
                         // Nor for two anchors that share a hash: neither can
                         // be merged into the other while both are anchored.
-                        if conv.archivedAt == nil,
-                           !correctHashesOfProtectedActiveConversations.insert(correctHash).inserted {
-                            isBlockedByProtectedConversation = true
+                        if conv.archivedAt == nil {
+                            if !correctHashesOfProtectedActiveConversations.insert(correctHash).inserted {
+                                isBlockedByProtectedConversation = true
+                                unfinishedAddresses.formUnion(rowIdentity.rowAddresses)
+                                unfinishedAddresses.formUnion(protectedActiveAddressesByCorrectHash[correctHash] ?? [])
+                            }
+                            protectedActiveAddressesByCorrectHash[correctHash, default: []]
+                                .formUnion(rowIdentity.rowAddresses)
                         }
                     }
                     continue
@@ -238,8 +255,9 @@ extension DataCleanupService {
             // A protected conversation is excluded from merging, so an active
             // conversation that now shares its hash stays beside it until the
             // protection ends.
-            if correctHashesOfProtectedActiveConversations.contains(where: { byCorrectHash[$0] != nil }) {
+            for hash in correctHashesOfProtectedActiveConversations where byCorrectHash[hash] != nil {
                 isBlockedByProtectedConversation = true
+                unfinishedAddresses.formUnion(protectedActiveAddressesByCorrectHash[hash] ?? [])
             }
 
             // Merge groups with multiple conversations
@@ -295,7 +313,9 @@ extension DataCleanupService {
                 let duration = CFAbsoluteTimeGetCurrent() - startTime
                 Log.info("Fixed and merged \(mergedCount) conversations with incorrect participantHashes in \(String(format: "%.3f", duration))s", category: .coreData)
             }
-            return isBlockedByProtectedConversation ? .blockedByProtectedConversation : .completed
+            return isBlockedByProtectedConversation
+                ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
+                : .completed
         }
     }
 
@@ -303,6 +323,8 @@ extension DataCleanupService {
     /// rows that identity leaves out.
     private struct ParticipantRowIdentity {
         let identity: ParticipantSetIdentity
+        /// Every address a row names, normalized, the user's own included.
+        let rowAddresses: Set<String>
         /// Hide-My-Email relay rows, which are no participant.
         let relayRows: [ConversationParticipant]
         /// Rows for a further address of a person another row already stands
@@ -366,9 +388,53 @@ extension DataCleanupService {
 
         return ParticipantRowIdentity(
             identity: identity,
+            rowAddresses: Set(addressedRows.map(\.email)),
             relayRows: relayRows,
             linkedExtraRows: linkedExtraRows
         )
+    }
+
+    /// The active conversations already on a hash that an active conversation
+    /// in a `.conversationsNaming` scope is about to take, which the repair
+    /// must read too to merge them: a conversation that names no changed
+    /// address is not in that scope. When an address becomes the user's, the
+    /// chat whose rows name it beside a person takes the hash of that
+    /// person's own chat, which names only the person; read alone, the two
+    /// were left active on one hash until the 6-hour pass merged them
+    /// (architecture review 2026-11, data-model#6). Each one read here goes
+    /// through the repair like the rest, its protections included. Nothing
+    /// for `.activeConversations`, which reads every active conversation.
+    /// Must be called on `context`'s queue.
+    private func fetchActiveConversationsOnCorrectedHashes(
+        of inScope: [Conversation],
+        scope: ParticipantHashRepairScope,
+        myAliases: Set<String>,
+        contactLinks: ContactLinkedAddresses,
+        in context: NSManagedObjectContext
+    ) throws -> [Conversation] {
+        guard case .conversationsNaming = scope else { return [] }
+        let correctedHashes = Set(inScope.compactMap { conversation -> String? in
+            guard conversation.archivedAt == nil,
+                  conversation.conversationType != .list,
+                  let correctHash = participantRowIdentity(
+                      of: conversation,
+                      myAliases: myAliases,
+                      contactLinks: contactLinks
+                  )?.identity.participantHash,
+                  correctHash != conversation.participantHash else { return nil }
+            return correctHash
+        })
+        guard !correctedHashes.isEmpty else { return [] }
+
+        let request = Conversation.fetchRequest()
+        request.returnsObjectsAsFaults = false
+        request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            ConversationPredicates.active,
+            NSPredicate(format: "participantHash IN %@", Array(correctedHashes)),
+            NSPredicate(format: "NOT (SELF IN %@)", inScope.map(\.objectID)),
+        ])
+        return try context.fetch(request)
     }
 
     /// The conversations a participant-hash repair reads, with their rows.

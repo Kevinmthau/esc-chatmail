@@ -12,14 +12,19 @@ import Contacts
 /// and must hash as the last launch did; hashing that launch's mail with
 /// nothing linked would fork every unified chat.
 ///
-/// A new map is adopted by one function only, `refreshIfNeeded()`, called by
+/// A new map is adopted by one function only, `adopt(_:knownAddresses:)`, called by
 /// `DataCleanupService.unifyConversationsByContactIfNeeded` as the first step
 /// of a sync run's cleanup and again before each run routes mail
 /// (`adoptContactsBeforeRouting`). There the run owns the store and the gate is
 /// held, so no sync and no optimistic send hashes between the adoption and
 /// the pass that moves the stored conversations onto the new hashes. Never
 /// adopt from anywhere else: a map adopted while mail is being routed routes
-/// it by hashes no stored conversation carries yet.
+/// it by hashes no stored conversation carries yet. What it adopts is read
+/// before the gate is taken (`readIfNeeded`), which adopts nothing: the walk of
+/// the address book does not hold up the sends and draft saves waiting on the
+/// gate (architecture review 2026-11, contacts-person#3). The two at once,
+/// `refreshIfNeeded`, is in the test target only, so production cannot read under
+/// the gate.
 ///
 /// A map that cannot be read is never an empty map. While Contacts access has
 /// not been decided, or when the read fails, the adopted map stays as it is;
@@ -146,7 +151,7 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
     ///     launches. Nil keeps them in memory only.
     ///   - notificationCenter: Source of `CNContactStoreDidChange`.
     ///   - contactsAuthorizationStatus: The app's Contacts authorization now.
-    ///     Asked at every `refreshIfNeeded()`; it is one status check.
+    ///     Asked at every `readIfNeeded()` and `adopt(_:)`; it is one status check.
     ///   - loadContactAddressLists: The addresses of every contact card, cards
     ///     with one address included (the self rule needs them), or nil when
     ///     the read failed. Called only while the cards may be read
@@ -198,38 +203,47 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
         lock.withLock { adopted }
     }
 
-    /// Reads Contacts again if they may have changed since the adopted map was
-    /// read, adopts what they say now, and returns the adopted map.
+    /// What one read of Contacts found (`readIfNeeded`), for `adopt` to adopt.
+    struct ContactsRead: Sendable {
+        /// The address book's generation, taken before the walk: a change
+        /// reported while it was walked moves the store past it, so the next
+        /// read walks again.
+        let generation: UInt64
+        let isLimitedAccess: Bool
+        /// The addresses of every card, cards with one address included.
+        let contactAddressLists: [[String]]
+        /// The account addresses the read was made for; empty reads no self set.
+        let knownAddresses: Set<String>
+        /// The Mac's "me" card's addresses, empty where there is none; nil when it
+        /// could not be read, or when `knownAddresses` is empty and it was not asked.
+        let meCardAddresses: [String]?
+    }
+
+    /// Reads Contacts if they may have changed since the adopted map was read,
+    /// and adopts nothing. Nil when there is nothing to read: the adopted map is
+    /// current, access is not readable (undecided or withdrawn, which `adopt`
+    /// asks again), or the read failed (never an empty map).
     ///
-    /// Only for `DataCleanupService.unifyConversationsByContactIfNeeded`; see
-    /// the type's comment for why nothing else may adopt a map. The read is
-    /// synchronous and walks the address book, so it is made only when a
-    /// change was reported, a read has not yet succeeded, or the process has
-    /// not read yet.
+    /// For `DataCleanupService` alone, before it takes the cleanup-sensitive
+    /// gate. The read is synchronous and walks the address book, so it is made
+    /// only when a change was reported, a read has not yet succeeded, or the
+    /// process has not read yet; otherwise it costs one authorization check.
     ///
     /// - Parameter knownAddresses: The account's address and send-as
     ///   addresses. The user's own addresses Contacts add are decided for them
     ///   (`SelfContactCards`), and read again when they differ from the ones
-    ///   the adopted set was decided for. Empty leaves that set as it is.
-    @discardableResult
-    func refreshIfNeeded(knownAddresses: some Sequence<String> = [String]()) -> ContactLinkedAddresses {
+    ///   the adopted set was decided for. Empty reads no self set.
+    func readIfNeeded(knownAddresses: some Sequence<String> = [String]()) -> ContactsRead? {
         let known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
-        // Asked at every call, before the question of whether Contacts
-        // changed: access taken away is reported by no change in Contacts,
-        // and on the Mac the app can go on running after it.
         let status = contactsAuthorizationStatus()
-        let access = ContactsAccess(status)
-        if access == .withdrawn {
-            return dropAdoptedLinks()
-        }
+        guard ContactsAccess(status) == .readable else { return nil }
 
         // Taken before the read: a change reported while the address book is
         // being walked moves the generation past this one, so the next call
         // reads again.
-        let (generation, current, isCurrent, selfIsCurrent) = lock.withLock {
+        let (generation, isCurrent, selfIsCurrent) = lock.withLock {
             (
                 contactsGeneration,
-                adopted,
                 generationOfAdoptedRead == contactsGeneration,
                 // Read once a process for the account's addresses too: the
                 // first pass after the switch needs the old rule's set
@@ -238,25 +252,65 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
             )
         }
         guard !isCurrent || !selfIsCurrent,
-              access == .readable,
               let contactAddressLists = loadContactAddressLists() else {
-            // Current, undecided or unreadable: keep the map and the self
-            // set. The last two leave the generation unread, so a later call
-            // tries again (access granted since, or a failed read).
+            // Current or unreadable. A failed read leaves the generation
+            // unread, so a later call tries again.
+            return nil
+        }
+        return ContactsRead(
+            generation: generation,
+            isLimitedAccess: status.isLimitedAccess,
+            contactAddressLists: contactAddressLists,
+            knownAddresses: known,
+            meCardAddresses: known.isEmpty ? nil : loadMeCardAddresses()
+        )
+    }
+
+    /// Adopts what a read found, asks the authorization again, and returns the
+    /// adopted map.
+    ///
+    /// Only for `DataCleanupService.unifyConversationsByContactIfNeeded`, first
+    /// in the cleanup-sensitive hold; see the type's comment for why nothing
+    /// else may adopt a map. Access withdrawn since the read drops the map
+    /// whatever was read. A read older than the one adopted last is refused, so a
+    /// read can never put back a map a later one replaced.
+    ///
+    /// - Parameters:
+    ///   - read: What `readIfNeeded` found before the gate was taken; nil keeps
+    ///     the adopted map (and, for access withdrawn, drops it).
+    ///   - knownAddresses: The account's address and send-as addresses. The
+    ///     user's own addresses Contacts add are decided for them, and only from a
+    ///     read made for the same ones. Empty leaves that set as it is.
+    @discardableResult
+    func adopt(_ read: ContactsRead?, knownAddresses: some Sequence<String> = [String]()) -> ContactLinkedAddresses {
+        let known = Set(knownAddresses.map(EmailNormalizer.normalize).filter { !$0.isEmpty })
+        // Asked at every call, before anything read is taken: access taken
+        // away is reported by no change in Contacts, and on the Mac the app
+        // can go on running after it.
+        let status = contactsAuthorizationStatus()
+        let access = ContactsAccess(status)
+        if access == .withdrawn {
+            return dropAdoptedLinks()
+        }
+        let (current, generationOfLastAdoptedRead) = lock.withLock { (adopted, generationOfAdoptedRead) }
+        guard access == .readable, let read, read.generation >= generationOfLastAdoptedRead else {
+            // Nothing read (current, undecided or unreadable), or a read older
+            // than the one adopted last: keep the map and the self set.
             return current
         }
 
-        if !known.isEmpty {
+        if !known.isEmpty, read.knownAddresses == known {
             adoptSelfAddresses(
-                contactAddressLists: contactAddressLists,
+                contactAddressLists: read.contactAddressLists,
+                meCardList: read.meCardAddresses,
                 knownAddresses: known,
-                isLimitedAccess: status.isLimitedAccess
+                isLimitedAccess: read.isLimitedAccess
             )
         }
 
-        let loaded = ContactLinkedAddresses(contactAddressLists: contactAddressLists)
+        let loaded = ContactLinkedAddresses(contactAddressLists: read.contactAddressLists)
         let didChange = lock.withLock { () -> Bool in
-            generationOfAdoptedRead = generation
+            generationOfAdoptedRead = read.generation
             guard adopted != loaded else { return false }
             adopted = loaded
             return true
@@ -277,6 +331,7 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
     /// "me" card alone, as the live read did.
     private func adoptSelfAddresses(
         contactAddressLists: [[String]],
+        meCardList: [String]?,
         knownAddresses known: Set<String>,
         isLimitedAccess: Bool
     ) {
@@ -284,7 +339,7 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
         // addresses trusted, its own entry among the cards would claim them for
         // someone else and disqualify the user's own card. Nothing is adopted;
         // the next pass reads again (`legacySelfOfLastRead` stays unset).
-        guard let meCardList = loadMeCardAddresses() else {
+        guard let meCardList else {
             // Unset, so the next pass reads again even with no change in Contacts.
             lock.withLock { legacySelfOfLastRead = nil }
             Log.warning("Could not read the \"me\" card; keeping the user's own addresses as adopted", category: .conversation)
@@ -404,7 +459,7 @@ final class ContactLinkedAddressStore: @unchecked Sendable {
         return .none
     }
 
-    /// The address book changed, so the next `refreshIfNeeded()` reads it.
+    /// The address book changed, so the next `readIfNeeded()` reads it.
     func markContactsChanged() {
         lock.withLock { contactsGeneration &+= 1 }
     }
