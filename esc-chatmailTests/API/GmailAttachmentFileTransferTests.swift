@@ -410,7 +410,11 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
         await download.value
         XCTAssertTrue(downloader.reopenAdmission())
 
-        XCTAssertTrue(StreamingStubURLProtocol.didStopLoading(url), "The drain stopped the transfer")
+        // The task's cancellation reaches the protocol's `stopLoading` on the session's own
+        // queue, which can be after the download has returned its cancellation: asked once,
+        // this failed on CI's loaded runners (PRs 629 and 632), so it is waited for.
+        let stopped = await waitUntil(timeout: 10) { StreamingStubURLProtocol.didStopLoading(url) }
+        XCTAssertTrue(stopped, "The drain stopped the transfer")
         XCTAssertEqual(try stagedFiles(in: attachments), stagedBefore)
     }
 
