@@ -588,11 +588,14 @@ final class ConversationWindowProviderTests: XCTestCase {
     }
 
     /// The candidates are listed a bounded segment at a time, each after the last candidate
-    /// the one before listed, at its stored place: 10, 10 and 5 here at limit 2, and never an
-    /// offset. One statement listing every candidate past the edge cost a whole listing of a
-    /// dense search's or Contacts' rows at every keystroke and page (this change's second
-    /// review: 49,900 rows in about 100 ms for a dense Contacts set of 50,000).
-    // Revert-check: `request.fetchLimit = limit` in `storedCandidates` (one listing of all 25).
+    /// the one before listed, at its stored place, and never an offset: 10 here at limit 2,
+    /// then twice that for the 15 left. One statement listing every candidate past the edge
+    /// cost a whole listing of a dense search's or Contacts' rows at every keystroke and page
+    /// (this change's second review: 49,900 rows in about 100 ms for a dense Contacts set of
+    /// 50,000), and segments of one size made a sparse scan's cost the square of the rows it
+    /// passed (its third review: 200 statements and about 6 s for a sparse Contacts page).
+    // Revert-check (one at a time): `request.fetchLimit = limit` in `storedCandidates` (one
+    // listing of all 25); and `segmentSize *= 2` in `fetchFilteredWindow` (three listings of 10).
     func testFilteredWindow_listsItsCandidatesInBoundedSegments() throws {
         let sqliteStack = TestCoreDataStack(storeKind: .sqlite)
         let setup = sqliteStack.makeMainQueueViewContext()
@@ -621,8 +624,8 @@ final class ConversationWindowProviderTests: XCTestCase {
         XCTAssertTrue(window.isComplete)
         let listings = context.executedRequests.filter { $0.resultType == .dictionaryResultType }
         let formats = listings.map { $0.predicate?.predicateFormat ?? "" }
-        XCTAssertEqual(listings.count, 3, "Segments of 10, 10 and 5: \(formats)")
-        XCTAssertTrue(listings.allSatisfy { $0.fetchLimit == 10 && $0.fetchOffset == 0 })
+        XCTAssertEqual(listings.map(\.fetchLimit), [10, 20], "\(formats)")
+        XCTAssertTrue(listings.allSatisfy { $0.fetchOffset == 0 })
         XCTAssertFalse(formats.first?.contains("id > ") ?? true, "The window's first segment starts at the first row")
         XCTAssertTrue(formats.dropFirst().allSatisfy { $0.contains("id > ") }, "\(formats)")
     }

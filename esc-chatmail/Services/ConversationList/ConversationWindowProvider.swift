@@ -196,7 +196,8 @@ struct ConversationWindowProvider {
     ///
     /// The candidates are listed in segments, in the window's order: each stored row's ID
     /// and its place as the store holds it (`storedCandidates`), at most the segment's size
-    /// a statement, each segment the rows after the last candidate the one before listed, at
+    /// a statement (the first a few pages' worth, each later one twice the one before), each
+    /// segment the rows after the last candidate the one before listed, at
     /// that candidate's place as the store gave it. Their rows are then read a segment at a
     /// time as the check reaches them. A save that lands while the check runs shifts nothing:
     /// the batches read by OFFSET that this replaced passed over an unchanged row whenever a
@@ -238,7 +239,13 @@ struct ConversationWindowProvider {
         let pendingConversations = pendingObjects.compactMap { $0 as? Conversation }
         let pendingIDs = Set(pendingConversations.map(\.objectID))
 
-        let segmentSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
+        // The first segment is what a dense query needs; each one after a full segment lists
+        // twice as many. A segment's statement reads every row past its cursor to keep its
+        // top, so segments of one size made a sparse scan's cost the square of the rows it
+        // passed (200 statements and about 6 s for a page of Contacts at 1 in 500 among 50,000
+        // conversations, the keyset pages' third review); doubled, a sparse scan takes about
+        // log2(rows / first segment) statements and lists at most about twice what it needs.
+        var segmentSize = max(limit * contactFilterCandidateMultiplier, limit, pageSize)
         let isPastTheEdge: (Conversation) -> Bool = { conversation in
             edge.map { $0 < ConversationListItem.SortKey(conversation: conversation) } ?? true
         }
@@ -280,6 +287,7 @@ struct ConversationWindowProvider {
             }
             // A full segment of rows with no UUID gives no place to go on from.
             guard !segment.isEmpty else { break }
+            segmentSize *= 2
         }
 
         let isWithinWhatWasRead: (Conversation) -> Bool = { conversation in

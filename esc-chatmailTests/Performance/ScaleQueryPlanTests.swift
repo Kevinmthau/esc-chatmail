@@ -789,8 +789,9 @@ final class ScaleQueryPlanTests: XCTestCase {
     }
 
     /// A page under Contacts (`ConversationWindowProvider.fetchPage`), whose rows the store
-    /// cannot pick, lists its candidates past the edge in bounded segments: each statement a
-    /// LIMIT no larger than five pages, the keyset term in it, no OFFSET, and the unarchived
+    /// cannot pick, lists its candidates past the edge in bounded segments: the first
+    /// statement a LIMIT no larger than five pages and each later one twice the one before
+    /// (the keyset pages' third review), the keyset term in each, no OFFSET, and the unarchived
     /// conversations found through an index, never ZCONVERSATION from one end; the rows are
     /// then read by key. The OFFSET batches the keyset pages first had passed over a row when
     /// a save landed between two of them, and one statement listing every candidate past the
@@ -844,9 +845,10 @@ final class ScaleQueryPlanTests: XCTestCase {
                 $0.reads("ZCONVERSATION") && $0.sql.contains("ORDER BY") && !$0.reads("ZCONVERSATIONPARTICIPANT")
             }
             XCTAssertFalse(listings.isEmpty, "\(statistics):\n\(plans)")
+            let limits = try listings.map { try XCTUnwrap(Self.limit(of: $0.sql), "\(statistics): a LIMIT: \($0.sql)") }
+            XCTAssertLessThanOrEqual(limits[0], 5 * provider.pageSize, "\(statistics): \(limits)")
+            XCTAssertEqual(limits, limits.indices.map { limits[0] << $0 }, "\(statistics): each segment twice the one before")
             for listing in listings {
-                let listed = try XCTUnwrap(Self.limit(of: listing.sql), "\(statistics): a LIMIT: \(listing.sql)")
-                XCTAssertLessThanOrEqual(listed, 5 * provider.pageSize, "\(statistics): \(listing.sql)")
                 XCTAssertTrue(listing.sql.contains("ZID >"), "\(statistics): the keyset term: \(listing.sql)")
                 XCTAssertFalse(listing.sql.contains(" OFFSET "), "\(statistics): \(listing.sql)")
                 XCTAssertEqual(listing.scans(of: "ZCONVERSATION"), [], "\(statistics): \(listing)")
