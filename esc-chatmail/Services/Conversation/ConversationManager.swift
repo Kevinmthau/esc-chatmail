@@ -238,9 +238,10 @@ final class ConversationManager: Sendable {
     /// Merges duplicate ACTIVE conversations with same participantHash.
     @discardableResult
     func mergeActiveConversationDuplicates(
-        in context: NSManagedObjectContext
+        in context: NSManagedObjectContext,
+        loadAlsoProtected: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
     ) async -> Set<NSManagedObjectID>? {
-        await merger.mergeActiveConversationDuplicates(in: context)
+        await merger.mergeActiveConversationDuplicates(in: context, loadAlsoProtected: loadAlsoProtected)
     }
 
     // MARK: - Conversation Identity

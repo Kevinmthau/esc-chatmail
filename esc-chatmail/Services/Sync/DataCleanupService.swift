@@ -147,9 +147,19 @@ struct DataCleanupService: Sendable {
             let rowAddresses: Set<String>
         }
 
+        /// What the repair hashed with, which a deferred merge hashes with again to
+        /// tell the conversations that belong on its hash from one a stored hash only
+        /// places there (`mergeConversationsSharingHash`).
+        struct Hashing: Sendable, Equatable {
+            let myAliases: Set<String>
+            let contactLinks: ContactLinkedAddresses
+        }
+
         let outcome: ParticipantHashRepairOutcome
         /// Empty unless the repair was asked to defer its merges, and then in hash order.
         var deferredMerges: [DeferredMerge] = []
+        /// Nil for a repair that hashed nothing (its aliases were not known).
+        var hashedWith: Hashing?
     }
 
     // MARK: - Properties
@@ -177,6 +187,9 @@ struct DataCleanupService: Sendable {
     /// (`unifyConversationsByContactIfNeeded`). Injected so tests keep it in a
     /// suite of their own; the shared one is inert under unit tests.
     let appliedAccountAddresses: AppliedAccountAddresses
+    /// The addresses whose conversations a contact unification pass could not finish, read
+    /// into every later pass's scope until one does (`ContactUnificationOwedAddresses`).
+    let owedUnificationAddresses: ContactUnificationOwedAddresses
     /// Backing store for `IncrementalCleanupSchedule`, injected so tests can
     /// drive the 6-hour cadence without touching `UserDefaults.standard`.
     /// UserDefaults is thread-safe; `nonisolated(unsafe)` for the same reason
@@ -223,6 +236,7 @@ struct DataCleanupService: Sendable {
         },
         contactLinkStore: ContactLinkedAddressStore = .shared,
         appliedAccountAddresses: AppliedAccountAddresses = .shared,
+        owedUnificationAddresses: ContactUnificationOwedAddresses = .shared,
         maintenanceScheduleDefaults: UserDefaults = .standard,
         saveCleanupHold: @escaping @Sendable (NSManagedObjectContext) async throws -> Void = { context in
             try await context.perform {
@@ -248,6 +262,7 @@ struct DataCleanupService: Sendable {
         self.identityAliasProvider = identityAliasProvider
         self.contactLinkStore = contactLinkStore
         self.appliedAccountAddresses = appliedAccountAddresses
+        self.owedUnificationAddresses = owedUnificationAddresses
         self.maintenanceScheduleDefaults = maintenanceScheduleDefaults
         self.saveCleanupHold = saveCleanupHold
         self.announceCleanupFinished = announceCleanupFinished

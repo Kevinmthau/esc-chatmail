@@ -2447,7 +2447,8 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     /// account's addresses. With none, the next sign-in's first contact pass
     /// gives every conversation that names one of its addresses its hash
     /// again, once; over a retained store that is a few conversations, and it
-    /// changes only a hash that was wrong.
+    /// changes only a hash that was wrong. And the addresses whose conversations a contact
+    /// pass still owes a repair (`ContactUnificationOwedAddresses`), which are the mailbox's.
     private func clearAccountScopedSyncDefaults() {
         userDefaults.removeObject(forKey: SyncConfig.consecutiveFailuresKey)
         userDefaults.removeObject(forKey: SyncConfig.persistentFailedIdsKey)
@@ -2457,6 +2458,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         userDefaults.removeObject(forKey: SyncConfig.deferredMissedMessageIdsKey)
         SendAsAliasRefreshPolicy.forgetAllAccounts(in: userDefaults)
         AppliedAccountAddresses.forget(in: userDefaults)
+        ContactUnificationOwedAddresses.forget(in: userDefaults)
     }
 
     /// Moves the mailbox's start to now (`SyncConfig.mailboxStartTimestampKey`).

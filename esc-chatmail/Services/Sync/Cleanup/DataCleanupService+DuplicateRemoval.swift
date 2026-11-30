@@ -16,11 +16,17 @@ extension DataCleanupService {
         await conversationManager.removeDuplicateConversations(in: context)
     }
 
-    /// Merges active conversation duplicates by delegating to ConversationManager.
+    /// Merges active conversation duplicates by delegating to ConversationManager, leaving
+    /// the conversations a chat-preview retry anchors alone as the participant-hash repair
+    /// does: such a conversation keeps an old hash until the retry has run, which can be
+    /// another person's under the links adopted since.
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext
     ) async -> Set<NSManagedObjectID>? {
-        await conversationManager.mergeActiveConversationDuplicates(in: context)
+        await conversationManager.mergeActiveConversationDuplicates(in: context) { [self] context in
+            let anchors = try chatPreviewRetryAnchors(in: context)
+            return { anchors.anchors($0) }
+        }
     }
 }

@@ -260,8 +260,11 @@ final class ContactLinkedAddressesTests: XCTestCase {
         )
     }
 
-    /// The regroup's component is kept whole: a3's chat unfinished keeps a1 and a2 linked as
-    /// before, never a mix of the two maps' groups.
+    /// The regroup's component is kept whole: a1's chat unfinished keeps a1 and a2 linked as
+    /// before, never a mix of the two maps' groups. a1 is in no group of the adopted map, so
+    /// only a component made over both maps' groups reaches a3 from it.
+    // Revert-check: `other.groupsByAddress.values` among the groups `changedComponents(from:)`
+    // joins by (a2 and a3 are recorded as adopted beside a1 and a2 as before).
     func testPartiallyApplied_regroup_keepsTheWholeComponent() {
         let before = ContactLinkedAddresses(contactAddressLists: [["a1@x.example", "a2@x.example"]])
         let after = ContactLinkedAddresses(contactAddressLists: [["a2@x.example", "a3@x.example"]])
@@ -269,7 +272,7 @@ final class ContactLinkedAddressesTests: XCTestCase {
         let recorded = ContactLinkedAddresses.partiallyApplied(
             adopted: after,
             previouslyApplied: before,
-            unfinished: ["a3@x.example"]
+            unfinished: ["a1@x.example"]
         )
 
         XCTAssertEqual(recorded, before)

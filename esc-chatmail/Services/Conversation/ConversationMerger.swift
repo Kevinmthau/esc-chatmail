@@ -141,9 +141,18 @@ struct ConversationMerger: Sendable {
     /// Handles race conditions where multiple conversations were created for the same participants.
     /// Returns the object IDs of winners that absorbed at least one loser, or nil
     /// when the merge could not be completed and persisted.
+    ///
+    /// - Parameter loadAlsoProtected: Read on the context's queue beside the send
+    ///   records and drafts: which other conversations must not be merged
+    ///   (`DataCleanupService` passes the chat-preview retry anchors). A
+    ///   conversation such a retry anchors keeps the hash it had while the
+    ///   retry is owed, which can be another person's under the links adopted
+    ///   since, and merged on its stored hash it became that person's chat
+    ///   (contacts-person#3's review, by a probe).
     @discardableResult
     func mergeActiveConversationDuplicates(
-        in context: NSManagedObjectContext
+        in context: NSManagedObjectContext,
+        loadAlsoProtected: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
     ) async -> Set<NSManagedObjectID>? {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -175,11 +184,13 @@ struct ConversationMerger: Sendable {
             // orphan it and dangle the send-reconciliation record.
             let pendingSendConversationIds: Set<UUID>
             let pendingActionsByConversationID: [UUID: [PendingAction]]
+            let isAlsoProtected: (Conversation) -> Bool
             do {
                 pendingSendConversationIds = try self.pendingSendConversationIDs(in: context)
                 pendingActionsByConversationID = try PendingAction.referencesByConversationID(
                     in: context
                 )
+                isAlsoProtected = try loadAlsoProtected?(context) ?? { _ in false }
             } catch {
                 Log.error(
                     "Failed to fetch protected references before active conversation merge",
@@ -198,7 +209,7 @@ struct ConversationMerger: Sendable {
                 Log.debug("Found \(group.count) duplicate active conversations for participantHash: \(hash.prefix(16))...", category: .conversation)
 
                 let mergeableGroup = group.filter {
-                    !pendingSendConversationIds.contains($0.id)
+                    !pendingSendConversationIds.contains($0.id) && !isAlsoProtected($0)
                 }
                 guard mergeableGroup.count > 1,
                       let winner = self.selectWinner(from: mergeableGroup) else {
@@ -262,7 +273,13 @@ struct ConversationMerger: Sendable {
             if aCount != bCount { return aCount < bCount }
             let aDate = a.lastMessageDate ?? .distantPast
             let bDate = b.lastMessageDate ?? .distantPast
-            return aDate < bDate
+            if aDate != bDate { return aDate < bDate }
+            // A full tie is settled the same way whatever order the group was read in: the
+            // conversation created first, then the smaller UUID.
+            let aCreated = a.createdAt ?? .distantFuture
+            let bCreated = b.createdAt ?? .distantFuture
+            if aCreated != bCreated { return aCreated > bCreated }
+            return a.id.uuidString > b.id.uuidString
         }
         return winner ?? first
     }

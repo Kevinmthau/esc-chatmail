@@ -347,14 +347,17 @@ extension DataCleanupService {
                 outcome: isBlockedByProtectedConversation
                     ? .blockedByProtectedConversation(unfinishedAddresses: unfinishedAddresses)
                     : .completed,
-                deferredMerges: deferredMerges.sorted { $0.participantHash < $1.participantHash }
+                deferredMerges: deferredMerges.sorted { $0.participantHash < $1.participantHash },
+                hashedWith: ParticipantHashRepair.Hashing(myAliases: myAliases, contactLinks: contactLinks)
             )
         }
     }
 
     /// What a conversation's participant rows say its identity is, and the
-    /// rows that identity leaves out.
-    private struct ParticipantRowIdentity {
+    /// rows that identity leaves out. Internal for the deferred merges, which
+    /// ask it again of every conversation on their hash
+    /// (`mergeConversationsSharingHash`).
+    struct ParticipantRowIdentity {
         let identity: ParticipantSetIdentity
         /// Every address a row names, normalized, the user's own included.
         let rowAddresses: Set<String>
@@ -376,7 +379,7 @@ extension DataCleanupService {
     /// Reads a conversation's rows and changes nothing. Nil when no row has a
     /// person, which leaves the conversation without an identity to derive.
     /// Must be called on the conversation's context queue.
-    private func participantRowIdentity(
+    func participantRowIdentity(
         of conversation: Conversation,
         myAliases: Set<String>,
         contactLinks: ContactLinkedAddresses

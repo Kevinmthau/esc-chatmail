@@ -132,11 +132,16 @@ extension DataCleanupService {
         )
         // The steady state, and the whole pass without Contacts access: a few
         // comparisons, and no conversation read.
-        guard links != applied || selfChange.needsPass || accountChange.needsPass else { return nil }
+        // What an earlier pass could not finish is read again whatever changed since.
+        let owed = owedUnificationAddresses.addresses()
+        guard links != applied || selfChange.needsPass || accountChange.needsPass || !owed.isEmpty else {
+            return nil
+        }
 
         let changedAddresses = links.addressesLinkedDifferently(from: applied)
             .union(selfChange.changedAddresses)
             .union(accountChange.changedAddresses)
+            .union(owed)
         let repair = await repairParticipantHashes(
             in: context,
             scope: .conversationsNaming(changedAddresses),
@@ -211,12 +216,12 @@ extension DataCleanupService {
 
         for merge in followUp.repair.deferredMerges {
             // Between two holds: the merges not made leave their components unapplied.
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, let hashing = followUp.repair.hashedWith else {
                 unfinishedAddresses.formUnion(merge.rowAddresses)
                 isFinished = false
                 continue
             }
-            switch await mergeConversationsSharingHash(merge, in: context) {
+            switch await mergeConversationsSharingHash(merge, hashedWith: hashing, in: context) {
             case .merged:
                 break
             case .blockedByProtectedConversation(let addresses):
@@ -229,6 +234,8 @@ extension DataCleanupService {
         }
 
         let known = followUp.knownAddresses
+        // Read into every later pass's scope until a pass finishes them.
+        owedUnificationAddresses.record(isFinished ? [] : unfinishedAddresses)
         if isFinished {
             contactLinkStore.markAppliedToConversations(followUp.links)
             if followUp.recordsSelfAddresses {

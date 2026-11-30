@@ -154,9 +154,11 @@ struct ContactLinkedAddresses: Equatable, Sendable {
     /// split into the parts a repair can finish apart: two changed addresses are in one
     /// component when a group of either map holds both, directly or through other groups.
     /// A changed group's addresses are all changed, so every group of either map that holds
-    /// a changed address lies wholly in one component, and the conversations that can come
-    /// to share a hash under one map name addresses of one component (architecture review
-    /// 2026-11, contacts-person#3). Ordered by each component's first address.
+    /// a changed address lies wholly in one component. A conversation's rows can still name
+    /// several components (a group chat with two people whose cards changed), so what a
+    /// repair could not finish keeps every component its rows touch
+    /// (`partiallyApplied`, from the union of those rows; architecture review 2026-11,
+    /// contacts-person#3). Ordered by each component's first address.
     func changedComponents(from other: ContactLinkedAddresses) -> [Set<String>] {
         let changed = addressesLinkedDifferently(from: other)
         var parent = Dictionary(uniqueKeysWithValues: changed.map { ($0, $0) })
