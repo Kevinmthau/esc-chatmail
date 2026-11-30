@@ -109,6 +109,6 @@ struct SandboxEvidence: Equatable, Sendable {
             return true
         }
         guard isFirst else { return }
-        Log.warning("Sandbox evidence disagrees: \(disagreement).", category: .general)
+        Log.warning("Sandbox evidence disagrees: \(unredacted: disagreement).", category: .general)
     }
 }

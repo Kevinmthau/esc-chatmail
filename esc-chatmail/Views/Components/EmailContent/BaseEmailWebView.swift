@@ -376,7 +376,7 @@ struct BaseEmailWebView: WebViewRepresentable {
         /// screen.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             Log.warning(
-                "Preview WebContent process terminated messageId=\(Log.hashIdentifier(parent.message?.id))",
+                "Preview WebContent process terminated messageId=\(hashed: parent.message?.id)",
                 category: .ui
             )
             isLoading = false

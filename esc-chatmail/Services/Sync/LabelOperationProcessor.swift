@@ -152,7 +152,7 @@ struct LabelOperationProcessor {
                 }
 
                 if operation == .add && foundLabels != labelIds.count {
-                    Log.warning("Only found \(foundLabels) of \(labelIds.count) labels for message \(messageId)", category: .sync)
+                    Log.warning("Only found \(foundLabels) of \(labelIds.count) labels for message \(hashed: messageId)", category: .sync)
                 }
 
                 // Handle UNREAD label specially

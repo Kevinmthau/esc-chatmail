@@ -575,7 +575,7 @@ extension GmailSendService {
             )
         } catch {
             Log.error(
-                "Failed to retain definitely unsent optimistic message \(messageID)",
+                "Failed to retain definitely unsent optimistic message \(hashed: messageID)",
                 category: .message,
                 error: error
             )
@@ -937,7 +937,7 @@ extension GmailSendService {
             }
 
             Log.warning(
-                "Remote committed send \(optimisticMessageID) has no local optimistic message; clearing mutation record and relying on sync",
+                "Remote committed send \(hashed: optimisticMessageID) has no local optimistic message; clearing mutation record and relying on sync",
                 category: .message
             )
             try deleteOptimisticSendMutationRecordAndSave(messageID: optimisticMessageID)
@@ -1415,7 +1415,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to preserve cold in-flight send as delivery-unknown \(snapshot.optimisticMessageID)",
+                        "Failed to preserve cold in-flight send as delivery-unknown \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1425,7 +1425,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining interrupted in-flight send \(snapshot.optimisticMessageID) to avoid a duplicate retry",
+                    "Retaining interrupted in-flight send \(hashed: snapshot.optimisticMessageID) to avoid a duplicate retry",
                     category: .message
                 )
             } else if snapshot.hasAmbiguousRemoteSend {
@@ -1434,7 +1434,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining ambiguous optimistic send \(snapshot.optimisticMessageID) to avoid a duplicate retry",
+                    "Retaining ambiguous optimistic send \(hashed: snapshot.optimisticMessageID) to avoid a duplicate retry",
                     category: .message
                 )
             } else if snapshot.hasDefiniteRemoteFailure {
@@ -1450,7 +1450,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to reconcile remote committed optimistic send \(snapshot.optimisticMessageID)",
+                        "Failed to reconcile remote committed optimistic send \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1481,7 +1481,7 @@ extension GmailSendService {
                     )
                 } catch {
                     Log.error(
-                        "Failed to preserve legacy optimistic send as delivery-unknown \(snapshot.optimisticMessageID)",
+                        "Failed to preserve legacy optimistic send as delivery-unknown \(hashed: snapshot.optimisticMessageID)",
                         category: .message,
                         error: error
                     )
@@ -1491,7 +1491,7 @@ extension GmailSendService {
                     state: .uploaded
                 )
                 Log.warning(
-                    "Retaining legacy optimistic send \(snapshot.optimisticMessageID) as delivery-unknown to avoid a duplicate retry",
+                    "Retaining legacy optimistic send \(hashed: snapshot.optimisticMessageID) as delivery-unknown to avoid a duplicate retry",
                     category: .message
                 )
             } else {

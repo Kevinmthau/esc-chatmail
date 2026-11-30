@@ -794,17 +794,17 @@ class MessageProcessor: @unchecked Sendable {
         } catch let error as APIError {
             switch error {
             case .notFound:
-                Log.warning("Large body \(attachmentId) for message \(messageId) gone server-side (404); persisting without it", category: .sync)
+                Log.warning("Large body \(hashed: attachmentId) for message \(hashed: messageId) gone server-side (404); persisting without it", category: .sync)
                 return nil
             case .invalidData, .decodingError:
-                Log.warning("Large body \(attachmentId) for message \(messageId) undecodable (deterministic); persisting without it: \(error)", category: .sync)
+                Log.warning("Large body \(hashed: attachmentId) for message \(hashed: messageId) undecodable (deterministic); persisting without it: \(error: error)", category: .sync)
                 return nil
             default:
-                Log.warning("Failed to fetch large body \(attachmentId) for message \(messageId): \(error)", category: .sync)
+                Log.warning("Failed to fetch large body \(hashed: attachmentId) for message \(hashed: messageId): \(error: error)", category: .sync)
                 throw error
             }
         } catch {
-            Log.warning("Failed to fetch large body \(attachmentId) for message \(messageId): \(error)", category: .sync)
+            Log.warning("Failed to fetch large body \(hashed: attachmentId) for message \(hashed: messageId): \(error: error)", category: .sync)
             throw error
         }
     }

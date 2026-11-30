@@ -82,7 +82,7 @@ enum HeldSliceReplayFilter {
                 skippedConversationIDs: Set(skipped.values.compactMap { $0 })
             )
         } catch {
-            Log.warning("Could not read which held-slice messages are stored; fetching them all: \(Log.redact(error: error))", category: .sync)
+            Log.warning("Could not read which held-slice messages are stored; fetching them all: \(error: error)", category: .sync)
             return .fetchingAll(ids)
         }
     }

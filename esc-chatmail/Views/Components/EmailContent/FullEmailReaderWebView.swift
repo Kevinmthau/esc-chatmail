@@ -652,7 +652,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             guard !isInvalidated else { return }
             Log.warning(
-                "Full reader WebContent process terminated messageId=\(Log.hashIdentifier(parent.message?.id))",
+                "Full reader WebContent process terminated messageId=\(hashed: parent.message?.id)",
                 category: .ui
             )
             if let messageId = adoptedPrerenderedMessageId {
