@@ -40,6 +40,13 @@ struct esc_chatmailApp: App {
         MacUnitTestHostGuard.exitUnlessPermitted()
         #endif
 
+        // Second, before anything touches the disk: one process at a time in this container.
+        // A second one brings the first forward and exits (`MacSingleInstanceGuard`).
+        // `MacSingleInstanceGuardSourceTests` pins this position from the source text.
+        #if os(macOS)
+        MacSingleInstanceGuard.takeLockOrExit()
+        #endif
+
         logStartupTiming("App init started")
 
         // When hosting unit tests, load the shared Core Data stack now —
