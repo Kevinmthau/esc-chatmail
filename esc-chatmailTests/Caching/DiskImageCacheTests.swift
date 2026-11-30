@@ -84,6 +84,50 @@ final class DiskImageCacheTests: XCTestCase {
         XCTAssertEqual(current, bytes)
     }
 
+    /// A sweep during a save leaves the save's temporary file, which the save renames into place
+    /// once written, and removes one a killed write left an hour ago.
+    ///
+    /// Revert-check: routing every non-current filename to deletion again in `performCleanup`
+    /// (the `filesToDelete.append` without `sweepRemovesFile`'s answer) fails the first
+    /// assertion; `sweepRemovesFile` answering false for a file of no cache name fails the
+    /// second.
+    ///
+    /// HONEST SCOPE: the temporary file is a stand-in written by the test, named as an atomic
+    /// write names it (measured, see `abandonedWriteMinimumAge`); no write is raced here, which
+    /// a test cannot time.
+    func testPerformCleanup_atomicWritesTemporaryFile_isLeftUntilAnHourOld() async throws {
+        let cache = DiskImageCache(cacheDirectory: directory, startsPeriodicCleanup: false)
+        let name = DiskImageCache.cacheFilename(for: "https://example.com/avatar.png")
+        let inFlight = directory.appendingPathComponent("\(name).sb-622c9d1c-028OQ2")
+        let abandoned = directory.appendingPathComponent("\(name).sb-622c9d1c-1Q2W3E")
+        try Data("in flight".utf8).write(to: inFlight)
+        try Data("abandoned".utf8).write(to: abandoned)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-2 * DiskImageCache.abandonedWriteMinimumAge)],
+            ofItemAtPath: abandoned.path
+        )
+
+        await cache.performCleanup()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inFlight.path), "The sweep removed a write in progress")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path), "The sweep kept a write abandoned an hour ago")
+    }
+
+    /// Revert-check: dropping the cache-extension check from `sweepRemovesFile` fails the first
+    /// assertion; removing a file whose age cannot be read fails the last.
+    func testSweepRemovesFile_legacyEntryAtOnce_otherFilesOnceAnHourOld() {
+        let now = Date()
+        let legacy = legacyFilename(for: "https://cdn.example.com/newsletters/2026/10/images/story-a.jpg")
+        let temporary = "\(DiskImageCache.cacheFilename(for: "https://example.com/a.png")).sb-622c9d1c-028OQ2"
+        let hour = DiskImageCache.abandonedWriteMinimumAge
+
+        XCTAssertTrue(DiskImageCache.sweepRemovesFile(named: legacy, modifiedAt: now, now: now))
+        XCTAssertFalse(DiskImageCache.sweepRemovesFile(named: temporary, modifiedAt: now, now: now))
+        XCTAssertFalse(DiskImageCache.sweepRemovesFile(named: temporary, modifiedAt: now.addingTimeInterval(1 - hour), now: now))
+        XCTAssertTrue(DiskImageCache.sweepRemovesFile(named: temporary, modifiedAt: now.addingTimeInterval(-hour), now: now))
+        XCTAssertFalse(DiskImageCache.sweepRemovesFile(named: temporary, modifiedAt: nil, now: now))
+    }
+
     /// Opting into the periodic sweep runs its first pass at once, with no
     /// explicit `performCleanup()` call; `shared` relies on this to bound
     /// `Caches/ImageCache` across relaunches. The sweep's task retains the

@@ -53,6 +53,7 @@
         "ConversationRowAccessibilityPolicyTests",
         "ConversationRowMetricsTests",
         "ConversationRowTrailingSwipeActionsMacTests",
+        "DirectoryEntryProbeTests",
         "DraftFileDropPolicyTests",
         "EmailPreviewCardMetricsTests",
         "EmailWebContentNetworkRuleSourceTests",

@@ -204,6 +204,34 @@ actor DiskImageCache: PeriodicCleanupHandler {
         return stem.count == 64 && stem.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
     }
 
+    /// How old a file in the directory must be before the sweep removes it when it has no cache
+    /// name at all. Such a file is what an atomic write (`save`'s, through
+    /// `FileSystemErrorHandler.writeData`) writes before it renames it into place: beside its
+    /// destination and named after it (`<digest>.cache.sb-622c9d1c-NTebMs`), and listed by the
+    /// sweep's `skipsHiddenFiles` enumeration (measured on macOS 27.2 and in the iOS 27.0
+    /// simulator's test host). A write takes milliseconds, so one an hour old is a write a
+    /// killed process left behind.
+    static let abandonedWriteMinimumAge: TimeInterval = 60 * 60
+
+    /// Whether the sweep removes a file whose name `cacheFilename(for:)` cannot produce. A legacy
+    /// base64-named entry (see `cacheFilename(for:)`), which ends in the cache extension as a
+    /// current one does, is never read again, so it is reclaimed at once instead of after its
+    /// 7-day age-out: it may hold the wrong picture for every URL that shared its prefix. Any
+    /// other file is removed only once it is `abandonedWriteMinimumAge` old, and kept while its
+    /// age cannot be read.
+    ///
+    /// Removing every such file at once can lose a write: the sweep reads the directory off the
+    /// actor (`cleanExpiredEntries`), so it can run while `save` is between its write and its
+    /// rename, and a removed temporary file fails the rename. That is the likeliest reading of
+    /// main's CI run 46248872411 (2026-11-29), where `MailDerivedCacheCleanupTests` made the
+    /// shared cache, whose first sweep `init` starts at once, and the image it then wrote never
+    /// reached the disk ("Failed to write data"); the race itself was not seen.
+    static func sweepRemovesFile(named filename: String, modifiedAt: Date?, now: Date) -> Bool {
+        if filename.hasSuffix(cacheFileExtension) { return true }
+        guard let modifiedAt else { return false }
+        return now.timeIntervalSince(modifiedAt) >= abandonedWriteMinimumAge
+    }
+
     // MARK: - Private Helpers
 
     private func cacheFileURL(for urlString: String) -> URL {
@@ -235,11 +263,15 @@ actor DiskImageCache: PeriodicCleanupHandler {
         var fileInfos: [(url: URL, date: Date, size: Int64)] = []
 
         while let fileURL = enumerator.nextObject() as? URL {
-            // A legacy base64-named entry (see `cacheFilename(for:)`) is never
-            // read again, so reclaim it now instead of after its 7-day age-out;
-            // it may hold the wrong picture for every URL that shared its prefix.
             guard Self.isCurrentCacheFilename(fileURL.lastPathComponent) else {
-                filesToDelete.append(fileURL)
+                let modified = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey])
+                if Self.sweepRemovesFile(
+                    named: fileURL.lastPathComponent,
+                    modifiedAt: modified?.contentModificationDate,
+                    now: Date()
+                ) {
+                    filesToDelete.append(fileURL)
+                }
                 continue
             }
 
