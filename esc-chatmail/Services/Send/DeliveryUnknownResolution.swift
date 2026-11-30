@@ -29,8 +29,7 @@ enum DeliveryUnknownResolution {
         guard records.count == 1,
               let record = records.first,
               !record.isDeleted,
-              record.remoteCommittedMessageId == OutboundSendRemoteState.ambiguousMessageID,
-              record.remoteCommittedThreadId == nil else {
+              record.recordState == .ambiguous else {
             return false
         }
         let messageRequest = Message.fetchRequest()
@@ -43,7 +42,7 @@ enum DeliveryUnknownResolution {
         // as it is rather than write a marker that path never writes.
         guard !messages.isEmpty else { return false }
 
-        record.remoteCommittedMessageId = OutboundSendRemoteState.notSentMessageID
+        record.storeLocalMarker(.notSent)
         record.failureReason = notSentReason
         if let envelope = try? StoredForwardEnvelope.decode(from: record.replyEnvelopeData),
            envelope.recoverySourceWasConsumed == true {
@@ -143,7 +142,7 @@ enum DeliveryUnknownResolution {
         request.includesPendingChanges = true
         for record in try context.fetch(request)
             where !record.isDeleted
-            && record.remoteCommittedMessageId == OutboundSendRemoteState.ambiguousMessageID {
+            && record.localMarker == .ambiguous {
             record.deliveryProbedAt = probedAt
         }
     }

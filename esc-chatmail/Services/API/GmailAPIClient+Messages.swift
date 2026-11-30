@@ -40,7 +40,7 @@ extension GmailAPIClient {
             queryItems: [URLQueryItem(name: "format", value: format)]
         )
         let request = try await authenticatedRequest(url: url)
-        return try await performRequestWithRetry(request, maxRetries: maxRetries)
+        return try await performRequestWithRetry(request, maxRetries: maxRetries, allowsRetransmission: true)
     }
 
     /// Modifies a message's labels.
@@ -52,7 +52,7 @@ extension GmailAPIClient {
         let body = ModifyMessageRequest(addLabelIds: addLabelIds, removeLabelIds: removeLabelIds)
         request.httpBody = try JSONEncoder().encode(body)
 
-        return try await performRequestWithRetry(request)
+        return try await performRequestWithRetry(request, allowsRetransmission: true)
     }
 
     /// Batch modifies multiple messages.
@@ -64,7 +64,7 @@ extension GmailAPIClient {
         let body = BatchModifyRequest(ids: ids, addLabelIds: addLabelIds, removeLabelIds: removeLabelIds)
         request.httpBody = try JSONEncoder().encode(body)
 
-        let _: EmptyResponse = try await performRequestWithRetry(request)
+        let _: EmptyResponse = try await performRequestWithRetry(request, allowsRetransmission: true)
     }
 
     /// Sends one message: `mimeData` is its RFC 822 bytes, not base64.
@@ -75,10 +75,15 @@ extension GmailAPIClient {
     /// photos on cellular ran past the send's 300 s cap after the barrier into
     /// "Delivery unknown". Only the transport of the body changed: the barrier, the
     /// send session and the no-retransmission rules are as they were.
+    ///
+    /// `beforeTransmission` has no default: it is the send's transmission
+    /// barrier, the last safe point before URLSession admits the request, and a
+    /// caller that left it out would send with no durable admission marker
+    /// (architecture review 2026-11, invariant-enforcement#4).
     nonisolated func sendMessage(
         mimeData: Data,
         threadId: String? = nil,
-        beforeTransmission: @Sendable () async throws -> Void = {}
+        beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> SendMessageResponse {
         let request: URLRequest
         let upload: GmailMultipartSendUpload
@@ -152,16 +157,10 @@ extension GmailAPIClient {
         }
 
         if let apiError = error as? APIError {
-            switch apiError {
-            case .serverError, .timeout, .decodingError:
-                return true
-            case .networkError(let underlying):
-                return !ConnectionErrorDetector.isPreTransmissionError(underlying)
-            default:
-                // Authentication, rate/quota rejection, malformed requests,
-                // and other client responses prove Gmail did not commit send.
-                return false
-            }
+            // The one exhaustive classification of an APIError on the send
+            // path: a case nobody has classified cannot reach here as a
+            // definite rejection.
+            return apiError.nonIdempotentSendProof == .mayHaveCommitted
         }
 
         // Connection-establishment failures prove no application bytes reached
