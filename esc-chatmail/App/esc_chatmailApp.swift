@@ -214,6 +214,21 @@ struct esc_chatmailApp: App {
 
     private func initializeApp() async {
         logStartupTiming("initializeApp() started")
+        // An interval for Instruments, and a warning line where the launch went over its
+        // budget, which a Release build otherwise has no trace of (`SyncRunDurationPolicy`;
+        // architecture review 2026-11, observability-errors#5). Judged on every exit.
+        let launchInterval = AppSignposts.begin("InitializeApp")
+        let launchStartedAt = CFAbsoluteTimeGetCurrent()
+        defer {
+            AppSignposts.end(launchInterval)
+            let duration = CFAbsoluteTimeGetCurrent() - launchStartedAt
+            if SyncRunDurationPolicy.isOverBudget(duration, budget: .launch) {
+                Log.warning(
+                    "Launch initialization took \(unredacted: SyncTimingRecorder.formatDuration(duration))\(unredacted: SyncRunDurationPolicy.overBudgetSuffix(.launch))",
+                    category: .general
+                )
+            }
+        }
 
         // Unit tests run hosted inside this process. Keep the app idle so its
         // startup machinery (fresh-install handling, Core Data store load,

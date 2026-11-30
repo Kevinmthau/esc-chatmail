@@ -8,13 +8,13 @@ protocol ActionExecutorProtocol: Sendable {
     ///   - type: Action type to execute.
     ///   - messageId: Single-message target when applicable.
     ///   - sourceConversationId: Optional local conversation metadata for tracing/debugging only.
-    ///     Batch action execution is driven by `payload["messageIds"]`.
+    ///     Batch action execution is driven by `payload.messageIds`.
     ///   - payload: Additional action data.
     func execute(
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws
 }
 
@@ -37,7 +37,7 @@ actor GmailActionExecutor: ActionExecutorProtocol {
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         // Metadata-only parameter used for traceability.
         _ = sourceConversationId
@@ -45,7 +45,7 @@ actor GmailActionExecutor: ActionExecutorProtocol {
 
         switch type {
         case .markRead:
-            if let messageIds = payload?["messageIds"] as? [String], !messageIds.isEmpty {
+            if let messageIds = payload?.messageIds, !messageIds.isEmpty {
                 try await Self.batchModify(
                     messageIds,
                     addLabelIds: nil,
@@ -77,7 +77,7 @@ actor GmailActionExecutor: ActionExecutorProtocol {
             Log.diagnostic(.pendingActions, "Executed archive for message: \(messageId)", category: .sync)
 
         case .archiveConversation:
-            guard let messageIds = payload?["messageIds"] as? [String], !messageIds.isEmpty else {
+            guard let messageIds = payload?.messageIds, !messageIds.isEmpty else {
                 throw PendingActionError.missingMessageIds
             }
             try await Self.batchModify(
@@ -103,7 +103,7 @@ actor GmailActionExecutor: ActionExecutorProtocol {
             Log.diagnostic(.pendingActions, "Executed unstar for message: \(messageId)", category: .sync)
 
         case .reportSpam:
-            guard let messageIds = payload?["messageIds"] as? [String], !messageIds.isEmpty else {
+            guard let messageIds = payload?.messageIds, !messageIds.isEmpty else {
                 throw PendingActionError.missingMessageIds
             }
             // Add SPAM label AND remove INBOX label (matches Gmail behavior)
@@ -169,14 +169,14 @@ enum PendingActionError: LocalizedError {
 
 #if DEBUG
 actor MockActionExecutor: ActionExecutorProtocol {
-    var executedActions: [(type: PendingAction.ActionType, messageId: String?, sourceConversationId: UUID?, payload: [String: Any]?)] = []
+    var executedActions: [(type: PendingAction.ActionType, messageId: String?, sourceConversationId: UUID?, payload: PendingActionPayload?)] = []
     var shouldFail = false
 
     func execute(
         type: PendingAction.ActionType,
         messageId: String?,
         sourceConversationId: UUID?,
-        payload: [String: Any]?
+        payload: PendingActionPayload?
     ) async throws {
         _ = sourceConversationId
         if shouldFail {

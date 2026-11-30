@@ -50,7 +50,12 @@ extension ContactsResolving {
 
 /// Represents a matched contact from the system address book.
 /// Contains display name, email, and optional avatar image data.
-class ContactMatch: NSObject {
+///
+/// `Sendable`, and `final` so that it can be: every stored property is an immutable `let` of a
+/// `Sendable` type. `ContactsResolver`, an actor, hands it to its callers
+/// (`ContactsResolving.lookup(email:)`), which a class that is not `Sendable` crosses only with a
+/// warning under `targeted` (architecture review 2026-11, concurrency-model#6).
+final class ContactMatch: NSObject, Sendable {
     /// The contact's display name from the address book
     let displayName: String?
 

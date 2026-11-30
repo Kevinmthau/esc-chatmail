@@ -372,14 +372,19 @@ final class SyncEngine: ObservableObject, Sendable {
         budget: BackgroundMailboxSyncBudget
     ) async -> BackgroundMailboxSyncExecutionResult {
         let resultRecorder = IncrementalSyncResultRecorder()
-        switch await prepareIncrementalSync(
-            kind: .background,
-            resultRecorder: resultRecorder,
-            historyPageLimit: budget.historyPageLimit,
-            historyPageSize: budget.historyPageSize,
-            allowsExpensiveRecovery: budget.allowsExpensiveRecovery,
-            allowsDeferrableWork: budget.allowsDeferrableWork
-        ) {
+        // The run's task is made inside, and inherits the budget its summary is judged by.
+        let durationBudget: SyncRunDurationPolicy.Budget = budget == .appRefresh ? .appRefreshSync : .processingSync
+        let preparation = await SyncRunDurationPolicy.$currentSyncBudget.withValue(durationBudget) {
+            await prepareIncrementalSync(
+                kind: .background,
+                resultRecorder: resultRecorder,
+                historyPageLimit: budget.historyPageLimit,
+                historyPageSize: budget.historyPageSize,
+                allowsExpensiveRecovery: budget.allowsExpensiveRecovery,
+                allowsDeferrableWork: budget.allowsDeferrableWork
+            )
+        }
+        switch preparation {
         case .started(let syncRunTask):
             let outcome = await withTaskCancellationHandler {
                 await runSyncTask(syncRunTask, syncType: "Background incremental", resultRecorder: resultRecorder)
