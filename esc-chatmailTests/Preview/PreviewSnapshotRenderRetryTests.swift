@@ -35,5 +35,29 @@ final class PreviewSnapshotRenderRetryTests: XCTestCase {
         XCTAssertFalse(PreviewSnapshotRenderRetry.rendersAgain(after: WKError(.javaScriptExceptionOccurred)))
         XCTAssertFalse(PreviewSnapshotRenderRetry.rendersAgain(after: WKError(.javaScriptResultTypeIsUnsupported)))
     }
+
+    /// A test of the renderer's wait for the rule list renders again after WebKit's failures, and
+    /// never after `networkRulesPending`, the refusal it exists to catch.
+    ///
+    /// Revert-check: `networkRulesPending` answering true whatever `whileTheListIsPending` says
+    /// fails the first assertion; dropping the `default` branch's `true` fails the third.
+    func testWhileTheListIsPendingFalse_failsAtOnceOnlyOnTheListsRefusal() {
+        XCTAssertFalse(PreviewSnapshotRenderRetry.rendersAgain(
+            after: EmailPreviewSnapshotRenderError.networkRulesPending,
+            whileTheListIsPending: false
+        ))
+        XCTAssertTrue(PreviewSnapshotRenderRetry.rendersAgain(
+            after: EmailPreviewSnapshotRenderError.timeout,
+            whileTheListIsPending: false
+        ))
+        XCTAssertTrue(PreviewSnapshotRenderRetry.rendersAgain(
+            after: NSError(domain: "com.apple.extensionKit.errorDomain", code: 18),
+            whileTheListIsPending: false
+        ))
+        XCTAssertTrue(PreviewSnapshotRenderRetry.rendersAgain(
+            after: EmailPreviewSnapshotRenderError.navigationFailed(WKError(.webContentProcessTerminated)),
+            whileTheListIsPending: false
+        ))
+    }
 }
 #endif
