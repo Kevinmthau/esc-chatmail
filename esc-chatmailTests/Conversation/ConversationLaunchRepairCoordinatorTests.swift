@@ -921,6 +921,8 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.hasUnfinishedMailboxWidePasses(), "Nothing latched yet")
 
         migrationFlags.set(true, forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey)
+        XCTAssertTrue(coordinator.hasUnfinishedMailboxWidePasses(), "The damaged-body scan, among others")
+        migrationFlags.set(true, forKey: ConversationLaunchRepairCoordinator.bodyDamageScanMigrationKey)
         for (flag, _) in previewKeys {
             migrationFlags.set(true, forKey: flag)
         }

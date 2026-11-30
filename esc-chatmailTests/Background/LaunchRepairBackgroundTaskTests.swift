@@ -146,6 +146,7 @@ final class LaunchRepairBackgroundTaskTests: XCTestCase {
                 // Inherit the test's priority: see repairTaskPriority's doc.
                 repairTaskPriority: nil,
                 deviceIsConstrained: { _ in false },
+                bodyDamageRepairQueue: BodyDamageRepairQueue(storage: InMemoryBodyDamageRepairQueueStorage()),
                 passes: .mailboxWide
             ),
             backgroundContinuation: continuation

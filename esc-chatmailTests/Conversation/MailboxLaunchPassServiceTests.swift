@@ -130,6 +130,7 @@ final class MailboxLaunchPassServiceTests: XCTestCase {
             // Inherit the test's priority: see repairTaskPriority's doc.
             repairTaskPriority: nil,
             deviceIsConstrained: { _ in false },
+            bodyDamageRepairQueue: BodyDamageRepairQueue(storage: InMemoryBodyDamageRepairQueueStorage()),
             passes: .mailboxWide
         )
         return MailboxLaunchPassService(coordinator: coordinator, backgroundContinuation: continuation)

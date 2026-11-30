@@ -166,15 +166,16 @@ final class ConversationLaunchRepairCoordinator {
     }
 
     /// Whether a mailbox-wide pass still has mailbox to walk: the V6 name refresh over a store
-    /// that has conversations, a chat-preview pass whose main scan has not completed, or the
-    /// verdict backfill, each with its flag unlatched. A chat-preview pass whose scan has
+    /// that has conversations, a chat-preview pass whose main scan has not completed, the
+    /// verdict backfill or the damaged-body scan, each with its flag unlatched. A chat-preview pass whose scan has
     /// completed and only waits for conversations a retained failed send defers is not one:
     /// those wait for the user, not for time, and its sync-completion re-runs check them. What
     /// `MailboxLaunchPassService` asks before it keeps the iOS background task submitted
     /// (`LaunchRepairBackgroundTask`). False for a coordinator that runs no mailbox-wide pass.
     func hasUnfinishedMailboxWidePasses() -> Bool {
         guard passes.contains(.mailboxWide) else { return false }
-        if !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) {
+        if !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) ||
+            !storage.migrationFlags.bool(forKey: Self.bodyDamageScanMigrationKey) {
             return true
         }
         for pass in chatPreviewPasses() where !storage.migrationFlags.bool(forKey: pass.migrationKey) {
@@ -204,7 +205,8 @@ final class ConversationLaunchRepairCoordinator {
         [
             Self.conversationNameRefreshTaskKey,
             Self.chatPreviewRepairTaskKey,
-            Self.richContentVerdictBackfillTaskKey
+            Self.richContentVerdictBackfillTaskKey,
+            Self.bodyDamageScanTaskKey
         ].compactMap { taskManager.task(for: $0) }
     }
 

@@ -5,8 +5,8 @@ import Foundation
 /// 2026-11, startup-lifecycle#5): a processing task that asks for external power and no network
 /// (Kevin, 2026-11-30), submitted only while a pass is unfinished
 /// (`MailboxLaunchPassService`). The passes are the V6 name refresh, the two persisted
-/// chat-preview passes and the verdict backfill; after a version bump each walks every received
-/// body, which on a large mailbox takes longer than the app is open.
+/// chat-preview passes, the verdict backfill and the damaged-body scan; after a version bump
+/// each walks every received body, which on a large mailbox takes longer than the app is open.
 ///
 /// Four things hold it together:
 /// - Its handler is registered in `App.init` (`configureBackgroundTasks`), with the others,
