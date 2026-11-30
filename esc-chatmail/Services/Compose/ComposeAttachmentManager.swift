@@ -100,6 +100,26 @@ final class ComposeAttachmentManager: ObservableObject {
         attachments.append(attachment)
     }
 
+    /// Takes over the attachments a re-opened draft owns (`RestoredComposeDraft`): a forward's
+    /// inline images (those with a Content-ID) as inline attachments, the rest as the sheet's.
+    /// Each is leased: they are the draft's until send or discard, as a copy for a forward is.
+    func adoptRestoredAttachments(_ restored: [Attachment]) {
+        for attachment in restored where !attachment.isDeleted {
+            if let contentID = attachment.contentId, !contentID.isEmpty {
+                inlineAttachments.append(attachment)
+            } else {
+                addAttachment(attachment)
+            }
+            if let attachmentID = attachment.attachmentId, attachmentID.hasPrefix("local_") {
+                leaseRegistry.protect(
+                    sessionID: sessionID,
+                    attachmentID: attachmentID,
+                    filePaths: Set([attachment.localURL, attachment.previewURL].compactMap { $0 })
+                )
+            }
+        }
+    }
+
     func setImportInProgress(_ isInProgress: Bool, id: UUID) {
         if isInProgress {
             activeImportIDs.insert(id)

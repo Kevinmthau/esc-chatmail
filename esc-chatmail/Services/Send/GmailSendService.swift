@@ -23,6 +23,11 @@ final class GmailSendService: ObservableObject {
     let anchorTurnDidEnqueue: (@Sendable () async -> Void)?
     /// The readings an optimistic send's stamp starts from (`OptimisticSendStampPolicy`).
     let stampClock: OptimisticSendClock
+    /// The compose drafts whose sends' optimistic saves deleted them, by optimistic message ID,
+    /// for a rollback to the composer to write back in its own save (`ComposeDraftHandOff`).
+    /// Forgotten at transmission admission, after which no send is rolled back, and when the
+    /// send is retained as Not sent instead.
+    @MainActor var composeDraftsAwaitingAdmission: [String: ComposeDraftHandOff] = [:]
 
     // MARK: - Initialization
 

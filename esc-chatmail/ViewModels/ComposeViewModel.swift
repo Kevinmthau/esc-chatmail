@@ -55,6 +55,25 @@ final class ComposeViewModel: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
+    // MARK: - Stored draft
+
+    /// This sheet's draft in the store (`ComposeDraftStore`): a new one, or the one the launch
+    /// re-opened (architecture review 2026-11, outbound-and-actions#5).
+    let draftID: UUID
+    /// The stored draft this sheet re-opened, which `setupForMode` fills the sheet from.
+    private let restoredDraft: RestoredComposeDraft?
+    private let draftStore: ComposeDraftStore
+    /// The account the sheet opened under. A write for any other is not this sheet's.
+    private let draftAccountEmail: String?
+    private let currentAccountEmail: @MainActor () -> String?
+    private let draftSerializer: ConversationRollupMutationSerializer
+    /// The quit's count of draft writes (`AppTerminationWait`), shared with the reply composers.
+    private let draftWriteTracker: ReplyDraftWriteTracker
+    private let sheetDirectory: ComposeSheetDirectory
+    /// Whether the sheet is on screen. A sheet taken down writes no more of its draft.
+    private(set) var isPresentedOnScreen = false
+    private var draftSaveTask: Task<Void, Never>?
+
     // MARK: - Forward HTML Content
 
     /// HTML body content from forwarded message (nil for non-forward modes)
@@ -173,6 +192,11 @@ final class ComposeViewModel: ObservableObject {
     init(
         mode: Mode = .newMessage,
         dependencies: ComposeDependencies? = nil,
+        restoring restoredDraft: RestoredComposeDraft? = nil,
+        draftSerializer: ConversationRollupMutationSerializer = .shared,
+        draftWriteTracker: ReplyDraftWriteTracker? = nil,
+        sheetDirectory: ComposeSheetDirectory? = nil,
+        draftSaveDelay: DispatchQueue.SchedulerTimeType.Stride = .milliseconds(350),
         // A closure literal, not a bare reference to the static function: converted to a
         // `@Sendable` type, the reference draws a warning (a non-Sendable function value) that
         // CI's Swift 6.2 may promote under warnings-as-errors.
@@ -182,6 +206,14 @@ final class ComposeViewModel: ObservableObject {
     ) {
         let resolvedDependencies = dependencies ?? Dependencies.shared.makeComposeDependencies()
         self.mode = mode
+        self.restoredDraft = restoredDraft
+        self.draftID = restoredDraft?.draftID ?? UUID()
+        self.draftStore = ComposeDraftStore(context: resolvedDependencies.storage.viewContext)
+        self.currentAccountEmail = resolvedDependencies.currentAccountEmail
+        self.draftAccountEmail = resolvedDependencies.currentAccountEmail()
+        self.draftSerializer = draftSerializer
+        self.draftWriteTracker = draftWriteTracker ?? ChatReplyComposerDirectory.shared.draftWriteTracker
+        self.sheetDirectory = sheetDirectory ?? .shared
         self.forwardedPreviewBuilder = forwardedPreviewBuilder
         // A forward with stored HTML starts on the placeholder the preview is built behind,
         // never on the plain-text box, which is 80 points shorter and would show the
@@ -204,11 +236,24 @@ final class ComposeViewModel: ObservableObject {
         forwardChanges(from: autocompleteService, storing: &cancellables)
         forwardChanges(from: recipientManager, storing: &cancellables)
         forwardChanges(from: attachmentManager, storing: &cancellables)
+
+        // The draft is saved once the sheet has been still for a moment, as a chat's reply is.
+        objectWillChange
+            .debounce(for: draftSaveDelay, scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleDraftSave() }
+            .store(in: &cancellables)
     }
 
     func setupForMode() {
         guard !hasSetupMode else { return }
         hasSetupMode = true
+        if let restoredDraft {
+            // Everything in a re-opened draft is the user's: nothing counts as what the sheet
+            // opened with, so Cancel asks on the Mac and the draft keeps being saved.
+            fill(from: restoredDraft)
+            contentAtSetup = .empty
+            return
+        }
         // On every way out, the failed-setup return included.
         defer { contentAtSetup = currentDraftContent }
 
@@ -416,11 +461,174 @@ final class ComposeViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Stored draft
+
+    /// The mode a re-opened draft's sheet is made with. A forward's is the forwarded email as
+    /// the draft kept it; its subject, recipients, note and attachments are the draft's, filled
+    /// in by `setupForMode`.
+    static func mode(restoring restored: RestoredComposeDraft) -> Mode {
+        switch restored.snapshot.kind {
+        case .newMessage:
+            return .newMessage
+        case .newEmail:
+            return .newEmail
+        case .forward:
+            let forward = restored.snapshot.forward
+            return .forward(ComposeForwardModeContext(
+                id: "restored-draft-\(restored.draftID.uuidString)",
+                initialSubject: restored.snapshot.subject,
+                forwardedPlainTextBody: forward?.plainTextBody ?? "",
+                forwardedHTMLBody: forward?.htmlBody,
+                forwardedInlineAttachmentInfos: [],
+                forwardedRegularAttachments: [],
+                initialRecipientEmails: [],
+                initialBody: "",
+                recoveredAttachmentReferences: [],
+                recoveredMessageID: forward?.recoveredMessageID
+            ))
+        }
+    }
+
+    /// The sheet is on screen: it is the one the quit flushes, and its draft is saved.
+    func presentationDidAppear() {
+        isPresentedOnScreen = true
+        sheetDirectory.presented = self
+    }
+
+    /// Starts a save of the sheet's draft, after the debounce, at the scene's leaving the
+    /// foreground, and at a quit: what `ComposeDraftStore` keeps, or its removal where the
+    /// sheet holds nothing of the user's. Each start is counted until its task returns
+    /// (`draftWriteTracker`), so the Mac's quit waits for it.
+    func scheduleDraftSave() {
+        guard isPresentedOnScreen, hasSetupMode, !isSending, !hasDiscarded, !forwardSetupFailed else { return }
+        draftSaveTask?.cancel()
+        let write = draftWriteTracker.beginWrite()
+        draftSaveTask = Task { [weak self] in
+            defer { write.end() }
+            await self?.saveDraft()
+        }
+    }
+
+    /// The app is quitting (`ComposeSheetDirectory.flushForTermination`): the save the
+    /// debounce has not made yet, now.
+    func saveDraftForTermination() {
+        scheduleDraftSave()
+    }
+
+    /// The save `scheduleDraftSave` started, for a test to await.
+    var pendingDraftSave: Task<Void, Never>? { draftSaveTask }
+
+    private func saveDraft() async {
+        do {
+            try await draftSerializer.performThrowingCleanupSensitiveMutation { [self] in
+                try await writeDraftWithoutCleanupInterleaving()
+            }
+        } catch is CancellationError {
+            // A newer save writes the sheet as it is then.
+        } catch {
+            Log.error("Failed to save the compose draft", category: .message, error: error)
+        }
+    }
+
+    /// Reads the sheet inside the cleanup-sensitive gate, so a save queued before a send, a
+    /// discard or a sign-out writes nothing that was sent, discarded or another account's.
+    private func writeDraftWithoutCleanupInterleaving() throws {
+        guard isPresentedOnScreen, sheetDirectory.presented === self,
+              !isSending, !hasDiscarded, !forwardSetupFailed,
+              currentAccountEmail() == draftAccountEmail else { return }
+        if hasUserEdits {
+            try draftStore.save(currentDraftSnapshot(), attachments: draftOwnedAttachments, draftID: draftID)
+        } else {
+            try draftStore.discard(draftID: draftID)
+        }
+    }
+
+    /// Removes the sheet's stored draft: it was cancelled or swiped away. Not while the app
+    /// quits, when SwiftUI takes the sheet down unasked.
+    private func removeStoredDraft() {
+        guard !sheetDirectory.isTerminating else { return }
+        draftSaveTask?.cancel()
+        let write = draftWriteTracker.beginWrite()
+        draftSaveTask = Task { [weak self] in
+            defer { write.end() }
+            await self?.discardStoredDraft()
+        }
+    }
+
+    private func discardStoredDraft() async {
+        do {
+            try await draftSerializer.performThrowingCleanupSensitiveMutation { [self] in
+                try await discardStoredDraftWithoutCleanupInterleaving()
+            }
+        } catch is CancellationError {
+        } catch {
+            Log.error("Failed to remove the discarded compose draft", category: .message, error: error)
+        }
+    }
+
+    private func discardStoredDraftWithoutCleanupInterleaving() throws {
+        guard currentAccountEmail() == draftAccountEmail else { return }
+        try draftStore.discard(draftID: draftID)
+    }
+
+    /// The attachments the stored draft owns: every one the sheet holds.
+    private var draftOwnedAttachments: [Attachment] {
+        attachments + attachmentManager.inlineAttachments
+    }
+
+    /// The sheet as its stored draft.
+    func currentDraftSnapshot() -> StoredComposeDraft {
+        let kind: StoredComposeDraft.Kind
+        let forward: StoredComposeDraft.Forward?
+        switch mode {
+        case .newMessage:
+            kind = .newMessage
+            forward = nil
+        case .newEmail:
+            kind = .newEmail
+            forward = nil
+        case .forward(let context):
+            kind = .forward
+            forward = .init(
+                plainTextBody: forwardedPlainTextBody,
+                htmlBody: forwardedHTMLBody,
+                recoveredMessageID: context.recoveredMessageID
+            )
+        }
+        return StoredComposeDraft(
+            kind: kind,
+            recipients: recipients.map { .init(email: $0.email, displayName: $0.displayName) },
+            recipientInput: recipientInput,
+            subject: subject,
+            body: body,
+            forward: forward
+        )
+    }
+
+    private func fill(from restored: RestoredComposeDraft) {
+        let snapshot = restored.snapshot
+        subject = snapshot.subject
+        body = snapshot.body
+        for recipient in snapshot.recipients {
+            recipientManager.addRecipient(email: recipient.email, displayName: recipient.displayName)
+        }
+        recipientManager.recipientInput = snapshot.recipientInput
+        if let forward = snapshot.forward {
+            forwardedHTMLBody = forward.htmlBody
+            forwardedPlainTextBody = forward.plainTextBody
+        }
+        attachmentManager.adoptRestoredAttachments(restored.attachments)
+    }
+
     // MARK: - Send Message
 
     func presentationDidDisappear(isPresented: Bool) {
         // A nested picker can cover the composer while its own sheet remains presented.
         guard !isPresented else { return }
+        isPresentedOnScreen = false
+        if sheetDirectory.presented === self {
+            sheetDirectory.presented = nil
+        }
         discard()
     }
 
@@ -428,8 +636,10 @@ final class ComposeViewModel: ObservableObject {
         if isSending {
             discardAfterSend = true
         } else {
+            guard !hasDiscarded else { return }
             hasDiscarded = true
             attachmentManager.clear()
+            removeStoredDraft()
         }
     }
 
@@ -440,12 +650,16 @@ final class ComposeViewModel: ObservableObject {
         isSending = true
         defer {
             isSending = false
-            if discardAfterSend {
+            if discardAfterSend, !hasDiscarded {
                 hasDiscarded = true
                 attachmentManager.clear()
+                removeStoredDraft()
             }
         }
         errorAlert = nil
+        // The draft the send takes over: its optimistic save deletes the stored row in its own
+        // transaction, and a rollback to this sheet puts it back in its own.
+        let draftHandOff = ComposeDraftHandOff(draftID: draftID, snapshot: currentDraftSnapshot())
 
         let result: OutboundMessageResult?
         do {
@@ -454,7 +668,8 @@ final class ComposeViewModel: ObservableObject {
                 let myAliases = await AliasManager.shared.getAliases(from: storage.viewContext)
                 return try makeOutboundSendRequest(
                     recipientEmails: recipientEmails,
-                    myAliases: myAliases
+                    myAliases: myAliases,
+                    draftHandOff: draftHandOff
                 )
             })
         } catch {
@@ -472,7 +687,11 @@ final class ComposeViewModel: ObservableObject {
         return true
     }
 
-    private func makeOutboundSendRequest(recipientEmails: [String], myAliases: Set<String>) throws -> OutboundMessageRequest {
+    private func makeOutboundSendRequest(
+        recipientEmails: [String],
+        myAliases: Set<String>,
+        draftHandOff: ComposeDraftHandOff
+    ) throws -> OutboundMessageRequest {
         switch mode {
         case .newMessage, .newEmail:
             return .compose(
@@ -481,7 +700,8 @@ final class ComposeViewModel: ObservableObject {
                     subject: subject,
                     body: body,
                     attachments: try outboundAttachmentContextBuilder.buildSendAttachments(from: attachments),
-                    optimisticConversation: makeOptimisticConversationReference(forRecipients: recipientEmails, myAliases: myAliases)
+                    optimisticConversation: makeOptimisticConversationReference(forRecipients: recipientEmails, myAliases: myAliases),
+                    composeDraft: draftHandOff
                 )
             )
 
@@ -505,7 +725,8 @@ final class ComposeViewModel: ObservableObject {
                     inlineAttachments: try outboundAttachmentContextBuilder.buildSendAttachments(
                         from: attachmentManager.inlineAttachments
                     ),
-                    recoveredMessageID: context.recoveredMessageID
+                    recoveredMessageID: context.recoveredMessageID,
+                    composeDraft: draftHandOff
                 )
             )
 

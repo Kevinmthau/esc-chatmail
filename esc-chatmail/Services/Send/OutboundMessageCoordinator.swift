@@ -47,19 +47,23 @@ enum OutboundMessageRequest {
         let body: String
         let attachments: [AttachmentContext]
         let optimisticConversation: OptimisticConversationReference?
+        /// The sheet's stored draft, which the send takes over (`ComposeDraftHandOff`).
+        let composeDraft: ComposeDraftHandOff?
 
         init(
             recipientEmails: [String],
             subject: String?,
             body: String,
             attachments: [AttachmentContext],
-            optimisticConversation: OptimisticConversationReference? = nil
+            optimisticConversation: OptimisticConversationReference? = nil,
+            composeDraft: ComposeDraftHandOff? = nil
         ) {
             self.recipientEmails = recipientEmails
             self.subject = subject
             self.body = body
             self.attachments = attachments
             self.optimisticConversation = optimisticConversation
+            self.composeDraft = composeDraft
         }
     }
 
@@ -74,6 +78,8 @@ enum OutboundMessageRequest {
         let optimisticConversation: OptimisticConversationReference?
         let inlineAttachments: [AttachmentContext]
         let recoveredMessageID: String?
+        /// The sheet's stored draft, which the send takes over (`ComposeDraftHandOff`).
+        let composeDraft: ComposeDraftHandOff?
 
         init(
             recipientEmails: [String],
@@ -85,7 +91,8 @@ enum OutboundMessageRequest {
             forwardedInlineAttachmentInfos: [GmailSendService.AttachmentInfo],
             optimisticConversation: OptimisticConversationReference? = nil,
             inlineAttachments: [AttachmentContext] = [],
-            recoveredMessageID: String? = nil
+            recoveredMessageID: String? = nil,
+            composeDraft: ComposeDraftHandOff? = nil
         ) {
             self.recipientEmails = recipientEmails
             self.subject = subject
@@ -97,6 +104,7 @@ enum OutboundMessageRequest {
             self.optimisticConversation = optimisticConversation
             self.inlineAttachments = inlineAttachments
             self.recoveredMessageID = recoveredMessageID
+            self.composeDraft = composeDraft
         }
     }
 
@@ -269,7 +277,8 @@ protocol OutboundMessageSendServicing: ComposeSendServicing {
         senderName: String?,
         optimisticConversation: OptimisticConversationReference?,
         replyMetadata: OutboundMessageRequest.ReplyMetadata?,
-        forwardEnvelope: StoredForwardEnvelope?
+        forwardEnvelope: StoredForwardEnvelope?,
+        composeDraft: ComposeDraftHandOff?
     ) async throws -> OptimisticSendHandle
 
     @MainActor
@@ -295,6 +304,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
         let optimisticConversation: OptimisticConversationReference?
         let replyMetadata: OutboundMessageRequest.ReplyMetadata?
         let forwardEnvelope: StoredForwardEnvelope?
+        let composeDraft: ComposeDraftHandOff?
         let preTransmissionFailureDisposition: PreTransmissionFailureDisposition
         let takesConversationSendTurn: Bool
 
@@ -389,7 +399,8 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 senderName: preparedSend.replyMetadata?.fromName,
                 optimisticConversation: preparedSend.optimisticConversation,
                 replyMetadata: preparedSend.replyMetadata,
-                forwardEnvelope: preparedSend.forwardEnvelope
+                forwardEnvelope: preparedSend.forwardEnvelope,
+                composeDraft: preparedSend.composeDraft
             )
             do {
                 try checkActive(reservation)
@@ -558,6 +569,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 optimisticConversation: compose.optimisticConversation,
                 replyMetadata: nil,
                 forwardEnvelope: nil,
+                composeDraft: compose.composeDraft,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
@@ -603,6 +615,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                     forwardedHTMLBody: forward.forwardedHTMLBody,
                     replacingUnsentMessageID: forward.recoveredMessageID
                 ),
+                composeDraft: forward.composeDraft,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
@@ -630,6 +643,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 optimisticConversation: reply.context.optimisticConversation,
                 replyMetadata: metadata,
                 forwardEnvelope: nil,
+                composeDraft: nil,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
