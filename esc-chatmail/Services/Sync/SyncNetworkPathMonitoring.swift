@@ -14,6 +14,11 @@ protocol SyncNetworkPathMonitoring: AnyObject, Sendable {
     /// for connectivity on its own.
     var isPathUsable: Bool { get }
 
+    /// The path is constrained (`NWPath.isConstrained`): Low Data Mode is on for it. False for a
+    /// path not reported yet. Read by the foreground session's cadence (`SyncCadencePolicy`),
+    /// never by a run's preflight: a constrained path still syncs.
+    var isPathConstrained: Bool { get }
+
     /// A stream that yields once each time the path becomes usable after it
     /// was known to be unsatisfied. Each call is a subscriber of its own, so
     /// any number of callers may listen; ending the iteration (or cancelling

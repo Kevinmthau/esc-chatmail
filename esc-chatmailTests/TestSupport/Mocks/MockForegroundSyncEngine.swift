@@ -10,7 +10,7 @@ import Foundation
 /// `onWaitForCurrentSyncToComplete` to gate it.
 @MainActor
 final class MockForegroundSyncEngine: ForegroundSyncPerforming {
-    private typealias Completion = @MainActor @Sendable (Bool) -> Bool
+    private typealias Completion = @MainActor @Sendable (ForegroundSyncRunSummary) -> Bool
 
     var requestResults: [ForegroundSyncRequestResult] = [.started]
     var onWaitForCurrentSyncToComplete: (() async -> Void)?
@@ -27,7 +27,7 @@ final class MockForegroundSyncEngine: ForegroundSyncPerforming {
     }
 
     func triggerIncrementalSyncIfPossible(
-        completion: @escaping @MainActor @Sendable (Bool) -> Bool
+        completion: @escaping @MainActor @Sendable (ForegroundSyncRunSummary) -> Bool
     ) async -> ForegroundSyncRequestResult {
         triggerIncrementalSyncIfPossibleCalls += 1
         completions.append(completion)
@@ -44,8 +44,12 @@ final class MockForegroundSyncEngine: ForegroundSyncPerforming {
 
     /// - Returns: what the completion answered: whether the coordinator
     ///   queued a continuation to run at once.
+    /// A run that found something unless `foundNothing` says otherwise, so the periodic
+    /// interval stays at its base (`SyncCadencePolicy`).
     @discardableResult
-    func completeRequest(at index: Int, hasDurableContinuation: Bool) -> Bool {
-        completions[index](hasDurableContinuation)
+    func completeRequest(at index: Int, hasDurableContinuation: Bool, foundNothing: Bool = false) -> Bool {
+        completions[index](
+            ForegroundSyncRunSummary(hasDurableContinuation: hasDurableContinuation, foundNothing: foundNothing)
+        )
     }
 }

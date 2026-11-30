@@ -32,6 +32,23 @@ struct IncrementalSyncResult: Sendable {
     /// recovery, the initial-sync fallback, the app refresh's deferrals), whose
     /// GETs this does not read: they leave the wait as it was, never end it.
     var rateLimitEvidence: SyncRateLimitBackoff.Evidence = .none
+
+    /// A quiet run: no new message, no history record, no warning and nothing to follow. What
+    /// lets the foreground's periodic loop lengthen its interval while the app is not in front
+    /// (`SyncCadencePolicy`); anything else brings it back to the base interval.
+    ///
+    /// A warning counts as something found: a history recovery and an initial-sync fallback
+    /// report no counts but did list the mailbox, and a held run or a failed fetch is mail the
+    /// loop should ask about again at the base interval. What the missed-message check and label
+    /// reconciliation repair is not counted, since the result does not report it: a run in
+    /// which only they changed something reads as quiet.
+    var foundNothing: Bool {
+        newMessagesCount == 0
+            && labelChangesProcessed == 0
+            && !hadWarnings
+            && !needsFollowUp
+            && !hasDurableContinuation
+    }
 }
 
 enum IncrementalSyncAccountError: LocalizedError, Equatable {
