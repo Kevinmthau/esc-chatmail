@@ -968,7 +968,7 @@ final class MessagePersisterDispositionTests: XCTestCase {
             record.conversationId = conversation.id
             record.conversationURI = conversation.objectID.uriRepresentation().absoluteString
             record.remoteCommittedMessageId = remoteMessageID
-            record.remoteCommittedThreadId = OutboundSendRemoteState.isLocalMarker(remoteMessageID)
+            record.remoteCommittedThreadId = OutboundSendRecordState.Marker(storedValue: remoteMessageID) != nil
                 ? nil
                 : "remote-thread"
             try context.save()

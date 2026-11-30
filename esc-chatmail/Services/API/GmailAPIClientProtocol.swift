@@ -103,14 +103,6 @@ extension GmailAPIClientProtocol {
         try await batchModify(ids: ids, addLabelIds: addLabelIds, removeLabelIds: removeLabelIds)
     }
 
-    func sendMessage(mimeData: Data, threadId: String? = nil) async throws -> SendMessageResponse {
-        try await sendMessage(
-            mimeData: mimeData,
-            threadId: threadId,
-            beforeTransmission: {}
-        )
-    }
-
     func listHistory(startHistoryId: String, pageToken: String? = nil, maxResults: Int? = nil) async throws -> HistoryResponse {
         try await listHistory(startHistoryId: startHistoryId, pageToken: pageToken, maxResults: maxResults)
     }

@@ -2481,7 +2481,7 @@ private final class InFlightComposeSendService: ComposeSendServicing, @unchecked
         references: [String],
         originalMessage: QuotedMessage?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         try await beforeTransmission()
@@ -2496,7 +2496,7 @@ private final class InFlightComposeSendService: ComposeSendServicing, @unchecked
         subject: String?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
         inlineAttachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         try await beforeTransmission()
@@ -2626,7 +2626,7 @@ private final class PreBarrierFailingSendService: ComposeSendServicing, @uncheck
         references: [String],
         originalMessage: QuotedMessage?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         lock.withLock { _sendReplyCallCount += 1 }
@@ -2648,7 +2648,7 @@ private final class PreBarrierFailingSendService: ComposeSendServicing, @uncheck
         subject: String?,
         attachmentInfos: [GmailSendService.AttachmentInfo],
         inlineAttachmentInfos: [GmailSendService.AttachmentInfo],
-        messageId: String?,
+        messageId: String,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> GmailSendService.SendResult {
         throw GmailSendService.SendError.apiError("Unexpected new-message send")
