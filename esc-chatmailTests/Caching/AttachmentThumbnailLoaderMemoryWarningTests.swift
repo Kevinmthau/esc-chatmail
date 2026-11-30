@@ -141,6 +141,69 @@ final class AttachmentThumbnailLoaderMemoryWarningTests: XCTestCase {
         XCTAssertNotNil(loader.image)
     }
 
+    // Revert-check, for each of these four: the `isShown = true` in
+    // `AttachmentThumbnailLoader.load` (the first two) or `loadDownsampled` (the last two).
+    // Without it a loader a view shows (a photo bubble, a PDF card, a draft's thumbnail, a grid
+    // cell) is taken for gone, and a warning drops its image on screen.
+    func testMemoryWarningPurge_afterAPreviewLoad_keepsTheImage() async throws {
+        try await assertKeepsItsImageThroughAPurge(reloadingAfterACancel: false, show: loadPreview)
+    }
+
+    func testMemoryWarningPurge_afterAPreviewLoadCancelledAndAskedAgain_keepsTheImage() async throws {
+        try await assertKeepsItsImageThroughAPurge(reloadingAfterACancel: true, show: loadPreview)
+    }
+
+    func testMemoryWarningPurge_afterADownsampledLoad_keepsTheImage() async throws {
+        try await assertKeepsItsImageThroughAPurge(reloadingAfterACancel: false, show: loadDownsampledPreview)
+    }
+
+    func testMemoryWarningPurge_afterADownsampledLoadCancelledAndAskedAgain_keepsTheImage() async throws {
+        try await assertKeepsItsImageThroughAPurge(reloadingAfterACancel: true, show: loadDownsampledPreview)
+    }
+
+    private static let previewAttachmentID = "local_purge_preview"
+    private static let previewPath = "Previews/local_purge_preview.jpg"
+
+    private func loadPreview(_ loader: AttachmentThumbnailLoader) {
+        loader.load(attachmentId: Self.previewAttachmentID, previewPath: Self.previewPath)
+    }
+
+    private func loadDownsampledPreview(_ loader: AttachmentThumbnailLoader) {
+        loader.loadDownsampled(
+            attachmentId: Self.previewAttachmentID,
+            localPath: nil,
+            previewPath: Self.previewPath,
+            targetSize: CGSize(width: 200, height: 200),
+            isImage: true
+        )
+    }
+
+    /// A view's load (and, where asked, a cancel and the same load again, as a row scrolled away
+    /// and back), then a purge: the image is still there.
+    private func assertKeepsItsImageThroughAPurge(
+        reloadingAfterACancel: Bool,
+        show: (AttachmentThumbnailLoader) -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let jpeg = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 1_600, height: 1_200)])
+        let center = NotificationCenter()
+        let loader = AttachmentThumbnailLoader(
+            cache: AttachmentCacheActor(loadAttachmentData: { _ in jpeg }, memoryWarningPurgeCenter: NotificationCenter()),
+            memoryWarningPurgeCenter: center
+        )
+        show(loader)
+        await waitUntil(file: file, line: line) { loader.image != nil }
+        if reloadingAfterACancel {
+            loader.cancel()
+            show(loader)
+        }
+
+        await postPurgeAndDrainTheMainQueue(on: center)
+
+        XCTAssertNotNil(loader.image, file: file, line: line)
+    }
+
     // MARK: - The cache's post
 
     // Revert-check: the post in `AttachmentCacheActor.handleMemoryWarning`. Without it no loader
@@ -187,7 +250,7 @@ final class AttachmentThumbnailLoaderMemoryWarningTests: XCTestCase {
     func testLoadDownsampled_previewFallback_decodesThePreviewToCoverTheTarget() async throws {
         let jpeg = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 1_600, height: 1_200)])
         let loader = AttachmentThumbnailLoader(
-            cache: AttachmentCacheActor(loadAttachmentData: { _ in jpeg }),
+            cache: AttachmentCacheActor(loadAttachmentData: { _ in jpeg }, memoryWarningPurgeCenter: NotificationCenter()),
             memoryWarningPurgeCenter: NotificationCenter()
         )
         let target = CGSize(width: 200, height: 200)
@@ -207,5 +270,45 @@ final class AttachmentThumbnailLoaderMemoryWarningTests: XCTestCase {
         XCTAssertLessThan(expected, 1_600)
         let pixelSize = try XCTUnwrap(loader.image).pixelSize
         XCTAssertEqual(max(pixelSize.width, pixelSize.height), expected)
+    }
+
+    // Revert-check: the `previewDecodeSize ??` of the preview fallback in
+    // `AttachmentThumbnailLoader.loadDownsampled`. The preview is then decoded to the current
+    // 120-point target, smaller than the widest frame, and a window that widens draws it soft.
+    func testLoadDownsampled_previewFallback_decodesToTheDecodeSizeItIsGiven() async throws {
+        let jpeg = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 1_600, height: 1_200)])
+        let loader = AttachmentThumbnailLoader(
+            cache: AttachmentCacheActor(loadAttachmentData: { _ in jpeg }, memoryWarningPurgeCenter: NotificationCenter()),
+            memoryWarningPurgeCenter: NotificationCenter()
+        )
+        let widestFrame = try XCTUnwrap(ThumbnailDecodeSize(points: CGSize(width: 400, height: 300), displayScale: 2))
+
+        loader.loadDownsampled(
+            attachmentId: "local_bubble_fallback",
+            localPath: nil,
+            previewPath: "Previews/local_bubble_fallback.jpg",
+            targetSize: CGSize(width: 120, height: 90),
+            isImage: true,
+            previewDecodeSize: widestFrame
+        )
+        await waitUntil { loader.image != nil }
+
+        let pixelSize = try XCTUnwrap(loader.image).pixelSize
+        XCTAssertEqual(
+            max(pixelSize.width, pixelSize.height),
+            widestFrame.longerSide(forSourceOf: CGSize(width: 1_600, height: 1_200))
+        )
+    }
+
+    /// The bubble is a view, so that it names its widest frame to the fallback is pinned from
+    /// source.
+    ///
+    /// Revert-check: drop `previewDecodeSize:` from `ImageAttachmentBubble`'s `loadDownsampled`.
+    func testImageBubble_flattenedImageFallback_namesItsWidestFrame() throws {
+        let source = try repositorySource("esc-chatmail/Views/Components/Attachments/ImageAttachmentBubble.swift")
+        let call = try XCTUnwrap(source.range(of: "thumbnailLoader.loadDownsampled("))
+        let rest = source[call.upperBound...]
+        let close = try XCTUnwrap(rest.range(of: "\n            )"))
+        XCTAssertTrue(rest[..<close.lowerBound].contains("previewDecodeSize: previewDecodeSize"))
     }
 }
