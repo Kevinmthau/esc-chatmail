@@ -39,7 +39,9 @@ final class AttachmentOnDemandDownloadSourceTests: XCTestCase {
 
         XCTAssertFalse(source.contains("func schedulePendingAttachmentDownloads"))
         XCTAssertFalse(source.contains("func enqueueAllPendingAttachments"))
-        XCTAssertTrue(source.contains("func downloadAttachmentIfNeeded(for attachment: Attachment) async"))
+        // The on-demand entry point, which also takes the slot priority now
+        // (`AttachmentDownloadSlots`).
+        XCTAssertTrue(source.contains("func downloadAttachmentIfNeeded(\n        for attachment: Attachment,"))
     }
 
     private func repoFile(_ relativePath: String) -> URL {

@@ -56,7 +56,7 @@ struct AttachmentGridItem: View {
             )
             if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
                 Task {
-                    await downloader.downloadAttachmentIfNeeded(for: attachment)
+                    await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
                 }
             }
         }

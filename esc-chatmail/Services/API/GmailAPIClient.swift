@@ -209,9 +209,10 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// Derived from `session`'s configuration, as `sendSession` is, so an injected
     /// `StubURLProtocol` session keeps its protocol classes and no test reaches the network. Its
     /// idle timer is `NetworkConfig.attachmentTransferIdleTimeout` and its whole-transfer cap
-    /// `attachmentTransferResourceTimeout`, one number, not one scaled to the attachment's size as
-    /// the review proposed: a resource timeout belongs to a session's configuration, so scaling
-    /// it would take a session, and its connection pool, for every download. It does not wait
+    /// `attachmentTransferResourceTimeout`, one number: a resource timeout belongs to a session's
+    /// configuration, so scaling it would take a session, and its connection pool, for every
+    /// download. The cap scaled to an attachment's size is the downloader's, a deadline around
+    /// each transfer under this one (`AttachmentTransferDeadline`). It does not wait
     /// for connectivity, so an attachment
     /// shown offline fails at once and is asked for again at its next showing. Never a
     /// background configuration: a sign-out drains every download
