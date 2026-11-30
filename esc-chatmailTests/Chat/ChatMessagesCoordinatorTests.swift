@@ -1582,6 +1582,134 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         ) { _ in XCTFail("A change of text size at the end of a historical window must not follow") }
     }
 
+    /// A slow scroll into history (half a point a report, so no single report reads as one)
+    /// during a live follow ends the follow: the reader is scrolling with the anchor off
+    /// screen. A resize a minute later then finds no follow to follow on from, and leaves the
+    /// reader where they scrolled. Found by the review's probe of bd8b8de8: the follow stayed
+    /// armed, and the resize pulled the reader 100 points down.
+    ///
+    /// Revert-check: dropping `|| isReaderScrolling` from the `.following` branch of
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` scrolls on the resize.
+    func testSlowDriftDuringALiveFollow_endsIt_soALaterResizeScrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -220,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { _ in XCTFail("The scroll landing at the bottom must not scroll again") }
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+
+        coordinator.handleUserScrollPhaseChange(isUserDriven: true) { _ in
+            XCTFail("Entering a user-driven phase must not scroll")
+        }
+        for step in 1...200 {
+            clock.now += 0.01
+            coordinator.handleBottomAnchorGeometryUpdate(
+                isBottomAnchorVisible: false,
+                contentMinY: -220 + CGFloat(step) * 0.5,
+                contentHeight: 300,
+                viewportHeight: 80,
+                viewportWidth: 390
+            ) { anchorSteps.append($0) }
+        }
+        coordinator.handleUserScrollPhaseChange(isUserDriven: false) { anchorSteps.append($0) }
+
+        clock.now += 60
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -120,
+            contentHeight: 300,
+            viewportHeight: 70,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll], "The reader stays where they scrolled")
+    }
+
+    /// The same drift while a follow scroll is being checked ends the follow too, and its check
+    /// does not retry the scroll. On main the check retried and scrolled back (the review's
+    /// probe).
+    ///
+    /// Revert-check: dropping `!isReaderScrolling` from the `.checkingAfterScroll` branch of
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` lets the check retry.
+    func testSlowDriftDuringAFollowScrollsCheck_endsIt_withNoRetry() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+
+        coordinator.handleUserScrollPhaseChange(isUserDriven: true) { _ in
+            XCTFail("Entering a user-driven phase must not scroll")
+        }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -199.5,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        // Gives the check, whose sleep the coordinator here answers at once, its turn.
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll], "No retry: \(anchorSteps)")
+    }
+
+    /// A follow parked waiting for growth (its scroll and retry both left the anchor off
+    /// screen) ends when the reader scrolls, and the growth in that report is not followed.
+    ///
+    /// Revert-check: dropping `|| isReaderScrolling` from the `.waitingForGrowth` branch of
+    /// `ChatMessagesCoordinator.handleBottomAnchorGeometryUpdate` scrolls on that growth.
+    func testReaderScrollingWhileAFollowWaitsForGrowth_endsIt() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        reportRestingAtBottom(coordinator, viewportWidth: 390, viewportHeight: 100)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 300,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+        // The scroll's check and its retry's both find the anchor still off screen.
+        await waitUntil { anchorSteps.count == 2 }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(anchorSteps.count, 2, "\(anchorSteps)")
+
+        coordinator.handleUserScrollPhaseChange(isUserDriven: true) { _ in
+            XCTFail("Entering a user-driven phase must not scroll")
+        }
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 360,
+            viewportHeight: 80,
+            viewportWidth: 390
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps.count, 2, "The growth is not followed while the reader scrolls: \(anchorSteps)")
+    }
+
     /// A report of the resting reader at the bottom carrying the viewport's size, the size the
     /// next report's is compared with. The helper's own reports carry none.
     private func reportRestingAtBottom(

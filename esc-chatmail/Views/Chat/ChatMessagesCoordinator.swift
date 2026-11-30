@@ -961,6 +961,15 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
         }
 
+        // The reader is scrolling: a user-driven scroll phase (a trackpad, a wheel, a fling)
+        // or a finger on the transcript. With the anchor off screen that ends a follow
+        // whatever this report's own delta: each report is compared with the one before it,
+        // so a slow drift of half a point a report never read as a scroll into history, and
+        // the follow it should have ended stayed armed, then scrolled back to the bottom at
+        // the next growth, its check's retry or a later resize (the review of bd8b8de8,
+        // measured by probe; the check's retry was so on main already).
+        let isReaderScrolling = isTrackedScrollPhaseUserDriven || isUserScrollInteractionActive
+
         switch postRevealBottomFollowState {
         case .following(let follow):
             guard now() < follow.deadline else {
@@ -977,7 +986,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
 
-            if contentMovedTowardHistory {
+            if contentMovedTowardHistory || isReaderScrolling {
                 cancelPostRevealBottomFollowForNonLayoutScroll()
                 return
             }
@@ -1005,7 +1014,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 )
                 return
             }
-            guard !contentMovedTowardHistory else {
+            guard !contentMovedTowardHistory, !isReaderScrolling else {
                 cancelPostRevealBottomFollowForNonLayoutScroll()
                 return
             }
@@ -1032,7 +1041,7 @@ final class ChatMessagesCoordinator: ObservableObject {
                 postRevealBottomFollowState = .following(slidFollow)
                 return
             }
-            if contentMovedTowardHistory {
+            if contentMovedTowardHistory || isReaderScrolling {
                 cancelPostRevealBottomFollowForNonLayoutScroll()
                 return
             }
