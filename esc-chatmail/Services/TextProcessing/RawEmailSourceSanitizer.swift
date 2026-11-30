@@ -163,7 +163,7 @@ enum RawEmailSourceSanitizer {
     ) -> String? {
         let lines = text.components(separatedBy: .newlines)
         let boundary = extractBoundary(from: text)
-        let knownBoundaries = extractKnownBoundaries(from: text)
+        let knownBoundaries = MIMEBoundaryPrefixes(extractKnownBoundaries(from: text))
 
         var index = 0
         while index < lines.count {
@@ -311,7 +311,7 @@ enum RawEmailSourceSanitizer {
     private static func stripMimeScaffolding(from text: String) -> String {
         let lines = text.components(separatedBy: .newlines)
         let boundary = extractBoundary(from: text)
-        let knownBoundaries = extractKnownBoundaries(from: text)
+        let knownBoundaries = MIMEBoundaryPrefixes(extractKnownBoundaries(from: text))
 
         var cleanedLines: [String] = []
         var skipContinuationLine = false
@@ -475,22 +475,18 @@ enum RawEmailSourceSanitizer {
         character.isLetter || character.isNumber || "'()+_,-./:=?".contains(character)
     }
 
+    /// Whether `line` is a boundary line of the preferred boundary or of any the source declares.
+    /// The declared ones are asked through a trie (`MIMEBoundaryPrefixes`), a line's length at
+    /// most: a loop over them for every line was quadratic in a source that declares many.
     private static func isAnyBoundaryLine(
         _ line: String,
         preferredBoundary: String?,
-        knownBoundaries: Set<String>
+        knownBoundaries: MIMEBoundaryPrefixes
     ) -> Bool {
         if let preferredBoundary, isBoundaryLine(line, boundary: preferredBoundary) {
             return true
         }
-
-        for boundary in knownBoundaries where boundary != preferredBoundary {
-            if isBoundaryLine(line, boundary: boundary) {
-                return true
-            }
-        }
-
-        return false
+        return knownBoundaries.matches(line)
     }
 
     private static func isHeaderLine(_ line: String) -> Bool {
