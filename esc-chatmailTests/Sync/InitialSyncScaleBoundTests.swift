@@ -333,6 +333,52 @@ final class InitialSyncScaleBoundTests: XCTestCase {
         XCTAssertEqual(advanced, "history-500")
     }
 
+    /// A held completion whose failing set could not be staged (the ledger read in
+    /// `recordFailure` failed) freezes the window alone, and the next attempt, in a new
+    /// orchestrator and tracker as after a relaunch (no in-memory latch), lists the window
+    /// again and asks for the failed message again. Kept as an ended listing, that attempt
+    /// listed nothing, found no ledger row and advanced past "m1", which was never stored.
+    ///
+    /// Revert-check: stage `.heldCompletion` whatever `failuresReachedTheLedger` says in
+    /// `InitialSyncOrchestrator.performSync`'s held branch (the second attempt lists nothing
+    /// and advances to "history-500").
+    @MainActor
+    func testPerformSync_heldCompletionWhoseFailuresWereNotStaged_listsTheWindowAgain() async throws {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 - 3600, forKey: "installTimestamp")
+        configureMailbox(pages: [["m1"], ["m2"]])
+        apiClient.getMessageErrors["m1"] = APIError.timeout
+        // The up-front ledger read and the completion's go through; `recordFailure`'s fails.
+        let ledgerFailingContext = EntityFetchFailingContext(
+            failingEntityName: "AbandonedSyncMessage",
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            succeedingFirst: 2
+        )
+
+        let held = try await makeOrchestrator(makeSyncContext: { ledgerFailingContext }).performSync { _, _ in }
+
+        XCTAssertTrue(held.hadWarnings)
+        XCTAssertGreaterThan(ledgerFailingContext.failedFetches, 0, "Positive control: the staging read failed")
+        let heldHistoryId = await fetchAccountHistoryId()
+        XCTAssertNil(heldHistoryId)
+        let frozen = try await SyncWindowCheckpointStore.initialSync.load(
+            accountEmail: Self.myEmail,
+            in: coreDataStack.newBackgroundContext()
+        )
+        XCTAssertNotNil(frozen?.windowStart, "Positive control: the window is frozen")
+        XCTAssertNil(frozen?.progress, "Nothing durable names the failure, so the listing is not kept")
+
+        await ModificationTracker.shared.reset()
+        let listedBefore = apiClient.listMessagesCallCount
+        let fetchedBefore = apiClient.getMessageCalledIds.count
+        let retry = try await makeOrchestrator().performSync { _, _ in }
+
+        XCTAssertGreaterThan(apiClient.listMessagesCallCount - listedBefore, 0, "The window is listed again")
+        XCTAssertTrue(apiClient.getMessageCalledIds.dropFirst(fetchedBefore).contains("m1"))
+        XCTAssertTrue(retry.hadWarnings)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertNil(historyId, "Still failing, so still held")
+    }
+
     /// A resumed initial sync advances to its first attempt's watermark, so
     /// the last-sync time it records is that listing's start, not the time
     /// it finished: recovery's and reconciliation's windows are measured

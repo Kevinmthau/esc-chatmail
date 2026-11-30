@@ -37,7 +37,12 @@ import CoreData
 /// - **A stored `Message` row has its ID.** Only committed rows count.
 ///
 /// Why a stored ID needs no fetch: had the earlier run advanced, its stored rows would not
-/// have been fetched again either. Its other changes are history the slice carries, label changes
+/// have been fetched again either. What a skip loses is the refetch's re-derivation of the
+/// row: for a held replay every ID was attempted, but a run that died part-way may never
+/// have reached a row stored before the slice, or may have reached one and failed to
+/// update it (an update-path `.failed` or `.lookupFailed`, a failed delete of a message
+/// now in an excluded mailbox) before it staged the ledger. The label phase still applies
+/// every fact of the slice's history to such a row; only the full payload is not read again. Its other changes are history the slice carries, label changes
 /// and deletions, which the label phase applies to the stored row with or without a fetch.
 /// A skipped ID was not attempted: it is in no bucket of the run's result, is not counted as
 /// persisted (so it never ends the storage backoff, `SyncStorageBackoff`), and holds nothing.

@@ -3759,6 +3759,75 @@ final class IncrementalSyncCursorTests: XCTestCase {
         XCTAssertEqual(advanced, "7777")
     }
 
+    /// A held recovery whose failing set could not be staged (the ledger read in
+    /// `recordFailure` failed) freezes its window alone, so the next attempt lists the
+    /// window again and asks for the failed message again, and holds while it still fails.
+    /// Kept as an ended listing, that attempt listed nothing, found no ledger row and
+    /// advanced past "r1", which was never stored (the review of sync-engine#5).
+    ///
+    /// Revert-check: stage `.heldCompletion` whatever `failuresReachedTheLedger` says in
+    /// `performHistoryRecoverySync`'s held branch (the second attempt lists nothing and
+    /// advances to "7777").
+    @MainActor
+    func testHeldRecoveryWhoseFailuresWereNotStaged_listsItsWindowAgain() async throws {
+        apiClient.listHistoryError = APIError.historyIdExpired
+        apiClient.setMessageListWithPagination([["r1"]], pageTokens: [nil])
+        apiClient.getMessageErrors["r1"] = APIError.timeout
+        apiClient.profileResponse = GmailProfile(
+            emailAddress: Self.myEmail,
+            messagesTotal: 1,
+            threadsTotal: 1,
+            historyId: "7777"
+        )
+        // Recovery's up-front ledger read goes through; `recordFailure`'s fails.
+        let ledgerFailingContext = EntityFetchFailingContext(
+            failingEntityName: "AbandonedSyncMessage",
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator,
+            succeedingFirst: 1
+        )
+        var contextCount = 0
+        // The incremental run's own context first; recovery builds the second.
+        let sut = makeOrchestrator(makeSyncContext: { [coreDataStack] in
+            contextCount += 1
+            return contextCount == 1 ? coreDataStack!.newBackgroundContext() : ledgerFailingContext
+        })
+
+        let held = try await sut.performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertTrue(held.needsFollowUp)
+        XCTAssertGreaterThan(ledgerFailingContext.failedFetches, 0, "Positive control: the staging read failed")
+        let latched = await failureTracker.hasUnstagedFailingSet
+        XCTAssertTrue(latched, "Positive control: the failing set never reached the ledger")
+        let heldHistoryId = await fetchAccountHistoryId()
+        XCTAssertEqual(heldHistoryId, Self.startingHistoryId)
+        let frozen = try await SyncWindowCheckpointStore.historyRecovery.load(
+            accountEmail: Self.myEmail,
+            in: coreDataStack.newBackgroundContext()
+        )
+        XCTAssertNotNil(frozen, "Positive control: the window is frozen")
+        XCTAssertNil(frozen?.progress, "Nothing durable names the failure, so the listing is not kept")
+
+        apiClient.listHistoryError = APIError.historyIdExpired
+        await ModificationTracker.shared.reset()
+        let listedBefore = apiClient.listMessagesCallCount
+        let fetchedBefore = apiClient.getMessageCalledIds.count
+        let retry = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        XCTAssertGreaterThan(apiClient.listMessagesCallCount - listedBefore, 0, "The window is listed again")
+        XCTAssertTrue(apiClient.getMessageCalledIds.dropFirst(fetchedBefore).contains("r1"))
+        XCTAssertTrue(retry.needsFollowUp)
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, Self.startingHistoryId, "Still failing, so still held")
+        let rows = await fetchLedgerRows()
+        XCTAssertEqual(rows.map(\.gmailMessageId), ["r1"], "The retry staged what the first could not")
+    }
+
     /// A resumed recovery advances to its first attempt's watermark, so the
     /// last-sync time it records is that listing's start. Recorded as the
     /// time it finished, a recovery after the watermark's history expired
@@ -4164,6 +4233,29 @@ final class IncrementalSyncCursorTests: XCTestCase {
             defaults.string(forKey: SyncConfig.lastAttemptedHistorySliceKey),
             "The advancing run removes the attempt"
         )
+    }
+
+    /// A slice with nothing to fetch records no attempt and removes none: a quiet run
+    /// writes nothing for the marker (background-energy#4's rule, from the review of
+    /// sync-persist-path#3).
+    ///
+    /// Revert-check: record the attempt whatever the slice holds in
+    /// `IncrementalSyncOrchestrator` (a write and a removal), or drop the guard in
+    /// `HistorySliceAttemptMarker.forgetAttempt` (a removal).
+    @MainActor
+    func testQuietSlice_writesNoAttempt() async throws {
+        let recording = try XCTUnwrap(KeyWriteRecordingDefaults(suiteName: suiteName))
+        defaults = recording
+        configureQuietHistory()
+
+        _ = try await makeOrchestrator().performSync(
+            progressHandler: { _, _ in },
+            initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+        )
+
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, "2000", "Positive control: the run advanced")
+        XCTAssertEqual(recording.writes(of: SyncConfig.lastAttemptedHistorySliceKey), 0)
     }
 
     /// An attempt is of one position: the cursor and the continuation token it listed from.
@@ -4874,5 +4966,27 @@ private final class SyncContextRecorder: @unchecked Sendable {
         }
         observer = nil
         lock.withLock { isRecording = false }
+    }
+}
+
+/// A defaults suite that counts the writes and removals of each key.
+///
+/// `@unchecked Sendable`: `lock` guards `counts`; `UserDefaults` is thread-safe.
+private final class KeyWriteRecordingDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [String: Int] = [:]
+
+    func writes(of key: String) -> Int {
+        lock.withLock { counts[key, default: 0] }
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.withLock { counts[defaultName, default: 0] += 1 }
+        super.set(value, forKey: defaultName)
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        lock.withLock { counts[defaultName, default: 0] += 1 }
+        super.removeObject(forKey: defaultName)
     }
 }

@@ -233,17 +233,18 @@ final class InitialSyncOrchestrator {
                 context: context
             )
             if completion.advancePlan?.shouldAdvance != true {
-                // Held: the window stays, and its listing is staged as ended,
-                // in this same final save, so the retry lists nothing and
-                // retries the ledger, where this run's failures are now, and
-                // advances to the first attempt's watermark
-                // (`PagedSyncProgress.heldCompletion`).
+                // Held: the window stays, in this same final save. Its listing
+                // is kept, ended, only where this run's failing set reached the
+                // ledger (`PagedSyncProgress.heldCompletion`), so the retry lists
+                // nothing, retries the ledger and advances to the first attempt's
+                // watermark. Where it could not be staged (`hasUnstagedFailingSet`)
+                // the window is frozen alone and listed again, as in the recovery.
+                let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
                 try await windowCheckpointStore.stageFreeze(
                     windowStart: listing.windowStart,
-                    progress: .heldCompletion(
-                        watermarkHistoryId: cursorHistoryId,
-                        listingStartedAt: listingStartedAt
-                    ),
+                    progress: failuresReachedTheLedger
+                        ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
+                        : nil,
                     accountEmail: profile.emailAddress,
                     in: context
                 )

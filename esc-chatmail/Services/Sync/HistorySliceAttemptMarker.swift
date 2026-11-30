@@ -10,9 +10,11 @@ import Foundation
 /// does not: a run killed, expired, cancelled or aborted before its final save stages no
 /// strike, and its batch saves had already stored part of the slice.
 ///
-/// A run whose save advanced its cursor or staged its continuation removes it, so it names
-/// only a slice whose run never committed. A value left behind (a removal a kill overtook)
-/// names a position no later run lists from. It is account data and
+/// It is recorded only for a slice with messages to fetch, and a run whose save advanced
+/// its cursor or staged its continuation removes it. So it names a slice no run has
+/// advanced past: one whose run never committed, or a held one (which commits and keeps
+/// it, though its strikes make the replay anyway). A value left behind (a removal a kill
+/// overtook) names a position no later run lists from. It is account data and
 /// `AuthSession.clearAccountScopedSyncDefaults` removes it.
 struct HistorySliceAttemptMarker {
     /// `UserDefaults` is thread-safe but not `Sendable`, as on `SyncReconciliation`.
@@ -34,7 +36,9 @@ struct HistorySliceAttemptMarker {
         defaults.set(position, forKey: SyncConfig.lastAttemptedHistorySliceKey)
     }
 
+    /// Writes only where there is something to remove, so a quiet run writes nothing.
     func forgetAttempt() {
+        guard defaults.object(forKey: SyncConfig.lastAttemptedHistorySliceKey) != nil else { return }
         defaults.removeObject(forKey: SyncConfig.lastAttemptedHistorySliceKey)
     }
 }

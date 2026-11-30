@@ -400,7 +400,11 @@ final class IncrementalSyncOrchestrator {
             )
             let sliceAttempts = HistorySliceAttemptMarker(defaults: defaults)
             let isReplay = activeStrikes.count > 0 || sliceAttempts.wasAttempted(slicePosition)
-            sliceAttempts.recordAttempt(slicePosition)
+            // Only a slice with messages to fetch is one a replay can save fetches on;
+            // a quiet run writes nothing (background-energy#4).
+            if !historyResult.newMessageIds.isEmpty {
+                sliceAttempts.recordAttempt(slicePosition)
+            }
             let replayPartition = await SliceReplayFilter.partition(
                 historyResult.newMessageIds,
                 isReplay: isReplay,
@@ -1148,16 +1152,21 @@ final class IncrementalSyncOrchestrator {
                 )
                 try await messagePersister.setAccountHistoryId(cursorHistoryId, in: context)
             } else {
-                // A held recovery keeps its frozen window and its listing,
-                // ended, so the retry lists nothing and retries the ledger,
-                // where its failures are now, and advances to the first
-                // attempt's watermark (`PagedSyncProgress.heldCompletion`).
+                // A held recovery keeps its frozen window. Its listing is kept,
+                // ended, only where this run's failing set reached the ledger
+                // (`PagedSyncProgress.heldCompletion`): the retry then lists
+                // nothing, retries the ledger and advances to the first
+                // attempt's watermark. Where the ledger could not be read to
+                // stage them (`hasUnstagedFailingSet`), nothing durable names
+                // the failures, so the window is frozen alone and the retry
+                // lists it again from its first page; this save's checkpoint
+                // carries that across a relaunch, as the in-memory latch would not.
+                let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
                 try await recoveryWindowCheckpointStore.stageFreeze(
                     windowStart: listing.windowStart,
-                    progress: .heldCompletion(
-                        watermarkHistoryId: cursorHistoryId,
-                        listingStartedAt: listingStartedAt
-                    ),
+                    progress: failuresReachedTheLedger
+                        ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
+                        : nil,
                     accountEmail: accountEmail,
                     in: context
                 )
