@@ -296,6 +296,12 @@ struct AttachmentPaths {
         return "remote_\(hashString.prefix(40))"
     }
     
+    /// The name, less its extension, of the files `originalPath(idOrUUID:ext:)` and
+    /// `previewPath(idOrUUID:ext:)` store an attachment under.
+    static func storageFileStem(idOrUUID: String) -> String {
+        sanitizeFilename(idOrUUID)
+    }
+
     private static func sanitizeFilename(_ id: String) -> String {
         // If the ID is too long (>50 chars), use a hash instead
         // iOS has a 255 byte filename limit, but we want to be conservative

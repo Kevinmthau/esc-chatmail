@@ -274,9 +274,9 @@ private enum ProductionParticipantCacheAccountTransition {
 /// send-as addresses). Both are built from the stored `Account` row, so they are
 /// invalidated wherever that row goes: in `performDurableLocalCleanup`, right after
 /// `resetCoreDataStore`, which every store reset of an account transition goes through
-/// (the removal paths and a sign-in over another account's store alike), and at the four
-/// removal paths' own earlier call. The launch-time resets go another way and invalidate
-/// nothing (the launch screen's Reset Mailbox, the recovery ladder's
+/// (the removal paths and a sign-in over another account's store alike), and once earlier in
+/// the body the four removal paths share (`removeAccountState`). The launch-time resets go
+/// another way and invalidate nothing (the launch screen's Reset Mailbox, the recovery ladder's
 /// `resetStoreAfterLoadFailure`, the fresh-install cleanup's `destroyAndReloadAsync`):
 /// each runs before any session is published, in a process whose alias actors have loaded
 /// nothing yet, which is why one call site here is enough. Until
@@ -1015,44 +1015,15 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         // their reconciliation rows until the drain below has completed. A
         // process restart observes the marker and resumes the same ordered
         // drain-before-destruction path.
-        await syncRunCoordinator.beginQuiescence()
-        await outboundTaskRegistry.cancelAndAwaitAll()
-        await resetPendingActionRetryState()
-        resetSyncStorageState()
-        await clearParticipantCaches()
-        signOutGoogleSession()
-        currentUser = nil
-        userEmail = nil
-        userName = nil
-        isAuthenticated = false
-        requiresReauthentication = false
-        accessToken = nil
-        clearAccountScopedSyncDefaults()
-
-        // Clear the sign-in flag
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
-        BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
-        // Disarm pending background sync wakes. This runs after
-        // isAuthenticated is false and inside quiescence, so neither the
-        // scene handler nor an in-flight background run can re-arm a request
-        // behind this sweep: the scene arm re-checks its auth gate in the
-        // same MainActor slice as its submits, so it either submitted before
-        // this sweep (and is swept here) or observes the dropped flag and
-        // arms nothing.
-        cancelBackgroundTaskRequests()
-
-        // Clear conversation cache to prevent leaking previous user's data
-        clearConversationCaches()
-        await invalidateAccountAliasCaches()
-
-        // Clear attachment downloader tracking data
-        await cleanupDownloads()
-
-        await completeDurableLocalCleanupForAccountRemoval(
-            failureMessage: "Failed to clear Core Data during sign-out",
-            removalRequest: removalRequest
+        await removeAccountState(
+            clearingSession: .signedOutFields,
+            destructiveCleanup: {
+                await self.completeDurableLocalCleanupForAccountRemoval(
+                    failureMessage: "Failed to clear Core Data during sign-out",
+                    removalRequest: removalRequest
+                )
+            }
         )
-        await syncRunCoordinator.endQuiescence()
         Log.info("Sign-out cleanup completed", category: .auth)
         return true
     }
@@ -1267,59 +1238,35 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         // Keep admitted sends and their durable ambiguity records intact until
         // every live outbound owner has reconciled and released its reservation.
-        await syncRunCoordinator.beginQuiescence()
-        await outboundTaskRegistry.cancelAndAwaitAll()
-        await resetPendingActionRetryState()
-        resetSyncStorageState()
-        await clearParticipantCaches()
-
-        // Capture the old credential before local SDK sign-out clears it. Use
-        // a bounded token-based request below instead of GIDSignIn.disconnect:
-        // the SDK callback has no finite bound and can mutate global sign-in
-        // state after a new account authenticates.
-        let revocationToken = refreshToken ?? accessToken
-        signOutGoogleSession()
-
-        // Clear local state immediately
-        currentUser = nil
-        userEmail = nil
-        userName = nil
-        isAuthenticated = false
-        requiresReauthentication = false
-        accessToken = nil
-        // Clear account-scoped sync state before the remote disconnect:
-        // revocation can fail, but a later sign-in must never inherit this
-        // account's sync strikes or its "we synced recently" timestamps.
-        clearAccountScopedSyncDefaults()
-
-        // Clear the sign-in flag
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
-        BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
-        cancelBackgroundTaskRequests()
-
-        // Clear conversation cache to prevent leaking previous user's data
-        clearConversationCaches()
-        await invalidateAccountAliasCaches()
-
-        // Clear attachment downloader tracking data
-        await cleanupDownloads()
-
-        await completeDurableLocalCleanupForAccountRemoval(
-            failureMessage: "Failed to clear Core Data during disconnect",
-            removalRequest: removalRequest
-        )
-
-        let disconnectError: Error?
-        do {
-            guard let revocationToken, !revocationToken.isEmpty else {
-                throw AuthError.noAccessToken
+        var revocationToken: String?
+        var disconnectError: Error?
+        await removeAccountState(
+            clearingSession: .signedOutFields,
+            beforeGoogleSignOut: {
+                // Capture the old credential before local SDK sign-out clears it. Use
+                // a bounded token-based request below instead of GIDSignIn.disconnect:
+                // the SDK callback has no finite bound and can mutate global sign-in
+                // state after a new account authenticates.
+                revocationToken = self.refreshToken ?? self.accessToken
+            },
+            destructiveCleanup: {
+                await self.completeDurableLocalCleanupForAccountRemoval(
+                    failureMessage: "Failed to clear Core Data during disconnect",
+                    removalRequest: removalRequest
+                )
+            },
+            beforeEndingQuiescence: {
+                do {
+                    guard let revocationToken, !revocationToken.isEmpty else {
+                        throw AuthError.noAccessToken
+                    }
+                    try await self.revokeGoogleToken(revocationToken)
+                    disconnectError = nil
+                } catch {
+                    disconnectError = error
+                }
             }
-            try await revokeGoogleToken(revocationToken)
-            disconnectError = nil
-        } catch {
-            disconnectError = error
-        }
-        await syncRunCoordinator.endQuiescence()
+        )
         Log.info("Disconnect cleanup completed", category: .auth)
 
         if let disconnectError {
@@ -2105,6 +2052,101 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         StoreRecoveryResetMarker.clear(in: userDefaults)
     }
 
+    /// How a removal path clears the session's own state at its step of `removeAccountState`.
+    private enum AccountRemovalSessionClear {
+        /// The six fields, the hold left alone: the sign-outs clear the hold when they register
+        /// their removal request (`registerAccountRemovalRequest`), and the interrupted account
+        /// removal runs inside the restore, which decides the hold where it ends.
+        case signedOutFields
+        /// `clearAuthState()`, which clears the hold too: the interrupted credential cleanup.
+        case authState
+    }
+
+    /// The body every account removal runs, in this order and only here: the two sign-outs
+    /// (`signOut`, `signOutAndDisconnect`) and the crash-resume pair
+    /// (`resumeInterruptedAccountRemovalIfNeeded`, `resumeInterruptedCredentialCleanupIfNeeded`).
+    /// Until 2026-11-29 each wrote it out by hand, and the copies had drifted twice (architecture
+    /// review 2026-11, invariant-enforcement#1).
+    ///
+    /// It takes no gate, registers no removal request, persists no marker and closes no
+    /// admission: each entry does those itself, at the point its own rules require (a sign-out
+    /// persists its marker and closes admission before its first await, then takes the gate; the
+    /// resumes run inside `restorePreviousSignIn`'s ownership, which takes no gate of its own), so
+    /// the resumes can call this without waiting on the non-reentrant gate. Each entry also keeps
+    /// its sweeps of background requests before and after this, and its own return.
+    ///
+    /// The four differences between the entries are its parameters, at their exact points:
+    /// `clearingSession`; `beforeGoogleSignOut`, which runs synchronously between the drains and
+    /// the Google sign-out (the disconnect captures the token to revoke there, before the sign-out
+    /// clears it); `destructiveCleanup`, whose answer this returns; and `beforeEndingQuiescence`,
+    /// which runs once that answer is known and before quiescence ends (the disconnect revokes the
+    /// token there). The closures are the main actor's, like their callers, so calling one switches
+    /// no executor: each path suspends exactly where it did when it was written out.
+    @discardableResult
+    private func removeAccountState(
+        clearingSession sessionClear: AccountRemovalSessionClear,
+        beforeGoogleSignOut: @MainActor () -> Void = {},
+        destructiveCleanup: @MainActor () async -> Bool,
+        beforeEndingQuiescence: (@MainActor () async -> Void)? = nil
+    ) async -> Bool {
+        // Acquire the account-transition boundary and drain every old-account writer before
+        // anything is cleared. A durable marker (a sign-out's, or the one a resume found) already
+        // records the removal, so a process killed in here resumes the same ordered drain.
+        await syncRunCoordinator.beginQuiescence()
+        await outboundTaskRegistry.cancelAndAwaitAll()
+        await resetPendingActionRetryState()
+        resetSyncStorageState()
+        await clearParticipantCaches()
+        beforeGoogleSignOut()
+
+        // Through the seam, as every path signs Google out: a test's stub must cover this too.
+        // Called directly, the SDK would delete the real "auth" keychain item, which in a Mac test
+        // host is the installed MushMail's Google session (inferred from the shared keychain
+        // group, not measured; architecture review 2026-11, account-boundary-auth#5).
+        signOutGoogleSession()
+        switch sessionClear {
+        case .signedOutFields:
+            currentUser = nil
+            userEmail = nil
+            userName = nil
+            isAuthenticated = false
+            requiresReauthentication = false
+            accessToken = nil
+        case .authState:
+            clearAuthState()
+        }
+        // Account-scoped sync state goes before the destructive cleanup and anything after it
+        // (the disconnect's revocation can fail): a later sign-in must never inherit this
+        // account's sync strikes or its "we synced recently" timestamps.
+        clearAccountScopedSyncDefaults()
+
+        // Clear the sign-in flag
+        userDefaults.removeObject(forKey: "hasCompletedSignIn")
+        BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
+        // Disarm pending background sync wakes. This runs after
+        // isAuthenticated is false and inside quiescence, so neither the
+        // scene handler nor an in-flight background run can re-arm a request
+        // behind this sweep: the scene arm re-checks its auth gate in the
+        // same MainActor slice as its submits, so it either submitted before
+        // this sweep (and is swept here) or observes the dropped flag and
+        // arms nothing.
+        cancelBackgroundTaskRequests()
+
+        // Clear conversation cache to prevent leaking previous user's data
+        clearConversationCaches()
+        await invalidateAccountAliasCaches()
+
+        // Clear attachment downloader tracking data
+        await cleanupDownloads()
+
+        let cleanupSucceeded = await destructiveCleanup()
+        if let beforeEndingQuiescence {
+            await beforeEndingQuiescence()
+        }
+        await syncRunCoordinator.endQuiescence()
+        return cleanupSucceeded
+    }
+
     private func performDurableCredentialCleanup() throws {
         var firstError: Error?
         do {
@@ -2191,36 +2233,14 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         outboundTaskRegistry.closeAdmission()
         cancelBackgroundTaskRequests()
-        await syncRunCoordinator.beginQuiescence()
-        await outboundTaskRegistry.cancelAndAwaitAll()
-        await resetPendingActionRetryState()
-        resetSyncStorageState()
-        await clearParticipantCaches()
-
-        // Through the seam, as every other path signs Google out: a test's stub
-        // must cover this too. Called directly, the SDK would delete the real
-        // "auth" keychain item, which in a Mac test host is the installed
-        // MushMail's Google session (inferred from the shared keychain group, not
-        // measured; architecture review 2026-11, account-boundary-auth#5).
-        signOutGoogleSession()
-        currentUser = nil
-        userEmail = nil
-        userName = nil
-        isAuthenticated = false
-        requiresReauthentication = false
-        accessToken = nil
-        clearAccountScopedSyncDefaults()
-
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
-        BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
-        cancelBackgroundTaskRequests()
-        clearConversationCaches()
-        await invalidateAccountAliasCaches()
-        await cleanupDownloads()
-        let cleanupSucceeded = await completeDurableLocalCleanupForAccountRemoval(
-            failureMessage: "Failed to resume interrupted account cleanup"
+        let cleanupSucceeded = await removeAccountState(
+            clearingSession: .signedOutFields,
+            destructiveCleanup: {
+                await self.completeDurableLocalCleanupForAccountRemoval(
+                    failureMessage: "Failed to resume interrupted account cleanup"
+                )
+            }
         )
-        await syncRunCoordinator.endQuiescence()
         return InterruptedCleanupResumeResult(
             outcome: cleanupSucceeded ? .terminalNoSession : .retryableFailure,
             shouldSweepBackgroundTasksOnTransitionEnd: false
@@ -2260,36 +2280,20 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         outboundTaskRegistry.closeAdmission()
         cancelBackgroundTaskRequests()
-        await syncRunCoordinator.beginQuiescence()
-        await outboundTaskRegistry.cancelAndAwaitAll()
-        await resetPendingActionRetryState()
-        resetSyncStorageState()
-        await clearParticipantCaches()
-
-        // Through the seam, as every other path signs Google out: a test's stub
-        // must cover this too. Called directly, the SDK would delete the real
-        // "auth" keychain item, which in a Mac test host is the installed
-        // MushMail's Google session (inferred from the shared keychain group, not
-        // measured; architecture review 2026-11, account-boundary-auth#5).
-        signOutGoogleSession()
-        clearAuthState()
-        clearAccountScopedSyncDefaults()
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
-        BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
-        cancelBackgroundTaskRequests()
-        clearConversationCaches()
-        await invalidateAccountAliasCaches()
-        await cleanupDownloads()
-
-        let cleanupSucceeded: Bool
-        do {
-            try performDurableCredentialCleanup()
-            cleanupSucceeded = true
-        } catch {
-            Log.error("Failed to resume interrupted credential cleanup", category: .auth, error: error)
-            cleanupSucceeded = false
-        }
-        await syncRunCoordinator.endQuiescence()
+        let cleanupSucceeded = await removeAccountState(
+            clearingSession: .authState,
+            destructiveCleanup: {
+                // Synchronous, as it was: this closure is the main actor's, like its caller,
+                // so calling it switches no executor and nothing in it suspends.
+                do {
+                    try self.performDurableCredentialCleanup()
+                    return true
+                } catch {
+                    Log.error("Failed to resume interrupted credential cleanup", category: .auth, error: error)
+                    return false
+                }
+            }
+        )
         return InterruptedCleanupResumeResult(
             outcome: cleanupSucceeded ? .terminalNoSession : .retryableFailure,
             shouldSweepBackgroundTasksOnTransitionEnd: false
