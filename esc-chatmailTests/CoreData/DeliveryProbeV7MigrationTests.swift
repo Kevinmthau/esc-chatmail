@@ -55,8 +55,7 @@ final class DeliveryProbeV7MigrationTests: XCTestCase {
                 DeliveryUnknownProbePolicy.isEligible(
                     .init(
                         optimisticMessageID: record.id,
-                        remoteCommittedMessageId: record.remoteCommittedMessageId,
-                        remoteCommittedThreadId: record.remoteCommittedThreadId,
+                        recordState: record.recordState,
                         admittedAt: record.admittedAt,
                         deliveryProbedAt: record.deliveryProbedAt
                     ),
