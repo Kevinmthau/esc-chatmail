@@ -465,6 +465,9 @@ final class ChatViewModel: ObservableObject {
     /// `MessageActions` inside the task it waited for the main actor, which
     /// is busy laying the transcript out just then, and a message saved in
     /// that time was marked read too.
+    ///
+    /// Called when the chat first appears (`ChatMessagesCoordinator.handleAppear`) and
+    /// when a reply sent from it has been stored (`sendReply`), which says why.
     func markConversationAsReadIfNeeded() {
         let messageActions = self.messageActions
         let conversationID = conversation.objectID
@@ -480,7 +483,8 @@ final class ChatViewModel: ObservableObject {
     }
 
     /// Marks those of `messageObjectIDs` that are unread INBOX messages read, and returns them:
-    /// the arrivals the open chat announces (`ChatMessagesCoordinator.handleLatestWindowLayout`).
+    /// the arrivals the open chat announces (`ChatMessagesCoordinator.handleLatestWindowLayout`,
+    /// and `handleChatActiveAndUncoveredChange` for those held while nobody could be looking).
     @discardableResult
     func markUnreadInboxMessagesAsReadIfNeeded(messageObjectIDs: [NSManagedObjectID]) -> [NSManagedObjectID] {
         let unreadMessageIDs = messageActions.snapshotUnreadInboxMessageObjectIDs(
@@ -1177,6 +1181,23 @@ final class ChatViewModel: ObservableObject {
                     composerState.finishSending()
                     reevaluateReplyTargetAfterSend()
                     saveComposerLeftWhileSending()
+                    // A reply answers the chat, so what is unread in it is read now, as it
+                    // is when the chat opens. Before 2026-12-01 mail that came in while a
+                    // chat was open stayed unread after the user read and answered it, and
+                    // the chat's row kept its dot with the user's own reply as its preview
+                    // (Kevin, 2026-12-01): nothing marked mail that arrived with nobody
+                    // looking, and the mark of mail arriving with someone looking did not
+                    // complete in a mounted transcript
+                    // (`ChatMessagesCoordinator.handleLatestWindowLayout`). The transcript
+                    // marks both now, the first on the return to the chat
+                    // (`handleChatActiveAndUncoveredChange`); the reply still marks what
+                    // those leave: mail that came while the reader was scrolled away, and a
+                    // chat marked unread on purpose. Here and not at the tap:
+                    // the optimistic save is done, so the bubble never waits for the mark's
+                    // turn of the conversation, which a send does wait for
+                    // (docs/contracts/account-boundary.md, the `MessageActions` note), and
+                    // a reply handed back before it was stored marks nothing.
+                    markConversationAsReadIfNeeded()
                     onOptimisticMessagePersisted(optimisticResult)
                     // Last: the transcript has anchored the new bubble, and
                     // an Archive tapped during the window may now dismiss.

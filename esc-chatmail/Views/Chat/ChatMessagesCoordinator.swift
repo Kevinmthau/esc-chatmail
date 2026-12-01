@@ -472,6 +472,18 @@ final class ChatMessagesCoordinator: ObservableObject {
     private var pendingAutoReadMessageIDsByEventID: [UUID: [NSManagedObjectID]] = [:]
     private var pendingAutoReadMessageIDsByLayoutID: [UUID: [NSManagedObjectID]] = [:]
     private var pendingAutoReadLayoutOrder: [UUID] = []
+    /// Arrivals laid out at the bottom of the latest window while nobody could be looking at
+    /// the chat (`ChatView.isChatActiveAndUncovered` false: the Mac's window behind another
+    /// app, the iPhone's scene not active, a sheet over the chat), in the order they came, each
+    /// once. Kept until the chat is one someone can look at again, which marks them if the
+    /// reader is still at its bottom and forgets them either way
+    /// (`handleChatActiveAndUncoveredChange`). They were dropped before 2026-12-01, so mail
+    /// that came in behind another app stayed unread after the user came back and read it
+    /// (Kevin, 2026-12-01).
+    ///
+    /// Only these are marked on a return, never the conversation's unread mail whole: a chat
+    /// the user marked unread on purpose stays unread through a switch to another app.
+    private var arrivalsShownWithNobodyLooking: [NSManagedObjectID] = []
 
     init(
         scrollState: VirtualScrollState,
@@ -652,6 +664,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         pendingAutoReadMessageIDsByEventID.removeAll()
         pendingAutoReadMessageIDsByLayoutID.removeAll()
         pendingAutoReadLayoutOrder.removeAll()
+        arrivalsShownWithNobodyLooking.removeAll()
         optimisticReplyPublicationAttempts.values.forEach { $0.task.cancel() }
         optimisticReplyPublicationAttempts.removeAll()
         localReplySendsInFlight.removeAll()
@@ -691,16 +704,25 @@ final class ChatMessagesCoordinator: ObservableObject {
         }
     }
 
+    /// The first of an arrival's three steps to being marked read: mail came into the chat with
+    /// the transcript resting at the bottom of its latest window. The second
+    /// (`handleRefreshedInsertedMessageEvent`) is the window publishing it, and the third
+    /// (`handleLatestWindowLayout`) the layout that shows it.
+    ///
+    /// Whether anyone can be looking at the chat is asked once, at the third: an arrival that
+    /// comes while nobody is (`ChatView.isChatActiveAndUncovered`) is carried through the first
+    /// two like any other and held at the third, where it used to be dropped here. So the order
+    /// in which the layout and the chat's return to the front reach this coordinator does not
+    /// matter: a layout made after the return marks the arrival, and one made before it holds
+    /// the arrival for the return (`handleChatActiveAndUncoveredChange`).
     func handleInsertedVisibleMessageEvent(
         _ event: VirtualScrollInsertedMessageEvent,
-        isChatActiveAndUncovered: Bool,
         isShowingLatestWindow: Bool,
         isBottomAnchorVisible: Bool
     ) {
         guard !event.messageIDs.isEmpty,
               isReadyToShow,
               isVisible,
-              isChatActiveAndUncovered,
               isShowingLatestWindow,
               isBottomAnchorVisible else {
             return
@@ -711,7 +733,6 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     func handleRefreshedInsertedMessageEvent(
         _ refresh: VirtualScrollInsertedMessageRefresh,
-        isChatActiveAndUncovered: Bool,
         isShowingLatestWindow: Bool
     ) {
         guard let pendingMessageIDs = pendingAutoReadMessageIDsByEventID.removeValue(
@@ -725,7 +746,6 @@ final class ChatMessagesCoordinator: ObservableObject {
         guard !verifiedMessageIDs.isEmpty,
               isReadyToShow,
               isVisible,
-              isChatActiveAndUncovered,
               isShowingLatestWindow else {
             return
         }
@@ -737,13 +757,29 @@ final class ChatMessagesCoordinator: ObservableObject {
             .append(contentsOf: verifiedMessageIDs)
     }
 
+    /// The third step: a geometry report of the bottom anchor for the layout that shows the
+    /// arrivals. It decides for them: marked if someone can be looking with the transcript at
+    /// the bottom of its latest window, held for the return if nobody can
+    /// (`arrivalsShownWithNobodyLooking`), dropped if the transcript is not at its bottom.
+    ///
+    /// A report with no anchor geometry decides nothing and leaves the arrivals pending. The
+    /// first report for a new layout was such a one in every run measured (a transcript
+    /// mounted on the iOS 27.0 simulator, `ChatTranscriptReturnMarksReadHostedTests`): the
+    /// view reports as the anchor's reader appears under the new layout's identity, and the
+    /// anchor's frame is null then, the lazy stack not having laid its trailing anchor out
+    /// again. Read as "the anchor is off screen", which is how it reached this function until
+    /// 2026-12-01, that report consumed the layout's arrivals and dropped them, and the report
+    /// with the anchor in view that followed found nothing pending: no arrival was marked read
+    /// there, with the chat active or not.
     func handleLatestWindowLayout(
         layoutID: UUID,
+        hasBottomAnchorGeometry: Bool,
         isChatActiveAndUncovered: Bool,
         isShowingLatestWindow: Bool,
         isBottomAnchorVisible: Bool
     ) {
-        guard let targetIndex = pendingAutoReadLayoutOrder.firstIndex(of: layoutID) else {
+        guard hasBottomAnchorGeometry,
+              let targetIndex = pendingAutoReadLayoutOrder.firstIndex(of: layoutID) else {
             return
         }
 
@@ -755,7 +791,6 @@ final class ChatMessagesCoordinator: ObservableObject {
 
         guard isReadyToShow,
               isVisible,
-              isChatActiveAndUncovered,
               isShowingLatestWindow,
               isBottomAnchorVisible else {
             return
@@ -763,12 +798,57 @@ final class ChatMessagesCoordinator: ObservableObject {
 
         var seenMessageIDs = Set<NSManagedObjectID>()
         let verifiedMessageIDs = pendingMessageIDs.filter { seenMessageIDs.insert($0).inserted }
-        // What the mark marked, in the turn it was marked, as one announcement for this
-        // layout: a VoiceOver user hears of the mail Gmail is about to be told they read
-        // (architecture review 2026-11, gap-accessibility-architecture#2). The mark answers only
-        // unread INBOX messages, so the user's own echo, an arrival already read and one not in
-        // the INBOX are not announced.
-        let markedMessageIDs = markUnreadInboxMessagesAsReadIfNeeded(verifiedMessageIDs)
+        guard isChatActiveAndUncovered else {
+            // Shown at the chat's bottom with nobody looking: not marked now, and not dropped
+            // either. The return to the chat marks them (`handleChatActiveAndUncoveredChange`).
+            let alreadyHeld = Set(arrivalsShownWithNobodyLooking)
+            arrivalsShownWithNobodyLooking.append(
+                contentsOf: verifiedMessageIDs.filter { !alreadyHeld.contains($0) }
+            )
+            return
+        }
+        markArrivalsReadAndAnnounce(verifiedMessageIDs)
+    }
+
+    /// `ChatView.isChatActiveAndUncovered` changed. When it turns true, someone can look at
+    /// the chat again: the Mac's window came forward, the iPhone's scene became active, or
+    /// whatever covered the chat closed. The arrivals laid out at its bottom while nobody could
+    /// (`arrivalsShownWithNobodyLooking`) are marked read then, and announced as the arrivals
+    /// of one layout are, if the transcript still rests at the bottom of its latest window; a
+    /// reader who comes back to it scrolled away has not been shown them, and they stay unread
+    /// as an arrival that comes while the reader is scrolled away does. Either way they are
+    /// forgotten here: this is asked once per return, not again at a later scroll.
+    ///
+    /// Nothing else is marked. Marking the conversation's unread mail whole here, as the
+    /// chat's first appearance does, would undo a Mark as Unread the user chose for the open
+    /// chat every time they switched apps (Kevin's decision to mark on return, 2026-12-01; the
+    /// limit to these arrivals is this change's own).
+    func handleChatActiveAndUncoveredChange(
+        isChatActiveAndUncovered: Bool,
+        isShowingLatestWindow: Bool,
+        isBottomAnchorVisible: Bool
+    ) {
+        guard isChatActiveAndUncovered else { return }
+        let heldMessageIDs = arrivalsShownWithNobodyLooking
+        arrivalsShownWithNobodyLooking.removeAll()
+        guard !heldMessageIDs.isEmpty,
+              isReadyToShow,
+              isVisible,
+              isShowingLatestWindow,
+              isBottomAnchorVisible else {
+            return
+        }
+        markArrivalsReadAndAnnounce(heldMessageIDs)
+    }
+
+    /// Marks `messageIDs` read where they are unread INBOX messages and announces those it
+    /// marked: what the mark marked, in the turn it was marked, as one announcement, so a
+    /// VoiceOver user hears of the mail Gmail is about to be told they read (architecture
+    /// review 2026-11, gap-accessibility-architecture#2). The mark answers only unread INBOX
+    /// messages, so the user's own echo, an arrival already read and one not in the INBOX are
+    /// not announced.
+    private func markArrivalsReadAndAnnounce(_ messageIDs: [NSManagedObjectID]) {
+        let markedMessageIDs = markUnreadInboxMessagesAsReadIfNeeded(messageIDs)
         if !markedMessageIDs.isEmpty {
             announceArrivals(markedMessageIDs)
         }

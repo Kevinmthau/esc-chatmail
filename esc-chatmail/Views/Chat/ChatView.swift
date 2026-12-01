@@ -335,7 +335,9 @@ struct ChatView: View {
     }
 
     /// Whether someone can be looking at this chat: it gates marking newly arrived mail read
-    /// (`ChatMessagesCoordinator`) and the transcript's inset shifts.
+    /// (`ChatMessagesCoordinator`) and the transcript's inset shifts. Mail laid out at the
+    /// chat's bottom while it is false is marked when it turns true again
+    /// (`ChatMessagesCoordinator.handleChatActiveAndUncoveredChange`).
     ///
     /// `windowAppearsActive` is the Mac's half of "active" (`WindowAppearsActive`; always true on
     /// iOS). On iOS a chat is on screen only while the user is in it. On the Mac it stays in the
