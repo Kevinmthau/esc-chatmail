@@ -89,6 +89,7 @@
         "SheetBehindFocusedWindowTests",
         "FocusedWindowSheetTests",
         "ForwardedMessageCardPaletteTests",
+        "AutocompleteContactRowMetricsTests",
         "MacSidebarFilterBadgePolicyTests",
         "MacSidebarListSelectionGuardViewTests",
         "MacSidebarRowIDTests",

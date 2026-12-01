@@ -262,7 +262,9 @@ struct ComposeView: View {
     private var iMessageHeader: some View {
         ZStack {
             Text("New Message")
-                .font(.system(size: 18, weight: .semibold))
+                // The system's title size, as the standard presentation's title and
+                // iMessage's: 17 points semibold on the iPhone, 13 bold on the Mac.
+                .font(.headline)
                 .accessibilityIdentifier("ComposeTitleText")
 
             HStack {
