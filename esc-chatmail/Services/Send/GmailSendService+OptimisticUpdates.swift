@@ -634,7 +634,10 @@ extension GmailSendService {
                 let envelope = try JSONDecoder().decode(StoredReplyEnvelope.self, from: data)
                 // Merge, never replace: a chat reply's composer released at
                 // optimistic persistence, so the slot may already hold the
-                // user's next reply.
+                // user's next reply. A chat reply is not rolled back at all
+                // while another reply of the chat is unpersisted, whose
+                // transaction removes the slot whole with this write in it
+                // (`OutboundMessageRequest.Reply.storedDraftIsHeld`).
                 try ChatReplyDraftStore(context: viewContext).saveMergingUnsentReply(
                     .init(text: message.bodyTextValue ?? "", targetURI: nil, recoveredEnvelope: envelope),
                     attachments: messageAttachments, conversationID: conversation.id, persist: false

@@ -3786,6 +3786,258 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    /// "Discard draft" in a composer opened while a reply of the chat is
+    /// unpersisted discards what that composer shows and leaves the stored
+    /// draft alone: that is the reply being sent, and the attachments no
+    /// message owns yet are its attachments.
+    func testDiscardReplyDraft_composerOpenedDuringUnpersistedSend_keepsTheReplyBeingSentAndItsFile() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        AttachmentPaths.setupDirectories()
+        let sentAttachment = makeDraftAttachment(in: fixture.context)
+        let sentFile = try XCTUnwrap(sentAttachment.localURL)
+        XCTAssertTrue(AttachmentPaths.saveData(Data("being sent".utf8), to: sentFile))
+        defer { AttachmentPaths.deleteFile(at: sentFile) }
+        coordinator.suspendsBeforePersistence = true
+        coordinator.persistsOptimisticMessage = {
+            try? draftStore.remove(conversationID: fixture.conversation.id)
+        }
+        // The autosave stored the reply and its file before the tap.
+        viewModel.replyText = "Being sent"
+        viewModel.composerState.attachments = [sentAttachment]
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+
+        // Opened again while the reply is not durable: the composer starts
+        // empty, the next reply is typed with a file of its own, and Discard
+        // draft is chosen, which `ChatView` offers once the composer has
+        // content.
+        let reopened = fixture.reopenChat()
+        XCTAssertEqual(reopened.replyText, "")
+        let ownAttachment = makeDraftAttachment(in: fixture.context)
+        let ownFile = try XCTUnwrap(ownAttachment.localURL)
+        XCTAssertTrue(AttachmentPaths.saveData(Data("own".utf8), to: ownFile))
+        defer { AttachmentPaths.deleteFile(at: ownFile) }
+        reopened.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        reopened.replyText = "Second thoughts"
+        reopened.composerState.attachments = [ownAttachment]
+        reopened.discardReplyDraft()
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // What the composer showed is gone, its own file with it.
+        XCTAssertEqual(reopened.replyText, "")
+        XCTAssertTrue(reopened.composerState.attachments.isEmpty)
+        XCTAssertNil(AttachmentPaths.loadData(from: ownFile))
+        XCTAssertNil(reopened.sendErrorAlert)
+        // What a process killed now would find.
+        // Revert-check: making `ChatViewModel.discardReplyDraft` call
+        // `draftStore.discard` whatever `hasUnpersistedSend` says deletes the
+        // stored draft and its attachment: nothing is stored here, and the
+        // reply being sent has lost its file.
+        let stored = try XCTUnwrap(draftStore.load(conversationID: fixture.conversation.id))
+        XCTAssertEqual(stored.0.text, "Being sent")
+        XCTAssertEqual(stored.1, [sentAttachment])
+        XCTAssertFalse(sentAttachment.isDeleted)
+        XCTAssertEqual(AttachmentPaths.loadData(from: sentFile), Data("being sent".utf8))
+
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNotNil(result)
+        await waitUntil { !tracker.hasOutstandingWrites }
+        await reopened.waitForScheduledReplyDraftSave()
+        // The send's transaction removed its copy, and the discarded composer
+        // saved nothing in its place.
+        XCTAssertNil(try draftStore.load(conversationID: fixture.conversation.id))
+        XCTAssertEqual(reopened.replyText, "")
+    }
+
+    /// Edit and resend from a composer opened while a reply of the chat is
+    /// unpersisted is refused, and the failed reply stays where it is: its
+    /// recovery reuses the conversation's one draft slot, which is still the
+    /// reply being sent.
+    func testEditFailedReply_composerOpenedDuringUnpersistedSend_isRefusedAndKeepsTheReplyBeingSent() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let viewModel = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        // An earlier reply of this chat that was not sent, whose bubble
+        // offers Edit and resend.
+        let metadata = OutboundMessageRequest.ReplyMetadata(
+            recipientEmails: ["friend@example.com"], fromEmail: "me@example.com", fromName: nil,
+            subject: "Re: Captured Subject", threadId: "captured-thread", inReplyTo: "<captured@example.com>",
+            references: [], originalMessage: nil
+        )
+        let service = GmailSendService(viewContext: fixture.context)
+        let failed = try await service.createOptimisticMessage(
+            to: metadata.recipientEmails, body: "Earlier reply", subject: metadata.subject,
+            threadId: metadata.threadId,
+            optimisticConversation: .existingConversation(.init(objectID: fixture.conversation.objectID)),
+            replyMetadata: metadata
+        )
+        service.retainDefinitelyUnsentOptimisticMessage(byID: failed.optimisticMessageID, fallbackAttachmentReferences: [])
+
+        coordinator.suspendsBeforePersistence = true
+        coordinator.persistsOptimisticMessage = {
+            try? draftStore.remove(conversationID: fixture.conversation.id)
+        }
+        viewModel.replyText = "Being sent"
+        await viewModel.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let sendTask = Task { await viewModel.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        viewModel.composerDidDisappear()
+        await viewModel.waitForScheduledReplyDraftSave()
+        let reopened = fixture.reopenChat()
+        XCTAssertEqual(reopened.replyText, "")
+
+        let edited = reopened.editFailedReply(messageObjectID: failed.optimisticMessageObjectID)
+
+        // Revert-check: deleting the `hasUnpersistedSend` guard from
+        // `ChatViewModel.editFailedReply` has `ChatReplyDraftStore.recover`
+        // write "Earlier reply" over the reply being sent and delete the
+        // failed bubble: true here, and "Earlier reply" stored.
+        XCTAssertFalse(edited)
+        XCTAssertNotNil(reopened.sendErrorAlert)
+        XCTAssertEqual(reopened.replyText, "")
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Being sent")
+        XCTAssertNotNil(service.fetchMessageSync(byID: failed.optimisticMessageID))
+
+        // Once the reply being sent is durable, Edit and resend works.
+        coordinator.resumePersistence()
+        let result = await sendTask.value
+        XCTAssertNotNil(result)
+        reopened.sendErrorAlert = nil
+        XCTAssertTrue(reopened.editFailedReply(messageObjectID: failed.optimisticMessageObjectID))
+        XCTAssertEqual(reopened.replyText, "Earlier reply")
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Earlier reply")
+        XCTAssertNil(service.fetchMessageSync(byID: failed.optimisticMessageID))
+    }
+
+    /// A second reply, sent from a composer opened while the first was
+    /// unpersisted, that fails before it persists with no composer on screen,
+    /// is merged into the stored draft only once the first has persisted:
+    /// the first send's transaction removes the draft slot whole, and merged
+    /// into it earlier the second reply went with it.
+    func testSendReply_secondReplyFailsOffScreenWhileFirstIsUnpersisted_isStoredOnceTheFirstPersists() async throws {
+        let serializer = ConversationRollupMutationSerializer()
+        let fixture = makeComposerSendFixture(serializer: serializer)
+        let first = fixture.viewModel
+        let coordinator = fixture.coordinator
+        let draftStore = ChatReplyDraftStore(context: fixture.context)
+        let tracker = fixture.composerDirectory.draftWriteTracker
+        coordinator.suspendsBeforePersistence = true
+        coordinator.persistsOptimisticMessage = {
+            // What the production optimistic transaction does to the slot.
+            try? draftStore.remove(conversationID: fixture.conversation.id)
+        }
+        first.replyText = "First reply"
+        await first.saveReplyDraft()
+        defer { coordinator.resumePersistence() }
+
+        let firstSend = Task { await first.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        first.composerDidDisappear()
+        await first.waitForScheduledReplyDraftSave()
+
+        // Opened again, the next reply sent, and the chat left, while the
+        // first is still unpersisted. Only the send then holds this view
+        // model, and after it the held merge.
+        let secondSend: Task<OutboundMessageResult?, Never>
+        do {
+            let second = fixture.reopenChat()
+            second.initializeReplyingTo(lastMessage: fixture.replyTarget)
+            second.replyText = "Second reply"
+            secondSend = Task { await second.sendReply() }
+            await waitUntil { coordinator.suspendedBeforePersistenceCount == 2 }
+            second.composerDidDisappear()
+            await second.waitForScheduledReplyDraftSave()
+        }
+
+        // The second fails in preflight. No composer is on screen, so it is
+        // handed to the stored draft.
+        coordinator.failLatestSuspendedPersistence(with: MockChatSendError.preflightFailed)
+        let secondResult = await secondSend.value
+        XCTAssertNil(secondResult)
+        await waitUntil { !tracker.hasOutstandingWrites }
+        // Revert-check: deleting the `hasUnpersistedSend(for:besides:)` hold
+        // from `ChatViewModel.mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`
+        // merges the second reply into the first one's stored copy here:
+        // "Second reply\nFirst reply".
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "First reply")
+
+        // The first persists, and its transaction removes the slot.
+        coordinator.resumePersistence()
+        let firstResult = await firstSend.value
+        XCTAssertNotNil(firstResult)
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // Revert-check: the same deletion leaves nothing stored: the second
+        // reply went with the slot.
+        // Revert-check: emptying the loop over the composers holding unsent
+        // replies in `ChatReplyComposerDirectory.endUnpersistedSend` leaves
+        // nothing stored either, the second reply held for good.
+        XCTAssertEqual(try draftStore.load(conversationID: fixture.conversation.id)?.0.text, "Second reply")
+    }
+
+    func testSendReply_requestAsksWhetherAnotherReplyOfTheChatIsUnpersisted_leavingOutItsOwn() async throws {
+        let fixture = makeComposerSendFixture(serializer: ConversationRollupMutationSerializer())
+        let first = fixture.viewModel
+        let coordinator = fixture.coordinator
+        coordinator.suspendsBeforePersistence = true
+        defer { coordinator.resumePersistence() }
+        first.replyText = "First reply"
+
+        let firstSend = Task { await first.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 1 }
+        let firstAsks = try XCTUnwrap(storedDraftIsHeld(of: coordinator.requests.first))
+        // Revert-check: asking `hasUnpersistedSend(for:)` in
+        // `ChatViewModel.sendReply`'s `storedDraftIsHeld`, without
+        // `besides:`, counts the reply's own send: a rollback of it alone
+        // would keep a "Not sent" bubble where its composer is handed the
+        // reply too.
+        XCTAssertFalse(firstAsks())
+
+        first.composerDidDisappear()
+        await first.waitForScheduledReplyDraftSave()
+        let second = fixture.reopenChat()
+        second.initializeReplyingTo(lastMessage: fixture.replyTarget)
+        second.replyText = "Second reply"
+        let secondSend = Task { await second.sendReply() }
+        await waitUntil { coordinator.suspendedBeforePersistenceCount == 2 }
+        let secondAsks = try XCTUnwrap(storedDraftIsHeld(of: coordinator.requests.last))
+
+        // Each send's transaction would remove the stored draft a rollback of
+        // the other wrote.
+        // Revert-check: dropping `storedDraftIsHeld:` from the request
+        // `ChatViewModel.sendReply` builds (so it answers no) fails both.
+        XCTAssertTrue(firstAsks())
+        XCTAssertTrue(secondAsks())
+
+        coordinator.resumePersistence()
+        _ = await firstSend.value
+        _ = await secondSend.value
+        XCTAssertFalse(firstAsks())
+        XCTAssertFalse(secondAsks())
+    }
+
+    private func storedDraftIsHeld(
+        of request: OutboundMessageRequest?
+    ) -> (@MainActor @Sendable () -> Bool)? {
+        guard case .reply(let reply)? = request else { return nil }
+        return reply.storedDraftIsHeld
+    }
+
     // MARK: - Archive / Report Spam during a reply send
 
     /// A chat whose Archive and Report Spam run through a real `MessageActions`
@@ -4359,7 +4611,9 @@ private final class MockChatOutboundMessageCoordinator: OutboundMessageCoordinat
     /// `ChatReplyDraft`, just before `onOptimisticMessagePersisted`.
     var persistsOptimisticMessage: (@MainActor () -> Void)?
     private var sendContinuations: [CheckedContinuation<Void, Never>] = []
-    private var persistenceContinuations: [CheckedContinuation<Void, Never>] = []
+    /// Each resumed with the error that send then throws before persistence,
+    /// or nil to go on as `sendErrorBeforePersistence` says.
+    private var persistenceContinuations: [CheckedContinuation<Error?, Never>] = []
 
     init() {
         let coreDataStack = TestCoreDataStack()
@@ -4389,8 +4643,11 @@ private final class MockChatOutboundMessageCoordinator: OutboundMessageCoordinat
         lastRequest = request
         requests.append(request)
         if suspendsBeforePersistence {
-            await withCheckedContinuation { continuation in
+            let resumedWithError = await withCheckedContinuation { continuation in
                 persistenceContinuations.append(continuation)
+            }
+            if let resumedWithError {
+                throw resumedWithError
             }
         }
         if let sendErrorBeforePersistence {
@@ -4418,7 +4675,14 @@ private final class MockChatOutboundMessageCoordinator: OutboundMessageCoordinat
     func resumePersistence() {
         let continuations = persistenceContinuations
         persistenceContinuations.removeAll()
-        continuations.forEach { $0.resume() }
+        continuations.forEach { $0.resume(returning: nil) }
+    }
+
+    /// Lets only the send suspended last go on, failing with `error` before
+    /// its optimistic message persists, while the others stay suspended.
+    func failLatestSuspendedPersistence(with error: Error) {
+        guard !persistenceContinuations.isEmpty else { return }
+        persistenceContinuations.removeLast().resume(returning: error)
     }
 
     func resumeSend() {

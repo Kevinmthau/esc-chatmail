@@ -2146,6 +2146,63 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertNil(fixture.attachment.replyDraft)
     }
 
+    func testPreBarrierRollback_whileAnotherReplyOfTheChatIsUnpersisted_keepsTheReplyThroughThatSendsTransaction() async throws {
+        let context: NSManagedObjectContext = viewContext
+        let fixture = try await makePreflightReplyFixture(attachmentID: "local_rollback_while_held")
+        let conversation = try XCTUnwrap(
+            sendService.fetchMessageSync(byID: fixture.optimisticMessageID)?.conversation
+        )
+        // A cancellation before the barrier with no recorded cause rolls a
+        // chat reply back.
+        let failingService = PreBarrierFailingSendService(
+            base: sendService,
+            failure: .immediately(CancellationError())
+        )
+
+        // Another reply of the chat is unpersisted when the rollback would be
+        // made (`ChatReplyComposerDirectory.hasUnpersistedSend(for:besides:)`).
+        let operation = ComposeSendOrchestrator(
+            sendService: failingService,
+            syncPerformer: NoOpIncrementalSyncPerformer()
+        ).executeInBackground(
+            input: fixture.input,
+            attachmentReferences: [fixture.reference],
+            optimisticMessageID: fixture.optimisticMessageID,
+            preTransmissionFailureDisposition: .retainAsNotSent,
+            storedReplyDraftIsHeld: { true }
+        )
+        let admitted = await (try? operation.waitForTransmissionAdmission()) != nil
+        await operation.task.value
+
+        // That other reply now persists: its optimistic transaction removes
+        // the conversation's stored draft whole (`ChatReplyDraftStore.remove`).
+        let metadata = try XCTUnwrap(fixture.input.replyMetadata)
+        _ = try await sendService.createOptimisticMessage(
+            to: metadata.recipientEmails,
+            body: "The other reply",
+            subject: metadata.subject,
+            threadId: metadata.threadId,
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: metadata
+        )
+
+        // Revert-check: making `handleDefiniteFailure` in
+        // `ComposeSendOrchestrator` ignore `storedReplyDraftIsHeld` rolls the
+        // reply back: admission fails, the rollback deletes the message and
+        // writes the reply into the stored draft, and the other send's
+        // transaction removes that. Neither store holds it any more: the
+        // draft is gone either way, and the message is what is left.
+        XCTAssertTrue(admitted)
+        XCTAssertNil(try ChatReplyDraftStore(context: context).fetch(conversationID: fixture.conversationID))
+        let retained = try XCTUnwrap(sendService.fetchMessageSync(byID: fixture.optimisticMessageID))
+        XCTAssertEqual(retained.bodyText, "Reply that never left")
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .notSent)
+        XCTAssertEqual(fixture.attachment.message?.id, fixture.optimisticMessageID)
+        XCTAssertNil(fixture.attachment.replyDraft)
+        // A cancellation has no reason the user can act on.
+        XCTAssertNil(try optimisticMutationRecord(in: context, id: fixture.optimisticMessageID)?.failureReason)
+    }
+
     private struct PreflightReplyFixture {
         let conversationID: UUID
         let attachment: Attachment

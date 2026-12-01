@@ -1908,10 +1908,78 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
         XCTAssertEqual(mutationTracker.pendingMutationCount, 0)
     }
 
+    func testSend_chatReplyRolledBackWhileAnotherReplyOfTheChatIsUnpersisted_isRetainedAsNotSent() async throws {
+        let sendService = MockOutboundMessageSendService(context: viewContext)
+        // A cancellation before the barrier with no recorded cause rolls a
+        // chat reply back.
+        sendService.sendReplyPreflightError = CancellationError()
+        let mutationTracker = MockOutboundSendMutationTracker()
+        let coordinator = makeCoordinator(
+            sendService: sendService,
+            syncPerformer: MockCoordinatorSyncPerformer(),
+            mutationTracker: mutationTracker
+        )
+        // Another reply of the chat is unpersisted when the rollback would be
+        // made (`ChatReplyComposerDirectory.hasUnpersistedSend(for:besides:)`).
+        let request = try makeChatReplyRequest(
+            friendEmail: "held-draft@example.com",
+            storedDraftIsHeld: { true }
+        )
+
+        // Revert-check: dropping `storedReplyDraftIsHeld:` from
+        // `OutboundMessageCoordinator.send`'s `executeInBackground` call (so
+        // it defaults to answering no) rolls the reply back and throws here,
+        // its text written into the stored draft the other send's
+        // transaction removes.
+        let admittedResult = try await coordinator.send(
+            request("Reply rolled back while another is unpersisted"),
+            onOptimisticMessagePersisted: { _ in }
+        )
+        let result = try XCTUnwrap(admittedResult)
+
+        let snapshot = sendService.snapshot
+        XCTAssertEqual(snapshot.retainedOptimisticMessageIDs, [result.optimisticMessageID])
+        XCTAssertTrue(snapshot.rolledBackOptimisticMessageIDs.isEmpty)
+        XCTAssertNotNil(sendService.fetchMessageSync(byID: result.optimisticMessageID))
+        XCTAssertEqual(snapshot.remoteTransmissionCalls, 0)
+        XCTAssertEqual(mutationTracker.failedMutationIDs, [result.optimisticMessageID])
+    }
+
+    func testSend_chatReplyRolledBackWithNoOtherReplyUnpersisted_isRolledBack() async throws {
+        let sendService = MockOutboundMessageSendService(context: viewContext)
+        sendService.sendReplyPreflightError = CancellationError()
+        let coordinator = makeCoordinator(
+            sendService: sendService,
+            syncPerformer: MockCoordinatorSyncPerformer(),
+            mutationTracker: MockOutboundSendMutationTracker()
+        )
+        let request = try makeChatReplyRequest(
+            friendEmail: "no-held-draft@example.com",
+            storedDraftIsHeld: { false }
+        )
+        var persistedResult: OutboundMessageResult?
+
+        do {
+            _ = try await coordinator.send(
+                request("Reply rolled back"),
+                onOptimisticMessagePersisted: { persistedResult = $0 }
+            )
+            XCTFail("A rolled-back reply must not resolve admission")
+        } catch {}
+
+        // The rollback hands the reply back through the stored draft, as
+        // before: nothing else writes it meanwhile.
+        let rolledBackID = try XCTUnwrap(persistedResult?.optimisticMessageID)
+        let snapshot = sendService.snapshot
+        XCTAssertEqual(snapshot.rolledBackOptimisticMessageIDs, [rolledBackID])
+        XCTAssertTrue(snapshot.retainedOptimisticMessageIDs.isEmpty)
+    }
+
     /// A chat reply to a fresh one-to-one conversation's only message, built
     /// the way `ChatViewModel.sendReply` builds it.
     private func makeChatReplyRequest(
-        friendEmail: String
+        friendEmail: String,
+        storedDraftIsHeld: @escaping @MainActor @Sendable () -> Bool = { false }
     ) throws -> (String) -> OutboundMessageRequest {
         let conversation = makeReplyConversation(in: viewContext, friendEmail: friendEmail)
         let replyingTo = MessageBuilder()
@@ -1938,7 +2006,8 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
                     ),
                     body: body,
                     attachments: [],
-                    preTransmissionFailureDisposition: .retainAsNotSent
+                    preTransmissionFailureDisposition: .retainAsNotSent,
+                    storedDraftIsHeld: storedDraftIsHeld
                 )
             )
         }

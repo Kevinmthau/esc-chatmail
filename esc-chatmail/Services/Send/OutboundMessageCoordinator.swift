@@ -116,19 +116,32 @@ enum OutboundMessageRequest {
         /// Chat replies pass `.retainAsNotSent`: their composer releases at
         /// optimistic persistence, so a rollback has no composer to return to.
         let preTransmissionFailureDisposition: PreTransmissionFailureDisposition
+        /// Whether another reply of the chat has not made its optimistic
+        /// message durable yet, asked in the main-actor turn a rollback of
+        /// this one would be made (`ComposeSendOrchestrator`'s
+        /// `handleDefiniteFailure`). Where it has, this reply is kept as "Not
+        /// sent" instead: the rollback writes it into the conversation's
+        /// stored draft, which that send's transaction removes whole
+        /// (`ChatReplyDraftStore.remove`), and the message the rollback deleted
+        /// was its other durable copy. A chat reply asks
+        /// `ChatReplyComposerDirectory.hasUnpersistedSend(for:besides:)`,
+        /// leaving out its own send; every other request answers no.
+        let storedDraftIsHeld: @MainActor @Sendable () -> Bool
 
         init(
             context: ReplyContext,
             body: String,
             attachments: [AttachmentContext],
             retryMetadata: ReplyMetadata? = nil,
-            preTransmissionFailureDisposition: PreTransmissionFailureDisposition = .rollBackToComposer
+            preTransmissionFailureDisposition: PreTransmissionFailureDisposition = .rollBackToComposer,
+            storedDraftIsHeld: @escaping @MainActor @Sendable () -> Bool = { false }
         ) {
             self.context = context
             self.body = body
             self.attachments = attachments
             self.retryMetadata = retryMetadata
             self.preTransmissionFailureDisposition = preTransmissionFailureDisposition
+            self.storedDraftIsHeld = storedDraftIsHeld
         }
     }
 
@@ -140,6 +153,17 @@ enum OutboundMessageRequest {
             return .rollBackToComposer
         case .reply(let reply):
             return reply.preTransmissionFailureDisposition
+        }
+    }
+
+    /// `Reply.storedDraftIsHeld`; compose and forward hold no stored reply
+    /// draft and always answer no.
+    var storedReplyDraftIsHeld: @MainActor @Sendable () -> Bool {
+        switch self {
+        case .compose, .forward:
+            return { false }
+        case .reply(let reply):
+            return reply.storedDraftIsHeld
         }
     }
 
@@ -306,6 +330,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
         let forwardEnvelope: StoredForwardEnvelope?
         let composeDraft: ComposeDraftHandOff?
         let preTransmissionFailureDisposition: PreTransmissionFailureDisposition
+        let storedReplyDraftIsHeld: @MainActor @Sendable () -> Bool
         let takesConversationSendTurn: Bool
 
         var allAttachments: [OutboundMessageRequest.AttachmentContext] {
@@ -497,6 +522,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
             optimisticMessageID: optimisticMessageID,
             reconciliationHooks: effectiveHooks,
             preTransmissionFailureDisposition: preparedSend.preTransmissionFailureDisposition,
+            storedReplyDraftIsHeld: preparedSend.storedReplyDraftIsHeld,
             sendOrderTurn: sendOrderTurn,
             transmissionAdmission: { [sendService, outboundTaskRegistry] in
                 try outboundTaskRegistry.admitTransmission(
@@ -571,6 +597,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 forwardEnvelope: nil,
                 composeDraft: compose.composeDraft,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
+                storedReplyDraftIsHeld: request.storedReplyDraftIsHeld,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
 
@@ -617,6 +644,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 ),
                 composeDraft: forward.composeDraft,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
+                storedReplyDraftIsHeld: request.storedReplyDraftIsHeld,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
 
@@ -645,6 +673,7 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                 forwardEnvelope: nil,
                 composeDraft: nil,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,
+                storedReplyDraftIsHeld: request.storedReplyDraftIsHeld,
                 takesConversationSendTurn: request.takesConversationSendTurn
             )
         }

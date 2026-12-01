@@ -273,17 +273,26 @@ final class ChatViewModel: ObservableObject {
     /// flush asks
     /// (`saveReplyDraftChangeForTermination`).
     private var composerChangedSinceDraftRead = false
-    /// Unsent replies waiting for the cleanup gate to merge them into the
-    /// stored draft (`handOffUnsentReply`), with the text this composer
-    /// received after the tap, the send registration the merge ends, and
-    /// whether the reply is newer than the stored draft.
-    private var unsentRepliesAwaitingDraftMerge: [(
+    /// An unsent reply on its way to the stored draft, with the text this
+    /// composer received after the tap, the send registration the merge
+    /// ends, and whether the reply is newer than the stored draft.
+    private typealias UnsentReplyAwaitingDraftMerge = (
         snapshot: ChatReplySendSnapshot,
         typedSinceSend: String,
         notice: UnsentReplyNotice,
         unpersistedSend: ChatReplyComposerDirectory.UnpersistedSend?,
         isNewerThanStoredDraft: Bool
-    )] = []
+    )
+    /// Unsent replies waiting for the cleanup gate to merge them into the
+    /// stored draft (`handOffUnsentReply`).
+    private var unsentRepliesAwaitingDraftMerge: [UnsentReplyAwaitingDraftMerge] = []
+    /// Unsent replies whose merge found another reply of the chat
+    /// unpersisted and wrote nothing
+    /// (`mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`), until the
+    /// last such send ends (`mergeUnsentRepliesHeldForUnpersistedSend`).
+    /// The composer directory holds this view model meanwhile, and the
+    /// replies are in memory only, as a held draft save is.
+    private var unsentRepliesHeldForUnpersistedSend: [UnsentReplyAwaitingDraftMerge] = []
     /// The screen went away while a send held `isSending`, so its save was
     /// skipped and anything typed since the tap exists only here. The send's
     /// release saves it or hands it on (`saveComposerLeftWhileSending`).
@@ -1041,7 +1050,10 @@ final class ChatViewModel: ObservableObject {
     /// before the barrier is retained as a "Not sent" bubble with Edit and
     /// resend (`.retainAsNotSent`), with no alert and no restore. The only
     /// later throw is a rollback (cancellation or account teardown), which
-    /// deleted the bubble, so the snapshot is restored then too.
+    /// deleted the bubble, so the snapshot is restored then too. While
+    /// another reply of this chat is unpersisted no rollback is made and the
+    /// bubble stays "Not sent" (`storedDraftIsHeld`): the rollback writes the
+    /// reply into the stored draft, which that send's transaction removes.
     ///
     /// The returned result still represents transmission admission, which the
     /// transcript coordinator uses for its final anchoring pass.
@@ -1090,6 +1102,13 @@ final class ChatViewModel: ObservableObject {
             return nil
         }
 
+        // The stored draft still holds this text (the autosave before the
+        // tap) until the optimistic transaction removes it. A chat reopened
+        // meanwhile must not load it as a draft (`restoreReplyDraft`).
+        // Registered before the request is built, which asks about every
+        // other send of the chat by leaving this one out; nothing awaits
+        // between here and the field's clear below.
+        let unpersistedSend = composerDirectory.beginUnpersistedSend(for: conversationObjectID)
         let request: OutboundMessageRequest
         do {
             if let target = composerState.replyAnchor, target.objectID.isTemporaryID {
@@ -1111,10 +1130,14 @@ final class ChatViewModel: ObservableObject {
                     retryMetadata: composerState.recoveredReplyEnvelope?.metadata(
                         resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver
                     ),
-                    preTransmissionFailureDisposition: .retainAsNotSent
+                    preTransmissionFailureDisposition: .retainAsNotSent,
+                    storedDraftIsHeld: { [composerDirectory, conversationObjectID] in
+                        composerDirectory.hasUnpersistedSend(for: conversationObjectID, besides: [unpersistedSend])
+                    }
                 )
             )
         } catch {
+            unpersistedSend.end()
             Log.error("Failed to prepare reply send", category: .message, error: error)
             sendErrorAlert = ChatSendErrorAlert(message: error.localizedDescription)
             return nil
@@ -1137,10 +1160,6 @@ final class ChatViewModel: ObservableObject {
             attachments: attachments,
             target: currentReplyTarget()
         )
-        // The stored draft still holds this text (the autosave before the
-        // tap) until the optimistic transaction removes it. A chat reopened
-        // meanwhile must not load it as a draft (`restoreReplyDraft`).
-        let unpersistedSend = composerDirectory.beginUnpersistedSend(for: conversationObjectID)
         replyText = ""
         composerState.attachments = []
 
@@ -1321,6 +1340,12 @@ final class ChatViewModel: ObservableObject {
             return
         }
         unsentRepliesAwaitingDraftMerge.append((snapshot, typedSinceSend, notice, unpersistedSend, isNewerThanStoredDraft))
+        startMergingUnsentReplies()
+    }
+
+    /// Merges `unsentRepliesAwaitingDraftMerge` under the cleanup gate, as
+    /// every draft write is made.
+    private func startMergingUnsentReplies() {
         // A draft write the quit waits for, like a save.
         let draftWrite = composerDirectory.draftWriteTracker.beginWrite()
         taskManager.run("mergeUnsentReply-\(UUID().uuidString)") { [self] in
@@ -1340,6 +1365,25 @@ final class ChatViewModel: ObservableObject {
         unsentRepliesAwaitingDraftMerge.removeAll()
         defer { replies.forEach { $0.unpersistedSend?.end() } }
         guard authSession.userEmail == draftAccountEmail else { return }
+        // Another reply of this chat has not made its optimistic message
+        // durable yet, and its transaction removes the stored draft whole
+        // (`ChatReplyDraftStore.remove`): merged into it now, these replies
+        // went with it, a second reply that failed in preflight while the
+        // first was still preparing. They are held until the last such send
+        // ends, and their own registrations end here as before, the held
+        // list being their owner. A composer on screen takes them at once,
+        // as always: what it holds is not written either (`holdDraftSave`).
+        let holdsStoreWrites = composerDirectory.hasUnpersistedSend(
+            for: conversationObjectID,
+            besides: replies.compactMap { $0.unpersistedSend }
+        )
+        var held: [UnsentReplyAwaitingDraftMerge] = []
+        defer {
+            if !held.isEmpty {
+                unsentRepliesHeldForUnpersistedSend.append(contentsOf: held)
+                composerDirectory.holdUnsentReplies(of: self, for: conversationObjectID)
+            }
+        }
         for reply in replies {
             if let presented = composerDirectory.presentedComposer(for: conversationObjectID),
                presented !== self {
@@ -1352,6 +1396,10 @@ final class ChatViewModel: ObservableObject {
                     notice: reply.notice,
                     isNewerThanComposer: reply.isNewerThanStoredDraft
                 )
+                continue
+            }
+            if holdsStoreWrites {
+                held.append((reply.snapshot, reply.typedSinceSend, reply.notice, nil, reply.isNewerThanStoredDraft))
                 continue
             }
             guard conversation.managedObjectContext === viewContext, !conversation.isDeleted else {
@@ -1372,6 +1420,21 @@ final class ChatViewModel: ObservableObject {
                 conversationID: conversation.id
             )
         }
+    }
+
+    /// The merges `mergeUnsentRepliesIntoDraftWithoutCleanupInterleaving`
+    /// held, made now: the last other reply of this chat that was not
+    /// durable yet has become durable or come back
+    /// (`ChatReplyComposerDirectory.endUnpersistedSend`), so no transaction
+    /// is left to remove the stored draft under them. Ahead of anything
+    /// handed off since, which is newer. The merge asks again for a composer
+    /// opened meanwhile, which takes them, and for a send begun meanwhile,
+    /// which holds them again.
+    func mergeUnsentRepliesHeldForUnpersistedSend() {
+        guard !unsentRepliesHeldForUnpersistedSend.isEmpty else { return }
+        unsentRepliesAwaitingDraftMerge.insert(contentsOf: unsentRepliesHeldForUnpersistedSend, at: 0)
+        unsentRepliesHeldForUnpersistedSend.removeAll()
+        startMergingUnsentReplies()
     }
 
     /// Takes a reply that another view model for this conversation, whose
@@ -1852,13 +1915,25 @@ final class ChatViewModel: ObservableObject {
 
     func discardReplyDraft() {
         guard !composerState.isSending, !composerState.isProcessingAttachments else { return }
-        do {
-            try draftStore.discard(conversationID: conversation.id)
-        } catch {
-            sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Discard Draft", message: error.localizedDescription)
-            return
+        // A reply sent from this chat has not made its optimistic message
+        // durable yet, so the stored draft is that reply, saved before its
+        // tap, and its only durable copy, and the attachments no message
+        // owns yet are its attachments. This composer, opened since, never
+        // loaded it (`restoreReplyDraft`), so what it shows is all it
+        // discards. Discarded from the store, the reply lost its copy and
+        // its files, which the send had still to adopt. The send's
+        // transaction removes the stored copy; a failure hands the reply to
+        // the open composer or merges it back into the store. A restore
+        // that failed stays failed: nothing was discarded from the store.
+        if !composerDirectory.hasUnpersistedSend(for: conversationObjectID) {
+            do {
+                try draftStore.discard(conversationID: conversation.id)
+            } catch {
+                sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Discard Draft", message: error.localizedDescription)
+                return
+            }
+            draftRestoreFailed = false
         }
-        draftRestoreFailed = false
         replyText = ""
         composerState.replaceReplyTarget(nil)
         manuallySelectedReplyTargetID = nil
@@ -1880,6 +1955,18 @@ final class ChatViewModel: ObservableObject {
             }
             guard !composerState.hasDraftContent, !draftRestoreFailed else {
                 sendErrorAlert = ChatSendErrorAlert(title: "Draft Already Open", message: "Send or discard your current draft before editing this failed reply.")
+                return false
+            }
+            // A reply sent from this chat has not made its optimistic message
+            // durable yet, and the stored draft is its only durable copy. The
+            // recovery reuses that one slot (`ChatReplyDraftStore.recover`),
+            // so it wrote the failed message's text over the reply being
+            // sent, and deleted the failed bubble, leaving the recovered
+            // reply in this composer alone once the send's transaction
+            // removed the slot. The refusal lasts until the reply being sent
+            // shows its bubble or comes back to a composer.
+            guard !composerDirectory.hasUnpersistedSend(for: conversationObjectID) else {
+                sendErrorAlert = ChatSendErrorAlert(title: "Reply Still Sending", message: "Wait for your last reply to appear in the chat, then choose Edit and resend again.")
                 return false
             }
             let (snapshot, attachments) = try draftStore.recover(message, conversation: conversation,
