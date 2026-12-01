@@ -1162,6 +1162,101 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertTrue(savedAfterOpen.isUnread)
     }
 
+    /// A reply marks the chat's unread INBOX mail read, as opening the chat does. A chat marks
+    /// mail read only when it first appears and when mail arrives while someone can be looking
+    /// at it (`ChatView.isChatActiveAndUncovered`). Mail that came in while the Mac's window was
+    /// behind another app, or while the iPhone's scene was inactive with the chat open, was
+    /// never looked at again: the user came back, read it and answered it, and the chat's row
+    /// kept its unread dot with the user's own reply as its preview (Kevin, 2026-12-01, on the
+    /// Mac, where a chat stays open for as long as its row is selected).
+    ///
+    /// Revert-check: deleting the `markConversationAsReadIfNeeded()` call from
+    /// `ChatViewModel.sendReply` queues no action and the wait times out, with the arrival still
+    /// unread and the conversation still counting one.
+    func testSendReply_marksTheChatsUnreadInboxMailRead() async throws {
+        let stack = TestCoreDataStack()
+        let messageActionsStack = MainQueueMessageActionsCoreDataStack(wrapping: stack)
+        let context: NSManagedObjectContext = messageActionsStack.viewContext
+        let pendingActionsManager = MockPendingActionsManager()
+        let serializer = ConversationRollupMutationSerializer()
+        let messageActions = MessageActions(
+            coreDataStack: messageActionsStack,
+            pendingActionsManager: pendingActionsManager,
+            rollupMutationSerializer: serializer,
+            syncRunCoordinator: SyncRunCoordinator()
+        )
+        let coordinator = MockChatOutboundMessageCoordinator()
+        let baseDependencies = makeDependencies(
+            authSession: makeTestAuthSession(userEmail: "me@example.com")
+        ).makeChatDependencies()
+        let chatDependencies = ChatDependencies(
+            session: baseDependencies.session,
+            content: baseDependencies.content,
+            messaging: ChatMessagingDependencies(
+                messageActions: messageActions,
+                outboundMessageCoordinator: coordinator,
+                outboundAttachmentContextBuilder: baseDependencies.messaging.outboundAttachmentContextBuilder,
+                outboundReplyContextBuilder: baseDependencies.messaging.outboundReplyContextBuilder,
+                composeForwardModeContextBuilder: baseDependencies.messaging.composeForwardModeContextBuilder
+            ),
+            contacts: baseDependencies.contacts,
+            storage: ChatStorageDependencies(
+                viewContext: context,
+                makeBackgroundContext: { stack.newBackgroundContext() }
+            ),
+            fullEmailOpener: baseDependencies.fullEmailOpener
+        )
+
+        // The state the chat is in when the user comes back to it: one INBOX message that
+        // arrived with nobody looking, so nothing marked it read.
+        let conversation = ConversationBuilder()
+            .visible()
+            .withUnreadCount(1)
+            .build(in: context)
+        let inboxLabel = LabelBuilder().inbox().build(in: context)
+        let arrivedWhileAway = MessageBuilder()
+            .withId("arrived-while-away-\(UUID().uuidString)")
+            .unread()
+            .inConversation(conversation)
+            .build(in: context)
+        arrivedWhileAway.addToLabels(inboxLabel)
+        try context.save()
+        let arrivalID = arrivedWhileAway.id
+        let viewModel = ChatViewModel(
+            conversation: conversation,
+            chatDependencies: chatDependencies,
+            conversationMutationSerializer: serializer,
+            composerDirectory: ChatReplyComposerDirectory()
+        )
+        viewModel.replyingTo = arrivedWhileAway
+        viewModel.replyText = "why would it be inactive?"
+
+        let result = await viewModel.sendReply()
+
+        XCTAssertNotNil(result)
+        XCTAssertNotNil(coordinator.lastRequest, "The reply was not handed to the coordinator")
+        await waitUntil {
+            await pendingActionsManager.pendingActionCount() == 1
+        }
+        let queued = await pendingActionsManager.queuedConversationActions
+        XCTAssertEqual(queued.first?.type, .markRead)
+        XCTAssertEqual(queued.first?.messageIds, [arrivalID])
+
+        // Read from the store, not through the view context's objects.
+        let verificationContext = stack.newBackgroundContext()
+        let arrivalObjectID = arrivedWhileAway.objectID
+        let conversationObjectID = conversation.objectID
+        let stored: (isUnread: Bool?, unreadCount: Int32?) = await verificationContext.perform {
+            let message = try? verificationContext.existingObject(with: arrivalObjectID) as? Message
+            let storedConversation = try? verificationContext.existingObject(
+                with: conversationObjectID
+            ) as? Conversation
+            return (message?.isUnread, storedConversation?.inboxUnreadCount)
+        }
+        XCTAssertEqual(stored.isUnread, false)
+        XCTAssertEqual(stored.unreadCount, 0, "The row's dot is this count")
+    }
+
     func testOpenEmailReaderFromTextBubbleCreatesReaderRoute() throws {
         let deps = makeDependencies(authSession: makeTestAuthSession(userEmail: "me@example.com"))
         let context = deps.viewContext

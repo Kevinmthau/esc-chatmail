@@ -494,7 +494,7 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
     - **Not under a sheet rule.** It presents nothing, so it is not refused while a sheet is attached, like Get New Mail and Search.
     - **Measured in the sandboxed test host** (macOS 27.2): the app's menu bar there is the real one, and its Mailbox menu has the item after a separator with Command-Shift-U, which no other item in the menu bar has (`MailboxCommandsMenuTests`).
     - **Not seen: check in the app.** The command has not been chosen anywhere.
-      - With a chat open, Cmd-Shift-U marks it unread: the row gets its dot and the menu item changes to Mark as Read. The chat stays open. It is expected to stay unread until its row is selected again, as after the right-click menu's Mark as Unread: read from the code, a chat marks its conversation read when it appears and marks mail that arrives while it is open, and nothing else.
+      - With a chat open, Cmd-Shift-U marks it unread: the row gets its dot and the menu item changes to Mark as Read. The chat stays open. It is expected to stay unread until its row is selected again, as after the right-click menu's Mark as Unread: read from the code, a chat marks its conversation read when it appears and marks mail that arrives while it is open, and nothing else. (Since 2026-12-01 a reply sent from the chat marks it read too, `ChatViewModel.sendReply`.)
       - Pressed again, it marks the chat read.
       - With the caret in the reply field or the search field, the shortcut is expected to work and type nothing.
       - With several rows selected, one of them unread: all become read. Pressed again: all become unread.

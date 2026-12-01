@@ -465,6 +465,9 @@ final class ChatViewModel: ObservableObject {
     /// `MessageActions` inside the task it waited for the main actor, which
     /// is busy laying the transcript out just then, and a message saved in
     /// that time was marked read too.
+    ///
+    /// Called when the chat first appears (`ChatMessagesCoordinator.handleAppear`) and
+    /// when a reply sent from it has been stored (`sendReply`), which says why.
     func markConversationAsReadIfNeeded() {
         let messageActions = self.messageActions
         let conversationID = conversation.objectID
@@ -1177,6 +1180,19 @@ final class ChatViewModel: ObservableObject {
                     composerState.finishSending()
                     reevaluateReplyTargetAfterSend()
                     saveComposerLeftWhileSending()
+                    // A reply answers the chat, so what is unread in it is read now, as it
+                    // is when the chat opens. A chat marks mail read only as it first
+                    // appears and as mail arrives with someone looking
+                    // (`ChatView.isChatActiveAndUncovered`), so mail that came in while the
+                    // Mac's window was behind another app, or while the iPhone's scene was
+                    // inactive with the chat open, stayed unread after the user came back
+                    // and answered it, and the chat's row kept its dot with the user's own
+                    // reply as its preview (Kevin, 2026-12-01). Here and not at the tap:
+                    // the optimistic save is done, so the bubble never waits for the mark's
+                    // turn of the conversation, which a send does wait for
+                    // (docs/contracts/account-boundary.md, the `MessageActions` note), and
+                    // a reply handed back before it was stored marks nothing.
+                    markConversationAsReadIfNeeded()
                     onOptimisticMessagePersisted(optimisticResult)
                     // Last: the transcript has anchored the new bubble, and
                     // an Archive tapped during the window may now dismiss.
