@@ -259,7 +259,6 @@ struct ChatMessagesView: View {
             .onReceive(scrollState.insertedVisibleMessageEvents) { event in
                 coordinator.handleInsertedVisibleMessageEvent(
                     event,
-                    isChatActiveAndUncovered: isChatActiveAndUncovered,
                     isShowingLatestWindow: scrollState.isShowingLatestWindow,
                     isBottomAnchorVisible: isBottomAnchorVisible
                 )
@@ -267,8 +266,17 @@ struct ChatMessagesView: View {
             .onReceive(scrollState.refreshedInsertedMessageEvents) { refresh in
                 coordinator.handleRefreshedInsertedMessageEvent(
                     refresh,
-                    isChatActiveAndUncovered: isChatActiveAndUncovered,
                     isShowingLatestWindow: scrollState.isShowingLatestWindow
+                )
+            }
+            .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
+                // Someone can look at the chat again (the Mac's window came forward, the
+                // scene became active, a sheet over the chat closed): the arrivals shown at its
+                // bottom meanwhile are marked read, if the reader is still there.
+                coordinator.handleChatActiveAndUncoveredChange(
+                    isChatActiveAndUncovered: isActiveAndUncovered,
+                    isShowingLatestWindow: scrollState.isShowingLatestWindow,
+                    isBottomAnchorVisible: isBottomAnchorVisible
                 )
             }
             .onChange(of: scrollState.totalMessageCount) { oldCount, newCount in
@@ -969,6 +977,9 @@ struct ChatMessagesView: View {
         }
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            // A null or empty frame is no report of where the anchor is: the arrivals this
+            // layout shows wait for the report that has one.
+            hasBottomAnchorGeometry: !frame.isNull && !frame.isEmpty,
             isChatActiveAndUncovered: isChatActiveAndUncovered,
             isShowingLatestWindow: scrollState.isShowingLatestWindow,
             isBottomAnchorVisible: isVisible

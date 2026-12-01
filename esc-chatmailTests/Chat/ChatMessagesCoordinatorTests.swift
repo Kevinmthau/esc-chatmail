@@ -2011,7 +2011,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2038,7 +2037,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2051,13 +2049,13 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
             ),
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true
         )
         XCTAssertTrue(markedArrivalIDs.isEmpty)
 
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
@@ -2071,7 +2069,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     /// are announced is `testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked`'s.
     ///
     /// Revert-check: dropping the `announceArrivals(markedMessageIDs)` call in
-    /// `ChatMessagesCoordinator.handleLatestWindowLayout` leaves the announcements empty.
+    /// `ChatMessagesCoordinator.markArrivalsReadAndAnnounce` leaves the announcements empty.
     func testArrivalAtLatestVisibleWindow_announcesTheArrivalInTheTurnItIsMarked() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         var announcedArrivalIDs: [[NSManagedObjectID]] = []
@@ -2085,7 +2083,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2100,8 +2097,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     /// the unread INBOX ones alone (`ChatViewModel.markUnreadInboxMessagesAsReadIfNeeded`), so the
     /// echo of the user's reply and a message already read are left out.
     ///
-    /// Revert-check: `announceArrivals(verifiedMessageIDs)` in place of
-    /// `announceArrivals(markedMessageIDs)` in `ChatMessagesCoordinator.handleLatestWindowLayout`
+    /// Revert-check: `announceArrivals(messageIDs)` in place of
+    /// `announceArrivals(markedMessageIDs)` in `ChatMessagesCoordinator.markArrivalsReadAndAnnounce`
     /// fails this.
     func testArrivalAtLatestVisibleWindow_announcesOnlyTheIDsTheMarkMarked() {
         var announcedArrivalIDs: [[NSManagedObjectID]] = []
@@ -2117,7 +2114,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID, echoID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2144,7 +2140,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2202,7 +2197,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: false
         )
@@ -2234,7 +2228,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2248,6 +2241,9 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertTrue(markedArrivalIDs.isEmpty)
     }
 
+    /// An arrival laid out while the chat is covered or its window inactive is not marked read
+    /// then. Whether anyone can be looking is asked at the layout that shows the arrival
+    /// (`handleLatestWindowLayout`), no longer at the event too.
     func testArrivalWhileChatIsCoveredOrInactiveDoesNotMarkUnreadAsRead() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         let coordinator = makeUnreadCoordinator(
@@ -2260,14 +2256,241 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: false,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
         handleRefreshAndLayout(
             coordinator,
             event: event,
-            messageIDsInLatestWindow: [arrivalID]
+            messageIDsInLatestWindow: [arrivalID],
+            isChatActiveAtLayout: false
+        )
+
+        XCTAssertTrue(markedArrivalIDs.isEmpty)
+    }
+
+    /// A layout report that has no bottom-anchor geometry decides nothing about the arrivals
+    /// its layout shows: they wait for the report that says where the anchor is. The view's
+    /// first report for a new layout has a null frame (measured in
+    /// `ChatTranscriptReturnMarksReadHostedTests`), and read as "the anchor is off screen" it
+    /// consumed the arrivals and dropped them, so the report with the anchor in view that
+    /// followed marked nothing.
+    ///
+    /// Revert-check: taking `hasBottomAnchorGeometry` out of the first guard in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` drops the arrival at the first
+    /// report and leaves nothing marked.
+    func testLayoutReportWithNoBottomAnchorGeometry_leavesTheArrivalForTheReportThatHasIt() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
+        )
+        let arrivalID = makeMessageObjectID("arrival-before-anchor-geometry")
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        let layoutID = UUID()
+        handleEmptyAppear(coordinator)
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(
+                eventID: event.id,
+                layoutID: layoutID,
+                messageIDsInLatestWindow: [arrivalID]
+            ),
+            isShowingLatestWindow: true
+        )
+
+        // The anchor's reader appeared under the new layout; the anchor is not laid out yet.
+        coordinator.handleLatestWindowLayout(
+            layoutID: layoutID,
+            hasBottomAnchorGeometry: false,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: false
+        )
+        XCTAssertTrue(markedArrivalIDs.isEmpty)
+
+        coordinator.handleLatestWindowLayout(
+            layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+    }
+
+    // MARK: - Arrivals shown with nobody looking, and the return to the chat
+
+    /// Mail that is laid out at the chat's bottom while nobody can be looking at it (the Mac's
+    /// window behind another app, the iPhone's scene not active, a sheet over the chat) is
+    /// marked read, and announced, when the chat is one someone can look at again with the
+    /// transcript still at its bottom. It used to be dropped, so the chat kept its unread dot
+    /// after the user came back and read it (Kevin, 2026-12-01).
+    ///
+    /// Revert-check: returning at the `guard isChatActiveAndUncovered` in
+    /// `ChatMessagesCoordinator.handleLatestWindowLayout` without appending to
+    /// `arrivalsShownWithNobodyLooking` leaves the return nothing to mark, and so does deleting
+    /// the `markArrivalsReadAndAnnounce(heldMessageIDs)` call from
+    /// `handleChatActiveAndUncoveredChange`.
+    func testArrivalShownWithNobodyLooking_isMarkedAndAnnouncedWhenTheChatIsActiveAgainAtItsBottom() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        var announcedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) },
+            announceArrivals: { announcedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        let firstID = makeMessageObjectID("first-unseen-arrival")
+        let secondID = makeMessageObjectID("second-unseen-arrival")
+
+        // Two arrivals, each with a layout of its own, the second naming the first again.
+        showArrivalWithNobodyLooking([firstID], on: coordinator)
+        showArrivalWithNobodyLooking([firstID, secondID], on: coordinator)
+        XCTAssertTrue(markedArrivalIDs.isEmpty, "Nothing is marked while nobody can be looking")
+        XCTAssertTrue(announcedArrivalIDs.isEmpty)
+
+        coordinator.handleChatActiveAndUncoveredChange(
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+
+        XCTAssertEqual(markedArrivalIDs, [[firstID, secondID]], "In the order they came, each once")
+        XCTAssertEqual(announcedArrivalIDs, markedArrivalIDs)
+
+        // Asked once: a second return has nothing left to mark.
+        coordinator.handleChatActiveAndUncoveredChange(
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        XCTAssertEqual(markedArrivalIDs, [[firstID, secondID]])
+    }
+
+    /// A return marks only the arrivals shown while nobody was looking, never the
+    /// conversation's unread mail whole: a chat the user marked unread on purpose (Mark as
+    /// Unread on the open chat) stays unread through a switch to another app and back.
+    ///
+    /// Revert-check: calling `markConversationAsReadIfNeeded()` from
+    /// `ChatMessagesCoordinator.handleChatActiveAndUncoveredChange` counts a second mark of the
+    /// conversation.
+    func testReturnToTheChat_withNoArrivalHeld_marksNothing() {
+        var markConversationAsReadCount = 0
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: { markConversationAsReadCount += 1 },
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        XCTAssertEqual(markConversationAsReadCount, 1, "The chat's first appearance marks it")
+
+        for isChatActiveAndUncovered in [false, true, false, true] {
+            coordinator.handleChatActiveAndUncoveredChange(
+                isChatActiveAndUncovered: isChatActiveAndUncovered,
+                isShowingLatestWindow: true,
+                isBottomAnchorVisible: true
+            )
+        }
+
+        XCTAssertEqual(markConversationAsReadCount, 1)
+        XCTAssertTrue(markedArrivalIDs.isEmpty)
+    }
+
+    /// A reader who comes back to the chat scrolled away from its bottom has not been shown
+    /// the arrivals: they are not marked then, and not at a later return either, as an arrival
+    /// that comes while the reader is scrolled away is never marked.
+    ///
+    /// Revert-check: dropping `isBottomAnchorVisible` (or `isShowingLatestWindow`) from the
+    /// guard in `ChatMessagesCoordinator.handleChatActiveAndUncoveredChange` marks at the first
+    /// return; taking `arrivalsShownWithNobodyLooking.removeAll()` out of it, or moving it
+    /// below that guard, marks at the last.
+    func testReturnToTheChat_awayFromItsBottom_marksNothingThenOrAtALaterReturn() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+
+        for (isShowingLatestWindow, isBottomAnchorVisible) in [(true, false), (false, true)] {
+            showArrivalWithNobodyLooking(
+                [makeMessageObjectID("unseen-\(isShowingLatestWindow)-\(isBottomAnchorVisible)")],
+                on: coordinator
+            )
+            coordinator.handleChatActiveAndUncoveredChange(
+                isChatActiveAndUncovered: true,
+                isShowingLatestWindow: isShowingLatestWindow,
+                isBottomAnchorVisible: isBottomAnchorVisible
+            )
+            XCTAssertTrue(markedArrivalIDs.isEmpty)
+
+            coordinator.handleChatActiveAndUncoveredChange(
+                isChatActiveAndUncovered: true,
+                isShowingLatestWindow: true,
+                isBottomAnchorVisible: true
+            )
+            XCTAssertTrue(markedArrivalIDs.isEmpty, "Forgotten at the return that did not mark them")
+        }
+    }
+
+    /// The chat turning inactive marks nothing and forgets nothing: only the turn to active
+    /// is a return.
+    ///
+    /// Revert-check: without `guard isChatActiveAndUncovered else { return }` at the top of
+    /// `ChatMessagesCoordinator.handleChatActiveAndUncoveredChange`, the change to inactive
+    /// marks the held arrival with nobody looking.
+    func testChatTurningInactive_marksNothingAndKeepsWhatIsHeld() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        let arrivalID = makeMessageObjectID("unseen-kept-arrival")
+        showArrivalWithNobodyLooking([arrivalID], on: coordinator)
+
+        coordinator.handleChatActiveAndUncoveredChange(
+            isChatActiveAndUncovered: false,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        XCTAssertTrue(markedArrivalIDs.isEmpty)
+
+        coordinator.handleChatActiveAndUncoveredChange(
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
+    }
+
+    /// Leaving the chat forgets the arrivals it held: the next appearance of the same
+    /// coordinator (a reader pushed over the chat and popped) starts with none, as it starts
+    /// with no pending arrival.
+    ///
+    /// Revert-check: without `arrivalsShownWithNobodyLooking.removeAll()` in
+    /// `ChatMessagesCoordinator.handleDisappear`, the return after the reappearance marks the
+    /// arrival held before the chat left the screen.
+    func testArrivalsShownWithNobodyLooking_areForgottenWhenTheChatDisappears() {
+        var markedArrivalIDs: [[NSManagedObjectID]] = []
+        let coordinator = makeUnreadCoordinator(
+            markConversationAsReadIfNeeded: {},
+            markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
+        )
+        handleEmptyAppear(coordinator)
+        showArrivalWithNobodyLooking([makeMessageObjectID("unseen-then-left")], on: coordinator)
+
+        coordinator.handleDisappear()
+        handleEmptyAppear(coordinator)
+        coordinator.handleChatActiveAndUncoveredChange(
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
         )
 
         XCTAssertTrue(markedArrivalIDs.isEmpty)
@@ -2287,7 +2510,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2300,30 +2522,49 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertTrue(markedArrivalIDs.isEmpty)
     }
 
-    func testArrivalThatBecomesCoveredBeforeRefreshDoesNotMarkUnreadAsRead() {
+    /// Mail that comes in while nobody can be looking and is laid out only after the chat is
+    /// active again (a window that was hidden lays nothing out until it is shown) is marked at
+    /// that layout, as any arrival is: the return found nothing held yet, and the layout must
+    /// not lose the arrival for having started with nobody looking. This scenario was
+    /// `testArrivalThatBecomesCoveredBeforeRefreshDoesNotMarkUnreadAsRead` while the event and
+    /// the refresh each asked whether the chat was active and dropped the arrival if not.
+    ///
+    /// HONEST SCOPE: the event and the refresh no longer take the chat's activity at all, so
+    /// this cannot show either of them dropping an arrival. What it pins is that a return with
+    /// nothing held leaves alone the arrivals still on their way to a layout.
+    ///
+    /// Revert-check: clearing `pendingAutoReadMessageIDsByEventID` in
+    /// `ChatMessagesCoordinator.handleChatActiveAndUncoveredChange`, as `handleDisappear`
+    /// does, leaves the arrival unmarked here.
+    func testArrivalLaidOutAfterTheChatIsActiveAgain_isMarkedAtThatLayout() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         let coordinator = makeUnreadCoordinator(
             markConversationAsReadIfNeeded: {},
             markUnreadInboxMessagesAsReadIfNeeded: { markedArrivalIDs.append($0) }
         )
-        let arrivalID = makeMessageObjectID("covered-during-refresh")
+        let arrivalID = makeMessageObjectID("laid-out-after-return")
         let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
         handleEmptyAppear(coordinator)
 
         coordinator.handleInsertedVisibleMessageEvent(
             event,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        coordinator.handleChatActiveAndUncoveredChange(
             isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
+        XCTAssertTrue(markedArrivalIDs.isEmpty, "Nothing was held when the chat came back")
+
         handleRefreshAndLayout(
             coordinator,
             event: event,
-            messageIDsInLatestWindow: [arrivalID],
-            isChatActiveAtRefresh: false
+            messageIDsInLatestWindow: [arrivalID]
         )
 
-        XCTAssertTrue(markedArrivalIDs.isEmpty)
+        XCTAssertEqual(markedArrivalIDs, [[arrivalID]])
     }
 
     func testArrivalThatPushesBottomAnchorOffscreenAfterRefreshDoesNotMarkUnreadAsRead() {
@@ -2339,7 +2580,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2349,7 +2589,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
             ),
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true
         )
 
@@ -2357,6 +2596,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: false
@@ -2378,7 +2618,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         coordinator.handleInsertedVisibleMessageEvent(
             event,
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
         )
@@ -2388,11 +2627,11 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
             ),
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true
         )
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: false,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
@@ -2416,7 +2655,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         for event in [firstEvent, secondEvent] {
             coordinator.handleInsertedVisibleMessageEvent(
                 event,
-                isChatActiveAndUncovered: true,
                 isShowingLatestWindow: true,
                 isBottomAnchorVisible: true
             )
@@ -2429,12 +2667,12 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     layoutID: layoutID,
                     messageIDsInLatestWindow: event.messageIDs
                 ),
-                isChatActiveAndUncovered: true,
                 isShowingLatestWindow: true
             )
         }
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
@@ -2458,7 +2696,6 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         for event in [firstEvent, secondEvent] {
             coordinator.handleInsertedVisibleMessageEvent(
                 event,
-                isChatActiveAndUncovered: true,
                 isShowingLatestWindow: true,
                 isBottomAnchorVisible: true
             )
@@ -2466,18 +2703,17 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let firstLayoutID = UUID()
         coordinator.handleRefreshedInsertedMessageEvent(
             .init(eventID: firstEvent.id, layoutID: firstLayoutID, messageIDsInLatestWindow: [firstID]),
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true
         )
         let secondLayoutID = UUID()
         coordinator.handleRefreshedInsertedMessageEvent(
             .init(eventID: secondEvent.id, layoutID: secondLayoutID, messageIDsInLatestWindow: [secondID]),
-            isChatActiveAndUncovered: true,
             isShowingLatestWindow: true
         )
 
         coordinator.handleLatestWindowLayout(
             layoutID: secondLayoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: true,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: true
@@ -9428,11 +9664,31 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         ) { _ in }
     }
 
+    /// Takes `messageIDs` through an arrival's three steps with the transcript at the bottom
+    /// of its latest window and nobody able to look at the chat at the layout, which holds
+    /// them for the return (`ChatMessagesCoordinator.handleChatActiveAndUncoveredChange`).
+    private func showArrivalWithNobodyLooking(
+        _ messageIDs: [NSManagedObjectID],
+        on coordinator: ChatMessagesCoordinator
+    ) {
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: messageIDs)
+        coordinator.handleInsertedVisibleMessageEvent(
+            event,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        handleRefreshAndLayout(
+            coordinator,
+            event: event,
+            messageIDsInLatestWindow: messageIDs,
+            isChatActiveAtLayout: false
+        )
+    }
+
     private func handleRefreshAndLayout(
         _ coordinator: ChatMessagesCoordinator,
         event: VirtualScrollInsertedMessageEvent,
         messageIDsInLatestWindow: [NSManagedObjectID],
-        isChatActiveAtRefresh: Bool = true,
         isChatActiveAtLayout: Bool = true,
         isBottomAnchorVisible: Bool = true
     ) {
@@ -9443,11 +9699,11 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 layoutID: layoutID,
                 messageIDsInLatestWindow: messageIDsInLatestWindow
             ),
-            isChatActiveAndUncovered: isChatActiveAtRefresh,
             isShowingLatestWindow: true
         )
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
+            hasBottomAnchorGeometry: true,
             isChatActiveAndUncovered: isChatActiveAtLayout,
             isShowingLatestWindow: true,
             isBottomAnchorVisible: isBottomAnchorVisible
