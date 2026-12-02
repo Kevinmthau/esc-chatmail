@@ -286,10 +286,11 @@ final class ConversationLaunchRepairCoordinator {
     nonisolated static let blankChatPreviewBackfillMigrationKey = "chatPreviewBlankBackfill.v1"
     nonisolated static let blankChatPreviewBackfillCheckpointKey = blankChatPreviewBackfillMigrationKey + ".checkpoint"
     /// Every pass's checkpoint: the progress keys of the one-shot table's chat-preview
-    /// passes (`OneShotMigration.chatPreviewPasses`), through which conversation
-    /// maintenance reads their deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`)
-    /// so it does not move rows a deferred retry still has to find; hence `nonisolated`
-    /// on these keys, since that maintenance runs off the main actor.
+    /// passes (`OneShotMigration.chatPreviewPasses`). Conversation maintenance reads their
+    /// deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`) through those passes
+    /// (`DataCleanupService.chatPreviewRetryAnchors`), not through this list, so it does
+    /// not move rows a deferred retry still has to find; the list names the keys for the
+    /// tests that pin which keys are checkpoints. `nonisolated`, as the keys it names are.
     nonisolated static let chatPreviewRepairCheckpointKeys = OneShotMigration.chatPreviewPasses.compactMap(\.progressKey)
     private static let chatPreviewRepairTaskKey = "repairPersistedChatPreviews"
     /// Rows per lease. Each re-derivation row reads an HTML file and runs the

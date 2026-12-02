@@ -34,24 +34,41 @@ import Foundation
 /// - **The completed epoch** (`completedEpochKey`, `recordCompletedEpoch(in:)`) is the
 ///   highest epoch at or below which every pass has latched on this device, at least once:
 ///   seeded from today's latches at every process start, advanced by every latch, and never
-///   lowered (a latch a version or an account transition clears does not take it back). It
-///   decides nothing about running a pass, which only that pass's own latch does; it records
-///   how far the device has come once the code of a retired pass is gone.
+///   lowered (a latch a version or an account transition clears does not take it back). A
+///   retired pass counts as passed: it is owed nowhere once its code is gone, and a fresh
+///   install never writes its key. It decides nothing about running a pass, which only that
+///   pass's own latch does; it records how far the device had come when a pass is retired.
 /// - **The upgrade floor** (`upgradeFloor`) is the lowest epoch the table still runs. A pass
 ///   below it is retired: its code deleted, its declaration moved to `retired`, so its key
-///   and its epoch are never used again and the seed still reads its latch. A device whose
-///   completed epoch is below the floor never ran a retired pass and keeps what that pass
-///   would have repaired: the floor is never enforced by resetting the store, which would
-///   lose the mail nothing fetches again (a reset re-lists only `initialSyncMaxWindow`). A
-///   pass that must outlive a floor raised past it (one a version re-arms) is first given the
-///   next epoch, which runs nothing again: its latch, not its epoch, says whether it ran.
+///   and its epoch are never used again. A device that had recorded progress short of a
+///   retired pass it never latched is told so in the log, once (`retiredPassesNeverRun`),
+///   and keeps what that pass would have repaired: the floor is never enforced by resetting
+///   the store, which would lose the mail nothing fetches again (a reset re-lists only
+///   `initialSyncMaxWindow`). A pass that must outlive a floor raised past it (one a version
+///   re-arms) is first given the next epoch, which runs nothing again: its latch, not its
+///   epoch, says whether it ran.
 ///
-/// Not in the table, on purpose: contact unification, which is no one-shot but the first
-/// step of every sync run's cleanup, where it adopts the map every later pass of the hold
-/// hashes with (`DataCleanupService.unifyConversationsByContactIfNeeded`); the list-title
-/// and missing-preview repairs, which run every launch (`perLaunchRepairMarkerKeys` names
-/// the one key the latter writes); and `LaunchPassRowQuarantine`'s keys, each its pass's key
-/// with a suffix of its own.
+/// The table covers the passes whose latch is in the migration flag store, the
+/// `migrationFlags` that `DataCleanupService` and `StorageDependencies` hold, and nothing
+/// else. Not in it, on purpose:
+/// - contact unification, which is no one-shot but the first step of every sync run's
+///   cleanup, where it adopts the map every later pass of the hold hashes with
+///   (`DataCleanupService.unifyConversationsByContactIfNeeded`);
+/// - the list-title and missing-preview repairs, which run every launch
+///   (`perLaunchRepairMarkerKeys` names the one key the latter writes);
+/// - `LaunchPassRowQuarantine`'s keys, each its pass's key with a suffix of its own;
+/// - one-shot latches written by hand in defaults outside the migration flag store, each
+///   left as it is: `hasDoneDuplicateCleanupV1` (`InitialSyncOrchestrator`), which gates the
+///   first initial sync's full cleanup and latches after it whatever came of it, so taking it
+///   into the table would change when it latches; `SyncConfig.abandonedRetryCountResetKey`
+///   (`SyncFailureTracker.resetLegacyRetryCountsIfNeeded`), in the tracker's injected
+///   defaults, run by the ledger drain before it reads its rows;
+///   `PendingActionsManager.oversizedBatchRequeueMigrationKey`, in the manager's own
+///   `oneShotRepairDefaults`, under its pending-action lease; and
+///   `RetiredContactAvatarFiles.removedKey`, which records a file removal behind the Mac
+///   tripwire, not a pass over the store;
+/// - `BodyDamageRepairQueue.forget(in:)`'s removal of the damaged-body scan's latch and cursor
+///   at an account transition, a raw `removeObject` on the defaults so the scan runs again.
 struct OneShotMigration: Sendable, Equatable {
     /// The run a pass belongs to: where it is started, and what it holds while it runs.
     enum Owner: String, Sendable {
@@ -87,7 +104,9 @@ struct OneShotMigration: Sendable, Equatable {
     /// Where earlier builds kept the walk's progress, cleared where a run finds it.
     let retiredProgressKeys: [String]
 
-    init(
+    /// File-private: a pass is declared in the table below, never built where it is run, so
+    /// every pass the helpers latch is one the table names.
+    fileprivate init(
         key: String,
         epoch: Int,
         owner: Owner,
@@ -231,9 +250,6 @@ extension OneShotMigration {
     /// latch off the main actor and the launch passes on it, over the one store.
     private static let completedEpochLock = NSLock()
 
-    /// Every pass the completed epoch counts, retired ones first, in epoch order.
-    private static let passesInEpochOrder: [OneShotMigration] = (retired + all).sorted { $0.epoch < $1.epoch }
-
     /// Seeds the completed epoch from the latches where it was never recorded, advances it
     /// over every pass that has latched since, and returns it. Writes only when it moved.
     ///
@@ -242,12 +258,8 @@ extension OneShotMigration {
     @discardableResult
     static func recordCompletedEpoch(in store: MigrationFlagStore) -> Int {
         completedEpochLock.withLock {
-            let stored = store.string(forKey: completedEpochKey).flatMap { Int($0) }
-            var completed = stored ?? 0
-            for migration in passesInEpochOrder where migration.epoch > completed {
-                guard store.bool(forKey: migration.key) else { break }
-                completed = migration.epoch
-            }
+            let stored = storedCompletedEpoch(in: store)
+            let completed = completedEpoch(advancingFrom: stored, live: all, retired: retired, in: store)
             if completed != stored {
                 store.setString(String(completed), forKey: completedEpochKey)
             }
@@ -255,19 +267,55 @@ extension OneShotMigration {
         }
     }
 
-    /// Whether a device that has come this far ran every pass below the floor.
-    static func reachesUpgradeFloor(completedEpoch: Int) -> Bool {
-        completedEpoch >= upgradeFloor - 1
+    /// The completed epoch as last recorded; nil where none was (or it does not read as one).
+    static func storedCompletedEpoch(in store: MigrationFlagStore) -> Int? {
+        store.string(forKey: completedEpochKey).flatMap { Int($0) }
+    }
+
+    /// The walk: from `stored`, over the passes in epoch order, to the first live pass not
+    /// latched. A retired pass counts as passed, latched or not: its code is gone, so it is
+    /// owed nowhere, and a fresh install never writes its key, which would keep the epoch
+    /// short of it for good. The app walks the table (`recordCompletedEpoch(in:)`); a test
+    /// hands it a split of its own, since the table retires nothing yet.
+    static func completedEpoch(
+        advancingFrom stored: Int?,
+        live: [OneShotMigration],
+        retired: [OneShotMigration],
+        in store: MigrationFlagStore
+    ) -> Int {
+        let retiredKeys = Set(retired.map(\.key))
+        var completed = stored ?? 0
+        for migration in (retired + live).sorted(by: { $0.epoch < $1.epoch }) where migration.epoch > completed {
+            guard retiredKeys.contains(migration.key) || store.bool(forKey: migration.key) else { break }
+            completed = migration.epoch
+        }
+        return completed
+    }
+
+    /// The retired passes a device that recorded `stored` was short of and never latched:
+    /// the build it last ran still owed them, and none will run now. Empty where nothing was
+    /// recorded, which is a fresh install or a device whose last build predates the table:
+    /// nothing here tells the two apart.
+    static func retiredPassesNeverRun(
+        sinceRecorded stored: Int?,
+        retired: [OneShotMigration],
+        in store: MigrationFlagStore
+    ) -> [OneShotMigration] {
+        guard let stored else { return [] }
+        return retired.filter { $0.epoch > stored && !store.bool(forKey: $0.key) }
     }
 
     /// The process start's record of the completed epoch (`startProductionProcessServices`),
     /// so a device that latches nothing more is still counted while every key is in the
-    /// code. Below the floor, it says so in the log and changes nothing else.
+    /// code. A device that had recorded progress short of a retired pass it never latched is
+    /// told so in the log, at the one launch whose record then walks past that pass; nothing
+    /// else changes.
     static func recordCompletedEpochAtLaunch(in store: MigrationFlagStore) {
-        let completed = recordCompletedEpoch(in: store)
-        guard !reachesUpgradeFloor(completedEpoch: completed) else { return }
+        let neverRun = retiredPassesNeverRun(sinceRecorded: storedCompletedEpoch(in: store), retired: retired, in: store)
+        recordCompletedEpoch(in: store)
+        guard !neverRun.isEmpty else { return }
         Log.warning(
-            "One-shot passes: this device completed epoch \(completed), below the upgrade floor \(upgradeFloor); the retired passes it never ran will not run",
+            "One-shot passes: \(neverRun.count) pass(es) retired below the upgrade floor \(upgradeFloor) never ran on this device and will not run",
             category: .general
         )
     }

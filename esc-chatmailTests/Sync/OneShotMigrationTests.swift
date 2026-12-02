@@ -72,7 +72,8 @@ final class OneShotMigrationTests: XCTestCase {
         XCTAssertEqual(OneShotMigration.upgradeFloor, epochs.min(), "At the table's first state no pass is below the floor")
         XCTAssertTrue(OneShotMigration.retired.isEmpty)
         XCTAssertTrue(OneShotMigration.retired.allSatisfy { $0.epoch < OneShotMigration.upgradeFloor })
-        XCTAssertTrue(OneShotMigration.reachesUpgradeFloor(completedEpoch: 0), "A device that has run nothing is not below the floor")
+        let allEpochs = (OneShotMigration.all + OneShotMigration.retired).map(\.epoch)
+        XCTAssertEqual(Set(allEpochs).count, allEpochs.count, "An epoch the table gives twice: \(allEpochs)")
 
         let keys = (OneShotMigration.all + OneShotMigration.retired).flatMap {
             [$0.key] + [$0.progressKey].compactMap { $0 } + $0.retiredProgressKeys
@@ -88,6 +89,28 @@ final class OneShotMigrationTests: XCTestCase {
                 DataCleanupService.addressShapedPersonNameRepairKey
             ]
         )
+    }
+
+    /// Every pass is declared in the table's own file, and every declaration there is in
+    /// `all` or `retired`, so none latches outside the table's keys, epochs and the completed
+    /// epoch's walk.
+    ///
+    /// HONEST SCOPE: that no pass is built anywhere else is the compiler's to enforce (the
+    /// initializer is `fileprivate`); a test cannot build one to show it, so this pins the
+    /// keyword from source.
+    ///
+    /// Revert-check: dropping `.bodyDamageScan` from `OneShotMigration.all` (a declaration
+    /// left out of the table), or the initializer's `fileprivate`.
+    func testTableFile_everyDeclaredPass_isInTheTable() throws {
+        let source = try repositorySource("esc-chatmail/Services/Dependencies/OneShotMigration.swift")
+        let declaration = try NSRegularExpression(pattern: #"static let \w+ = OneShotMigration\("#)
+        let declared = declaration.numberOfMatches(in: source, range: NSRange(source.startIndex..., in: source))
+        XCTAssertEqual(declared, OneShotMigration.all.count + OneShotMigration.retired.count)
+        XCTAssertTrue(source.contains("    fileprivate init(\n        key: String,"))
+        for path in try repositorySwiftFilePaths(under: "esc-chatmail")
+        where path != "esc-chatmail/Services/Dependencies/OneShotMigration.swift" {
+            XCTAssertFalse(try repositorySource(path).contains("OneShotMigration("), path)
+        }
     }
 
     // MARK: - The latch
@@ -134,8 +157,9 @@ final class OneShotMigrationTests: XCTestCase {
 
     // MARK: - The completed epoch
 
-    /// Revert-check: the loop over the passes in `OneShotMigration.recordCompletedEpoch(in:)`:
-    /// without it an upgraded device is counted at 0.
+    /// Revert-check: the loop over the passes in
+    /// `OneShotMigration.completedEpoch(advancingFrom:live:retired:in:)`: without it an
+    /// upgraded device is counted at 0.
     func testCompletedEpoch_deviceWithTodaysLatches_isSeededToTheLastEpoch() {
         let store = Self.storeWithTodaysLatches()
 
@@ -171,6 +195,50 @@ final class OneShotMigrationTests: XCTestCase {
 
         XCTAssertEqual(OneShotMigration.recordCompletedEpoch(in: store), 9)
         XCTAssertFalse(store.isComplete(.bodyDamageScan), "The scan itself runs again")
+    }
+
+    /// A fresh install never writes a retired pass's key, and its completed epoch still walks
+    /// past it. The table retires nothing yet, so the walk is handed a split of its own: the
+    /// first three passes retired.
+    ///
+    /// Revert-check: `retiredKeys.contains(migration.key) ||` in
+    /// `OneShotMigration.completedEpoch(advancingFrom:live:retired:in:)`: the walk would stop at
+    /// the first retired key for good.
+    func testCompletedEpoch_freshInstallAfterARetirement_walksPastTheRetiredPasses() {
+        let retired = OneShotMigration.all.filter { $0.epoch < 4 }
+        let live = OneShotMigration.all.filter { $0.epoch >= 4 }
+        let store = InMemoryMigrationFlagStore()
+        for migration in live {
+            store.set(true, forKey: migration.key)
+        }
+
+        XCTAssertEqual(OneShotMigration.completedEpoch(advancingFrom: nil, live: live, retired: retired, in: store), 9)
+        XCTAssertEqual(
+            OneShotMigration.completedEpoch(advancingFrom: nil, live: live, retired: retired, in: InMemoryMigrationFlagStore()),
+            3,
+            "Stops at the first live pass not latched, past the retired ones"
+        )
+    }
+
+    /// The launch's warning names a retired pass only for a device that recorded progress
+    /// short of it and never latched it, so it is said once: the record that follows walks
+    /// past the pass. A fresh install, with nothing recorded, is never warned.
+    ///
+    /// Revert-check: `guard let stored else { return [] }` in
+    /// `OneShotMigration.retiredPassesNeverRun(sinceRecorded:retired:in:)`, read as 0 instead:
+    /// every fresh install would be warned.
+    func testRetiredPassesNeverRun_onlyForADeviceThatRecordedProgressShortOfThem() {
+        let retired = OneShotMigration.all.filter { $0.epoch < 4 }
+        let store = InMemoryMigrationFlagStore()
+        store.set(true, forKey: OneShotMigration.rfc2047HeaderTextRepair.key)
+        store.set(true, forKey: OneShotMigration.participantSetSplit.key)
+
+        XCTAssertEqual(
+            OneShotMigration.retiredPassesNeverRun(sinceRecorded: 1, retired: retired, in: store).map(\.key),
+            [OneShotMigration.conversationNameRefresh.key]
+        )
+        XCTAssertEqual(OneShotMigration.retiredPassesNeverRun(sinceRecorded: 3, retired: retired, in: store), [])
+        XCTAssertEqual(OneShotMigration.retiredPassesNeverRun(sinceRecorded: nil, retired: retired, in: store), [])
     }
 
     // MARK: - An upgraded device
@@ -262,16 +330,35 @@ final class OneShotMigrationTests: XCTestCase {
 
     /// Every read and write of the migration flag store in the app goes through the table's
     /// helpers, which take a pass's declaration and never a key; the one raw call left is the
-    /// missing-preview repair's per-launch marker, whose key the table names.
+    /// missing-preview repair's per-launch marker, whose key the table names, and the one
+    /// place the store is handed on is `LaunchPassRowQuarantine`, whose keys are table keys
+    /// with a suffix.
+    ///
+    /// HONEST SCOPE: a source scan. It sees calls on `migrationFlags` and on a local alias
+    /// bound to it (`let x = storage.migrationFlags`), and the store handed on as an argument.
+    /// It cannot see the store under another name in a type it was handed to (the
+    /// quarantine's `store`), a one-shot latch written straight to `UserDefaults` outside the
+    /// migration flag store (those the table leaves out are listed in `OneShotMigration`'s
+    /// notes), a key built at run time, or a call the regular expressions do not parse.
     ///
     /// Revert-check: going back to `migrationFlags.set(true, forKey: Self.rfc2047HeaderTextRepairKey)`
-    /// in `DataCleanupService.decodeRFC2047HeaderText(in:)`.
+    /// in `DataCleanupService.decodeRFC2047HeaderText(in:)`, directly or through a local alias
+    /// (`let flags = migrationFlags`).
     func testAppSource_everyMigrationFlagsKey_isDeclaredInTheTable() throws {
-        let rawCall = try NSRegularExpression(pattern: #"migrationFlags\s*\.\s*(bool|set|string|setString)\s*\("#)
+        let methods = "bool|set|string|setString|removeObject|object|integer|double|float|stringArray|array|dictionary|data|url"
+        let alias = try NSRegularExpression(pattern: #"\b(?:let|var)\s+(\w+)\s*(?::\s*[\w.?]+\s*)?=\s*(?:[\w.]+\.)?migrationFlags\b(?!\s*[.(])"#)
         var calls: [String] = []
+        var handoffs: [String] = []
         for path in try repositorySwiftFilePaths(under: "esc-chatmail") {
             let source = try repositorySource(path) as NSString
-            for match in rawCall.matches(in: source as String, range: NSRange(location: 0, length: source.length)) {
+            let whole = NSRange(location: 0, length: source.length)
+            var receivers: Set<String> = ["migrationFlags"]
+            for match in alias.matches(in: source as String, range: whole) {
+                receivers.insert(source.substring(with: match.range(at: 1)))
+            }
+            let names = receivers.sorted().joined(separator: "|")
+            let rawCall = try NSRegularExpression(pattern: #"\b(?:"# + names + #")\s*\.\s*(?:"# + methods + #")\s*\("#)
+            for match in rawCall.matches(in: source as String, range: whole) {
                 let rest = source.substring(from: match.range.location)
                 let key = rest.range(of: "forKey:").map { found in
                     String(rest[found.upperBound...].prefix { $0 != ")" && $0 != "," })
@@ -279,12 +366,22 @@ final class OneShotMigrationTests: XCTestCase {
                 } ?? "?"
                 calls.append("\(path): \(key)")
             }
+            let handoff = try NSRegularExpression(pattern: #"\w+:\s*(?:[\w.]+\.)?(?:"# + names + #")\s*[,)\n]"#)
+            for match in handoff.matches(in: source as String, range: whole) {
+                let text = source.substring(with: match.range).trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: ",)")))
+                handoffs.append("\(path): \(text)")
+            }
         }
 
         XCTAssertEqual(
             calls,
             ["esc-chatmail/Services/ConversationList/ConversationLaunchRepairCoordinator.swift: hasRepairedKey"],
             "Declare the key in OneShotMigration and use the MigrationFlagStore helpers that take it"
+        )
+        XCTAssertEqual(
+            handoffs,
+            ["esc-chatmail/Services/ConversationList/ConversationLaunchRepairCoordinator.swift: store: storage.migrationFlags"],
+            "The store handed to a type that keys it on its own"
         )
         let coordinator = try repositorySource("esc-chatmail/Services/ConversationList/ConversationLaunchRepairCoordinator.swift")
         XCTAssertTrue(coordinator.contains("let hasRepairedKey = Self.conversationPreviewRepairMigrationKey"))
