@@ -40,9 +40,11 @@ extension DataCleanupService {
     /// chat-preview retry anchors, and one whose rows give it another hash than the one it is
     /// stored under, hashed as the repair hashes (`participantRowIdentity`), as `rowCheck`
     /// says. The second is what makes a stored hash the conversation's identity here: a
-    /// conversation a retry anchored keeps an old hash until a contact pass gives it its own,
+    /// conversation a retry anchored kept an old hash until a contact pass gave it its own,
     /// which under the links adopted since can be another person's, and released before that
     /// pass it was merged into that person's chat (contacts-person#3's review, by a probe). A
+    /// contact pass gives such a conversation its hash in place now (contacts-person#3's
+    /// near-miss), but a store an earlier build left can hold one until a pass reaches it. A
     /// list conversation is keyed by its List-Id, and one with no row to derive an identity
     /// from keeps its stored hash, as before.
     ///

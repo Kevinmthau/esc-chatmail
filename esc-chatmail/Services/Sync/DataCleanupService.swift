@@ -97,11 +97,13 @@ struct DataCleanupService: Sendable {
         /// on a hash an active one of them takes, so the two are merged.
         case conversationsNaming(Set<String>)
 
-        /// Whether a conversation a pending send or a saved reply draft
-        /// anchors takes its correct hash in place, with nothing else about
-        /// it written. True for a change in linked addresses: the router is
-        /// already hashing with the new map, so an anchor left on its old
-        /// hash loses its mail to a second chat for as long as it is anchored.
+        /// Whether a conversation a pending send, a saved reply draft or a
+        /// chat-preview retry anchors takes its correct hash in place, with
+        /// nothing else about it written. True for a change in linked
+        /// addresses: the router is already hashing with the new map, so an
+        /// anchor left on its old hash loses its mail to a second chat for as
+        /// long as it is anchored, and where that old hash is another
+        /// person's under the new map, takes that person's mail.
         /// False for maintenance, which repairs hashes that were stored wrong
         /// under a map that did not change, and leaves an anchor untouched as
         /// it always has.

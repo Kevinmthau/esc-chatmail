@@ -146,10 +146,12 @@ struct ConversationMerger: Sendable {
     ///   records and drafts: which other conversations are left out of a merge
     ///   (`DataCleanupService` passes the chat-preview retry anchors, and the
     ///   conversations whose rows give them another hash than their stored one).
-    ///   A conversation such a retry anchors keeps the hash it had while the
-    ///   retry is owed, which can be another person's under the links adopted
+    ///   A conversation such a retry anchored kept the hash it had while the
+    ///   retry was owed, which can be another person's under the links adopted
     ///   since, and merged on its stored hash it became that person's chat
-    ///   (contacts-person#3's review, by a probe).
+    ///   (contacts-person#3's review, by a probe). A contact pass gives it its
+    ///   hash in place now (contacts-person#3's near-miss); a store an earlier
+    ///   build left can still hold one.
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext,

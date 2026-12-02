@@ -30,8 +30,9 @@ extension DataCleanupService {
     ///
     /// Nothing read before the hold is trusted in it. A send may have anchored to one of the
     /// conversations since the repair's hold ended, a merge been made by another pass, or a
-    /// chat-preview retry released a conversation the repair left on an old hash: on that
-    /// hash for a stored value only, it is someone else's chat. So the hold reads the
+    /// conversation be on the hash for a stored value only (a chat-preview retry's anchor kept
+    /// one on an old hash until contacts-person#3's near-miss, and a store an earlier build
+    /// left can still hold one): it is someone else's chat. So the hold reads the
     /// conversations on the hash again, keeps only those whose rows give them that hash with
     /// what the repair hashed with (`ParticipantHashRepair.Hashing`: taken for identity, the
     /// stored hash let a released anchor's chat be merged into another person's, as this
@@ -124,7 +125,7 @@ extension DataCleanupService {
             ])
             // A list conversation is keyed by its List-Id, never by its rows: the repair
             // leaves it alone, and so does its merge. Nor is a conversation whose rows give
-            // it another hash one of this merge's: a chat the repair left on an old hash.
+            // it another hash one of this merge's: a chat on this hash for a stored value only.
             group = try context.fetch(request).filter { conversation in
                 conversation.conversationType != .list
                     && participantRowIdentity(

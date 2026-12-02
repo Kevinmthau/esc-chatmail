@@ -27,8 +27,8 @@ extension DataCleanupService {
     ///   also covers archived conversations: those take the new hash, so the
     ///   router finds them again, but are never merged, as two archived
     ///   conversations of one participant set never are. It is also the one
-    ///   scope in which a conversation a pending send or a saved reply draft
-    ///   anchors takes its correct hash in place
+    ///   scope in which a conversation a pending send, a saved reply draft or
+    ///   a chat-preview retry anchors takes its correct hash in place
     ///   (`givesAnchoredConversationsTheirHash`); its rows, type and messages
     ///   wait for the anchor's release in either scope.
     /// - Returns: `.completed` only when every conversation in scope carries
@@ -146,7 +146,7 @@ extension DataCleanupService {
                 //
                 // A deferred chat-preview retry finds this conversation's rows
                 // by its ID, or by its recorded hash once a merge deletes it.
-                // Rehashing it or merging it into a different hash strands
+                // Moving its rows or merging it into a different hash strands
                 // those rows on the old preview; this pass retries next run.
                 let isAnchoredByChatPreviewRetry = chatPreviewRetryAnchors.anchors(conv)
                 if pendingSendConversationIds.contains(conv.id) || isAnchoredByChatPreviewRetry {
@@ -162,11 +162,23 @@ extension DataCleanupService {
                         // which can be weeks. The hash is not what the anchor
                         // protects: a send's echo is routed by the router's
                         // hash wherever the optimistic row sits, and a draft
-                        // is found by conversation ID. Still left alone: a
-                        // conversation a chat-preview retry anchors, which is
-                        // found again through its recorded hash.
+                        // is found by conversation ID.
+                        //
+                        // A conversation a chat-preview retry anchors takes it
+                        // too: the retry finds a conversation that still
+                        // exists by its ID. Its old hash can be another
+                        // person's under the adopted map (an address that
+                        // stood for this person while a card linked the two),
+                        // and the router finds a conversation by hash alone,
+                        // so kept there it took that person's mail for as long
+                        // as the anchor lasted, which is as long as a reply
+                        // kept as "Not sent" is kept (architecture review
+                        // 2026-11, contacts-person#3's near-miss). What that costs: a
+                        // conversation anchored only through the recorded hash
+                        // of one a merge deleted leaves that hash, so the
+                        // retry finds no rows there, and the rows the merge
+                        // brought in keep their previous preview.
                         if scope.givesAnchoredConversationsTheirHash,
-                           !isAnchoredByChatPreviewRetry,
                            conv.participantHash != correctHash {
                             conv.participantHash = correctHash
                         }

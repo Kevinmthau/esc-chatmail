@@ -40,8 +40,12 @@ extension DataCleanupService {
     /// anchors still takes its new hash here, in place: a draft can anchor
     /// its chat for weeks. Only its rows and the merge with the chat that
     /// came to share its hash wait for the anchor's release. A conversation a
-    /// chat-preview retry anchors keeps its old hash until that retry has run,
-    /// because the retry finds it through the hash it recorded.
+    /// chat-preview retry anchors takes its new hash in place too, since the
+    /// retry finds it by its ID: kept on its old hash until the retry had run,
+    /// it took the mail of whoever that hash stood for under the new map,
+    /// another person where a card had linked one of their addresses to this
+    /// one, for as long as a reply kept as "Not sent" held the retry back
+    /// (architecture review 2026-11, contacts-person#3's near-miss).
     ///
     /// Unlinking is half of what linking is. When a card stops listing an
     /// address, mail from it opens a chat of its own again, but the messages
