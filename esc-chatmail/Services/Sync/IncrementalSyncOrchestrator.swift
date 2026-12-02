@@ -315,9 +315,14 @@ final class IncrementalSyncOrchestrator {
         log.info("Starting incremental sync with historyId: \(historyId)")
         let setupTimer = timing.start("setup")
 
-        let context = makeSyncContext()
-        let modificationTransaction = await ModificationTracker.shared.beginTransaction()
-        var committedModificationTransaction = false
+        let runCommit = await SyncRunCommit.begin(
+            context: makeSyncContext(),
+            conversationManager: conversationManager,
+            coreDataStack: coreDataStack,
+            rollupMutationSerializer: rollupMutationSerializer
+        )
+        let context = runCommit.context
+        let modificationTransaction = runCommit.modificationTransaction
         let sendAsRefresh = await refreshSendAsAliases(accountEmail: accountData.email, in: context)
         sendAsAliases = sendAsRefresh.aliases
         // What Contacts say about the user's own addresses is adopted before the
@@ -520,50 +525,10 @@ final class IncrementalSyncOrchestrator {
             timing.finish(labelTimer, detail: "records=\(historyResult.records.count)")
             if phaseContext.allowsIntermediateContextSaves {
                 let flushTimer = timing.start("intermediateFlush")
-                // Claimed, not read: the final save rolls up and renames only
-                // what was tracked after this flush (`claimPendingConversationUpdates`).
-                let claimedUpdates = await ModificationTracker.shared
-                    .claimPendingConversationUpdates(in: modificationTransaction)
-                let intermediateRollupConversationIDs = claimedUpdates.rollupIDs
-                let intermediateDisplayNameConversationIDs = claimedUpdates.displayNameOnlyIDs
-                let intermediateAffectedConversationIDs = intermediateRollupConversationIDs
-                    .union(intermediateDisplayNameConversationIDs)
-                let conversationManager = self.conversationManager
-                let coreDataStack = self.coreDataStack
-                try await rollupMutationSerializer.performThrowingSyncMutation(
-                    conversationIDs: intermediateAffectedConversationIDs,
-                    in: context
-                ) {
-                    // A rollup or name refresh that could not read its
-                    // conversations applied nothing (it answers false), and
-                    // what it claimed is not handed out again: those are
-                    // tracked once more, so the final save tries them again.
-                    // Dropped, the conversation kept whatever the batch saves
-                    // and label processing left, a chat still in the inbox
-                    // with no INBOX message among them, behind an advancing
-                    // cursor.
-                    if !intermediateRollupConversationIDs.isEmpty,
-                       !(await conversationManager.updateRollupsForModifiedConversations(
-                           conversationIDs: intermediateRollupConversationIDs,
-                           in: context
-                       )) {
-                        await ModificationTracker.shared.trackModifiedConversations(
-                            intermediateRollupConversationIDs,
-                            in: modificationTransaction
-                        )
-                    }
-                    if !intermediateDisplayNameConversationIDs.isEmpty,
-                       !(await conversationManager.updateConversationDisplayNames(
-                           conversationIDs: intermediateDisplayNameConversationIDs,
-                           in: context
-                       )) {
-                        await ModificationTracker.shared.trackDisplayNameOnlyConversations(
-                            intermediateDisplayNameConversationIDs,
-                            in: modificationTransaction
-                        )
-                    }
-                    try await coreDataStack.saveAsync(context: context)
-                }
+                // Claims every pending rollup and name, and saves them inside
+                // those conversations' turns: the final save rolls up and
+                // renames only what was tracked after this flush.
+                try await runCommit.saveIntermediate(.rollupsAndNames)
                 log.debug("Flushed sync changes after label processing")
                 timing.finish(flushTimer)
             } else {
@@ -658,96 +623,77 @@ final class IncrementalSyncOrchestrator {
             )
             timing.finish(historyAdvanceTimer, detail: "advance=\(advancePlan.shouldAdvance)")
 
-            // Stage the strike only after the optional intermediate flush.
-            // It now commits with the final ledger transition and cursor or
-            // continuation movement, eliminating the old one-high crash gap.
-            // Its time goes in the same row and the same save.
+            // Staged only after the optional intermediate flush, by the final save
+            // alone (`SyncRunCommit.finalize`): the strike commits with the final
+            // ledger transition and cursor or continuation movement, eliminating
+            // the old one-high crash gap. Its time goes in the same row and the
+            // same save.
             let durableStrikes = SyncFailureStrikePolicy.staged(
                 prior: activeStrikes,
                 proposed: proposedStrikes,
                 hadFailures: fetchResult.hasFailures,
                 advanced: advancePlan.shouldAdvance
             )
-            try await failureCounterStore.stage(
-                consecutiveFailureCount: durableStrikes.count,
-                lastStrikeAt: durableStrikes.lastStrikeAt,
-                accountEmail: accountData.email,
-                in: context
-            )
-
-            if advancePlan.shouldAdvance {
-                if let nextPageToken = historyResult.nextPageToken {
-                    try await historyCheckpointStore.stageProgress(
-                        accountEmail: accountData.email,
-                        startHistoryId: historyId,
-                        pageToken: nextPageToken,
-                        in: context
-                    )
-                    log.info("Staged foreground history continuation for the next sync slice")
-                } else {
-                    try await historyCheckpointStore.stageClear(in: context)
-                    try await messagePersister.setAccountHistoryId(historyResult.latestHistoryId, in: context)
-                }
-            } else {
-                // Do not move the progress row: an existing continuation stays
-                // at this slice, while a first-slice failure naturally retries
-                // from the frozen Account cursor with no progress row.
-                log.info("History slice remains at its current durable position for retry")
-            }
-
-            let trackedModifiedConversations = await ModificationTracker.shared.modifiedConversations(in: modificationTransaction)
-            // The repair's conversations take their turns with the rest, and get their
-            // rollups recomputed whether or not the repair ends up changing them.
-            let modifiedConversations = trackedModifiedConversations
-                .union(recoveryRepairStep?.plan.conversationObjectIDs ?? [])
-            let trackedDisplayNameOnlyConversations = await ModificationTracker.shared
-                .displayNameOnlyConversations(in: modificationTransaction)
-            let displayNameOnlyConversations = trackedDisplayNameOnlyConversations.subtracting(modifiedConversations)
-            let affectedConversationIDs = modifiedConversations.union(displayNameOnlyConversations)
 
             // Keep historyId advancement and rollup updates in the same durable save.
-            progressHandler(0.99, "Saving changes...")
-            let persistenceTimer = timing.start("conversationUpdatesAndSave")
             let conversationUpdatePhase = self.conversationUpdatePhase
-            phaseContext.reportProgress(
-                0,
-                status: "Updating conversations...",
-                phase: conversationUpdatePhase
-            )
-            let conversationManager = self.conversationManager
-            let coreDataStack = self.coreDataStack
-            try await Self.finalizePersistence(
-                labelReconciliationOutcome: reconciliationResult.labelOutcome,
-                save: {
-                    try await self.rollupMutationSerializer.performThrowingSyncMutation(
-                        conversationIDs: affectedConversationIDs,
+            var persistenceTimer: SyncPhaseTimer?
+            let labelReconciliationOutcome = reconciliationResult.labelOutcome
+            let finalUpdates = try await runCommit.finalize(
+                stageCounter: {
+                    try await failureCounterStore.stage(
+                        consecutiveFailureCount: durableStrikes.count,
+                        lastStrikeAt: durableStrikes.lastStrikeAt,
+                        accountEmail: accountData.email,
                         in: context
-                    ) {
-                        // Inside the conversations' turns, so an Archive or a mark-read
-                        // of one of them is wholly before or after it.
-                        if let recoveryRepairStep {
-                            try await self.applyHistoryRecoveryRepair(recoveryRepairStep, in: context)
-                        }
-                        if !modifiedConversations.isEmpty {
-                            await conversationManager.updateRollupsForModifiedConversations(
-                                conversationIDs: modifiedConversations,
+                    )
+                },
+                stageCheckpointOrCursor: {
+                    if advancePlan.shouldAdvance {
+                        if let nextPageToken = historyResult.nextPageToken {
+                            try await historyCheckpointStore.stageProgress(
+                                accountEmail: accountData.email,
+                                startHistoryId: historyId,
+                                pageToken: nextPageToken,
                                 in: context
                             )
+                            log.info("Staged foreground history continuation for the next sync slice")
+                        } else {
+                            try await historyCheckpointStore.stageClear(in: context)
+                            try await messagePersister.setAccountHistoryId(historyResult.latestHistoryId, in: context)
                         }
-                        if !displayNameOnlyConversations.isEmpty {
-                            await conversationManager.updateConversationDisplayNames(
-                                conversationIDs: displayNameOnlyConversations,
-                                in: context
-                            )
-                        }
-                        try await coreDataStack.saveAsync(context: context)
+                    } else {
+                        // Do not move the progress row: an existing continuation stays
+                        // at this slice, while a first-slice failure naturally retries
+                        // from the frozen Account cursor with no progress row.
+                        log.info("History slice remains at its current durable position for retry")
                     }
                 },
-                commit: {
-                    _ = await ModificationTracker.shared.commitTransaction(modificationTransaction)
-                    committedModificationTransaction = true
-                    await ModificationTracker.shared.consumeCommittedTransaction(modificationTransaction)
-
+                // The repair's conversations take their turns with the rest, and get their
+                // rollups recomputed whether or not the repair ends up changing them.
+                rollingUpAlso: recoveryRepairStep?.plan.conversationObjectIDs ?? [],
+                beforeSave: {
+                    progressHandler(0.99, "Saving changes...")
+                    persistenceTimer = timing.start("conversationUpdatesAndSave")
+                    phaseContext.reportProgress(
+                        0,
+                        status: "Updating conversations...",
+                        phase: conversationUpdatePhase
+                    )
+                },
+                // Inside the conversations' turns, so an Archive or a mark-read
+                // of one of them is wholly before or after it.
+                insideTurn: {
+                    if let recoveryRepairStep {
+                        try await self.applyHistoryRecoveryRepair(recoveryRepairStep, in: context)
+                    }
+                },
+                cancellationChecks: .beforeSaveAndAfterCommit(unlessCancelled: {
+                    Self.recordReconciliationIfCompleted(labelReconciliationOutcome) {
+                        self.recordReconciliationTime()
+                    }
+                }),
+                trackerCommits: {
                     // The save above durably committed the cursor and staged
                     // ledger transition. Apply the tracker's matching success
                     // state before the post-save cancellation check so a
@@ -758,6 +704,8 @@ final class IncrementalSyncOrchestrator {
                         recordsSuccessfulSync: !historyResult.wasTruncated
                     )
                     await failureTracker.retireLegacyCounterState()
+                },
+                postSaveWrites: {
                     // The next run lists from the advanced cursor or the staged
                     // continuation, so this slice is not one to replay.
                     if advancePlan.shouldAdvance {
@@ -769,29 +717,26 @@ final class IncrementalSyncOrchestrator {
                     // read the list Gmail had replaced (architecture review 2026-11,
                     // data-model#6).
                     if sendAsRefresh.stagedFetchedList {
-                        self.aliasRefreshPolicy.recordSuccessfulRefresh(accountEmail: accountData.email)
+                        aliasRefreshPolicy.recordSuccessfulRefresh(accountEmail: accountData.email)
                     }
                     // Their messages, where fetched, are in the save above;
                     // those that failed are kept for the next sync.
-                    self.reconciliation.settleMissedMessageFetches(
+                    reconciliation.settleMissedMessageFetches(
                         attemptedDeferredIds: reconciliationResult.attemptedDeferredMissedIds,
                         failedIds: reconciliationResult.failedMissedIds
                     )
                     // The check's resume cursor goes with the save that holds
                     // what its listing found; written at list time, a run that
                     // died before this save skipped those pages for good.
-                    self.reconciliation.applyMissedMessageCursorUpdate(
+                    reconciliation.applyMissedMessageCursorUpdate(
                         reconciliationResult.missedMessageCursorUpdate
                     )
                     // The refetched bodies are in the save above.
-                    self.bodyDamageRepairQueue.settle(
+                    bodyDamageRepairQueue.settle(
                         resolved: bodyDamageOutcome.resolvedIds,
                         failed: bodyDamageOutcome.failedIds,
                         deferred: bodyDamageOutcome.deferredIds
                     )
-                },
-                recordReconciliation: {
-                    self.recordReconciliationTime()
                 }
             )
             phaseContext.reportProgress(
@@ -799,10 +744,12 @@ final class IncrementalSyncOrchestrator {
                 status: "Conversations updated",
                 phase: conversationUpdatePhase
             )
-            timing.finish(
-                persistenceTimer,
-                detail: "rollups=\(modifiedConversations.count) names=\(displayNameOnlyConversations.count)"
-            )
+            if let persistenceTimer {
+                timing.finish(
+                    persistenceTimer,
+                    detail: "rollups=\(finalUpdates.rollupIDs.count) names=\(finalUpdates.displayNameOnlyIDs.count)"
+                )
+            }
 
             // The flag-gated migrations only. The store-wide maintenance
             // passes are a run of their own, which `SyncEngine` starts once
@@ -835,9 +782,7 @@ final class IncrementalSyncOrchestrator {
             )
 
         } catch let error as APIError {
-            if !committedModificationTransaction {
-                await ModificationTracker.shared.rollbackTransaction(modificationTransaction)
-            }
+            await runCommit.rollBackUnlessCommitted()
             if case .historyIdExpired = error {
                 log.warning("History ID expired, preparing recovery sync")
                 guard await StaticRemoteConfigProvider.shared.isEnabled(.syncRecoveryEnabled) else {
@@ -881,9 +826,7 @@ final class IncrementalSyncOrchestrator {
             timing.finishRun(outcome: .failed(error))
             throw error
         } catch {
-            if !committedModificationTransaction {
-                await ModificationTracker.shared.rollbackTransaction(modificationTransaction)
-            }
+            await runCommit.rollBackUnlessCommitted()
             timing.finishRun(outcome: .failed(error))
             throw error
         }
@@ -1535,19 +1478,34 @@ final class IncrementalSyncOrchestrator {
         )
     }
 
+    /// The incremental run's save-and-commit order, which its final save runs
+    /// through `SyncRunCommit.finalize` (`CancellationChecks.beforeSaveAndAfterCommit`):
+    /// `SyncRunCommit.saveThenCommit` with its cancellation checks, then the
+    /// reconciliation time where label reconciliation completed. Kept under this
+    /// name for the suites that pin that order.
     static func finalizePersistence(
         labelReconciliationOutcome: LabelReconciliationOutcome,
         save: () async throws -> Void,
         commit: () async throws -> Void,
         recordReconciliation: () -> Void
     ) async throws {
-        try Task.checkCancellation()
-        try await save()
-        try await commit()
-        try Task.checkCancellation()
+        try await SyncRunCommit.saveThenCommit(
+            checksCancellation: true,
+            save: save,
+            commit: commit,
+            afterCommit: {
+                recordReconciliationIfCompleted(labelReconciliationOutcome, record: recordReconciliation)
+            }
+        )
+    }
 
+    /// Records the reconciliation time only where label reconciliation completed.
+    static func recordReconciliationIfCompleted(
+        _ labelReconciliationOutcome: LabelReconciliationOutcome,
+        record: () -> Void
+    ) {
         if labelReconciliationOutcome == .completed {
-            recordReconciliation()
+            record()
         }
     }
 
