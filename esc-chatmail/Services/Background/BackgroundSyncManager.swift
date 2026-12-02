@@ -679,7 +679,7 @@ final class BackgroundSyncManager {
         switch activeRunKind {
         case .background:
             return false
-        case nil, .foregroundInitial, .foregroundIncremental, .pendingActions, .maintenance:
+        case nil, .foregroundInitial, .foregroundIncremental, .pendingActions, .maintenance, .replyDraft:
             return true
         }
     }

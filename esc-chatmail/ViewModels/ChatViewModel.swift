@@ -252,6 +252,9 @@ final class ChatViewModel: ObservableObject {
     private let tokenManager: any TokenManagerProtocol
     private var tokenPrewarmTask: Task<Void, Never>?
     private let conversationMutationSerializer: ConversationRollupMutationSerializer
+    /// The lease a draft save written off the main actor holds, so that
+    /// account teardown waits for it (`saveReplyDraftWithoutCleanupInterleaving`).
+    private let accountWorkCoordinator: SyncRunCoordinator
     @Published private(set) var draftRestoreFailed = false
     private let composerDirectory: ChatReplyComposerDirectory
     /// This view model's presentation in `composerDirectory`. Only the newest
@@ -265,6 +268,24 @@ final class ChatViewModel: ObservableObject {
     /// is held for a reply of the chat that is not durable yet
     /// (`writeComposerToReplyDraft`), which wrote nothing.
     private var replyDraftSaveIsOwed = false
+    /// A draft save read this composer and is writing it off the main actor,
+    /// and its save has not reached the view context yet
+    /// (`writeComposerToReplyDraft`). Until it has, the stored draft can lack
+    /// what this composer holds, as while a save is owed, so a composer
+    /// created for the chat meanwhile takes the draft from this one
+    /// (`handOverOwedReplyDraft`). Not part of `replyDraftSaveIsOwed`, which
+    /// the quit's flush also asks: a change typed since the read is still
+    /// one the flush must save.
+    private var replyDraftSaveIsBeingWritten = false
+#if DEBUG
+    /// Runs on the writer's queue just before a draft save written off the
+    /// main actor saves (`ChatReplyDraftStore.saveThroughWriter`), so tests
+    /// can tell which thread saved and hold the save while the main actor
+    /// runs.
+    var offMainReplyDraftWillSave: (@Sendable (NSManagedObjectContext) -> Void)?
+#else
+    private let offMainReplyDraftWillSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil
+#endif
     /// The composer changed after a draft save last read it: the 350 ms
     /// debounce owes it a save. Set on every `objectWillChange` of the
     /// composer, the publisher the debounce follows, cleared where a save
@@ -347,7 +368,8 @@ final class ChatViewModel: ObservableObject {
         chatDependencies: ChatDependencies,
         conversationMutationSerializer: ConversationRollupMutationSerializer = .shared,
         composerDirectory: ChatReplyComposerDirectory? = nil,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        accountWorkCoordinator: SyncRunCoordinator = .shared
     ) {
         if conversation.objectID.isTemporaryID {
             try? chatDependencies.storage.viewContext.obtainPermanentIDs(for: [conversation])
@@ -361,6 +383,7 @@ final class ChatViewModel: ObservableObject {
         self.draftAccountEmail = chatDependencies.session.authSession.userEmail
         self.tokenManager = chatDependencies.session.tokenManager
         self.conversationMutationSerializer = conversationMutationSerializer
+        self.accountWorkCoordinator = accountWorkCoordinator
         self.composerDirectory = composerDirectory ?? .shared
         self.conversationObjectID = conversation.objectID
         self.conversationContext = conversation.managedObjectContext
@@ -1057,7 +1080,8 @@ final class ChatViewModel: ObservableObject {
     /// deleted the bubble, so the snapshot is restored then too. While
     /// another reply of this chat is unpersisted no rollback is made and the
     /// bubble stays "Not sent" (`storedDraftIsHeld`): the rollback writes the
-    /// reply into the stored draft, which that send's transaction removes.
+    /// reply into the stored draft, which that send's transaction removes. So
+    /// it does while a draft save of this chat is written off the main actor.
     ///
     /// The returned result still represents transmission admission, which the
     /// transcript coordinator uses for its final anchoring pass.
@@ -1135,8 +1159,13 @@ final class ChatViewModel: ObservableObject {
                         resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver
                     ),
                     preTransmissionFailureDisposition: .retainAsNotSent,
+                    // Also while a draft save of the chat is written off the
+                    // main actor: the rollback's write of the stored draft
+                    // would land inside that save's
+                    // (`ChatReplyComposerDirectory.hasOffMainDraftWrite`).
                     storedDraftIsHeld: { [composerDirectory, conversationObjectID] in
                         composerDirectory.hasUnpersistedSend(for: conversationObjectID, besides: [unpersistedSend])
+                            || composerDirectory.hasOffMainDraftWrite(for: conversationObjectID)
                     }
                 )
             )
@@ -1602,7 +1631,10 @@ final class ChatViewModel: ObservableObject {
     /// Nothing when a save is already waiting to read the composer
     /// (`replyDraftSaveIsOwed`), which then reads all of this too and is
     /// counted already: a request here would only cancel it and queue again
-    /// at the back of the gate. Nothing for a composer in none of the three
+    /// at the back of the gate. A save that has read the composer and is
+    /// still being written off the main actor is not waiting to read it: a
+    /// change since its read is saved here by a request of its own, which
+    /// queues behind it. Nothing for a composer in none of the three
     /// cases either, which a save has read as it is (see the flush for why).
     /// Off screen `scheduleReplyDraftSave` is the no-op it always is.
     func saveReplyDraftChangeForTermination() {
@@ -1651,14 +1683,43 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func saveReplyDraftWithoutCleanupInterleaving() throws {
+    /// The save, inside the cleanup-sensitive gate.
+    ///
+    /// The lease comes first, before the composer is read (architecture
+    /// review 2026-11, concurrency-model#3 (b)). A save written off the main
+    /// actor holds it until its write has reached the view context, and
+    /// account teardown's quiescence waits for every lease, so the write
+    /// lands before anything is cleared. Nothing in teardown waits for the
+    /// gate, and the main actor is free while the write runs, so without it
+    /// a save read before a sign-out could insert its draft into the store
+    /// that replaced the account's. Taken before the read, the account check
+    /// below holds for the whole write: the sign-out clears the account only
+    /// after quiescence. Never waits: refused during teardown, when the save
+    /// is made on the view context in the turn that reads the composer, as
+    /// every save was before. Nothing inside the lease waits for the gate, a
+    /// conversation's turn or the run boundary.
+    private func saveReplyDraftWithoutCleanupInterleaving() async throws {
+        var lease: SyncRun?
+        if let request = await accountWorkCoordinator.makeAccountWorkRequest() {
+            lease = await accountWorkCoordinator.acquireAccountWorkLease(kind: .replyDraft, for: request)
+        }
+        do {
+            try await readAndWriteComposerToReplyDraft(lease: lease)
+        } catch {
+            if let lease { await accountWorkCoordinator.endRun(lease) }
+            throw error
+        }
+        if let lease { await accountWorkCoordinator.endRun(lease) }
+    }
+
+    private func readAndWriteComposerToReplyDraft(lease: SyncRun?) async throws {
         // The request reads the composer now. What it does not write (a send
         // holds the composer, the draft is another composer's) is not this
         // request's to hand on either.
         replyDraftSaveIsOwed = false
         composerChangedSinceDraftRead = false
         do {
-            try writeComposerToReplyDraft()
+            try await writeComposerToReplyDraft(holdsAccountWorkLease: lease != nil)
         } catch {
             // Read and not written: the store still lacks what the composer
             // holds. Only a quit asks this flag, and its flush then makes the
@@ -1673,7 +1734,24 @@ final class ChatViewModel: ObservableObject {
     /// the request has read the composer: it returns without writing where the
     /// draft is not this request's to write, and throws where it is and could
     /// not be written.
-    private func writeComposerToReplyDraft() throws {
+    ///
+    /// Everything up to the route is one main-actor turn with the read, as
+    /// before. The write is then made on the view context in that same turn,
+    /// or off the main actor (`ReplyDraftSaveRoutePolicy`), in which case the
+    /// main actor is free until the save has reached the view context:
+    /// - The chat's draft writers outside the gate see the write in the
+    ///   directory and leave the stored draft alone
+    ///   (`ChatReplyComposerDirectory.hasOffMainDraftWrite`).
+    /// - A composer created for the chat meanwhile takes this one's draft
+    ///   (`replyDraftSaveIsBeingWritten`, `handOverOwedReplyDraft`), as it
+    ///   does while a save is owed: the store may not have it yet.
+    /// - The writers inside the gate (a send's graph, which removes the
+    ///   draft in its save, a merge of an unsent reply, the next save) wait
+    ///   for it, and find its rows in the view context.
+    /// - The quit waits for it: its task is the one `startReplyDraftSave`
+    ///   counts, and a change typed since the read is still one the quit's
+    ///   flush saves (`saveReplyDraftChangeForTermination`).
+    private func writeComposerToReplyDraft(holdsAccountWorkLease: Bool) async throws {
         // Read live state only after acquiring cleanup's gate: a queued save
         // must not resurrect content that was sent or explicitly discarded.
         // `sendReply` clears the composer at tap, so a save scheduled by a
@@ -1727,7 +1805,37 @@ final class ChatViewModel: ObservableObject {
             }
         }
         let composer = try composerAsStoredDraft()
-        try draftStore.save(composer.draft, attachments: composer.attachments, conversationID: conversation.id)
+        let route = ReplyDraftSaveRoutePolicy.route(for: ReplyDraftSaveRouteInputs(
+            hasDraftContent: ChatComposerState.hasDraftContent(
+                replyText: composer.draft.text,
+                hasAttachments: !composer.attachments.isEmpty
+            ),
+            viewContextHasChanges: viewContext.hasChanges,
+            everyAttachmentIsStored: composer.attachments.allSatisfy { attachment in
+                attachment.managedObjectContext === viewContext
+                    && !attachment.isInserted
+                    && !attachment.objectID.isTemporaryID
+            },
+            holdsAccountWorkLease: holdsAccountWorkLease
+        ))
+        switch route {
+        case .viewContext:
+            try draftStore.save(composer.draft, attachments: composer.attachments, conversationID: conversation.id)
+        case .offMainWriter:
+            // Registered in the read's turn, before the first suspension.
+            let write = composerDirectory.beginOffMainDraftWrite(for: conversationObjectID)
+            replyDraftSaveIsBeingWritten = true
+            defer {
+                replyDraftSaveIsBeingWritten = false
+                write.end()
+            }
+            try await draftStore.saveThroughWriter(
+                composer.draft,
+                attachments: composer.attachments,
+                conversationID: conversation.id,
+                willSave: offMainReplyDraftWillSave
+            )
+        }
     }
 
     /// The composer as its stored draft: what `saveReplyDraft` writes, and
@@ -1830,7 +1938,12 @@ final class ChatViewModel: ObservableObject {
     ///   in a save. HONEST SCOPE: an import that finishes after its chat was
     ///   left stays here and reaches no draft. That was so before this too.
     private func handOverOwedReplyDraft() -> (draft: StoredChatReplyDraft, attachments: [Attachment])? {
-        guard replyDraftSaveIsOwed, !composerState.isSending, !draftRestoreFailed,
+        // Owed too while a save that read it is written off the main actor:
+        // until that save has reached the view context, a load reads the
+        // older stored draft (`replyDraftSaveIsBeingWritten`). The save still
+        // lands what it read, which is in what is handed over here.
+        guard replyDraftSaveIsOwed || replyDraftSaveIsBeingWritten,
+              !composerState.isSending, !draftRestoreFailed,
               authSession.userEmail == draftAccountEmail else { return nil }
         let composer: (draft: StoredChatReplyDraft, attachments: [Attachment])
         do {
@@ -1946,7 +2059,14 @@ final class ChatViewModel: ObservableObject {
         // transaction removes the stored copy; a failure hands the reply to
         // the open composer or merges it back into the store. A restore
         // that failed stays failed: nothing was discarded from the store.
-        if !composerDirectory.hasUnpersistedSend(for: conversationObjectID) {
+        //
+        // So too while a draft save of this chat is written off the main
+        // actor: deleted now, the draft and its files went while that save
+        // still wrote them (`ChatReplyComposerDirectory.hasOffMainDraftWrite`).
+        // The save below, of the emptied composer, queues behind it and
+        // removes what it wrote.
+        if !composerDirectory.hasUnpersistedSend(for: conversationObjectID),
+           !composerDirectory.hasOffMainDraftWrite(for: conversationObjectID) {
             do {
                 try draftStore.discard(conversationID: conversation.id)
             } catch {
@@ -1988,6 +2108,13 @@ final class ChatViewModel: ObservableObject {
             // shows its bubble or comes back to a composer.
             guard !composerDirectory.hasUnpersistedSend(for: conversationObjectID) else {
                 sendErrorAlert = ChatSendErrorAlert(title: "Reply Still Sending", message: "Wait for your last reply to appear in the chat, then choose Edit and resend again.")
+                return false
+            }
+            // A draft save of this chat is being written off the main actor:
+            // the recovery writes the same slot, and its row and the save's
+            // could both be stored (`ChatReplyComposerDirectory.hasOffMainDraftWrite`).
+            guard !composerDirectory.hasOffMainDraftWrite(for: conversationObjectID) else {
+                sendErrorAlert = ChatSendErrorAlert(title: "Draft Still Saving", message: "Wait a moment for the draft to save, then choose Edit and resend again.")
                 return false
             }
             let (snapshot, attachments) = try draftStore.recover(message, conversation: conversation,

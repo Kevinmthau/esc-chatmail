@@ -8,7 +8,9 @@ import Foundation
 /// returns, whether it saved, found nothing of its own to write, failed or
 /// was cancelled by a newer request: `ChatViewModel.startReplyDraftSave`,
 /// which every scheduled draft save goes through, and the merge of an unsent
-/// reply into the stored draft (`ChatViewModel.handOffUnsentReply`). A
+/// reply into the stored draft (`ChatViewModel.handOffUnsentReply`). A save
+/// written off the main actor is counted until its write has reached the view
+/// context, which its task awaits. A
 /// composer's change the 350 ms debounce has not handed to a save yet is not
 /// a write; the quit makes that save first
 /// (`ChatReplyComposerDirectory.flushPresentedDraftsForTermination`).
