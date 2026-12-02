@@ -59,7 +59,7 @@ struct BuildingNotificationPreviewCard: View {
         .emailPreviewCardChrome()
     }
 
-    /// "Dec 2, 2:35 PM · Henry Abrego", or whichever half the mail gave.
+    /// "Dec 2, 2:35 PM · Sam Rivera", or whichever half the mail gave.
     static func timeAndStaffLine(for model: BuildingNotificationPreviewModel) -> String? {
         let parts = [model.eventTimeLine, model.staffName].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -135,7 +135,7 @@ struct BuildingNotificationPreviewCard: View {
                 .foregroundStyle(.tertiary)
                 .frame(width: 14, alignment: .center)
 
-            // Wraps rather than truncating "Dec 2 at 2:35 PM · Henry Abrego": without the
+            // Wraps rather than truncating "Dec 2 at 2:35 PM · Sam Rivera": without the
             // vertical fixed size the stack gave the line one line's height and cut the name.
             Text(text)
                 .font(metrics.font(\.secondaryDetailSize))

@@ -6,9 +6,9 @@ import Foundation
 ///
 /// The mail is a few label lines over BuildingLink's footer and app badges:
 ///
-///     To: 9,10C, 1040 Fifth Avenue
-///     The following Event has been closed by: Henry Abrego on 12/02/2026 14:35
-///     Event Description: Amazon TBA337088696064, Additional Comment: Placed by the service door.
+///     To: 4,5B, 100 Main Street
+///     The following Event has been closed by: Sam Rivera on 12/02/2026 14:35
+///     Event Description: Amazon TBA123456789012, Additional Comment: Placed by the service door.
 ///     This is an automatic notification from BuildingLink. Do not reply to this E-mail. …
 ///     Go mobile with the BuildingLink Resident App!   BuildingLink is Alexa enabled!
 ///
@@ -149,7 +149,7 @@ struct BuildingLinkNotificationPreviewBuilder {
         )
     }
 
-    /// "Henry Abrego on 12/02/2026 14:35": the name before " on ", and the date and time after
+    /// "Sam Rivera on 12/02/2026 14:35": the name before " on ", and the date and time after
     /// it. Without a date the whole text is the name, when it is short enough to be one.
     static func actorAndTime(in text: String) -> (staffName: String?, eventTime: EventTime?) {
         let pattern = #"^\s*(.*?)\s*\bon\s+(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?:\s*([AaPp])\.?\s?[Mm]\.?)?)?"#
@@ -197,7 +197,7 @@ struct BuildingLinkNotificationPreviewBuilder {
     }
 
     /// The text after the last "To:" that starts a word within the 200 characters before the
-    /// event line: "9,10C, 1040 Fifth Avenue".
+    /// event line: "4,5B, 100 Main Street".
     private static func recipient(in body: String, before eventLineStart: String.Index) -> String? {
         let windowStart = body.index(eventLineStart, offsetBy: -200, limitedBy: body.startIndex) ?? body.startIndex
         guard let label = body.range(of: "To:", options: .backwards, range: windowStart..<eventLineStart),
@@ -268,7 +268,7 @@ struct BuildingLinkNotificationPreviewBuilder {
         )
     }
 
-    /// "Amazon TBA337088696064" and "Fedex TRK# 385737861133": what came before the first
+    /// "Amazon TBA123456789012" and "Fedex TRK# 123456789012": what came before the first
     /// tracking-number-shaped token, without the "TRK#" that labels it, and the token. A
     /// description with no such token ("Dry cleaning") is all item.
     static func itemAndTrackingNumber(in description: String) -> (item: String, trackingNumber: String?) {
@@ -357,7 +357,7 @@ struct BuildingLinkNotificationPreviewBuilder {
         }
     }
 
-    /// "9,10C, 1040 Fifth Avenue": the building is the last part after a comma and a space, and
+    /// "4,5B, 100 Main Street": the building is the last part after a comma and a space, and
     /// the unit the part before it. A lone part with a space in it is a building, one without is
     /// a unit.
     private static func addressParts(_ recipient: String?) -> (unit: String?, building: String?) {

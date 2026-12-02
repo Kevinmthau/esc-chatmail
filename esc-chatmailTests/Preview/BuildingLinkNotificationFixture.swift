@@ -5,22 +5,24 @@ import Foundation
 /// event description with the desk's comment, BuildingLink's footer, and its app and Alexa
 /// badges. Transcribed from the rendered email (the source was not available), with the labels
 /// and values split across table cells and joined by no-break spaces, so the reader is tested
-/// against a layout less tidy than the text the chat showed.
+/// against a layout less tidy than the text the chat showed. The building, unit, staff name,
+/// sender address and tracking numbers are made up: the repository is public, so the real
+/// mail's values stay out of it.
 ///
 /// Kept beside the preview tests rather than in `TestSupport/Fixtures/`, whose edits trigger
 /// the web CI.
 enum BuildingLinkNotificationFixture {
-    static let senderName = "1040 Fifth Avenue"
-    static let senderEmail = "1040fifth@verizon.net"
+    static let senderName = "100 Main Street"
+    static let senderEmail = "frontdesk@example.net"
     static let amazonSubject = "You have an Amazon delivery."
     static let fedExSubject = "You have a FedEx delivery."
 
-    static let amazonDescription = "Amazon TBA337088696064, Additional Comment: Placed by the service door."
-    static let fedExDescription = "Fedex TRK# 385737861133, Additional Comment: Placed by the service door."
+    static let amazonDescription = "Amazon TBA123456789012, Additional Comment: Placed by the service door."
+    static let fedExDescription = "Fedex TRK# 123456789012, Additional Comment: Placed by the service door."
 
     static func html(
         verb: String = "closed",
-        staffName: String = "Henry Abrego",
+        staffName: String = "Sam Rivera",
         dateTime: String = "12/02/2026 14:35",
         description: String = amazonDescription,
         quotedLeadIn: String = ""
@@ -30,7 +32,7 @@ enum BuildingLinkNotificationFixture {
         <body>
         \(quotedLeadIn)
         <table width="600" cellpadding="0" cellspacing="0" style="font-family: 'Times New Roman', serif; font-size: 9pt;">
-          <tr><td><b>To:</b>&nbsp;</td><td>9,10C, 1040 Fifth Avenue</td></tr>
+          <tr><td><b>To:</b>&nbsp;</td><td>4,5B, 100 Main Street</td></tr>
           <tr><td colspan="2">&nbsp;</td></tr>
           <tr><td colspan="2">The following Event has been \(verb) by:&nbsp;&nbsp;\(staffName) on \(dateTime)</td></tr>
           <tr><td colspan="2">&nbsp;</td></tr>

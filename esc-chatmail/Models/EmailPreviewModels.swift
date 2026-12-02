@@ -252,11 +252,11 @@ struct BuildingNotificationPreviewModel: Equatable, Sendable {
     /// When the desk logged the change, as the mail wrote it in the building's time:
     /// "Dec 2, 2:35 PM".
     let eventTimeLine: String?
-    /// Who at the desk logged it, "Henry Abrego".
+    /// Who at the desk logged it, "Sam Rivera".
     let staffName: String?
     let trackingNumber: String?
-    /// The building the mail is addressed to ("1040 Fifth Avenue"), else the sender's name.
+    /// The building the mail is addressed to ("100 Main Street"), else the sender's name.
     let sourceLabel: String
-    /// The unit the mail is addressed to, "9,10C".
+    /// The unit the mail is addressed to, "4,5B".
     let unitLabel: String?
 }

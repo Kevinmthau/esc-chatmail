@@ -26,10 +26,10 @@ final class EmailContentSectionOpenPolicyTests: XCTestCase {
             comment: "Placed by the service door",
             locationLine: nil,
             eventTimeLine: "Dec 2, 2:35 PM",
-            staffName: "Henry Abrego",
-            trackingNumber: "TBA337088696064",
-            sourceLabel: "1040 Fifth Avenue",
-            unitLabel: "9,10C"
+            staffName: "Sam Rivera",
+            trackingNumber: "TBA123456789012",
+            sourceLabel: "100 Main Street",
+            unitLabel: "4,5B"
         )
 
         XCTAssertFalse(

@@ -21,21 +21,21 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
         XCTAssertEqual(model.status, .delivered)
         XCTAssertEqual(model.comment, "Placed by the service door")
         XCTAssertNil(model.locationLine)
-        XCTAssertEqual(model.staffName, "Henry Abrego")
-        XCTAssertEqual(model.trackingNumber, "TBA337088696064")
-        XCTAssertEqual(model.sourceLabel, "1040 Fifth Avenue")
-        XCTAssertEqual(model.unitLabel, "9,10C")
+        XCTAssertEqual(model.staffName, "Sam Rivera")
+        XCTAssertEqual(model.trackingNumber, "TBA123456789012")
+        XCTAssertEqual(model.sourceLabel, "100 Main Street")
+        XCTAssertEqual(model.unitLabel, "4,5B")
         assertTime(model.eventTimeLine, contains: ["Dec", "2", "2:35", "PM"])
     }
 
     /// The stored plain text, when it reads as the notification, is the first source read.
     func testBuildPreview_fromStoredPlainText_readsTheSameFields() throws {
         let plainText = """
-        To: 9,10C, 1040 Fifth Avenue
+        To: 4,5B, 100 Main Street
 
-        The following Event has been closed by:  Henry Abrego on 12/02/2026 14:35
+        The following Event has been closed by:  Sam Rivera on 12/02/2026 14:35
 
-        Event Description:  Amazon TBA337088696064, Additional Comment: Placed by the service door.
+        Event Description:  Amazon TBA123456789012, Additional Comment: Placed by the service door.
 
         This is an automatic notification from BuildingLink. Do not reply to this E-mail.
         """
@@ -44,11 +44,11 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
 
         XCTAssertEqual(model.title, "Amazon")
         XCTAssertEqual(model.comment, "Placed by the service door")
-        XCTAssertEqual(model.trackingNumber, "TBA337088696064")
-        XCTAssertEqual(model.unitLabel, "9,10C")
+        XCTAssertEqual(model.trackingNumber, "TBA123456789012")
+        XCTAssertEqual(model.unitLabel, "4,5B")
     }
 
-    /// "Fedex TRK# 385737861133": the number without the label before it, and the carrier
+    /// "Fedex TRK# 123456789012": the number without the label before it, and the carrier
     /// without the label after it.
     ///
     /// Revert-check: dropping `isTrackingLabel`'s strip in `itemAndTrackingNumber` makes the
@@ -60,7 +60,7 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
         ))
 
         XCTAssertEqual(model.title, "FedEx")
-        XCTAssertEqual(model.trackingNumber, "385737861133")
+        XCTAssertEqual(model.trackingNumber, "123456789012")
         XCTAssertEqual(model.status, .delivered)
     }
 
@@ -150,8 +150,8 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
 
     func testItemAndTrackingNumber_splitsTheDescriptionsSeen() {
         let cases: [(String, String, String?)] = [
-            ("Amazon TBA337088696064", "Amazon", "TBA337088696064"),
-            ("Fedex TRK# 385737861133", "Fedex", "385737861133"),
+            ("Amazon TBA123456789012", "Amazon", "TBA123456789012"),
+            ("Fedex TRK# 123456789012", "Fedex", "123456789012"),
             ("UPS Tracking #1Z999AA10123456784", "UPS", "1Z999AA10123456784"),
             ("USPS 9400111899223197428490 (2 boxes)", "USPS", "9400111899223197428490"),
             ("Dry cleaning", "Dry cleaning", nil),
@@ -177,7 +177,7 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
     /// Revert-check: dropping the `quotedConversationMarkers` guard from `parse` fails this.
     func testBuildPreview_quotedNotification_isRefused() {
         let html = BuildingLinkNotificationFixture.html(
-            quotedLeadIn: "<p>Did this one come up yet?</p><p>On Tue, Dec 2, 2026 at 2:35 PM 1040 Fifth Avenue &lt;1040fifth@verizon.net&gt; wrote:</p>"
+            quotedLeadIn: "<p>Did this one come up yet?</p><p>On Tue, Dec 2, 2026 at 2:35 PM 100 Main Street &lt;frontdesk@example.net&gt; wrote:</p>"
         )
 
         XCTAssertNil(build(html: html, subject: "Amazon delivery"))
@@ -204,9 +204,9 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
     /// plain text alone reads as a notification.
     func testBuildPreview_htmlThatNeverNamesBuildingLink_isRefused() {
         let plainText = """
-        To: 9,10C, 1040 Fifth Avenue
-        The following Event has been closed by: Henry Abrego on 12/02/2026 14:35
-        Event Description: Amazon TBA337088696064
+        To: 4,5B, 100 Main Street
+        The following Event has been closed by: Sam Rivera on 12/02/2026 14:35
+        Event Description: Amazon TBA123456789012
         This is an automatic notification from BuildingLink.
         """
 
@@ -220,8 +220,8 @@ final class BuildingLinkNotificationPreviewBuilderTests: XCTestCase {
         let label = BuildingNotificationPreviewCard.accessibilityLabel(for: model)
 
         XCTAssertTrue(label.hasPrefix("Package, Delivered, Amazon, Placed by the service door, "), label)
-        XCTAssertTrue(label.contains("by Henry Abrego"), label)
-        XCTAssertTrue(label.hasSuffix("tracking number TBA337088696064, 1040 Fifth Avenue, 9,10C"), label)
+        XCTAssertTrue(label.contains("by Sam Rivera"), label)
+        XCTAssertTrue(label.hasSuffix("tracking number TBA123456789012, 100 Main Street, 4,5B"), label)
     }
 
     func testCardTimeAndStaffLine_joinsWhicheverHalfTheMailGave() throws {

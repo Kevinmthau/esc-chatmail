@@ -822,9 +822,9 @@ final class EmailPreviewPipelineTests: XCTestCase {
         XCTAssertEqual(model.title, "Amazon")
         XCTAssertEqual(model.status, .delivered)
         XCTAssertEqual(model.comment, "Placed by the service door")
-        XCTAssertEqual(model.trackingNumber, "TBA337088696064")
-        XCTAssertEqual(model.sourceLabel, "1040 Fifth Avenue")
-        XCTAssertEqual(model.unitLabel, "9,10C")
+        XCTAssertEqual(model.trackingNumber, "TBA123456789012")
+        XCTAssertEqual(model.sourceLabel, "100 Main Street")
+        XCTAssertEqual(model.unitLabel, "4,5B")
     }
 
     /// A forwarded notification is someone's message about it, and keeps the card it had.
@@ -847,7 +847,7 @@ final class EmailPreviewPipelineTests: XCTestCase {
             request: EmailPreviewPipelineRequest(
                 messageId: messageId,
                 bodyStorageURI: nil,
-                bodyText: "To: 9,10C, 1040 Fifth Avenue The following Event has been closed by: Henry Abrego on 12/02/2026 14:35",
+                bodyText: "To: 4,5B, 100 Main Street The following Event has been closed by: Sam Rivera on 12/02/2026 14:35",
                 cleanedSnippet: nil,
                 senderName: BuildingLinkNotificationFixture.senderName,
                 senderEmail: BuildingLinkNotificationFixture.senderEmail,
