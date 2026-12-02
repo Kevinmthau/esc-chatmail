@@ -855,12 +855,13 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// `TokenManagerError`: the other callers of `getCurrentToken`
     /// (`WebKitPrewarmer`, `ChatViewModel`) catch generically or `try?`.
     /// The 401 branch of `performRetryingRequest` keeps its own mapping, which
-    /// passes a cancellation through only for a read whose caller was cancelled
-    /// while it waited for the refresh (since PR 583), never for a send: a
-    /// `CancellationError` there would reach `isAmbiguousSendFailure`, and a
-    /// send Gmail refused with 401 would show as "Delivery unknown". A retired
-    /// generation's `CancellationError` with the caller still running is
-    /// `.authenticationError` there, for a read too.
+    /// passes a cancellation through only for a request that may be retransmitted
+    /// (`allowsRetransmission`: the reads and label changes) whose caller was
+    /// cancelled while it waited for the refresh (since PR 583), never for a
+    /// send: a `CancellationError` there would reach `isAmbiguousSendFailure`,
+    /// and a send Gmail refused with 401 would show as "Delivery unknown". A
+    /// retired generation's `CancellationError` with the caller still running is
+    /// `.authenticationError` there, whatever the request.
     nonisolated static func apiError(forTokenAcquisitionFailure error: Error) -> Error {
         if error is CancellationError || error is APIError {
             return error
