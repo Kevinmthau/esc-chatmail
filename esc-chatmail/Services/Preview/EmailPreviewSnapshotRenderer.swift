@@ -531,8 +531,9 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             startTimeout()
 
             let htmlToLoad = HTMLPreviewScalingWrapper.wrap(request.html, scale: scale)
-            let baseURL = EmailSenderBaseURLResolver.baseURL(
-                from: request.message?.senderEmail ?? request.senderEmail
+            let baseURL = EmailSenderBaseURLResolver.documentBaseURL(
+                from: request.message?.senderEmail ?? request.senderEmail,
+                html: htmlToLoad
             ) ?? URL(string: "about:blank")
 
             webView.loadHTMLString(htmlToLoad, baseURL: baseURL)

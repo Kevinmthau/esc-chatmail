@@ -56,9 +56,11 @@ enum FullInteractiveEmailWebView {
         webView.applyNativeBackgroundColor(backgroundColor)
     }
 
-    /// Sender-domain base URL so CDN images relying on Referer (e.g. Beehiiv hotlink protection) load.
-    static func baseURL(message: Message?, senderEmail: String?) -> URL {
-        EmailSenderBaseURLResolver.baseURL(from: message?.senderEmail ?? senderEmail)
+    /// Sender-domain base URL so CDN images relying on Referer (e.g. Beehiiv hotlink protection) load,
+    /// over http for a document that loads anything over http (`EmailSenderBaseURLResolver.documentBaseURL`).
+    /// Scans `html`: asked once per load, never per update.
+    static func baseURL(message: Message?, senderEmail: String?, html: String) -> URL {
+        EmailSenderBaseURLResolver.documentBaseURL(from: message?.senderEmail ?? senderEmail, html: html)
             ?? URL(string: "about:blank")!
     }
 

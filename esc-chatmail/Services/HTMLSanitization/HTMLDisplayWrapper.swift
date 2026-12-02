@@ -32,7 +32,13 @@ struct HTMLDisplayWrapper {
 
     static let contentSecurityPolicyMetaTag = #"<meta http-equiv="Content-Security-Policy" content="\#(contentSecurityPolicy)">"#
 
-    private static let appleMailFallbackFontStack = "-apple-system, BlinkMacSystemFont, \"Helvetica Neue\", Helvetica, Arial, sans-serif"
+    /// The reader's text for an email that sets none on its root: this platform's by default.
+    let originalFallbackTypography: OriginalEmailFallbackTypography
+
+    init(originalFallbackTypography: OriginalEmailFallbackTypography = .current) {
+        self.originalFallbackTypography = originalFallbackTypography
+    }
+
     static let minimumFixedLayoutViewportWidth = 376
     static let maximumResponsiveLayoutViewportWidth = 480
     static let maximumFixedLayoutViewportWidth = 900
@@ -472,10 +478,9 @@ struct HTMLDisplayWrapper {
 
         // Fragment-style emails often omit any font declaration and rely on the mail client's
         // default body typography. Match Apple Mail more closely here instead of falling back
-        // to WKWebView's default serif font.
-        return """
-        font-family: \(Self.appleMailFallbackFontStack);
-        """
+        // to WKWebView's default serif font, at the platform's body size
+        // (`OriginalEmailFallbackTypography`).
+        return originalFallbackTypography.bodyDeclarations
     }
 
     private func shouldApplyOriginalFallbackTypography(

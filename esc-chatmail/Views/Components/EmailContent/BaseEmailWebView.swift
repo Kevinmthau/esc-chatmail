@@ -155,8 +155,14 @@ struct BaseEmailWebView: WebViewRepresentable {
             }
 
             // Use sender domain as baseURL to provide correct Referer header for CDN images
-            // (e.g., Beehiiv CDN checks Referer for hotlink protection). Falls back to about:blank.
-            let baseURL = deriveBaseURL(from: parent.message, senderEmail: parent.senderEmail) ?? URL(string: "about:blank")
+            // (e.g., Beehiiv CDN checks Referer for hotlink protection), over http when the
+            // email loads anything over http, which WebKit drops from an https document.
+            // Falls back to about:blank.
+            let baseURL = deriveBaseURL(
+                from: parent.message,
+                senderEmail: parent.senderEmail,
+                html: htmlToLoad
+            ) ?? URL(string: "about:blank")
             webView.loadHTMLString(htmlToLoad, baseURL: baseURL)
         }
 
@@ -322,9 +328,10 @@ struct BaseEmailWebView: WebViewRepresentable {
             return PlatformColor(hex: theme.backgroundColorHex) ?? .systemBackground
         }
 
-        /// Derives a baseURL from the sender's email domain for proper Referer headers.
-        private func deriveBaseURL(from message: Message?, senderEmail: String?) -> URL? {
-            EmailSenderBaseURLResolver.baseURL(from: message?.senderEmail ?? senderEmail)
+        /// Derives a baseURL from the sender's email domain for proper Referer headers
+        /// (`EmailSenderBaseURLResolver.documentBaseURL`).
+        private func deriveBaseURL(from message: Message?, senderEmail: String?, html: String) -> URL? {
+            EmailSenderBaseURLResolver.documentBaseURL(from: message?.senderEmail ?? senderEmail, html: html)
         }
 
         private func wrapWithScale(_ html: String, scale: CGFloat) -> String {

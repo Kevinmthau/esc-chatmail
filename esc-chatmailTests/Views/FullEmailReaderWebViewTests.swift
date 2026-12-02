@@ -504,6 +504,34 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
     }
 
+    // MARK: Base URL
+
+    // Revert-check: fails if `Coordinator.loadContent` loads at `EmailSenderBaseURLResolver.baseURL(from:)`
+    // or `FullInteractiveEmailWebView.baseURL` stops asking `documentBaseURL`: the email's http logo
+    // is then in a document at an https base, where WebKit drops it and draws a broken image.
+    func testLoad_emailWithAnHTTPImage_loadsAtTheSendersHTTPBase_andOtherMailAtTheHTTPSBase() {
+        let message = makeMessage(id: "http-image-reader", senderEmail: "steve@example.com")
+        let signature = """
+        <html><body><div>Stephen Sobel</div><a href="http://www.example.com/">\
+        <img src="http://www.example.com/images/logo.jpg"></a></body></html>
+        """
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: message, htmlContent: signature),
+            paintConfirmer: DeferredPaintConfirmer()
+        )
+        let webView = RecordingReaderWebView()
+
+        coordinator.loadContentIfReady(in: webView)
+        coordinator.webView(webView, didFinish: nil)
+        XCTAssertEqual(webView.loadedBaseURLs, [URL(string: "http://example.com/")])
+
+        let secureOnly = #"<html><body><a href="http://www.example.com/">Site</a><img src="https://cdn.example.com/a.png"></body></html>"#
+        coordinator.updateParent(makeReader(message: message, htmlContent: secureOnly))
+        coordinator.loadContentIfReady(in: webView)
+        XCTAssertEqual(webView.loadedHTML.last, secureOnly)
+        XCTAssertEqual(webView.loadedBaseURLs.last, URL(string: "https://example.com/"))
+    }
+
     // MARK: WebContent process termination
 
     // Revert-check: fails if `FullEmailReaderWebView.Coordinator.webViewWebContentProcessDidTerminate`
@@ -539,7 +567,7 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         XCTAssertEqual(webView.loadedHTML, [html], "The reader reloads the content it holds")
         XCTAssertEqual(
             webView.loadedBaseURLs,
-            [FullInteractiveEmailWebView.baseURL(message: message, senderEmail: nil)]
+            [FullInteractiveEmailWebView.baseURL(message: message, senderEmail: nil, html: html)]
         )
         XCTAssertTrue(webView.loadedRequests.isEmpty, "The coordinator loads no URL request")
         XCTAssertFalse(coordinator.reclaimPrerenderedWebViewIfNeeded(webView))
