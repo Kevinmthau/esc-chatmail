@@ -516,9 +516,6 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         transientRetryDeadline = nil
     }
 
-    /// Whether the transient wait still holds the queue. A wait whose
-    /// wall-clock deadline has passed is over even if its sleep has not
-    /// returned (the device slept), and is cancelled here.
     /// The transient wait as `transientRetryGateIsClosed` reads it, without retiring a timer
     /// whose deadline has passed: a background drain that retired it and then sent nothing
     /// (the boundary busy, the path down) left the head to the next foreground trigger. The
@@ -531,6 +528,9 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         return true
     }
 
+    /// Whether the transient wait still holds the queue. A wait whose
+    /// wall-clock deadline has passed is over even if its sleep has not
+    /// returned (the device slept), and is cancelled here.
     private func transientRetryGateIsClosed(now: Date = Date()) -> Bool {
         guard transientRetryTask != nil else { return false }
         if let deadline = transientRetryDeadline, now >= deadline {
