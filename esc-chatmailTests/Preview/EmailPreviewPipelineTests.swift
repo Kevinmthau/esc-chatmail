@@ -806,6 +806,60 @@ final class EmailPreviewPipelineTests: XCTestCase {
         }
     }
 
+    /// A BuildingLink package notification reaches its card from stored HTML through the real
+    /// source loader, ahead of whatever the classifier says of it: the chat drew these as the
+    /// HTML snapshot, a tall card of tiny serif text and app badges.
+    ///
+    /// Revert-check: the `.buildingNotification` step in `EmailPreviewPipeline.buildPreview`.
+    func testLoadPreview_buildingLinkNotification_buildsBuildingNotificationCard() async throws {
+        let preview = try await loadBuildingLinkFixturePreview(isForwardedEmail: false)
+
+        guard case .buildingNotification(let model) = preview else {
+            XCTFail("Expected building notification preview, got \(String(describing: preview))")
+            return
+        }
+
+        XCTAssertEqual(model.title, "Amazon")
+        XCTAssertEqual(model.status, .delivered)
+        XCTAssertEqual(model.comment, "Placed by the service door")
+        XCTAssertEqual(model.trackingNumber, "TBA123456789012")
+        XCTAssertEqual(model.sourceLabel, "100 Main Street")
+        XCTAssertEqual(model.unitLabel, "4,5B")
+    }
+
+    /// A forwarded notification is someone's message about it, and keeps the card it had.
+    ///
+    /// Revert-check: the `!request.isForwardedEmail` condition on that step.
+    func testLoadPreview_forwardedBuildingLinkNotification_doesNotBuildBuildingNotificationCard() async throws {
+        let preview = try await loadBuildingLinkFixturePreview(isForwardedEmail: true)
+
+        if case .buildingNotification = preview {
+            XCTFail("A forwarded notification must not get the building notification card")
+        }
+    }
+
+    private func loadBuildingLinkFixturePreview(isForwardedEmail: Bool) async throws -> EmailPreviewRenderModel? {
+        let messageId = "preview-pipeline-buildinglink-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        _ = contentHandler.saveHTML(BuildingLinkNotificationFixture.html(), for: messageId)
+
+        return await pipeline.loadPreview(
+            request: EmailPreviewPipelineRequest(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                bodyText: "To: 4,5B, 100 Main Street The following Event has been closed by: Sam Rivera on 12/02/2026 14:35",
+                cleanedSnippet: nil,
+                senderName: BuildingLinkNotificationFixture.senderName,
+                senderEmail: BuildingLinkNotificationFixture.senderEmail,
+                subject: BuildingLinkNotificationFixture.amazonSubject,
+                isNewsletter: false,
+                isForwardedEmail: isForwardedEmail,
+                cleanupMode: .none,
+                isDarkMode: false
+            )
+        )
+    }
+
     private func loadReservationFixturePreview(isLikelyCalendarInvite: Bool) async throws -> EmailPreviewRenderModel? {
         let messageId = "preview-pipeline-reservation-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

@@ -40,7 +40,8 @@ final class EmailPreviewCardMetricsTests: XCTestCase {
                 cardPadding: 14,
                 dateCardMinHeight: 144,
                 transactionalCardMinHeight: 148,
-                deployCardMinHeight: 128
+                deployCardMinHeight: 128,
+                iconTileSize: 44
             )
         )
     }
@@ -73,7 +74,8 @@ final class EmailPreviewCardMetricsTests: XCTestCase {
             ("cardPadding", \.cardPadding),
             ("dateCardMinHeight", \.dateCardMinHeight),
             ("transactionalCardMinHeight", \.transactionalCardMinHeight),
-            ("deployCardMinHeight", \.deployCardMinHeight)
+            ("deployCardMinHeight", \.deployCardMinHeight),
+            ("iconTileSize", \.iconTileSize)
         ]
 
         for (name, value) in values {

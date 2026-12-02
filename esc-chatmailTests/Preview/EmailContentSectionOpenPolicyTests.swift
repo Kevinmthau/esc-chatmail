@@ -18,6 +18,25 @@ final class EmailContentSectionOpenPolicyTests: XCTestCase {
         )
     }
 
+    func testBuildingNotificationOpensWithoutPreparationGate() {
+        let model = BuildingNotificationPreviewModel(
+            title: "Amazon",
+            isDelivery: true,
+            status: .delivered,
+            comment: "Placed by the service door",
+            locationLine: nil,
+            eventTimeLine: "Dec 2, 2:35 PM",
+            staffName: "Sam Rivera",
+            trackingNumber: "TBA123456789012",
+            sourceLabel: "100 Main Street",
+            unitLabel: "4,5B"
+        )
+
+        XCTAssertFalse(
+            EmailContentSection.shouldPrepareFullEmailBeforeOpening(.buildingNotification(model))
+        )
+    }
+
     func testHTMLPreviewOpensWithoutPreparationGate() {
         let payload = HTMLPreviewPayload(
             html: "<html><body>Message</body></html>",
