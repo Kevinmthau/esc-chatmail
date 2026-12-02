@@ -43,6 +43,11 @@ private func startProductionProcessServices() {
     guard !RuntimeEnvironment.isRunningUnitTests else { return }
     RetiredAccountDirectory.sweepLeftovers()
     CacheCoordinator.shared.start()
+    // How far the one-shot passes have come on this device, from their latches (the store
+    // both the sync cleanup and the launch passes are given), so a device that latches
+    // nothing more is counted while every pass's key is still in the code. A few defaults
+    // reads; it starts and decides no pass.
+    OneShotMigration.recordCompletedEpochAtLaunch(in: UserDefaults.standard)
     // Once per install, in the background, waited for by nothing.
     Task.detached(priority: .background) {
         await RetiredContactAvatarFiles.removeIfNeeded()

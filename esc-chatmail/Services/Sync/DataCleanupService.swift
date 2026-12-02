@@ -564,8 +564,8 @@ struct DataCleanupService: Sendable {
         in context: NSManagedObjectContext
     ) throws -> ChatPreviewRepair.DeferredRetryAnchors {
         try ChatPreviewRepair.DeferredRetryAnchors.load(
-            encodedCheckpoints: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKeys.map {
-                migrationFlags.string(forKey: $0)
+            encodedCheckpoints: OneShotMigration.chatPreviewPasses.map {
+                migrationFlags.progress(of: $0)
             },
             in: context
         )

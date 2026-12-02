@@ -41,10 +41,12 @@ final class ConversationLaunchRepairCoordinator {
     /// `repairListConversationTitles` pass, so heuristic improvements must
     /// NOT ship with a bump here — a bump re-derives every conversation's
     /// name on every device for a list-only fix.
-    static let conversationNameRefreshMigrationKey = "hasRefreshedConversationNamesV6"
+    /// Declared in the one-shot table (`OneShotMigration.conversationNameRefresh`).
+    nonisolated static let conversationNameRefreshMigrationKey = "hasRefreshedConversationNamesV6"
     /// Completion marker only — the preview repair re-runs every launch and no
-    /// longer skips when this flag is already set.
-    static let conversationPreviewRepairMigrationKey = "hasRepairedMissingConversationPreviewsV2"
+    /// longer skips when this flag is already set. Named in the one-shot table as a
+    /// per-launch repair's marker (`OneShotMigration.perLaunchRepairMarkerKeys`), not a latch.
+    nonisolated static let conversationPreviewRepairMigrationKey = "hasRepairedMissingConversationPreviewsV2"
     private static let repairMissingConversationPreviewsTaskKey = "repairMissingConversationPreviews"
     private static let listConversationTitleRepairTaskKey = "repairListConversationTitles"
     private static let conversationNameRefreshTaskKey = "refreshNames"
@@ -212,17 +214,17 @@ final class ConversationLaunchRepairCoordinator {
     /// (`LaunchRepairBackgroundTask`). False for a coordinator that runs no mailbox-wide pass.
     func hasUnfinishedMailboxWidePasses() -> Bool {
         guard passes.contains(.mailboxWide) else { return false }
-        if !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) ||
-            !storage.migrationFlags.bool(forKey: Self.bodyDamageScanMigrationKey) {
+        if !storage.migrationFlags.isComplete(.richContentVerdictBackfill) ||
+            !storage.migrationFlags.isComplete(.bodyDamageScan) {
             return true
         }
-        for pass in chatPreviewPasses() where !storage.migrationFlags.bool(forKey: pass.migrationKey) {
+        for pass in chatPreviewPasses() where !storage.migrationFlags.isComplete(pass.migration) {
             let checkpoint = ChatPreviewRepair.Checkpoint.decode(
-                storage.migrationFlags.string(forKey: pass.checkpointKey)
+                storage.migrationFlags.progress(of: pass.migration)
             )
             if !checkpoint.isMainScanComplete { return true }
         }
-        return !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) &&
+        return !storage.migrationFlags.isComplete(.conversationNameRefresh) &&
             conversationManager.knowsCurrentUserEmail &&
             storeHasConversations()
     }
@@ -283,14 +285,13 @@ final class ConversationLaunchRepairCoordinator {
     /// (which owns received HTML rows) rather than this one.
     nonisolated static let blankChatPreviewBackfillMigrationKey = "chatPreviewBlankBackfill.v1"
     nonisolated static let blankChatPreviewBackfillCheckpointKey = blankChatPreviewBackfillMigrationKey + ".checkpoint"
-    /// Every pass's checkpoint. Conversation maintenance reads their deferred
-    /// lists (`ChatPreviewRepair.DeferredRetryAnchors`) so it does not move
-    /// rows a deferred retry still has to find; hence `nonisolated` on these
-    /// keys, since that maintenance runs off the main actor.
-    nonisolated static let chatPreviewRepairCheckpointKeys = [
-        chatPreviewRepairCheckpointKey,
-        blankChatPreviewBackfillCheckpointKey
-    ]
+    /// Every pass's checkpoint: the progress keys of the one-shot table's chat-preview
+    /// passes (`OneShotMigration.chatPreviewPasses`). Conversation maintenance reads their
+    /// deferred lists (`ChatPreviewRepair.DeferredRetryAnchors`) through those passes
+    /// (`DataCleanupService.chatPreviewRetryAnchors`), not through this list, so it does
+    /// not move rows a deferred retry still has to find; the list names the keys for the
+    /// tests that pin which keys are checkpoints. `nonisolated`, as the keys it names are.
+    nonisolated static let chatPreviewRepairCheckpointKeys = OneShotMigration.chatPreviewPasses.compactMap(\.progressKey)
     private static let chatPreviewRepairTaskKey = "repairPersistedChatPreviews"
     /// Rows per lease. Each re-derivation row reads an HTML file and runs the
     /// preview derivation under the lease, which a sign-out waits for without
@@ -305,11 +306,11 @@ final class ConversationLaunchRepairCoordinator {
     static let chatPreviewRepairBatchSize = 25
 
     /// One entry per persisted-preview pass, run in order under a single
-    /// account-work request. Each pass owns its own completion flag and cursor.
+    /// account-work request. Each pass owns its own completion flag and cursor,
+    /// which its declaration in the one-shot table names (`migration`).
     private struct ChatPreviewPass {
         var repair: ChatPreviewRepair
-        let migrationKey: String
-        let checkpointKey: String
+        let migration: OneShotMigration
     }
 
     private enum ChatPreviewPassOutcome {
@@ -326,13 +327,11 @@ final class ConversationLaunchRepairCoordinator {
         [
             ChatPreviewPass(
                 repair: chatPreviewRepair(for: .receivedHTMLRederivation),
-                migrationKey: Self.chatPreviewRepairMigrationKey,
-                checkpointKey: Self.chatPreviewRepairCheckpointKey
+                migration: .chatPreviewRederivation
             ),
             ChatPreviewPass(
                 repair: chatPreviewRepair(for: .blankPreviewBackfill),
-                migrationKey: Self.blankChatPreviewBackfillMigrationKey,
-                checkpointKey: Self.blankChatPreviewBackfillCheckpointKey
+                migration: .blankChatPreviewBackfill
             )
         ]
     }
@@ -397,7 +396,7 @@ final class ConversationLaunchRepairCoordinator {
     func repairPersistedChatPreviews() {
         guard passes.contains(.mailboxWide) else { return }
         let pendingPasses = chatPreviewPasses().filter {
-            !storage.migrationFlags.bool(forKey: $0.migrationKey)
+            !storage.migrationFlags.isComplete($0.migration)
         }
         guard !isChatPreviewRepairRunning, !pendingPasses.isEmpty else { return }
         isChatPreviewRepairRunning = true
@@ -417,7 +416,7 @@ final class ConversationLaunchRepairCoordinator {
         request: AccountWorkRequest
     ) async -> ChatPreviewPassOutcome {
         var checkpoint = ChatPreviewRepair.Checkpoint.decode(
-            storage.migrationFlags.string(forKey: pass.checkpointKey)
+            storage.migrationFlags.progress(of: pass.migration)
         )
         // In-run cursor over the deferred list. Deliberately not persisted:
         // each run (launch or sync completion) re-checks every deferred
@@ -438,7 +437,7 @@ final class ConversationLaunchRepairCoordinator {
         // Account teardown therefore does not clear it.
         var retryCursor: ChatPreviewRepair.RetryCursor?
         var guardedPass = pass
-        guardedPass.repair.rowQuarantine = rowQuarantine(forPassKey: pass.migrationKey)
+        guardedPass.repair.rowQuarantine = rowQuarantine(forPassKey: pass.migration.key)
         let pass = guardedPass
         while !Task.isCancelled {
             // Never wait for sync while holding a lease: account teardown
@@ -613,11 +612,11 @@ final class ConversationLaunchRepairCoordinator {
         // batch that is still inside a cleared conversation also leaves
         // it unchanged: only a finished conversation leaves the list.
         if next != previous {
-            storage.migrationFlags.setString(next.encoded, forKey: pass.checkpointKey)
+            storage.migrationFlags.setProgress(next.encoded, of: pass.migration)
         }
         if next.isComplete {
-            storage.migrationFlags.set(true, forKey: pass.migrationKey)
-            storage.migrationFlags.setString(nil, forKey: pass.checkpointKey)
+            // Latches the pass and clears its checkpoint.
+            storage.migrationFlags.record(.completed, for: pass.migration)
         }
     }
 
@@ -682,7 +681,7 @@ final class ConversationLaunchRepairCoordinator {
     func backfillRichContentVerdicts() {
         guard passes.contains(.mailboxWide) else { return }
         guard !isRichContentVerdictBackfillRunning,
-              !storage.migrationFlags.bool(forKey: Self.richContentVerdictBackfillMigrationKey) else {
+              !storage.migrationFlags.isComplete(.richContentVerdictBackfill) else {
             return
         }
         isRichContentVerdictBackfillRunning = true
@@ -702,11 +701,9 @@ final class ConversationLaunchRepairCoordinator {
             htmlContentHandler: htmlContentHandler,
             rowQuarantine: rowQuarantine(forPassKey: Self.richContentVerdictBackfillMigrationKey)
         )
-        if storage.migrationFlags.string(forKey: Self.legacyRichContentVerdictBackfillCursorKey) != nil {
-            storage.migrationFlags.setString(nil, forKey: Self.legacyRichContentVerdictBackfillCursorKey)
-        }
+        storage.migrationFlags.clearRetiredProgress(of: .richContentVerdictBackfill)
         var cursor = RichContentVerdictBackfill.Cursor.decode(
-            storage.migrationFlags.string(forKey: Self.richContentVerdictBackfillCursorKey)
+            storage.migrationFlags.progress(of: .richContentVerdictBackfill)
         )
         while !Task.isCancelled {
             // Never wait for sync while holding a lease: account teardown
@@ -765,13 +762,10 @@ final class ConversationLaunchRepairCoordinator {
             // Written only after a successful save, with no suspension in
             // between, so a cursor never points past rows that were not stamped.
             if batch.didDrain {
-                storage.migrationFlags.set(true, forKey: Self.richContentVerdictBackfillMigrationKey)
-                storage.migrationFlags.setString(nil, forKey: Self.richContentVerdictBackfillCursorKey)
+                // Latches the pass and clears its cursor.
+                storage.migrationFlags.record(.completed, for: .richContentVerdictBackfill)
             } else {
-                storage.migrationFlags.setString(
-                    batch.cursor?.encoded,
-                    forKey: Self.richContentVerdictBackfillCursorKey
-                )
+                storage.migrationFlags.setProgress(batch.cursor?.encoded, of: .richContentVerdictBackfill)
             }
             return batch
         } catch {
@@ -816,7 +810,7 @@ final class ConversationLaunchRepairCoordinator {
     func scanForDamagedBodies() {
         guard passes.contains(.mailboxWide) else { return }
         guard !isBodyDamageScanRunning,
-              !storage.migrationFlags.bool(forKey: Self.bodyDamageScanMigrationKey) else {
+              !storage.migrationFlags.isComplete(.bodyDamageScan) else {
             return
         }
         isBodyDamageScanRunning = true
@@ -833,7 +827,7 @@ final class ConversationLaunchRepairCoordinator {
 
     private func runBodyDamageScan(request: AccountWorkRequest) async {
         var cursor = BodyDamageScan.Cursor.decode(
-            storage.migrationFlags.string(forKey: Self.bodyDamageScanCursorKey)
+            storage.migrationFlags.progress(of: .bodyDamageScan)
         )
         while !Task.isCancelled {
             // Never wait for sync while holding a lease (see the verdict backfill).
@@ -873,10 +867,10 @@ final class ConversationLaunchRepairCoordinator {
             guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return nil }
             bodyDamageRepairQueue.enqueue(batch.damagedMessageIDs)
             if batch.didDrain {
-                storage.migrationFlags.set(true, forKey: Self.bodyDamageScanMigrationKey)
-                storage.migrationFlags.setString(nil, forKey: Self.bodyDamageScanCursorKey)
+                // Latches the scan and clears its cursor.
+                storage.migrationFlags.record(.completed, for: .bodyDamageScan)
             } else {
-                storage.migrationFlags.setString(batch.cursor?.encoded, forKey: Self.bodyDamageScanCursorKey)
+                storage.migrationFlags.setProgress(batch.cursor?.encoded, of: .bodyDamageScan)
             }
             return batch
         } catch {
@@ -938,7 +932,7 @@ final class ConversationLaunchRepairCoordinator {
         guard passes.contains(.mailboxWide) else { return }
         // V6: refresh stored conversation display names only. Rollup metadata stays sync-owned.
         guard !isConversationNameRefreshRunning,
-              !storage.migrationFlags.bool(forKey: Self.conversationNameRefreshMigrationKey) else { return }
+              !storage.migrationFlags.isComplete(.conversationNameRefresh) else { return }
         // With no address of the user's own (no session restored, as in a background task's
         // process), every derived name would leave none out, a note-to-self chat's included,
         // and the flag would latch on them. Left to a run that knows it.
@@ -1043,7 +1037,7 @@ final class ConversationLaunchRepairCoordinator {
         let remainingIDs = Array(allIDs.dropFirst(chunkIDs.count))
         // Written only after the last chunk's save, with no suspension between.
         if remainingIDs.isEmpty {
-            storage.migrationFlags.set(true, forKey: Self.conversationNameRefreshMigrationKey)
+            storage.migrationFlags.record(.completed, for: .conversationNameRefresh)
         }
         return ConversationNameRefreshChunk(examinedCount: chunkIDs.count, remainingIDs: remainingIDs)
     }

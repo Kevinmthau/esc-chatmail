@@ -55,8 +55,6 @@ extension InMemoryMigrationFlagStore {
     /// participants), and those saves reach the list through the sibling-save path,
     /// which registers rows and changes snapshots under a test that awaits. The list-
     /// title repair runs every launch regardless, and touches list conversations only.
-    /// `@MainActor` because two of the keys are the coordinator's main-actor statics.
-    @MainActor
     static func withConversationListLaunchPassesDone() -> InMemoryMigrationFlagStore {
         let store = InMemoryMigrationFlagStore()
         for key in [
