@@ -150,6 +150,11 @@ final class ChatReplyComposerDirectory {
     /// for the reason above: the replies are in nothing else.
     private var composersHoldingUnsentReplies: [NSManagedObjectID: [ChatViewModel]] = [:]
     private var offMainDraftWriteCounts: [NSManagedObjectID: Int] = [:]
+    /// The composers whose Discard Draft waits for the conversation's draft
+    /// save written off the main actor (`discardAfterOffMainDraftWrite`).
+    /// Held strongly: the discard is the user's, and a composer whose screen
+    /// is gone may have nothing else keeping it.
+    private var composersDiscardingAfterOffMainWrite: [NSManagedObjectID: [ChatViewModel]] = [:]
 
     /// Makes `composer` the on-screen composer and the draft owner for the
     /// conversation, superseding any earlier one. Returns its generation.
@@ -272,18 +277,39 @@ final class ChatReplyComposerDirectory {
     /// constraint), or the merge policy could write the view context's older
     /// copy over the save's text. So they treat it as they treat an
     /// unpersisted send: a rollback keeps its reply as "Not sent"
-    /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`), Discard Draft
-    /// discards what the composer shows and Edit and resend is refused
-    /// (`ChatViewModel.discardReplyDraft`, `ChatViewModel.editFailedReply`).
+    /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`) and Edit and resend
+    /// is refused (`ChatViewModel.editFailedReply`). Discard Draft empties the
+    /// composer at once and discards the stored draft and the files when the
+    /// write ends (`discardAfterOffMainDraftWrite`).
     /// The writers inside the gate (a send's graph, a merge of an unsent
     /// reply, another draft save) wait for the save, which holds the gate.
     func hasOffMainDraftWrite(for conversationObjectID: NSManagedObjectID) -> Bool {
         (offMainDraftWriteCounts[conversationObjectID] ?? 0) > 0
     }
 
+    /// A Discard Draft of `composer` found a draft save of the conversation
+    /// being written off the main actor, and is made when that write ends
+    /// (`ChatViewModel.discardStoredDraftAfterOffMainWrite`). Called only
+    /// while one is, which `endOffMainDraftWrite` relies on to come.
+    func discardAfterOffMainDraftWrite(by composer: ChatViewModel, for conversationObjectID: NSManagedObjectID) {
+        var waiting = composersDiscardingAfterOffMainWrite[conversationObjectID] ?? []
+        guard !waiting.contains(where: { $0 === composer }) else { return }
+        waiting.append(composer)
+        composersDiscardingAfterOffMainWrite[conversationObjectID] = waiting
+    }
+
+    /// Called in the turn the write's save reached the view context, or the
+    /// write failed, from the writer's own task (`OffMainDraftWrite.end`),
+    /// which still holds the cleanup-sensitive gate: the discards waiting for
+    /// it run here, before anything else can write the draft.
     fileprivate func endOffMainDraftWrite(for conversationObjectID: NSManagedObjectID) {
         let remaining = (offMainDraftWriteCounts[conversationObjectID] ?? 0) - 1
         offMainDraftWriteCounts[conversationObjectID] = remaining > 0 ? remaining : nil
+        // Counted down first, as `endUnpersistedSend` is.
+        guard remaining <= 0 else { return }
+        for composer in composersDiscardingAfterOffMainWrite.removeValue(forKey: conversationObjectID) ?? [] {
+            composer.discardStoredDraftAfterOffMainWrite()
+        }
     }
 
     /// A save of `composer` read it while a send of the conversation was

@@ -15,10 +15,13 @@ import Foundation
 ///   leave the view context changed until its next save.
 /// - Nothing unsaved in the view context. A view-context save would have saved those changes
 ///   too, and a draft row changed there and not saved would be written back over the writer's
-///   by the merge policy at the view context's next save.
-/// - Every attachment a stored row: a private context sees only what the store has. A file the
-///   composer has just added is in no save yet, so the first save after it stays on the view
-///   context and stores it.
+///   by the merge policy at the view context's next save. It also answers for the attachments,
+///   which a private context finds only where the store has them: the composer's are the view
+///   context's (every importer makes them there), so one not stored yet is an inserted row, and a
+///   file the composer has just added keeps the first save after it on the view context, which
+///   stores it. A row another context deleted under the composer, before the view context has
+///   heard, makes the writer's `existingObject(with:)` throw: that save writes nothing and is
+///   owed again, as any failed save is.
 /// - An account-work lease held across the write, which account teardown's quiescence waits
 ///   for. The cleanup-sensitive gate the save holds is not one teardown drains, so without the
 ///   lease a write read before a sign-out could land in the store that replaced it. No lease
@@ -27,7 +30,6 @@ enum ReplyDraftSaveRoutePolicy {
     static func route(for inputs: ReplyDraftSaveRouteInputs) -> ReplyDraftSaveRoute {
         guard inputs.hasDraftContent,
               !inputs.viewContextHasChanges,
-              inputs.everyAttachmentIsStored,
               inputs.holdsAccountWorkLease else {
             return .viewContext
         }
@@ -39,7 +41,6 @@ enum ReplyDraftSaveRoutePolicy {
 struct ReplyDraftSaveRouteInputs: Equatable {
     let hasDraftContent: Bool
     let viewContextHasChanges: Bool
-    let everyAttachmentIsStored: Bool
     let holdsAccountWorkLease: Bool
 }
 

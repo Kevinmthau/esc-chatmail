@@ -106,9 +106,9 @@ struct ChatReplyDraftStore {
     /// (`ViewContextMergingWriter`), so a reader on the view context in the caller's next
     /// statement finds what a view-context save would have left there.
     ///
-    /// Only for a draft whose every row is already stored, with nothing unsaved in the view
-    /// context (`ReplyDraftSaveRoutePolicy`): a private context sees only what the store has, and
-    /// a view-context save would also have saved the view context's own changes. The caller
+    /// Only with nothing unsaved in the view context (`ReplyDraftSaveRoutePolicy`): a private
+    /// context sees only what the store has, and a view-context save would also have saved the
+    /// view context's own changes. The caller
     /// holds the cleanup-sensitive gate and an account-work lease across the call
     /// (`ChatViewModel.saveReplyDraftWithoutCleanupInterleaving`). `willSave` runs on the
     /// writer's queue once the rows are staged, before the writer saves them; tests count and

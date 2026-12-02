@@ -155,10 +155,16 @@ final class ChatComposerState: ObservableObject {
     }
 
     func discardUnsentAttachments() {
+        let discarded = attachments
+        attachments.removeAll()
+        Self.discardUnsentAttachments(discarded)
+    }
+
+    /// Deletes the attachments no message has adopted, rows and the files the app made.
+    static func discardUnsentAttachments(_ attachments: [Attachment]) {
         let discardedAttachments = attachments.filter { attachment in
             attachment.managedObjectContext != nil && !attachment.isDeleted && attachment.message == nil
         }
-        attachments.removeAll()
 
         for attachment in discardedAttachments {
             if attachment.isLocalAttachment {
@@ -277,6 +283,10 @@ final class ChatViewModel: ObservableObject {
     /// the quit's flush also asks: a change typed since the read is still
     /// one the flush must save.
     private var replyDraftSaveIsBeingWritten = false
+    /// The files a Discard Draft took off the composer while a draft save of
+    /// the chat was written off the main actor, deleted once that write has
+    /// ended (`discardStoredDraftAfterOffMainWrite`).
+    private var attachmentsDiscardedDuringOffMainWrite: [Attachment] = []
 #if DEBUG
     /// Runs on the writer's queue just before a draft save written off the
     /// main actor saves (`ChatReplyDraftStore.saveThroughWriter`), so tests
@@ -1698,6 +1708,16 @@ final class ChatViewModel: ObservableObject {
     /// is made on the view context in the turn that reads the composer, as
     /// every save was before. Nothing inside the lease waits for the gate, a
     /// conversation's turn or the run boundary.
+    ///
+    /// No `isActiveRun` check after the suspensions, which the lease's rule
+    /// otherwise asks for: a held lease is never taken back (`isActiveRun`
+    /// answers true for it until `endRun`, even while quiescence waits for
+    /// it), so the check could refuse nothing. What it guards elsewhere is
+    /// account work landing after a teardown, and teardown waits for this
+    /// lease before it clears the account or replaces the store. The check
+    /// that decides whose draft this is, the account's, is made after the
+    /// lease was granted, in the turn that reads the composer, and the only
+    /// suspension after it is the write the lease covers.
     private func saveReplyDraftWithoutCleanupInterleaving() async throws {
         var lease: SyncRun?
         if let request = await accountWorkCoordinator.makeAccountWorkRequest() {
@@ -1811,11 +1831,6 @@ final class ChatViewModel: ObservableObject {
                 hasAttachments: !composer.attachments.isEmpty
             ),
             viewContextHasChanges: viewContext.hasChanges,
-            everyAttachmentIsStored: composer.attachments.allSatisfy { attachment in
-                attachment.managedObjectContext === viewContext
-                    && !attachment.isInserted
-                    && !attachment.objectID.isTemporaryID
-            },
             holdsAccountWorkLease: holdsAccountWorkLease
         ))
         switch route {
@@ -2059,14 +2074,24 @@ final class ChatViewModel: ObservableObject {
         // transaction removes the stored copy; a failure hands the reply to
         // the open composer or merges it back into the store. A restore
         // that failed stays failed: nothing was discarded from the store.
-        //
-        // So too while a draft save of this chat is written off the main
-        // actor: deleted now, the draft and its files went while that save
-        // still wrote them (`ChatReplyComposerDirectory.hasOffMainDraftWrite`).
-        // The save below, of the emptied composer, queues behind it and
-        // removes what it wrote.
-        if !composerDirectory.hasUnpersistedSend(for: conversationObjectID),
-           !composerDirectory.hasOffMainDraftWrite(for: conversationObjectID) {
+        if composerDirectory.hasUnpersistedSend(for: conversationObjectID) {
+            // What the composer shows, below.
+        } else if composerDirectory.hasOffMainDraftWrite(for: conversationObjectID) {
+            // A draft save of this chat is being written off the main actor
+            // (`ChatReplyComposerDirectory.hasOffMainDraftWrite`). Deleted
+            // now, the draft and its files went while that save still wrote
+            // them, and the save then stored the discarded text again. Nor
+            // may the composer's files go now: the write lands a draft that
+            // names them, and a process killed before anything removed it
+            // brought the discarded draft back with its files gone. The
+            // discard is made whole when the write ends, in the turn its
+            // save reached the view context, before anything else can write
+            // the draft (`discardStoredDraftAfterOffMainWrite`); until then
+            // the composer only stops showing the files.
+            attachmentsDiscardedDuringOffMainWrite.append(contentsOf: composerState.attachments)
+            composerState.attachments = []
+            composerDirectory.discardAfterOffMainDraftWrite(by: self, for: conversationObjectID)
+        } else {
             do {
                 try draftStore.discard(conversationID: conversation.id)
             } catch {
@@ -2082,6 +2107,33 @@ final class ChatViewModel: ObservableObject {
         composerState.unavailableReplyTargetURI = nil
         composerState.discardUnsentAttachments()
         scheduleReplyDraftSave()
+    }
+
+    /// The Discard Draft that a draft save written off the main actor held
+    /// back (`discardReplyDraft`), made now: that write has ended, and this
+    /// runs in the turn it did, before its gate is released and before any
+    /// writer outside the gate, which refused while it ran, can write the
+    /// draft (`ChatReplyComposerDirectory.endOffMainDraftWrite`). As the
+    /// discard always is: the stored draft first, its files after its
+    /// deletion was saved, then the composer's files it did not name.
+    ///
+    /// The stored draft is then the composer's content the write read before
+    /// the tap, or, if the write failed, an earlier save's, so it is never a
+    /// reply being sent: a reply typed after the tap is in no stored draft
+    /// until a save queued behind the write has run.
+    func discardStoredDraftAfterOffMainWrite() {
+        let attachments = attachmentsDiscardedDuringOffMainWrite
+        attachmentsDiscardedDuringOffMainWrite.removeAll()
+        do {
+            try draftStore.discard(conversationID: conversation.id)
+        } catch {
+            // The stored draft may still name the files: they stay.
+            Log.error("Failed to discard a reply draft after its save", category: .message, error: error)
+            sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Discard Draft", message: error.localizedDescription)
+            return
+        }
+        draftRestoreFailed = false
+        ChatComposerState.discardUnsentAttachments(attachments)
     }
 
     @discardableResult

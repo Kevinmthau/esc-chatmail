@@ -21,7 +21,7 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         XCTAssertEqual(
             ReplyDraftSaveRoutePolicy.route(for: Self.routeInputs()),
             .offMainWriter,
-            "A draft of stored rows, with nothing unsaved and the lease held, is written off the main actor"
+            "A draft with nothing unsaved in the view context and the lease held is written off the main actor"
         )
         // Revert-check: dropping any one term of the guard in `ReplyDraftSaveRoutePolicy.route`
         // fails that term's line below.
@@ -34,11 +34,6 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
             ReplyDraftSaveRoutePolicy.route(for: Self.routeInputs(viewContextHasChanges: true)),
             .viewContext,
             "A view-context save would have saved its other changes too"
-        )
-        XCTAssertEqual(
-            ReplyDraftSaveRoutePolicy.route(for: Self.routeInputs(everyAttachmentIsStored: false)),
-            .viewContext,
-            "A private context cannot see an attachment the store does not have"
         )
         XCTAssertEqual(
             ReplyDraftSaveRoutePolicy.route(for: Self.routeInputs(holdsAccountWorkLease: false)),
@@ -241,15 +236,70 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         XCTAssertEqual(try fixture.storedDraftTexts(), ["Typed after the send"])
     }
 
-    func testDiscardReplyDraft_whileASaveIsWrittenOffMain_leavesTheStoreToTheSaveThatFollows() async throws {
+    /// A reply's rollback before its barrier, made while a draft save of its chat is written off
+    /// the main actor, keeps the reply as a "Not sent" bubble instead of writing it back into the
+    /// draft the save is writing (`ComposeSendOrchestrator.rollBackBeforeTransmission`, which every
+    /// pre-barrier rollback takes). A send can end so where it used to go back to the composer:
+    /// nothing is lost, and Edit and resend is the way back.
+    func testRollbackBeforeTheBarrier_whileADraftSaveIsWrittenOffMain_keepsTheReplyAsNotSent() async throws {
         let fixture = try makeFixture()
         let viewModel = fixture.openChat()
+        let service = fixture.makeSendService()
+        viewModel.replyText = "Sent first"
+        _ = await viewModel.sendReply()
+        await viewModel.waitForScheduledReplyDraftSave()
+        let request = try XCTUnwrap(fixture.coordinator.requests.last)
+        // That reply's optimistic message, as its graph stored it.
+        let handle = try await service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "Sent first",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            optimisticConversation: .existingConversation(.init(objectID: fixture.conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+
+        viewModel.replyText = "Typed after the send"
+        fixture.seam.holdSave(attempt: 1)
+        let save = Task { await viewModel.saveReplyDraft() }
+        await waitUntil { fixture.seam.isHoldingSave }
+
+        let outcome = ComposeSendOrchestrator.rollBackBeforeTransmission(
+            sendService: service,
+            optimisticMessageID: handle.optimisticMessageID,
+            attachmentReferences: [],
+            storedReplyDraftIsHeld: request.storedReplyDraftIsHeld,
+            reconciliationHooks: .none,
+            error: CancellationError()
+        )
+
+        // Revert-check: dropping the `hasOffMainDraftWrite` term from the `storedDraftIsHeld`
+        // closure `ChatViewModel.sendReply` builds rolls the reply back into the draft.
+        XCTAssertEqual(outcome, .retainedAsNotSent)
+        let message = try XCTUnwrap(service.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: message), .notSent)
+
+        fixture.seam.releaseHeldSave()
+        await save.value
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["Typed after the send"], "The reply was written into the draft too")
+    }
+
+    /// Discard Draft tapped while a draft save is written off the main actor. The write lands a
+    /// draft naming the composer's file, so the discard keeps the file until it can remove that
+    /// draft, in the turn the write ends: at no point does the store name a file that is gone,
+    /// so no process killed between the two brings the discarded draft back without its file.
+    func testDiscardReplyDraft_whileASaveIsWrittenOffMain_discardsTheDraftAndItsFileWhenTheWriteEnds() async throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.openChat()
+        let (attachment, path) = try makeDraftAttachmentWithFile(in: fixture.viewContext)
+        let attachmentID = try XCTUnwrap(attachment.id)
         viewModel.replyText = "Draft one"
+        viewModel.composerState.attachments = [attachment]
         await viewModel.saveReplyDraft()
-        XCTAssertEqual(try fixture.storedDraftTexts(), ["Draft one"])
+        XCTAssertEqual(try fixture.storedDraftAttachmentIDs(), [attachmentID])
 
         viewModel.replyText = "Draft one, edited"
-        fixture.seam.holdSave(attempt: 2)
+        fixture.seam.holdSave(attempt: 1)
         let save = Task { await viewModel.saveReplyDraft() }
         await waitUntil { fixture.seam.isHoldingSave }
 
@@ -257,18 +307,26 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
 
         XCTAssertNil(viewModel.sendErrorAlert)
         XCTAssertEqual(viewModel.replyText, "")
-        // Revert-check: dropping the `hasOffMainDraftWrite` term from
-        // `ChatViewModel.discardReplyDraft` deletes the stored draft and its files while the
-        // save still writes them.
+        XCTAssertEqual(viewModel.composerState.attachments, [])
+        // Revert-check: dropping the `hasOffMainDraftWrite` branch from
+        // `ChatViewModel.discardReplyDraft` deletes the stored draft while the save still writes
+        // it, and the save then stores the discarded text again.
         XCTAssertEqual(try fixture.storedDraftTexts(), ["Draft one"], "Discard Draft deleted the draft the save was writing")
+        // Revert-check: deleting the composer's files at the tap while the write runs (c5cdc18f:
+        // `discardUnsentAttachments`) leaves the stored draft naming a file that is gone.
+        XCTAssertNotNil(AttachmentPaths.loadData(from: path), "The stored draft names a file the discard deleted")
 
         fixture.seam.releaseHeldSave()
         await save.value
-        await viewModel.waitForScheduledReplyDraftSave()
 
-        // The save of the emptied composer, queued behind the write, removed what it wrote.
-        XCTAssertEqual(try fixture.storedDraftTexts(), [])
+        // Revert-check: no discard from `ChatReplyComposerDirectory.endOffMainDraftWrite` leaves
+        // the draft the write landed, naming the file, for whichever save comes next.
+        XCTAssertEqual(try fixture.storedDraftTexts(), [], "The draft the write landed outlived the discard")
+        XCTAssertNil(AttachmentPaths.loadData(from: path), "The discarded file was kept")
         XCTAssertNil(viewModel.sendErrorAlert)
+
+        await viewModel.waitForScheduledReplyDraftSave()
+        XCTAssertEqual(try fixture.storedDraftTexts(), [])
     }
 
     func testEditFailedReply_whileASaveIsWrittenOffMain_isRefusedAndKeepsTheFailedReply() async throws {
@@ -303,6 +361,56 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         fixture.seam.releaseHeldSave()
         await save.value
         XCTAssertNotNil(service.fetchMessageSync(byID: failed.optimisticMessageID), "The failed reply is still there to edit")
+    }
+
+    // MARK: - A write that fails
+
+    /// A draft save written off the main actor that throws: the file's row was deleted by another
+    /// context, which the view context has not heard of yet, so the writer cannot find it. The
+    /// save writes nothing, and its lease, its record in the directory and its claim on the
+    /// composer all end with it, so the save is owed again and teardown is not held up.
+    func testReplyDraftSave_writeOffMainThatThrows_endsItsLeaseAndItsWriteAndIsOwedAgain() async throws {
+        // No automatic merge: the view context keeps the file's row as it was.
+        let fixture = try makeFixture(automaticallyMergesChanges: false)
+        let viewModel = fixture.openChat()
+        let tracker = fixture.directory.draftWriteTracker
+        let attachment = Self.makeDraftAttachment(in: fixture.viewContext)
+        viewModel.replyText = "With a file"
+        viewModel.composerState.attachments = [attachment]
+        await viewModel.saveReplyDraft()
+        try fixture.deleteInAnotherContext(attachment.objectID)
+        XCTAssertFalse(fixture.viewContext.hasChanges, "Precondition: the next save is written off the main actor")
+
+        viewModel.replyText = "With a file, and more"
+        await viewModel.saveReplyDraft()
+
+        XCTAssertEqual(viewModel.sendErrorAlert?.title, "Couldn’t Save Draft")
+        XCTAssertEqual(fixture.seam.attemptCount, 0, "The write found the file and saved")
+        XCTAssertFalse(fixture.directory.hasOffMainDraftWrite(for: fixture.conversation.objectID))
+        // Revert-check: dropping the `endRun` from the catch in
+        // `ChatViewModel.saveReplyDraftWithoutCleanupInterleaving` leaves the lease held, and
+        // account teardown's quiescence never finishes.
+        let quiesced = Flag()
+        let quiescence = Task {
+            await fixture.accountWork.beginQuiescence()
+            quiesced.isSet = true
+        }
+        await waitUntil { quiesced.isSet }
+        if quiesced.isSet { await quiescence.value }
+        await fixture.accountWork.endQuiescence()
+
+        // Revert-check: dropping `composerChangedSinceDraftRead = true` from the catch in
+        // `ChatViewModel.readAndWriteComposerToReplyDraft` leaves the failed save owed by
+        // nothing, and the quit's flush starts no save.
+        viewModel.sendErrorAlert = nil
+        fixture.directory.flushPresentedDraftsForTermination()
+        XCTAssertTrue(tracker.hasOutstandingWrites, "The failed save is not owed again")
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // With the file gone from the composer, the text is saved.
+        viewModel.composerState.attachments = []
+        await viewModel.saveReplyDraft()
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["With a file, and more"])
     }
 
     // MARK: - A composer created during the write
@@ -452,6 +560,15 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
             }
         }
 
+        /// Deletes a stored row on a context of its own and saves.
+        func deleteInAnotherContext(_ objectID: NSManagedObjectID) throws {
+            let context = stack.newBackgroundContext()
+            try context.performAndWait {
+                context.delete(try context.existingObject(with: objectID))
+                try context.save()
+            }
+        }
+
         /// The stored draft's attachments' IDs, read on a context of its own.
         func storedDraftAttachmentIDs() throws -> [String] {
             let context = stack.newBackgroundContext()
@@ -541,13 +658,11 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
     private static func routeInputs(
         hasDraftContent: Bool = true,
         viewContextHasChanges: Bool = false,
-        everyAttachmentIsStored: Bool = true,
         holdsAccountWorkLease: Bool = true
     ) -> ReplyDraftSaveRouteInputs {
         ReplyDraftSaveRouteInputs(
             hasDraftContent: hasDraftContent,
             viewContextHasChanges: viewContextHasChanges,
-            everyAttachmentIsStored: everyAttachmentIsStored,
             holdsAccountWorkLease: holdsAccountWorkLease
         )
     }
@@ -559,6 +674,21 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
             .withFilename("draft.txt")
             .withLocalURL(AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "txt"))
             .build(in: context)
+    }
+
+    /// A composer attachment with a file of the app's on disk, removed when the test ends.
+    private func makeDraftAttachmentWithFile(in context: NSManagedObjectContext) throws -> (Attachment, String) {
+        AttachmentPaths.setupDirectories()
+        let attachmentID = "local_draft-\(UUID().uuidString)"
+        let path = AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "txt")
+        XCTAssertTrue(AttachmentPaths.saveData(Data("A file of the draft".utf8), to: path))
+        addTeardownBlock { AttachmentPaths.deleteFile(at: path) }
+        let attachment = AttachmentBuilder()
+            .withId(attachmentID)
+            .withFilename("draft.txt")
+            .withLocalURL(path)
+            .build(in: context)
+        return (attachment, path)
     }
 
     /// Whether `condition` becomes true within `duration`, without failing when it does not:
