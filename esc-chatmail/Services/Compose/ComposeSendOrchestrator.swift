@@ -148,8 +148,14 @@ private final class ComposeSendCancellationRelay: @unchecked Sendable {
 
     /// Account teardown asked this send to stop before admission. Its
     /// pre-barrier failure can then surface as an arbitrary error (a token
-    /// refresh cancelled mid-request, say), and must still roll back rather
-    /// than leave a "Not sent" row in an account being torn down.
+    /// refresh cancelled mid-request, say), and is rolled back rather than
+    /// left as a "Not sent" row in an account being torn down. Not always:
+    /// a chat reply is kept as "Not sent" while another reply of its chat is
+    /// unpersisted, teardown or not, because its rollback would write it into
+    /// the stored draft that other send's transaction removes
+    /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`), and so is a reply
+    /// whose rollback cannot write the draft
+    /// (`PreTransmissionRollbackOutcome.retainedAsNotSent`).
     ///
     /// Background-time expiry alone is deliberately not part of this: before
     /// the connectivity wait existed it was a rare preflight edge case, but a
@@ -595,14 +601,6 @@ struct ComposeSendOrchestrator {
     /// (`PreTransmissionRollbackOutcome.retainedAsNotSent`) succeeds
     /// admission: the bubble owns the content, so the caller must not also
     /// get it back.
-    ///
-    /// No rollback is made, and the row is retained the same way, while
-    /// another reply of the chat is unpersisted (`storedReplyDraftIsHeld`,
-    /// asked in the same main-actor turn): the rollback would hand the reply
-    /// back through the stored draft, in the save that deletes its message,
-    /// and that other send's transaction removes the stored draft whole. The
-    /// view model's own copy of the reply was then the only one left, in
-    /// memory until the other send ended.
     private func handleDefiniteFailure(
         sendService: ComposeSendServicing,
         attachmentReferences: [LocalAttachmentReference],
@@ -613,34 +611,14 @@ struct ComposeSendOrchestrator {
         error: Error
     ) async {
         let outcome = await MainActor.run {
-            let outcome: PreTransmissionRollbackOutcome
-            if storedReplyDraftIsHeld() {
-                sendService.retainDefinitelyUnsentOptimisticMessage(
-                    byID: optimisticMessageID,
-                    fallbackAttachmentReferences: attachmentReferences
-                )
-                outcome = .retainedAsNotSent
-            } else {
-                outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
-                    byID: optimisticMessageID,
-                    fallbackAttachmentReferences: attachmentReferences
-                )
-            }
-            // A cancellation's description is not a reason the user can act
-            // on; the bubble's generic "not sent" text reads better.
-            if outcome == .retainedAsNotSent, !(error is CancellationError) {
-                sendService.recordSendFailureReason(
-                    optimisticMessageID: optimisticMessageID,
-                    reason: error.localizedDescription
-                )
-            }
-            reconciliationHooks.onFailure?(
-                .init(
-                    optimisticMessageID: optimisticMessageID,
-                    errorDescription: error.localizedDescription
-                )
+            Self.rollBackBeforeTransmission(
+                sendService: sendService,
+                optimisticMessageID: optimisticMessageID,
+                attachmentReferences: attachmentReferences,
+                storedReplyDraftIsHeld: storedReplyDraftIsHeld,
+                reconciliationHooks: reconciliationHooks,
+                error: error
             )
-            return outcome
         }
         Log.error("Background send failed", category: .message, error: error)
         switch outcome {
@@ -649,6 +627,60 @@ struct ComposeSendOrchestrator {
         case .retainedAsNotSent:
             await admission.succeed()
         }
+    }
+
+    /// The rollback of a send that failed before its barrier, and what it
+    /// did. The one rule for every such rollback: this orchestrator's
+    /// (`handleDefiniteFailure`) and `OutboundMessageCoordinator`'s two
+    /// before its hand-off, which a teardown reaches when it lands while the
+    /// optimistic message is being created. A caller given
+    /// `.retainedAsNotSent` treats the send as kept, never as rolled back:
+    /// the bubble owns the content.
+    ///
+    /// No rollback is made, and the row is retained the same way, while
+    /// another reply of the chat is unpersisted (`storedReplyDraftIsHeld`,
+    /// asked in the same main-actor turn): the rollback would hand the reply
+    /// back through the stored draft, in the save that deletes its message,
+    /// and that other send's transaction removes the stored draft whole. The
+    /// view model's own copy of the reply was then the only one left, in
+    /// memory until the other send ended.
+    @MainActor
+    static func rollBackBeforeTransmission(
+        sendService: ComposeSendServicing,
+        optimisticMessageID: String,
+        attachmentReferences: [LocalAttachmentReference],
+        storedReplyDraftIsHeld: @MainActor @Sendable () -> Bool,
+        reconciliationHooks: OutboundMessageReconciliationHooks,
+        error: Error
+    ) -> PreTransmissionRollbackOutcome {
+        let outcome: PreTransmissionRollbackOutcome
+        if storedReplyDraftIsHeld() {
+            sendService.retainDefinitelyUnsentOptimisticMessage(
+                byID: optimisticMessageID,
+                fallbackAttachmentReferences: attachmentReferences
+            )
+            outcome = .retainedAsNotSent
+        } else {
+            outcome = sendService.rollbackOptimisticMessageBeforeTransmission(
+                byID: optimisticMessageID,
+                fallbackAttachmentReferences: attachmentReferences
+            )
+        }
+        // A cancellation's description is not a reason the user can act
+        // on; the bubble's generic "not sent" text reads better.
+        if outcome == .retainedAsNotSent, !(error is CancellationError) {
+            sendService.recordSendFailureReason(
+                optimisticMessageID: optimisticMessageID,
+                reason: error.localizedDescription
+            )
+        }
+        reconciliationHooks.onFailure?(
+            .init(
+                optimisticMessageID: optimisticMessageID,
+                errorDescription: error.localizedDescription
+            )
+        )
+        return outcome
     }
 
     private func handleRetainedDefiniteFailure(
