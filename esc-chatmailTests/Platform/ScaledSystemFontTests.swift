@@ -8,8 +8,10 @@ import XCTest
 /// the default text size it is the fixed font it replaced, and at the largest accessibility size
 /// it is taller than that font. Measured on mounted text.
 ///
-/// HONEST SCOPE: the modifier, mounted alone; the compose sheets that use it are pinned from
-/// source (`DynamicTypeAndContrastSourceTests`), and the review drew them at large sizes.
+/// HONEST SCOPE: the modifier, mounted alone. No view takes it today: the compose sheets'
+/// fields scaled from 18 points through it until they took `.body` (2026-12-01, pinned from
+/// source by `DynamicTypeAndContrastSourceTests`); it stays the way a view built with its
+/// memberwise initializer scales a fixed size.
 @MainActor
 final class ScaledSystemFontTests: XCTestCase {
     /// Revert-check: a plain `private var size: CGFloat` in place of `@ScaledMetric` in

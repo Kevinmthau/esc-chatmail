@@ -1,19 +1,14 @@
 import SwiftUI
 
 /// Sizes of a To: field suggestion row, shared by the row and its divider so the divider's
-/// inset stays under the name. On the iPhone the text uses the system's own text styles,
-/// like Mail's and Contacts' pickers, so it follows the phone's text size setting (Kevin,
-/// 2026-11-25: use my system default text sizes; fixed 16 and 13 read too small, fixed 20
-/// too big). The Mac has no Dynamic Type and its `.body` is 13 points, so it keeps the
-/// old fixed sizes beside its 13-point body text.
+/// inset stays under the name. The text uses the system's own text styles, like Mail's,
+/// Contacts' and iMessage's pickers, so on the iPhone it follows the phone's text size
+/// setting (Kevin, 2026-11-25: use my system default text sizes; fixed 16 and 13 read too
+/// small, fixed 20 too big). The Mac takes the same styles, 13 and 11 points there (Kevin,
+/// 2026-12-01: the Mac's fixed 16 and 13 read too large beside its 13-point text).
 enum AutocompleteContactRowMetrics {
-    #if os(macOS)
-    static let nameFont: Font = .system(size: 16)
-    static let emailFont: Font = .system(size: 13)
-    #else
     static let nameFont: Font = .body
     static let emailFont: Font = .subheadline
-    #endif
     /// The avatar's size at the default text size; it scales with `.body`.
     static let avatarSize: CGFloat = 40
     /// The avatar stops growing here, so the largest text sizes leave the width to the

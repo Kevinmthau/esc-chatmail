@@ -2,34 +2,67 @@ import XCTest
 @testable import esc_chatmail
 
 /// What only source shows of the typed text's Dynamic Type and the forwarded card's contrast
-/// (architecture review 2026-11, gap-accessibility-architecture#3): the three fields a person
-/// types into at a fixed size scale with the text size, keeping their size at the default; the
-/// To row grows instead of clipping; the forwarded card picks its palette by the contrast
-/// setting.
+/// (architecture review 2026-11, gap-accessibility-architecture#3): the fields a person types
+/// into take the system's text styles, which scale with the text size (the compose sheets'
+/// fixed 18 points gave way to `.body` on 2026-12-01); the To row grows instead of clipping;
+/// the forwarded card picks its palette by the contrast setting.
 ///
 /// HONEST SCOPE: this reads source text. Nothing was drawn at a larger text size, and the
 /// cards' sizes stay fixed points on purpose (`EmailPreviewCardMetrics`), which this leaves
 /// alone.
 final class DynamicTypeAndContrastSourceTests: XCTestCase {
-    /// Revert-check: `.font(.system(size: 18))` back on the To label or the recipient field in
-    /// `RecipientInputSection` fails the count; `.frame(height: 52)` back on the iMessage row
-    /// fails the last assertion.
-    func testToRow_labelAndFieldScaleAndTheRowHasAMinimumHeight() throws {
+    /// The To label and the recipient field take the system's body size, as iMessage's (Kevin,
+    /// 2026-12-01: the fixed 18 points they scaled from read too large, most of all on the Mac).
+    ///
+    /// Revert-check: `.scaledSystemFont(size: 18)` back on the To label or the recipient field
+    /// in `RecipientInputSection` fails the count and the second assertion; `.frame(height: 52)`
+    /// back on the iMessage row fails the last assertion.
+    func testToRow_labelAndFieldTakeTheBodyStyleAndTheRowHasAMinimumHeight() throws {
         let source = try repositorySource("esc-chatmail/Views/Compose/RecipientInputSection.swift")
 
-        XCTAssertEqual(source.components(separatedBy: ".scaledSystemFont(size: 18)").count - 1, 2)
+        XCTAssertEqual(source.components(separatedBy: ".font(.body)").count - 1, 2)
+        XCTAssertFalse(source.contains(".scaledSystemFont(size: 18)"))
         XCTAssertFalse(source.contains(".font(.system(size: 18))"))
         XCTAssertTrue(source.contains(".frame(minHeight: 52)"))
         XCTAssertFalse(source.contains(".frame(height: 52)"))
     }
 
-    /// Revert-check: `.system(size: 18)` back as the iMessage body's `textFont` in
-    /// `ComposeInputBar` fails this.
-    func testNewMessageBody_scalesFromEighteenPoints() throws {
+    /// The New Message body takes the body size in both styles: 17 points on the iPhone, with
+    /// Dynamic Type beyond it, and 13 on the Mac, the chat's reply field's size.
+    ///
+    /// Revert-check: `textFont: style == .iMessage ? .system(size: 18) : .body,` back in
+    /// `ComposeInputBar` fails the first and last assertions.
+    func testNewMessageBody_takesTheBodyStyle() throws {
         let source = try repositorySource("esc-chatmail/Views/Compose/ComposeInputBar.swift")
 
-        XCTAssertTrue(source.contains("@ScaledMetric(relativeTo: .body) private var iMessageBodyTextSize: CGFloat = 18"))
-        XCTAssertTrue(source.contains("textFont: style == .iMessage ? .system(size: iMessageBodyTextSize) : .body,"))
+        XCTAssertTrue(source.contains("                    textFont: .body,\n"))
+        XCTAssertFalse(source.contains("iMessageBodyTextSize"))
+        XCTAssertFalse(source.contains("textFont: style == .iMessage ?"))
+    }
+
+    /// The New Message title and the recipients' chips take the system's styles: the title as
+    /// the standard presentation's (`.headline`), the chips the body size of the field they
+    /// sit in.
+    ///
+    /// Revert-check: `.font(.system(size: 18, weight: .semibold))` back on the title in
+    /// `ComposeView` fails the first two assertions; `.font(.subheadline)` back on the chip's
+    /// text in `RecipientChip` fails the last.
+    func testNewMessageTitleAndChips_takeTheSystemStyles() throws {
+        let compose = try repositorySource("esc-chatmail/Views/Compose/ComposeView.swift")
+        let chip = try repositorySource("esc-chatmail/Views/Compose/RecipientChip.swift")
+
+        XCTAssertTrue(compose.contains(
+            "            Text(\"New Message\")\n"
+                + "                // The system's title size, as the standard presentation's title and\n"
+                + "                // iMessage's: 17 points semibold on the iPhone, 13 bold on the Mac.\n"
+                + "                .font(.headline)\n"
+        ))
+        XCTAssertFalse(compose.contains(".font(.system(size: 18, weight: .semibold))"))
+        XCTAssertTrue(chip.contains(
+            "            Text(recipient.display)\n"
+                + "                // The body size of the field it sits in, as iMessage's recipients are.\n"
+                + "                .font(.body)\n"
+        ))
     }
 
     /// The search field's own font is `.body`.

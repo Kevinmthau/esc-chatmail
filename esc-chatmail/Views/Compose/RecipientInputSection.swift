@@ -68,8 +68,10 @@ struct RecipientInputSection: View {
     private var iMessageRecipientRow: some View {
         HStack(spacing: 8) {
             Text("To:")
-                // 18 points at the default text size, and with Dynamic Type beyond it.
-                .scaledSystemFont(size: 18)
+                // The system's body size, as iMessage's: 17 points on the iPhone at the
+                // default text size, with Dynamic Type beyond it, and 13 on the Mac (Kevin,
+                // 2026-12-01: a fixed 18 read too large, most of all on the Mac).
+                .font(.body)
                 .foregroundColor(Color.systemGray)
 
             recipientInputContent
@@ -110,7 +112,8 @@ struct RecipientInputSection: View {
                     .focused(focusedField, equals: .recipient)
                     .emailAddressTextInput()
                     .autocorrectionDisabled()
-                    .scaledSystemFont(size: 18)
+                    // The body size, as the To label beside it and the chips before it.
+                    .font(.body)
                     .tint(Color.systemBlue)
                     .frame(minWidth: isIMessageStyle ? 80 : 120)
                     .onSubmit {

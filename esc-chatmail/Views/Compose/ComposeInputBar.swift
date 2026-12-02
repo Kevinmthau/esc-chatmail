@@ -20,10 +20,6 @@ struct ComposeInputBar: View {
     let style: Style
 
     @Environment(\.managedObjectContext) private var viewContext
-    /// The New Message body's text size: 18 points at the default text size, and with Dynamic
-    /// Type beyond it (architecture review 2026-11, gap-accessibility-architecture#3). The
-    /// other style's body is `.body`, which scales by itself.
-    @ScaledMetric(relativeTo: .body) private var iMessageBodyTextSize: CGFloat = 18
     @State private var showPhotoPicker = false
     @State private var showDocumentPicker = false
     @State private var showAttachmentOptions = false
@@ -88,7 +84,11 @@ struct ComposeInputBar: View {
                     lineLimit: style == .iMessage ? 1...4 : 1...5,
                     cornerRadius: style == .iMessage ? 24 : 18,
                     backgroundColor: style == .iMessage ? iMessageFieldBackground : Color.systemGray6,
-                    textFont: style == .iMessage ? .system(size: iMessageBodyTextSize) : .body,
+                    // The system's body size in both styles, as iMessage's: 17 points on the
+                    // iPhone at the default text size, with Dynamic Type beyond it, and 13 on
+                    // the Mac, the chat's reply field's size (Kevin, 2026-12-01: New Message's
+                    // fixed 18 read too large).
+                    textFont: .body,
                     horizontalPadding: style == .iMessage ? 16 : 12,
                     verticalPadding: style == .iMessage ? 10 : 8,
                     minHeight: style == .iMessage ? 46 : nil
