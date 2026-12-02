@@ -58,6 +58,9 @@ enum CacheVersioning {
     /// renderer refuses loopback and LAN subresources (`EmailWebContentNetworkRuleSource`),
     /// and a snapshot stored before could show one. v6: snapshots earlier builds stored
     /// with an image missing, which they kept for seven days, are dropped
-    /// (`EmailPreviewSnapshotResult.isComplete`).
-    static let previewSnapshotRendererVersion = "snapshot-v6"
+    /// (`EmailPreviewSnapshotResult.isComplete`). v7: an email that loads anything over http is
+    /// rendered at an http base (`EmailSenderBaseURLResolver.documentBaseURL`), where its http
+    /// images load; one stored before could lack a CSS background image the completeness probe
+    /// does not count.
+    static let previewSnapshotRendererVersion = "snapshot-v7"
 }

@@ -303,7 +303,11 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             shouldReloadAfterCurrentLoad = false
             recordLoadedSignature()
 
-            let baseURL = FullInteractiveEmailWebView.baseURL(message: parent.message, senderEmail: nil)
+            let baseURL = FullInteractiveEmailWebView.baseURL(
+                message: parent.message,
+                senderEmail: nil,
+                html: parent.htmlContent
+            )
             webView.loadHTMLString(parent.htmlContent, baseURL: baseURL)
         }
 
