@@ -302,7 +302,7 @@ final class ParticipantInfoResolver {
     /// photo resolver (an injected `photoLoader`) or it was closed.
     struct PhotoUpgrade {
         let info: ParticipantLoader.ParticipantInfo
-        let photoResolverGeneration: ParticipantCacheAccountGenerationToken?
+        let photoResolverGeneration: ProfilePhotoAccountGeneration?
     }
 
     func upgradeParticipantInfoWithPhotos(_ baseInfo: ParticipantLoader.ParticipantInfo) async -> PhotoUpgrade {
@@ -375,7 +375,7 @@ final class ParticipantInfoResolver {
     /// generation they were read in (nil from an injected `photoLoader`).
     private func loadPhotoSlots(
         for emails: [String]
-    ) async -> (photos: [ProfilePhoto?], generation: ParticipantCacheAccountGenerationToken?) {
+    ) async -> (photos: [ProfilePhoto?], generation: ProfilePhotoAccountGeneration?) {
         if let photoLoader {
             let loadedPhotos = await photoLoader(emails)
             let photos = emails.indices.map { index in

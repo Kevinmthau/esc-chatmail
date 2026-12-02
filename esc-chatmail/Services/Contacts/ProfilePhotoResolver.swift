@@ -141,7 +141,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// (`ParticipantRollupCache`).
     func resolvePhotos(
         for emails: [String]
-    ) async -> (photos: [String: ProfilePhoto], generation: ParticipantCacheAccountGenerationToken?) {
+    ) async -> (photos: [String: ProfilePhoto], generation: ProfilePhotoAccountGeneration?) {
         guard let generation = beginAccountOperation() else { return ([:], nil) }
         defer { finishAccountOperation(generation) }
 
@@ -162,7 +162,8 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
             }
         }
 
-        return isCurrentAccountGeneration(generation) ? (results, generation) : ([:], nil)
+        guard isCurrentAccountGeneration(generation) else { return ([:], nil) }
+        return (results, ProfilePhotoAccountGeneration(generation))
     }
 
     /// The photo held in memory for `email`, read without a hop onto the actor, for a lookup a
@@ -178,10 +179,10 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// clears the cache, so a peek either reads before the close or answers nothing.
     nonisolated func cachedPhoto(
         forEmail email: String,
-        capturedIn generation: ParticipantCacheAccountGenerationToken
+        capturedIn generation: ProfilePhotoAccountGeneration
     ) -> ProfilePhoto? {
         let key = EmailNormalizer.normalize(email) as NSString
-        let photo = generation.withActiveGeneration { () -> ProfilePhoto? in
+        let photo = generation.token.withActiveGeneration { () -> ProfilePhoto? in
             guard let cached = cache.object(forKey: key), !cached.isExpired else { return nil }
             return cached.photo
         }
@@ -355,6 +356,19 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
 }
 
 // MARK: - Supporting Types
+
+/// The photo resolver's account generation, as `resolvePhotos(for:)` hands it out, and the
+/// only thing `cachedPhoto(forEmail:capturedIn:)` takes. Only this file can make one: the
+/// token it wraps is the type `PersonCache` and `ContactsResolver` mint too, and theirs stay
+/// active through this resolver's close, so a peek admitted by one of them would answer
+/// across it. The wrapped token is the resolver's own, whose lock fences the peek.
+struct ProfilePhotoAccountGeneration: Sendable {
+    fileprivate let token: ParticipantCacheAccountGenerationToken
+
+    fileprivate init(_ token: ParticipantCacheAccountGenerationToken) {
+        self.token = token
+    }
+}
 
 struct ProfilePhoto {
     enum Source {

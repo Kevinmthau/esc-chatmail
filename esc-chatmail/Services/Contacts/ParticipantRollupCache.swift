@@ -88,7 +88,7 @@ final class ParticipantRollupCache {
         /// One per avatar slot of the entry's base rollup (`ParticipantInfo.avatarPhotos`, in
         /// the order of its `emails`): the address whose photo filled it, nil where it had none.
         let emails: [String?]
-        let generation: ParticipantCacheAccountGenerationToken
+        let generation: ProfilePhotoAccountGeneration
 
         /// The base rollup with these photos read again from `photoResolver`, or nil where any
         /// of them is gone: never the rollup with a photo missing, which a row would draw as

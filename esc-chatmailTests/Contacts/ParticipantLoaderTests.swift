@@ -2004,12 +2004,14 @@ final class ParticipantLoaderTests: XCTestCase {
     /// and back in does: its first appearance loads, and the next two are answered by the
     /// rollup cache, the photo included. The photos come from the photo resolver, as in the
     /// app, where every photo carries its bytes. Until 2026-12-02 the cache kept no photo
-    /// rollup holding bytes, so such a row missed at every appearance and loaded again: the
-    /// snapshot read (a From name makes the pre-snapshot check miss) and the photo resolve.
+    /// rollup holding bytes, so such a row missed at every appearance and loaded again,
+    /// reading the snapshot each time (a From name makes the pre-snapshot check miss). How
+    /// often Contacts is asked for the photo is not asserted: the photo resolver's memory
+    /// answers every reload with or without the fix.
     ///
     /// Revert-check: the photo slots `ParticipantRollupCache.cacheablePhotos(from:)` records
     /// (made nil). Every appearance then loads, reading the snapshot each time.
-    func testRowAppearances_photoRow_loadsOnceAndReadsThePhotoOnce() async throws {
+    func testRowAppearances_photoRow_loadsOnceAndReadsTheSnapshotOnce() async throws {
         let conversation = try makePhotoRowConversation()
         let payload = Data(repeating: 0xAB, count: 1_024)
         let photoContacts = CountingContactsResolving(contactMap: [
@@ -2033,7 +2035,6 @@ final class ParticipantLoaderTests: XCTestCase {
 
         XCTAssertEqual(loads, 1, "Only the first appearance loads")
         XCTAssertEqual(factory.contexts.count, 1, "The snapshot is read once")
-        XCTAssertEqual(photoContacts.lookupCount, 1, "The photo is read from Contacts once")
     }
 
     /// The rollup cache keeps which address fills each photo slot, never the photo: a photo the
