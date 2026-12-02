@@ -1083,12 +1083,17 @@ final class ContactUnificationCleanupTests: XCTestCase {
 
     /// A chat a chat-preview retry anchors takes the new hash in place, as a send's or a
     /// draft's anchor does, and keeps its rows and messages: the retry finds a conversation
-    /// that still exists by its ID, so the chat is still anchored, and the router's hash for
-    /// the person's mail finds it (architecture review 2026-11, contacts-person#3's near-miss).
+    /// that still exists by its ID, so it still reaches the chat's rows after the hash moved,
+    /// and the router's hash for the person's mail finds it (architecture review 2026-11,
+    /// contacts-person#3's near-miss). The retry is asked with the entry the checkpoint holds,
+    /// whose recorded hash is the old one, through its own derive step
+    /// (`deriveDeferredRetryBatch`, which reads the scope through `retryScope`).
     ///
-    /// Revert-check: the in-place hash write's reach to a chat a chat-preview retry anchors in
-    /// `repairParticipantHashes` (with `!isAnchoredByChatPreviewRetry` put back in its
-    /// condition, the chat keeps its own address's hash).
+    /// Revert-check (one at a time): the in-place hash write's reach to a chat a chat-preview
+    /// retry anchors in `repairParticipantHashes` (with `!isAnchoredByChatPreviewRetry` put
+    /// back in its condition, the chat keeps its own address's hash); and the lookup by ID in
+    /// `ChatPreviewRepair.retryScope` (found by its recorded hash instead, the chat is gone to
+    /// the retry, which finds no rows).
     func testUnify_chatAnchoredByAChatPreviewRetry_takesItsHashInPlaceAndItsRetryStillFindsIt() async throws {
         let workChat = try seedChat(
             with: Self.work, hash: Self.hashWork, messageIDs: ["work-1"], startingAt: 100
@@ -1106,11 +1111,28 @@ final class ContactUnificationCleanupTests: XCTestCase {
         XCTAssertEqual(state.messageIDs, ["work-1"])
         XCTAssertEqual(state.participantEmails, [Self.work])
         XCTAssertEqual(contacts.appliedToConversations(), Self.oneCard)
-        XCTAssertEqual(
-            try service.chatPreviewRetryAnchors(in: context).conversationIDs,
-            [workChatID],
-            "The retry still finds the chat, by its ID"
+
+        let deferred = ChatPreviewRepair.Checkpoint.decode(
+            migrationFlags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey)
+        ).deferredConversations
+        XCTAssertEqual(deferred.map(\.id), [workChatID])
+        XCTAssertEqual(deferred.first?.participantHash, Self.hashWork, "Precondition: the entry recorded the old hash")
+        let messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: messagesDirectory) }
+        let retry = try await ChatPreviewRepair(
+            htmlContentHandler: HTMLContentHandler(messagesDirectory: messagesDirectory)
+        ).deriveDeferredRetryBatch(
+            in: coreDataStack.newBackgroundContext(),
+            deferredConversations: deferred,
+            after: nil,
+            limit: 100
         )
+        let entry = try XCTUnwrap(retry.retryEntries.first)
+        guard case .rows(let rows, let finished) = entry.outcome else {
+            return XCTFail("The retry did not reach the chat's rows: \(entry.outcome)")
+        }
+        XCTAssertEqual(rows.map(\.messageID), ["work-1"], "The retry finds the chat's rows by its ID")
+        XCTAssertTrue(finished)
     }
 
     /// Two anchored chats that come to share a hash both take it, and neither

@@ -122,11 +122,14 @@ struct DataCleanupService: Sendable {
         case completed
         /// The pass could not finish a conversation in scope because a
         /// pending send, a saved reply draft or a deferred chat-preview retry
-        /// anchors to it: its rows were not folded, it was not merged with the
-        /// conversation that came to share its hash, or (a chat-preview retry,
-        /// or any anchor in maintenance) it kept a wrong hash. The rest of the
-        /// scope was repaired and saved; the pass is due again once the anchor
-        /// is released.
+        /// anchors to it: its rows were not folded, its type was not set, it
+        /// was not merged with the conversation that came to share its hash,
+        /// or (any anchor in maintenance) it kept a wrong hash. In a change of
+        /// linked addresses every anchored conversation, a chat-preview
+        /// retry's included, takes its hash in place
+        /// (`givesAnchoredConversationsTheirHash`), so there only its rows,
+        /// type and merge wait. The rest of the scope was repaired and saved;
+        /// the pass is due again once the anchor is released.
         ///
         /// `unfinishedAddresses` are the normalized addresses the rows of those
         /// anchored conversations name, so that a caller recording what it

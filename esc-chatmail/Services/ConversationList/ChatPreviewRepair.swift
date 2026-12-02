@@ -261,7 +261,13 @@ struct ChatPreviewRepair {
     /// record cleared, since both duplicate-merge passes skip pending
     /// conversations; a merge moves its rows into a survivor with the same
     /// participant hash, so a gone conversation is retried through every
-    /// conversation with its recorded hash, unless one of those is pending.
+    /// conversation with its recorded hash, unless one of those is pending,
+    /// and only while they keep it: the contact unification pass gives an
+    /// anchored conversation its new hash in place (architecture review
+    /// 2026-11, contacts-person#3's near-miss), so a survivor anchored only
+    /// through that recorded hash leaves it, the retry finds nothing there and
+    /// drops the entry, and the rows the merge brought in keep their previous
+    /// preview.
     /// Rows sync re-homes out of a deferred conversation get a freshly
     /// processed preview in that same save. The maintenance passes that move
     /// rows to a different hash (the participant-set split migration and the
@@ -269,7 +275,9 @@ struct ChatPreviewRepair {
     /// out of reach, and the main scan has already passed them, so those
     /// passes skip every conversation this sweep still has to visit
     /// (`DeferredRetryAnchors`) and move its rows only after it leaves the
-    /// list; the split keeps its flag clear until then.
+    /// list; the split keeps its flag clear until then. Its hash is not
+    /// skipped: the contact unification pass gives it its new hash in place,
+    /// with the cost for a survivor given above.
     ///
     /// HONEST SCOPE: a blank-preview row that sync re-homes with no preview at
     /// all stays blank, which the bubble loader's compatibility path still
