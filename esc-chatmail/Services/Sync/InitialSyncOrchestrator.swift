@@ -22,6 +22,30 @@ struct InitialSyncCompletionOutcome {
     let advancePlan: SyncFailureTracker.HistoryAdvancePlan?
 }
 
+/// What the completion decided, before anything of it is staged: the run's
+/// final save stages the counter and the cursor from it, in that order
+/// (`SyncRunCommit.finalize`).
+fileprivate struct InitialSyncCompletionDecision {
+    /// Which of the completion's three ways the run took, for its log lines.
+    enum Kind {
+        /// Messages still failed after the retry: a failing run.
+        case failedAfterRetry
+        /// Every failed or deferred message was stored by the retry.
+        case recoveredOnRetry
+        /// Nothing failed and nothing was deferred.
+        case clean
+    }
+
+    let kind: Kind
+    let outcome: InitialSyncCompletionOutcome
+    /// The escape hatch's count to stage, or nil where none is staged: a
+    /// clean completion whose plan holds stages no counter.
+    let counterToStage: Int?
+    let accountEmail: String
+    /// The cursor an advance stages.
+    let cursorHistoryId: String
+}
+
 /// Orchestrates the initial full sync from Gmail
 ///
 /// Responsibilities:
@@ -98,9 +122,14 @@ final class InitialSyncOrchestrator {
         var timing = SyncTimingRecorder(syncType: "initial", runStartedAt: syncStartTime)
         let signpostID = performanceLogger.beginOperation("InitialSync")
 
-        let context = makeSyncContext()
-        let modificationTransaction = await ModificationTracker.shared.beginTransaction()
-        var committedModificationTransaction = false
+        let runCommit = await SyncRunCommit.begin(
+            context: makeSyncContext(),
+            conversationManager: conversationManager,
+            coreDataStack: coreDataStack,
+            rollupMutationSerializer: rollupMutationSerializer
+        )
+        let context = runCommit.context
+        let modificationTransaction = runCommit.modificationTransaction
 
         // Run one-time cleanup
         let cleanupTimer = timing.start("initialCleanup")
@@ -191,8 +220,7 @@ final class InitialSyncOrchestrator {
                     startPageToken: prior?.nextPageToken,
                     trackedIds: deferredLedgerIds,
                     labelIds: labelIds,
-                    modificationTransaction: modificationTransaction,
-                    context: context,
+                    runCommit: runCommit,
                     stageProgress: { page in
                         try await windowCheckpointStore.stageFreeze(
                             windowStart: listing.windowStart,
@@ -222,7 +250,7 @@ final class InitialSyncOrchestrator {
 
             // Phase 4: Handle failures and determine historyId advancement
             let completionTimer = timing.start("completionPolicy")
-            let completion = try await handleSyncCompletion(
+            let completion = try await decideSyncCompletion(
                 result: result,
                 profile: profile,
                 cursorHistoryId: cursorHistoryId,
@@ -231,77 +259,62 @@ final class InitialSyncOrchestrator {
                 priorFailureCount: durableFailureCounter.consecutiveFailureCount,
                 context: context
             )
-            if completion.advancePlan?.shouldAdvance != true {
-                // Held: the window stays, in this same final save. Its listing
-                // is kept, ended, only where this run's failing set reached the
-                // ledger (`PagedSyncProgress.heldCompletion`), so the retry lists
-                // nothing, retries the ledger and advances to the first attempt's
-                // watermark. Where it could not be staged (`hasUnstagedFailingSet`)
-                // the window is frozen alone and listed again, as in the recovery.
-                let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
-                try await windowCheckpointStore.stageFreeze(
-                    windowStart: listing.windowStart,
-                    progress: failuresReachedTheLedger
-                        ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
-                        : nil,
-                    accountEmail: profile.emailAddress,
-                    in: context
-                )
-            }
-            let syncCompletedWithWarnings = completion.hadWarnings
+            let syncCompletedWithWarnings = completion.outcome.hadWarnings
             timing.finish(completionTimer, detail: "warnings=\(syncCompletedWithWarnings)")
 
             // Phase 5: Keep historyId and rollup updates in the same save so later syncs
             // never advance past message changes without the derived conversation state.
             // Per-page rollups claim as they go, so the pending set here holds only what
             // the failed-message retries in Phase 4 touched after the last page save.
-            let modifiedConversations = await ModificationTracker.shared.modifiedConversations(in: modificationTransaction)
-            let trackedDisplayNameOnlyConversations = await ModificationTracker.shared
-                .displayNameOnlyConversations(in: modificationTransaction)
-            let displayNameOnlyConversations = trackedDisplayNameOnlyConversations.subtracting(modifiedConversations)
-            let affectedConversationIDs = modifiedConversations.union(displayNameOnlyConversations)
-
-            progressHandler(0.85, "Updating conversations...")
-            progressHandler(0.95, "Saving changes...")
-            let persistenceTimer = timing.start("conversationUpdatesAndSave")
-            let conversationManager = self.conversationManager
-            let coreDataStack = self.coreDataStack
-            try await rollupMutationSerializer.performThrowingSyncMutation(
-                conversationIDs: affectedConversationIDs,
-                in: context
-            ) {
-                if !modifiedConversations.isEmpty {
-                    await conversationManager.updateRollupsForModifiedConversations(
-                        conversationIDs: modifiedConversations,
-                        in: context
-                    )
+            var persistenceTimer: SyncPhaseTimer?
+            let finalUpdates = try await runCommit.finalize(
+                stageCounter: {
+                    try await stageCompletionCounter(completion, in: context)
+                },
+                stageCheckpointOrCursor: {
+                    try await stageCompletionCursor(completion, in: context)
+                    if completion.outcome.advancePlan?.shouldAdvance != true {
+                        // Held: the window stays, in this same final save. Its listing
+                        // is kept, ended, only where this run's failing set reached the
+                        // ledger (`PagedSyncProgress.heldCompletion`), so the retry lists
+                        // nothing, retries the ledger and advances to the first attempt's
+                        // watermark. Where it could not be staged (`hasUnstagedFailingSet`)
+                        // the window is frozen alone and listed again, as in the recovery.
+                        let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
+                        try await windowCheckpointStore.stageFreeze(
+                            windowStart: listing.windowStart,
+                            progress: failuresReachedTheLedger
+                                ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
+                                : nil,
+                            accountEmail: profile.emailAddress,
+                            in: context
+                        )
+                    }
+                },
+                beforeSave: {
+                    progressHandler(0.85, "Updating conversations...")
+                    progressHandler(0.95, "Saving changes...")
+                    persistenceTimer = timing.start("conversationUpdatesAndSave")
+                },
+                cancellationChecks: .none,
+                trackerCommits: {
+                    // The save committed the staged ledger state; only now may the
+                    // tracker's success state change. A held warnings plan is a no-op;
+                    // an escape-hatch plan rearms the abandoned-message drain only after
+                    // its ledger transition, counter reset, and cursor are durable.
+                    if let advancePlan = completion.outcome.advancePlan {
+                        await failureTracker.commit(advancePlan, listingStartedAt: listingStartedAt)
+                    }
+                    await failureTracker.retireLegacyCounterState()
                 }
-                if !displayNameOnlyConversations.isEmpty {
-                    await conversationManager.updateConversationDisplayNames(
-                        conversationIDs: displayNameOnlyConversations,
-                        in: context
-                    )
-                }
-                try await coreDataStack.saveAsync(context: context)
-            }
-            timing.finish(
-                persistenceTimer,
-                detail: "rollups=\(modifiedConversations.count) names=\(displayNameOnlyConversations.count)"
             )
-            log.info("Initial sync save successful")
-
-            _ = await ModificationTracker.shared.commitTransaction(modificationTransaction)
-            committedModificationTransaction = true
-            await ModificationTracker.shared.consumeCommittedTransaction(modificationTransaction)
-
-            // The save above committed the staged ledger state; only now may the
-            // tracker's success state change. A held warnings plan is a no-op;
-            // an escape-hatch plan rearms the abandoned-message drain only after
-            // its ledger transition, counter reset, and cursor are durable.
-            if let advancePlan = completion.advancePlan {
-                await failureTracker.commit(advancePlan, listingStartedAt: listingStartedAt)
+            if let persistenceTimer {
+                timing.finish(
+                    persistenceTimer,
+                    detail: "rollups=\(finalUpdates.rollupIDs.count) names=\(finalUpdates.displayNameOnlyIDs.count)"
+                )
             }
-            await failureTracker.retireLegacyCounterState()
+            log.info("Initial sync save successful")
 
             let conversationCount = await countConversations(in: context)
 
@@ -329,9 +342,7 @@ final class InitialSyncOrchestrator {
             )
 
         } catch {
-            if !committedModificationTransaction {
-                await ModificationTracker.shared.rollbackTransaction(modificationTransaction)
-            }
+            await runCommit.rollBackUnlessCommitted()
             performanceLogger.endOperation("InitialSync", signpostID: signpostID)
             timing.finishRun(outcome: .failed(error))
             log.error("Initial sync failed", error: error)
@@ -418,11 +429,12 @@ final class InitialSyncOrchestrator {
         startPageToken: String?,
         trackedIds: Set<String>,
         labelIds: Set<String>,
-        modificationTransaction: ModificationTracker.Transaction,
-        context: NSManagedObjectContext,
+        runCommit: SyncRunCommit,
         stageProgress: @escaping (MessageListPageProgress) async throws -> Void,
         progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
     ) async throws -> BatchProcessingResult {
+        let context = runCommit.context
+        let modificationTransaction = runCommit.modificationTransaction
         return try await MessageListPaginator.fetchAndProcess(
             query: query,
             messageFetcher: messageFetcher,
@@ -446,37 +458,15 @@ final class InitialSyncOrchestrator {
                 modificationTransaction: modificationTransaction,
                 in: context
             )
-        } pageCompletion: { [conversationManager, coreDataStack, rollupMutationSerializer] page in
+        } pageCompletion: { [runCommit] page in
             // The page progress commits in the page's own save, so a resumed
             // run starts after exactly the pages that were saved.
             try await stageProgress(page)
-            // Roll up each page's modified conversations before its save so messages
-            // and their derived state (snippet, displayName, counts) persist together;
-            // an interrupted run then keeps every saved page fully presentable.
-            let pageConversationIDs = await ModificationTracker.shared
-                .claimPendingRollupConversations(in: modificationTransaction)
-            try await rollupMutationSerializer.performThrowingSyncMutation(
-                conversationIDs: pageConversationIDs,
-                in: context
-            ) {
-                // A failed rollup applied nothing: track the page's
-                // conversations again so a later page's claim, or the final
-                // save, rolls them up instead of leaving them as the page left
-                // them.
-                if !pageConversationIDs.isEmpty,
-                   !(await conversationManager.updateRollupsForModifiedConversations(
-                       conversationIDs: pageConversationIDs,
-                       in: context
-                   )) {
-                    await ModificationTracker.shared.trackModifiedConversations(
-                        pageConversationIDs,
-                        in: modificationTransaction
-                    )
-                }
-                let pageObjects = try await SyncContextPageObjectRelease.capture(in: context)
-                try await coreDataStack.saveAsync(context: context)
-                await SyncContextPageObjectRelease.release(pageObjects, in: context)
-            }
+            // Each page's modified conversations are rolled up in its save, so
+            // an interrupted run keeps every saved page fully presentable; a
+            // failed rollup is tracked again, so a later page's claim, or the
+            // final save, rolls it up instead of leaving it as the page left it.
+            try await runCommit.saveIntermediate(.pageRollups)
         }
     }
 
@@ -488,6 +478,11 @@ final class InitialSyncOrchestrator {
         return min(checkpoint.isComplete ? 1.0 : 0.98, progress)
     }
 
+    /// The run's completion and its staging, without the save: what `performSync`
+    /// does through `SyncRunCommit.finalize` (`decideSyncCompletion`, then
+    /// `stageCompletionCounter` and `stageCompletionCursor` as its two stagers),
+    /// for the suites that drive the completion alone and save it themselves.
+    ///
     /// - Parameter cursorHistoryId: The cursor an advance stages: the
     ///   watermark of the listing's first attempt. Nil is this attempt's
     ///   profile watermark.
@@ -500,6 +495,72 @@ final class InitialSyncOrchestrator {
         priorFailureCount: Int = 0,
         context: NSManagedObjectContext
     ) async throws -> InitialSyncCompletionOutcome {
+        let decision = try await decideSyncCompletion(
+            result: result,
+            profile: profile,
+            cursorHistoryId: cursorHistoryId,
+            labelIds: labelIds,
+            modificationTransaction: modificationTransaction,
+            priorFailureCount: priorFailureCount,
+            context: context
+        )
+        try await stageCompletionCounter(decision, in: context)
+        try await stageCompletionCursor(decision, in: context)
+        return decision.outcome
+    }
+
+    /// Stages the escape hatch's counter where the completion decided one.
+    private func stageCompletionCounter(
+        _ decision: InitialSyncCompletionDecision,
+        in context: NSManagedObjectContext
+    ) async throws {
+        guard let consecutiveFailureCount = decision.counterToStage else { return }
+        try await failureCounterStore.stage(
+            consecutiveFailureCount: consecutiveFailureCount,
+            accountEmail: decision.accountEmail,
+            in: context
+        )
+    }
+
+    /// Stages the cursor, and the deletion of the frozen window, where the
+    /// completion's plan advances; otherwise stages nothing.
+    private func stageCompletionCursor(
+        _ decision: InitialSyncCompletionDecision,
+        in context: NSManagedObjectContext
+    ) async throws {
+        let advances = decision.outcome.advancePlan?.shouldAdvance == true
+        switch (decision.kind, advances) {
+        case (.failedAfterRetry, true):
+            log.warning("Initial-sync failure threshold reached - advancing historyId with failed messages staged for abandonment")
+        case (.failedAfterRetry, false):
+            log.warning("Keeping historyId unset so initial sync can retry failed messages")
+        case (.recoveredOnRetry, true):
+            log.info("All failed messages recovered on retry - advancing historyId")
+        case (.recoveredOnRetry, false):
+            log.error("Recovered messages but failure-ledger cleanup could not be planned - keeping historyId unset")
+        case (.clean, true):
+            log.info("All messages fetched successfully - advancing historyId to \(decision.cursorHistoryId)")
+        case (.clean, false):
+            log.error("Initial sync succeeded but failure-ledger cleanup could not be planned - keeping historyId unset")
+        }
+        if advances {
+            try await stageHistoryAdvance(to: decision.cursorHistoryId, in: context)
+        }
+    }
+
+    /// Retries what failed and what the ledger deferred, stages a failing set
+    /// into the ledger, and plans the advance: everything of the completion but
+    /// the counter and the cursor, which the run's final save stages
+    /// (`stageCompletionCounter`, `stageCompletionCursor`).
+    private func decideSyncCompletion(
+        result: BatchProcessingResult,
+        profile: GmailProfile,
+        cursorHistoryId: String?,
+        labelIds: Set<String>,
+        modificationTransaction: ModificationTracker.Transaction,
+        priorFailureCount: Int,
+        context: NSManagedObjectContext
+    ) async throws -> InitialSyncCompletionDecision {
         let cursorHistoryId = cursorHistoryId ?? profile.historyId
         // The capped window need not list a message the ledger deferred
         // earlier (a kept store, or a run held before the window was frozen),
@@ -561,22 +622,17 @@ final class InitialSyncOrchestrator {
                     consecutiveFailureCount: proposedFailureCount,
                     in: context
                 )
-                try await failureCounterStore.stage(
-                    consecutiveFailureCount: advancePlan.shouldAdvance
+                return InitialSyncCompletionDecision(
+                    kind: .failedAfterRetry,
+                    outcome: InitialSyncCompletionOutcome(
+                        hadWarnings: true,
+                        advancePlan: advancePlan
+                    ),
+                    counterToStage: advancePlan.shouldAdvance
                         ? 0
                         : proposedFailureCount,
                     accountEmail: profile.emailAddress,
-                    in: context
-                )
-                if advancePlan.shouldAdvance {
-                    log.warning("Initial-sync failure threshold reached - advancing historyId with failed messages staged for abandonment")
-                    try await stageHistoryAdvance(to: cursorHistoryId, in: context)
-                } else {
-                    log.warning("Keeping historyId unset so initial sync can retry failed messages")
-                }
-                return InitialSyncCompletionOutcome(
-                    hadWarnings: true,
-                    advancePlan: advancePlan
+                    cursorHistoryId: cursorHistoryId
                 )
             }
 
@@ -585,20 +641,15 @@ final class InitialSyncOrchestrator {
                 consecutiveFailureCount: 0,
                 in: context
             )
-            if advancePlan.shouldAdvance {
-                try await failureCounterStore.stage(
-                    consecutiveFailureCount: 0,
-                    accountEmail: profile.emailAddress,
-                    in: context
-                )
-                log.info("All failed messages recovered on retry - advancing historyId")
-                try await stageHistoryAdvance(to: cursorHistoryId, in: context)
-            } else {
-                log.error("Recovered messages but failure-ledger cleanup could not be planned - keeping historyId unset")
-            }
-            return InitialSyncCompletionOutcome(
-                hadWarnings: !advancePlan.shouldAdvance,
-                advancePlan: advancePlan
+            return InitialSyncCompletionDecision(
+                kind: .recoveredOnRetry,
+                outcome: InitialSyncCompletionOutcome(
+                    hadWarnings: !advancePlan.shouldAdvance,
+                    advancePlan: advancePlan
+                ),
+                counterToStage: advancePlan.shouldAdvance ? 0 : nil,
+                accountEmail: profile.emailAddress,
+                cursorHistoryId: cursorHistoryId
             )
         }
 
@@ -607,20 +658,15 @@ final class InitialSyncOrchestrator {
             consecutiveFailureCount: 0,
             in: context
         )
-        if advancePlan.shouldAdvance {
-            try await failureCounterStore.stage(
-                consecutiveFailureCount: 0,
-                accountEmail: profile.emailAddress,
-                in: context
-            )
-            log.info("All messages fetched successfully - advancing historyId to \(cursorHistoryId)")
-            try await stageHistoryAdvance(to: cursorHistoryId, in: context)
-        } else {
-            log.error("Initial sync succeeded but failure-ledger cleanup could not be planned - keeping historyId unset")
-        }
-        return InitialSyncCompletionOutcome(
-            hadWarnings: !advancePlan.shouldAdvance,
-            advancePlan: advancePlan
+        return InitialSyncCompletionDecision(
+            kind: .clean,
+            outcome: InitialSyncCompletionOutcome(
+                hadWarnings: !advancePlan.shouldAdvance,
+                advancePlan: advancePlan
+            ),
+            counterToStage: advancePlan.shouldAdvance ? 0 : nil,
+            accountEmail: profile.emailAddress,
+            cursorHistoryId: cursorHistoryId
         )
     }
 
