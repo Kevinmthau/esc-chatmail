@@ -483,6 +483,7 @@ extension DataCleanupService {
 
 extension DataCleanupService {
 
+    /// Declared in the one-shot table (`OneShotMigration.rfc2047HeaderTextRepair`).
     static let rfc2047HeaderTextRepairKey = "hasDecodedRFC2047HeaderTextV1"
 
     /// One-time repair: earlier builds persisted raw RFC 2047 encoded-words
@@ -494,8 +495,13 @@ extension DataCleanupService {
     /// Idempotent: decoding an already-decoded value is a no-op, so interim
     /// saves are safe and the flag is only written after a successful save.
     func decodeRFC2047HeaderTextIfNeeded(in context: NSManagedObjectContext) async {
-        guard !migrationFlags.bool(forKey: Self.rfc2047HeaderTextRepairKey) else { return }
+        await migrationFlags.runIfNeeded(.rfc2047HeaderTextRepair) {
+            await decodeRFC2047HeaderText(in: context)
+        }
+    }
 
+    /// The pass itself: `.completed` only once every read answered and its save returned.
+    private func decodeRFC2047HeaderText(in context: NSManagedObjectContext) async -> OneShotMigration.PassOutcome {
         let startTime = CFAbsoluteTimeGetCurrent()
         // "=?" appears in every encoded word; CONTAINS narrows the scan to
         // candidate rows and the decoder verifies the full "=?...?=" shape.
@@ -604,7 +610,7 @@ extension DataCleanupService {
             // drop them, as the save-failure branch below does, and leave the flag
             // clear so the next cleanup runs the pass again.
             await context.perform { context.rollback() }
-            return
+            return .notCompleted
         }
 
         guard await context.performSaveIfNeeded(caller: "DataCleanupService.decodeRFC2047HeaderText") else {
@@ -615,11 +621,10 @@ extension DataCleanupService {
             // never invalidate PersonCache.
             await context.perform { context.rollback() }
             Log.warning("RFC 2047 header text repair save failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
-        migrationFlags.set(true, forKey: Self.rfc2047HeaderTextRepairKey)
-
+        // The flag is latched by `runIfNeeded` from the `.completed` returned below.
         let totalChanged = result.personCount + result.messageCount + result.conversationCount
         if totalChanged > 0 {
             // Cached person rows may still carry garbled names; invalidate
@@ -634,6 +639,7 @@ extension DataCleanupService {
                 category: .coreData
             )
         }
+        return .completed
     }
 }
 
@@ -646,7 +652,8 @@ extension DataCleanupService {
     // the rows it missed. V2: quote-wrapped addresses, Outlook's `'addr'`.
     // V3: dotless and other-script domains, the full-width ＠ and small ﹫,
     // and a spaced @ before a dotted domain
-    // (`EmailNormalizer+AddressShapedName.swift`).
+    // (`EmailNormalizer+AddressShapedName.swift`). A bumped key takes the next
+    // epoch in the one-shot table (`OneShotMigration.addressShapedPersonNameRepair`).
     static let addressShapedPersonNameRepairKey = "hasRepairedAddressShapedPersonNamesV3"
 
     /// One-time repair for `Person.displayName` rows that hold an email
@@ -677,8 +684,13 @@ extension DataCleanupService {
     /// a `hasRefreshedConversationNames` key bump instead would re-derive
     /// every conversation's name on every device.
     func repairAddressShapedPersonDisplayNamesIfNeeded(in context: NSManagedObjectContext) async {
-        guard !migrationFlags.bool(forKey: Self.addressShapedPersonNameRepairKey) else { return }
+        await migrationFlags.runIfNeeded(.addressShapedPersonNameRepair) {
+            await repairAddressShapedPersonDisplayNames(in: context)
+        }
+    }
 
+    /// The pass itself: `.completed` only once its reads answered and its save returned.
+    private func repairAddressShapedPersonDisplayNames(in context: NSManagedObjectContext) async -> OneShotMigration.PassOutcome {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         let result: (changedPersonEmails: Set<String>, conversationIDs: Set<NSManagedObjectID>, unrecoveredCount: Int)? = await context.perform {
@@ -778,7 +790,7 @@ extension DataCleanupService {
             return (changedPersonEmails, conversationIDs, unrecoveredCount)
         }
 
-        guard let result else { return }
+        guard let result else { return .notCompleted }
 
         // Stored titles were derived from the address-holding rows; refresh
         // them from the repaired names before the one save below.
@@ -788,7 +800,7 @@ extension DataCleanupService {
         ) else {
             await context.perform { context.rollback() }
             Log.warning("Address-shaped person name repair title refresh failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
         guard await context.performSaveIfNeeded(caller: "DataCleanupService.repairAddressShapedPersonDisplayNames") else {
@@ -798,11 +810,10 @@ extension DataCleanupService {
             // find nothing to repair and never invalidate PersonCache.
             await context.perform { context.rollback() }
             Log.warning("Address-shaped person name repair save failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
-        migrationFlags.set(true, forKey: Self.addressShapedPersonNameRepairKey)
-
+        // The flag is latched by `runIfNeeded` from the `.completed` returned below.
         if !result.changedPersonEmails.isEmpty {
             // Cached person rows still carry the address; invalidate them and
             // notify readers (participant sheets, live titles) so the
@@ -819,6 +830,7 @@ extension DataCleanupService {
                 category: .coreData
             )
         }
+        return .completed
     }
 
     /// The name the stored headers give `person`, or nil when none names it.
@@ -920,6 +932,7 @@ extension DataCleanupService {
 
 extension DataCleanupService {
 
+    /// Declared in the one-shot table (`OneShotMigration.quoteWrappedDisplayNameRepair`).
     static let quoteWrappedDisplayNameRepairKey = "hasPeeledQuoteWrappedDisplayNamesV1"
 
     /// One-time repair for `Person.displayName` and `Message.senderName`
@@ -940,8 +953,13 @@ extension DataCleanupService {
     /// key bump instead would re-derive every conversation's name on every
     /// device.
     func peelQuoteWrappedDisplayNamesIfNeeded(in context: NSManagedObjectContext) async {
-        guard !migrationFlags.bool(forKey: Self.quoteWrappedDisplayNameRepairKey) else { return }
+        await migrationFlags.runIfNeeded(.quoteWrappedDisplayNameRepair) {
+            await peelQuoteWrappedDisplayNames(in: context)
+        }
+    }
 
+    /// The pass itself: `.completed` only once its reads answered and its save returned.
+    private func peelQuoteWrappedDisplayNames(in context: NSManagedObjectContext) async -> OneShotMigration.PassOutcome {
         let startTime = CFAbsoluteTimeGetCurrent()
 
         let result: (changedPersonEmails: Set<String>, conversationIDs: Set<NSManagedObjectID>, messageCount: Int)? = await context.perform {
@@ -1004,7 +1022,7 @@ extension DataCleanupService {
             return (changedPersonEmails, conversationIDs, messageCount)
         }
 
-        guard let result else { return }
+        guard let result else { return .notCompleted }
 
         // Stored titles were derived from the quoted names; refresh them from
         // the peeled rows before the one save below.
@@ -1014,7 +1032,7 @@ extension DataCleanupService {
         ) else {
             await context.perform { context.rollback() }
             Log.warning("Quote-wrapped display name repair title refresh failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
         guard await context.performSaveIfNeeded(caller: "DataCleanupService.peelQuoteWrappedDisplayNames") else {
@@ -1024,11 +1042,10 @@ extension DataCleanupService {
             // find nothing to peel and never invalidate PersonCache.
             await context.perform { context.rollback() }
             Log.warning("Quote-wrapped display name repair save failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
-        migrationFlags.set(true, forKey: Self.quoteWrappedDisplayNameRepairKey)
-
+        // The flag is latched by `runIfNeeded` from the `.completed` returned below.
         if !result.changedPersonEmails.isEmpty {
             // Cached person rows still carry the quotes; invalidate them and
             // notify readers (participant sheets, live titles) so the peeled
@@ -1045,6 +1062,7 @@ extension DataCleanupService {
                 category: .coreData
             )
         }
+        return .completed
     }
 
     /// `stored` with its wrapping quotes peeled, or nil when it has none to
@@ -1061,6 +1079,8 @@ extension DataCleanupService {
 
     // Bump whenever strict participant extraction changes so stores that already
     // completed an older pass are re-evaluated with the corrected identity rule.
+    // A bumped key takes the next epoch in the one-shot table
+    // (`OneShotMigration.participantSetSplit`).
     static let participantSetSplitMigrationKey = "hasDoneParticipantSetSplitV2"
 
     /// One-time migration: re-buckets every message into the conversation matching
@@ -1081,13 +1101,22 @@ extension DataCleanupService {
         in context: NSManagedObjectContext,
         contactPass: ContactUnificationHoldOutcome = .repaired(unfinishedRowAddresses: [])
     ) async {
-        guard !migrationFlags.bool(forKey: Self.participantSetSplitMigrationKey) else { return }
+        await migrationFlags.runIfNeeded(.participantSetSplit) {
+            await splitConversationsByParticipantSet(in: context, contactPass: contactPass)
+        }
+    }
 
+    /// The pass itself: `.completed` only once its final save returned and no protected
+    /// anchor kept a conversation from it.
+    private func splitConversationsByParticipantSet(
+        in context: NSManagedObjectContext,
+        contactPass: ContactUnificationHoldOutcome
+    ) async -> OneShotMigration.PassOutcome {
         // Aliases are load-bearing for identity hashes: they must match what the
         // router excludes. Without an Account (pre-auth) we cannot compute strict
         // identities — return WITHOUT burning the flag so the next cleanup retries.
         let myAliases = await identityAliasProvider(context)
-        guard !myAliases.isEmpty else { return }
+        guard !myAliases.isEmpty else { return .notCompleted }
         // Linked addresses are part of identity too, and the whole run hashes
         // with the one map the router is using.
         let contactLinks = contactLinkStore.snapshot()
@@ -1110,7 +1139,7 @@ extension DataCleanupService {
             in: context
         ) else {
             Log.warning("Participant-set split migration aborted; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
         let touchedIDs = rehome.touchedConversationIDs
         let rowRepairCandidateIDs = rehome.participantRowRepairCandidateIDs
@@ -1122,7 +1151,7 @@ extension DataCleanupService {
             in: context
         ) else {
             Log.warning("Participant-set split migration sweep failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
         // Its hashes come from the messages it re-homed, and the rows are repaired below, so
         // only a conversation a contact pass still owes is asked about here. With the owed
@@ -1147,7 +1176,7 @@ extension DataCleanupService {
             ) else {
                 await context.perform { context.rollback() }
                 Log.warning("Participant-set duplicate merge failed; will retry next cleanup", category: .coreData)
-                return
+                return .notCompleted
             }
             mergedWinnerIDs = merged
         }
@@ -1158,7 +1187,7 @@ extension DataCleanupService {
             in: context
         ) else {
             Log.warning("Participant-set row rebuild failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
         guard await conversationManager.updateRollupsForModifiedConversations(
             conversationIDs: touchedIDs,
@@ -1166,12 +1195,12 @@ extension DataCleanupService {
         ) else {
             await context.perform { context.rollback() }
             Log.warning("Participant-set rollup refresh failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
         guard await context.performSaveIfNeeded(caller: "DataCleanupService.splitConversationsByParticipantSet") else {
             Log.warning("Participant-set split migration final save failed; will retry next cleanup", category: .coreData)
-            return
+            return .notCompleted
         }
 
         guard !rehome.blockedByProtectedConversation else {
@@ -1179,13 +1208,13 @@ extension DataCleanupService {
                 "Participant-set split repaired available conversations but left its flag clear for a protected anchor",
                 category: .coreData
             )
-            return
+            return .notCompleted
         }
 
-        migrationFlags.set(true, forKey: Self.participantSetSplitMigrationKey)
-
+        // The flag is latched by `runIfNeeded` from the `.completed` returned below.
         let duration = CFAbsoluteTimeGetCurrent() - startTime
         Log.info("Participant-set conversation split migration complete in \(String(format: "%.2f", duration))s (touched \(touchedIDs.count) conversation(s))", category: .coreData)
+        return .completed
     }
 
     struct RehomeResult {
