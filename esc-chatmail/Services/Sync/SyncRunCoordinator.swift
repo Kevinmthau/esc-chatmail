@@ -6,12 +6,15 @@ enum SyncRunKind: String, Sendable, Equatable {
     case background
     case pendingActions
     case maintenance
+    /// A chat composer's draft save written off the main actor, leased so that account
+    /// teardown waits for it (`ChatViewModel.saveReplyDraftWithoutCleanupInterleaving`).
+    case replyDraft
 
     var isForeground: Bool {
         switch self {
         case .foregroundInitial, .foregroundIncremental:
             return true
-        case .background, .pendingActions, .maintenance:
+        case .background, .pendingActions, .maintenance, .replyDraft:
             return false
         }
     }

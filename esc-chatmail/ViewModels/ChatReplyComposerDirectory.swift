@@ -66,6 +66,10 @@ import CoreData
 /// message, and the transaction removed it; until 2026-11-30 that left the
 /// reply in a view model's memory at best.
 ///
+/// It also counts the conversation's draft saves that are being written off
+/// the main actor (`OffMainDraftWrite`), which those writers treat the same
+/// way while one is written (`hasOffMainDraftWrite`).
+///
 /// And it is what the Mac's quit asks about drafts: it makes the saves the
 /// on-screen composers' debounce still owes (`flushPresentedDraftsForTermination`),
 /// and its `draftWriteTracker` counts every draft write its composers have
@@ -105,6 +109,27 @@ final class ChatReplyComposerDirectory {
         }
     }
 
+    /// One draft save written off the main actor, from the turn that read its composer until
+    /// its save has reached the view context (`ChatViewModel.writeComposerToReplyDraft`).
+    /// `end()` is idempotent.
+    @MainActor
+    final class OffMainDraftWrite {
+        private let directory: ChatReplyComposerDirectory
+        private let conversationObjectID: NSManagedObjectID
+        private var hasEnded = false
+
+        fileprivate init(directory: ChatReplyComposerDirectory, conversationObjectID: NSManagedObjectID) {
+            self.directory = directory
+            self.conversationObjectID = conversationObjectID
+        }
+
+        func end() {
+            guard !hasEnded else { return }
+            hasEnded = true
+            directory.endOffMainDraftWrite(for: conversationObjectID)
+        }
+    }
+
     private typealias Presentation = (generation: UInt64, composer: () -> ChatViewModel?)
 
     private var nextGeneration: UInt64 = 0
@@ -124,6 +149,12 @@ final class ChatReplyComposerDirectory {
     /// (`holdUnsentReplies`), until the last such send ends. Held strongly,
     /// for the reason above: the replies are in nothing else.
     private var composersHoldingUnsentReplies: [NSManagedObjectID: [ChatViewModel]] = [:]
+    private var offMainDraftWriteCounts: [NSManagedObjectID: Int] = [:]
+    /// The composers whose Discard Draft waits for the conversation's draft
+    /// save written off the main actor (`discardAfterOffMainDraftWrite`).
+    /// Held strongly: the discard is the user's, and a composer whose screen
+    /// is gone may have nothing else keeping it.
+    private var composersDiscardingAfterOffMainWrite: [NSManagedObjectID: [ChatViewModel]] = [:]
 
     /// Makes `composer` the on-screen composer and the draft owner for the
     /// conversation, superseding any earlier one. Returns its generation.
@@ -226,6 +257,59 @@ final class ChatReplyComposerDirectory {
             !send.hasEnded && send.conversationObjectID == conversationObjectID
         }.count
         return (unpersistedSendCounts[conversationObjectID] ?? 0) > counted
+    }
+
+    /// Registers a draft save of the conversation that is written off the
+    /// main actor, in the turn that read its composer, before anything
+    /// awaits (architecture review 2026-11, concurrency-model#3 (b)).
+    func beginOffMainDraftWrite(for conversationObjectID: NSManagedObjectID) -> OffMainDraftWrite {
+        offMainDraftWriteCounts[conversationObjectID, default: 0] += 1
+        return OffMainDraftWrite(directory: self, conversationObjectID: conversationObjectID)
+    }
+
+    /// Whether a draft save of the conversation is being written off the
+    /// main actor and has not reached the view context yet.
+    ///
+    /// The writers of the stored draft that run on the main actor outside
+    /// the cleanup-sensitive gate ask it, because the main actor is free
+    /// while that save is written: written in that time, their row and the
+    /// save's could both be inserted (the draft has no uniqueness
+    /// constraint), or the merge policy could write the view context's older
+    /// copy over the save's text. So they treat it as they treat an
+    /// unpersisted send: a rollback keeps its reply as "Not sent"
+    /// (`OutboundMessageRequest.Reply.storedDraftIsHeld`) and Edit and resend
+    /// is refused (`ChatViewModel.editFailedReply`). Discard Draft empties the
+    /// composer at once and discards the stored draft and the files when the
+    /// write ends (`discardAfterOffMainDraftWrite`).
+    /// The writers inside the gate (a send's graph, a merge of an unsent
+    /// reply, another draft save) wait for the save, which holds the gate.
+    func hasOffMainDraftWrite(for conversationObjectID: NSManagedObjectID) -> Bool {
+        (offMainDraftWriteCounts[conversationObjectID] ?? 0) > 0
+    }
+
+    /// A Discard Draft of `composer` found a draft save of the conversation
+    /// being written off the main actor, and is made when that write ends
+    /// (`ChatViewModel.discardStoredDraftAfterOffMainWrite`). Called only
+    /// while one is, which `endOffMainDraftWrite` relies on to come.
+    func discardAfterOffMainDraftWrite(by composer: ChatViewModel, for conversationObjectID: NSManagedObjectID) {
+        var waiting = composersDiscardingAfterOffMainWrite[conversationObjectID] ?? []
+        guard !waiting.contains(where: { $0 === composer }) else { return }
+        waiting.append(composer)
+        composersDiscardingAfterOffMainWrite[conversationObjectID] = waiting
+    }
+
+    /// Called in the turn the write's save reached the view context, or the
+    /// write failed, from the writer's own task (`OffMainDraftWrite.end`),
+    /// which still holds the cleanup-sensitive gate: the discards waiting for
+    /// it run here, before anything else can write the draft.
+    fileprivate func endOffMainDraftWrite(for conversationObjectID: NSManagedObjectID) {
+        let remaining = (offMainDraftWriteCounts[conversationObjectID] ?? 0) - 1
+        offMainDraftWriteCounts[conversationObjectID] = remaining > 0 ? remaining : nil
+        // Counted down first, as `endUnpersistedSend` is.
+        guard remaining <= 0 else { return }
+        for composer in composersDiscardingAfterOffMainWrite.removeValue(forKey: conversationObjectID) ?? [] {
+            composer.discardStoredDraftAfterOffMainWrite()
+        }
     }
 
     /// A save of `composer` read it while a send of the conversation was

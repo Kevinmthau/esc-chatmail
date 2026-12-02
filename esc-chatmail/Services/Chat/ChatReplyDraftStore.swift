@@ -73,6 +73,11 @@ struct ChatReplyDraftStore {
     let context: NSManagedObjectContext
 
     func fetch(conversationID: UUID) throws -> ChatReplyDraft? {
+        try Self.fetch(conversationID: conversationID, in: context)
+    }
+
+    /// `fetch(conversationID:)` on any context, inside its `perform`.
+    nonisolated static func fetch(conversationID: UUID, in context: NSManagedObjectContext) throws -> ChatReplyDraft? {
         let request = NSFetchRequest<ChatReplyDraft>(entityName: "ChatReplyDraft")
         request.predicate = NSPredicate(format: "conversationId == %@", conversationID as CVarArg)
         request.fetchLimit = 1
@@ -89,21 +94,85 @@ struct ChatReplyDraftStore {
     }
 
     func save(_ snapshot: StoredChatReplyDraft, attachments: [Attachment], conversationID: UUID, persist: Bool = true) throws {
-        let hasContent = ChatComposerState.hasDraftContent(replyText: snapshot.text, hasAttachments: !attachments.isEmpty)
-        if hasContent {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            let data = try encoder.encode(snapshot)
-            let record = try fetch(conversationID: conversationID) ?? ChatReplyDraft(context: context)
-            record.conversationId = conversationID
-            if record.data != data { record.data = data }
-            record.attachments = Set(attachments.filter { !$0.isDeleted && $0.message == nil })
-        } else {
-            try remove(conversationID: conversationID)
-        }
+        try Self.stage(snapshot, attachments: attachments, conversationID: conversationID, in: context)
         if persist, context.hasChanges {
             try AppSignposts.measure("ChatReplyDraftSave") { try context.save() }
         }
+    }
+
+    /// `save` without the view context (architecture review 2026-11, concurrency-model#3 (b)):
+    /// the same rows, staged by the same `stage`, built and saved on a private context of the
+    /// store off the main actor, and merged into the view context once before this returns
+    /// (`ViewContextMergingWriter`), so a reader on the view context in the caller's next
+    /// statement finds what a view-context save would have left there.
+    ///
+    /// Only with nothing unsaved in the view context (`ReplyDraftSaveRoutePolicy`): a private
+    /// context sees only what the store has, and a view-context save would also have saved the
+    /// view context's own changes. The caller
+    /// holds the cleanup-sensitive gate and an account-work lease across the call
+    /// (`ChatViewModel.saveReplyDraftWithoutCleanupInterleaving`). `willSave` runs on the
+    /// writer's queue once the rows are staged, before the writer saves them; tests count and
+    /// hold the save there.
+    func saveThroughWriter(
+        _ snapshot: StoredChatReplyDraft,
+        attachments: [Attachment],
+        conversationID: UUID,
+        willSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil
+    ) async throws {
+        let data = try Self.encoded(snapshot)
+        let hasContent = ChatComposerState.hasDraftContent(replyText: snapshot.text, hasAttachments: !attachments.isEmpty)
+        let attachmentIDs = attachments.map(\.objectID)
+        try await ViewContextMergingWriter(viewContext: context).write { context in
+            // Throws for a row the store no longer has, and saves nothing then.
+            let attachments = try attachmentIDs.compactMap { try context.existingObject(with: $0) as? Attachment }
+            try Self.stage(
+                hasContent ? data : nil,
+                attachments: attachments,
+                conversationID: conversationID,
+                in: context
+            )
+            willSave?(context)
+        }
+    }
+
+    /// What `save` writes, on `context`, which the caller saves: the draft's row with the
+    /// snapshot and the attachments no message owns, or no row where the snapshot is empty.
+    private static func stage(
+        _ snapshot: StoredChatReplyDraft,
+        attachments: [Attachment],
+        conversationID: UUID,
+        in context: NSManagedObjectContext
+    ) throws {
+        let hasContent = ChatComposerState.hasDraftContent(replyText: snapshot.text, hasAttachments: !attachments.isEmpty)
+        try stage(
+            hasContent ? encoded(snapshot) : nil,
+            attachments: attachments,
+            conversationID: conversationID,
+            in: context
+        )
+    }
+
+    /// One definition of the draft's rows for both of `save`'s routes: `data` nil removes them.
+    private nonisolated static func stage(
+        _ data: Data?,
+        attachments: [Attachment],
+        conversationID: UUID,
+        in context: NSManagedObjectContext
+    ) throws {
+        guard let data else {
+            try remove(conversationID: conversationID, in: context)
+            return
+        }
+        let record = try fetch(conversationID: conversationID, in: context) ?? ChatReplyDraft(context: context)
+        record.conversationId = conversationID
+        if record.data != data { record.data = data }
+        record.attachments = Set(attachments.filter { !$0.isDeleted && $0.message == nil })
+    }
+
+    private static func encoded(_ snapshot: StoredChatReplyDraft) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(snapshot)
     }
 
     /// Writes a reply that never became a durable send into the
@@ -190,7 +259,11 @@ struct ChatReplyDraftStore {
     /// Called inside the optimistic-message transaction, after its attachments
     /// have been adopted. A crash leaves either the draft or the durable send.
     func remove(conversationID: UUID) throws {
-        guard let record = try fetch(conversationID: conversationID) else { return }
+        try Self.remove(conversationID: conversationID, in: context)
+    }
+
+    private nonisolated static func remove(conversationID: UUID, in context: NSManagedObjectContext) throws {
+        guard let record = try fetch(conversationID: conversationID, in: context) else { return }
         record.attachments = []
         context.delete(record)
     }
