@@ -282,7 +282,7 @@ final class ParticipantInfoResolver {
             fallback: fallbackDisplayName,
             participantEmails: emails
         )
-        let avatarPhotos = includePhotos ? await loadPhotoSlots(for: topParticipantEmails) : []
+        let avatarPhotos = includePhotos ? await loadPhotoSlots(for: topParticipantEmails).photos : []
         let photos = avatarPhotos.compactMap { $0 }
 
         return ParticipantLoader.ParticipantInfo(
@@ -296,18 +296,32 @@ final class ParticipantInfoResolver {
         )
     }
 
-    func upgradeParticipantInfoWithPhotos(_ baseInfo: ParticipantLoader.ParticipantInfo) async -> ParticipantLoader.ParticipantInfo {
-        guard !baseInfo.emails.isEmpty else { return baseInfo }
-        let avatarPhotos = await loadPhotoSlots(for: baseInfo.emails)
+    /// A rollup with its photos, and the photo resolver's account generation they were read in,
+    /// which the rollup cache keeps to read them there again instead of keeping their bytes
+    /// (`ParticipantRollupCache`). The generation is nil where they were not read from the
+    /// photo resolver (an injected `photoLoader`) or it was closed.
+    struct PhotoUpgrade {
+        let info: ParticipantLoader.ParticipantInfo
+        let photoResolverGeneration: ParticipantCacheAccountGenerationToken?
+    }
 
-        return ParticipantLoader.ParticipantInfo(
-            emails: baseInfo.emails,
-            displayNames: baseInfo.displayNames,
-            photos: avatarPhotos.compactMap { $0 },
-            formattedDisplayName: baseInfo.formattedDisplayName,
-            totalUniqueParticipants: baseInfo.totalUniqueParticipants,
-            avatarDisplayNames: baseInfo.avatarDisplayNames,
-            avatarPhotos: avatarPhotos
+    func upgradeParticipantInfoWithPhotos(_ baseInfo: ParticipantLoader.ParticipantInfo) async -> PhotoUpgrade {
+        guard !baseInfo.emails.isEmpty else {
+            return PhotoUpgrade(info: baseInfo, photoResolverGeneration: nil)
+        }
+        let photoSlots = await loadPhotoSlots(for: baseInfo.emails)
+
+        return PhotoUpgrade(
+            info: ParticipantLoader.ParticipantInfo(
+                emails: baseInfo.emails,
+                displayNames: baseInfo.displayNames,
+                photos: photoSlots.photos.compactMap { $0 },
+                formattedDisplayName: baseInfo.formattedDisplayName,
+                totalUniqueParticipants: baseInfo.totalUniqueParticipants,
+                avatarDisplayNames: baseInfo.avatarDisplayNames,
+                avatarPhotos: photoSlots.photos
+            ),
+            photoResolverGeneration: photoSlots.generation
         )
     }
 
@@ -357,17 +371,23 @@ final class ParticipantInfoResolver {
         return resolvedFromSnapshot
     }
 
-    private func loadPhotoSlots(for emails: [String]) async -> [ProfilePhoto?] {
+    /// One photo per address of `emails`, nil where it has none, and the photo resolver's
+    /// generation they were read in (nil from an injected `photoLoader`).
+    private func loadPhotoSlots(
+        for emails: [String]
+    ) async -> (photos: [ProfilePhoto?], generation: ParticipantCacheAccountGenerationToken?) {
         if let photoLoader {
             let loadedPhotos = await photoLoader(emails)
-            return emails.indices.map { index in
+            let photos = emails.indices.map { index in
                 index < loadedPhotos.count ? loadedPhotos[index] : nil
             }
+            return (photos, nil)
         }
 
         let photoResults = await photoResolver.resolvePhotos(for: emails)
-        return emails.map { email in
-            photoResults[EmailNormalizer.normalize(email)]
+        let photos = emails.map { email in
+            photoResults.photos[EmailNormalizer.normalize(email)]
         }
+        return (photos, photoResults.generation)
     }
 }

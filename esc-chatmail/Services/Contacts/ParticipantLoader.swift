@@ -66,7 +66,8 @@ final class ParticipantLoader {
         self.rollupCache = ParticipantRollupCache(
             rollupDependencyTracker: rollupDependencyTracker,
             participantRollupCacheTTL: participantRollupCacheTTL,
-            maxParticipantRollupCacheEntries: maxParticipantRollupCacheEntries
+            maxParticipantRollupCacheEntries: maxParticipantRollupCacheEntries,
+            photoResolver: photoResolver
         )
         self.resolver = ParticipantInfoResolver(
             personCache: personCache,
@@ -639,7 +640,7 @@ final class ParticipantLoader {
         // (lookups fail fast at .notDetermined), so awaiting the photo upgrade
         // here costs only thumbnail I/O and preserves the contract that
         // includePhotos callers receive photo-complete info.
-        let fullInfo: ParticipantInfo?
+        let fullInfo: ParticipantInfoResolver.PhotoUpgrade?
         if includePhotos {
             fullInfo = await resolver.upgradeParticipantInfoWithPhotos(baseInfo)
         } else {
@@ -660,7 +661,7 @@ final class ParticipantLoader {
             since: dependencyMark
         )
 
-        return fullInfo ?? baseInfo
+        return fullInfo?.info ?? baseInfo
     }
 
     private func loadCurrentUserAliases(

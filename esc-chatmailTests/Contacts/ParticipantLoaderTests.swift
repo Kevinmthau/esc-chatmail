@@ -1998,6 +1998,199 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertEqual(contactsResolver.lookupCount, 2)
     }
 
+    // MARK: - A row with a contact photo (conversation-list-ui#1, step 2)
+
+    /// A row whose participant has a photo in Contacts, seen three times, as scrolling it out
+    /// and back in does: its first appearance loads, and the next two are answered by the
+    /// rollup cache, the photo included. The photos come from the photo resolver, as in the
+    /// app, where every photo carries its bytes. Until 2026-12-02 the cache kept no photo
+    /// rollup holding bytes, so such a row missed at every appearance and loaded again: the
+    /// snapshot read (a From name makes the pre-snapshot check miss) and the photo resolve.
+    ///
+    /// Revert-check: the photo slots `ParticipantRollupCache.cacheablePhotos(from:)` records
+    /// (made nil). Every appearance then loads, reading the snapshot each time.
+    func testRowAppearances_photoRow_loadsOnceAndReadsThePhotoOnce() async throws {
+        let conversation = try makePhotoRowConversation()
+        let payload = Data(repeating: 0xAB, count: 1_024)
+        let photoContacts = CountingContactsResolving(contactMap: [
+            "friend@example.com": ContactMatch(
+                displayName: "Address Book Friend",
+                email: "friend@example.com",
+                imageData: payload,
+                contactIdentifier: "contact-friend"
+            )
+        ])
+        let photoResolver = ProfilePhotoResolver(contactsResolver: photoContacts)
+        let factory = SnapshotContextFactory()
+        let loader = makePhotoRowLoader(photoResolver: photoResolver, factory: factory)
+
+        var loads = 0
+        for appearance in 1...3 {
+            let shown = await appearAsARow(conversation, loader: loader, loads: &loads)
+            XCTAssertEqual(shown.avatarPhotos.first??.imageData, payload, "appearance \(appearance)")
+            XCTAssertEqual(shown.formattedDisplayName, "Header Friend", "appearance \(appearance)")
+        }
+
+        XCTAssertEqual(loads, 1, "Only the first appearance loads")
+        XCTAssertEqual(factory.contexts.count, 1, "The snapshot is read once")
+        XCTAssertEqual(photoContacts.lookupCount, 1, "The photo is read from Contacts once")
+    }
+
+    /// The rollup cache keeps which address fills each photo slot, never the photo: a photo the
+    /// photo resolver no longer holds (a memory warning, a change in Contacts) is a miss, and the
+    /// load that follows reads it again and is answered from the cache after it.
+    ///
+    /// Revert-check: the gone-photo miss in `ParticipantRollupCache.PhotoSlots.refilled` (a
+    /// gone slot taken as no photo). The row's lookup then answers the rollup without its photo.
+    func testRowLookup_photoGoneFromThePhotoResolver_missesAndTheNextLoadReadsItAgain() async throws {
+        let conversation = try makePhotoRowConversation()
+        let payload = Data(repeating: 0xCD, count: 512)
+        let photoContacts = CountingContactsResolving(contactMap: [
+            "friend@example.com": ContactMatch(
+                displayName: "Address Book Friend",
+                email: "friend@example.com",
+                imageData: payload,
+                contactIdentifier: "contact-friend"
+            )
+        ])
+        let photoResolver = ProfilePhotoResolver(contactsResolver: photoContacts)
+        let loader = makePhotoRowLoader(photoResolver: photoResolver, factory: SnapshotContextFactory())
+
+        var loads = 0
+        _ = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertNotNil(rowLookup(conversation, loader: loader), "The photo row is cached")
+
+        await photoResolver.clearCache()
+        XCTAssertNil(rowLookup(conversation, loader: loader), "The photo is gone, so the row misses")
+
+        let reloaded = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertEqual(reloaded.avatarPhotos.first??.imageData, payload)
+        XCTAssertEqual(loads, 2)
+        XCTAssertEqual(photoContacts.lookupCount, 2, "The photo is read from Contacts again")
+        XCTAssertEqual(rowLookup(conversation, loader: loader)?.avatarPhotos.first??.imageData, payload)
+    }
+
+    /// A photo row's entry from before the photo resolver closed is never answered from it
+    /// again: the entry keeps the generation its photos were read in, and a peek with it answers
+    /// nothing, even once the reopened generation holds the same address's photo. The row
+    /// misses, and its load reads the photos in the new generation.
+    ///
+    /// Revert-check: the `withActiveGeneration` guard in
+    /// `ProfilePhotoResolver.cachedPhoto(forEmail:capturedIn:)`. The old entry is then answered
+    /// with the new generation's photo after the reopen.
+    func testRowLookup_photoResolverClosedAndReopened_missesUntilALoadInTheNewGeneration() async throws {
+        let conversation = try makePhotoRowConversation()
+        let payload = Data(repeating: 0xEF, count: 256)
+        let photoContacts = CountingContactsResolving(contactMap: [
+            "friend@example.com": ContactMatch(
+                displayName: "Address Book Friend",
+                email: "friend@example.com",
+                imageData: payload,
+                contactIdentifier: "contact-friend"
+            )
+        ])
+        let photoResolver = ProfilePhotoResolver(contactsResolver: photoContacts)
+        let loader = makePhotoRowLoader(photoResolver: photoResolver, factory: SnapshotContextFactory())
+
+        var loads = 0
+        _ = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertNotNil(rowLookup(conversation, loader: loader))
+
+        await photoResolver.closeAccountWorkAndClear()
+        XCTAssertNil(rowLookup(conversation, loader: loader), "Closed, the photo resolver answers nothing")
+
+        await photoResolver.reopenAccountWork()
+        // Another row reads the same address's photo in the new generation.
+        let readAgain = await photoResolver.resolvePhoto(for: "friend@example.com")
+        XCTAssertEqual(readAgain?.imageData, payload)
+        XCTAssertNil(rowLookup(conversation, loader: loader), "The entry's generation is over")
+
+        let reloaded = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertEqual(reloaded.avatarPhotos.first??.imageData, payload)
+        XCTAssertEqual(loads, 2)
+        XCTAssertEqual(rowLookup(conversation, loader: loader)?.avatarPhotos.first??.imageData, payload)
+    }
+
+    /// One participant, friend@example.com, with a photo-less stored name and a From name on
+    /// one message, so the loader's pre-snapshot check (which names no From names) misses and
+    /// a load reads the snapshot.
+    private func makePhotoRowConversation() throws -> Conversation {
+        let conversation = ConversationBuilder()
+            .withDisplayName("Stored Title")
+            .withParticipantHash(calculateParticipantHash(from: ["friend@example.com"]))
+            .build(in: context)
+        let friend = PersonBuilder()
+            .withEmail("friend@example.com")
+            .withDisplayName("friend")
+            .build(in: context)
+        addConversationParticipant(person: friend, to: conversation)
+        _ = MessageBuilder()
+            .withId("photo-row-message")
+            .withSender(email: "friend@example.com", name: "Header Friend")
+            .withDate(Date(timeIntervalSince1970: 100))
+            .inConversation(conversation)
+            .build(in: context)
+        try context.save()
+        return conversation
+    }
+
+    /// The names come from the stored rows and the From header (Contacts answers no name), the
+    /// photos from `photoResolver`, as in the app: no `photoLoader`.
+    private func makePhotoRowLoader(
+        photoResolver: ProfilePhotoResolver,
+        factory: SnapshotContextFactory
+    ) -> ParticipantLoader {
+        ParticipantLoader(
+            photoResolver: photoResolver,
+            contactsResolver: MockContactsResolving(contactMap: [:]),
+            currentUserAliasesProvider: { _, _ in ["me@example.com"] },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            rollupDependencyTracker: ParticipantRollupDependencyTracker(),
+            makeSnapshotContext: { factory.make(on: $0) }
+        )
+    }
+
+    /// The lookup a row's body makes (`ConversationRowView.cachedParticipantInfo`).
+    private func rowLookup(
+        _ conversation: Conversation,
+        loader: ParticipantLoader
+    ) -> ParticipantLoader.ParticipantInfo? {
+        let snapshot = ConversationSnapshot(from: conversation)
+        return loader.cachedParticipantInfo(
+            conversationObjectID: snapshot.objectID,
+            participantHash: snapshot.participantHash,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            fallbackDisplayName: snapshot.displayNameHint,
+            includePhotos: true,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+        )
+    }
+
+    /// What a row does at an appearance: its body asks the cache, and only a miss starts its
+    /// load (`ConversationRowView.needsParticipantLoad`, `loadContactInfo`), counted in `loads`.
+    private func appearAsARow(
+        _ conversation: Conversation,
+        loader: ParticipantLoader,
+        loads: inout Int
+    ) async -> ParticipantLoader.ParticipantInfo {
+        if let cached = rowLookup(conversation, loader: loader) {
+            return cached
+        }
+        loads += 1
+        let snapshot = ConversationSnapshot(from: conversation)
+        return await loader.loadParticipants(
+            from: snapshot.objectID,
+            in: context,
+            currentUserEmail: "me@example.com",
+            maxParticipants: 4,
+            participantHash: snapshot.participantHash,
+            fallbackDisplayName: snapshot.displayNameHint,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+        )
+    }
+
     // MARK: - A name that changes while the cache holds it (gap-change-propagation-pipeline#4)
 
     /// A participant renamed while a load is between its read of the names and its store: the

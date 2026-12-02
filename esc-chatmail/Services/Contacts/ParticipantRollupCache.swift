@@ -22,6 +22,18 @@ import CoreData
 /// a load could still read the old name after the last bump, and only the merge's
 /// own change to the name tells that entry apart.
 ///
+/// An entry keeps no photo's bytes, and still answers a row whose participants have photos
+/// (architecture review 2026-11, conversation-list-ui#1). Photos that carry no bytes, or no
+/// photos at all, are kept as they are. Photos with their bytes, which is every photo
+/// the photo resolver makes, are kept as which address fills each avatar slot and the photo
+/// resolver's account generation they were read in (`PhotoSlots`), and each lookup reads them
+/// again from that resolver's memory (`ProfilePhotoResolver.cachedPhoto(forEmail:capturedIn:)`).
+/// A photo it no longer holds, or a generation closed since, is a miss, and the load that
+/// follows reads the photos again. Until 2026-12-02 such an entry kept no photos at all, so a
+/// row with a contact photo missed at every appearance and loaded again; keeping the bytes
+/// here instead would keep them in up to 600 entries after the photo resolver let them go,
+/// after a memory warning and after a sign-out, since entries leave only lazily (9d822c79).
+///
 /// Extracted from `ParticipantLoader` so the caching policy lives in one focused,
 /// independently testable unit. The dependency tracker and the TTL / max-entries
 /// limits are injected; the photo upgrade is supplied as a closure by the loader
@@ -53,32 +65,82 @@ final class ParticipantRollupCache {
         let dependencyEmails: ParticipantRollupDependencyEmails
         let dependencyFingerprint: ParticipantRollupDependencyFingerprint
         let baseInfo: ParticipantLoader.ParticipantInfo
-        var photoInfo: ParticipantLoader.ParticipantInfo?
+        var photos: CachedPhotos?
         let cachedAt: Date
         var lastAccessedAt: Date
 
         func isExpired(now: Date, ttl: TimeInterval) -> Bool {
             now.timeIntervalSince(cachedAt) > ttl
         }
+    }
 
-        func participantInfo(includePhotos: Bool) -> ParticipantLoader.ParticipantInfo? {
-            includePhotos ? photoInfo : baseInfo
+    /// An entry's photo rollup, which never holds a photo's bytes (`cacheablePhotos(from:)`).
+    private enum CachedPhotos {
+        /// Photos that carry no bytes, or none at all: the rollup as it was.
+        case kept(ParticipantLoader.ParticipantInfo)
+        /// Photos with their bytes, read again from the photo resolver at each lookup.
+        case heldByPhotoResolver(PhotoSlots)
+    }
+
+    /// Which address fills each avatar slot of an entry's photo rollup, and the photo
+    /// resolver's account generation its photos were read in.
+    private struct PhotoSlots {
+        /// One per avatar slot of the entry's base rollup (`ParticipantInfo.avatarPhotos`, in
+        /// the order of its `emails`): the address whose photo filled it, nil where it had none.
+        let emails: [String?]
+        let generation: ParticipantCacheAccountGenerationToken
+
+        /// The base rollup with these photos read again from `photoResolver`, or nil where any
+        /// of them is gone: never the rollup with a photo missing, which a row would draw as
+        /// initials and keep, since a hit starts no load.
+        func refilled(
+            _ baseInfo: ParticipantLoader.ParticipantInfo,
+            from photoResolver: ProfilePhotoResolver
+        ) -> ParticipantLoader.ParticipantInfo? {
+            guard emails.count == baseInfo.emails.count else { return nil }
+            var avatarPhotos: [ProfilePhoto?] = []
+            avatarPhotos.reserveCapacity(emails.count)
+            for email in emails {
+                guard let email else {
+                    avatarPhotos.append(nil)
+                    continue
+                }
+                guard let photo = photoResolver.cachedPhoto(forEmail: email, capturedIn: generation) else {
+                    return nil
+                }
+                avatarPhotos.append(photo)
+            }
+
+            return ParticipantLoader.ParticipantInfo(
+                emails: baseInfo.emails,
+                displayNames: baseInfo.displayNames,
+                photos: avatarPhotos.compactMap { $0 },
+                formattedDisplayName: baseInfo.formattedDisplayName,
+                totalUniqueParticipants: baseInfo.totalUniqueParticipants,
+                avatarDisplayNames: baseInfo.avatarDisplayNames,
+                avatarPhotos: avatarPhotos
+            )
         }
     }
 
     private let rollupDependencyTracker: any ParticipantRollupDependencyTracking
     private let participantRollupCacheTTL: TimeInterval
     private let maxParticipantRollupCacheEntries: Int
+    /// Where an entry's photos with bytes are read again (`PhotoSlots`): the resolver the
+    /// loader reads them from.
+    private let photoResolver: ProfilePhotoResolver
     private var participantRollupCache: [ParticipantRollupCacheKey: CachedParticipantRollup] = [:]
 
     init(
         rollupDependencyTracker: any ParticipantRollupDependencyTracking,
         participantRollupCacheTTL: TimeInterval,
-        maxParticipantRollupCacheEntries: Int
+        maxParticipantRollupCacheEntries: Int,
+        photoResolver: ProfilePhotoResolver = .shared
     ) {
         self.rollupDependencyTracker = rollupDependencyTracker
         self.participantRollupCacheTTL = participantRollupCacheTTL
         self.maxParticipantRollupCacheEntries = maxParticipantRollupCacheEntries
+        self.photoResolver = photoResolver
     }
 
     /// The mark a load takes before it reads anything, for its `cacheParticipantInfo(…since:)`.
@@ -130,7 +192,7 @@ final class ParticipantRollupCache {
         headerDisplayNamesByEmail: [String: String]? = nil,
         participantDisplayNameFingerprint: String? = nil,
         evictOnTokenMismatch: Bool = false,
-        upgrade: (ParticipantLoader.ParticipantInfo) async -> ParticipantLoader.ParticipantInfo
+        upgrade: (ParticipantLoader.ParticipantInfo) async -> ParticipantInfoResolver.PhotoUpgrade
     ) async -> ParticipantLoader.ParticipantInfo? {
         guard let token = makeCacheToken(
             participantHash: participantHash,
@@ -156,11 +218,12 @@ final class ParticipantRollupCache {
             return nil
         }
 
-        if let photoInfo = cachedRollup.photoInfo {
-            return photoInfo
+        // Photos read again where the entry has them; where one is gone, read them all anew.
+        if let cachedPhotoInfo = photoInfo(of: cachedRollup) {
+            return cachedPhotoInfo
         }
 
-        let upgradedInfo = await upgrade(cachedRollup.baseInfo)
+        let upgraded = await upgrade(cachedRollup.baseInfo)
         let now = Date()
 
         // Stored again under the fingerprint the entry was validated with, not a new one: an
@@ -170,12 +233,12 @@ final class ParticipantRollupCache {
             dependencyEmails: cachedRollup.dependencyEmails,
             dependencyFingerprint: cachedRollup.dependencyFingerprint,
             baseInfo: cachedRollup.baseInfo,
-            photoInfo: cacheablePhotoInfo(from: upgradedInfo),
+            photos: cacheablePhotos(from: upgraded),
             cachedAt: cachedRollup.cachedAt,
             lastAccessedAt: now
         )
 
-        return upgradedInfo
+        return upgraded.info
     }
 
     /// Stores a load's result, unless one of its sources was invalidated after `dependencyMark`,
@@ -190,7 +253,7 @@ final class ParticipantRollupCache {
         headerDisplayNamesByEmail: [String: String] = [:],
         participantDisplayNameFingerprint: String,
         baseInfo: ParticipantLoader.ParticipantInfo,
-        fullInfo: ParticipantLoader.ParticipantInfo?,
+        fullInfo: ParticipantInfoResolver.PhotoUpgrade?,
         since dependencyMark: ParticipantRollupDependencyMark
     ) {
         // The check and the fingerprint the entry records, in one call: taken apart, an
@@ -227,7 +290,7 @@ final class ParticipantRollupCache {
             dependencyEmails: dependencyEmails,
             dependencyFingerprint: dependencyFingerprint,
             baseInfo: baseInfo,
-            photoInfo: cacheablePhotoInfo(from: fullInfo),
+            photos: cacheablePhotos(from: fullInfo),
             cachedAt: now,
             lastAccessedAt: now
         )
@@ -241,11 +304,29 @@ final class ParticipantRollupCache {
         includePhotos: Bool,
         evictOnTokenMismatch: Bool
     ) -> ParticipantLoader.ParticipantInfo? {
-        cachedParticipantRollup(
+        guard let entry = cachedParticipantRollup(
             for: cacheKey,
             token: token,
             evictOnTokenMismatch: evictOnTokenMismatch
-        )?.participantInfo(includePhotos: includePhotos)
+        ) else {
+            return nil
+        }
+
+        return includePhotos ? photoInfo(of: entry) : entry.baseInfo
+    }
+
+    /// The entry's photo rollup, its photos read again where they carry bytes: nil where it has
+    /// none, or one of them is gone (`PhotoSlots.refilled`). A miss here leaves the entry, whose
+    /// base rollup still holds; the load that follows upgrades it.
+    private func photoInfo(of entry: CachedParticipantRollup) -> ParticipantLoader.ParticipantInfo? {
+        switch entry.photos {
+        case .kept(let keptInfo):
+            return keptInfo
+        case .heldByPhotoResolver(let slots):
+            return slots.refilled(entry.baseInfo, from: photoResolver)
+        case nil:
+            return nil
+        }
     }
 
     private func cachedParticipantRollup(
@@ -372,17 +453,30 @@ final class ParticipantRollupCache {
         return result
     }
 
-    private func cacheablePhotoInfo(from participantInfo: ParticipantLoader.ParticipantInfo?) -> ParticipantLoader.ParticipantInfo? {
-        guard let participantInfo else {
+    /// What an entry keeps of a photo rollup. Raw avatar bytes stay in ProfilePhotoResolver's
+    /// bounded cache, never in this dictionary: photos with bytes are kept as the addresses that
+    /// fill their slots, and only where they were read from the resolver this cache reads, in a
+    /// generation it can check. Photos from anywhere else (an injected `photoLoader`) are kept
+    /// nowhere, and such a rollup misses as before.
+    private func cacheablePhotos(from upgrade: ParticipantInfoResolver.PhotoUpgrade?) -> CachedPhotos? {
+        guard let upgrade else {
             return nil
         }
 
-        // Keep raw avatar bytes in ProfilePhotoResolver's bounded cache, not this rollup dictionary.
-        guard participantInfo.photos.allSatisfy({ $0.imageData == nil }) else {
+        let participantInfo = upgrade.info
+        if participantInfo.photos.allSatisfy({ $0.imageData == nil }) {
+            return .kept(participantInfo)
+        }
+
+        guard let generation = upgrade.photoResolverGeneration,
+              participantInfo.avatarPhotos.count == participantInfo.emails.count else {
             return nil
         }
 
-        return participantInfo
+        let slotEmails: [String?] = zip(participantInfo.emails, participantInfo.avatarPhotos).map { email, photo in
+            photo == nil ? nil : email
+        }
+        return .heldByPhotoResolver(PhotoSlots(emails: slotEmails, generation: generation))
     }
 
     private func trimParticipantRollupCacheIfNeeded() {
