@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The text sizes, the date tile and the padding of the chat's cards, as a value: the email
-/// preview cards (calendar invite, reservation, newsletter, transactional, deploy), the
+/// preview cards (calendar invite, reservation, newsletter, transactional, deploy, building
+/// notification), the
 /// forwarded-message card, the shared-document cards, the "Open original email" fallback and
 /// the attachment cards (document, PDF, video).
 ///
@@ -59,6 +60,9 @@ struct EmailPreviewCardMetrics: Equatable {
     let dateCardMinHeight: CGFloat
     let transactionalCardMinHeight: CGFloat
     let deployCardMinHeight: CGFloat
+    /// The side of the square icon tile beside a building notification's title
+    /// (`BuildingNotificationPreviewCard`); the iPhone's is the deploy card's 44-point tile.
+    let iconTileSize: CGFloat
 
     struct DateTile: Equatable {
         let size: CGSize
@@ -100,7 +104,8 @@ extension EmailPreviewCardMetrics {
         cardPadding: 14,
         dateCardMinHeight: 144,
         transactionalCardMinHeight: 148,
-        deployCardMinHeight: 128
+        deployCardMinHeight: 128,
+        iconTileSize: 44
     )
 
     /// The Mac's cards. A title is the bubble text's 13 points, semibold, and everything under
@@ -125,7 +130,8 @@ extension EmailPreviewCardMetrics {
         cardPadding: 12,
         dateCardMinHeight: 116,
         transactionalCardMinHeight: 118,
-        deployCardMinHeight: 104
+        deployCardMinHeight: 104,
+        iconTileSize: 34
     )
 }
 

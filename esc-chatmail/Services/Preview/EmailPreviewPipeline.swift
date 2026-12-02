@@ -59,6 +59,7 @@ enum EmailPreviewRenderModel: Equatable, Sendable {
     case newsletter(NewsletterPreviewModel)
     case transactional(TransactionalPreviewModel)
     case netlifyDeploy(NetlifyDeployPreviewModel)
+    case buildingNotification(BuildingNotificationPreviewModel)
     case html(HTMLPreviewPayload)
 }
 
@@ -72,6 +73,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
     private let newsletterPreviewBuilder: NewsletterPreviewBuilder
     private let transactionalPreviewBuilder: TransactionalPreviewBuilder
     private let netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder
+    private let buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder
     private let renderedMessageCache: RenderedMessageCache
     /// Told when a fallback preview is about to be loaded, for tests that count them.
     private let fallbackWillLoad: @Sendable () -> Void
@@ -89,6 +91,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         newsletterPreviewBuilder: NewsletterPreviewBuilder = NewsletterPreviewBuilder(),
         transactionalPreviewBuilder: TransactionalPreviewBuilder = TransactionalPreviewBuilder(),
         netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder = NetlifyDeployPreviewBuilder(),
+        buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder = BuildingLinkNotificationPreviewBuilder(),
         renderedMessageCache: RenderedMessageCache = .shared,
         fallbackWillLoad: @escaping @Sendable () -> Void = {}
     ) {
@@ -99,6 +102,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         self.newsletterPreviewBuilder = newsletterPreviewBuilder
         self.transactionalPreviewBuilder = transactionalPreviewBuilder
         self.netlifyDeployPreviewBuilder = netlifyDeployPreviewBuilder
+        self.buildingLinkNotificationPreviewBuilder = buildingLinkNotificationPreviewBuilder
         self.renderedMessageCache = renderedMessageCache
         self.fallbackWillLoad = fallbackWillLoad
     }
@@ -215,6 +219,19 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             subject: request.subject
            ) {
             return .netlifyDeploy(model)
+        }
+
+        // An apartment building's BuildingLink notification ("You have an Amazon delivery."):
+        // decided on the mail's own structure, ahead of the classifier, as the deploy card is.
+        if !request.isForwardedEmail,
+           let model = buildingLinkNotificationPreviewBuilder.buildPreview(
+            canonicalHTML: canonicalHTML,
+            plainText: previewSource.plainText,
+            extractedText: previewSource.extractedText,
+            senderName: request.senderName,
+            subject: request.subject
+           ) {
+            return .buildingNotification(model)
         }
 
         for route in Self.nativePreviewCardRoutes(

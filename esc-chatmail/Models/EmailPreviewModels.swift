@@ -211,3 +211,52 @@ struct NetlifyDeployPreviewModel: Equatable, Sendable {
     let deployLogURL: String?
     let sourceLabel: String
 }
+
+/// Where a building's event stands, from the verb BuildingLink's notification uses ("The
+/// following Event has been closed by: …"). Nil on the model when the verb is one this does not
+/// know, so the card never states an outcome the mail did not.
+enum BuildingNotificationStatus: String, Equatable, Sendable {
+    /// A delivery's event was opened: the building has the package.
+    case arrived
+    /// A delivery's event was closed: the desk handed the package over or placed it at the
+    /// unit ("Placed by the service door").
+    case delivered
+    /// Any other event was opened.
+    case opened
+    /// Any other event was closed.
+    case closed
+
+    var displayText: String {
+        switch self {
+        case .arrived: return "Arrived"
+        case .delivered: return "Delivered"
+        case .opened: return "Open"
+        case .closed: return "Closed"
+        }
+    }
+}
+
+/// An apartment building's BuildingLink event notification ("You have an Amazon delivery.") as
+/// its summary card shows it. Built by `BuildingLinkNotificationPreviewBuilder`.
+struct BuildingNotificationPreviewModel: Equatable, Sendable {
+    /// The carrier a delivery names ("Amazon", "FedEx"), else the event's description
+    /// ("Dry cleaning").
+    let title: String
+    /// Whether the event is a package: the card's icon and its status words follow it.
+    let isDelivery: Bool
+    let status: BuildingNotificationStatus?
+    /// The desk's comment, "Placed by the service door".
+    let comment: String?
+    /// The event's own "Location:" field, where the mail has one.
+    let locationLine: String?
+    /// When the desk logged the change, as the mail wrote it in the building's time:
+    /// "Dec 2, 2:35 PM".
+    let eventTimeLine: String?
+    /// Who at the desk logged it, "Henry Abrego".
+    let staffName: String?
+    let trackingNumber: String?
+    /// The building the mail is addressed to ("1040 Fifth Avenue"), else the sender's name.
+    let sourceLabel: String
+    /// The unit the mail is addressed to, "9,10C".
+    let unitLabel: String?
+}

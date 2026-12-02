@@ -1173,7 +1173,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
                 stringSize(model.sourceLabel) +
                 stringSize(model.sourceDomain) +
                 128
-        case .netlifyDeploy:
+        case .netlifyDeploy, .buildingNotification:
             return 512
         case .html(let payload):
             return stringSize(payload.html) + stringSize(payload.previewCacheKey) + 64
