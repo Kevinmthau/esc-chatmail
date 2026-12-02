@@ -90,7 +90,7 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// sync must re-fetch them explicitly before advancing.
     ///
     /// Revert-check: drop `deferredLedgerIds` from the retry set in
-    /// `InitialSyncOrchestrator.handleSyncCompletion` and "old-deferred" is
+    /// `InitialSyncOrchestrator.decideSyncCompletion` and "old-deferred" is
     /// never stored while its row is deleted.
     @MainActor
     func testPerformSync_fetchesDeferredLedgerRowsOutsideTheCappedWindow() async throws {
@@ -129,7 +129,7 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// redundant fetch would hold the run for a message already on disk.
     ///
     /// Revert-check: drop the `resolvedTrackedIds` filter from
-    /// `InitialSyncOrchestrator.handleSyncCompletion` and the second full
+    /// `InitialSyncOrchestrator.decideSyncCompletion` and the second full
     /// fetch times out, leaving historyId unset.
     @MainActor
     func testPerformSync_doesNotRefetchADeferredIdItsListingAlreadyStored() async throws {
@@ -159,7 +159,7 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// Revert-check: read `(try? await failureTracker.deferredMessageIds(in: context)) ?? []`
     /// up front in `InitialSyncOrchestrator.performSync` and the listing runs.
     /// HONEST SCOPE: the cursor assertion also holds on that revert, because
-    /// `handleSyncCompletion`'s own ledger read throws; only the listing
+    /// `decideSyncCompletion`'s own ledger read throws; only the listing
     /// assertion pins the early abort.
     @MainActor
     func testPerformSync_unreadableDeferredLedger_abortsBeforeListing() async throws {
@@ -188,8 +188,9 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// save, so the run's context holds at most about one page of realized
     /// messages rather than every message of the run.
     ///
-    /// Revert-check: remove `SyncContextPageObjectRelease.release` from the
-    /// initial-sync page completion and every message of the run stays
+    /// Revert-check: remove `SyncContextPageObjectRelease.release` from a
+    /// page's save (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the
+    /// initial-sync page completion asks for) and every message of the run stays
     /// realized in the context.
     @MainActor
     func testPerformSync_releasesEachSavedPageFromTheSyncContext() async throws {
