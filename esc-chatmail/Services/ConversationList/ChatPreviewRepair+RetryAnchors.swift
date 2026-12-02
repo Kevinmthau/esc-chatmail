@@ -17,7 +17,19 @@ extension ChatPreviewRepair {
     /// re-ingested. Those passes therefore treat an anchored conversation like
     /// a pending send's: skip it, and retry after the entry leaves the list.
     ///
-    /// The cost is a delay, never a lost move: an entry leaves the list on
+    /// They skip its rows and its merges, not its hash. On a change of linked
+    /// addresses the contact unification pass gives an anchored conversation
+    /// its new hash in place, a deferred one included
+    /// (`DataCleanupService.ParticipantHashRepairScope.givesAnchoredConversationsTheirHash`):
+    /// kept on its old hash, which can be another person's, it took that
+    /// person's mail (architecture review 2026-11, contacts-person#3's
+    /// near-miss). A conversation that still exists stays in reach, since the
+    /// retry finds it by its ID. A survivor anchored only through the recorded
+    /// hash of a conversation a merge deleted leaves that hash, though: the
+    /// retry then finds no rows under it and drops the entry, and the rows the
+    /// merge brought into the survivor keep their previous derivation.
+    ///
+    /// The cost of skipping is a delay, never a lost move: an entry leaves the list on
     /// the first retry sweep after its conversation stops being pending (every
     /// launch and sync completion runs one), and a split held back meanwhile
     /// keeps its flag clear. That includes a replacement account inheriting

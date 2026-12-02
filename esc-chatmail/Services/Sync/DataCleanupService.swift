@@ -97,11 +97,13 @@ struct DataCleanupService: Sendable {
         /// on a hash an active one of them takes, so the two are merged.
         case conversationsNaming(Set<String>)
 
-        /// Whether a conversation a pending send or a saved reply draft
-        /// anchors takes its correct hash in place, with nothing else about
-        /// it written. True for a change in linked addresses: the router is
-        /// already hashing with the new map, so an anchor left on its old
-        /// hash loses its mail to a second chat for as long as it is anchored.
+        /// Whether a conversation a pending send, a saved reply draft or a
+        /// chat-preview retry anchors takes its correct hash in place, with
+        /// nothing else about it written. True for a change in linked
+        /// addresses: the router is already hashing with the new map, so an
+        /// anchor left on its old hash loses its mail to a second chat for as
+        /// long as it is anchored, and where that old hash is another
+        /// person's under the new map, takes that person's mail.
         /// False for maintenance, which repairs hashes that were stored wrong
         /// under a map that did not change, and leaves an anchor untouched as
         /// it always has.
@@ -120,11 +122,14 @@ struct DataCleanupService: Sendable {
         case completed
         /// The pass could not finish a conversation in scope because a
         /// pending send, a saved reply draft or a deferred chat-preview retry
-        /// anchors to it: its rows were not folded, it was not merged with the
-        /// conversation that came to share its hash, or (a chat-preview retry,
-        /// or any anchor in maintenance) it kept a wrong hash. The rest of the
-        /// scope was repaired and saved; the pass is due again once the anchor
-        /// is released.
+        /// anchors to it: its rows were not folded, its type was not set, it
+        /// was not merged with the conversation that came to share its hash,
+        /// or (any anchor in maintenance) it kept a wrong hash. In a change of
+        /// linked addresses every anchored conversation, a chat-preview
+        /// retry's included, takes its hash in place
+        /// (`givesAnchoredConversationsTheirHash`), so there only its rows,
+        /// type and merge wait. The rest of the scope was repaired and saved;
+        /// the pass is due again once the anchor is released.
         ///
         /// `unfinishedAddresses` are the normalized addresses the rows of those
         /// anchored conversations name, so that a caller recording what it
