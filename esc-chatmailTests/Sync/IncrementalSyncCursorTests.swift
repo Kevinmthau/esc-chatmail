@@ -996,8 +996,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// and lost the list, and for 24 hours every run read the stored list Gmail had
     /// replaced (architecture review 2026-11, data-model#6).
     ///
-    /// Revert-check: the `recordSuccessfulRefresh` in the run's `commit` closure of
-    /// `IncrementalSyncOrchestrator.performSync` moved back to `refreshSendAsAliases`
+    /// Revert-check: the `recordSuccessfulRefresh` in the run's `postSaveWrites` closure
+    /// (`SyncRunCommit.finalize` in `IncrementalSyncOrchestrator.performSync`) moved back to `refreshSendAsAliases`
     /// (the refresh is recorded though the save failed).
     @MainActor
     func testFailedFinalSave_leavesTheSendAsRefreshDue_andTheNextRunRecordsIt() async throws {
@@ -1079,8 +1079,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// was, and the next run lists the window again from its newest page and then keeps a
     /// cursor at the page it did not reach.
     ///
-    /// Revert-check: the `applyMissedMessageCursorUpdate` call in the run's `commit` closure
-    /// of `IncrementalSyncOrchestrator.performSync`, moved back to list time (applied in
+    /// Revert-check: the `applyMissedMessageCursorUpdate` call in the run's `postSaveWrites`
+    /// closure of `IncrementalSyncOrchestrator.performSync`, moved back to list time (applied in
     /// `SyncReconciliation.checkForMissedMessagesWithDiagnostics` as it returns): the failed
     /// run leaves a cursor at the second page.
     @MainActor
@@ -1221,8 +1221,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// records no refresh. Re-stamped by every run that saves, the interval would never
     /// end while the app syncs every minute, and the list would never be fetched again.
     ///
-    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
-    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the run
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's
+    /// `postSaveWrites` closure of `IncrementalSyncOrchestrator.performSync` (made always true, the run
     /// re-stamps a refresh it did not make).
     @MainActor
     func testRunInsideTheSendAsInterval_recordsNoRefresh() async throws {
@@ -1252,8 +1252,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// A run whose `listSendAs` throws keeps the stored list, which it did not refresh,
     /// and records no refresh: the next run asks Gmail again.
     ///
-    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's `commit`
-    /// closure of `IncrementalSyncOrchestrator.performSync` (made always true, the failed
+    /// Revert-check: the `if sendAsRefresh.stagedFetchedList` guard in the run's
+    /// `postSaveWrites` closure of `IncrementalSyncOrchestrator.performSync` (made always true, the failed
     /// fetch is recorded as a refresh and the list waits 24 hours).
     @MainActor
     func testRunWhoseSendAsFetchFails_recordsNoRefresh() async throws {
@@ -1297,6 +1297,101 @@ final class IncrementalSyncCursorTests: XCTestCase {
             nextPageToken: nil,
             historyId: "2000"
         )
+    }
+
+    /// A final save that fails commits nothing through the run's `SyncRunCommit`:
+    /// not the cursor, not the failure tracker's success, and the run's
+    /// `ModificationTracker` transaction is rolled back rather than left open
+    /// (architecture review 2026-11, sync-engine#6, step 3).
+    ///
+    /// Revert-check: the `runCommit.rollBackUnlessCommitted()` in the last `catch`
+    /// of `IncrementalSyncOrchestrator.performSyncWithinWaitBudget`: the run's
+    /// transaction is left open.
+    @MainActor
+    func testIncrementalRunCommit_finalSaveFails_commitsNothingAndRollsTheRunBack() async throws {
+        apiClient.setHistoryResponsesByPageToken([(pageToken: nil, response: makeDeletionOnlySlice())])
+        let failingContext = CursorSaveFailingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator
+        )
+
+        let sut = makeOrchestrator(makeSyncContext: { failingContext })
+        do {
+            _ = try await sut.performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed final save must abort the run")
+        } catch {
+            // Expected: the final save, carrying the cursor, failed.
+        }
+
+        XCTAssertEqual(failingContext.failedSaves, 1, "Positive control: the save carrying the cursor was attempted")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, Self.startingHistoryId, "The cursor staged into the failed save reached the store")
+        let lastSuccess = await failureTracker.lastSuccessfulSyncTime
+        XCTAssertNil(lastSuccess, "The tracker's success ran after a failed save")
+        let transactions = await ModificationTracker.shared.transactionCount
+        XCTAssertEqual(transactions, 0, "The run's transaction was not rolled back")
+    }
+
+    /// History recovery's final save that fails commits nothing through its
+    /// `SyncRunCommit` (sync-engine#6, step 3): the page it saved stays, and the
+    /// cursor, the window's clearing, the owed repair and the tracker's success
+    /// do not land; its transaction is rolled back.
+    ///
+    /// Revert-check: the `runCommit.rollBackUnlessCommitted()` in the `catch` of
+    /// `IncrementalSyncOrchestrator.performHistoryRecoverySync`: the recovery's
+    /// transaction is left open.
+    @MainActor
+    func testHistoryRecoveryRunCommit_finalSaveFails_commitsNothingAndRollsTheRunBack() async throws {
+        apiClient.listHistoryError = APIError.historyIdExpired
+        apiClient.listMessagesResponse = MessagesListResponse(
+            messages: [MessageListItem(id: "m-rec", threadId: "t-m-rec")],
+            nextPageToken: nil,
+            resultSizeEstimate: 1
+        )
+        apiClient.getMessageResponses["m-rec"] = makeFullMessage(id: "m-rec")
+        apiClient.profileResponse = GmailProfile(
+            emailAddress: Self.myEmail,
+            messagesTotal: 1,
+            threadsTotal: 1,
+            historyId: "7777"
+        )
+        let failingContext = CursorSaveFailingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator
+        )
+
+        let sut = makeOrchestrator(makeSyncContext: { failingContext })
+        do {
+            _ = try await sut.performSync(
+                progressHandler: { _, _ in },
+                initialSyncFallback: { XCTFail("Account has a cursor; initial fallback must not run") }
+            )
+            XCTFail("A failed recovery final save must abort the run")
+        } catch {
+            // Expected: the final save, carrying the cursor, failed.
+        }
+
+        XCTAssertEqual(failingContext.failedSaves, 1, "Positive control: the save carrying the cursor was attempted")
+        let recovered = await messageExists(id: "m-rec")
+        XCTAssertTrue(recovered, "Positive control: the page's save landed before the final save failed")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertEqual(historyId, Self.startingHistoryId, "The watermark staged into the failed save reached the store")
+        let lastSuccess = await failureTracker.lastSuccessfulSyncTime
+        XCTAssertNil(lastSuccess, "The tracker's success ran after a failed save")
+        let readContext = coreDataStack.newBackgroundContext()
+        let window = try await SyncWindowCheckpointStore.historyRecovery.load(
+            accountEmail: Self.myEmail,
+            in: readContext
+        )
+        XCTAssertNotNil(window, "The window's clearing staged into the failed save reached the store")
+        let owedRepair = try await HistoryRecoveryRepairCheckpointStore().load(
+            accountEmail: Self.myEmail,
+            in: readContext
+        )
+        XCTAssertNil(owedRepair, "The repair staged into the failed save is owed")
+        let transactions = await ModificationTracker.shared.transactionCount
+        XCTAssertEqual(transactions, 0, "The recovery's transaction was not rolled back")
     }
 
     /// The failure-side mirror of testFailingRunCommitsDeferredLedgerRowsWithFrozenCursor:
@@ -1370,7 +1465,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// its labels prefetched.
     ///
     /// Revert-check: `claimPendingConversationUpdates` at the intermediate
-    /// flush in `IncrementalSyncOrchestrator.performSync`. Put back the reads
+    /// flush (`SyncRunCommit.saveIntermediate(.rollupsAndNames)`, which
+    /// `IncrementalSyncOrchestrator.performSync` asks for). Put back the reads
     /// (`modifiedConversations`, `displayNameOnlyConversations`) and the
     /// conversation is fetched for a rollup twice.
     @MainActor
@@ -1441,9 +1537,9 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// save's rollup the chat stayed in the inbox with no INBOX message.
     ///
     /// Revert-check: the re-tracking after a failed
-    /// `updateRollupsForModifiedConversations` at the intermediate flush in
-    /// `IncrementalSyncOrchestrator.performSync`. Without it the final save
-    /// skips the conversation and `hasInbox` stays true.
+    /// `updateRollupsForModifiedConversations` at the intermediate flush
+    /// (`SyncRunCommit.saveIntermediate(.rollupsAndNames)`). Without it the
+    /// final save skips the conversation and `hasInbox` stays true.
     @MainActor
     func testIntermediateFlush_rollupReadFails_theFinalSaveRollsTheConversationUp() async throws {
         let conversationID = try await seedInboxConversation(messageID: "m-archived-elsewhere")
@@ -1489,9 +1585,9 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// and the group he is in is a name refresh of its own.
     ///
     /// Revert-check: the re-tracking after a failed
-    /// `updateConversationDisplayNames` at the intermediate flush in
-    /// `IncrementalSyncOrchestrator.performSync`
-    /// (`trackDisplayNameOnlyConversations`). Without it the final save
+    /// `updateConversationDisplayNames` at the intermediate flush
+    /// (`SyncRunCommit.saveIntermediate(.rollupsAndNames)`,
+    /// `trackDisplayNameOnlyConversations`). Without it the final save
     /// skips the group and its title stays stale.
     @MainActor
     func testIntermediateFlush_nameRefreshReadFails_theFinalSaveRenamesTheConversation() async throws {
@@ -1590,8 +1686,10 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// the inbox with no INBOX message.
     ///
     /// Revert-check: the re-tracking after a failed
-    /// `updateRollupsForModifiedConversations` in the recovery's
-    /// `pageCompletion` (`IncrementalSyncOrchestrator.performHistoryRecoverySync`).
+    /// `updateRollupsForModifiedConversations` in a page's save
+    /// (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the recovery's
+    /// `pageCompletion` in `IncrementalSyncOrchestrator.performHistoryRecoverySync`
+    /// asks for).
     /// Without it the final save skips the conversation and `hasInbox` stays
     /// true.
     @MainActor
@@ -4086,8 +4184,10 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// initial sync; each saved page must be turned back into faults so the
     /// context does not keep every recovered message realized.
     ///
-    /// Revert-check: remove `SyncContextPageObjectRelease.release` from the
-    /// recovery page completion and all 12 recovered messages stay realized.
+    /// Revert-check: remove `SyncContextPageObjectRelease.release` from a
+    /// page's save (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the
+    /// recovery page completion asks for) and all 12 recovered messages stay
+    /// realized.
     @MainActor
     func testRecoveryReleasesEachSavedPageFromTheSyncContext() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired
@@ -4870,7 +4970,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// it (gap-mime-decoding-i18n#5's review).
     ///
     /// Revert-check: settle the queue at the end of `repairDamagedBodies`, before the run's
-    /// save, in place of the commit closure (the entry leaves though its rewrite died).
+    /// save, in place of the `postSaveWrites` closure (the entry leaves though its rewrite died).
     @MainActor
     func testFailedSave_leavesTheDamagedBodyQueueAsItWas() async throws {
         try await seedStoredMessage(id: "m-damaged", internalDate: Date(timeIntervalSince1970: 1_700_000_000), isFromMe: false)

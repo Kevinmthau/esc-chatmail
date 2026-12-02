@@ -124,8 +124,10 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
     /// final save's rollup its chat stayed in the inbox with no INBOX message.
     ///
     /// Revert-check: the re-tracking after a failed
-    /// `updateRollupsForModifiedConversations` in the page completion of
-    /// `InitialSyncOrchestrator.fetchAndProcessMessages`. Without it the final
+    /// `updateRollupsForModifiedConversations` in a page's save
+    /// (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the page
+    /// completion of `InitialSyncOrchestrator.fetchAndProcessMessages` asks
+    /// for). Without it the final
     /// save skips the page's conversations and the archived chat's `hasInbox`
     /// stays true.
     @MainActor
@@ -162,6 +164,45 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
         XCTAssertFalse(hasInbox, "The chat is still in the inbox with no INBOX message")
         let historyId = await fetchAccountHistoryId()
         XCTAssertEqual(historyId, "history-500")
+    }
+
+    /// An initial sync's final save that fails commits nothing through its
+    /// `SyncRunCommit` (architecture review 2026-11, sync-engine#6, step 3): the
+    /// page it saved stays, and the cursor, the window's clearing and the
+    /// tracker's success do not land; its transaction is rolled back.
+    ///
+    /// Revert-check: the `runCommit.rollBackUnlessCommitted()` in the `catch` of
+    /// `InitialSyncOrchestrator.performSync`: the run's transaction is left open.
+    @MainActor
+    func testInitialRunCommit_finalSaveFails_commitsNothingAndRollsTheRunBack() async throws {
+        configureOnePageMailbox()
+        let context = CursorSaveFailingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator
+        )
+
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { context }).performSync { _, _ in }
+            XCTFail("A failed final save must abort the run")
+        } catch {
+            // Expected: the final save, carrying the cursor, failed.
+        }
+
+        XCTAssertEqual(context.failedSaves, 1, "Positive control: the save carrying the cursor was attempted")
+        let rows = try await fetchConversationRows()
+        XCTAssertEqual(rows.count, 2, "Positive control: the page's save landed before the final save failed")
+        let historyId = await fetchAccountHistoryId()
+        XCTAssertNil(historyId, "The cursor staged into the failed save reached the store")
+        let window = try await SyncWindowCheckpointStore.initialSync.load(
+            accountEmail: Self.myEmail,
+            in: coreDataStack.newBackgroundContext()
+        )
+        XCTAssertNotNil(window, "The window's clearing staged into the failed save reached the store")
+        XCTAssertEqual(
+            defaults.double(forKey: SyncConfig.lastSuccessfulSyncTimeKey), 0,
+            "The tracker's success ran after a failed save"
+        )
+        let transactions = await ModificationTracker.shared.transactionCount
+        XCTAssertEqual(transactions, 0, "The run's transaction was not rolled back")
     }
 
     // MARK: - Fixture
