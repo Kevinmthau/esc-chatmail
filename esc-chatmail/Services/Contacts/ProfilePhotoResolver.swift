@@ -33,7 +33,12 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     }
 
     private let contactsResolver: any ContactsResolving
-    private let cache: NSCache<NSString, CachedPhoto>
+    /// `nonisolated(unsafe)` for one reader off the actor, `cachedPhoto(forEmail:capturedIn:)`,
+    /// which only reads it: NSCache synchronizes its own reads, writes and evictions across
+    /// threads, and every write and clear is still made on the actor. A debt marker like
+    /// `@unchecked Sendable`: `NSCache` is not declared `Sendable`, so the compiler keeps a
+    /// plain `let` of it on the actor.
+    private nonisolated(unsafe) let cache: NSCache<NSString, CachedPhoto>
     private let memoryObserver = MemoryWarningObserver()
     private var inFlightRequests: [RequestKey: InFlightRequest] = [:]
     /// Moves at every `clearCache()`. An answer read before a clear is never stored
@@ -129,9 +134,15 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
         return photo
     }
 
-    /// Batch resolve photos for multiple emails
-    func resolvePhotos(for emails: [String]) async -> [String: ProfilePhoto] {
-        guard let generation = beginAccountOperation() else { return [:] }
+    /// Batch resolve photos for multiple emails, keyed by normalized email, with the account
+    /// generation they were read in: nil, with no photos, where the resolver is closed or the
+    /// generation ended before they were returned. A caller that keeps where the photos are
+    /// rather than the photos asks `cachedPhoto(forEmail:capturedIn:)` with it
+    /// (`ParticipantRollupCache`).
+    func resolvePhotos(
+        for emails: [String]
+    ) async -> (photos: [String: ProfilePhoto], generation: ProfilePhotoAccountGeneration?) {
+        guard let generation = beginAccountOperation() else { return ([:], nil) }
         defer { finishAccountOperation(generation) }
 
         var results: [String: ProfilePhoto] = [:]
@@ -151,7 +162,31 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
             }
         }
 
-        return isCurrentAccountGeneration(generation) ? results : [:]
+        guard isCurrentAccountGeneration(generation) else { return ([:], nil) }
+        return (results, ProfilePhotoAccountGeneration(generation))
+    }
+
+    /// The photo held in memory for `email`, read without a hop onto the actor, for a lookup a
+    /// row's body makes on the main thread: the rollup cache keeps which address fills each
+    /// photo slot and never the photo's bytes, and reads them here at each lookup
+    /// (`ParticipantRollupCache`; architecture review 2026-11, conversation-list-ui#1).
+    ///
+    /// Nil where nothing is held (never read, cleared by a memory warning or a change in
+    /// Contacts, evicted by the cache's limits), where only an expired entry or a miss is held,
+    /// and where `generation` is no longer active: after `closeAccountWorkAndClear`, and so in
+    /// every later generation, a peek with a token from before the close answers nothing. The
+    /// token's lock is held across the read, and the close invalidates the token before it
+    /// clears the cache, so a peek either reads before the close or answers nothing.
+    nonisolated func cachedPhoto(
+        forEmail email: String,
+        capturedIn generation: ProfilePhotoAccountGeneration
+    ) -> ProfilePhoto? {
+        let key = EmailNormalizer.normalize(email) as NSString
+        let photo = generation.token.withActiveGeneration { () -> ProfilePhoto? in
+            guard let cached = cache.object(forKey: key), !cached.isExpired else { return nil }
+            return cached.photo
+        }
+        return photo ?? nil
     }
 
     /// Clears the memory cache
@@ -249,6 +284,10 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
 
     /// Invalidates old results synchronously, cancels their request tasks, and
     /// drains every old-generation caller before AuthSession resets Core Data.
+    ///
+    /// The token is invalidated before the cache is cleared: `cachedPhoto(forEmail:capturedIn:)`
+    /// reads the cache off the actor under the token's lock, so a peek with the old token is
+    /// over before the clear or answers nothing.
     func closeAccountWorkAndClear() async {
         let closingGeneration = accountGeneration
         if acceptsAccountWork {
@@ -317,6 +356,19 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
 }
 
 // MARK: - Supporting Types
+
+/// The photo resolver's account generation, as `resolvePhotos(for:)` hands it out, and the
+/// only thing `cachedPhoto(forEmail:capturedIn:)` takes. Only this file can make one: the
+/// token it wraps is the type `PersonCache` and `ContactsResolver` mint too, and theirs stay
+/// active through this resolver's close, so a peek admitted by one of them would answer
+/// across it. The wrapped token is the resolver's own, whose lock fences the peek.
+struct ProfilePhotoAccountGeneration: Sendable {
+    fileprivate let token: ParticipantCacheAccountGenerationToken
+
+    fileprivate init(_ token: ParticipantCacheAccountGenerationToken) {
+        self.token = token
+    }
+}
 
 struct ProfilePhoto {
     enum Source {

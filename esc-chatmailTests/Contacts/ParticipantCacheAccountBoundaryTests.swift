@@ -171,6 +171,52 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
         )
     }
 
+    /// The peek the rollup cache reads a photo row's photos through, off the actor
+    /// (`ProfilePhotoResolver.cachedPhoto(forEmail:capturedIn:)`), answers nothing after the
+    /// close, and nothing in a later generation with a token from before it, though the
+    /// reopened generation has read the same address's photo by then (architecture review
+    /// 2026-11, conversation-list-ui#1).
+    ///
+    /// Revert-check: the `withActiveGeneration` guard in `cachedPhoto(forEmail:capturedIn:)`
+    /// (the cache read with no token check). The old token then answers the reopened
+    /// generation's photo.
+    ///
+    /// HONEST SCOPE: the peek right after the close, before the reopen, is held twice, by the
+    /// token and by the close's clear of the cache, so no one removal fails that assertion.
+    func testProfilePhotoResolverPeek_afterCloseAndInALaterGeneration_answersNothing() async throws {
+        let email = "peek@example.com"
+        let photoData = Data([0x31, 0x32])
+        let resolver = ProfilePhotoResolver(
+            contactsResolver: FixedAvatarContactsResolver(avatars: [email: photoData])
+        )
+
+        let oldRead = await resolver.resolvePhotos(for: [email])
+        let oldGeneration = try XCTUnwrap(oldRead.generation)
+        XCTAssertEqual(
+            resolver.cachedPhoto(forEmail: email, capturedIn: oldGeneration)?.imageData,
+            photoData,
+            "Read in its generation, the photo is answered"
+        )
+
+        await resolver.closeAccountWorkAndClear()
+        XCTAssertNil(
+            resolver.cachedPhoto(forEmail: email, capturedIn: oldGeneration),
+            "After the close a peek answers nothing"
+        )
+
+        await resolver.reopenAccountWork()
+        let newRead = await resolver.resolvePhotos(for: [email])
+        let newGeneration = try XCTUnwrap(newRead.generation)
+        XCTAssertNil(
+            resolver.cachedPhoto(forEmail: email, capturedIn: oldGeneration),
+            "A token from before the close answers nothing in a later generation"
+        )
+        XCTAssertEqual(
+            resolver.cachedPhoto(forEmail: email, capturedIn: newGeneration)?.imageData,
+            photoData
+        )
+    }
+
     /// Polls until `cache` refuses to capture a generation (its close has begun)
     /// or `timeout` elapses, returning whether it closed. The condition is
     /// checked before the deadline on every pass, so a stall longer than the
@@ -203,6 +249,28 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
         return true
+    }
+}
+
+/// Answers each address's avatar from a fixed map and no name.
+private struct FixedAvatarContactsResolver: ContactsResolving {
+    let avatars: [String: Data]
+
+    func ensureAuthorization() async throws {}
+    func lookup(email: String) async -> ContactMatch? { nil }
+    func prewarm(emails: [String]) async {}
+
+    func resolveAvatarData(for email: String) async -> Data? {
+        avatars[EmailNormalizer.normalize(email)]
+    }
+
+    func resolveAvatarDataBatch(for emails: [String]) async -> [String: Data] {
+        var found: [String: Data] = [:]
+        for email in emails {
+            let normalizedEmail = EmailNormalizer.normalize(email)
+            found[normalizedEmail] = avatars[normalizedEmail]
+        }
+        return found
     }
 }
 
