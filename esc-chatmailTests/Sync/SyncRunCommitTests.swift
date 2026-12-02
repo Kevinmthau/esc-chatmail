@@ -29,15 +29,19 @@ final class SyncRunCommitTests: XCTestCase {
     }
 
     /// The final save stages the counter, then the checkpoint or the cursor,
-    /// saves inside the turns, and only then commits the failure tracker's
-    /// success, makes the post-save writes and, past its cancellation check,
-    /// the writes a cancelled run skips.
+    /// then saves, and only then commits the failure tracker's success, makes
+    /// the post-save writes and, past its cancellation check, the writes a
+    /// cancelled run skips.
+    ///
+    /// HONEST SCOPE: the order only. `insideTurn` recorded before the save
+    /// does not show the save is in the turn too;
+    /// `testSaves_eachRunsInsideItsConversationsTurn` pins that.
     ///
     /// Revert-check: swap `stageCounter` and `stageCheckpointOrCursor` in
     /// `SyncRunCommit.finalize`, or call `trackerCommits` ahead of
     /// `saveThenCommit` there: the recorded order differs.
     @MainActor
-    func testFinalize_stagesCounterThenCursor_savesInTheTurn_thenCommitsAndWrites() async throws {
+    func testFinalize_stagesCounterThenCursor_thenSaves_thenCommitsAndWrites() async throws {
         let context = makeContext(failingFromAttempt: .max)
         let events = EventLog()
         context.onSaveAttempt = { _ in events.append("save") }
@@ -68,6 +72,54 @@ final class SyncRunCommitTests: XCTestCase {
         ])
         let stored = await labelExists(id: "STAGED")
         XCTAssertTrue(stored, "Positive control: the staged row reached the store in the final save")
+    }
+
+    /// Every save a run makes through it runs inside the turn of the
+    /// conversations it rolls up: a page's save, the flush and the final save.
+    /// At each save, from inside it, a mutation of one of those conversations
+    /// is started, which can run only once that conversation's turn is free:
+    /// a save inside the turn finds it still waiting.
+    ///
+    /// Revert-check: move the `saveAsync` after the
+    /// `performThrowingSyncMutation` block in `SyncRunCommit.saveFinal`, or in
+    /// the `.pageRollups` or `.rollupsAndNames` case of
+    /// `SyncRunCommit.saveIntermediate`: that save finds the mutation already run.
+    @MainActor
+    func testSaves_eachRunsInsideItsConversationsTurn() async throws {
+        let conversationID = try await seedConversation()
+        let serializer = ConversationRollupMutationSerializer()
+        let probe = TurnProbe(serializer: serializer, conversationID: conversationID)
+        let context = makeContext(failingFromAttempt: .max)
+        context.onSaveAttempt = { _ in probe.observeSave() }
+        let runCommit = await makeRunCommit(context: context, serializer: serializer)
+
+        for updates in [SyncRunCommit.IntermediateUpdates.pageRollups, .rollupsAndNames] {
+            await stageLabel(id: "STAGED-\(updates)", in: context)
+            await ModificationTracker.shared.trackModifiedConversations(
+                [conversationID],
+                in: runCommit.modificationTransaction
+            )
+            try await runCommit.saveIntermediate(updates)
+        }
+        await stageLabel(id: "STAGED-FINAL", in: context)
+        await ModificationTracker.shared.trackModifiedConversations(
+            [conversationID],
+            in: runCommit.modificationTransaction
+        )
+        try await runCommit.finalize(
+            stageCounter: {},
+            stageCheckpointOrCursor: {},
+            cancellationChecks: .none,
+            trackerCommits: {}
+        )
+        await probe.awaitMutations()
+
+        XCTAssertEqual(context.saveAttempts, 3, "Positive control: a page's save, the flush and the final save")
+        XCTAssertEqual(
+            probe.observations,
+            [.turnHeld, .turnHeld, .turnHeld],
+            "A save ran with its conversation's turn free"
+        )
     }
 
     /// A final save that fails commits nothing: what was staged dies with the
@@ -247,12 +299,15 @@ final class SyncRunCommitTests: XCTestCase {
     // MARK: - Fixture
 
     @MainActor
-    private func makeRunCommit(context: NSManagedObjectContext) async -> SyncRunCommit {
+    private func makeRunCommit(
+        context: NSManagedObjectContext,
+        serializer: ConversationRollupMutationSerializer = ConversationRollupMutationSerializer()
+    ) async -> SyncRunCommit {
         await SyncRunCommit.begin(
             context: context,
             conversationManager: ConversationManager(currentUserEmail: { Self.myEmail }),
             coreDataStack: coreDataStack,
-            rollupMutationSerializer: ConversationRollupMutationSerializer()
+            rollupMutationSerializer: serializer
         )
     }
 
@@ -295,6 +350,72 @@ final class SyncRunCommitTests: XCTestCase {
         }
         try await coreDataStack.saveAsync(context: context)
         return conversationID
+    }
+}
+
+/// Whether a save ran inside a conversation's turn. At each save, from the
+/// context's queue inside it, it starts a mutation of the conversation through
+/// the run's serializer and waits a while for it: the mutation runs only once
+/// the conversation's turn is free, so a save inside the turn finds it still
+/// waiting. The mutations that waited run once the turn is released.
+private final class TurnProbe: @unchecked Sendable {
+    enum Observation: Equatable {
+        case turnHeld
+        case turnFree
+    }
+
+    /// Long enough for a free turn's mutation to run at once; a held turn's
+    /// costs the full wait.
+    private static let wait: DispatchTimeInterval = .milliseconds(500)
+
+    private let serializer: ConversationRollupMutationSerializer
+    private let conversationID: NSManagedObjectID
+    private let lock = NSLock()
+    private var recorded: [Observation] = []
+    private var mutations: [Task<Void, Never>] = []
+
+    init(serializer: ConversationRollupMutationSerializer, conversationID: NSManagedObjectID) {
+        self.serializer = serializer
+        self.conversationID = conversationID
+    }
+
+    /// Blocks the save that calls it for at most `wait`.
+    func observeSave() {
+        let ran = DispatchSemaphore(value: 0)
+        let serializer = self.serializer
+        let conversationID = self.conversationID
+        let mutation = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                ran.signal()
+                return ()
+            }
+        }
+        let observation: Observation = ran.wait(timeout: .now() + Self.wait) == .success
+            ? .turnFree
+            : .turnHeld
+        lock.lock()
+        recorded.append(observation)
+        mutations.append(mutation)
+        lock.unlock()
+    }
+
+    var observations: [Observation] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    private var startedMutations: [Task<Void, Never>] {
+        lock.lock()
+        defer { lock.unlock() }
+        return mutations
+    }
+
+    /// Waits for every mutation started, so none outlives the test.
+    func awaitMutations() async {
+        for mutation in startedMutations {
+            await mutation.value
+        }
     }
 }
 

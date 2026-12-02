@@ -125,7 +125,8 @@ final class SyncRunCommit {
     /// whatever the batch saves and label processing left, a chat still in the
     /// inbox with no INBOX message among them, behind an advancing cursor.
     ///
-    /// Refused once `finalize` has begun (`SyncRunCommitError`).
+    /// Refused once `finalize` has begun, or the run was rolled back
+    /// (`SyncRunCommitError`).
     func saveIntermediate(
         _ updates: IntermediateUpdates,
         fileID: StaticString = #fileID,
@@ -219,7 +220,8 @@ final class SyncRunCommit {
     ///
     /// A failed save throws past every step after it: the staged values die
     /// with the context, and the caller's `rollBackUnlessCommitted()` discards
-    /// the transaction. Refused once already begun (`SyncRunCommitError`).
+    /// the transaction. Refused once already begun, or after the run was
+    /// rolled back (`SyncRunCommitError`).
     @discardableResult
     func finalize(
         stageCounter: () async throws -> Void,
@@ -343,26 +345,6 @@ final class SyncRunCommit {
                 )
             }
             try await coreDataStack.saveAsync(context: context)
-        }
-    }
-}
-
-/// A `SyncRunCommit` asked for a save out of its order: a programming error in
-/// the run, which ends it with nothing of the refused step written.
-enum SyncRunCommitError: LocalizedError, Equatable {
-    /// `saveIntermediate` after `finalize` had begun staging the counter, the
-    /// checkpoint or the cursor, which only the final save may commit, or
-    /// after the run was rolled back.
-    case intermediateSaveAfterFinalizeBegan
-    /// `finalize` a second time, or after the run was rolled back.
-    case finalizeAlreadyBegan
-
-    var errorDescription: String? {
-        switch self {
-        case .intermediateSaveAfterFinalizeBegan:
-            return "An intermediate sync save was refused because the run's final save had begun."
-        case .finalizeAlreadyBegan:
-            return "A sync run's final save was asked for twice."
         }
     }
 }
