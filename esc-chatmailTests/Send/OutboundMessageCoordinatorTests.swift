@@ -1975,6 +1975,271 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
         XCTAssertTrue(snapshot.retainedOptimisticMessageIDs.isEmpty)
     }
 
+    /// A chat reply that account teardown stops while its optimistic message
+    /// is being created, after the creation's own cancellation checks, is
+    /// rolled back by the coordinator itself, before its hand-off. While
+    /// another reply of the chat is unpersisted it is kept as "Not sent"
+    /// instead, as the orchestrator keeps one: rolled back, it was written
+    /// into the stored draft, which that other reply's transaction removes
+    /// whole, and its text was then in memory only, in the composer it was
+    /// handed back to, until that send ended. The real `GmailSendService`,
+    /// coordinator and view model.
+    ///
+    /// HONEST SCOPE: the other reply is a registration in the composer
+    /// directory and a creation made with the send service directly, not a
+    /// second view model's send through the coordinator. Under the teardown
+    /// its creation would have to pass its own checks before `closeAdmission`
+    /// and save after this rollback, an interleaving nothing here can order.
+    func testSend_chatReplyTornDownDuringCreationWhileAnotherReplyOfTheChatIsUnpersisted_staysStoredThroughThatSendsTransaction() async throws {
+        let registry: OutboundTaskRegistry = outboundTaskRegistry
+        let fixture = try makeRealChatReplySendFixture(friendEmail: "held-draft@example.com")
+        let teardown = atFirstOptimisticSendSave { _ in
+            _ = registry.closeAdmission()
+        }
+        defer { NotificationCenter.default.removeObserver(teardown) }
+        // Another reply of the chat, from the chat opened again, has been
+        // tapped and has not made its optimistic message durable yet.
+        let otherReply = fixture.composerDirectory.beginUnpersistedSend(for: fixture.conversation.objectID)
+        let viewModel = fixture.viewModel
+        viewModel.replyText = "Reply torn down during creation"
+        var persistedResult: OutboundMessageResult?
+
+        let result = await viewModel.sendReply(onOptimisticMessagePersisted: { persistedResult = $0 })
+        // That other reply now persists: its optimistic transaction removes
+        // the conversation's stored draft whole (`ChatReplyDraftStore.remove`).
+        _ = try await fixture.sendService.createOptimisticMessage(
+            to: fixture.replyMetadata.recipientEmails,
+            body: "The other reply",
+            subject: fixture.replyMetadata.subject,
+            threadId: fixture.replyMetadata.threadId,
+            optimisticConversation: .existingConversation(.init(objectID: fixture.conversation.objectID)),
+            replyMetadata: fixture.replyMetadata
+        )
+
+        // What a process killed now finds in the store.
+        // Revert-check: passing `storedReplyDraftIsHeld: { false }` from
+        // `OutboundMessageCoordinator.rollBackBeforeHandOff` rolls the reply
+        // back: its message is deleted, its text is written into the stored
+        // draft, the other reply's transaction removes that, and the store
+        // holds it nowhere (0 here), the composer's copy being held unsaved.
+        XCTAssertEqual(try storedMessageCount(withBodyText: "Reply torn down during creation"), 1)
+        XCTAssertNil(try storedReplyDraftText(conversationID: fixture.conversation.id))
+        let kept = try XCTUnwrap(result)
+        XCTAssertEqual(persistedResult?.optimisticMessageID, kept.optimisticMessageID)
+        let message = try XCTUnwrap(fixture.sendService.fetchMessageSync(byID: kept.optimisticMessageID))
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: message), .notSent)
+        XCTAssertEqual(viewModel.replyText, "")
+        XCTAssertNil(viewModel.sendErrorAlert)
+
+        otherReply.end()
+        await viewModel.waitForScheduledReplyDraftSave()
+    }
+
+    /// A chat reply that account teardown stops while its optimistic message
+    /// is being created, and whose rollback cannot write the stored draft
+    /// (its stored envelope is unreadable), is kept as "Not sent" by the
+    /// rollback (`PreTransmissionRollbackOutcome.retainedAsNotSent`). The
+    /// coordinator then reports it kept: the bubble owns the reply, and the
+    /// composer does not get it back as well. The real `GmailSendService`,
+    /// coordinator and view model.
+    func testSend_chatReplyTornDownDuringCreationWhoseRollbackCannotWriteTheDraft_isNotHandedBackToTheComposer() async throws {
+        let registry: OutboundTaskRegistry = outboundTaskRegistry
+        let fixture = try makeRealChatReplySendFixture(friendEmail: "unwritable-draft@example.com")
+        let teardown = atFirstOptimisticSendSave { record in
+            _ = registry.closeAdmission()
+            // What the rollback reads to write the reply into the draft.
+            record.replyEnvelopeData = Data("not an envelope".utf8)
+        }
+        defer { NotificationCenter.default.removeObserver(teardown) }
+        let viewModel = fixture.viewModel
+        viewModel.replyText = "Reply whose draft cannot be written"
+        var persistedCount = 0
+
+        let result = await viewModel.sendReply(onOptimisticMessagePersisted: { _ in persistedCount += 1 })
+
+        // Revert-check: throwing on `.retainedAsNotSent` from
+        // `OutboundMessageCoordinator.rollBackBeforeHandOff` in `send`'s
+        // preparation, as before, gives the reply back to the composer:
+        // "Reply whose draft cannot be written" is in the field and in the
+        // "Not sent" bubble, and the result is nil.
+        XCTAssertEqual(viewModel.replyText, "")
+        let kept = try XCTUnwrap(result)
+        XCTAssertEqual(persistedCount, 1)
+        let message = try XCTUnwrap(fixture.sendService.fetchMessageSync(byID: kept.optimisticMessageID))
+        XCTAssertEqual(message.bodyText, "Reply whose draft cannot be written")
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: message), .notSent)
+        XCTAssertNil(try storedReplyDraftText(conversationID: fixture.conversation.id))
+        XCTAssertNil(viewModel.sendErrorAlert)
+        XCTAssertFalse(viewModel.composerState.isSending)
+
+        await viewModel.waitForScheduledReplyDraftSave()
+    }
+
+    /// Account teardown landing after a chat reply's creation has passed the
+    /// coordinator's first check stops it at the second, before its hand-off.
+    /// That rollback follows the same rule: while another reply of the chat
+    /// is unpersisted, the reply is kept as "Not sent" and reported kept.
+    func testSend_chatReplyTornDownBeforeItsHandOffWhileAnotherReplyOfTheChatIsUnpersisted_isRetainedAsNotSent() async throws {
+        let registry: OutboundTaskRegistry = outboundTaskRegistry
+        let sendService = MockOutboundMessageSendService(context: viewContext)
+        // Queued from inside the creation, so it runs after the coordinator's
+        // first check, which follows the creation with no await, and before
+        // the send resumes from its preparation.
+        sendService.afterOptimisticCreation = {
+            Task { @MainActor in
+                _ = registry.closeAdmission()
+            }
+        }
+        let mutationTracker = MockOutboundSendMutationTracker()
+        let coordinator = makeCoordinator(
+            sendService: sendService,
+            syncPerformer: MockCoordinatorSyncPerformer(),
+            mutationTracker: mutationTracker
+        )
+        let request = try makeChatReplyRequest(
+            friendEmail: "held-before-hand-off@example.com",
+            storedDraftIsHeld: { true }
+        )
+        var persistedResult: OutboundMessageResult?
+
+        // Revert-check: calling `rollbackOptimisticMessageBeforeTransmission`
+        // and throwing in `OutboundMessageCoordinator.send`'s second
+        // `checkActive` catch, as before, rolls the reply back and throws
+        // here.
+        let admittedResult = try await coordinator.send(
+            request("Reply torn down before its hand-off"),
+            onOptimisticMessagePersisted: { persistedResult = $0 }
+        )
+        let result = try XCTUnwrap(admittedResult)
+
+        XCTAssertEqual(persistedResult?.optimisticMessageID, result.optimisticMessageID)
+        let snapshot = sendService.snapshot
+        XCTAssertEqual(snapshot.retainedOptimisticMessageIDs, [result.optimisticMessageID])
+        XCTAssertTrue(snapshot.rolledBackOptimisticMessageIDs.isEmpty)
+        XCTAssertNotNil(sendService.fetchMessageSync(byID: result.optimisticMessageID))
+        XCTAssertTrue(snapshot.sendReplyCalls.isEmpty)
+        XCTAssertEqual(snapshot.remoteTransmissionCalls, 0)
+        XCTAssertEqual(mutationTracker.pendingMutationCount, 0)
+    }
+
+    private struct RealChatReplySendFixture {
+        let sendService: GmailSendService
+        let composerDirectory: ChatReplyComposerDirectory
+        let conversation: Conversation
+        let viewModel: ChatViewModel
+        let replyMetadata: OutboundMessageRequest.ReplyMetadata
+    }
+
+    /// A chat with one message from a friend, saved, and a view model whose
+    /// replies go through a real coordinator to a real `GmailSendService`,
+    /// which writes the optimistic graph through the view context: its save
+    /// is then on the main actor, inside the creation
+    /// (`atFirstOptimisticSendSave`).
+    private func makeRealChatReplySendFixture(friendEmail: String) throws -> RealChatReplySendFixture {
+        let context: NSManagedObjectContext = viewContext
+        let authSession = makeTestAuthSession(userEmail: "me@example.com")
+        let serializer = ConversationRollupMutationSerializer()
+        let sendService = GmailSendService(
+            viewContext: context,
+            authSession: authSession,
+            conversationMutationSerializer: serializer,
+            optimisticWriteRoute: { _ in .viewContext }
+        )
+        let coordinator = makeCoordinator(
+            sendService: sendService,
+            syncPerformer: MockCoordinatorSyncPerformer(),
+            authSession: authSession
+        )
+        let tokenManager = MockTokenManager()
+        let dependencies = Dependencies(
+            coreDataStack: CoreDataStack(persistentContainerForTesting: coreDataStack.persistentContainer),
+            authSession: authSession,
+            tokenManager: tokenManager,
+            gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
+            outboundMessageCoordinator: coordinator
+        )
+        let conversation = makeReplyConversation(in: context, friendEmail: friendEmail)
+        let threadID = "thread-\(UUID().uuidString)"
+        let target = MessageBuilder()
+            .withId("target-\(UUID().uuidString)")
+            .withThreadId(threadID)
+            .withSubject("Plans")
+            .withSender(email: friendEmail, name: "Friend")
+            .withBody("Original body")
+            .inConversation(conversation)
+            .build(in: context)
+        target.messageId = "<\(target.id)@example.com>"
+        try context.obtainPermanentIDs(for: [conversation, target])
+        try context.save()
+        let composerDirectory = ChatReplyComposerDirectory()
+        let viewModel = ChatViewModel(
+            conversation: conversation,
+            chatDependencies: chatDependencies(dependencies, context: context),
+            conversationMutationSerializer: serializer,
+            composerDirectory: composerDirectory
+        )
+        viewModel.initializeReplyingTo(lastMessage: target)
+        return RealChatReplySendFixture(
+            sendService: sendService,
+            composerDirectory: composerDirectory,
+            conversation: conversation,
+            viewModel: viewModel,
+            replyMetadata: OutboundMessageRequest.ReplyMetadata(
+                recipientEmails: [friendEmail],
+                fromEmail: "me@example.com",
+                fromName: nil,
+                subject: "Re: Plans",
+                threadId: threadID,
+                inReplyTo: target.messageId,
+                references: [],
+                originalMessage: nil
+            )
+        )
+    }
+
+    /// Runs `action` once, in the first save of the suite's view context that
+    /// stores an optimistic send's record: inside the send's creation, after
+    /// the cancellation checks of its gate and turns, before it returns to the
+    /// coordinator's first check. The registry already expects a
+    /// `closeAdmission` from inside a save (`admitTransmission`).
+    private func atFirstOptimisticSendSave(
+        _ action: @escaping @MainActor @Sendable (OutboundSendMutationRecord) -> Void
+    ) -> NSObjectProtocol {
+        let hasRun = FirstSaveFlag()
+        return NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidSave,
+            object: viewContext,
+            queue: nil
+        ) { notification in
+            MainActor.assumeIsolated {
+                let inserted = notification.userInfo?[NSInsertedObjectsKey] as? Set<NSManagedObject> ?? []
+                guard !hasRun.value,
+                      let record = inserted.lazy.compactMap({ $0 as? OutboundSendMutationRecord }).first else {
+                    return
+                }
+                hasRun.value = true
+                action(record)
+            }
+        }
+    }
+
+    /// Counted on a context of its own, so what the view context holds
+    /// unsaved is left out: what a process killed now would find.
+    private func storedMessageCount(withBodyText bodyText: String) throws -> Int {
+        let storeContext = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+        storeContext.persistentStoreCoordinator = viewContext.persistentStoreCoordinator
+        let request = NSFetchRequest<Message>(entityName: "Message")
+        request.predicate = NSPredicate(format: "bodyText == %@", bodyText)
+        return try storeContext.count(for: request)
+    }
+
+    /// The stored draft's text, read on a context of its own.
+    private func storedReplyDraftText(conversationID: UUID) throws -> String? {
+        let storeContext = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+        storeContext.persistentStoreCoordinator = viewContext.persistentStoreCoordinator
+        return try ChatReplyDraftStore(context: storeContext).load(conversationID: conversationID)?.0.text
+    }
+
     /// A chat reply to a fresh one-to-one conversation's only message, built
     /// the way `ChatViewModel.sendReply` builds it.
     private func makeChatReplyRequest(
@@ -2053,7 +2318,7 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
     }
 
     private func makeCoordinator(
-        sendService: MockOutboundMessageSendService,
+        sendService: any OutboundMessageSendServicing,
         syncPerformer: MockCoordinatorSyncPerformer,
         authSession: AuthSession? = nil,
         mutationTracker: MockOutboundSendMutationTracker? = nil,
@@ -2235,6 +2500,9 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
     var sendNewError: Error?
     var sendReplyError: Error?
     var optimisticCreationGate: OutboundSendTestGate?
+    /// Runs at the end of `createOptimisticMessage`, with no await before the
+    /// coordinator's check that follows it.
+    var afterOptimisticCreation: (@MainActor () -> Void)?
     var sendNewPreflightGate: OutboundSendTestGate?
     var sendNewPreflightError: Error?
     var sendNewGate: OutboundSendTestGate?
@@ -2322,6 +2590,7 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
             createdOptimisticMessageObjectIDs.append(message.objectID)
         }
         optimisticMessages[message.id] = message
+        afterOptimisticCreation?()
         return OptimisticSendHandle(
             optimisticMessageID: message.id,
             optimisticMessageObjectID: message.objectID,
@@ -2537,6 +2806,12 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
     ) -> NSManagedObjectID? {
         optimisticConversation.existingConversationReference?.resolveObjectID(in: context)
     }
+}
+
+/// Whether `atFirstOptimisticSendSave`'s action has run.
+@MainActor
+private final class FirstSaveFlag {
+    var value = false
 }
 
 private actor OutboundSendTestGate {

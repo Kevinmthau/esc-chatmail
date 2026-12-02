@@ -234,8 +234,10 @@ protocol OutboundMessageCoordinating: AnyObject {
     func checkDelivery() async throws
     /// Reports the persisted optimistic identity before awaiting local preflight,
     /// then returns only after durable transmission admission, or once a
-    /// pre-barrier failure of a `.retainAsNotSent` request has been retained
-    /// as "Not sent".
+    /// pre-barrier failure has been retained as "Not sent" (a
+    /// `.retainAsNotSent` request's, a chat reply's while another reply of
+    /// the chat is unpersisted, or one whose rollback could not hand the
+    /// content back: `PreTransmissionRollbackOutcome.retainedAsNotSent`).
     ///
     /// A throw after `onOptimisticMessagePersisted` means the optimistic graph
     /// was rolled back (a `.rollBackToComposer` failure, or any pre-barrier
@@ -341,6 +343,9 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
     private struct OptimisticPreparation {
         let preparedSend: PreparedSend
         let handle: OptimisticSendHandle
+        /// The send was stopped after its optimistic message was created and
+        /// kept as "Not sent" instead of rolled back (`rollBackBeforeHandOff`).
+        let isRetainedAsNotSent: Bool
     }
 
     private let sendService: any OutboundMessageSendServicing
@@ -430,19 +435,19 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
             do {
                 try checkActive(reservation)
             } catch {
-                sendService.rollbackOptimisticMessageBeforeTransmission(
-                    byID: handle.optimisticMessageID,
-                    fallbackAttachmentReferences: preparedSend.allAttachments.map(\.localAttachmentReference)
-                )
-                reconciliationHooks.onFailure?(
-                    .init(
-                        optimisticMessageID: handle.optimisticMessageID,
-                        errorDescription: error.localizedDescription
-                    )
-                )
-                throw error
+                switch rollBackBeforeHandOff(
+                    preparedSend,
+                    optimisticMessageID: handle.optimisticMessageID,
+                    reconciliationHooks: reconciliationHooks,
+                    error: error
+                ) {
+                case .rolledBack:
+                    throw error
+                case .retainedAsNotSent:
+                    return OptimisticPreparation(preparedSend: preparedSend, handle: handle, isRetainedAsNotSent: true)
+                }
             }
-            return OptimisticPreparation(preparedSend: preparedSend, handle: handle)
+            return OptimisticPreparation(preparedSend: preparedSend, handle: handle, isRetainedAsNotSent: false)
         }
         guard outboundTaskRegistry.ownPreparation(preparationTask, for: reservation) else {
             throw CancellationError()
@@ -455,23 +460,37 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
         let preparedSend = preparation.preparedSend
         let optimisticSendHandle = preparation.handle
         let optimisticMessageID = optimisticSendHandle.optimisticMessageID
+        let optimisticResult = OutboundMessageResult(
+            optimisticMessageID: optimisticMessageID,
+            optimisticMessageObjectID: optimisticSendHandle.optimisticMessageObjectID,
+            conversationReference: optimisticSendHandle.conversationReference
+        )
+        // Kept as "Not sent", the message owns the content: the caller is
+        // told as when the orchestrator keeps a reply so, the persistence
+        // callback and then the result, never a throw, which would give the
+        // composer the reply the bubble still shows.
+        if preparation.isRetainedAsNotSent {
+            onOptimisticMessagePersisted?(optimisticResult)
+            return optimisticResult
+        }
         do {
             // MainActor serialization makes the following background-task
             // creation + registry handoff atomic with admission closure. MIME
             // and attachment preflight remain cancellable after this point.
             try checkActive(reservation)
         } catch {
-            sendService.rollbackOptimisticMessageBeforeTransmission(
-                byID: optimisticMessageID,
-                fallbackAttachmentReferences: preparedSend.allAttachments.map(\.localAttachmentReference)
-            )
-            reconciliationHooks.onFailure?(
-                .init(
-                    optimisticMessageID: optimisticMessageID,
-                    errorDescription: error.localizedDescription
-                )
-            )
-            throw error
+            switch rollBackBeforeHandOff(
+                preparedSend,
+                optimisticMessageID: optimisticMessageID,
+                reconciliationHooks: reconciliationHooks,
+                error: error
+            ) {
+            case .rolledBack:
+                throw error
+            case .retainedAsNotSent:
+                onOptimisticMessagePersisted?(optimisticResult)
+                return optimisticResult
+            }
         }
 
         mutationTracker.trackPendingMutation(
@@ -486,11 +505,6 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
             )
         }
 
-        let optimisticResult = OutboundMessageResult(
-            optimisticMessageID: optimisticMessageID,
-            optimisticMessageObjectID: optimisticSendHandle.optimisticMessageObjectID,
-            conversationReference: optimisticSendHandle.conversationReference
-        )
         let sendInput = ComposeSendOrchestrator.SendInput(
             recipientEmails: preparedSend.recipientEmails,
             body: preparedSend.body,
@@ -576,6 +590,32 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
         guard outboundTaskRegistry.isActive(reservation) else {
             throw CancellationError()
         }
+    }
+
+    /// The rollback of a send stopped after its optimistic message was
+    /// created and before its hand-off (account teardown, or its own task
+    /// cancelled), under the rule of every rollback before the barrier
+    /// (`ComposeSendOrchestrator.rollBackBeforeTransmission`). Until
+    /// 2026-12-02 these two rollbacks called the send service's rollback
+    /// directly (architecture review 2026-11, mac-platform#3's follow-ups):
+    /// one made while another reply of the chat was unpersisted wrote the
+    /// reply into the stored draft that send's transaction then removed, and
+    /// one that could not write the draft kept the "Not sent" bubble and
+    /// still threw, so the composer got the reply back too.
+    private func rollBackBeforeHandOff(
+        _ preparedSend: PreparedSend,
+        optimisticMessageID: String,
+        reconciliationHooks: OutboundMessageReconciliationHooks,
+        error: Error
+    ) -> PreTransmissionRollbackOutcome {
+        ComposeSendOrchestrator.rollBackBeforeTransmission(
+            sendService: sendService,
+            optimisticMessageID: optimisticMessageID,
+            attachmentReferences: preparedSend.allAttachments.map(\.localAttachmentReference),
+            storedReplyDraftIsHeld: preparedSend.storedReplyDraftIsHeld,
+            reconciliationHooks: reconciliationHooks,
+            error: error
+        )
     }
 
     private func prepare(_ request: OutboundMessageRequest) async throws -> PreparedSend {
