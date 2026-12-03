@@ -117,6 +117,7 @@
         "MessageSendStatusLinePolicyTests",
         "MessageTextWidthCapLayoutTests",
         "OriginalEmailFallbackTypographyTests",
+        "ParticipantRowMetricsTests",
         "PastedImageEncoderTests",
         "PastedImageFileTests",
         "ReplyDraftWriteTrackerTests",

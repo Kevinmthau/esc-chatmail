@@ -16,14 +16,14 @@ struct ParticipantRow: View {
                 let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
 
                 Text(trimmedDisplayName.isEmpty ? trimmedEmail : trimmedDisplayName)
-                    .font(.body)
+                    .font(ParticipantRowMetrics.nameFont)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 if !trimmedDisplayName.isEmpty,
                    !trimmedDisplayName.localizedCaseInsensitiveContains(trimmedEmail) {
                     Text(trimmedEmail)
-                        .font(.caption)
+                        .font(ParticipantRowMetrics.emailFont)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
