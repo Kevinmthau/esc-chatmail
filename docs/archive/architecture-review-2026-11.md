@@ -4,6 +4,29 @@ Read-only review of main at `df5cb4f2` (2026-11-23): 23 area audits plus 6 gap a
 
 Before fixing anything here, re-read the cited lines (main moves) and the finding's **Invariant risks**, which name the CLAUDE.md rules the fix must keep.
 
+## Second pass, 2026-12-02
+
+The four-item pass Kevin approved after the second round (below) merged the same evening. The rules were the round's: one PR per item, each branch reviewed in a clean context before its PR opened, and anything else found going to that PR's Not built list.
+
+| item | PR | main | what changed |
+|---|---|---|---|
+| The docs and comments that disagree with the code | 664 | `12c233b7` | Seven doc or comment fixes, no code. `docs/contracts/testing.md`: the ConcurrencyDebug plan holds 92 suites. `docs/contracts/list-and-transcript.md` and `ParsedEmail.swift`'s doc: the two callers production reaches, and the producers are cancelled since PR 576. `docs/contracts/store-and-schema.md`: one suite named once. `docs/contracts/mail-content.md`: "above". `GmailAPIClient.swift`'s doc: the 401 branch's cancellation. `PendingActionsManager.swift`: a doc comment moved to its own function |
+| `concurrency-model#6` | 665 | `04743f88` | An advisory workflow (`.github/workflows/targeted-concurrency.yml:31`, Sundays 11:23 UTC, or by hand) builds the app and tests under `SWIFT_STRICT_CONCURRENCY=targeted` on CI's toolchain. It publishes the warning counts (`Scripts/targeted-concurrency-inventory.sh`, `Scripts/count-build-diagnostics.py`), and nothing waits on it. Locally, on Xcode 27.2: 59 app warnings and 55 test warnings, counted once per file, line and message. Its first CI run (2026-12-03, main `1af10e52`) counted the same 59 and 55, with no error, on Xcode 26.6, which reports Swift 6.3.3, not the Swift 6.2 the docs name (under Later) |
+| `invariant-enforcement#3` (the inventory test) | 666 | `1e2be39c` | `AccountBoundaryParticipantInventoryTests` (`esc-chatmailTests/Security/`, three tests) finds every type declaring `reopenAccountWork` or `reopenAdmission`. There are 25 today: 21 participants, 2 forwarders and 2 exempt. It checks each against a reviewed route from `AuthSession` to its close and its reopen. All were wired |
+| `concurrency-model#3` (D) | 667 | `d658d148` | A chat composer's file is stored off the main actor when its import finishes, as a row with no owner yet (`DraftAttachmentRowWriter.swift:49`), and leased while a composer holds it (`ChatViewModel.swift:28`). So a chat reply whose files are stored rows builds its graph off the main actor (`OptimisticSendWriteRoutePolicy.swift:22`). Compose sheets are unchanged. Both routes read `hasUnsavedObjectChanges` (`NSManagedObjectContext+UnsavedObjectChanges.swift:16`), because `hasChanges` stays true after an unsaved insert is deleted |
+
+Nothing changed that a user can see. A file finished but in no draft yet was not in a reopened composer before, and is not now (667).
+
+**Status.** `concurrency-model#3` and `concurrency-model#6` are fixed. `invariant-enforcement#3` stays later for its follow reducer alone, by Kevin's call. Of 165 findings: 146 fixed, 2 moot, 16 retired by decision and 1 later, on main `1af10e52`. The arithmetic is under Counts in the appendix.
+
+**Runs.**
+- Before the merges, 664, 665 and 666 were tested together locally (335 tests, 0 failures, plus a Mac compile check), then main with 666 and 667 (287 tests, 0 failures).
+- 667's full default plan passed at its merged head (8,011 tests, 0 failures, 1 skipped).
+- Each PR's own CI passed, and main's CI passed on each of the four merge commits (`12c233b7`, `04743f88`, `1e2be39c`, `d658d148`). The weekly targeted workflow's first two runs, both started by hand on main `1af10e52`, passed.
+- Nothing was run on a device, against Gmail or in a launched Mac build.
+
+The appendix rows, the Later list, the device list, the decisions and the counts below were brought up to main `1af10e52` for the pass; each changed line says "second pass".
+
 ## Second round, 2026-12-02
 
 On 2026-12-02 Kevin reopened the review for one round ("keep going on the next phases… keep the scope tight… we can do another pass after we tackle the big things"). Its scope was the list under "Follow-ups that are real work" that this document calls most worth a branch, less what was already done. Each item was one PR, pushed and reviewed in a clean context before its PR opened, and anything else found went to that PR's Not built list. All of it merged the same day:
@@ -6832,6 +6855,8 @@ Checked on main `5d5b0bb2` (2026-11-30, after PRs 643, 647, 648 and 649). Under 
 
 **2026-12-02.** Fourteen rows gained a 2026-12-02 entry after the second round (PRs 654 to 659) and Kevin's "All as is", each re-read on main `d7c604ac`. Three of them changed from later to fixed (`sync-engine#6`, `invariant-enforcement#6`, `conversation-list-ui#1`) and three from later to decision (`networking#1`, `background-energy#4`, `conversation-list-ui#2`). Eight changed no status: `account-boundary-auth#1`, `mac-platform#3`, `contacts-person#3`, `sync-engine#2`, `outbound-and-actions#5`, `concurrency-model#3`, `concurrency-model#6` and `invariant-enforcement#3`. The other rows still read as of `5d5b0bb2`.
 
+**2026-12-02, second pass.** Four rows gained a second-pass entry after PRs 664 to 667, each re-read on main `1af10e52`. `concurrency-model#3` (PR 667) and `concurrency-model#6` (PR 665) changed from later to fixed. `invariant-enforcement#3` (PR 666) stays later. `coredata-stack#4` (PR 667) stays fixed.
+
 120 rows: the 95 of the 2026-11-29 status check, 18 more that PRs 602 to 648 touched, the 5 findings no PR touched whose status changes under these rules (`networking#1`, `outbound-and-actions#1`, `invariant-enforcement#3`, `gap-accessibility-architecture#6`, `gap-ipad-and-os-floor#3`), and 2 fixed rows that only gain Kevin's 2026-11-30 answer (`account-boundary-auth#1`, `concurrency-model#1`). Every other finding keeps its 2026-11-28 appendix row, which already reads fixed or decision. Every main `file:line` was opened on `3e9c4ab7`; lines that moved since `abb6776b` were re-mapped and the moved text compared. "(inferred)" marks what was read from code or a PR body rather than confirmed by a run. Nothing here was run on a device, against Gmail, or in a launched Mac build unless a row says so; the list of what never ran on a device lists those caveats.
 
 ### Sender-controlled input can crash or stall the app
@@ -6952,9 +6977,9 @@ CLAUDE.md vs code: (1) CLAUDE.md:81 "Nothing but the orchestrator's own save poi
 |---|---|---|---|---|---|
 | `gap-change-propagation-pipeline#1` | high | known-open | fixed | PR 527 (list filter, `ConversationListViewModel+ChangeObservation.swift:294-350`); PR 574 (model 9; `ScaleHubFaultTests.swift:491-522` view-context send, unwrapped); PR 609: the view context's `PersonFactory` cache dropped after each optimistic creation (`GmailSendService+OptimisticUpdates.swift:356`, `CoreDataFactories.swift:64`); PR 610: a transcript row re-maps only where its sender Person changed what it shows (`VirtualScrollState+ChangeObservation.swift:737`, `ChatMessageRowModel.swift:242,699`) | CLAUDE.md:57 still says a new participation no longer marks its Person updated (610 measured that it does, with empty `changedValues`); nothing timed or seen in the app |
 | `sync-persist-path#1` | high | known-open | fixed | PRs 526, 561, 574: the label diff (`MessagePersister+Updates.swift:229-238,454-466`), a throwing read (`MessagePersister+Creation.swift:65-66`), the self edge (`ESCChatmail 9 contents:183`). PR 643: six system-label flags on `Message` (`SystemLabel.swift:40`; `ESCChatmail 10 contents:141`), converted once at load (`SystemLabelFlagConversion.swift:56`; Kevin, 2026-11-30), no system `Label` row stored; `ScaleHubFaultTests`' INBOX wrappers are gone (only the optimistic-row deletion's remains, `ScaleHubFaultTests.swift:413`) | The conversion timed on S2 only (6.8-24 s); S3 and device estimates inferred; no kill during a real conversion |
-| `concurrency-model#3` | medium | known-partial | later | Step 1: PR 580 (`ConversationLaunchRepairCoordinator.swift:579,761,1039,1131,1276,1318` `saveOffMainActor`); step 2: PR 585 deleted the dead writers (`PendingActionsManagerProtocol.swift:41,50`); step 3: PR 620 signposts the main actor's writes (`AppSignposts.swift:13`), measured on S2 beside a 20k-message commit (sends 743-1,321 ms, drafts 770-986 ms on main); step 4 in part: PR 640 builds a text send's graph off main when it names stored rows only and nothing is unsaved (`OptimisticSendWriteRoutePolicy.swift:16-25`, `GmailSendService+OffMainOptimisticGraph.swift:87`, `ViewContextMergingWriter.swift:36`): 0.1-4.1 ms on main. 2026-12-02, PR 659 (b): a chat composer's draft save is written off the main actor through the writer where the draft has content, nothing is unsaved in the view context and its `replyDraft` lease is held (`ReplyDraftSaveRoutePolicy.swift:29`, `ChatReplyDraftStore.swift:116`, `SyncRunCoordinator.swift:11`); no main-thread timing taken after the change | Left: composer attachment rows through the writer so attachment sends can follow ((D); in the second pass approved 2026-12-02); a removal, the first save after a file is attached and the first draft save after an off-main send still save on main (659); the markers stay on main by design |
+| `concurrency-model#3` | medium | known-partial | fixed | Step 1: PR 580 (`ConversationLaunchRepairCoordinator.swift:579,761,1039,1131,1276,1318` `saveOffMainActor`); step 2: PR 585 deleted the dead writers (`PendingActionsManagerProtocol.swift:41,50`); step 3: PR 620 signposts the main actor's writes (`AppSignposts.swift:13`), measured on S2 beside a 20k-message commit (sends 743-1,321 ms, drafts 770-986 ms on main); step 4 in part: PR 640 builds a text send's graph off main when it names stored rows only and nothing is unsaved (`OptimisticSendWriteRoutePolicy.swift:16-25`, `GmailSendService+OffMainOptimisticGraph.swift:87`, `ViewContextMergingWriter.swift:36`): 0.1-4.1 ms on main. 2026-12-02, PR 659 (b): a chat composer's draft save is written off the main actor through the writer where the draft has content, nothing is unsaved in the view context and its `replyDraft` lease is held (`ReplyDraftSaveRoutePolicy.swift:29`, `ChatReplyDraftStore.swift:116`, `SyncRunCoordinator.swift:11`); no main-thread timing taken after the change. Second pass, 2026-12-02, PR 667 (D): a chat composer's file is stored as an ownerless row off the main actor when its import finishes (`DraftAttachmentRowWriter.swift:49`), leased while a composer holds it (`ChatViewModel.swift:28`) and left out of draft saves while its write is undecided (`ChatViewModel.swift:1898`), so a chat reply whose files are stored rows builds its graph off the main actor (`OptimisticSendWriteRoutePolicy.swift:22`); both routes read `hasUnsavedObjectChanges` (`NSManagedObjectContext+UnsavedObjectChanges.swift:16`); 28 new tests; no main-thread timing taken after the change | Fixed by the coordinator's count, with (b) and (D) built: compose sheets' files and sends, a file-carrying send's pre-transmission save, a removal and the save after a long document import still save on main (659, 667); the markers stay on main by design |
 | `content-pipeline-cpu#3` | medium | known-open | fixed | PRs 580, 586, 590; `ConversationLaunchRepairCoordinator.swift:458,476,579` derive under the lease, apply and off-main save in the gate; `RichContentVerdictBackfill.swift:88` 90-day window; `LaunchPassPowerPolicy.swift:31-34`; PRs 639, 645 run the mailbox-wide passes from the app and carry them on charging | Preview pass unwindowed by design (`CacheVersioning.swift:25-26`); bump cost unmeasured; verdict epoch bumped again 5→6 (PR 626), so verdicts older than the 90-day window read unknown until a bubble load stamps them |
-| `coredata-stack#4` | medium | known-open | fixed | PR 574: `ESCChatmail 9 contents:183` inverse dropped; `ScaleHubFaultTests.swift:491-522` view-context New Message registers <1,000 objects, unwrapped (model 8: 120,025). PR 640: a text send to stored rows builds and saves its graph on a private context (`GmailSendService+OffMainOptimisticGraph.swift:87,120`), heard once by the view context (`ViewContextMergingWriter.swift:36`) | Sends with attachments or unsaved anchors still save on main (`GmailSendService+OptimisticUpdates.swift:1700`; `concurrency-model#3`'s (D)); 640's not-landed merge fallback is reached by no test |
+| `coredata-stack#4` | medium | known-open | fixed | PR 574: `ESCChatmail 9 contents:183` inverse dropped; `ScaleHubFaultTests.swift:491-522` view-context New Message registers <1,000 objects, unwrapped (model 8: 120,025). PR 640: a text send to stored rows builds and saves its graph on a private context (`GmailSendService+OffMainOptimisticGraph.swift:87,120`), heard once by the view context (`ViewContextMergingWriter.swift:36`) | Sends with attachments or unsaved anchors still save on main (`GmailSendService+OptimisticUpdates.swift:1700`; `concurrency-model#3`'s (D)); second pass, 2026-12-02: PR 667 builds a chat reply's graph off main when its files are stored rows (`OptimisticSendWriteRoutePolicy.swift:22`), so only compose sheets' sends with files and sends with unsaved anchors still do; 640's not-landed merge fallback is reached by no test |
 | `data-model#3` | medium | known-open | fixed | PRs 530, 561, 574: `DataCleanupService+EntityCleanup.swift:639-646` `person IN %@` fetch, `:602-615` chunked survivor read; `ESCChatmail 9 contents:183` inverse dropped. PR 643: no system `Label` row is stored, so the INBOX hub behind `Label.messages` (`ESCChatmail 9 contents:90,160`) is gone (as `sync-persist-path#1`) | `Label.messages` kept for user labels; the deletion's `Conversation.messages` fault is `data-model#4`'s |
 | `data-model#4` | medium | known-open | fixed | PRs 538, 547, 560; `IncrementalSyncOrchestrator.swift:525-528` flush claims; `ConversationRollupBoundedReader.swift:34,113` bounded reads, dirty overlay | Chats of ≤200 rows, `updateAllRollups`, key-hash rollup still walk; SQLite-only route; a deletion faults `Conversation.messages` (20,011, `ScaleHubFaultTests.swift:413`) |
 | `gap-message-shape-extremes#5` | medium | known-open | fixed | PRs 527, 574; `ConversationListViewModel+ChangeObservation.swift:294-350` filter, then window rows by key (`ScaleQueryPlanTests.swift:930`); `ESCChatmail 9 contents:183` inverse-less edge for every Person | Not timed, not seen in the app; a deleted Person's participations keep naming it (574; SQLite not measured) |
@@ -7052,9 +7077,9 @@ CLAUDE.md vs code: (1) "Untrusted URLs" bullet says any fetch of a URL from mess
 | `concurrency-model#2` | medium | known-partial | fixed | PRs 580, 595: `ConversationLaunchRepairCoordinator.swift:129` (`.utility`), `:909-911` refuses a batch via `SyncRunCoordinator.swift:382-384`; `GateStallWatch.swift:58-59` (5 s, log only) on the turns, the drain and the auth gate; PR 634 watches a parked `acquireRun`/`waitUntilIdle` too (`GateStallWatch.swift:71`, `SyncRunCoordinator.swift:76`) | `.utility` not pinned by a test; no test waits out the real 5 s |
 | `invariant-enforcement#1` | medium | new | fixed | PRs 463, 496; PR 632: one gate-free body, `removeAccountState` (`AuthSession.swift:2091`), called by `signOut` (`:1018`), `signOutAndDisconnect` (`:1243`) and the crash-resume pair (`:2241,2288`); each entry keeps its own frame | - |
 | `invariant-enforcement#2` | medium | new | fixed | PRs 508/585: `within:` is the protocol's only enqueue (`PendingActionsManagerProtocol.swift:41-53`); PR 595: watch on turns, drain, auth gate; PR 634: the string-key `perform` and `performThrowing` are private (`ConversationRollupMutationSerializer.swift:81,150`), callers ask by objectID (`:220`; `MessageActions.swift:150,170`); parked runs watched; a DEBUG `GateHoldRecord` (`GateHoldRecord.swift:44`) reports the three orders that hang | The record only logs: the review's later switch to `assertionFailure` is not made (634's full plan logged no report), and a lease taken by hand is attributed by task identity; lease type and ratchet deferred (the review's own) |
-| `invariant-enforcement#3` | medium | new | later | The count-free closure line (9840c846, before 517); PR 632 makes the four removal paths one body, which a fan-out map would now check against; the CLAUDE.md size pass (second closeout PR, 2026-12-01): 364,209 bytes to 109,676, its 101 longest bullets moved verbatim into 12 files under `docs/contracts/` with a one-line summary each, a build script checking that every source line appears exactly once and a second reviewer checking each summary | Left: an inventory scan test mapping the 25 `reopenAccountWork`/`reopenAdmission` participants to their fan-out (in the second pass approved 2026-12-02); the follow reducer, later by Kevin's call of 2026-12-02 (`ChatMessagesCoordinator.swift` is 2,995 lines on `d7c604ac`) |
+| `invariant-enforcement#3` | medium | new | later | The count-free closure line (9840c846, before 517); PR 632 makes the four removal paths one body, which a fan-out map would now check against; the CLAUDE.md size pass (second closeout PR, 2026-12-01): 364,209 bytes to 109,676, its 101 longest bullets moved verbatim into 12 files under `docs/contracts/` with a one-line summary each, a build script checking that every source line appears exactly once and a second reviewer checking each summary; second pass, 2026-12-02, PR 666: `AccountBoundaryParticipantInventoryTests.swift:439` finds every type declaring `reopenAccountWork`/`reopenAdmission` from source (25: 21 participants, 2 forwarders, 2 exempt) and checks each against a reviewed route from `AuthSession` to its close and its reopen; all were wired | Left: the follow reducer, later by Kevin's call of 2026-12-02 (`ChatMessagesCoordinator.swift` is 2,995 lines on `1af10e52`) |
 | `concurrency-model#5` | low | new | fixed | PR 580: list titles, missing previews (sweep, then 200-row batches) and the V6 name refresh (50-row chunks) take a `.maintenance` lease per batch: `ConversationLaunchRepairCoordinator.swift:956-990,1088-1101,1171-1224` | A chunk's object-trump save can overwrite a name a sync stored in its window |
-| `concurrency-model#6` | low | known-open | later | PR 582: handler `@MainActor @Sendable`, `reportProgress` main-actor (`SyncPhase.swift:31,62-63`); PR 633: `ContactMatch.swift:58` `Sendable`, a typed `PendingActionPayload.swift:13`, `PeriodicCleanupTask.swift:35-36` locked; targeted inventory 61 app warnings, 53 test (`CONCURRENCY.md:40-50`, Xcode 27.2) | Left: the advisory scheduled `targeted` CI build recording CI's Swift 6.2 count (deferred for the macOS runner queue; in the second pass approved 2026-12-02) |
+| `concurrency-model#6` | low | known-open | fixed | PR 582: handler `@MainActor @Sendable`, `reportProgress` main-actor (`SyncPhase.swift:31,62-63`); PR 633: `ContactMatch.swift:58` `Sendable`, a typed `PendingActionPayload.swift:13`, `PeriodicCleanupTask.swift:35-36` locked; targeted inventory 61 app warnings, 53 test (`CONCURRENCY.md:40-50`, Xcode 27.2); second pass, 2026-12-02, PR 665: an advisory weekly `targeted` build on CI's toolchain (`.github/workflows/targeted-concurrency.yml:31,40`, `Scripts/targeted-concurrency-inventory.sh`) publishes the counts and blocks nothing (`TargetedConcurrencyWorkflowSourceTests.swift:22,45`); local count 59 app, 55 test (Xcode 27.2, keyed by file, line and message); first CI run, 2026-12-03, main `1af10e52`: 59 app, 55 test, no error, on Xcode 26.6 (Swift 6.3.3) | CI's count is in the workflow's summary, not copied into `CONCURRENCY.md` |
 | di-modularity#3 | low | new | fixed | PR 496, as `account-boundary-auth#2` | - |
 | di-modularity#4 | low | known-open | fixed | PR 502: `AppStartupBootstrap`'s process-services operation starts `CacheCoordinator` and `sweepLeftovers` (`AppStartupBootstrapSourceTests`) | - |
 | `di-modularity#6` | low | new | fixed | PR 582: `SharedGmailAPIClient.swift:11-14` reads the client on main once (`MainActorValueOnce`), used at `MessageProcessor.swift:35`, `ActionExecutor.swift:31`, `HTMLContentRecoveryService.swift:86`, `CIDSchemeHandler.swift:376`; `MainActorValueOnceTests` scans for another hop | - (gain unmeasured) |
@@ -7085,14 +7110,16 @@ CLAUDE.md vs code: (1) CLAUDE.md:64 "six injectable closures" is incomplete: `cl
 
 One line each, with the finding id where there is one. Sources: the 9 later rows and the "what is left" cells of the final rows, the PR bodies of 517 to 649 (the status notes of 2026-11-29 cover 517 to 607), and the coordinator's follow-up notes, its lines after Kevin's "All defaults" included. Checked against main `5d5b0bb2` (643, 647, 648 and 649 merged); an item those PRs closed is left out (PR 649 closed the `processing` head the scheduled run passed for up to 10 minutes). "(inferred)" means read from code or a PR body, never run.
 
-### The later rows' remaining steps (3 rows since 2026-12-02)
+### The later rows' remaining steps (1 row since the second pass, 2026-12-02)
+
+Second pass, 2026-12-02: PR 667 built `concurrency-model#3` (D), PR 665 `concurrency-model#6`'s advisory CI build and PR 666 `invariant-enforcement#3`'s inventory test, so their three lines below are done. What is left is the follow reducer. 666's own not-built lines are under the next heading.
 
 2026-12-02: the second round built `concurrency-model#3` (b) (PR 659), `conversation-list-ui#1` step 2 (PR 654), `invariant-enforcement#6` (PR 658) and `sync-engine#6` step 3 (PR 657). Kevin's "All as is" retired `networking#1` phase 2, `background-energy#4` step 3, `conversation-list-ui#2` and the question whether recovery posts `.syncCompleted`. What is left:
 
-- `concurrency-model#3`: (D) store each composer attachment row through the writer when its file is finalized (changes when an attachment row becomes durable; needs a reclaimer), so sends with attachments can leave the main actor. In the second pass.
-- `concurrency-model#6`: an advisory scheduled `targeted` CI build recording CI's Swift 6.2 warning count (deferred for the macOS runner queue). In the second pass.
-- `invariant-enforcement#3`: an inventory scan test mapping the 25 `reopenAccountWork`/`reopenAdmission` participants to their fan-out. In the second pass.
-- `invariant-enforcement#3`: the follow reducer for `ChatMessagesCoordinator.swift` (2,995 lines on `d7c604ac`). Later by Kevin's call of 2026-12-02.
+- ~~`concurrency-model#3`: (D) store each composer attachment row through the writer when its file is finalized~~. Built by PR 667 for the chat composer.
+- ~~`concurrency-model#6`: an advisory scheduled `targeted` CI build recording CI's Swift 6.2 warning count~~. Built by PR 665.
+- ~~`invariant-enforcement#3`: an inventory scan test mapping the 25 `reopenAccountWork`/`reopenAdmission` participants to their fan-out~~. Built by PR 666.
+- `invariant-enforcement#3`: the follow reducer for `ChatMessagesCoordinator.swift` (2,995 lines on `1af10e52`). Later by Kevin's call of 2026-12-02.
 
 ### Not built in rows that are fixed or decided
 
@@ -7118,7 +7145,14 @@ One line each, with the finding id where there is one. Sources: the 9 later rows
 - `conversation-list-ui#1` (654, 2026-12-02): a cache of decoded images; a row decodes its photo bytes at each mount.
 - `sync-engine#6` (657, 2026-12-02): `MessageFetchPhase`'s batch saves and the save after a rejected page token stay outside a turn (moving either changes behaviour); step 1's leftovers (`SyncEngine.cancelSync`, `SyncRunCoordinator.cancelForegroundRun`, `SyncEngine.performInitialSync`, an unshared `InitialSyncOrchestrator.incrementedFailureCount`).
 - `invariant-enforcement#6` (658, 2026-12-02): no pass retired (candidates at epochs 1, 2, 3, 5, 7 and 8, each by raising `upgradeFloor`); four latches outside the table (`hasDoneDuplicateCleanupV1`, `SyncConfig.abandonedRetryCountResetKey`, `PendingActionsManager.oversizedBatchRequeueMigrationKey`, `RetiredContactAvatarFiles.removedKey`); `BodyDamageRepairQueue.forget(in:)`'s raw `removeObject`; the completed epoch in no Share Diagnostics field; `hasRepairedMissingConversationPreviewsV2` written and read only by tests.
-- `concurrency-model#3` (659, 2026-12-02): a removal (the composer emptied), the first save after a file is attached and the first draft save after a send whose graph was built off main still save on the main actor.
+- `concurrency-model#3` (659, 2026-12-02): a removal (the composer emptied), the first save after a file is attached and the first draft save after a send whose graph was built off main still save on the main actor. Second pass: after PR 667 the draft save after a file the writer stored is written off main; the first save after a file finished in place still is not.
+- `concurrency-model#3` (667, second pass): a send with files still makes its pre-transmission save on the main actor (`markAttachmentsAsUploading`, then `persistOptimisticMessageBeforeTransmission`), which also commits the draft deletion the writer's graph merged.
+- `concurrency-model#3` (667, second pass): compose sheets' files and sends (New Message, Forward, a recovered forward) stay on the view context.
+- `concurrency-model#3` (667, second pass): a file finished in place because the writer wrote nothing, a file removed or discarded from the composer, and a document import longer than the 350 ms debounce (its placeholder saved by the draft save its append schedules) keep that save on the main actor.
+- `concurrency-model#3` (667, second pass): a process killed while a file's row has no owner keeps the row and its files until the next daily cleanup.
+- `concurrency-model#6` (665, second pass): CI's count is in the workflow's weekly summary and artifact, not copied into `CONCURRENCY.md`.
+- `invariant-enforcement#3` (666, second pass): `Dependencies.makeOutboundReplyContextBuilder()` builds a second `HTMLContentLoader` (`Dependencies.swift:165-168`) whose own `resultCache` no route closes. It holds nothing today, because `DeferredReplyQuotedHTML` only calls `loadReplyQuotedOriginalHTML`, which never reads or stores that cache.
+- `invariant-enforcement#3` (666, second pass): the six `outboundTaskRegistry.closeAdmission()` calls on the entry paths are not checked by the scan; its line search can fail, never pass, falsely on a block-comment line that does not start with `*`; a scan that every suite CLAUDE.md names still exists is not built.
 - `mac-platform#3` (656, 2026-12-02): the root fix, an optimistic transaction that removes only what its own tap left.
 
 ### Questions never answered
@@ -7180,6 +7214,10 @@ Kevin answered the others on 2026-12-02 ("All as is"; under Decisions recorded).
 
 2026-12-02: PR 656 corrected `teardownRequested`'s doc comment. The second pass's docs PR takes the rest of this list. The last line, which was about the auto-memory rather than the repository, is also corrected.
 
+Second pass, 2026-12-02: every line below is now corrected (the first by the size pass, the `teardownRequested` line by PR 656, the rest by PR 664) except the last, which stays as a dated record on purpose (`FullEmailWebViewManager.swift:969` already says `finalizeWarm` was retired). Two lines here were themselves wrong. The ConcurrencyDebug plan's suites added since the 87 are four plus the canary `ConcurrencyDebugPlanTests`, and each of the four has its run under the flag recorded in its PR (641, 640). The third `parsedEmail(` call site (`HTMLContentLoader+SourcePreparation.swift:153`) is reached only by tests, not by the warm `.original` producer. Left: `HTMLContentLoader+SourcePreparation.swift:96-97` describes an automatic-preference original path that no production caller reaches (664's Not built; delete the path or reword the comment).
+
+Still open, found by 665's first run (2026-12-03): CI's Xcode 26.6 reports Swift 6.3.3 (`swift --version` in the run's summary; `ci.yml` uses the same `macos-26` image and `DEVELOPER_DIR`), while `CLAUDE.md:219`, `docs/contracts/build-and-ci.md:15`, `CONCURRENCY.md:88` and `.github/workflows/targeted-concurrency.yml:9` name Swift 6.2. The disagreements those lines record were seen on CI's compiler and stand; only the version label is stale.
+
 - Corrected by the CLAUDE.md size pass (second closeout PR): "A new participation no longer marks its Person updated" (now PR 610's measurement), `ParsedEmailProvider`'s "nothing cancels" a producer (cancelled since PR 576), `gap-ipad-and-os-floor` #4 among the iPad items (moot since PR 525), "The push decision is not built" (now "not recorded"), and the outcome matrix's "always roll back" (now with 647's exception).
 - `docs/contracts/testing.md`: "the 87 in the plan were each run under the flag on 2026-11-27"; `ConcurrencyDebug.xctestplan` lists 92 entries now (the sentence is history, and the five added since have no such record here).
 - `docs/contracts/list-and-transcript.md`, `ParsedEmailProvider`: "both production callers"; there are three `parsedEmail(...)` call sites (`MessageBubbleLoader+HTMLAnalysis`, `EmailPreviewSourceLoader`, `HTMLContentLoader+SourcePreparation`'s warm `.original` producer) (inferred).
@@ -7200,6 +7238,7 @@ Kevin answered the others on 2026-12-02 ("All as is"; under Decisions recorded).
 - Run budgets (foreground 20 s, app refresh 25 s, processing 5 min, maintenance 60 s, launch 2 s): no signpost read in Instruments.
 - The adaptive cadence's effect on an idle Mac (about 60 syncs an hour to about 12, inferred).
 - 659 (2026-12-02): no main-thread timing of a draft save after it moved off the main actor (it was 770-986 ms on main beside a 20k commit before).
+- 667 (second pass): no main-thread timing of a chat reply with files, or of the draft save after a file is stored, after they moved off the main actor (up to 1.3 s and 986 ms on main beside a 20k commit before).
 
 ## Never run on a device or against Gmail
 
@@ -7261,6 +7300,7 @@ One line each, with the finding id or PR. Gathered from the final rows' caveats,
 - `contacts-person#3` (655, 2026-12-02): a card corrected while a "Not sent" reply anchors the chat, against real Contacts.
 - `conversation-list-ui#1` (654, 2026-12-02): photo rows answered from the rollup cache, on a phone and in the Mac sidebar (compiled only there).
 - `invariant-enforcement#6` (658, 2026-12-02): the once-per-launch warning for a retired pass never latched (nothing is retired yet, so it cannot fire).
+- `concurrency-model#3` (667, second pass): a chat reply with photos or documents in the app; a file's row stored off the main actor during a draft save, a send, Discard Draft or a chat opened again; a kill with an ownerless row and the daily cleanup that reclaims it.
 
 ### On a Mac (no Mac build was launched)
 
@@ -7276,6 +7316,7 @@ One line each, with the finding id or PR. Gathered from the final rows' caveats,
 - `gap-accessibility-architecture#1` to `#5`: the Mac's accessibility tree and `.low` announcements.
 - `chat-transcript-ui#3` (536): a Mac transcript mounted in a reveal test.
 - `mac-platform#3`, `concurrency-model#3` (659, 2026-12-02): the quit's flush while a draft save is being written off the main actor.
+- `concurrency-model#3` (667, second pass): a file dropped or pasted into a Mac chat, stored through the writer and sent (compiled only).
 
 ### Heard or seen by a person
 
@@ -7298,12 +7339,12 @@ The twelve parked questions are answered (Kevin, 2026-11-30, "All defaults"; und
 - **The device pass** (2026-12-02): the only source of new work under the scope rule; nothing from the review has run on a phone, in a launched Mac app or against Gmail.
 - ~~Moving the Mac UI prose out of CLAUDE.md~~ (`invariant-enforcement#3`): done by the CLAUDE.md size pass, into `docs/contracts/mac.md`.
 
-Raised in PRs or notes but not among the twelve, so left as the code has them. 2026-12-02: Kevin answered all five, with the question whether history recovery posts `.syncCompleted`, "All as is" (under Decisions recorded), and (b) was built by PR 659:
+Raised in PRs or notes but not among the twelve, so left as the code has them. 2026-12-02: Kevin answered all five, with the question whether history recovery posts `.syncCompleted`, "All as is" (under Decisions recorded), and (b) was built by PR 659 and (D) by PR 667 in the second pass:
 
 - Whether to space history recovery's and initial sync's strikes (`sync-engine#2`, PR 625). As is: unspaced.
 - The push decision (`background-energy#4` step 3). As is: no push; PR 534 removed `aps-environment`, but nothing records that as the decision.
 - The search's shape and a snippet cap (`conversation-list-ui#2`). As is: substring over title and snippet, off the main thread.
-- Reply-draft saves (b) and composer attachment rows (D) through the writer (`concurrency-model#3`). As is: both on the view context.
+- Reply-draft saves (b) and composer attachment rows (D) through the writer (`concurrency-model#3`). As is: both on the view context. Built since: (b) by PR 659, (D) for the chat composer by PR 667.
 - A "Continue" row in place of the compose draft's automatic re-open (`outbound-and-actions#5`, PR 643). As is: automatic.
 
 ### Decisions recorded
@@ -7345,6 +7386,7 @@ Raised in PRs or notes but not among the twelve, so left as the code has them. 2
 **Coordinator's calls:**
 
 - `concurrency-model#3` Part B, option (A): only a text send's graph goes off main (PR 640: names stored rows only, nothing unsaved, no attachments); draft saves stay on the view context; (b) and (D) are later.
+- Second pass, 2026-12-02: `concurrency-model#3` counted fixed once (b) and (D) were built (PRs 659, 667), with compose sheets, a file-carrying send's pre-transmission save and the markers still on the main actor (the Not built lines). `concurrency-model#6` counted fixed once its advisory CI build was on main (PR 665), with CI's count left in the workflow's summary.
 - `networking#1` phase 2 not built (2026-11-29): a wrong "Not sent" is a duplicate email, HTTP/2 over TLS cannot be measured here, the probe already resolves these sends in an hour (the coordinator's design note of 2026-11-29; Kevin agreed: later).
 - Model 10's conversion: the cheaper shapes (a 1:1 flags entity; a gradual INBOX conversion) were measured and rejected; Core Data rewrites the row either way (Kevin then chose the one-time update).
 - `conversation-list-ui#2`: today's substring matches kept; keyset paging (627) and an off-main scan (641) built without changing them.
@@ -7374,9 +7416,13 @@ All of them, one line each, are in the Later list (the later rows' steps, what f
 - `conversation-list-ui#1` step 2: photo rollups. Built: PR 654.
 - Model 10 timing on a device or S3 (needs Kevin's OK for an aggregate-only read of the installed store). Still waiting on him.
 
+The second pass (2026-12-02) then built the four items Kevin chose from the rest: `concurrency-model#3` (D) (PR 667), `concurrency-model#6`'s CI build (PR 665), `invariant-enforcement#3`'s inventory test (PR 666) and the docs list (PR 664).
+
 ### Where CLAUDE.md or a comment and the code disagree on `5d5b0bb2`
 
 2026-12-02: PR 656 corrected `teardownRequested`'s doc comment; the second pass's docs PR takes the other two code lines here.
+
+Second pass, 2026-12-02: PR 664 corrected both, `GmailAPIClient.swift`'s 401 doc and `PendingActionsManager.swift`'s misplaced doc.
 
 
 - CLAUDE.md's Person-updated sentence, `ParsedEmailProvider`'s "nothing cancels", the iPad item #4, "The push decision is not built" and the outcome matrix's "always roll back" were corrected by the CLAUDE.md size pass (second closeout PR).
@@ -7391,6 +7437,7 @@ All of them, one line each, are in the Later list (the later rows' steps, what f
 - 636 and 608 are deflakes; 608 also stops the image cache's cleanup deleting an atomic write's temporary file (a small app bug, no finding).
 - First checked on `4ee1a60b`; brought up to `3e9c4ab7` after 643, 648 and 649 merged, every citation re-mapped and re-opened there, and to `5d5b0bb2` after 647 merged (647's own citations read at its head `f9428477`, whose files they cite are unchanged on main; the nine lines 647 moved re-mapped).
 - 2026-12-02, the second round: 654 to 659 merged (main `74c1fde2`, `2f489060`, `e5b6669a`, `e4b5e876`, `347424b0`, `9ea6e2df`); 660 (the Mac reader's type size and http images) and 661 (a BuildingLink summary card) merged after them and name no finding. Only the citations the 2026-12-02 entries add were opened, on `d7c604ac`; older citations were not re-mapped.
+- 2026-12-02, the second pass: 664 to 667 merged (main `12c233b7`, `04743f88`, `1e2be39c`, `d658d148`); 662 (this archive's second-round record) merged before them and 663 (the Mac Participants sheet's names) after them, and neither names a finding. Only the citations the second-pass entries add were opened, on `1af10e52`.
 
 ## Counts
 
@@ -7435,6 +7482,24 @@ Closed by work (fixed + moot): 143. Retired by decision: 13. Deferred (later): 9
 - The "Calls that move the counts" below read as of `5d5b0bb2`: of its "Counted later, arguably fixed" three, `sync-engine#6` is now fixed, `background-energy#4` a decision, and `concurrency-model#6` still later.
 
 **Counts line, 2026-12-02:** Of 165 findings: 144 fixed and 2 moot (146 closed), 16 retired by decision, 3 deferred to later. All 3 critical fixed. Of 16 high, 14 fixed and 2 decision.
+
+### After the second pass (2026-12-02, main `1af10e52`)
+
+| fixed | moot | decision | later | total |
+|---|---|---|---|---|
+| **146** | **2** | **16** | **1** | 165 |
+
+| change | count | ids |
+|---|---|---|
+| later → fixed | 2 | `concurrency-model#3` (PR 667, with 659's (b)), `concurrency-model#6` (PR 665) |
+| still later | 1 | `invariant-enforcement#3` (the follow reducer, by Kevin's call; its inventory test is PR 666) |
+
+- fixed = 144 + 2 = **146**; decision **16**; later = 3 − 2 = **1**; moot **2**; total = 146 + 2 + 16 + 1 = **165**.
+- By severity (fixed / moot / decision / later): critical 3 / 0 / 0 / 0; high 14 / 0 / 2 / 0; medium 88 / 1 / 9 / 1 (`concurrency-model#3` fixed; `invariant-enforcement#3` later); low 41 / 1 / 5 / 0 (`concurrency-model#6` fixed). Sum 146 / 2 / 16 / 1.
+- PR 664 changed no status: the docs list is not a finding.
+- Of the "Calls that move the counts" below, all three "Counted later, arguably fixed" are now settled: `sync-engine#6` and `concurrency-model#6` fixed, `background-energy#4` a decision.
+
+**Counts line, second pass:** Of 165 findings: 146 fixed and 2 moot (148 closed), 16 retired by decision, 1 deferred to later. All 3 critical fixed. Of 16 high, 14 fixed and 2 decision.
 
 ### Where the 48 open and partial findings went
 
