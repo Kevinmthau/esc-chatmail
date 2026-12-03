@@ -286,6 +286,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         let outcome = Outcome()
 
         let operation = try XCTUnwrap(registry.startOperation { generation in
+            outcome.generation = generation
             outcome.finalized = await writer.finalize(
                 values,
                 placeholderID: values.id,
@@ -299,6 +300,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         let drainedDuringTheWrite = await becomesTrue(within: 0.25) { registry.activeOperationCount == 0 }
 
         XCTAssertFalse(drainedDuringTheWrite, "Teardown went past a write still in flight")
+        await waitUntilTeardownCancelled(outcome)
         seam.releaseHeldSave()
         await teardown.value
         await operation.value
@@ -355,6 +357,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         let outcome = Outcome()
 
         let operation = try XCTUnwrap(registry.startOperation { generation in
+            outcome.generation = generation
             outcome.finalized = await writer.finalize(
                 values,
                 placeholderID: nil,
@@ -365,6 +368,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         })
         await waitUntil { seam.isHoldingSave }
         let teardown = Task { await registry.cancelAndAwaitAll() }
+        await waitUntilTeardownCancelled(outcome)
         seam.releaseHeldSave()
         await teardown.value
         await operation.value
@@ -417,6 +421,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         let outcome = Outcome()
 
         let operation = try XCTUnwrap(registry.startOperation { generation in
+            outcome.generation = generation
             outcome.finalized = await writer.finalize(
                 values,
                 placeholderID: values.id,
@@ -429,6 +434,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         await waitUntil { seam.isHoldingSave }
         XCTAssertTrue(writer.isFinalizing(placeholder), "Precondition: a composer's saves leave it out meanwhile")
         let teardown = Task { await registry.cancelAndAwaitAll() }
+        await waitUntilTeardownCancelled(outcome)
         seam.releaseHeldSave()
         await teardown.value
         await operation.value
@@ -513,6 +519,8 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
     private final class Outcome {
         var finalized: Bool?
         var composerAfter: Int?
+        /// The operation's own generation, which teardown cancels (`waitUntilTeardownCancelled`).
+        var generation: AttachmentAccountWorkGeneration?
     }
 
     /// A stored row as the store holds it, read on a context of its own.
@@ -631,6 +639,21 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
         return await condition()
+    }
+
+    /// Waits until teardown has cancelled the operation's own generation, before a test releases
+    /// the held save. The writer reads `generation.isActive` after its save, so a save released
+    /// once teardown's task is merely created, before it has run, finishes as an ordinary write
+    /// and the test sees no cancellation: wait on an operation's own cancellation, never on
+    /// starting teardown (`AttachmentAccountWorkRegistry.cancelAndAwaitAll`). Released at once,
+    /// `testFinalize_photoCancelledDuringTheWrite_leavesNoRow` failed on CI on 2026-12-03
+    /// (PR 670's first run: finalized, its row stored).
+    private func waitUntilTeardownCancelled(
+        _ outcome: Outcome,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        await waitUntil(file: file, line: line) { outcome.generation?.isActive == false }
     }
 
     private func waitUntil(

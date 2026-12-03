@@ -84,6 +84,71 @@ final class CalendarInvitePreviewBuilderTests: XCTestCase {
         XCTAssertEqual(result?.organizerLine, "Hosted by Brynn")
     }
 
+    /// The organizer's "Email guests" mail puts a note above the event block, and the note's
+    /// lines come first. The card's time and date tile are the event's, not a line of the note a
+    /// date was found in: it showed "Hi, A gentle reminder of our sc…" as the time, on a tile of
+    /// the day the card was built.
+    ///
+    /// Revert-check: removing the `CalendarInviteSignals.startsWithEventDate` pass in
+    /// `CalendarInvitePreviewBuilder.resolvedWhenLine` fails this: the note's second line holds
+    /// a weekday and a time (`CalendarInviteSignals.containsDateTimeSignal`), so it is taken
+    /// whatever the data detector reads in "this afternoon".
+    func testBuildPreview_noteAboveEventBlock_takesTheEventsOwnDateLine() {
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <body>
+            <div>Hi,<br>A gentle reminder of our scheduled meeting this afternoon.</div>
+            <div>Moved from Wednesday at 3:00pm, as agreed.</div>
+            <div>rgds<br>Sam</div>
+            <table><tr><td>
+                <a href="https://meet.google.com/abc-defg-hij">Join with Google Meet</a>
+                <div>Meeting link</div>
+                <div>meet.google.com/abc-defg-hij</div>
+                <div>Steering Committee - Weekly Update</div>
+                <div>Thursday Dec 3, 2026 ⋅ 4:30pm – 4:55pm (Central European Time - Berlin)</div>
+                <div>Guests</div>
+                <div>guest@example.com</div>
+            </td></tr></table>
+        </body>
+        </html>
+        """
+
+        let result = sut.buildPreview(
+            canonicalHTML: html,
+            bodyText: """
+            Hi,
+            A gentle reminder of our scheduled meeting this afternoon.
+            Moved from Wednesday at 3:00pm, as agreed.
+
+            rgds
+            Sam
+
+            Join with Google Meet
+            https://meet.google.com/abc-defg-hij
+            Steering Committee - Weekly Update
+            Thursday Dec 3, 2026 ⋅ 4:30pm – 4:55pm (Central European Time - Berlin)
+            Guests
+            guest@example.com
+            """,
+            cleanedSnippet: "Hi, A gentle reminder of our scheduled meeting this afternoon. Moved from Wednesday at 3:00pm, as agreed.",
+            senderName: "Sam Organizer",
+            senderEmail: "sam@example.com",
+            subject: "Steering Committee - Weekly Update"
+        )
+
+        XCTAssertEqual(result?.title, "Steering Committee - Weekly Update")
+        XCTAssertEqual(
+            result?.dateTimeLine,
+            "Thursday Dec 3, 2026 • 4:30pm – 4:55pm (Central European Time - Berlin)"
+        )
+        XCTAssertEqual(result?.monthSymbol, "DEC")
+        XCTAssertEqual(result?.dayNumber, "3")
+        XCTAssertEqual(result?.weekdaySymbol, "THU")
+        XCTAssertEqual(result?.locationLine, "Google Meet")
+        XCTAssertEqual(result?.organizerLine, "Hosted by Sam Organizer")
+    }
+
     func testCanBuildPreview_matchesBuildPreviewAvailability() {
         let inviteHTML = """
         <!DOCTYPE html>
