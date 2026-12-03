@@ -23,6 +23,17 @@ private final class StoredSharedDocumentLinksEntry {
     }
 }
 
+/// NSCache entry for the memoized calendar-invite note.
+private final class CalendarInviteNoteEntry {
+    let fingerprint: Int
+    let value: String?
+
+    init(fingerprint: Int, value: String?) {
+        self.fingerprint = fingerprint
+        self.value = value
+    }
+}
+
 enum MessagePreviewText {
     static func nonEmpty(_ text: String?) -> String? {
         guard let text else { return nil }
@@ -426,6 +437,47 @@ extension Message {
 
     private static let storedSharedDocumentLinksCache: NSCache<NSManagedObjectID, StoredSharedDocumentLinksEntry> = {
         let cache = NSCache<NSManagedObjectID, StoredSharedDocumentLinksEntry>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    /// The note the sender wrote above this calendar invite's event details, which the bubble
+    /// draws as a text bubble above the invite's card (`CalendarInviteNoteExtractor`, which says
+    /// how it is found). Nil for a row that is not an incoming invite, and for an invite with
+    /// no note. Own and forwarded rows never take it: the routing never cards an own row, and a
+    /// forward has its own card.
+    ///
+    /// Memoized like `isLikelyCalendarInvite`, and for the same reason: this runs once per
+    /// row-model mapping on the main actor. The gate (that flag's memo) runs ahead of the memo,
+    /// so a row that is no invite, nearly every row, never hashes its body. Keyed by objectID and
+    /// invalidated by a fingerprint of the two inputs, so an entry is only ever the value
+    /// recomputing would give.
+    var calendarInviteNote: String? {
+        guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else {
+            return nil
+        }
+
+        let bodyText = bodyText
+        let subject = subject
+        var hasher = Hasher()
+        hasher.combine(bodyText)
+        hasher.combine(subject)
+        let fingerprint = hasher.finalize()
+        if let cached = Self.calendarInviteNoteCache.object(forKey: objectID),
+           cached.fingerprint == fingerprint {
+            return cached.value
+        }
+
+        let value = CalendarInviteNoteExtractor.note(bodyText: bodyText, subject: subject)
+        Self.calendarInviteNoteCache.setObject(
+            CalendarInviteNoteEntry(fingerprint: fingerprint, value: value),
+            forKey: objectID
+        )
+        return value
+    }
+
+    private static let calendarInviteNoteCache: NSCache<NSManagedObjectID, CalendarInviteNoteEntry> = {
+        let cache = NSCache<NSManagedObjectID, CalendarInviteNoteEntry>()
         cache.countLimit = 512
         return cache
     }()

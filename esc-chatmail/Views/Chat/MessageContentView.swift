@@ -40,14 +40,29 @@ struct MessageContentView: View {
     var textMaxWidth: CGFloat?
     /// The row's prefix where this content leads the row (`MessageRowAccessibilityPolicy`),
     /// said before the label of its first element: the bubble, the forwarded card, the HTML
-    /// preview, the loading or empty placeholder, or the first shared-document card where
-    /// there is no text. Nil where the row's first attachment leads.
+    /// preview (or the calendar invite's note bubble above it), the loading or empty
+    /// placeholder, or the first shared-document card where there is no text. Nil where the
+    /// row's first attachment leads.
     var accessibilityPrefix: String?
 
     var body: some View {
         if showHTMLPreview {
-            htmlPreviewContent
-                .frame(maxWidth: style.maxBubbleWidth, alignment: message.isFromMe ? .trailing : .leading)
+            if let note = calendarInviteNoteText {
+                // A calendar invite that carries a note from its sender: the note as a text
+                // bubble, then the invite's card, as the email shows them. The note keeps the
+                // text's width cap (wider than a card's on the Mac), so it sits outside the
+                // card's frame.
+                VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 8) {
+                    textBubble(text: note)
+                        .modifier(MessageTextWidthCap(maxWidth: textMaxWidth, isFromMe: message.isFromMe))
+                        .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+                    htmlPreviewContent(prefix: nil)
+                        .frame(maxWidth: style.maxBubbleWidth, alignment: message.isFromMe ? .trailing : .leading)
+                }
+            } else {
+                htmlPreviewContent(prefix: accessibilityPrefix)
+                    .frame(maxWidth: style.maxBubbleWidth, alignment: message.isFromMe ? .trailing : .leading)
+            }
         } else {
             // Personal emails: Show as chat bubbles with text
             textContent
@@ -55,8 +70,19 @@ struct MessageContentView: View {
         }
     }
 
+    /// The sender's note above a calendar invite's card, where this row shows the card
+    /// (`MessageDisplayPolicy.calendarInviteNoteBubbleText`).
+    private var calendarInviteNoteText: String? {
+        MessageDisplayPolicy.calendarInviteNoteBubbleText(
+            showHTMLPreview: showHTMLPreview,
+            calendarInviteNote: message.calendarInviteNote
+        )
+    }
+
+    /// - Parameter prefix: the row's prefix where the preview leads the row, nil where the
+    ///   calendar invite's note bubble above it does.
     @ViewBuilder
-    private var htmlPreviewContent: some View {
+    private func htmlPreviewContent(prefix: String?) -> some View {
         // Keep shared document cards visible even when the message routes through HTML preview mode.
         VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 10) {
             EmailContentSection(
@@ -66,7 +92,7 @@ struct MessageContentView: View {
                 fullEmailOpener: fullEmailOpener,
                 sourceRevision: sourceRevision
             )
-            .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+            .modifier(MessageRowAccessibilityLabel(prefix: prefix))
 
             if !sharedDocumentLinks.isEmpty {
                 sharedDocumentCards(prefix: nil)

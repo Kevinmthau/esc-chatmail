@@ -285,6 +285,12 @@ struct ChatMessageRowModel: Equatable {
     /// already has the links' URLs stripped from its text and their cards below it. Their
     /// inputs are all in `loadSignatureComponents`, so a change to them also restarts the load.
     let storedSharedDocumentLinks: [SharedDocumentLink]
+    /// The note the sender wrote above a calendar invite's event details
+    /// (`Message.calendarInviteNote`), nil for every other row. Where the bubble shows the
+    /// invite's card it draws this as a text bubble above the card, from the row alone, so the
+    /// row mounts in its final form (`MessageContentView`). Its inputs (the stored body and
+    /// subject) are read when the row is mapped; no load publishes it.
+    let calendarInviteNote: String?
     /// Precomputed so MessageBubble body recomputation does not hash message text.
     let loadSignatureComponents: MessageBubbleLoadSignatureComponents
     /// The transcript's view identity, shared by an optimistic reply and its
@@ -477,6 +483,7 @@ enum ChatMessageRowModelMapper {
             forwardedDisplaySubject: message.forwardedDisplaySubject,
             outgoingForwardedDisplayContent: message.outgoingForwardedDisplayContent,
             storedSharedDocumentLinks: message.storedSharedDocumentLinks,
+            calendarInviteNote: message.calendarInviteNote,
             loadSignatureComponents: MessageBubbleLoadSignatureComponents(
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyTextValue,

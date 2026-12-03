@@ -150,6 +150,15 @@ struct CalendarInvitePreviewBuilder {
             return subjectDateLine
         }
 
+        // The event's own date line ("Thursday Dec 3, 2026 ⋅ 4:30pm – 4:55pm") ahead of any
+        // other line a date is found in. An organizer's note sits above the event in the body
+        // ("A gentle reminder of our scheduled meeting this afternoon."), its lines come first,
+        // and the data detector reads "this afternoon" as a date: the card showed the note's
+        // first line as the event's time, on a date tile of the day the card was built.
+        for line in lines where CalendarInviteSignals.startsWithEventDate(line) {
+            return line
+        }
+
         for line in lines where looksLikeDateTime(line) {
             return line
         }
@@ -342,22 +351,7 @@ struct CalendarInvitePreviewBuilder {
     }
 
     private func subjectTitle(from subject: String?) -> String? {
-        let normalizedSubject = normalizedText(subject)
-        guard !normalizedSubject.isEmpty else {
-            return nil
-        }
-
-        let strippedPrefix = normalizedSubject.replacingOccurrences(
-            of: #"^(?:updated\s+invitation|invitation|canceled|cancelled):\s*"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-
-        if let range = strippedPrefix.range(of: " @ ") {
-            return String(strippedPrefix[..<range.lowerBound])
-        }
-
-        return strippedPrefix
+        CalendarInviteSignals.eventTitle(fromSubject: subject)
     }
 
     private func subjectDateLine(from subject: String?) -> String? {
