@@ -25,7 +25,7 @@ final class TargetedConcurrencyWorkflowSourceTests: XCTestCase {
         XCTAssertEqual(topLevelBlock("on", in: code), [
             "on:",
             "  schedule:",
-            "    - cron: '23 3 * * 0'",
+            "    - cron: '23 11 * * 0'",
             "  workflow_dispatch:"
         ])
         XCTAssertEqual(code.filter { $0.hasPrefix("on:") }.count, 1)
@@ -35,35 +35,34 @@ final class TargetedConcurrencyWorkflowSourceTests: XCTestCase {
         }
     }
 
-    /// Advisory: no other workflow runs or waits on it, it writes nothing, and it shares no
-    /// concurrency group (a group named like ci.yml's would cancel CI runs).
-    // Revert-check: fails if ci.yml (or web.yml) starts running the inventory, a targeted
-    // build or another workflow file; if `ship-gate` needs anything beyond ci.yml's three
-    // build and test jobs; if the workflow is given any write permission; or if it gains a
-    // concurrency group.
-    func testWorkflow_isAdvisory_readOnly_withoutAConcurrencyGroup_andNoOtherWorkflowRunsOrNeedsIt() throws {
+    /// Advisory: no other workflow runs it, it writes nothing, and it shares no concurrency
+    /// group, at the top or on its job (a group named like ci.yml's would cancel CI runs).
+    /// `needs` cannot name another workflow's job, so `ship-gate` cannot wait on it
+    /// (`ReleaseGateWorkflowSourceTests` pins what `ship-gate` needs).
+    // Revert-check: fails if any other workflow file (ci.yml, web.yml or a new one) runs the
+    // inventory, a targeted build or another workflow file; if the workflow is given any write
+    // permission; or if it, or its job, gains a concurrency group.
+    func testWorkflow_isAdvisory_readOnly_withoutAConcurrencyGroup_andNoOtherWorkflowRunsIt() throws {
         let workflow = try repositorySource(workflowPath)
         XCTAssertTrue(workflow.contains("\npermissions:\n  contents: read\n"))
         XCTAssertFalse(workflow.contains(": write"))
         XCTAssertFalse(workflow.contains("write-all"))
         let code = try codeLines(workflowPath)
-        XCTAssertTrue(topLevelBlock("concurrency", in: code).isEmpty)
+        XCTAssertFalse(code.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("concurrency:") })
         XCTAssertFalse(code.contains { $0.contains("cancel-in-progress") })
         // One job, and it only builds and reports.
         XCTAssertEqual(topLevelBlock("jobs", in: code).filter { $0.hasPrefix("  ") && !$0.hasPrefix("   ") }, ["  inventory:"])
 
+        let workflows = try repositoryFilePaths(under: ".github/workflows", withExtensions: ["yml", "yaml"])
+        XCTAssertTrue(workflows.contains(workflowPath), "\(workflows)")
+        XCTAssertTrue(workflows.contains(".github/workflows/ci.yml"), "\(workflows)")
         // Their code, not their comments: a comment may name this workflow.
-        for other in [".github/workflows/ci.yml", ".github/workflows/web.yml"] {
+        for other in workflows where other != workflowPath {
             let source = try codeLines(other).joined(separator: "\n")
             XCTAssertFalse(source.contains("targeted-concurrency"), other)
             XCTAssertFalse(source.contains("SWIFT_STRICT_CONCURRENCY"), other)
             XCTAssertFalse(source.contains("uses: ./.github/workflows/"), other)
         }
-        let ci = try repositorySource(".github/workflows/ci.yml")
-        let needs = ci.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix("needs:") }
-        XCTAssertEqual(needs, ["needs: [test, build-macos, build-release-ios]"])
     }
 
     /// Warnings as errors goes off, and targeted on, for this build's command line alone.
@@ -71,8 +70,8 @@ final class TargetedConcurrencyWorkflowSourceTests: XCTestCase {
     /// else), and an incremental build's count means nothing.
     // Revert-check: fails if the job stops going through the script, the script stops passing
     // either override, building for testing (app and tests) or using a DerivedData of its own,
-    // stops refusing a directory that is not empty, or if either xcconfig stops treating
-    // warnings as errors.
+    // stops refusing a directory that is not empty, or if either xcconfig or the project sets
+    // SWIFT_TREAT_WARNINGS_AS_ERRORS to anything but YES (for any SDK or configuration).
     func testInventory_overridesBothSettingsOnItsOwnCommandLineOnly_fromACleanDerivedData() throws {
         let code = try codeLines(workflowPath)
         let runs = code.map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.contains("targeted-concurrency-inventory.sh") }
@@ -100,7 +99,28 @@ final class TargetedConcurrencyWorkflowSourceTests: XCTestCase {
         for xcconfig in ["esc-chatmail/Configuration/Debug.xcconfig", "esc-chatmail/Configuration/Release.xcconfig"] {
             let settings = try repositorySource(xcconfig)
             XCTAssertTrue(settings.contains("SWIFT_TREAT_WARNINGS_AS_ERRORS = YES"), xcconfig)
-            XCTAssertFalse(settings.contains("SWIFT_TREAT_WARNINGS_AS_ERRORS = NO"), xcconfig)
+        }
+        // Every assignment is YES, conditional ones included (an xcconfig's
+        // `SWIFT_TREAT_WARNINGS_AS_ERRORS[sdk=…] = NO`, the project's quoted
+        // `"SWIFT_TREAT_WARNINGS_AS_ERRORS[sdk=…]" = NO;`): a target-level setting in the
+        // project beats the xcconfig.
+        for path in [
+            "esc-chatmail/Configuration/Debug.xcconfig",
+            "esc-chatmail/Configuration/Release.xcconfig",
+            "esc-chatmail.xcodeproj/project.pbxproj"
+        ] {
+            let values = try repositorySource(path).components(separatedBy: "\n")
+                .map { line in
+                    // The condition's brackets hold an `=` of their own.
+                    line.replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \t\""))
+                }
+                .filter { $0.hasPrefix("SWIFT_TREAT_WARNINGS_AS_ERRORS") }
+                .map { line in
+                    String(line.split(separator: "=", maxSplits: 1).dropFirst().first ?? "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \t;\""))
+                }
+            XCTAssertFalse(values.contains { $0 != "YES" }, "\(path): \(values)")
         }
     }
 

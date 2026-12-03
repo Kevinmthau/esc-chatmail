@@ -4,10 +4,11 @@
 Used by Scripts/targeted-concurrency-inventory.sh (CONCURRENCY.md, "Build-setting ratchet";
 architecture review 2026-11, concurrency-model#6). A diagnostic is a line of the form
 `<path>:<line>:<column>: warning|error: <message>`. xcodebuild can print one diagnostic more
-than once (a file compiled for two jobs, a message repeated by the build summary), so each
-is counted once by its key, `<path>:<line>: <message>`, where the path is taken from the
-repository's root. The column is not in the key, so two warnings with one message on one
-line (a declaration naming `CNContact` twice) count once.
+than once (one batch compile printing a warning twice, or a whole-module task and a batch
+compile both printing it), so each is counted once by its key, `<path>:<line>: <message>`,
+where the path is taken from the repository's root. The column is not in the key, so one
+message reported at two columns of a line counts once: `Task.detached { … }` returning a
+`CNContact` is reported at `Task` and again at `detached`.
 
 Diagnostics are bucketed by where the file is: `esc-chatmail/` is the app target,
 `esc-chatmailTests/` the test target, and anything else (a package checkout, a generated
@@ -140,7 +141,8 @@ def render_summary(warnings, errors, build_status):
     else:
         lines.append(
             f"Build: **failed** (xcodebuild exit {build_status}). A failed build stops early, "
-            "so the counts below are partial; `errors.txt` in the artifact lists the errors."
+            "so the counts below are partial. `errors.txt` in the artifact lists the errors the "
+            "compiler placed in a file; a failure of xcodebuild itself is only in the build log."
         )
     lines += ["", "Toolchain:", "", "```"] + toolchain() + ["```", ""]
     lines += [
