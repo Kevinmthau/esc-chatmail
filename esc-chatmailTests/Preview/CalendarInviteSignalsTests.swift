@@ -123,6 +123,67 @@ final class CalendarInviteSignalsTests: XCTestCase {
         XCTAssertTrue(answer)
         XCTAssertLessThan(elapsed, .milliseconds(500))
     }
+
+    // MARK: - The event's date line
+
+    /// A line that opens with an event's date as Google Calendar writes it, weekday first and
+    /// with a year, in either order its locales use, counts; a day with no year, a date mid
+    /// sentence and a note's "this afternoon" do not. The card's time line prefers such a line
+    /// to the note's lines above it (`CalendarInvitePreviewBuilder`), and it ends a note
+    /// (`CalendarInviteNoteExtractor`).
+    ///
+    /// Revert-check: dropping the `.anchored` option in `CalendarInviteSignals.startsWithEventDate`
+    /// fails the mid-sentence case; dropping the day-first pattern from `eventDateRegexes` fails
+    /// the "Thursday 3 Dec 2026" case.
+    func testStartsWithEventDate_googleDateLinesOnly() {
+        let counted = [
+            "Thursday Dec 3, 2026 ⋅ 4:30pm – 4:55pm (Central European Time - Berlin)",
+            "Thursday Dec 3, 2026 · 4:30pm – 4:55pm",
+            "Thu Dec 3, 2026",
+            "Monday, May 5, 2026 • 9:00am – 9:30am",
+            "Thursday 3 Dec 2026 ⋅ 16:30 – 16:55",
+            "  friday apr 24, 2026"
+        ]
+        let notCounted = [
+            "A gentle reminder of our scheduled meeting this afternoon.",
+            "Hi, A gentle reminder of our scheduled meeting this afternoon.",
+            "See you Thursday Dec 3, 2026 at 4:30pm",
+            "Thursday Dec 3",
+            "Thursday at 4:30pm",
+            "Monday mornings work best",
+            ""
+        ]
+
+        for line in counted {
+            XCTAssertTrue(CalendarInviteSignals.startsWithEventDate(line), line)
+        }
+        for line in notCounted {
+            XCTAssertFalse(CalendarInviteSignals.startsWithEventDate(line), line)
+        }
+    }
+
+    /// The title an invite's subject names, which the card shows and which opens the event block
+    /// below a note: Google's prefixes and its " @ date" are not part of it, and a subject with
+    /// neither is the title whole.
+    ///
+    /// Revert-check: removing the " @ " cut in `CalendarInviteSignals.eventTitle(fromSubject:)`
+    /// fails the first assertion; removing the prefix pattern fails the first two.
+    func testEventTitle_stripsInvitePrefixAndDate() {
+        XCTAssertEqual(
+            CalendarInviteSignals.eventTitle(fromSubject: "Invitation: Board sync @ Mon May 5, 2026 9am - 9:30am (EDT)"),
+            "Board sync"
+        )
+        XCTAssertEqual(
+            CalendarInviteSignals.eventTitle(fromSubject: "Updated invitation: Board sync"),
+            "Board sync"
+        )
+        XCTAssertEqual(
+            CalendarInviteSignals.eventTitle(fromSubject: "Steering Committee - Weekly Update"),
+            "Steering Committee - Weekly Update"
+        )
+        XCTAssertNil(CalendarInviteSignals.eventTitle(fromSubject: nil))
+        XCTAssertNil(CalendarInviteSignals.eventTitle(fromSubject: "   "))
+    }
 }
 
 /// Texts of the date-and-time rule's pieces in random order, seeded so a failure reproduces.

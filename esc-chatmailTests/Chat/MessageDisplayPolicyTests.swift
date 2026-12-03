@@ -1394,4 +1394,31 @@ final class MessageDisplayPolicyTests: XCTestCase {
             "The load is the authority once it has published"
         )
     }
+
+    // MARK: - Calendar invite note
+
+    /// A calendar invite's row that shows the card draws the sender's note above it as a text
+    /// bubble. A row that is a text bubble draws no second one: its text is the whole body, the
+    /// note included. A blank note is no note.
+    ///
+    /// Revert-check: dropping the `showHTMLPreview` guard in
+    /// `MessageDisplayPolicy.calendarInviteNoteBubbleText` fails the second assertion; returning
+    /// nil fails the first.
+    func testCalendarInviteNoteBubbleText_onlyBesideTheCard() {
+        let note = "Hi,\nA gentle reminder of our meeting this afternoon."
+
+        XCTAssertEqual(
+            MessageDisplayPolicy.calendarInviteNoteBubbleText(showHTMLPreview: true, calendarInviteNote: note),
+            note
+        )
+        XCTAssertNil(
+            MessageDisplayPolicy.calendarInviteNoteBubbleText(showHTMLPreview: false, calendarInviteNote: note)
+        )
+        XCTAssertNil(
+            MessageDisplayPolicy.calendarInviteNoteBubbleText(showHTMLPreview: true, calendarInviteNote: nil)
+        )
+        XCTAssertNil(
+            MessageDisplayPolicy.calendarInviteNoteBubbleText(showHTMLPreview: true, calendarInviteNote: " \n ")
+        )
+    }
 }

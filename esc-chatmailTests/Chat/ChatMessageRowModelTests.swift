@@ -218,6 +218,67 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(row.fallbackPreviewText, "Here are the two PDFs.")
     }
 
+    // MARK: - Calendar invite note
+
+    /// An incoming calendar invite with a note from its sender carries the note, so its bubble
+    /// mounts with the note's text bubble above the card. The user's own invite and a forward
+    /// carry none (the routing never cards an own row, and a forward has its own card), and
+    /// neither does a row that is no invite, whatever its body says.
+    ///
+    /// Revert-check: mapping `calendarInviteNote: nil` in `ChatMessageRowModelMapper.map` fails
+    /// the incoming row's note assertion; dropping the `isFromMe` or `isForwardedEmail` guard in
+    /// `Message.calendarInviteNote(isLikelyCalendarInvite:)` fails the own or the forwarded row's.
+    ///
+    /// HONEST SCOPE: the row that is no invite (its body has a line that opens an event block,
+    /// so the extractor alone would find a note) gets none whether or not
+    /// `Message.calendarInviteNote(isLikelyCalendarInvite:)` asks the flag. The flag gates the
+    /// cost: nearly every row is no invite, and it keeps them from hashing their bodies again.
+    /// The card check (`CalendarInviteNoteExtractor.noteBesideInviteCard`) refuses such a row
+    /// too, and is pinned in `CalendarInviteNoteExtractorTests`.
+    func testMap_incomingCalendarInviteWithNote_carriesTheNote() throws {
+        let body = """
+        Please read the memo before we meet.
+
+        Join with Google Meet
+        https://meet.google.com/abc-defg-hij
+        Board sync
+        Monday May 5, 2026 ⋅ 9:00am – 9:30am (Eastern Time - New York)
+        """
+        let incoming = MessageBuilder()
+            .withId("row-model-invite-note-\(UUID().uuidString)")
+            .withSubject("Board sync")
+            .withBody(body)
+            .withSnippet("Please read the memo before we meet.")
+            .build(in: viewContext)
+        let own = MessageBuilder()
+            .withId("row-model-invite-note-own-\(UUID().uuidString)")
+            .withSubject("Board sync")
+            .withBody(body)
+            .fromMe()
+            .build(in: viewContext)
+        let forwarded = MessageBuilder()
+            .withId("row-model-invite-note-forwarded-\(UUID().uuidString)")
+            .withSubject("Fwd: Board sync")
+            .withBody(body)
+            .build(in: viewContext)
+        let notAnInvite = MessageBuilder()
+            .withId("row-model-invite-note-plain-\(UUID().uuidString)")
+            .withSubject("Lunch")
+            .withBody("Lunch tomorrow?\n\nJoin with Google Meet")
+            .build(in: viewContext)
+        try viewContext.obtainPermanentIDs(for: [incoming, own, forwarded, notAnInvite])
+        try viewContext.save()
+
+        let incomingRow = ChatMessageRowModelMapper.map(incoming)
+        XCTAssertTrue(incomingRow.isLikelyCalendarInvite)
+        XCTAssertEqual(incomingRow.calendarInviteNote, "Please read the memo before we meet.")
+        XCTAssertNil(ChatMessageRowModelMapper.map(own).calendarInviteNote)
+        XCTAssertNil(ChatMessageRowModelMapper.map(forwarded).calendarInviteNote)
+        let notAnInviteRow = ChatMessageRowModelMapper.map(notAnInvite)
+        XCTAssertFalse(notAnInviteRow.isLikelyCalendarInvite)
+        XCTAssertNil(notAnInviteRow.calendarInviteNote)
+    }
+
     // MARK: - Stored shared-document links
 
     /// A row whose stored fields decide its shared-document links carries them, so its bubble

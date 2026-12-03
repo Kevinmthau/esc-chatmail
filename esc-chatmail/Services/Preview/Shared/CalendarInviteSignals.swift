@@ -120,6 +120,70 @@ enum CalendarInviteSignals {
         return false
     }
 
+    /// Whether `line` opens with an event's date as Google Calendar writes it, weekday first,
+    /// in the two orders its locales use: "Thursday Dec 3, 2026 ⋅ 4:30pm – 4:55pm" and
+    /// "Thursday 3 Dec 2026 ⋅ 16:30 – 16:55". A date in the middle of a sentence ("see you
+    /// Thursday Dec 3, 2026") does not count, and neither does a day with no year ("this
+    /// afternoon", "Thursday"), which a data detector reads as a date. The card's time line
+    /// (`CalendarInvitePreviewBuilder`) prefers such a line to any other a date is found in, and
+    /// it is one of the lines that open the event block below a sender's note
+    /// (`CalendarInviteNoteExtractor`).
+    static func startsWithEventDate(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            return false
+        }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return eventDateRegexes.contains { regex in
+            regex.firstMatch(in: trimmed, options: [.anchored], range: range) != nil
+        }
+    }
+
+    private static let eventDateWeekdayPattern = #"(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?"#
+    private static let eventDateMonthPattern = #"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"#
+
+    /// Compiled once. Matched only at a line's start (`.anchored`), and every quantifier is
+    /// bounded or reads one run of letters, so a line is read once.
+    private static let eventDateRegexes: [NSRegularExpression] = {
+        let spaces = #" {1,3}"#
+        let day = #"\d{1,2}"#
+        let year = #"\d{4}\b"#
+        let comma = ",?"
+        let monthFirst: [String] = [
+            eventDateWeekdayPattern, spaces, eventDateMonthPattern, spaces, day, comma, spaces, year
+        ]
+        let dayFirst: [String] = [
+            eventDateWeekdayPattern, spaces, day, spaces, eventDateMonthPattern, comma, spaces, year
+        ]
+        return [monthFirst.joined(), dayFirst.joined()].compactMap { pattern in
+            try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        }
+    }()
+
+    /// The event's title as an invite's subject names it: "Invitation: Board sync @ Mon May 5,
+    /// 2026 9am" is "Board sync", and a subject with no prefix and no " @ " is the title whole
+    /// (the organizer's "Email guests" mail). Nil for no subject. The card's title
+    /// (`CalendarInvitePreviewBuilder`) and the line that opens the event block below a
+    /// sender's note (`CalendarInviteNoteExtractor`) both read it.
+    static func eventTitle(fromSubject subject: String?) -> String? {
+        let normalizedSubject = normalizedSignalText(subject)
+        guard !normalizedSubject.isEmpty else {
+            return nil
+        }
+
+        let strippedPrefix = normalizedSubject.replacingOccurrences(
+            of: #"^(?:updated\s+invitation|invitation|canceled|cancelled):\s*"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+
+        if let range = strippedPrefix.range(of: " @ ") {
+            return String(strippedPrefix[..<range.lowerBound])
+        }
+
+        return strippedPrefix
+    }
+
     static func normalizedSignalText(_ text: String?) -> String {
         guard let text else {
             return ""

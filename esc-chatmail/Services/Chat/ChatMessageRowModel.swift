@@ -285,6 +285,13 @@ struct ChatMessageRowModel: Equatable {
     /// already has the links' URLs stripped from its text and their cards below it. Their
     /// inputs are all in `loadSignatureComponents`, so a change to them also restarts the load.
     let storedSharedDocumentLinks: [SharedDocumentLink]
+    /// The note the sender wrote above a calendar invite's event details
+    /// (`Message.calendarInviteNote(isLikelyCalendarInvite:)`), nil for every other row and for
+    /// an invite whose stored text does not build the invite's card. Where the bubble shows the
+    /// invite's card it draws this as a text bubble above the card, from the row alone, so the
+    /// row mounts in its final form (`MessageContentView`). Its inputs (the stored body and
+    /// subject) are read when the row is mapped; no load publishes it.
+    let calendarInviteNote: String?
     /// Precomputed so MessageBubble body recomputation does not hash message text.
     let loadSignatureComponents: MessageBubbleLoadSignatureComponents
     /// The transcript's view identity, shared by an optimistic reply and its
@@ -424,6 +431,9 @@ enum ChatMessageRowModelMapper {
             personDisplayName: senderPerson?.displayName
         )
         let effectiveSenderEmail = sender.email
+        // Read once: the flag's memo hashes the row's body for its fingerprint, and the
+        // calendar invite's note is gated on it too.
+        let isLikelyCalendarInvite = message.isLikelyCalendarInvite
         let fallbackPreviewText = resolvedFallbackPreviewText(
             cleanedSnippet: message.cleanedSnippet,
             snippet: message.snippet,
@@ -458,7 +468,7 @@ enum ChatMessageRowModelMapper {
             isNewsletter: message.isNewsletter,
             hasHTMLSource: message.hasHTMLSource,
             isForwardedEmail: message.isForwardedEmail,
-            isLikelyCalendarInvite: message.isLikelyCalendarInvite,
+            isLikelyCalendarInvite: isLikelyCalendarInvite,
             storedRichContentVerdict: storedRichContentVerdict,
             knownRichContentVerdict: knownRichContentVerdict(
                 stored: storedRichContentVerdict,
@@ -477,6 +487,7 @@ enum ChatMessageRowModelMapper {
             forwardedDisplaySubject: message.forwardedDisplaySubject,
             outgoingForwardedDisplayContent: message.outgoingForwardedDisplayContent,
             storedSharedDocumentLinks: message.storedSharedDocumentLinks,
+            calendarInviteNote: message.calendarInviteNote(isLikelyCalendarInvite: isLikelyCalendarInvite),
             loadSignatureComponents: MessageBubbleLoadSignatureComponents(
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyTextValue,

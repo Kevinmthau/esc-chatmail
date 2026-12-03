@@ -304,6 +304,24 @@ enum MessageDisplayPolicy {
         hasLoadedContent ? loaded : stored
     }
 
+    /// The text of the bubble a calendar invite's row draws above the invite's card: the note
+    /// its sender wrote above the event (`ChatMessageRowModel.calendarInviteNote`), only where
+    /// the row shows the card. The card used to stand alone, and the note was seen only in the
+    /// original email (or, worse, its first line as the card's time).
+    ///
+    /// Not where the row is a text bubble (a reply subject, an own row): that bubble's text is
+    /// the whole body, note included. Decided from the row and the routing alone, both known at
+    /// mount, so the note is there from the row's first layout and no load adds it later.
+    static func calendarInviteNoteBubbleText(
+        showHTMLPreview: Bool,
+        calendarInviteNote: String?
+    ) -> String? {
+        guard showHTMLPreview else {
+            return nil
+        }
+        return MessagePreviewText.nonEmpty(calendarInviteNote)
+    }
+
     static func isTrustedTransactionalSender(_ senderEmail: String?) -> Bool {
         PreviewTextUtilities.senderDomain(
             senderEmail,
