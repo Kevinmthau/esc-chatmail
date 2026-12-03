@@ -1,6 +1,6 @@
 # Plan: replace the web app with a Mac app
 
-Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-11-13): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is built and merged except for what its entries mark "Not built" or "Left out".** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phases 3 and 4 have not started. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
+Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phase 3 has started.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3's parity gaps are closed and its re-ranking of the scalability review is written (see Phase 3); Phase 4 has not started. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
 
 ## Summary
 
@@ -199,7 +199,7 @@ After PR 371 the Mac app compiled with 0 errors. PRs B, D and E were compile-che
 
 - **BGTasks.** `BGTaskScheduler` and every `BG*Task` type are `API_UNAVAILABLE(macos)` (checked in the macOS 27.2 SDK headers).
   - Put the BGTask layer behind `#if os(iOS)`.
-  - Give `BackgroundTaskScheduling`, which is already a protocol, an `NSBackgroundActivityScheduler` implementation for the three database-maintenance jobs (vacuum, analyze, cleanup).
+  - Give `BackgroundTaskScheduling`, which is already a protocol, an `NSBackgroundActivityScheduler` implementation for the three database-maintenance jobs (vacuum, analyze, cleanup). The weekly VACUUM was retired later on both platforms (`docs/scalability-review.md`, `weekly-full-vacuum-wal`), so the Mac schedules analyze and cleanup only (`DatabaseMaintenanceService`).
 - **When sync runs.** Today a `.background` scene phase stops foreground sync and schedules the BGTasks (`handleScenePhaseChange` in `esc_chatmailApp.swift`). On the Mac:
   - Start the foreground sync session when `initializeApp()` finishes, and keep it running until the app quits.
   - Sync immediately when the app becomes active and when the Mac wakes.
@@ -418,12 +418,7 @@ Use the `hitTest` override for every non-interactive web view. Like `isUserInter
 
 ## Phase 2: make it a Mac app
 
-**Status (2026-11-13).** Every entry below is built and merged unless it says otherwise; the newest PR is 420. Not built:
-
-- Space to open Quick Look on an attachment, and Escape to leave selection.
-- A sync button in the toolbar. Sync is the Cmd-R command only.
-- Attaching a dropped file to a Forward or a new email. They have no attachment picker and refuse the drop; the New Message sheet takes one (PR 419).
-- The optional items at the end.
+**Status (2026-12-03): finished.** Every entry below is built and merged unless it says otherwise; the newest PR is 420. What was still not built on 2026-11-13 will not be: Kevin decided on 2026-12-03 that none of it is needed, and it was taken out of this plan. That was Space to open Quick Look on an attachment, Escape to leave a selection, a sync button in the toolbar (Get New Mail stays the Cmd-R command), attaching a file dropped on a Forward (Forward still refuses one), and the optional items: an unread count on the Dock icon or in a `MenuBarExtra`, new-mail notifications, and printing.
 
 Almost none of it has been seen in the app. Each entry has its own list of what to check there.
 
@@ -500,11 +495,9 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
       - With several rows selected, one of them unread: all become read. Pressed again: all become unread.
       - With a search hiding the open chat's row, the item's title can be a step behind, because the sidebar updates on changes to the rows it shows. The action is still right.
     - **Left out.** Mark as Read / Mark as Unread in the right-click menu of several selected rows, which still offers only Archive and Report Spam.
-  - Space opens Quick Look on an attachment; Escape leaves selection. **Not built.** A click on an attachment opens Quick Look. Space needs an attachment to be selected first, and nothing in the transcript can be selected.
   - Return sends; Option-Return or Shift-Return adds a new line. **Built** in the reply field (`ReplyFieldKeyPolicy`; `docs/mac-imessage-ui-plan.md`, PR 5).
-- **Toolbar.** New message, sync and search go in the window toolbar.
-  - **Built:** New Message, at the chat column's leading edge. Search is the sidebar's own field, as in Messages.
-  - **Not built:** a sync button. Sync is the Cmd-R menu command only; Messages' toolbar has nothing like it.
+- **Toolbar.** New message and search go in the window toolbar.
+  - **Built:** New Message, at the chat column's leading edge. Search is the sidebar's own field, as in Messages. Get New Mail is the Cmd-R menu command only; Messages' toolbar has no sync button either.
 - **Selection.** **Built** (`docs/mac-imessage-ui-plan.md`, PR 1).
   - `List(selection:)` with Shift-click and Cmd-click drives the existing selection service and batch actions.
   - Rows and message bubbles get right-click menus.
@@ -730,22 +723,29 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
       - `DESTINATION='platform=macOS' ./Scripts/codex-test.sh` on this branch with `main` merged in (PRs 384 and 385): 247 tests in 22 suites, 0 failures.
       - The host was the signed `MushMail.app`, which passed the script's sandbox check, and its process was `MushMail`.
       - Only the test host was launched. The app itself has still not been launched under the new name.
-- **Optional:**
-  - An unread count on the Dock icon or in a `MenuBarExtra`.
-  - New-mail notifications. Neither iOS nor the web app has them today.
-  - Printing.
 
 ## Phase 3: parity, then daily use
 
-**Status (2026-11-13): not started.** Phase 2 built some of the desktop input behaviors ahead of it: Return sends in the reply field, and rows, bubbles and attachments have right-click menus.
+**Status (2026-12-03): started.** The parity gaps are closed without new code (below), and the iOS items of the scalability review are re-ranked for the Mac. The two weeks of daily use are Kevin's to call.
 
-- **Close the parity gaps:** the desktop input behaviors. The From: alias picker is not built (decision 5).
+- **Close the parity gaps: closed 2026-12-03.** The web app's desktop input ("What the web app is today"), item by item. None of it has been seen in the app.
+  - **Return sends and Shift-Return adds a new line:** built in Phase 2, in the reply field (`ReplyFieldKeyPolicy`; Option-Return adds one too).
+  - **Right-click opens menus:** built in Phase 2, on rows, bubbles and attachments.
+  - **Arrow keys move through the list:** the sidebar's own `List(selection:)` does it, and Shift-arrow extends the selection (measured in the spike, `docs/mac-imessage-ui-plan.md`, "Spike results"). A chat opened by an arrow key leaves the keyboard with the list (`ChatComposerPolicy.focusesFieldWhenChatAppears`, told by `ChatAppearanceTrigger`), so the next arrow key moves on.
+  - **Arrow keys page through a message's attachments:** the system Quick Look panel's own. A click on an attachment gives the panel every attachment of its message (`AttachmentGridView.presentQuickLook`, `QuickLookPresentation.itemURLs`, `AttachmentQuickLookModifier`). Read from the code, not measured.
+  - **Escape leaves selection:** not built, by Kevin's call (2026-12-03; Phase 2's status). The Mac has no selection mode to leave: several rows are selected with Shift- and Command-click.
+  - **The From: alias picker:** not built (decision 5).
 - **Re-rank the iOS items in `docs/scalability-review.md`.** They now apply to the Mac too, and a desktop app that stays open all day runs the 60 s sync loop for hours.
-- **Use the Mac app as your only desktop mail client for about two weeks.** Leave the web app online but unused.
+  - **Done 2026-12-03,** by reading the docs and the code; nothing was measured. The ranking is that review's section "Re-ranked for the Mac, 2026-12-03". The items that matter most on the Mac are open:
+    - The store-wide maintenance passes run about five times a day, because the daily cleanup job runs them again without marking their 6-hour cadence.
+    - An open chat reloads its latest window on the main thread for each change.
+    - Several in-memory maps are never emptied on the Mac, which has no background trim.
+  - Building any of them is not part of this phase. Each would be a change of its own.
+- **Use the Mac app as your only desktop mail client for about two weeks.** Leave the web app online but unused. Kevin's to call; nothing in this document records when it started or ended. Decision 4, when to delete `web/`, waits on it.
 
 ## Phase 4: retire the web app
 
-**Status (2026-11-13): not started.** `web/`, `.github/workflows/web.yml` and `.claude/launch.json` are still in the repository, and decision 4 is open. The Netlify site, the DNS record and the OAuth client were not looked at.
+**Status (2026-12-03): not started.** `web/`, `.github/workflows/web.yml` and `.claude/launch.json` are still in the repository, and decision 4 is open. The Netlify site, the DNS record and the OAuth client were not looked at.
 
 Do these steps in order. Everything before the DNS and OAuth deletions can be undone.
 

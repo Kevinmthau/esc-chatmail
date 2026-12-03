@@ -2,6 +2,66 @@
 
 Written 2026-10-22 against `main` at `750a2448`. Read-only review; no code was changed.
 
+## Re-ranked for the Mac, 2026-12-03
+
+Phase 3 of `docs/mac-app-plan.md` asked for this: the iOS items below run on the Mac too, in an app that stays open all day. Each item's status was taken from "Suggested order" and the architecture review archive (`docs/archive/architecture-review-2026-11.md`), and every item called open here was checked by reading the code on `main` at `1a27d00a`. Nothing was run or measured, and no Mac app was launched. The web items are left out: `web/` is retired in Phase 4.
+
+**What is different on the Mac** (read from the code):
+
+- **One process lives for days, and it keeps syncing behind other apps.** The loop syncs every 60 s while the app is in front, and after quiet runs backs off to 2, 4 and at most 5 minutes while it is not (`SyncCadencePolicy.intervalMultiple`; in front is `NSApplication.isActive`). It stops only while the Mac sleeps (`AppLifecyclePolicy`). An idle Mac that is awake syncs at least 12 times an hour.
+- **No BGTasks.** The 6-hour store maintenance is a run of its own after an incremental sync, as on iOS. The daily analyze and cleanup run through `NSBackgroundActivityScheduler` (`BackgroundActivityTaskRegistry`), which runs them as scheduled; an iPhone often does not.
+- **No background trim.** `AppBackgroundEventSource` sends nothing on the Mac, so `BackgroundMemoryTrimmer` never runs there. In-memory caches are emptied only by a memory-pressure event (`MemoryPressureEventSource`), and those are rare on a Mac.
+- **No jetsam, no background-time expiry, no app refresh.** Sign-ins start with about five minutes of mail, so the re-sync items are small.
+- **Backups.** The sandboxed build marks the mailbox out of backups (`BackupExclusion`). Whether Time Machine honors the mark was not measured.
+
+**Open, highest first for a Mac that is open all day:**
+
+1. **The store-wide maintenance passes run about five times a day** ("Six-hourly store-wide maintenance runs inside the incremental sync run…"). They run every 6 hours after a sync, and again from the daily cleanup job. That job runs the same passes (`DatabaseMaintenanceService+Cleanup.swift`, `runMaintenanceCleanup`) and does not mark the 6-hour cadence, which only `runStoreMaintenanceIfDue` marks (`IncrementalCleanupSchedule.markRun`). Each pass takes the cleanup-sensitive gate that a send's optimistic creation queues on. Still open from the item's fix: the grouped-count detection and the batching. The hygiene item on `removeStaleLabels` rides along.
+2. **An open chat reloads its latest window on the main thread for each change** ("Each sync insert into an open, latest-following chat…"). Mail that sorts after the window's last row is appended in place (`tailAppendMessages`). A send's echo, or a change inside the window, reloads it on the view context, with its count and OFFSET (`reconcileWindowAfterDatasetMutation`, `loadLatestWindow(forceViewContext: true)`). On the Mac a chat stays on screen for hours.
+3. **Long-lived maps grow for the life of the process** (Hygiene, iOS: `RenderedMessageCache`'s per-message generations, `AttachmentCacheActor`'s identity index, `ParticipantRollupDependencyTracker`'s maps, `GoogleDriveSharedFileMetadataProvider.cachedMetadata`). On an iPhone the background trim and memory warnings clear some of them. On the Mac, in practice, nothing does.
+4. **The chat header's sender scan** ("Conversation row and chat header name loads run a DISTINCT sender scan…"). It is off the main thread now (`ParticipantLoader`), but still unbounded over the conversation, and its 300 s cache expires again and again in a day-long session.
+5. **The conversation list's window is never made smaller** ("Every conversation-list page, backfill and pop-back reloads…"). Keyset paging is built. A window scrolled deep stays that size for the rest of the session.
+6. **Deleting a message faults its conversation's messages** ("Any message write in a fresh context fires mailbox-sized inverse to-many faults…", what models 9 and 10 left). Each send's echo deletes the optimistic row, so every send in a large chat pays it. `ScaleHubFaultTests` keeps an expected failure for it.
+7. **Non-INBOX mail to an archived participant set makes a new epoch each run** (the item of that name). The Mac's more frequent, smaller runs make more of them. The item's own fix waits on a product decision.
+8. **The catch-up after a sleep.** Label processing costs one `perform` and several statements per history record ("History label and deletion processing…"). And one destructive record turns off the intermediate saves for its whole slice ("One destructive record anywhere in a history slice…"). A Mac that wakes after a night or a weekend replays a long slice, with the window on screen.
+
+**Open, and the same on both:**
+
+- The inline `bodyText` width and the uncapped snippet.
+- Compose autocomplete's address-book scan.
+- The rollup walks left in `updateAllRollups`.
+- The transcript's OFFSET paging. This one is lower on the Mac, where the daily ANALYZE runs, so plans have statistics.
+- Hygiene items:
+  - the pending-action queue's quadratic walk
+  - `ModificationTracker`'s copies
+  - the `isOnlyMessage` fault
+  - the better-name fan-out
+  - one avatar prefetch task per message
+  - labels created after the initial sync
+  - the unobserved `uiState`
+  - `PendingAction` rows that are never pruned
+
+**Lower on the Mac, or iOS-only:**
+
+- The app-refresh budget (iOS-only).
+- The re-sync and history-recovery items: all fixed, and Mac sign-ins start with five minutes of mail.
+- Sign-out's unlinks (fixed).
+- Backups.
+- The send records walked on the main thread at launch: a Mac app launches rarely.
+- The reconciliation cursors, except after a sleep longer than a day.
+
+**Fixed, the same on both:**
+
+- The breakers: batchModify chunking, the store-load allow-list, the fail-closed orphan sweep, and the sync context's per-page release.
+- Out-of-space handling: the ENOSPC abort, and the backoff, whose banner the Mac's sidebar shows.
+- Files: deleted-file reclamation, the HTML orphan sweep off the main actor, eviction after 90 days, and lazy attachment downloads.
+- Off the main thread: Archive, Report Spam and star, and the chat-open snapshot.
+- The Contacts index, and `ParsedEmailProvider`'s byte cap.
+
+Retired by Kevin's decision (2026-12-02): the Contacts and Other filters' membership in SQL, and a capped snippet for search.
+
+**Where this review lags the code.** Steps 1, 2 and 6 of "Suggested order" carry no "Built" note, but their fixes are in the code. Step 5 says the grouping lookahead "still runs its one-row fetch from the view body": it now reads the neighbour by ID (`previousNeighborID`, `nextNeighborID`) and uses the OFFSET fetch only as a fallback.
+
 ## Verdict
 
 **Thousands of messages: yes.** At about 15k messages the bounded paths hold. Lookups are indexed, the chat window is capped at 300 rows, the caches have count and byte limits, the initial sync only covers mail since install, and history slices commit durably. Measured costs stay in the tens of milliseconds, and the SQLite store is about 60-75 MB. The one hard failure already reachable at this size is a multi-select archive or Report Spam that covers more than 1,000 messages. Gmail rejects it, the action is silently abandoned, and the mail stays in the Gmail inbox.
