@@ -12,6 +12,8 @@ struct DocumentAttachmentFileImporter: ViewModifier {
     let onProcessingChanged: @MainActor (Bool) -> Void
     let onOperationChanged: @MainActor (Task<Void, Never>?) -> Void
     let onImportFailures: @MainActor ([String]) -> Void
+    /// A chat composer's (`DraftAttachmentRowWriter`); nil for a compose sheet.
+    let rowWriter: DraftAttachmentRowWriter?
     @Environment(\.managedObjectContext) private var viewContext
 
     func body(content: Content) -> some View {
@@ -28,7 +30,8 @@ struct DocumentAttachmentFileImporter: ViewModifier {
                     viewContext: viewContext,
                     onProcessingChanged: onProcessingChanged,
                     onOperationChanged: onOperationChanged,
-                    onImportFailures: onImportFailures
+                    onImportFailures: onImportFailures,
+                    rowWriter: rowWriter
                 )
                 .importDocuments(at: urls)
             case .failure(let error):

@@ -328,6 +328,8 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(routes.inputs, [OptimisticSendWriteRouteInputs(
             viewContextHasChanges: false,
             attachmentCount: 0,
+            isChatReply: false,
+            attachmentsAreStoredRows: true,
             anchorIsUnsaved: false,
             carriesComposeDraft: true
         )])

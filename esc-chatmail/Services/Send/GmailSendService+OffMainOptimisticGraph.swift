@@ -3,9 +3,10 @@ import Foundation
 
 /// An optimistic send's graph built and saved off the main actor (architecture review 2026-11,
 /// concurrency-model#3 step 3, Part B): the writer path `OptimisticSendWriteRoutePolicy` takes
-/// for a send that names only stored rows and adds no attachment, with nothing unsaved in the
-/// view context. Every other send takes today's path, `createOptimisticMessageWithoutCleanupInterleaving`,
-/// unchanged.
+/// for a send that names only stored rows, with nothing unsaved in the view context, and adds no
+/// attachment unless it is a chat reply's, whose files' rows its composer has stored
+/// (`DraftAttachmentRowWriter`; concurrency-model#3 (D)). Every other send takes today's path,
+/// `createOptimisticMessageWithoutCleanupInterleaving`, unchanged.
 ///
 /// Measured on the iOS 27.0 simulator with the S2 store (120,000 messages), main at a6d8a114: an
 /// optimistic send to a new recipient, repeated every 5 ms while another context saved a change
@@ -23,6 +24,8 @@ import Foundation
 ///   archived conversation, hashed with `AliasManager.getAliases(from:)` read on the view context
 ///   before the write;
 /// - `hasInbox` is never set;
+/// - a chat reply's attachments become the message's, `queued`, and the message `hasAttachments`;
+///   a row the store no longer has fails the graph, as the view-context path's save does;
 /// - the deterministic Message-ID, the From identity and the stamp (`OptimisticSendStampPolicy`);
 /// - the `OutboundSendMutationRecord`, its rollback snapshot (read from the store's committed
 ///   values, as the view context's are after `adoptStoredArchiveState`) and the envelope, and a
@@ -43,6 +46,8 @@ extension GmailSendService {
         let body: String
         let subject: String?
         let threadId: String?
+        /// The send's attachments, stored rows all (`OptimisticSendWriteRouteInputs.attachmentsAreStoredRows`).
+        let attachmentObjectIDs: [NSManagedObjectID]
         /// Already trimmed (`optimisticChatPreviewText`).
         let chatPreviewText: String?
         /// `senderEmail ?? authSession.userEmail`.
@@ -87,8 +92,11 @@ extension GmailSendService {
     func writeOptimisticGraphOffMain(_ request: OffMainOptimisticGraphRequest) async throws -> OptimisticSendHandle {
         let graph: OffMainOptimisticGraph
         do {
+            let willSave = offMainGraphWillSave
             graph = try await ViewContextMergingWriter(viewContext: viewContext).write { context in
-                try Self.buildOptimisticGraph(request, in: context)
+                let graph = try Self.buildOptimisticGraph(request, in: context)
+                willSave?(context)
+                return graph
             }
         } catch OffMainOptimisticGraphFailure.conversationNotFound {
             Log.error("Failed to resolve existing conversation for optimistic message", category: .message)
@@ -177,7 +185,22 @@ extension GmailSendService {
             )
         }
         message.listId = conversation.listId
-        message.hasAttachments = false
+        let attachments: [Attachment]
+        do {
+            attachments = try request.attachmentObjectIDs.map { objectID in
+                guard let attachment = try context.existingObject(with: objectID) as? Attachment else {
+                    throw SendError.optimisticCreationFailed
+                }
+                return attachment
+            }
+        } catch {
+            throw OffMainOptimisticGraphFailure.preparationFailed(error)
+        }
+        message.hasAttachments = !attachments.isEmpty
+        for attachment in attachments {
+            attachment.message = message
+            attachment.state = .queued
+        }
         message.conversation = conversation
 
         conversation.lastMessageDate = stamp
@@ -195,8 +218,13 @@ extension GmailSendService {
             // Before the snapshot, as on the view context: its conversation URI is the row's
             // permanent one.
             try context.obtainPermanentIDs(
-                for: optimisticGraphObjects(conversation: conversation, message: message, participants: participants)
-                    .filter { $0.managedObjectContext === context && $0.objectID.isTemporaryID }
+                for: optimisticGraphObjects(
+                    conversation: conversation,
+                    message: message,
+                    attachments: attachments,
+                    participants: participants
+                )
+                .filter { $0.managedObjectContext === context && $0.objectID.isTemporaryID }
             )
         } catch {
             throw OffMainOptimisticGraphFailure.preparationFailed(error)
@@ -274,7 +302,8 @@ extension GmailSendService {
     }
 
     /// `ChatReplyDraftStore.remove(conversationID:)`, which is main-actor isolated, on
-    /// `context`: the reply's draft leaves in the graph's save, its attachments released first.
+    /// `context`: the reply's draft leaves in the graph's save, its attachments released first,
+    /// after the send's own have become the message's, as on the view-context path.
     private static func removeReplyDraft(conversationID: UUID, in context: NSManagedObjectContext) throws {
         let request = NSFetchRequest<ChatReplyDraft>(entityName: "ChatReplyDraft")
         request.predicate = NSPredicate(format: "conversationId == %@", conversationID as CVarArg)
@@ -321,13 +350,15 @@ extension GmailSendService {
         return participants
     }
 
-    /// The view-context path's `optimisticGraphObjects`, with no attachments.
+    /// The view-context path's `optimisticGraphObjects`.
     private static func optimisticGraphObjects(
         conversation: Conversation,
         message: Message,
+        attachments: [Attachment],
         participants: [MessageParticipant]
     ) -> [NSManagedObject] {
         var objects: [NSManagedObject] = [conversation, message]
+        objects.append(contentsOf: attachments)
         if let conversationParticipants = conversation.participants {
             objects.append(contentsOf: conversationParticipants)
             objects.append(contentsOf: conversationParticipants.compactMap(\.person))

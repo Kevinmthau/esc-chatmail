@@ -27,6 +27,10 @@ struct DocumentAttachmentImporter {
     var registry: AttachmentAccountWorkRegistry = .shared
     /// Whether each file must come with a security scope to be read (`SecurityScope`).
     var securityScope: SecurityScope = .required
+    /// A chat composer's (`ChatComposerState.attachmentRowWriter`): each finished file's row is
+    /// stored through it off the main actor (architecture review 2026-11, concurrency-model#3
+    /// (D)). Nil for a compose sheet, whose rows stay unsaved in the view context as before.
+    var rowWriter: DraftAttachmentRowWriter? = nil
 
     /// What the import asks of a file's security scope before it reads the file.
     enum SecurityScope: Equatable {
@@ -194,29 +198,20 @@ struct DocumentAttachmentImporter {
             pendingWrites[localId]?.previewPath = savedPreviewPath
 
             // Fill in finalized metadata for the placeholder attachment.
-            let finalFilename = finalizedFilename
-            let finalMimeType = mimeType
-            let finalizedByteSize = Int64(processedData.count)
-            let finalizedPreviewPath = savedPreviewPath
-            let finalizedWidth = width ?? 0
-            let finalizedHeight = height ?? 0
-            let finalizedPageCount = pageCount ?? 0
-            let didFinalize = await MainActor.run { () -> Bool in
-                guard generation.isActive else { return false }
-                guard let attachment = attachments.wrappedValue.first(where: { $0.id == localId }) else {
-                    return false
-                }
-
-                attachment.filename = finalFilename
-                attachment.mimeType = finalMimeType
-                attachment.byteSize = finalizedByteSize
-                attachment.localURL = originalPath
-                attachment.previewURL = finalizedPreviewPath
-                attachment.width = finalizedWidth
-                attachment.height = finalizedHeight
-                attachment.pageCount = finalizedPageCount
-                return true
-            }
+            let didFinalize = await finalizePlaceholder(
+                DraftAttachmentRowValues(
+                    id: localId,
+                    filename: finalizedFilename,
+                    mimeType: mimeType,
+                    byteSize: Int64(processedData.count),
+                    localURL: originalPath,
+                    previewURL: savedPreviewPath,
+                    width: width ?? 0,
+                    height: height ?? 0,
+                    pageCount: pageCount ?? 0
+                ),
+                generation: generation
+            )
             switch AttachmentImportFinalizationResult.resolve(
                 didFinalize: didFinalize,
                 generationIsActive: generation.isActive
@@ -239,6 +234,34 @@ struct DocumentAttachmentImporter {
         }
         if generation.isActive, !failures.isEmpty {
             await onImportFailures(failures)
+        }
+    }
+
+    /// Finishes the placeholder of a file whose bytes and preview are written: through a chat
+    /// composer's writer, which stores the row off the main actor in the placeholder's place
+    /// (`DraftAttachmentRowWriter.finalize`); else, or where it wrote nothing, in place on the
+    /// view context, unsaved, as before. Answers whether the finished row is in the composer.
+    private func finalizePlaceholder(
+        _ values: DraftAttachmentRowValues,
+        generation: AttachmentAccountWorkGeneration
+    ) async -> Bool {
+        if let rowWriter,
+           let finalized = await rowWriter.finalize(
+               values,
+               placeholderID: values.id,
+               in: attachments,
+               viewContext: viewContext,
+               generation: generation
+           ) {
+            return finalized
+        }
+        return await MainActor.run { () -> Bool in
+            guard generation.isActive else { return false }
+            guard let attachment = attachments.wrappedValue.first(where: { $0.id == values.id }) else {
+                return false
+            }
+            values.apply(to: attachment)
+            return true
         }
     }
 

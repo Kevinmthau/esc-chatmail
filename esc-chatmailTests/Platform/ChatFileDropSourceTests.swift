@@ -38,7 +38,8 @@ final class ChatFileDropSourceTests: XCTestCase {
 
         XCTAssertTrue(source.contains(
             "                recoveredReplyEnvelope: composerState.recoveredReplyEnvelope,\n"
-                + "                fileDrop: $composerState.pendingFileDrop\n"
+                + "                fileDrop: $composerState.pendingFileDrop,\n"
+                + "                attachmentRowWriter: composerState.attachmentRowWriter\n"
                 + "            )\n"
         ))
     }
@@ -55,7 +56,10 @@ final class ChatFileDropSourceTests: XCTestCase {
         )
 
         XCTAssertEqual(source.components(separatedBy: "AttachmentPicker(").count, 3)
-        XCTAssertEqual(source.components(separatedBy: "fileDrop: fileDrop\n").count, 3)
+        XCTAssertEqual(source.components(separatedBy: "fileDrop: fileDrop,\n").count, 3)
+        // And the composer's writer, which stores the files it finishes off the main actor
+        // (`DraftAttachmentRowWriter`).
+        XCTAssertEqual(source.components(separatedBy: "rowWriter: attachmentRowWriter\n").count, 3)
     }
 
     /// The picker takes a request once: it clears the request before it imports, so a view
@@ -79,7 +83,7 @@ final class ChatFileDropSourceTests: XCTestCase {
         XCTAssertEqual(source.components(separatedBy: "fileDrop.wrappedValue = nil").count, 2)
         XCTAssertEqual(source.components(separatedBy: "importDroppedFiles(drop)").count, 2)
         // A dropped file has no security scope to open, so its import must not ask for one.
-        XCTAssertTrue(source.contains("            securityScope: .ifOffered\n"))
+        XCTAssertTrue(source.contains("            securityScope: .ifOffered,\n"))
     }
 
     /// The picker is asked about the pending drop at three moments: when a drop arrives, when

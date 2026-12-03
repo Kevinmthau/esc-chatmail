@@ -19,7 +19,18 @@ final class ChatComposerState: ObservableObject {
     }
     // Dismissing the quote changes presentation, not the draft's destination.
     private(set) var replyAnchor: Message?
-    @Published var attachments: [Attachment]
+    /// Leased by `attachmentRowWriter` each time the list changes (architecture review 2026-11,
+    /// concurrency-model#3 (D)): a file's row is stored with no owner as its import finishes,
+    /// and stays so until a draft save or a send's graph takes it, so a row this composer was
+    /// handed by another (a chat opened again, a reply that came back) must be leased here
+    /// before the one that gave it lets its lease go.
+    @Published var attachments: [Attachment] {
+        didSet { attachmentRowWriter.lease(attachments) }
+    }
+    /// Stores the files this composer's imports finish (`AttachmentPicker`,
+    /// `DocumentAttachmentImporter`) off the main actor, and leases the files it holds until it
+    /// is deallocated (`DraftAttachmentRowWriter`).
+    let attachmentRowWriter: DraftAttachmentRowWriter
     @Published var isProcessingAttachments = false
     /// Files dropped on the chat that the composer's attachment picker has yet to take
     /// (`receiveDroppedFiles`). The picker clears it as it starts the import, and until then
@@ -46,12 +57,15 @@ final class ChatComposerState: ObservableObject {
     init(
         replyText: String = "",
         replyingTo: Message? = nil,
-        attachments: [Attachment] = []
+        attachments: [Attachment] = [],
+        attachmentRowWriter: DraftAttachmentRowWriter = DraftAttachmentRowWriter()
     ) {
         self.replyText = replyText
         self.replyingTo = replyingTo
         self.replyAnchor = replyingTo
+        self.attachmentRowWriter = attachmentRowWriter
         self.attachments = attachments
+        attachmentRowWriter.lease(attachments)
     }
 
     func replaceReplyTarget(_ message: Message?) {
@@ -1632,9 +1646,11 @@ final class ChatViewModel: ObservableObject {
     /// last read it, which the 350 ms debounce would save. A save read it and
     /// threw, writing nothing (`composerChangedSinceDraftRead` is set again
     /// then). Or files are still importing (`isProcessingAttachments`): a
-    /// document import finishes each file in place, which the composer does
-    /// not publish (`DocumentAttachmentImporter`), so a file it finished after
-    /// the last save is in no change until the whole import ends. A save now
+    /// document import can finish a file in place, which the composer does
+    /// not publish (`DocumentAttachmentImporter`: a placeholder an earlier
+    /// save stored, updated by `DraftAttachmentRowWriter`, or any placeholder
+    /// where that writer wrote nothing), so a file it finished after the last
+    /// save can be in no change until the whole import ends. A save now
     /// stores it, and leaves out the files still importing, as every save
     /// does.
     ///
@@ -1830,7 +1846,7 @@ final class ChatViewModel: ObservableObject {
                 replyText: composer.draft.text,
                 hasAttachments: !composer.attachments.isEmpty
             ),
-            viewContextHasChanges: viewContext.hasChanges,
+            viewContextHasChanges: viewContext.hasUnsavedObjectChanges,
             holdsAccountWorkLease: holdsAccountWorkLease
         ))
         switch route {

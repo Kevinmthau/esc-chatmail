@@ -25,6 +25,11 @@ struct AttachmentPicker: View {
     /// Files dropped on the chat, for this picker to import (`DraftFileDrop`). The picker takes
     /// each request once and clears it as it starts on it. Nothing sets one on iOS.
     var fileDrop: Binding<DraftFileDrop?> = .constant(nil)
+    /// The chat composer's (`ChatComposerState.attachmentRowWriter`): every file this picker
+    /// finishes, photo or document, is stored through it off the main actor (architecture review
+    /// 2026-11, concurrency-model#3 (D)). Nil makes the rows in the view context, unsaved, as
+    /// before.
+    var rowWriter: DraftAttachmentRowWriter? = nil
     @Environment(\.managedObjectContext) private var viewContext
     @State private var showPhotoPicker = false
     @State private var showDocumentPicker = false
@@ -71,7 +76,8 @@ struct AttachmentPicker: View {
             attachments: $attachments,
             onProcessingChanged: { isProcessing = $0 },
             onOperationChanged: { documentProcessingTask = $0 },
-            onImportFailures: { importErrorMessage = DraftAttachmentImport.failureMessage($0) }
+            onImportFailures: { importErrorMessage = DraftAttachmentImport.failureMessage($0) },
+            rowWriter: rowWriter
         )
         // A drop is imported when it arrives, or, where an import is running then, when that
         // one ends (`importPendingFileDropIfIdle`). `initial`, for a drop that was taken
@@ -140,7 +146,8 @@ struct AttachmentPicker: View {
                 let shown = importErrorMessage.map { [$0] } ?? []
                 importErrorMessage = DraftAttachmentImport.failureMessage(shown + failures)
             },
-            securityScope: .ifOffered
+            securityScope: .ifOffered,
+            rowWriter: rowWriter
         )
         .importDocuments(at: drop.fileURLs)
     }
@@ -243,25 +250,21 @@ struct AttachmentPicker: View {
             pendingWrites[localId]?.previewPath = savedPreviewPath
             
             // Create attachment entity
-            let finalizedPreviewPath = savedPreviewPath
-            let didAppend = await MainActor.run { () -> Bool in
-                guard generation.isActive else { return false }
-                let attachment = Attachment(context: viewContext)
-                attachment.setValue(localId, forKey: "id")
-                attachment.setValue(prepared.filename(replacingExtensionOf: "photo_\(Int(Date().timeIntervalSince1970))_\(index)"), forKey: "filename")
-                attachment.setValue(prepared.mimeType, forKey: "mimeType")
-                attachment.setValue(Int64(finalData.count), forKey: "byteSize")
-                attachment.setValue(originalPath, forKey: "localURL")
-                attachment.setValue(finalizedPreviewPath, forKey: "previewURL")
-                attachment.setValue("queued", forKey: "stateRaw")
-                
-                let persistedSize = AttachmentMetadataBounds.persistedImageDimensions(prepared.size)
-                attachment.width = persistedSize.width
-                attachment.height = persistedSize.height
-                
-                attachments.append(attachment)
-                return true
-            }
+            let persistedSize = AttachmentMetadataBounds.persistedImageDimensions(prepared.size)
+            let didAppend = await appendFinishedPhoto(
+                DraftAttachmentRowValues(
+                    id: localId,
+                    filename: prepared.filename(replacingExtensionOf: "photo_\(Int(Date().timeIntervalSince1970))_\(index)"),
+                    mimeType: prepared.mimeType,
+                    byteSize: Int64(finalData.count),
+                    localURL: originalPath,
+                    previewURL: savedPreviewPath,
+                    width: persistedSize.width,
+                    height: persistedSize.height,
+                    pageCount: 0
+                ),
+                generation: generation
+            )
             if didAppend {
                 pendingWrites.removeValue(forKey: localId)
             } else {
@@ -281,6 +284,32 @@ struct AttachmentPicker: View {
                 importErrorMessage = errorMessage
             }
         }
+    }
+
+    /// Adds a photo whose file and preview are written: stored through the chat composer's writer
+    /// off the main actor (`DraftAttachmentRowWriter.finalize`), or, with no writer or where it
+    /// wrote nothing, inserted in the view context unsaved, as before. Answers whether it was
+    /// added.
+    @MainActor
+    private func appendFinishedPhoto(
+        _ values: DraftAttachmentRowValues,
+        generation: AttachmentAccountWorkGeneration
+    ) async -> Bool {
+        if let rowWriter,
+           let appended = await rowWriter.finalize(
+               values,
+               placeholderID: nil,
+               in: $attachments,
+               viewContext: viewContext,
+               generation: generation
+           ) {
+            return appended
+        }
+        guard generation.isActive else { return false }
+        let attachment = Attachment(context: viewContext)
+        values.apply(to: attachment)
+        attachments.append(attachment)
+        return true
     }
 
     @MainActor

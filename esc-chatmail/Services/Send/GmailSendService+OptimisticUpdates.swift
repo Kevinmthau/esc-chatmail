@@ -108,6 +108,7 @@ extension GmailSendService {
         let inputs = optimisticSendWriteRouteInputs(
             anchor: anchor,
             attachments: attachments,
+            isChatReply: replyMetadata != nil && forwardEnvelope == nil,
             carriesComposeDraft: composeDraft != nil
         )
         switch optimisticWriteRoute(inputs) {
@@ -132,6 +133,7 @@ extension GmailSendService {
                 body: body,
                 subject: subject,
                 threadId: threadId,
+                attachments: attachments,
                 chatPreviewText: chatPreviewText,
                 senderEmail: senderEmail,
                 senderName: senderName,
@@ -143,13 +145,15 @@ extension GmailSendService {
     }
 
     /// What the write route is decided from (`OptimisticSendWriteRoutePolicy`): the view
-    /// context's unsaved changes, the send's attachments, and whether the conversation it names
-    /// is a row the store does not have yet. A participant-hash anchor names no row before the
-    /// lookup, and an unsaved conversation it could find is an unsaved change.
+    /// context's unsaved changes, the send's attachments and whether the store has each, whether
+    /// it is a chat reply, and whether the conversation it names is a row the store does not have
+    /// yet. A participant-hash anchor names no row before the lookup, and an unsaved conversation
+    /// it could find is an unsaved change.
     @MainActor
     private func optimisticSendWriteRouteInputs(
         anchor: OptimisticSendAnchor,
         attachments: [OutboundMessageRequest.AttachmentContext],
+        isChatReply: Bool,
         carriesComposeDraft: Bool
     ) -> OptimisticSendWriteRouteInputs {
         let anchorIsUnsaved: Bool
@@ -160,8 +164,17 @@ extension GmailSendService {
             anchorIsUnsaved = false
         }
         return OptimisticSendWriteRouteInputs(
-            viewContextHasChanges: viewContext.hasChanges,
+            viewContextHasChanges: viewContext.hasUnsavedObjectChanges,
             attachmentCount: attachments.count,
+            isChatReply: isChatReply,
+            attachmentsAreStoredRows: attachments.allSatisfy { attachment in
+                guard let objectID = attachment.localAttachmentReference.resolveObjectID(in: viewContext),
+                      !objectID.isTemporaryID else {
+                    return false
+                }
+                guard let registered = viewContext.registeredObject(for: objectID) else { return true }
+                return !registered.isInserted && !registered.isDeleted && !registered.hasChanges
+            },
             anchorIsUnsaved: anchorIsUnsaved,
             carriesComposeDraft: carriesComposeDraft
         )
@@ -170,13 +183,16 @@ extension GmailSendService {
     /// The writer path (`GmailSendService+OffMainOptimisticGraph.swift`): everything its graph
     /// is built from, read here on the main actor, in the gate and the turns, as the view-context
     /// path reads it, then the write. The stamp's readings are taken here and used in the write,
-    /// across its await, which the turns still cover.
+    /// across its await, which the turns still cover. The attachments are named by the IDs their
+    /// references resolve to here, as `resolveAttachments` resolves them on the view-context path;
+    /// the route took the writer only where each resolved to a stored row.
     @MainActor
     private func createOptimisticMessageOffMain(
         to recipients: [String],
         body: String,
         subject: String?,
         threadId: String?,
+        attachments: [OutboundMessageRequest.AttachmentContext],
         chatPreviewText: String?,
         senderEmail: String?,
         senderName: String?,
@@ -211,6 +227,9 @@ extension GmailSendService {
             body: body,
             subject: subject,
             threadId: threadId,
+            attachmentObjectIDs: attachments.compactMap {
+                $0.localAttachmentReference.resolveObjectID(in: viewContext)
+            },
             chatPreviewText: optimisticChatPreviewText(from: chatPreviewText),
             senderEmail: senderEmail ?? authSession.userEmail,
             senderName: senderName ?? authSession.userName,

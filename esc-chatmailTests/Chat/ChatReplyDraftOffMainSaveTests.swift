@@ -1,4 +1,5 @@
 import CoreData
+import SwiftUI
 import XCTest
 @testable import esc_chatmail
 
@@ -64,6 +65,95 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
             "Typed on the train"
         )
         XCTAssertFalse(fixture.directory.hasOffMainDraftWrite(for: fixture.conversation.objectID))
+    }
+
+    /// A file the composer's own writer stored as its import finished
+    /// (`ChatComposerState.attachmentRowWriter`; architecture review 2026-11, concurrency-model#3
+    /// (D)) leaves nothing unsaved, so the first draft save after it is written off the main
+    /// actor too, and makes the stored row the draft's.
+    ///
+    /// Revert-check: inserting the row on the view context instead (what every import did before
+    /// `DraftAttachmentRowWriter`; here, `store` replaced by `AttachmentBuilder.build(in:)` on
+    /// the view context) keeps this save on the view context: the attempt count is 0.
+    func testReplyDraftSave_fileStoredByTheComposersWriter_isSavedOffMainTheFirstTime() async throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.openChat()
+        let attachmentID = "local_draft-\(UUID().uuidString)"
+        let stored = try await viewModel.composerState.attachmentRowWriter.store(
+            DraftAttachmentRowValues(
+                id: attachmentID,
+                filename: "draft.txt",
+                mimeType: "text/plain",
+                byteSize: 4,
+                localURL: AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "txt"),
+                previewURL: nil,
+                width: 0,
+                height: 0,
+                pageCount: 0
+            ),
+            updating: nil,
+            in: fixture.viewContext
+        )
+        XCTAssertFalse(fixture.viewContext.hasChanges, "Precondition: the file left nothing unsaved")
+        viewModel.composerState.attachments = [stored]
+
+        await viewModel.saveReplyDraft()
+
+        XCTAssertEqual(fixture.seam.attemptCount, 1, "The first save after the file did not go to the writer")
+        XCTAssertEqual(fixture.seam.mainThreadAttemptCount, 0)
+        XCTAssertEqual(try fixture.storedDraftAttachmentIDs(), [attachmentID])
+        XCTAssertFalse(fixture.viewContext.hasChanges)
+        XCTAssertNil(viewModel.sendErrorAlert)
+    }
+
+    /// A document import's placeholder, inserted as the file was picked, replaced by the row the
+    /// composer's writer stored for it and deleted unsaved (`DraftAttachmentRowWriter.finalize`),
+    /// leaves the view context `hasChanges` with nothing to save; the route reads what a save
+    /// would write, so the first draft save after the import is written off the main actor.
+    ///
+    /// Revert-check: reading `viewContext.hasChanges` for `viewContextHasChanges` in
+    /// `ChatViewModel.writeComposerToReplyDraft` keeps this save on the view context: the
+    /// attempt count is 0.
+    func testReplyDraftSave_afterADocumentImportThroughTheWriter_isSavedOffMain() async throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.openChat()
+        let attachmentID = "local_draft-\(UUID().uuidString)"
+        let placeholder = Attachment(context: fixture.viewContext)
+        placeholder.id = attachmentID
+        placeholder.filename = "Scan.pdf"
+        placeholder.mimeType = "application/pdf"
+        placeholder.stateRaw = Attachment.State.queued.rawValue
+        viewModel.composerState.attachments = [placeholder]
+
+        let finalized = await viewModel.composerState.attachmentRowWriter.finalize(
+            DraftAttachmentRowValues(
+                id: attachmentID,
+                filename: "Scan.pdf",
+                mimeType: "application/pdf",
+                byteSize: 4,
+                localURL: AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "pdf"),
+                previewURL: nil,
+                width: 0,
+                height: 0,
+                pageCount: 1
+            ),
+            placeholderID: attachmentID,
+            in: Binding(
+                get: { viewModel.composerState.attachments },
+                set: { viewModel.composerState.attachments = $0 }
+            ),
+            viewContext: fixture.viewContext,
+            generation: AttachmentAccountWorkGeneration()
+        )
+        XCTAssertEqual(finalized, true)
+        XCTAssertTrue(fixture.viewContext.hasChanges, "Precondition: Core Data's flag after the unsaved placeholder's deletion")
+
+        await viewModel.saveReplyDraft()
+
+        XCTAssertEqual(fixture.seam.attemptCount, 1, "The draft save after the import did not go to the writer")
+        XCTAssertEqual(fixture.seam.mainThreadAttemptCount, 0)
+        XCTAssertEqual(try fixture.storedDraftAttachmentIDs(), [attachmentID])
+        XCTAssertNil(viewModel.sendErrorAlert)
     }
 
     func testReplyDraftSave_fileAddedSinceTheLastSave_isStoredOnTheViewContextThenKeptByTheNextSaveOffMain() async throws {
@@ -760,72 +850,5 @@ private final class PersistingOutboundCoordinator: OutboundMessageCoordinating {
         requests.append(request)
         onOptimisticMessagePersisted?(result)
         return result
-    }
-}
-
-/// The hook a draft save written off the main actor runs just before it saves
-/// (`ChatViewModel.offMainReplyDraftWillSave`): it counts those saves and the ones made on the
-/// main thread, and can hold one until the test lets it go. A held save waits at most
-/// `holdTimeout`, so a reverted fix stalls a test rather than hanging it.
-///
-/// Built in a type with no actor isolation, never as a closure in the `@MainActor` suite: such
-/// a closure is the main actor's, and the writer calls it off it (as `LockedSaveSeam`).
-///
-/// `@unchecked Sendable`: every access to the mutable state takes `lock`; the semaphore is
-/// thread-safe.
-private final class LockedDraftWriteSeam: @unchecked Sendable {
-    static let holdTimeout: TimeInterval = 10
-
-    private let lock = NSLock()
-    private let release = DispatchSemaphore(value: 0)
-    private var attempts = 0
-    private var mainThreadAttempts = 0
-    private var heldAttempt: Int?
-    private var holding = false
-
-    var attemptCount: Int {
-        lock.withLock { attempts }
-    }
-
-    var mainThreadAttemptCount: Int {
-        lock.withLock { mainThreadAttempts }
-    }
-
-    /// True while the held save waits for `releaseHeldSave()`.
-    var isHoldingSave: Bool {
-        lock.withLock { holding }
-    }
-
-    /// The `attempt`th save (counted from 1) waits for `releaseHeldSave()` before it saves.
-    func holdSave(attempt: Int) {
-        lock.withLock { heldAttempt = attempt }
-    }
-
-    func releaseHeldSave() {
-        lock.withLock {
-            guard holding else { return }
-            release.signal()
-        }
-    }
-
-    var hook: @Sendable (NSManagedObjectContext) -> Void {
-        { [self] _ in willSave() }
-    }
-
-    private func willSave() {
-        let holds: Bool = lock.withLock {
-            attempts += 1
-            if Thread.isMainThread {
-                mainThreadAttempts += 1
-            }
-            let holds = heldAttempt == attempts
-            if holds {
-                holding = true
-            }
-            return holds
-        }
-        guard holds else { return }
-        _ = release.wait(timeout: .now() + Self.holdTimeout)
-        lock.withLock { holding = false }
     }
 }
