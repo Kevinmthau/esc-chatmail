@@ -54,8 +54,10 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
     /// Google has used, so it has no note: the card stands alone, as it always did.
     ///
     /// Revert-check: removing "invitation from google calendar" from both `eventBlockLabels`
-    /// and `eventBlockPhrases` fails the first case, "you have been invited to" from
-    /// `eventBlockPhrases` the third, and "has accepted this invitation" the fourth.
+    /// and `eventBlockSentenceOpenings` fails the first case, "you have been invited to" from
+    /// `eventBlockSentenceOpenings` the third (its "Title:" field then opens the block), and
+    /// "has accepted this invitation" from `eventBlockSentencePhrases` the fourth (the title
+    /// above the date line then does).
     func testNote_inviteOpeningWithItsEventBlock_isNil() {
         let cases: [(body: String, subject: String)] = [
             (
@@ -87,6 +89,9 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
 
                 Title: Board sync
                 When: Mon May 5, 2026 9am – 9:30am Eastern Time - New York
+                Calendar: guest@example.com
+                Who:
+                * Sam Organizer - organizer
                 """,
                 "Invitation: Board sync @ Mon May 5, 2026 9am - 9:30am (EDT)"
             ),
@@ -112,8 +117,9 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
     /// A note above an event block that opens with the event's title or its date line, in
     /// either order Google's locales write the date, ends there.
     ///
-    /// Revert-check: removing the event-title comparison in `isEventBlockLine` fails the first
-    /// case (its note then runs on to the date line, "Team offsite" included);
+    /// Revert-check: removing the event-title comparison in
+    /// `CalendarInviteNoteExtractor.lineSignal` fails the first case (its title stands apart
+    /// from the date line, so its note then runs on to the date line, "Team offsite" included);
     /// `CalendarInviteSignals.startsWithEventDate` answering false fails the second.
     func testNote_noteAboveTitleOrDateLine_endsAtThatLine() {
         XCTAssertEqual(
@@ -122,6 +128,7 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
                 Looking forward to seeing everyone!
 
                 Team offsite
+
                 Friday Apr 24, 2026 ⋅ 5:30pm – 6:30pm
                 """,
                 subject: "Invitation: Team offsite @ Fri Apr 24, 2026 5:30pm - 6:30pm (EDT)"
@@ -132,6 +139,7 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
             CalendarInviteNoteExtractor.note(
                 bodyText: """
                 Agenda to follow.
+
                 Thursday 3 Dec 2026 ⋅ 16:30 – 16:55 (Central European Time - Berlin)
                 """,
                 subject: "Weekly"
@@ -186,5 +194,104 @@ final class CalendarInviteNoteExtractorTests: XCTestCase {
             bodyText: longNote + "Join with Google Meet\nhttps://meet.google.com/abc-defg-hij",
             subject: "Long"
         ))
+    }
+
+    /// The line right above the event's date line is the event's title, however the subject
+    /// names it: a title holding " @ " is cut at its first " @ " in the subject
+    /// (`CalendarInviteSignals.eventTitle(fromSubject:)`), and an "Email guests" subject is the
+    /// organizer's to edit. The title is never the note, nor its last line.
+    ///
+    /// Revert-check: returning the date line's own index for `.eventDate` in
+    /// `CalendarInviteNoteExtractor.eventBlockStart` fails both: the first note then ends with
+    /// "Lunch @ Nobu", and the second, a row with no note, gets the title as its note.
+    func testNote_titleTheSubjectDoesNotName_isNotTheNote() {
+        let subject = "Invitation: Lunch @ Nobu @ Fri Apr 24, 2026 12pm - 1pm (EDT)"
+
+        XCTAssertEqual(
+            CalendarInviteNoteExtractor.note(
+                bodyText: """
+                See you all there.
+
+                Lunch @ Nobu
+                Friday Apr 24, 2026 ⋅ 12pm – 1pm (Eastern Time - New York)
+                """,
+                subject: subject
+            ),
+            "See you all there."
+        )
+        XCTAssertNil(CalendarInviteNoteExtractor.note(
+            bodyText: """
+            Lunch @ Nobu
+            Friday Apr 24, 2026 ⋅ 12pm – 1pm (Eastern Time - New York)
+            """,
+            subject: subject
+        ))
+    }
+
+    /// A line of the note that only reads like Google's ("This event has been moved…", a field
+    /// written with its value) does not end the note: such lines open the event block only
+    /// where the lines after them reach one only the block writes.
+    ///
+    /// Revert-check: returning `index` for every `.opensBlockIfFollowed` line in
+    /// `CalendarInviteNoteExtractor.eventBlockStart`, without `runOfTypableLines`, fails this
+    /// (the note is then "Hi all,").
+    func testNote_noteLineThatReadsLikeTheBlock_doesNotEndTheNote() {
+        let note = CalendarInviteNoteExtractor.note(
+            bodyText: """
+            Hi all,
+            This event has been moved to Room 4, see the deck first.
+            Where: the lobby, then upstairs.
+            Thanks, Sam
+
+            Join with Google Meet
+            https://meet.google.com/abc-defg-hij
+            """,
+            subject: "Board sync"
+        )
+
+        XCTAssertTrue(note?.hasPrefix("Hi all,") == true, note ?? "nil")
+        XCTAssertTrue(note?.contains("moved to Room 4") == true, note ?? "nil")
+        XCTAssertTrue(note?.contains("the lobby, then upstairs.") == true, note ?? "nil")
+        XCTAssertTrue(note?.contains("Sam") == true, note ?? "nil")
+        XCTAssertFalse(note?.contains("Join with Google Meet") == true, note ?? "nil")
+    }
+
+    // MARK: - Beside the invite's card
+
+    /// The bubble draws a note only where the stored text alone builds the invite's card. A
+    /// mail that names meet.google.com is likely an invite and routes to a card, but with no
+    /// event date its card is another card or the email's snapshot, which shows the text above
+    /// the "event" already.
+    ///
+    /// Revert-check: removing the `CalendarInvitePreviewBuilder.canBuildPreview` gate in
+    /// `CalendarInviteNoteExtractor.noteBesideInviteCard` fails the second assertion.
+    func testNoteBesideInviteCard_onlyWhereTheStoredTextBuildsTheCard() {
+        XCTAssertEqual(
+            CalendarInviteNoteExtractor.noteBesideInviteCard(
+                bodyText: """
+                Please read the memo before we meet.
+
+                Join with Google Meet
+                https://meet.google.com/abc-defg-hij
+                Board sync
+                Monday May 5, 2026 ⋅ 9:00am – 9:30am (Eastern Time - New York)
+                """,
+                subject: "Board sync"
+            ),
+            "Please read the memo before we meet."
+        )
+
+        let noEvent = """
+        Here is the link for our chat.
+
+        Join with Google Meet
+        https://meet.google.com/abc-defg-hij
+        """
+        XCTAssertEqual(
+            CalendarInviteNoteExtractor.note(bodyText: noEvent, subject: "Quick chat"),
+            "Here is the link for our chat.",
+            "The extractor finds the note; only the card gate leaves it out"
+        )
+        XCTAssertNil(CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: noEvent, subject: "Quick chat"))
     }
 }

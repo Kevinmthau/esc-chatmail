@@ -53,7 +53,8 @@ struct MessageContentView: View {
                 // text's width cap (wider than a card's on the Mac), so it sits outside the
                 // card's frame.
                 VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 8) {
-                    textBubble(text: note)
+                    // No tail: the card below it ends the row, and the card draws none.
+                    textBubble(text: note, drawsTail: false)
                         .modifier(MessageTextWidthCap(maxWidth: textMaxWidth, isFromMe: message.isFromMe))
                         .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
                     htmlPreviewContent(prefix: nil)
@@ -202,8 +203,11 @@ struct MessageContentView: View {
         .accessibilityHint("Opens the full original email")
     }
 
+    /// - Parameter drawsTail: false for a bubble that does not end the row (the calendar
+    ///   invite's note above its card), which draws no tail whatever `bubbleTail` says.
     @ViewBuilder
-    private func textBubble(text: String) -> some View {
+    private func textBubble(text: String, drawsTail: Bool = true) -> some View {
+        let tail = drawsTail ? bubbleTail : nil
         let compactCharLimit = style.textLineLimit == nil ? nil : 800
         let (displayText, _) = truncatedText(text, lineLimit: style.textLineLimit, charLimit: compactCharLimit)
 
@@ -217,7 +221,7 @@ struct MessageContentView: View {
             Button {
                 onSendRecoveryTap()
             } label: {
-                textBubbleBody(displayText)
+                textBubbleBody(displayText, tail: tail)
             }
             .buttonStyle(.plain)
             // `.sendRecovery` implies a prompt; the fallback is unreachable.
@@ -229,18 +233,18 @@ struct MessageContentView: View {
             Button {
                 openOriginalEmail(source: .textBubble)
             } label: {
-                textBubbleBody(displayText)
+                textBubbleBody(displayText, tail: tail)
             }
             .buttonStyle(.plain)
             .accessibilityHint("Opens the full original email")
         case .none:
-            textBubbleBody(displayText)
+            textBubbleBody(displayText, tail: tail)
                 .textSelection(.enabled)
         }
     }
 
     @ViewBuilder
-    private func textBubbleBody(_ displayText: String) -> some View {
+    private func textBubbleBody(_ displayText: String, tail: BubbleShape.Tail?) -> some View {
         if style.drawsLargeEmoji, ChatLargeEmojiPolicy.drawsLargeEmoji(displayText) {
             // A few emoji and nothing else: large, with no bubble, as in Messages. Decided from
             // the text itself, which for a row with a stored preview is there at mount.
@@ -248,7 +252,7 @@ struct MessageContentView: View {
                 .font(style.largeEmojiFont)
         } else {
             Text(displayText)
-                .messageBubbleChrome(style: style, isFromMe: message.isFromMe, tail: bubbleTail)
+                .messageBubbleChrome(style: style, isFromMe: message.isFromMe, tail: tail)
                 .foregroundColor(style.textColor(isFromMe: message.isFromMe))
         }
     }

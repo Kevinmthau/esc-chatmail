@@ -227,7 +227,14 @@ final class ChatMessageRowModelTests: XCTestCase {
     ///
     /// Revert-check: mapping `calendarInviteNote: nil` in `ChatMessageRowModelMapper.map` fails
     /// the incoming row's note assertion; dropping the `isFromMe` or `isForwardedEmail` guard in
-    /// `Message.calendarInviteNote` fails the own or the forwarded row's.
+    /// `Message.calendarInviteNote(isLikelyCalendarInvite:)` fails the own or the forwarded row's.
+    ///
+    /// HONEST SCOPE: the row that is no invite (its body has a line that opens an event block,
+    /// so the extractor alone would find a note) gets none whether or not
+    /// `Message.calendarInviteNote(isLikelyCalendarInvite:)` asks the flag. The flag gates the
+    /// cost: nearly every row is no invite, and it keeps them from hashing their bodies again.
+    /// The card check (`CalendarInviteNoteExtractor.noteBesideInviteCard`) refuses such a row
+    /// too, and is pinned in `CalendarInviteNoteExtractorTests`.
     func testMap_incomingCalendarInviteWithNote_carriesTheNote() throws {
         let body = """
         Please read the memo before we meet.
@@ -257,7 +264,7 @@ final class ChatMessageRowModelTests: XCTestCase {
         let notAnInvite = MessageBuilder()
             .withId("row-model-invite-note-plain-\(UUID().uuidString)")
             .withSubject("Lunch")
-            .withBody("Lunch tomorrow?\n\nJoin with us at noon.")
+            .withBody("Lunch tomorrow?\n\nJoin with Google Meet")
             .build(in: viewContext)
         try viewContext.obtainPermanentIDs(for: [incoming, own, forwarded, notAnInvite])
         try viewContext.save()
@@ -267,7 +274,9 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(incomingRow.calendarInviteNote, "Please read the memo before we meet.")
         XCTAssertNil(ChatMessageRowModelMapper.map(own).calendarInviteNote)
         XCTAssertNil(ChatMessageRowModelMapper.map(forwarded).calendarInviteNote)
-        XCTAssertNil(ChatMessageRowModelMapper.map(notAnInvite).calendarInviteNote)
+        let notAnInviteRow = ChatMessageRowModelMapper.map(notAnInvite)
+        XCTAssertFalse(notAnInviteRow.isLikelyCalendarInvite)
+        XCTAssertNil(notAnInviteRow.calendarInviteNote)
     }
 
     // MARK: - Stored shared-document links

@@ -443,16 +443,21 @@ extension Message {
 
     /// The note the sender wrote above this calendar invite's event details, which the bubble
     /// draws as a text bubble above the invite's card (`CalendarInviteNoteExtractor`, which says
-    /// how it is found). Nil for a row that is not an incoming invite, and for an invite with
-    /// no note. Own and forwarded rows never take it: the routing never cards an own row, and a
-    /// forward has its own card.
+    /// how it is found). Nil for a row that is not an incoming invite, for an invite with no
+    /// note, and for one whose stored text does not build the invite's card
+    /// (`CalendarInviteNoteExtractor.noteBesideInviteCard`). Own and forwarded rows never take
+    /// it: the routing never cards an own row, and a forward has its own card.
+    ///
+    /// - Parameter isLikelyCalendarInvite: this row's `isLikelyCalendarInvite`, which the caller
+    ///   has already read. Asking the flag here again would hash the row's body a second time
+    ///   (its memo's fingerprint), on every row, for nearly every row's answer of nil.
     ///
     /// Memoized like `isLikelyCalendarInvite`, and for the same reason: this runs once per
-    /// row-model mapping on the main actor. The gate (that flag's memo) runs ahead of the memo,
-    /// so a row that is no invite, nearly every row, never hashes its body. Keyed by objectID and
-    /// invalidated by a fingerprint of the two inputs, so an entry is only ever the value
-    /// recomputing would give.
-    var calendarInviteNote: String? {
+    /// row-model mapping on the main actor. The gate runs ahead of the memo, so a row that is no
+    /// invite, nearly every row, never hashes its body for it. Keyed by objectID and invalidated
+    /// by a fingerprint of the two inputs, so an entry is only ever the value recomputing would
+    /// give.
+    func calendarInviteNote(isLikelyCalendarInvite: Bool) -> String? {
         guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else {
             return nil
         }
@@ -468,7 +473,7 @@ extension Message {
             return cached.value
         }
 
-        let value = CalendarInviteNoteExtractor.note(bodyText: bodyText, subject: subject)
+        let value = CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
         Self.calendarInviteNoteCache.setObject(
             CalendarInviteNoteEntry(fingerprint: fingerprint, value: value),
             forKey: objectID
