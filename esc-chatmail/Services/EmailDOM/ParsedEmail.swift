@@ -311,10 +311,15 @@ extension ParsedEmailProviding {
 /// - At most `parsePermitCount` parses run at once, newest first (`ParsedEmailParsePermits`),
 ///   and a parse still waiting for a permit is cancelled once none of its callers is waiting
 ///   for it (`waiterCancelled`), registered or abandoned. A SwiftSoup parse that has started
-///   cannot be stopped. Both production callers ask from inside `RenderedMessageCache`
-///   producers, which run in tasks of their own that nothing cancels when a row leaves the
-///   screen, so in production nothing cancels a caller here yet, and the permits bound the
-///   parses at once without dropping any.
+///   cannot be stopped. Both callers production reaches (`MessageBubbleLoader+HTMLAnalysis`,
+///   `EmailPreviewSourceLoader`) ask from inside `RenderedMessageCache` producers, which run
+///   in tasks of their own and, since PR 576, are cancelled once their last caller has left
+///   and a short grace has passed (`produceOrJoin`; neither is a warm). So a row that leaves
+///   the screen cancels its caller here once that grace has passed with no new caller, and
+///   a parse still waiting for a permit when its last caller goes takes none. The third
+///   call site, `HTMLContentLoader+SourcePreparation`'s quality check of an `.original` load
+///   with the `.automatic` preference, is reached only by tests: every production
+///   `.original` load passes `.preferHTML`.
 /// - A memory warning clears the stored entries only (`clearAll`) and never the generation:
 ///   the same asymmetry as `AttachmentCacheActor`. Parses in flight still store.
 ///
