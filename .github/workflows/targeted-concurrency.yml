@@ -6,7 +6,7 @@ name: Targeted concurrency inventory (advisory)
 # SWIFT_STRICT_CONCURRENCY=targeted and warnings not treated as errors, writes the warning
 # counts, deduplicated by file:line:message, to the job summary, and uploads the list. The
 # inventory in CONCURRENCY.md was measured on Xcode 27.2 (Swift 6.4); this is CI's Xcode 26
-# (Swift 6.2) number beside it, and the two compilers disagree (docs/contracts/build-and-ci.md).
+# (Swift 6.3) number beside it, and the two compilers disagree (docs/contracts/build-and-ci.md).
 #
 # Advisory, and nothing else:
 # - Scheduled, or dispatched by hand: never on pull_request or push, so it is no check on any

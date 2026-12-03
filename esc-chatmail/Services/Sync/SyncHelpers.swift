@@ -29,7 +29,7 @@ struct SyncPhaseTimer {
     let name: String
     let startedAt: CFAbsoluteTime
     /// The phase's signpost interval (`AppSignposts`), nil for a timer a test made. An explicit
-    /// initializer, never a defaulted stored property: CI's Swift 6.2 would make the memberwise
+    /// initializer, never a defaulted stored property: CI's Swift 6.3 would make the memberwise
     /// one private, which `SyncTimingRecorderTests` calls.
     let interval: AppSignposts.Interval?
 

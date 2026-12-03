@@ -58,7 +58,7 @@ struct MacConversationSidebar: View {
     /// Read from the environment here, not through a `WindowAppearsActive` property as in
     /// `ChatView`. `MacMailboxView` builds this view with its memberwise initializer, and
     /// `private var x = WindowAppearsActive()` is a parameter of that initializer under Swift
-    /// 6.2 (Xcode 26, which CI builds with), which makes the initializer private. A private
+    /// 6.3 (Xcode 26, which CI builds with), which makes the initializer private. A private
     /// property with a property wrapper is not a parameter under either compiler. Swift 6.4
     /// (Xcode 27) leaves the plain property out too, so that spelling builds on this Mac and
     /// fails only CI's "Build (macOS)".

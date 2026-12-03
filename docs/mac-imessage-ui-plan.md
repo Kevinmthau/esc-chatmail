@@ -246,7 +246,7 @@ Measured on macOS 27.2 in a second throwaway program, this one a SwiftUI app wit
 - **Tests.** The full iOS suite passes: 4,912 tests. `Mac.xctestplan` passes in the signed, sandboxed test host: 270 tests in 26 suites, four of them new (`ConversationRowMetricsTests`, `AvatarStackViewLayoutTests`, `MacSidebarRowSelectionPolicyTests`, `MacSidebarFilterBadgePolicyTests`).
 - **Revert-checks.** Each of the 22 changes named in the new tests' `Revert-check:` comments was undone alone, and each time the test that names it failed.
 
-**Fixed after the review of PR 387 (2026-11-12).** That review's seven findings below the one that held the merge (the sidebar did not compile under CI's Swift 6.2, fixed in the PR itself). None of it has been seen in the app.
+**Fixed after the review of PR 387 (2026-11-12).** That review's seven findings below the one that held the merge (the sidebar did not compile under CI's Swift 6.3, fixed in the PR itself). None of it has been seen in the app.
 
 Measured on macOS 27.2 in two more throwaway programs, each an `.inset` `List(selection:)` in a window never put on screen, and then drawn in the test host with the real row.
 
