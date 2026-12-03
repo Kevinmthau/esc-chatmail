@@ -133,6 +133,35 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
         XCTAssertEqual(lacking.routes.routes, [.viewContext], "A file the store does not have")
     }
 
+    /// A reply sent right after a document import: the import's placeholder was replaced by the
+    /// stored row and deleted unsaved, which leaves the view context `hasChanges` with nothing to
+    /// save (`NSManagedObjectContext.hasUnsavedObjectChanges`), and the route reads what a save
+    /// would write, so the reply still goes to the writer.
+    ///
+    /// Revert-check: reading `viewContext.hasChanges` for `viewContextHasChanges` in
+    /// `optimisticSendWriteRouteInputs` keeps this reply on the view context.
+    func testRoute_rightAfterADocumentImportsPlaceholderWasDeletedUnsaved_isTheWriter() async throws {
+        let harness = try makeHarness()
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+        let placeholder = AttachmentBuilder().withId(try XCTUnwrap(file.id)).build(in: harness.viewContext)
+        harness.viewContext.delete(placeholder)
+        harness.viewContext.processPendingChanges()
+        XCTAssertTrue(harness.viewContext.hasChanges, "Precondition: Core Data's flag after the unsaved placeholder's deletion")
+
+        _ = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "The scan",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+
+        XCTAssertEqual(harness.routes.routes, [.offMainWriter])
+    }
+
     /// The graph of a chat reply with a file is saved on the writer's queue, never the main
     /// thread (architecture review 2026-11, concurrency-model#3 (D)), and its rows reach the view
     /// context before the handle returns.

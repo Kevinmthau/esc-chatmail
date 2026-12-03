@@ -67,9 +67,9 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
     /// The row is saved on the writer's queue, never the main thread, and reaches the view
     /// context before the call returns, which then has nothing unsaved.
     ///
-    /// Revert-check: making `DraftAttachmentRowWriter.store` insert and save the row on the
-    /// view context (no `ViewContextMergingWriter`) never reaches the writer's hook: the attempt
-    /// count is 0.
+    /// Revert-check: making `DraftAttachmentRowWriter.store` insert the row in the view context,
+    /// unsaved, as every import did before (no `ViewContextMergingWriter`), never reaches the
+    /// writer's hook: the attempt count is 0.
     func testStore_savesOffTheMainThread_andLeavesTheViewContextClean() async throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()
@@ -265,6 +265,10 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
     ///
     /// Revert-check: dropping `generation.isActive` from the guard after the write in
     /// `DraftAttachmentRowWriter.finalize` puts the stored row in the composer during teardown.
+    ///
+    /// HONEST SCOPE: the wait itself is the registry's drain, which this change does not touch;
+    /// no mutation of the writer makes teardown pass the held write. What it shows is that the
+    /// write runs inside a drained operation.
     func testFinalize_teardownDuringTheWrite_waitsForIt_andTheRowReachesNoComposer() async throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()

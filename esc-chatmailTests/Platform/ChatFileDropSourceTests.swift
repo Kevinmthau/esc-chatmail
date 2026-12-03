@@ -29,7 +29,9 @@ final class ChatFileDropSourceTests: XCTestCase {
 
     /// Revert-check: deleting `fileDrop: $composerState.pendingFileDrop` from the
     /// `ChatReplyBar` in `ChatReplyComposerOverlay` makes this fail: a drop is taken and
-    /// nothing imports it.
+    /// nothing imports it. So does deleting `attachmentRowWriter:` there: the files the
+    /// pickers finish are inserted in the view context, unsaved, as before
+    /// (`DraftAttachmentRowWriter`).
     func testComposerOverlay_handsTheReplyBarThePendingDrop() throws {
         let source = try String(
             contentsOf: repoFile("esc-chatmail/Views/Chat/ChatMessagesView.swift"),
@@ -48,7 +50,8 @@ final class ChatFileDropSourceTests: XCTestCase {
     /// must be handed the drop: a picker without it never imports one.
     ///
     /// Revert-check: deleting `fileDrop: fileDrop` from either `AttachmentPicker` in
-    /// `ChatReplyBar` makes this fail.
+    /// `ChatReplyBar` makes this fail, and so does deleting `rowWriter: attachmentRowWriter`
+    /// from either.
     func testReplyBar_handsBothOfItsPickersTheDrop() throws {
         let source = try String(
             contentsOf: repoFile("esc-chatmail/Views/Compose/ChatReplyBar.swift"),

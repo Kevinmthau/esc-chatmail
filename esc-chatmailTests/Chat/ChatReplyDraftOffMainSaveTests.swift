@@ -72,9 +72,9 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
     /// (D)) leaves nothing unsaved, so the first draft save after it is written off the main
     /// actor too, and makes the stored row the draft's.
     ///
-    /// Revert-check: inserting the row on the view context instead (what every import did before
-    /// `DraftAttachmentRowWriter`; here, `store` replaced by `AttachmentBuilder.build(in:)` on
-    /// the view context) keeps this save on the view context: the attempt count is 0.
+    /// Revert-check: making `DraftAttachmentRowWriter.store` insert the row in the view context,
+    /// unsaved, as every import did before, keeps this save on the view context: the attempt
+    /// count is 0.
     func testReplyDraftSave_fileStoredByTheComposersWriter_isSavedOffMainTheFirstTime() async throws {
         let fixture = try makeFixture()
         let viewModel = fixture.openChat()
