@@ -1,6 +1,6 @@
 # Plan: replace the web app with a Mac app
 
-Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phases 3 and 4 followed the same day.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3 is done, without its two weeks of daily use (decision 4). Phase 4 has started: `web/` is deleted in its repo PR, and its steps outside the repo are Kevin's. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
+Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phases 3 and 4 followed the same day.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3 is done, without its two weeks of daily use (decision 4). Phase 4 has started: `web/` is deleted in its repo PR, the Netlify site and its DNS record are deleted, and the OAuth client and the browsers' stored mail are left for Kevin. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
 
 ## Summary
 
@@ -745,18 +745,27 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
 
 ## Phase 4: retire the web app
 
-**Status (2026-12-03): started.** Steps 5 and 6 are done: the repo PR "Retire the web app" deletes `web/`, `.github/workflows/web.yml` and `.claude/launch.json` (not merged when this was written), and the memories are rewritten. Steps 1 to 4 are Kevin's, outside the repository, and none of them was done or looked at here. **Step 2 comes before that PR merges:** the merge is a push to `main` that touches `web/`, so Netlify would build it, fail, and leave the old app live.
+**Status (2026-12-03): started.** Steps 2, 3, 5 and 6 are done:
+
+- The repo PR "Retire the web app" deletes `web/`, `.github/workflows/web.yml` and `.claude/launch.json`. It was not merged when this was written.
+- The memories are rewritten.
+- The Netlify site and its DNS record are deleted (below), so the PR can merge without Netlify building it.
+
+Steps 1 and 4 are Kevin's and were not done here.
 
 Do these steps in order. Everything before the DNS and OAuth deletions can be undone.
 
 1. **Erase the copies of your mail stored in browsers.** In every browser where you used mail.mushpot.net or `localhost:5173`:
    - Sign out first. Sign-out deletes every per-account IndexedDB database (`deleteAccountDB` in `web/src/db/schema.ts`).
    - Then clear the site's data, which removes the service-worker cache.
+   - **Since 2026-12-03 the site is gone, so signing out is not possible.** Clearing the site's data in the browser's settings removes the IndexedDB databases and the service-worker cache together.
    - Uninstall the PWA if you installed it.
 2. **Delete the Netlify site `mushpot-mail`,** before or together with the repo PR.
    - If you only delete `web/`, the next push to `main` starts a Netlify build that fails.
    - A failed build leaves the last deploy published, so the old app would stay live.
+   - **Done 2026-12-03,** at Kevin's go-ahead: `netlify sites:delete` on the project's ID, after `getSite` showed it was `mushpot-mail`, serving mail.mushpot.net from this repository's `web/`. Afterwards `getSite` answered Not Found.
 3. **Remove the `mail.mushpot.net` DNS record.**
+   - **Done 2026-12-03, by Netlify.** `mushpot.net` is a Netlify DNS zone, and the `mail` record was the automatic one Netlify keeps for a project's custom domain. It went with the project: afterwards the zone listed no `mail` record, and a lookup of `mail.mushpot.net` answered NXDOMAIN. The rest of the zone is unchanged: the `mushpot` project at the apex and `www`, `docs.mushpot.net`, and the mail-sending records.
 4. **Delete the `esc-chatmail-web` OAuth client** in Google Cloud, or at least remove its `https://mail.mushpot.net` origin.
    - While the origin stays registered, whoever controls that hostname next can request access through your app's consent screen.
    - Keep the iOS client, because the Mac app uses it.
