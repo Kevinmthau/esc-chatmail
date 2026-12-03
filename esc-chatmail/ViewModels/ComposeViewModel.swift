@@ -205,7 +205,7 @@ final class ComposeViewModel: ObservableObject {
         draftSaveDelay: DispatchQueue.SchedulerTimeType.Stride = .milliseconds(350),
         // A closure literal, not a bare reference to the static function: converted to a
         // `@Sendable` type, the reference draws a warning (a non-Sendable function value) that
-        // CI's Swift 6.2 may promote under warnings-as-errors.
+        // CI's Swift 6.3 may promote under warnings-as-errors.
         forwardedPreviewBuilder: @escaping ForwardedPreviewBuilder = { html, isDarkMode in
             ComposeViewModel.buildForwardedPreviewHTML(html, isDarkMode: isDarkMode)
         }
@@ -356,7 +356,7 @@ final class ComposeViewModel: ObservableObject {
     /// The default preview builder: today's call, unchanged, so the preview is the same
     /// HTML it was when it was built on the main actor. `nonisolated` and handed only a
     /// `String` and a `Bool`, so it runs in a detached task; it reads the shared sanitizer
-    /// inside, where a capture of that non-`Sendable` class would fail CI's Swift 6.2.
+    /// inside, where a capture of that non-`Sendable` class would fail CI's Swift 6.3.
     nonisolated static func buildForwardedPreviewHTML(_ html: String, isDarkMode: Bool) -> String {
         HTMLSanitizerService.shared.wrapHTMLForDisplay(
             html,

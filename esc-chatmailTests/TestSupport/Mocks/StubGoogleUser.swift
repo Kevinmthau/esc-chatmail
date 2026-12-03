@@ -21,7 +21,7 @@ import GoogleSignIn
 /// hour ahead).
 ///
 /// Make it inside the stub closure that hands it over, never outside it: it is not
-/// `Sendable`, and CI's Swift 6.2 refuses a capture of a non-`Sendable` value in a
+/// `Sendable`, and CI's Swift 6.3 refuses a capture of a non-`Sendable` value in a
 /// `@Sendable` closure that Swift 6.4 accepts.
 final class StubGoogleUser: GIDGoogleUser {
     private let stubProfile: GIDProfileData?

@@ -32,7 +32,7 @@ final class GmailMultipartSendUploadTests: XCTestCase {
         let body = try Data(contentsOf: upload.fileURL)
         // Two statements, with the type written out: as one expression (five strings
         // joined inside `Data(…)` and added to two more `Data`s) Swift 6.4 gives up on it
-        // ("unable to type-check this expression in reasonable time"), which Swift 6.2,
+        // ("unable to type-check this expression in reasonable time"), which Swift 6.3,
         // CI's compiler, does not.
         let preamble: String = "--B0UNDARY\r\n"
             + "Content-Type: application/json; charset=UTF-8\r\n\r\n"

@@ -116,7 +116,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         }
 
         // Declared, then set: Swift 6.4 asks for a `weak let` where a weak variable is only
-        // initialized, which CI's Swift 6.2 may not take.
+        // initialized, which CI's Swift 6.3 may not take.
         weak var released: DraftAttachmentRowWriter?
         released = writer
         writer = nil

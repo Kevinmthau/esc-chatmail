@@ -7,7 +7,7 @@ import SwiftUI
 ///
 /// A modifier with an initializer of its own, so a view that uses its memberwise initializer
 /// can scale a font without a stored `@ScaledMetric`: a property wrapper that takes a wrapped
-/// value is one of that initializer's parameters, which Swift 6.2 and 6.4 do not agree on for
+/// value is one of that initializer's parameters, which Swift 6.3 and 6.4 do not agree on for
 /// a private one (CLAUDE.md, Traps).
 struct ScaledSystemFont: ViewModifier {
     @ScaledMetric private var size: CGFloat

@@ -85,7 +85,7 @@ touched for other reasons.
   nine witnesses of `ContactMatch?` and the payload, the three
   `AddPreconcurrencyImport` warnings their files had for them, and two arrays
   of tuples holding the old payload are gone.
-  Xcode 26 (Swift 6.2, which CI builds with) is measured weekly by the
+  Xcode 26 (Swift 6.3, which CI builds with) is measured weekly by the
   advisory scheduled workflow `.github/workflows/targeted-concurrency.yml`
   through `Scripts/targeted-concurrency-inventory.sh` (this build from an
   empty DerivedData, warnings deduplicated by file:line:message, one with no

@@ -860,7 +860,7 @@ final class MessageActions: ObservableObject {
     ///
     /// `nonisolated(unsafe)`: the stack is held as
     /// `any MessageActionsCoreDataStacking`, which is not `Sendable`, and a
-    /// `perform` block that captures it bare is an error under Swift 6.2
+    /// `perform` block that captures it bare is an error under Swift 6.3
     /// (CI's Xcode 26) and nothing under Swift 6.4 (this Mac's Xcode 27),
     /// which is how the first version of this path passed here and failed
     /// both CI builds. The one thing the closure does with the stack is call
