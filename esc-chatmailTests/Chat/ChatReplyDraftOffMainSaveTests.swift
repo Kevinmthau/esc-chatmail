@@ -156,6 +156,75 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         XCTAssertNil(viewModel.sendErrorAlert)
     }
 
+    /// A file whose row the composer's writer is still storing is left out of every draft save
+    /// until the writer has decided where the row goes (`DraftAttachmentRowWriter.isFinalizing`),
+    /// then taken by the next one. A stored placeholder's finished values can reach the composer
+    /// through the app's automatic merge before the writer resumes; a draft save then took a file
+    /// whose import, cancelled meanwhile, removed its bytes.
+    ///
+    /// HONEST SCOPE: the merge that lands before the writer resumes is stood in for by setting the
+    /// finished path on the composer's copy during the held write; no test can order Core Data's
+    /// automatic merge against the writer's continuation.
+    ///
+    /// Revert-check: dropping the `isFinalizing` guard from
+    /// `ChatViewModel.finalizedComposerAttachments` saves the file into the draft during the
+    /// write.
+    func testReplyDraftSave_duringItsFilesWrite_leavesTheFileOut_thenTakesIt() async throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.openChat()
+        let rowSeam = LockedDraftWriteSeam()
+        addTeardownBlock { rowSeam.releaseHeldSave() }
+        viewModel.composerState.attachmentRowWriter.willSave = rowSeam.hook
+        let attachmentID = "local_draft-\(UUID().uuidString)"
+        let localURL = AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "pdf")
+        // The document import's placeholder, stored by an unrelated save while its file was read.
+        let placeholder = Attachment(context: fixture.viewContext)
+        placeholder.id = attachmentID
+        placeholder.filename = "Scan.pdf"
+        placeholder.mimeType = "application/pdf"
+        placeholder.stateRaw = Attachment.State.queued.rawValue
+        try fixture.viewContext.save()
+        viewModel.composerState.attachments = [placeholder]
+        viewModel.replyText = "The scan"
+        rowSeam.holdSave(attempt: 1)
+
+        let finalize = Task {
+            await viewModel.composerState.attachmentRowWriter.finalize(
+                DraftAttachmentRowValues(
+                    id: attachmentID,
+                    filename: "Scan.pdf",
+                    mimeType: "application/pdf",
+                    byteSize: 4,
+                    localURL: localURL,
+                    previewURL: nil,
+                    width: 0,
+                    height: 0,
+                    pageCount: 1
+                ),
+                placeholderID: attachmentID,
+                in: Binding(
+                    get: { viewModel.composerState.attachments },
+                    set: { viewModel.composerState.attachments = $0 }
+                ),
+                viewContext: fixture.viewContext,
+                generation: AttachmentAccountWorkGeneration()
+            )
+        }
+        await waitUntil { rowSeam.isHoldingSave }
+        // The finished values, as the automatic merge gives them before the writer resumes.
+        placeholder.localURL = localURL
+        await viewModel.saveReplyDraft()
+
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["The scan"])
+        XCTAssertEqual(try fixture.storedDraftAttachmentIDs(), [], "A draft took the file while its row was being written")
+
+        rowSeam.releaseHeldSave()
+        let finalized = await finalize.value
+        XCTAssertEqual(finalized, true)
+        await viewModel.saveReplyDraft()
+        XCTAssertEqual(try fixture.storedDraftAttachmentIDs(), [attachmentID])
+    }
+
     func testReplyDraftSave_fileAddedSinceTheLastSave_isStoredOnTheViewContextThenKeptByTheNextSaveOffMain() async throws {
         let fixture = try makeFixture()
         let viewModel = fixture.openChat()

@@ -35,7 +35,7 @@ import SwiftUI
 ///   use; the operation awaits the write, and its generation is asked before the write and
 ///   again after it, so a write's result never reaches a composer once teardown has begun.
 /// - Nothing duplicated or left behind. A placeholder the store already has is updated, never
-///   joined by a second row with its `id`; a row written for a placeholder the user removed
+///   joined by a second row with its `id` (but for `store`'s HONEST SCOPE); a row written for a placeholder the user removed
 ///   during the write, or for an import teardown cancelled, is deleted again in the view context
 ///   (which a kill before its save leaves to the row sweep, unleased). A write that throws saved
 ///   nothing, and the file is finalized in place as before.
@@ -49,9 +49,16 @@ import SwiftUI
 final class DraftAttachmentRowWriter {
     private let sessionID = UUID()
     private let leases: ComposeAttachmentLeaseRegistry
+    /// The `id`s of the files `finalize` is writing, until it has asked the generation again
+    /// after the write (`isFinalizing`).
+    private var finalizingIDs: Set<String> = []
+#if DEBUG
     /// Runs on the writer's queue just before a row is saved. Nil in the app: tests tell which
     /// thread saved, and hold the save while the main actor runs.
+    var willSave: (@Sendable (NSManagedObjectContext) -> Void)?
+#else
     private let willSave: (@Sendable (NSManagedObjectContext) -> Void)?
+#endif
 
     /// Nonisolated, so a default argument can make one (`ChatComposerState.init`): it only
     /// stores its arguments.
@@ -65,6 +72,17 @@ final class DraftAttachmentRowWriter {
 
     deinit {
         leases.release(sessionID: sessionID)
+    }
+
+    /// Whether `finalize` is writing this file's row and has not yet decided where it goes. A
+    /// composer's draft saves and hand-over leave such a file out
+    /// (`ChatViewModel.finalizedComposerAttachments`): a placeholder the store already has is
+    /// updated in place, and the app's automatic merge gives the composer's copy its finished
+    /// values in a main-queue block of its own, before `finalize` resumes, so a save between the
+    /// two saw a finished file that a cancelled import then removes, and the draft kept a file
+    /// with no bytes (review of concurrency-model#3 (D)).
+    func isFinalizing(_ attachment: Attachment) -> Bool {
+        attachment.id.map(finalizingIDs.contains) ?? false
     }
 
     /// Leases every file of the app's among `attachments` (`local_`), adding to what this writer
@@ -88,8 +106,10 @@ final class DraftAttachmentRowWriter {
     /// - Returns: nil where nothing was written (the route is the view context's, or the write
     ///   threw and saved nothing): the caller finalizes the file as before. True where the
     ///   stored row is in the list. False where the generation has closed or the placeholder
-    ///   has left the list: the row written for it is deleted again in the view context, and
-    ///   the caller cleans up as when its own finalization finds that.
+    ///   has left the list, or the saved row cannot be found: the row written is deleted again
+    ///   in the view context (a stored placeholder taken out of the list in the same turn, since
+    ///   it names the files the caller's clean-up then removes), and the caller cleans up as
+    ///   when its own finalization finds that.
     func finalize(
         _ values: DraftAttachmentRowValues,
         placeholderID: String?,
@@ -110,9 +130,17 @@ final class DraftAttachmentRowWriter {
         )
         guard case .offMainWriter(let storedPlaceholderID) = route else { return nil }
 
+        // Until the generation is asked again below, in the turn that decides where the row goes.
+        finalizingIDs.insert(values.id)
+        defer { finalizingIDs.remove(values.id) }
         let stored: Attachment
         do {
             stored = try await store(values, updating: storedPlaceholderID, in: viewContext)
+        } catch DraftAttachmentRowWriteError.savedRowNotFound {
+            // Saved: finishing it in place too would make a second row with its `id`. The row
+            // has no owner and is leased, so the sweep takes it once this writer is gone.
+            Log.error("A draft attachment stored off the main actor was not found after its save", category: .attachment)
+            return false
         } catch {
             Log.error("Failed to store a draft attachment off the main actor", category: .attachment, error: error)
             return nil
@@ -123,7 +151,12 @@ final class DraftAttachmentRowWriter {
             attachments.wrappedValue.firstIndex { $0 === placeholder }
         }
         guard generation.isActive, placeholder == nil || index != nil else {
-            if stored !== placeholder, !stored.isDeleted {
+            if let index, stored === placeholder {
+                // The stored placeholder now names the files the caller's clean-up removes: it
+                // leaves the composer in this turn, before any save can take it into a draft.
+                attachments.wrappedValue.remove(at: index)
+            }
+            if !stored.isDeleted {
                 viewContext.delete(stored)
             }
             return false
@@ -143,10 +176,18 @@ final class DraftAttachmentRowWriter {
         return true
     }
 
-    /// Leases the row, then stores it through `ViewContextMergingWriter`: inserted, or the
-    /// stored placeholder `storedRowID` updated. Answers the view context's copy, which the
-    /// writer's merge has given it by then. Throws, having saved nothing, where the write
-    /// fails, the stored placeholder included where another context has deleted it.
+    /// Leases the row, then stores it through `ViewContextMergingWriter`: the stored placeholder
+    /// `storedRowID` updated, or else a row with the `id` the store already has (a placeholder an
+    /// unrelated save of the view context stored since the route was read) updated, or else a
+    /// new row. Answers the view context's copy, which the writer's merge has given it by then.
+    /// Throws, having saved nothing, where the write fails, the stored placeholder included
+    /// where another context has deleted it; throws `savedRowNotFound`, having saved, where the
+    /// view context cannot find the row saved.
+    ///
+    /// HONEST SCOPE: a save of the view context that stores the placeholder between the write's
+    /// lookup and its own save still leaves two rows with the `id` until the view context's next
+    /// save, which deletes the placeholder (`finalize` deletes it unsaved); after a kill both
+    /// have no owner, and the sweep takes them.
     func store(
         _ values: DraftAttachmentRowValues,
         updating storedRowID: NSManagedObjectID?,
@@ -163,7 +204,10 @@ final class DraftAttachmentRowWriter {
                 }
                 row = existing
             } else {
-                row = Attachment(context: context)
+                let request = Attachment.fetchRequest()
+                request.predicate = NSPredicate(format: "id == %@", values.id)
+                request.fetchLimit = 1
+                row = try context.fetch(request).first ?? Attachment(context: context)
             }
             values.apply(to: row)
             if row.objectID.isTemporaryID {
@@ -172,8 +216,8 @@ final class DraftAttachmentRowWriter {
             willSave?(context)
             return row.objectID
         }
-        guard let attachment = try viewContext.existingObject(with: objectID) as? Attachment else {
-            throw DraftAttachmentRowWriteError.storedPlaceholderMissing
+        guard let attachment = try? viewContext.existingObject(with: objectID) as? Attachment else {
+            throw DraftAttachmentRowWriteError.savedRowNotFound
         }
         return attachment
     }

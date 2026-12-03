@@ -319,6 +319,49 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
         XCTAssertEqual(file.state, .failed)
     }
 
+    /// The writer's graph removes the draft that held the file, and the view context, which holds
+    /// the draft through the file, hears of that as a deletion it has still to save. A draft's
+    /// files are its by a Cascade rule (`ChatReplyDraft.attachments`), so the view context's next
+    /// save (the pre-transmission save a send with files makes) must not take the file with the
+    /// draft: the file is the message's by then. Both with the writer's own merge and with the
+    /// automatic merge the app's view context makes.
+    ///
+    /// Revert-check: dropping `record.attachments = []` from the writer's `removeReplyDraft` in
+    /// `GmailSendService+OffMainOptimisticGraph.swift` cascades the draft's deletion to the file.
+    func testWriterGraphWithAFileInItsDraft_theViewContextsNextSave_keepsTheFileOnTheMessage() async throws {
+        for automaticallyMergesChanges in [false, true] {
+            let harness = try makeHarness(automaticallyMergesChanges: automaticallyMergesChanges)
+            let conversation = try harness.storedConversation()
+            let file = try storedFile(in: harness)
+            try ChatReplyDraftStore(context: harness.viewContext).save(
+                StoredChatReplyDraft(text: "A photo", targetURI: nil, recoveredEnvelope: nil),
+                attachments: [file],
+                conversationID: conversation.id
+            )
+            XCTAssertNotNil(file.replyDraft, "Precondition: the view context holds the draft through its file")
+            let handle = try await harness.service.createOptimisticMessage(
+                to: ["friend@example.com"],
+                body: "A photo",
+                subject: "Re: Plans",
+                threadId: "plans-thread",
+                attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+                optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+                replyMetadata: Self.replyMetadata
+            )
+            XCTAssertEqual(harness.routes.routes, [.offMainWriter], "Precondition (merge: \(automaticallyMergesChanges))")
+
+            harness.service.markAttachmentsAsUploading(references: [LocalAttachmentReference(objectID: file.objectID)])
+            try harness.service.persistOptimisticMessageBeforeTransmission(optimisticMessageID: handle.optimisticMessageID)
+
+            XCTAssertFalse(harness.viewContext.hasUnsavedObjectChanges)
+            XCTAssertEqual(try harness.storedCount("ChatReplyDraft"), 0)
+            XCTAssertEqual(try harness.storedCount("Attachment"), 1, "The file went with the draft (merge: \(automaticallyMergesChanges))")
+            let message = try XCTUnwrap(harness.service.fetchMessageSync(byID: handle.optimisticMessageID))
+            XCTAssertEqual(message.attachmentsArray.map(\.objectID), [file.objectID])
+            XCTAssertFalse(file.isDeleted)
+        }
+    }
+
     // MARK: - Anchors the writer refuses
 
     /// A conversation another context has deleted, which the view context still holds as it
@@ -592,10 +635,12 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
 
     private func makeHarness(
         forcing route: OptimisticSendWriteRoute? = nil,
-        offMainGraphWillSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil
+        offMainGraphWillSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil,
+        automaticallyMergesChanges: Bool = false
     ) throws -> Harness {
         let stack = TestCoreDataStack()
         let viewContext = stack.makeMainQueueViewContext()
+        viewContext.automaticallyMergesChangesFromParent = automaticallyMergesChanges
         let routes = OptimisticWriteRouteRecorder(forcing: route)
         let fixedNow = Self.fixedNow
         let service = GmailSendService(

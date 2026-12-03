@@ -16,7 +16,9 @@ import XCTest
 /// HONEST SCOPE: the writer's save is held on its queue (`LockedDraftWriteSeam`) to stand for a
 /// save that waits for another context's commit; nothing here times the main thread. The photo
 /// import's glue (`AttachmentPicker.appendFinishedPhoto`) is not run: a test cannot make a
-/// `PhotosPickerItem`. It calls `finalize` with no placeholder, which is run here.
+/// `PhotosPickerItem`. It calls `finalize` with no placeholder, which is run here. Nothing here
+/// reaches `DraftAttachmentRowWriteError.savedRowNotFound`: no test could make a row the writer
+/// has just saved and merged vanish before the view context looks it up.
 @MainActor
 final class DraftAttachmentRowWriterTests: XCTestCase {
     // MARK: - Route
@@ -309,6 +311,136 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
         XCTAssertEqual(try Self.storedRows(id: values.id, in: stack), [])
     }
 
+    /// A photo, which shows no row until its file is written: the stored row is appended.
+    ///
+    /// Revert-check: dropping `attachments.wrappedValue.append(stored)` from
+    /// `DraftAttachmentRowWriter.finalize` leaves the composer without the photo.
+    func testFinalize_photoWithNoPlaceholder_isAppendedAsAStoredRow() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let composer = ComposerList()
+        let writer = DraftAttachmentRowWriter(leases: ComposeAttachmentLeaseRegistry())
+        let values = Self.values()
+
+        let finalized = await writer.finalize(
+            values,
+            placeholderID: nil,
+            in: composer.binding,
+            viewContext: context,
+            generation: AttachmentAccountWorkGeneration()
+        )
+
+        XCTAssertEqual(finalized, true)
+        XCTAssertEqual(composer.attachments.map(\.id), [values.id])
+        XCTAssertFalse(try XCTUnwrap(composer.attachments.first).objectID.isTemporaryID)
+        XCTAssertFalse(context.hasUnsavedObjectChanges)
+        XCTAssertEqual(try Self.storedRows(id: values.id, in: stack), [Self.summary(values)])
+    }
+
+    /// A photo whose import teardown cancelled during the write: it reaches no composer, and the
+    /// row written for it is deleted again.
+    ///
+    /// Revert-check: dropping `viewContext.delete(stored)` from `DraftAttachmentRowWriter.finalize`
+    /// leaves the photo's row stored with no owner.
+    func testFinalize_photoCancelledDuringTheWrite_leavesNoRow() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let composer = ComposerList()
+        let seam = LockedDraftWriteSeam()
+        addTeardownBlock { seam.releaseHeldSave() }
+        let writer = DraftAttachmentRowWriter(leases: ComposeAttachmentLeaseRegistry(), willSave: seam.hook)
+        let registry = AttachmentAccountWorkRegistry()
+        let values = Self.values()
+        seam.holdSave(attempt: 1)
+        let outcome = Outcome()
+
+        let operation = try XCTUnwrap(registry.startOperation { generation in
+            outcome.finalized = await writer.finalize(
+                values,
+                placeholderID: nil,
+                in: composer.binding,
+                viewContext: context,
+                generation: generation
+            )
+        })
+        await waitUntil { seam.isHoldingSave }
+        let teardown = Task { await registry.cancelAndAwaitAll() }
+        seam.releaseHeldSave()
+        await teardown.value
+        await operation.value
+
+        XCTAssertEqual(outcome.finalized, false)
+        XCTAssertTrue(composer.attachments.isEmpty)
+        try context.save()
+        XCTAssertEqual(try Self.storedRows(id: values.id, in: stack), [])
+    }
+
+    /// A placeholder an unrelated save of the view context stored after the route was read (as
+    /// an unsaved insert): the write finds it by its `id` and updates it, so the store never holds
+    /// two rows with that `id`.
+    ///
+    /// Revert-check: inserting a new row in `DraftAttachmentRowWriter.store` without the lookup
+    /// by `id` leaves two stored rows with it.
+    func testStore_aRowWithItsIDAlreadyStored_isUpdated_neverDuplicated() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let writer = DraftAttachmentRowWriter(leases: ComposeAttachmentLeaseRegistry())
+        let values = Self.values()
+        let placeholder = Self.placeholder(id: values.id, in: context)
+        try context.save()
+
+        let stored = try await writer.store(values, updating: nil, in: context)
+
+        XCTAssertTrue(stored === placeholder, "The write made a row of its own")
+        XCTAssertEqual(try Self.storedRows(id: values.id, in: stack), [Self.summary(values)])
+    }
+
+    /// A stored placeholder whose import teardown cancelled during the write: its row then names
+    /// the files the import's clean-up removes, so it leaves the composer in the turn that learns
+    /// of the cancellation, and is deleted, before any draft save could take it.
+    ///
+    /// Revert-check: dropping `attachments.wrappedValue.remove(at: index)` from
+    /// `DraftAttachmentRowWriter.finalize` leaves the finished placeholder in the composer.
+    func testFinalize_storedPlaceholderCancelledDuringTheWrite_leavesTheComposerInThatTurn() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let composer = ComposerList()
+        let seam = LockedDraftWriteSeam()
+        addTeardownBlock { seam.releaseHeldSave() }
+        let writer = DraftAttachmentRowWriter(leases: ComposeAttachmentLeaseRegistry(), willSave: seam.hook)
+        let registry = AttachmentAccountWorkRegistry()
+        let values = Self.values()
+        let placeholder = Self.placeholder(id: values.id, in: context)
+        try context.save()
+        composer.attachments = [placeholder]
+        seam.holdSave(attempt: 1)
+        let outcome = Outcome()
+
+        let operation = try XCTUnwrap(registry.startOperation { generation in
+            outcome.finalized = await writer.finalize(
+                values,
+                placeholderID: values.id,
+                in: composer.binding,
+                viewContext: context,
+                generation: generation
+            )
+            outcome.composerAfter = composer.attachments.count
+        })
+        await waitUntil { seam.isHoldingSave }
+        XCTAssertTrue(writer.isFinalizing(placeholder), "Precondition: a composer's saves leave it out meanwhile")
+        let teardown = Task { await registry.cancelAndAwaitAll() }
+        seam.releaseHeldSave()
+        await teardown.value
+        await operation.value
+
+        XCTAssertEqual(outcome.finalized, false)
+        XCTAssertEqual(outcome.composerAfter, 0, "The finished placeholder stayed in the composer")
+        XCTAssertFalse(writer.isFinalizing(placeholder))
+        XCTAssertTrue(placeholder.isDeleted)
+        try context.save()
+        XCTAssertEqual(try Self.storedRows(id: values.id, in: stack), [])
+    }
+
     // MARK: - The document importer
 
     /// A real file dropped on a chat is finished through the composer's writer: the composer
@@ -380,6 +512,7 @@ final class DraftAttachmentRowWriterTests: XCTestCase {
     @MainActor
     private final class Outcome {
         var finalized: Bool?
+        var composerAfter: Int?
     }
 
     /// A stored row as the store holds it, read on a context of its own.

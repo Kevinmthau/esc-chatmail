@@ -1888,9 +1888,14 @@ final class ChatViewModel: ObservableObject {
     /// The composer's attachments a draft may hold. Importers own unfinished
     /// placeholders and may remove them after this screen disappears.
     /// Persist only finalized files so that a later cancellation cannot leave
-    /// a durable, unsendable attachment.
+    /// a durable, unsendable attachment. A file whose row the composer's
+    /// writer is storing counts as unfinished until it has decided where the
+    /// row goes (`DraftAttachmentRowWriter.isFinalizing`): its values can
+    /// reach this composer through the automatic merge before an import
+    /// cancelled meanwhile removes its files.
     private var finalizedComposerAttachments: [Attachment] {
         composerState.attachments.filter { attachment in
+            guard !composerState.attachmentRowWriter.isFinalizing(attachment) else { return false }
             guard let localURL = attachment.localURL else { return false }
             return !localURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }

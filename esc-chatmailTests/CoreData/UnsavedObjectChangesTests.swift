@@ -9,7 +9,7 @@ import XCTest
 /// (`DraftAttachmentRowWriter.finalize`).
 @MainActor
 final class UnsavedObjectChangesTests: XCTestCase {
-    /// Revert-check: making `hasUnsavedObjectChanges` answer `hasChanges` fails the second
+    /// Revert-check: making `hasUnsavedObjectChanges` answer `hasChanges` fails the last
     /// assertion.
     func testInsertThenDeleteUnsaved_leavesHasChangesTrue_butNoObjectToSave() {
         let stack = TestCoreDataStack()
