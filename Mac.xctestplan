@@ -111,7 +111,7 @@
         "FocusedWindowSheetTests",
         "ForwardedMessageCardPaletteTests",
         "AutocompleteContactRowMetricsTests",
-        "MacSidebarFilterBadgePolicyTests",
+        "MacSidebarFilterNoticePolicyTests",
         "MacSidebarListSelectionGuardViewTests",
         "MacSidebarRowIDTests",
         "MacSidebarRowSelectionBackgroundTests",

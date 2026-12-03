@@ -17,9 +17,10 @@ import XCTest
 /// iOS suite although the view is Mac-only. It pins that the row takes the Mac's metrics, that
 /// the palette and the fill are both built from `selectionFill`, that the fill is decided from
 /// the window's active state and given its joins, that the rows are identified by
-/// `MacSidebarRowID`, that the list has its selection guard behind it, and that the filter
-/// button is given the words for its badge. It matches the spelling of the source, so renaming
-/// a local fails it too. What the list then draws was measured off screen, not seen in the app.
+/// `MacSidebarRowID`, that the list has its selection guard behind it, that the filter button has
+/// no badge and is given the filter's name, and that a filter that is on is named above the rows.
+/// It matches the spelling of the source, so renaming a local fails it too. What the list then
+/// draws was measured off screen, not seen in the app.
 final class MacConversationSidebarSourceTests: XCTestCase {
     /// Revert-check: passing `metrics: .iOS` to the row in `MacConversationSidebar.body` makes
     /// this fail: the sidebar would show the iPhone's row, chevron and all.
@@ -139,30 +140,64 @@ final class MacConversationSidebarSourceTests: XCTestCase {
         )
     }
 
-    /// The filter button's badge is a bare number, so the button is also given the words for
-    /// it (`MacSidebarFilterBadgePolicy`).
+    /// The filter button had a badge, the number 1 while a filter was on, and in the app it read
+    /// as one unread message (`MacSidebarFilterNoticePolicy`). A toolbar button's `badge(_:)`
+    /// draws only a count, so the sidebar badges nothing.
+    ///
+    /// Revert-check: adding `.badge(1)` after the filter menu in `MacConversationSidebar.body`
+    /// makes this fail.
+    func testFilterButton_hasNoBadge() throws {
+        let source = try sidebarSource()
+
+        XCTAssertFalse(source.contains(".badge("), "A badge on the sidebar's filter button reads as unread mail")
+    }
+
+    /// The button names the filter that is on, to VoiceOver and to the pointer.
     ///
     /// Revert-check: deleting the `.accessibilityValue(...)` or the `.help(...)` after the
-    /// filter menu's `.badge(...)` in `MacConversationSidebar.body` makes this fail.
-    func testFilterButton_isGivenTheWordsForItsBadge() throws {
+    /// filter menu in `MacConversationSidebar.body` makes this fail.
+    func testFilterButton_isGivenTheWordsForTheFilter() throws {
         let source = try sidebarSource()
-        let badge = try XCTUnwrap(
-            source.range(of: ".badge(MacSidebarFilterBadgePolicy.badgeCount(for: viewModel.currentFilter))"),
-            "MacConversationSidebar no longer badges its filter menu the way this test reads it"
+        let menu = try XCTUnwrap(
+            source.range(of: "ConversationFilterMenu(currentFilter: viewModel.currentFilter)"),
+            "MacConversationSidebar no longer shows its filter menu the way this test reads it"
         )
-        let end = try XCTUnwrap(source.range(of: ".focusedSceneValue(", range: badge.upperBound..<source.endIndex))
-        let afterBadge = String(source[badge.upperBound..<end.lowerBound])
+        let end = try XCTUnwrap(source.range(of: ".focusedSceneValue(", range: menu.upperBound..<source.endIndex))
+        let afterMenu = String(source[menu.upperBound..<end.lowerBound])
 
         XCTAssertTrue(
-            afterBadge.contains(
-                ".accessibilityValue(MacSidebarFilterBadgePolicy.spokenValue(for: viewModel.currentFilter))"
+            afterMenu.contains(
+                ".accessibilityValue(MacSidebarFilterNoticePolicy.spokenValue(for: viewModel.currentFilter))"
             ),
-            afterBadge
+            afterMenu
         )
         XCTAssertTrue(
-            afterBadge.contains(".help(MacSidebarFilterBadgePolicy.helpText(for: viewModel.currentFilter))"),
-            afterBadge
+            afterMenu.contains(".help(MacSidebarFilterNoticePolicy.helpText(for: viewModel.currentFilter))"),
+            afterMenu
         )
+    }
+
+    /// While a filter is on, the list says so above its conversations, with a button that shows
+    /// them all again, and the line is not a row the selection can take.
+    ///
+    /// Revert-check: each of these in `MacConversationSidebar.body` makes this fail: moving the
+    /// `if let filterNotice` block below the `ForEach` over the rows; giving the notice
+    /// `onShowAll: {}`; deleting the notice's `.selectionDisabled()`.
+    func testFilterNotice_isAboveTheRowsAndShowsAll() throws {
+        let source = try sidebarSource()
+        let notice = try XCTUnwrap(
+            source.range(of: "if let filterNotice = MacSidebarFilterNoticePolicy.noticeText(for: viewModel.currentFilter) {"),
+            "MacConversationSidebar no longer shows the filter's notice the way this test reads it"
+        )
+        let rows = try XCTUnwrap(
+            source.range(of: "ForEach(viewModel.filteredConversationItems", range: notice.upperBound..<source.endIndex),
+            "The filter's notice is not above the conversations"
+        )
+        let noticeSource = String(source[notice.upperBound..<rows.lowerBound])
+
+        XCTAssertTrue(noticeSource.contains("MacSidebarFilterNotice("), noticeSource)
+        XCTAssertTrue(noticeSource.contains("onShowAll: { viewModel.currentFilter = .all }"), noticeSource)
+        XCTAssertTrue(noticeSource.contains(".selectionDisabled()"), noticeSource)
     }
 
     private func sidebarSource() throws -> String {
