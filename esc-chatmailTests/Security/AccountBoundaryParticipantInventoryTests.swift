@@ -15,9 +15,15 @@ import XCTest
 /// `FullEmailWebViewManager`'s, `EmailPreviewSnapshotRenderer`'s), to a call on the participant.
 /// Each step's call must stand, as code compiled into every build (under no `#if`), in that
 /// step's body or closure, and must invoke the next step, the last one the participant's own
-/// close or reopen. A participant with no row
-/// fails with where to wire it; a row whose type no longer declares either fails too. Unwired,
-/// a participant never closes, and the next account reads the previous one's data.
+/// close (for the send registry, its drain) or reopen. A step through one of `AuthSession.init`'s
+/// closures also needs the closure stored under its own name and `AuthSession.shared` built with
+/// the defaults; a call on a property needs no local binding of that name in the step's body,
+/// and the property's owner's `shared` built with its defaults. Types are named in full
+/// (`Outer.Inner`), so a nested type of a participant's name is a participant of its own, and two
+/// types of one name fail. A participant with no row fails with where to wire it; a row whose
+/// type no longer declares either fails too, and so does an exempt row whose type declares them a
+/// different number of times. Unwired, a participant never closes, and the next account reads the
+/// previous one's data.
 ///
 /// HONEST SCOPE: a source scan sees names and text, not what runs.
 /// - It proves a call stands in the step's body, not that it executes: a call behind an early
@@ -31,13 +37,20 @@ import XCTest
 /// - Only types declaring those two names are found. Account-scoped state that closes under
 ///   other names (`SyncRunCoordinator`'s quiescence, the pending-action queue's
 ///   `resetPendingActionRetryState`, `resetSyncStorageState`, the alias managers'
-///   `invalidate`, `TokenManager`'s own epoch) is outside it.
-/// - A receiver held in a property is checked by its declaration's text, not by the instance
-///   it holds at run time: `HTMLContentLoader.shared` built with another
-///   `remoteImageAttachmentFallback` would close that one instead.
-/// - Swift is read by a small lexer that blanks comments and string text. A literal shape it
-///   does not know (a regex literal, which this Swift 5 target does not enable) could hide
-///   code; `testScan_findsEveryDeclarationThatALineSearchFinds` cross-checks the declarations.
+///   `invalidate`, `TokenManager`'s own epoch, `FullEmailOpenSession`'s
+///   `invalidateForAccountTransition()`, which only `FullEmailWebViewManager` calls) is outside
+///   it, and so is the send registry's `closeAdmission()`, which each entry path calls before its
+///   first await: its route here checks the drain.
+/// - The table maps types, not instances. `Dependencies.makeOutboundReplyContextBuilder()` builds
+///   an `HTMLContentLoader` of its own, whose `resultCache` no route closes; it holds nothing
+///   today, because the reply path (`loadReplyQuotedOriginalHTML`) never reads or stores that
+///   cache. A property is checked by its declarations' text and its owner's `shared`
+///   initializer, not by what it holds at run time.
+/// - Swift is read by a small lexer that blanks comments, string text and `#/…/#` regex
+///   literals. A shape it does not know (a bare `/…/` regex literal, which this Swift 5 target
+///   does not enable) could hide code;
+///   `testParticipantScan_comparedWithALineSearch_findsTheSameDeclarations` cross-checks the
+///   declarations.
 final class AccountBoundaryParticipantInventoryTests: XCTestCase {
     // MARK: - The reviewed table
 
@@ -94,8 +107,8 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
 
     private enum Role {
         case participant(close: [Hop], reopen: [Hop])
-        /// Declares one of the names but holds no account work of its own.
-        case notAParticipant(reason: String)
+        /// Declares one of the names, `declarations` times, but holds no account work of its own.
+        case notAParticipant(reason: String, declarations: Int)
     }
 
     private struct Row {
@@ -229,7 +242,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         "private let scheduler: any EmailPreviewSnapshotRenderScheduling",
         "self.scheduler = scheduler ?? EmailPreviewSnapshotRenderScheduler.shared",
     ]
-    private static let outboundRegistry = ["private let outboundTaskRegistry: OutboundTaskRegistry"]
+    private static let outboundRegistry = [
+        "private let outboundTaskRegistry: OutboundTaskRegistry",
+        "self.outboundTaskRegistry = outboundTaskRegistry ?? .shared",
+    ]
 
     /// The reviewed map, one row per type the scan finds. A new participant adds its row here
     /// once it is wired; the failure for a missing row says where.
@@ -330,7 +346,8 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             ]
         )),
         Row(type: "EmailPreviewSnapshotRenderScheduling", role: .notAParticipant(
-            reason: "A protocol's requirement: its app conformer, EmailPreviewSnapshotRenderScheduler, has its own row."
+            reason: "A protocol's requirement: its app conformer, EmailPreviewSnapshotRenderScheduler, has its own row.",
+            declarations: 1
         )),
 
         // AuthSession.init's participant-cache closures, through their forwarder.
@@ -393,8 +410,9 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             ]
         )),
 
-        // Sends: AuthSession's own registry, drained in the removal body (each entry path closes
-        // its admission before that, `AuthSessionTests`' to pin) and reopened last.
+        // Sends: AuthSession's own registry, drained in the removal body and reopened last. Each
+        // entry path closes its admission (`closeAdmission()`) before that, which this scan does
+        // not check.
         Row(type: "OutboundTaskRegistry", role: .participant(
             close: [Hop(removalBody, "await outboundTaskRegistry.cancelAndAwaitAll()", receiver: outboundRegistry)],
             reopen: [
@@ -403,7 +421,8 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         )),
 
         Row(type: "AuthSession", role: .notAParticipant(
-            reason: "The orchestrator: its reopenAccountWork(after:) is the reopen root every route here starts from."
+            reason: "The orchestrator: its reopenAccountWork(after:) is the reopen root every route here starts from.",
+            declarations: 1
         )),
     ]
 
@@ -413,8 +432,11 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
     /// `ProductionParticipantCacheAccountTransition.closeAccountWorkAndClear()` (AuthSession.swift)
     /// fails this test on ProfilePhotoResolver's close route, and so does wrapping that call in
     /// `#if DEBUG`; adding a type with a `func reopenAccountWork()` and no row to any app file
-    /// fails it with the message saying where to wire it.
-    func testEveryParticipant_hasAReviewedRouteToItsCloseAndItsReopen() throws {
+    /// fails it with the message saying where to wire it. So do storing `reopenParticipantCaches`
+    /// as `self.clearParticipantCaches` in `AuthSession.init`, a `let resultCache` shadowing the
+    /// property in `HTMLContentLoader.closeAccountWorkAndClearCaches()`, and a type named
+    /// `PersonCache` nested in another type's extension with a `func reopenAccountWork()`.
+    func testParticipants_scannedFromSource_eachHaveAReviewedRouteToTheirCloseAndReopen() throws {
         let files = SourceFiles(read: { try self.repositorySource($0) })
         let participants = try Self.participants(in: try repositorySwiftFilePaths(under: "esc-chatmail"), files: files)
         XCTAssertFalse(participants.isEmpty, "The scan found no participant at all")
@@ -430,6 +452,18 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             guard let row = rows[name] else {
                 failures.append(Self.missingRowMessage(name, declarations))
                 continue
+            }
+            let typeFiles = try Set(declarations.map(\.path)).sorted().filter {
+                try files.scanned($0).declaresType(named: name)
+            }
+            if typeFiles.count > 1 {
+                failures.append("Two types are named \(name) (\(typeFiles.joined(separator: ", "))): name them apart")
+            }
+            if case let .notAParticipant(_, expected) = row.role, declarations.count != expected {
+                failures.append(
+                    "\(name) is exempt for \(expected) declaration(s) and now has \(declarations.count): "
+                        + "review the new one, and give it a route"
+                )
             }
             guard case let .participant(close, reopen) = row.role else { continue }
             failures += Self.check(close, closing: true, participant: name, declarations: declarations, files: files)
@@ -451,9 +485,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
     /// participant could hide from the test above. This compares it with a plain line search
     /// (CLAUDE.md's grep, comment lines left out).
     ///
-    /// Revert-check: leaving capital letters out of `SourceMask.isIdentifierByte` fails this
-    /// test: the lexer then reads `func reopen`, and finds none of the declarations a line search finds.
-    func testScan_findsEveryDeclarationThatALineSearchFinds() throws {
+    /// Revert-check (the scan's own lexer): leaving capital letters out of
+    /// `SourceMask.isIdentifierByte` fails this test: the lexer then reads `func reopen`, and
+    /// finds none of the declarations a line search finds.
+    func testParticipantScan_comparedWithALineSearch_findsTheSameDeclarations() throws {
         let files = SourceFiles(read: { try self.repositorySource($0) })
         let paths = try repositorySwiftFilePaths(under: "esc-chatmail")
         let lexed = try Self.participants(in: paths, files: files).values
@@ -467,7 +502,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             for (index, line) in text.components(separatedBy: "\n").enumerated() {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard !trimmed.hasPrefix("//"), !trimmed.hasPrefix("/*"), !trimmed.hasPrefix("*") else { continue }
-                if trimmed.range(of: #"\bfunc\s+(reopenAccountWork|reopenAdmission)"#, options: .regularExpression) != nil {
+                // A trailing comment is not code (a `//` inside a string on such a line would cut
+                // it short, which can only fail this test, never pass it).
+                let code = trimmed.range(of: "//").map { String(trimmed[..<$0.lowerBound]) } ?? trimmed
+                if code.range(of: #"\bfunc\s+`?(reopenAccountWork|reopenAdmission)"#, options: .regularExpression) != nil {
                     searched.append("\(path):\(index + 1)")
                 }
             }
@@ -477,8 +515,9 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         XCTAssertEqual(lexed.sorted(), searched.sorted(), "The lexed scan and a line search disagree")
     }
 
-    /// Revert-check: treating `"` as code in `SourceMask.code` (no string mode) fails this test.
-    func testSourceMask_blanksCommentsAndStringText_keepingCodeAndOffsets() throws {
+    /// Revert-check (the scan's own lexer): treating `"` as code in `SourceMask.code` (no string
+    /// mode) fails this test.
+    func testSourceMask_sampleOfCommentsStringsAndRegex_blanksTheirTextAndKeepsCodeAndOffsets() throws {
         let source = #"""
         let a = "x { y" // close() {
         /* outer /* inner */ still } */ let b = #"raw " { "#
@@ -487,6 +526,7 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             { multi " line
             """
         let g = "\"" + h.reopen()
+        let r = #/a"{b/# ; i.close()
         """#
         let file = try ScannedFile(path: "sample.swift", text: source)
         let masked = String(decoding: file.code, as: UTF8.self)
@@ -501,7 +541,7 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         for word in ["outer", "inner", "still", "raw", "multi", "line", "close() {", "f("] {
             XCTAssertFalse(masked.contains(word), "\(word) is comment or string text: \(masked)")
         }
-        for code in ["let a = ", "let b = ", "let c = ", "d.close()", "let e = ", "let g = ", "h.reopen()"] {
+        for code in ["let a = ", "let b = ", "let c = ", "d.close()", "let e = ", "let g = ", "h.reopen()", "i.close()"] {
             XCTAssertTrue(masked.contains(code), "\(code) is code: \(masked)")
         }
     }
@@ -559,10 +599,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             // condition, which then never closes or reopens the participant.
             guard occurrences.contains(where: { located.file.compilationCondition(at: $0) == nil }) else {
                 let condition = located.file.compilationCondition(at: firstOccurrence) ?? ""
-                return ["\(step): the call is compiled only under `\(condition)`, so a build without it never makes it"]
+                return ["\(step): the call is compiled only under \(condition), so a build without it never makes it"]
             }
             let next = index + 1 < route.count ? route[index + 1].scope : nil
-            if let failure = linkFailure(hop, located: located, next: next, participant: participant) {
+            if let failure = linkFailure(hop, located: located, next: next, participant: participant, files: files) {
                 return ["\(step): \(failure)"]
             }
         }
@@ -571,10 +611,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             return ["\(label): cannot read its last call"]
         }
         if closing {
-            let lowercased = method.lowercased()
-            guard !lowercased.hasPrefix("reopen"),
-                  ["close", "clear", "cancel"].contains(where: { lowercased.contains($0) }) else {
-                return ["\(label) ends in \(method), whose name says neither close, clear nor cancel"]
+            // The names today's participants close by; a new one is added here on review.
+            let closes = ["close", "cancelAndAwait", "clearForAccountTransition"]
+            guard closes.contains(where: { method.hasPrefix($0) }) else {
+                return ["\(label) ends in \(method), which is none of the closes \(closes)"]
             }
         } else {
             guard declarations.contains(where: { $0.name == method }) else {
@@ -596,7 +636,8 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         _ hop: Hop,
         located: LocatedScope,
         next: Scope?,
-        participant: String
+        participant: String,
+        files: SourceFiles
     ) -> String? {
         guard let invocation = invocation(in: hop.call) else { return "cannot read the call" }
         if case let .parameterDefault(_, type, signature, label)? = next {
@@ -608,10 +649,23 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             }
             // Only `AuthSession.init`'s closures are stored; any other function's closure
             // parameter is seen only in that function's own body.
-            if signature != "init(", hop.scope != .body(path: hop.scope.path, type: type, signature: signature) {
-                return "`\(label)` is a parameter of `\(signature)…`, called from outside its body"
+            guard signature == "init(" else {
+                if hop.scope != .body(path: hop.scope.path, type: type, signature: signature) {
+                    return "`\(label)` is a parameter of `\(signature)…`, called from outside its body"
+                }
+                return nil
             }
-            return nil
+            // A stored closure is the default only where `init` stores the parameter under its
+            // own name and production's instance takes the defaults.
+            do {
+                let initializer = try files.locate(.body(path: hop.scope.path, type: type, signature: signature))
+                guard initializer.file.contains("self.\(label) = \(label)\n", in: initializer.range) else {
+                    return "`init` does not store its parameter `\(label)` as `self.\(label)`"
+                }
+            } catch {
+                return "\(error)"
+            }
+            return sharedInstanceFailure(of: type, located: located)
         }
         let target = next?.type ?? participant
         if let next {
@@ -654,6 +708,12 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         guard !hop.receiver.isEmpty else {
             return .failure(LinkFailure(message: "its receiver `\(receiver)` is a property: name its declarations"))
         }
+        guard !located.file.bindsLocal(receiver, in: located.range) else {
+            return .failure(LinkFailure(message: "a local `\(receiver)` in that code shadows the property"))
+        }
+        if let failure = sharedInstanceFailure(of: hop.scope.type, located: located) {
+            return .failure(LinkFailure(message: failure))
+        }
         for declaration in hop.receiver {
             guard located.file.contains(declaration, in: located.typeRange) else {
                 return .failure(LinkFailure(message: "`\(declaration)` is not in \(hop.scope.type)"))
@@ -666,6 +726,14 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             return .failure(LinkFailure(message: "no declaration of `\(receiver)` names \(target)"))
         }
         return .success(target)
+    }
+
+    /// Why production's instance of `type`, `shared`, might not hold the defaults the route
+    /// reads; nil when it is built with none of its arguments.
+    private static func sharedInstanceFailure(of type: String, located: LocatedScope) -> String? {
+        located.file.contains("static let shared = \(type)()\n", in: located.typeRange)
+            ? nil
+            : "\(type).shared is not built with its defaults (`static let shared = \(type)()`), which the route reads"
     }
 
     /// The method a call invokes and what it invokes it on: `await A.shared.f(x)` is
@@ -723,7 +791,7 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             let file = try files.scanned(path)
             for (offset, name) in file.functionDeclarations()
             where name.hasPrefix("reopenAccountWork") || name.hasPrefix("reopenAdmission") {
-                let type = file.innermostType(containing: offset)?.name ?? "<file scope>"
+                let type = file.qualifiedTypeName(containing: offset) ?? "<file scope>"
                 found[type, default: []].append(Declaration(name: name, path: path, line: file.line(of: offset)))
             }
         }
@@ -769,7 +837,7 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         func locate(_ scope: Scope) throws -> LocatedScope {
             let file = try scanned(scope.path)
             let starts = file.lineStarts(beginning: scope.signature).filter {
-                file.innermostType(containing: $0)?.name == scope.type
+                file.qualifiedTypeName(containing: $0) == scope.type
             }
             guard starts.count == 1, let start = starts.first, let type = file.innermostType(containing: start) else {
                 throw ScopeError(description: "\(starts.count) declarations of `\(scope.signature)…` directly in \(scope.type), not one")
@@ -809,7 +877,7 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         private func declares(_ type: String, method: String, in path: String) throws -> Bool {
             let file = try scanned(path)
             return file.functionDeclarations().contains {
-                $0.name == method && file.innermostType(containing: $0.offset)?.name == type
+                $0.name == method && file.qualifiedTypeName(containing: $0.offset) == type
             }
         }
     }
@@ -817,7 +885,9 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
     // MARK: - Reading Swift
 
     private struct DeclaredType {
+        /// As written after its keyword: `Inner`, or an extension's `Outer.Inner`.
         let name: String
+        let isExtension: Bool
         /// The offsets of its body's braces.
         let open: Int
         let close: Int
@@ -867,6 +937,35 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
 
         func innermostType(containing offset: Int) -> DeclaredType? {
             types.filter { $0.open < offset && offset < $0.close }.max { $0.open < $1.open }
+        }
+
+        /// The full name of the innermost type holding `offset`: `Outer.Inner` for a type nested
+        /// in `Outer` or in an extension of it.
+        func qualifiedTypeName(containing offset: Int) -> String? {
+            innermostType(containing: offset).map(qualifiedName(of:))
+        }
+
+        /// Whether this file declares (not extends) the type named `qualifiedName`.
+        func declaresType(named qualifiedName: String) -> Bool {
+            types.contains { !$0.isExtension && self.qualifiedName(of: $0) == qualifiedName }
+        }
+
+        private func qualifiedName(of type: DeclaredType) -> String {
+            let enclosing = types
+                .filter { $0.open < type.open && type.close < $0.close }
+                .sorted { $0.open < $1.open }
+                .map(\.name)
+            return (enclosing + [type.name]).joined(separator: ".")
+        }
+
+        /// Whether `range` binds a local constant or variable named `name`.
+        func bindsLocal(_ name: String, in range: Range<Int>) -> Bool {
+            ["let ", "var "].contains { keyword in
+                occurrences(of: keyword + name, in: range).contains { offset in
+                    let after = offset + keyword.utf8.count + name.utf8.count
+                    return after >= code.count || !SourceMask.isIdentifierByte(code[after])
+                }
+            }
         }
 
         /// `func name` declarations, by the offset of `func`.
@@ -1005,16 +1104,21 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             _ code: [UInt8],
             lineStartOffsets: [Int]
         ) -> [(condition: String, range: Range<Int>)] {
-            var open: [(condition: String, start: Int)] = []
+            // Each arm of an `#if` is a block of its own, named by its line (and an `#else` or
+            // `#elseif` arm also by its `#if`'s).
+            var open: [(ifLine: String, condition: String, start: Int)] = []
             var blocks: [(condition: String, range: Range<Int>)] = []
             for (index, start) in lineStartOffsets.enumerated() {
                 let end = index + 1 < lineStartOffsets.count ? lineStartOffsets[index + 1] : code.count
                 let line = String(decoding: code[start..<end], as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if line.hasPrefix("#if") {
-                    open.append((line, start))
-                } else if line.hasPrefix("#endif"), let block = open.popLast() {
-                    blocks.append((block.condition, block.start..<end))
+                    open.append((line, "`\(line)`", start))
+                } else if line.hasPrefix("#else") || line.hasPrefix("#elseif"), let arm = open.popLast() {
+                    blocks.append((arm.condition, arm.start..<start))
+                    open.append((arm.ifLine, "`\(line)` of `\(arm.ifLine)`", start))
+                } else if line.hasPrefix("#endif"), let arm = open.popLast() {
+                    blocks.append((arm.condition, arm.start..<end))
                 }
             }
             return blocks
@@ -1051,6 +1155,12 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
                 let byte = code[index]
                 if SourceMask.isWhitespace(byte) {
                     index += 1
+                } else if byte == UInt8(ascii: "`"),
+                          let end = code[(index + 1)...].firstIndex(of: UInt8(ascii: "`")) {
+                    // A backticked name (``func `reopenAccountWork`()``) is the name inside.
+                    let text = String(decoding: code[(index + 1)..<end], as: UTF8.self)
+                    tokens.append(Token(text: text, offset: index, isIdentifier: !text.isEmpty))
+                    index = end + 1
                 } else if SourceMask.isIdentifierByte(byte) {
                     let start = index
                     while index < code.count, SourceMask.isIdentifierByte(code[index]) {
@@ -1100,7 +1210,12 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
                       let close = closers[tokens[cursor].offset] else {
                     continue
                 }
-                types.append(DeclaredType(name: name, open: tokens[cursor].offset, close: close))
+                types.append(DeclaredType(
+                    name: name,
+                    isExtension: tokens[index].text == "extension",
+                    open: tokens[cursor].offset,
+                    close: close
+                ))
             }
             return types
         }
@@ -1182,6 +1297,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
                         string(hashes: hashes, blankingDelimiters: blanking)
                         continue
                     }
+                    if hashes > 0, byte(at: index + hashes) == Self.slash {
+                        regexLiteral(hashes: hashes, blankingDelimiters: blanking)
+                        continue
+                    }
                 }
                 if endingAtParenthesis {
                     if current == Self.openParenthesis {
@@ -1246,6 +1365,26 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
                         index += 1
                     }
                     continue
+                }
+                blank(index)
+                index += 1
+            }
+        }
+
+        /// An extended regex literal at `index`: `hashes` `#`s and `/`, to `/` and as many `#`s.
+        private mutating func regexLiteral(hashes: Int, blankingDelimiters: Bool) {
+            let delimiterLength = hashes + 1
+            for offset in index..<(index + delimiterLength) where blankingDelimiters {
+                blank(offset)
+            }
+            index += delimiterLength
+            while index < bytes.count {
+                if bytes[index] == Self.slash, (0..<hashes).allSatisfy({ byte(at: index + 1 + $0) == Self.hash }) {
+                    for offset in index..<(index + delimiterLength) where blankingDelimiters {
+                        blank(offset)
+                    }
+                    index += delimiterLength
+                    return
                 }
                 blank(index)
                 index += 1
