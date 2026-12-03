@@ -1,0 +1,93 @@
+name: Targeted concurrency inventory (advisory)
+
+# The `targeted` strict-concurrency inventory on CI's toolchain (CONCURRENCY.md,
+# "Build-setting ratchet"; architecture review 2026-11, concurrency-model#6). Once a week it
+# builds the app and the test target for testing from a clean DerivedData with
+# SWIFT_STRICT_CONCURRENCY=targeted and warnings not treated as errors, writes the warning
+# counts, deduplicated by file:line:message, to the job summary, and uploads the list. The
+# inventory in CONCURRENCY.md was measured on Xcode 27.2 (Swift 6.4); this is CI's Xcode 26
+# (Swift 6.2) number beside it, and the two compilers disagree (docs/contracts/build-and-ci.md).
+#
+# Advisory, and nothing else:
+# - Scheduled, or dispatched by hand: never on pull_request or push, so it is no check on any
+#   PR and no merge waits for it.
+# - A workflow of its own, with no workflow_call: ci.yml's `ship-gate` can need only ci.yml's
+#   jobs, and no other workflow can run this one as a step.
+# - A higher count changes nothing but this run's summary. A failed build turns this run red
+#   (GitHub may show that as a failed check on the main commit it built): that is the report,
+#   and it blocks nothing, since main requires no checks and ship-gate needs only ci.yml's jobs.
+#   Both settings are overridden on the build's command line only
+#   (Scripts/targeted-concurrency-inventory.sh); the project stays at its ratchet floor.
+# - No concurrency group, at the top or on the job: a group name it shared with ci.yml's would
+#   cancel CI runs.
+# macOS runner minutes bill at 10x and PRs' runs queue behind each other, hence weekly, in the
+# quietest hours of main's merges. TargetedConcurrencyWorkflowSourceTests pins all of this.
+
+on:
+  schedule:
+    # Sundays at 11:23 UTC. 07:00-13:00 UTC saw the fewest merges to main from September to
+    # November 2026 (11:00 one, against 16 at 03:00); off the top of the hour, where GitHub's
+    # scheduled runs bunch up.
+    - cron: '23 11 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: Targeted concurrency inventory (advisory)
+    runs-on: macos-26
+    # A clean Debug build of app and tests, packages included: the test job's build takes
+    # about 4 minutes here, and a timeout only matters for a hang (macOS minutes bill at 10x).
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+
+      # The build's destination is the device CI's test job pins: codex-build.sh asks the
+      # same picker (the wrappers' iPhone 17 Pro, on the newest runtime that has one), and
+      # this names it in the log. Nothing is booted; the job only builds.
+      - name: Name the simulator the build targets
+        run: python3 Scripts/default-simulator-destination.py --describe
+
+      - name: Build app and tests under targeted, from a clean DerivedData, and count
+        run: bash Scripts/targeted-concurrency-inventory.sh build/targeted-inventory
+
+      - name: Write the counts to the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f build/targeted-inventory/summary.md ]; then
+            cat build/targeted-inventory/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No counts: the inventory stopped before counting (see its step's log)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the deduplicated warning list
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: targeted-concurrency-inventory
+          path: |
+            build/targeted-inventory/summary.md
+            build/targeted-inventory/warnings-*.txt
+            build/targeted-inventory/errors.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+      # errors.txt lists only the errors the compiler placed in a file; a failure of
+      # xcodebuild itself, or of package resolution, is in the log alone.
+      - name: Upload the build log after a failed build
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: targeted-concurrency-build-log
+          path: build/targeted-inventory/build.log
+          if-no-files-found: warn
+          retention-days: 14

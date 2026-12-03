@@ -25,6 +25,18 @@ extension XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws -> [String] {
+        try repositoryFilePaths(under: relativeDirectory, withExtensions: ["swift"], file: file, line: line)
+    }
+
+    /// The paths, from the repository's root, of every file under `relativeDirectory` whose
+    /// extension, without its dot, is one of `pathExtensions` (`["yml", "yaml"]`), sorted, for a
+    /// pin that must hold in every file of a directory (`.github/workflows`, say).
+    func repositoryFilePaths(
+        under relativeDirectory: String,
+        withExtensions pathExtensions: Set<String>,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> [String] {
         let root = repositoryRoot(file: file, line: line)
         let directory = root.appendingPathComponent(relativeDirectory)
         guard let enumerator = FileManager.default.enumerator(
@@ -35,7 +47,7 @@ extension XCTestCase {
         }
         let rootPrefix = root.standardizedFileURL.path + "/"
         return enumerator.compactMap { $0 as? URL }
-            .filter { $0.pathExtension == "swift" }
+            .filter { pathExtensions.contains($0.pathExtension) }
             .map { url in
                 let path = url.standardizedFileURL.path
                 return path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : path

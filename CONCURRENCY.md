@@ -85,7 +85,15 @@ touched for other reasons.
   nine witnesses of `ContactMatch?` and the payload, the three
   `AddPreconcurrencyImport` warnings their files had for them, and two arrays
   of tuples holding the old payload are gone.
-  Xcode 26 (Swift 6.2, which CI builds with) was not measured.
+  Xcode 26 (Swift 6.2, which CI builds with) is measured weekly by the
+  advisory scheduled workflow `.github/workflows/targeted-concurrency.yml`
+  through `Scripts/targeted-concurrency-inventory.sh` (this build from an
+  empty DerivedData, warnings deduplicated by file:line:message, one with no
+  source location counted for the target whose compile printed it), and each
+  run's job summary holds its counts. The script reads Xcode 27.2 at main
+  d7c604ac as 59 app warnings (19 files) and 55 test warnings (12): the same
+  log keyed by column too, with its three warnings at `<unknown>:0` left out,
+  reads 62 and 53, beside the 61 and 53 above.
 - **With the project's `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`, `targeted`
   fails** (`./Scripts/codex-build.sh SWIFT_STRICT_CONCURRENCY=targeted`):
   every warning above is an error, and the build stops once its first files
