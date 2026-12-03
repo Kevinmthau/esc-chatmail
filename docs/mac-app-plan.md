@@ -1,6 +1,6 @@
 # Plan: replace the web app with a Mac app
 
-Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phase 3 has started.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3's parity gaps are closed and its re-ranking of the scalability review is written (see Phase 3); Phase 4 has not started. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
+Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phases 3 and 4 followed the same day.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3 is done, without its two weeks of daily use (decision 4). Phase 4 has started: `web/` is deleted in its repo PR, and its steps outside the repo are Kevin's. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
 
 ## Summary
 
@@ -56,7 +56,7 @@ Everything else in `web/src/features` already exists on iOS: search, filters, ro
 
 ## Decisions
 
-Already decided: SwiftUI on AppKit (2026-11-09). Items 1 and 2 are decided and applied (Phase 0, 2026-11-09). Kevin decided items 3 and 5 to 8 on 2026-11-11. Item 4 is still open.
+Already decided: SwiftUI on AppKit (2026-11-09). Items 1 and 2 are decided and applied (Phase 0, 2026-11-09). Kevin decided items 3 and 5 to 8 on 2026-11-11, and item 4 on 2026-12-03.
 
 1. **Minimum macOS version: 26. Decided and applied.** Phase 0 set `MACOSX_DEPLOYMENT_TARGET = 26.0`, and the processed Mac `Info.plist` has `LSMinimumSystemVersion` 26.0. The reasons:
    - At a macOS 15 minimum, the only availability errors are three Liquid Glass calls (`safeAreaBar`, `glassEffect`, `GlassEffectContainer`) in `View+ConversationListChrome.swift`. iOS already gates them behind iOS 26.
@@ -94,7 +94,7 @@ Already decided: SwiftUI on AppKit (2026-11-09). Items 1 and 2 are decided and a
        - **A merge to `main` therefore ships a Mac build as well as an iOS one.**
      - The other way, not taken: archive in Xcode for Any Mac and use Distribute App, which would have Xcode create the profile and the two certificates above.
    - **Settled: TestFlight replaced the iOS copy with the native build.** `/Applications/MushMail.app` on this Mac was the iOS TestFlight build, running as an iPhone app, under the same bundle ID and in the same container. Since the rename the native build has the same file name, and it is now the native build that is there (read 2026-11-13, above). Local Mac builds and the Mac test host still share its bundle ID, its keychain group and its container.
-4. **When to delete `web/`.** Recommended: after Phase 3. Stop adding web features now, and fix the web app only if it breaks.
+4. **When to delete `web/`: now. Decided 2026-12-03.** The recommendation was after Phase 3, with its two weeks of using the Mac app every day. Kevin chose not to wait for them ("I feel fine moving forward now"), so Phase 4 started the same day.
 5. **The From: alias picker: not built. Decided 2026-11-11.** Kevin asked for whichever option was simpler, and that is no picker on either platform.
    - The Mac sends as iOS does today. A new message goes out from the signed-in Gmail address. A reply goes out from the send-as alias the mail was addressed to (`ReplyFromAddressResolver`).
    - The picker is the one web feature that goes away with `web/`. Revisit it only if the two weeks of daily use in Phase 3 show it is missed.
@@ -726,7 +726,7 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
 
 ## Phase 3: parity, then daily use
 
-**Status (2026-12-03): started.** The parity gaps are closed without new code (below), and the iOS items of the scalability review are re-ranked for the Mac. The two weeks of daily use are Kevin's to call.
+**Status (2026-12-03): done.** The parity gaps are closed without new code (below), and the iOS items of the scalability review are re-ranked for the Mac. The two weeks of daily use were not waited for: Kevin decided to retire the web app without them (decision 4).
 
 - **Close the parity gaps: closed 2026-12-03.** The web app's desktop input ("What the web app is today"), item by item. None of it has been seen in the app.
   - **Return sends and Shift-Return adds a new line:** built in Phase 2, in the reply field (`ReplyFieldKeyPolicy`; Option-Return adds one too).
@@ -741,11 +741,11 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
     - An open chat reloads its latest window on the main thread for each change.
     - Several in-memory maps are never emptied on the Mac, which has no background trim.
   - Building any of them is not part of this phase. Each would be a change of its own.
-- **Use the Mac app as your only desktop mail client for about two weeks.** Leave the web app online but unused. Kevin's to call; nothing in this document records when it started or ended. Decision 4, when to delete `web/`, waits on it.
+- **Use the Mac app as your only desktop mail client for about two weeks.** Leave the web app online but unused. **Not waited for** (decision 4, 2026-12-03).
 
 ## Phase 4: retire the web app
 
-**Status (2026-12-03): not started.** `web/`, `.github/workflows/web.yml` and `.claude/launch.json` are still in the repository, and decision 4 is open. The Netlify site, the DNS record and the OAuth client were not looked at.
+**Status (2026-12-03): started.** Steps 5 and 6 are done: the repo PR "Retire the web app" deletes `web/`, `.github/workflows/web.yml` and `.claude/launch.json` (not merged when this was written), and the memories are rewritten. Steps 1 to 4 are Kevin's, outside the repository, and none of them was done or looked at here. **Step 2 comes before that PR merges:** the merge is a push to `main` that touches `web/`, so Netlify would build it, fail, and leave the old app live.
 
 Do these steps in order. Everything before the DNS and OAuth deletions can be undone.
 
@@ -769,7 +769,11 @@ Do these steps in order. Everything before the DNS and OAuth deletions can be un
      - Add the Mac build and test commands, and the Mac rules: sandbox tripwire, Mac lifecycle, `Platform/` folder.
    - Remove the "From `web/`" blocks from `README_GOLDEN_CORPUS.md`.
    - Mark the web items in `docs/scalability-review.md` as retired instead of deleting them.
-6. **Update agent memory.** Delete or rewrite the memories about:
+   - **Done 2026-12-03.** The line numbers above are from 2026-11-09; the lines were found by what they say. The Mac commands and rules were already in `CLAUDE.md`. Beyond the list:
+     - The rules that named the web port as a partner (`CLAUDE.md`, `docs/contracts/mail-content.md`, `docs/contracts/people-and-conversations.md`) no longer do. Where the port's behavior was the reason for a rule, the reason stays, naming the deleted port.
+     - `README_GOLDEN_CORPUS.md` was rewritten for the iOS and Mac replay alone. The corpus's own notes, which say "both platforms", were left as written.
+     - Swift comments that mention the web port were left as written. They record why a rule has its shape, and the port they name is in the history.
+6. **Update agent memory.** **Done 2026-12-03.** Delete or rewrite the memories about:
    - the web deploy
    - running web commands through corepack
    - the web review fixes
