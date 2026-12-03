@@ -4,7 +4,7 @@ Written 2026-10-22 against `main` at `750a2448`. Read-only review; no code was c
 
 ## Re-ranked for the Mac, 2026-12-03
 
-Phase 3 of `docs/mac-app-plan.md` asked for this: the iOS items below run on the Mac too, in an app that stays open all day. Each item's status was taken from "Suggested order" and the architecture review archive (`docs/archive/architecture-review-2026-11.md`), and every item called open here was checked by reading the code on `main` at `1a27d00a`. Nothing was run or measured, and no Mac app was launched. The web items are left out: `web/` is retired in Phase 4.
+Phase 3 of `docs/mac-app-plan.md` asked for this: the iOS items below run on the Mac too, in an app that stays open all day. Each item's status was taken from "Suggested order" and the architecture review archive (`docs/archive/architecture-review-2026-11.md`), and every item called open here was checked by reading the code on `main` at `1a27d00a`. Nothing was run or measured, and no Mac app was launched. The web items are left out: they were retired with `web/` on 2026-12-03.
 
 **What is different on the Mac** (read from the code):
 
@@ -73,7 +73,7 @@ It also **breaks on specific events**, all reachable by a long-time user:
 - **Re-sign-in on an old install.** Signing out and back in, or a store reset, re-lists everything since the original install in one sync context that is never refreshed and cannot resume. That is about 1.6 GB of resident objects at 400k messages, then a jetsam kill and a restart from page 1. A same-account re-sign-in after Gmail's history has expired takes the same path through history recovery.
 - **A full disk or I/O error at launch.** Any store-load error that is not a timeout or a migration error deletes the store. That includes the user's queued actions and sent attachments that cannot be re-downloaded.
 - **A failed fetch during the nightly attachment sweep.** The sweep treats the failure as "no valid files" and deletes every attachment on disk.
-- **The web PWA** has three breakers of its own: a full-table participant repair, history truncation that keeps no continuation token, and an IndexedDB quota error that wedges sync permanently.
+- **The web PWA** has three breakers of its own: a full-table participant repair, history truncation that keeps no continuation token, and an IndexedDB quota error that wedges sync permanently. Retired with `web/` on 2026-12-03.
 
 None of this needs a rewrite. Most fixes are local, and the structural ones fit into a single new model version (ESCChatmail 7) plus a SQLite-backed scale test harness.
 
@@ -302,6 +302,8 @@ These fail outright: lost user intent, a deleted store, a crash loop, or a perma
 
 #### Web participant-set repair loads every message, participant and conversation into one 9-table rw transaction whenever its signature changes
 
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
+
 `web-participant-repair-full-load` · web · effort L
 
 **Problem.** runSync calls repairParticipantSetConversations before and after incremental sync. Its gate hashes the repair version, the alias set and every Hide-My-Email Person address. When the hash changes, it loads messages, msgParticipants, conversations, convoParticipants and outboundSends with unprojected toArray() calls (MessageRow carries uncapped bodyText), sorts every message, and puts every resident conversation, all inside one rw transaction on the main thread. The hash changes after an alias change, after any new HME correspondent, or when a deploy bumps PARTICIPANT_SET_REPAIR_VERSION. The signature is written only after the pass succeeds, so a tab killed by OOM replays the whole pass at the next sync.
@@ -327,6 +329,8 @@ These fail outright: lost user intent, a deleted store, a crash loop, or a perma
 **Caveats.** The fix-feasibility verifier rated this degrades. The web store grows only from install time, so S2 takes years to reach.
 
 #### Web history slices over 50 pages keep no continuation token, so a backlog is re-read and re-fetched every 60 s and never drains
+
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 
 `web-history-truncation-no-continuation` · web · effort M
 
@@ -354,6 +358,8 @@ These fail outright: lost user intent, a deleted store, a crash loop, or a perma
 **Caveats.** All verifiers agree on breaks. How long Gmail retains history (about a week or more) is Google's behaviour and was not measured.
 
 #### Web HTML bodies and uncapped bodyText grow without retention, and a quota error inside the per-message apply transaction wedges sync
+
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 
 `web-body-storage-unbounded-quota-wedge` · web · effort L
 
@@ -1471,7 +1477,11 @@ These do not lose data, but their cost grows with conversation size, mailbox siz
 
 ### Web PWA
 
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
+
 #### Web rollup, inbox-indicator refresh and reply metadata deserialize every message of a conversation on every touch
+
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 
 `web-per-conversation-full-scans` · web · effort M
 
@@ -1498,6 +1508,8 @@ These do not lose data, but their cost grows with conversation size, mailbox siz
 
 #### The web Unread filter and search cursor-walk every active conversation on each liveQuery invalidation, and sync invalidates once per message
 
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
+
 `web-conversation-list-filter-walk` · web · effort M
 
 **Problem.** queryConversationList applies unread and search predicates through Collection.filter over the [isArchived+pinned+lastMessageDate] range until it has limit+1 matches, which means walking the whole active set when matches are sparse. No index covers unread state. applyPersist commits one transaction per message and always puts the conversation row, so a sync of N messages triggers up to N re-walks.
@@ -1520,6 +1532,8 @@ These do not lose data, but their cost grows with conversation size, mailbox siz
 **Caveats.** Per-walk costs are estimates.
 
 #### Web incremental phase 2 fetches and parses the whole history backlog in memory before persisting any message
+
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 
 `web-incremental-fetch-unpaged` · web · effort M
 
@@ -1585,6 +1599,8 @@ Slow-growing or cheap today. Pick these up when touching the surrounding code.
 
 ### Web
 
+**Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
+
 - **Every web sync reads the whole people table up to three times and opens wide rw transactions just to check latched gates** (`web/src/sync/participantSetRepair.ts:233`). Each runSync opens display-name, participant-set and subject repair rw transactions over many tables only to read flags or signatures, and buildPersistContext reads people and labels again. Fix: Check flags and signatures in a readonly syncState transaction first, then open the rw transaction and re-check. Maintain the HME set or hash incrementally, and compute PersistContext once per sync. Effort S.
 - **Each web blob prune check loads every blob row, and over budget it bulkGets every attachment** (`web/src/db/blobs.ts:204`). Every 20th out-of-transaction putBlob, the prune runs orderBy(lastAccessAt).toArray() and sums the sizes before deciding anything, adding latency to user-triggered downloads. Fix: Keep a running byte total in syncState, walk with a cursor and stop early, store an evictable flag on the row, and run the prune off the awaited path. Effort S.
 - **Eight declared web Dexie indexes are never queried but are maintained on every write** (`web/src/db/schema.ts:45`). messages.gmThreadId, rfcMessageId, *labelIds (multiEntry), internalDate, conversations.[participantHash+isArchived+lastMessageDate], attachments.contentId, msgParticipants.[messageId+kind] and abandonedMessages.retryCount have no readers. Fix: Drop them in the same new Dexie version as the other web index changes, but keep [participantHash+isArchived+lastMessageDate] for the epoch lookup in non-inbox-arrival-epoch-growth. Effort S.
@@ -1596,7 +1612,7 @@ Cheap fixes that stop permanent loss go first. A scale harness lands before the 
 
 1. **Stop silent and permanent loss.** Chunk archive and spam `batchModify`, re-queuing only abandoned rows under a day old. Make the attachment orphan sweep fail closed. Revive the dead out-of-space classifier as a shared predicate. Turn the store-load ladder into an allow-list with a real retry. Surface abandoned pending actions. All of these are small, none needs a schema change, and some loss is already reachable at S1.
 2. **Bound the re-sync blast radius.** Bound the re-initial-sync window and freeze it at the first attempt. In history recovery, cap only the install-time branch. Refresh each page's saved objects in the sync context after the page save, but do not `reset()` it, and do not call `refreshAllObjects()` every page, which re-faults the hubs quadratically. Chunk the completion retry. Drop the run-wide ID arrays. This defuses the re-sign-in crash loop before the larger checkpoint work.
-3. **Fix the web breakers.** Add a continuation token that is staged only on advancing slices, chunk and resume the participant repair, and page the incremental fetch. The web codebase is independent, so this can run in parallel with steps 1 and 2.
+3. **Fix the web breakers.** Add a continuation token that is staged only on advancing slices, chunk and resume the participant repair, and page the incremental fetch. The web codebase is independent, so this can run in parallel with steps 1 and 2. **Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 4. **Build the SQLite scale harness.** Seed an S2-shaped SQLite store once in `.sqlite` mode. Assert `EXPLAIN QUERY PLAN` output, `hasFault(forRelationshipNamed:)` on the hubs, and registered-object bounds. Revert-check each later fix against it.
    - **Built 2026-11-16:** `ScaleQueryPlanTests` and `ScaleHubFaultTests`, run by `./Scripts/codex-test.sh --performance`, over `ScaleStoreTemplate.s2` and `SQLiteQueryPlanRecorder` in `esc-chatmailTests/TestSupport/`. On the iOS 27.0 simulator the seeded store reproduced this review's plans for the transcript and the unread snapshot, and one new message left 217,062 objects registered in a fresh context (97,031 INBOX members and 120,000 of the user's participations).
    - **What it asserts that the app does not meet yet,** each in an `XCTExpectFailure` naming its item: `inverse-tomany-hub-fault-tax` (a new message, a label removal and a deletion each read a hub; model 9 took the self-Person wrappers off and model 10 the INBOX ones, and what is left is a deleted message's `Conversation.messages`). The fix for an item takes its wrapper off. The wrappers for `chat-transcript-uuid-join-offset-paging` and `chat-open-unread-snapshot` came off on 2026-11-17 (step 5).
@@ -1727,7 +1743,7 @@ Cheap fixes that stop permanent loss go first. A scale harness lands before the 
    - **Built 2026-11-28, the resolver's negative cache (architecture review `contacts-person#2`, first step):** `ContactsResolver` caches a search that found no card, stamped with a Contacts generation (`ContactsReadGeneration`) read before the search, and takes the entry only while that generation is current. Its own `CNContactStoreDidChange` observer bumps the generation on the posting thread, as do an authorization change and the full invalidation (an edit's and a settled change's clears leave it, the post having moved it), and closing the account's work clears it. A failed read is never cached, and a miss is cached only with full access. Lookup, prewarm and the photo batch consult it. The reads go through `ContactStoreReading` (`SystemContactStore` in production), which tests count.
    - **Built 2026-11-28, the email-keys index (`contacts-person#2`, second step):** `ContactEmailIndex`, one walk of the address book that fetches identifiers, addresses and what a card's name needs, and no photo, kept by `ContactsResolver` for its Contacts generation (only with full access, as a miss is, and never when no card lists an address, which is what a read before the first unlock may answer), answers a Gmail address the predicate cannot match, in a lookup and in a photo batch of any size, and every photo batch of more than 10 addresses; the cards are then read by identifier. It keeps the card each walk it replaced took: a lookup the first card in the store's order that lists the address (the next one where that card has left since the walk), a batch the last one with a photo. The index also holds the cards that list an address, whose names it formats at the first search that asks for them, which the conversation list's search asks for the addresses of the cards whose name contains the text (architecture review `contacts-person#4`: the stored title no longer carries a card's name), matched by key in the window's query. It is dropped on a memory warning and by a settled change in Contacts that left it stale; its size is unmeasured, and its rebuilds are not debounced (a burst of changes with lookups between them walks once for each change a lookup follows).
    - **Not built:** the index's use by compose autocomplete (its own item, `compose-autocomplete-full-scan-per-keystroke`). The self-alias checks no longer read Contacts (`ContactLinkedAddressStore` adopts the self set in the sync cleanup), so they are not its client any more.
-14. **Bump the web Dexie version once.** Batch the new web indexes, the index drops and body budgeting into a single `this.version(n)` upgrade.
+14. **Bump the web Dexie version once.** Batch the new web indexes, the index drops and body budgeting into a single `this.version(n)` upgrade. **Retired 2026-12-03:** `web/` was deleted (`docs/mac-app-plan.md`, Phase 4).
 15. **Bound the remaining in-memory structures** whenever the surrounding code is touched.
 
 ## Already sound

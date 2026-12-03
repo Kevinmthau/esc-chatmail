@@ -1,3 +1,0 @@
-# Let Netlify serve real static assets first, then fall back to the app shell
-# for client-side routes opened directly or refreshed.
-/*  /index.html  200

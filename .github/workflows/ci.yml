@@ -7,10 +7,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths-ignore: ['web/**', '.github/workflows/web.yml']
   push:
     branches: [main]
-    paths-ignore: ['web/**', '.github/workflows/web.yml']
   workflow_dispatch:
 
 # A PR's newer push cancels its older run. A push to main never cancels another: every
@@ -249,8 +247,7 @@ jobs:
   #   refspec, so the shipped branch never moves back. Runs on main are not cancelled by
   #   later ones, so an older one can finish last: where `testflight` already holds a
   #   newer commit that contains this one, it pushes nothing and succeeds.
-  # - Lint is advisory and is not waited for; web/ has its own workflow and does not
-  #   ship through Xcode Cloud.
+  # - Lint is advisory and is not waited for.
   ship-gate:
     name: Advance testflight branch (main only)
     needs: [test, build-macos, build-release-ios]
