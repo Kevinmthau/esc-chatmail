@@ -460,7 +460,10 @@ final class GmailSendServiceOptimisticCreationTests: XCTestCase {
         context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         context.failAfterObtainingPermanentIDs = false
         defer { context.reset() }
-        let service = GmailSendService(viewContext: context)
+        // The view-context path's failed save is what this pins. A chat reply whose file is a
+        // stored row takes the off-main writer by itself (concurrency-model#3 (D)), where a
+        // failed write saves nothing at all.
+        let service = GmailSendService(viewContext: context, optimisticWriteRoute: { _ in .viewContext })
         let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
         let conversationID = conversation.id
         let originalMessage = MessageBuilder().withId("draft-original").inConversation(conversation).build(in: context)

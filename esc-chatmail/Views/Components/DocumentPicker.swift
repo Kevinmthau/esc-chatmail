@@ -11,17 +11,21 @@ struct DocumentPicker: UIViewControllerRepresentable {
     let onProcessingChanged: @MainActor (Bool) -> Void
     let onOperationChanged: @MainActor (Task<Void, Never>?) -> Void
     let onImportFailures: @MainActor ([String]) -> Void
+    /// A chat composer's (`DraftAttachmentRowWriter`); nil for a compose sheet.
+    let rowWriter: DraftAttachmentRowWriter?
 
     init(
         attachments: Binding<[Attachment]>,
         onProcessingChanged: @escaping @MainActor (Bool) -> Void = { _ in },
         onOperationChanged: @escaping @MainActor (Task<Void, Never>?) -> Void = { _ in },
-        onImportFailures: @escaping @MainActor ([String]) -> Void = { _ in }
+        onImportFailures: @escaping @MainActor ([String]) -> Void = { _ in },
+        rowWriter: DraftAttachmentRowWriter? = nil
     ) {
         self._attachments = attachments
         self.onProcessingChanged = onProcessingChanged
         self.onOperationChanged = onOperationChanged
         self.onImportFailures = onImportFailures
+        self.rowWriter = rowWriter
     }
     
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
@@ -53,7 +57,8 @@ struct DocumentPicker: UIViewControllerRepresentable {
                 viewContext: parent.viewContext,
                 onProcessingChanged: parent.onProcessingChanged,
                 onOperationChanged: parent.onOperationChanged,
-                onImportFailures: parent.onImportFailures
+                onImportFailures: parent.onImportFailures,
+                rowWriter: parent.rowWriter
             )
             .importDocuments(at: urls)
             parent.presentationMode.wrappedValue.dismiss()

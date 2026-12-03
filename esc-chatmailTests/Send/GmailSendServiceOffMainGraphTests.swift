@@ -20,8 +20,10 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
     // MARK: - Where the route is read
 
     /// The route is read from the objects: a text-only send to a stored conversation with the
-    /// view context clean goes to the writer, and an unsaved change, an attachment or an unsaved
-    /// anchor keeps it on the view context.
+    /// view context clean goes to the writer, and an unsaved change, an attachment on a send that
+    /// is not a chat reply (this one has no reply metadata) or an unsaved anchor keeps it on the
+    /// view context. A chat reply's stored attachments are
+    /// `testRoute_chatReplyWithStoredAttachments_isTheWriter_andOneTheStoreLacksIsNot`'s.
     ///
     /// Revert-check: answering `false` for `viewContextHasChanges` in
     /// `optimisticSendWriteRouteInputs` fails the second assertion, and `0` for
@@ -63,7 +65,7 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
             attachments: attachmentContexts,
             optimisticConversation: .existingConversation(.init(objectID: fileConversation.objectID))
         )
-        XCTAssertEqual(withFile.routes.routes, [.viewContext], "An attachment, stored or not")
+        XCTAssertEqual(withFile.routes.routes, [.viewContext], "An attachment, stored or not, on a send that is no chat reply")
 
         let unsavedAnchor = try makeHarness()
         let unsaved = ConversationBuilder().withDisplayName("Never saved").visible().build(in: unsavedAnchor.viewContext)
@@ -74,6 +76,122 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
             optimisticConversation: .existingConversation(.init(objectID: unsaved.objectID))
         )
         XCTAssertEqual(unsavedAnchor.routes.routes, [.viewContext], "An anchor the store does not have")
+    }
+
+    /// A chat reply whose file is a stored row (its composer's writer stored it,
+    /// `DraftAttachmentRowWriter`) goes to the writer (architecture review 2026-11,
+    /// concurrency-model#3 (D)); one naming a row the store does not have, with nothing else
+    /// unsaved in the view context, stays on the view context.
+    ///
+    /// Revert-check: answering `true` for `attachmentsAreStoredRows` in
+    /// `optimisticSendWriteRouteInputs` sends the second reply to the writer, and answering
+    /// `false` for `isChatReply` keeps the first on the view context.
+    func testRoute_chatReplyWithStoredAttachments_isTheWriter_andOneTheStoreLacksIsNot() async throws {
+        let stored = try makeHarness()
+        let storedConversation = try stored.storedConversation()
+        let file = try storedFile(in: stored)
+        _ = try await stored.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: stored.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: storedConversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+        XCTAssertEqual(stored.routes.routes, [.offMainWriter])
+
+        let lacking = try makeHarness()
+        let lackingConversation = try lacking.storedConversation()
+        // A row of another context, never saved: its reference names a temporary ID, which the
+        // view context cannot resolve, and leaves the view context itself clean.
+        let elsewhere = lacking.stack.makeMainQueueViewContext()
+        let unsaved = AttachmentBuilder()
+            .withId("local_\(UUID().uuidString)")
+            .asImage()
+            .queued()
+            .withLocalURL("Attachments/elsewhere.jpg")
+            .build(in: elsewhere)
+        XCTAssertFalse(lacking.viewContext.hasChanges, "Precondition: nothing unsaved in the view context")
+        _ = try await lacking.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: [OutboundMessageRequest.AttachmentContext(
+                info: GmailSendService.AttachmentInfo(
+                    localURL: "Attachments/elsewhere.jpg",
+                    filename: "elsewhere.jpg",
+                    mimeType: "image/jpeg",
+                    contentId: nil
+                ),
+                localAttachmentReference: LocalAttachmentReference(objectID: unsaved.objectID)
+            )],
+            optimisticConversation: .existingConversation(.init(objectID: lackingConversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+        XCTAssertEqual(lacking.routes.routes, [.viewContext], "A file the store does not have")
+    }
+
+    /// A reply sent right after a document import: the import's placeholder was replaced by the
+    /// stored row and deleted unsaved, which leaves the view context `hasChanges` with nothing to
+    /// save (`NSManagedObjectContext.hasUnsavedObjectChanges`), and the route reads what a save
+    /// would write, so the reply still goes to the writer.
+    ///
+    /// Revert-check: reading `viewContext.hasChanges` for `viewContextHasChanges` in
+    /// `optimisticSendWriteRouteInputs` keeps this reply on the view context.
+    func testRoute_rightAfterADocumentImportsPlaceholderWasDeletedUnsaved_isTheWriter() async throws {
+        let harness = try makeHarness()
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+        let placeholder = AttachmentBuilder().withId(try XCTUnwrap(file.id)).build(in: harness.viewContext)
+        harness.viewContext.delete(placeholder)
+        harness.viewContext.processPendingChanges()
+        XCTAssertTrue(harness.viewContext.hasChanges, "Precondition: Core Data's flag after the unsaved placeholder's deletion")
+
+        _ = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "The scan",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+
+        XCTAssertEqual(harness.routes.routes, [.offMainWriter])
+    }
+
+    /// The graph of a chat reply with a file is saved on the writer's queue, never the main
+    /// thread (architecture review 2026-11, concurrency-model#3 (D)), and its rows reach the view
+    /// context before the handle returns.
+    ///
+    /// Revert-check: putting back `inputs.attachmentCount == 0` alone in
+    /// `OptimisticSendWriteRoutePolicy.route(for:)` saves this graph on the view context: the
+    /// writer's hook is never reached.
+    func testWriterGraph_chatReplyWithAFile_savesOffTheMainThread() async throws {
+        let seam = LockedDraftWriteSeam()
+        let harness = try makeHarness(offMainGraphWillSave: seam.hook)
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+
+        let handle = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+
+        XCTAssertEqual(harness.routes.routes, [.offMainWriter])
+        XCTAssertEqual(seam.attemptCount, 1, "The graph was not written through the writer")
+        XCTAssertEqual(seam.mainThreadAttemptCount, 0, "The graph was saved on the main thread")
+        XCTAssertFalse(harness.viewContext.hasChanges)
+        let message = try XCTUnwrap(harness.service.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertEqual(message.attachmentsArray.map(\.objectID), [file.objectID])
+        XCTAssertTrue(file.message === message, "The view context's copy of the file did not hear of its message")
     }
 
     // MARK: - The same rows
@@ -112,6 +230,136 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
         XCTAssertNil(writerGraph.summary.conversationArchivedAt)
         XCTAssertNotNil(writerGraph.summary.recordArchivedAt)
         XCTAssertEqual(writerGraph.summary.conversationCount, 1)
+    }
+
+    /// A chat reply with a file in its draft, both routes: the writer's graph is the view
+    /// context's, field by field, the file the message's, `queued`, and out of the draft, which
+    /// leaves in the same save.
+    ///
+    /// Revert-check: dropping `attachment.message = message` from
+    /// `GmailSendService.buildOptimisticGraph` fails this (the file is left with no owner).
+    func testWriterGraph_isTheViewContextGraph_forAReplyWithAFileInItsDraft() async throws {
+        let viewContextGraph = try await replyWithFileGraph(route: .viewContext)
+        let writerGraph = try await replyWithFileGraph(route: .offMainWriter)
+
+        XCTAssertEqual(writerGraph.route, [.offMainWriter])
+        XCTAssertEqual(viewContextGraph.route, [.viewContext])
+        XCTAssertEqual(writerGraph.summary, viewContextGraph.summary)
+        XCTAssertTrue(writerGraph.summary.hasAttachments)
+        XCTAssertEqual(writerGraph.summary.attachments, ["photo.jpg:queued:message"])
+        XCTAssertEqual(writerGraph.summary.draftCount, 0)
+    }
+
+    // MARK: - Outcomes of a writer graph with a file
+
+    /// A rollback before the barrier of a chat reply whose graph, file included, the writer made:
+    /// the message leaves, and the file goes back into the draft with the reply's text.
+    ///
+    /// Revert-check: dropping `attachment.message = message` from
+    /// `GmailSendService.buildOptimisticGraph` leaves the file out of the draft the rollback
+    /// writes.
+    func testWriterGraphWithAFile_rollbackBeforeTransmission_putsTheFileBackInTheDraft() async throws {
+        let harness = try makeHarness()
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+        let handle = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo, not sent",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+        XCTAssertEqual(harness.routes.routes, [.offMainWriter], "Precondition: the writer made the graph")
+
+        let outcome = harness.service.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: [LocalAttachmentReference(objectID: file.objectID)]
+        )
+
+        XCTAssertEqual(outcome, .rolledBack)
+        XCTAssertNil(harness.service.fetchMessageSync(byID: handle.optimisticMessageID))
+        let draft = try XCTUnwrap(ChatReplyDraftStore(context: harness.viewContext).load(conversationID: conversation.id))
+        XCTAssertEqual(draft.0.text, "A photo, not sent")
+        XCTAssertEqual(draft.1.map(\.objectID), [file.objectID])
+        XCTAssertFalse(harness.viewContext.hasChanges)
+        XCTAssertEqual(try harness.storedCount("Attachment"), 1)
+    }
+
+    /// A definite rejection keeps a writer graph with a file as "Not sent", its file marked
+    /// failed on the message.
+    ///
+    /// Revert-check: dropping `attachment.message = message` from
+    /// `GmailSendService.buildOptimisticGraph` leaves the file `queued` and ownerless.
+    func testWriterGraphWithAFile_definiteRejection_keepsTheFileOnTheNotSentMessage() async throws {
+        let harness = try makeHarness()
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+        let handle = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo, refused",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+        XCTAssertEqual(harness.routes.routes, [.offMainWriter], "Precondition: the writer made the graph")
+        try harness.service.recordRemoteSendAdmission(optimisticMessageID: handle.optimisticMessageID)
+
+        harness.service.retainDefinitelyUnsentOptimisticMessage(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: [LocalAttachmentReference(objectID: file.objectID)]
+        )
+
+        let retained = try XCTUnwrap(harness.service.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertEqual(OutboundSendDeliveryState.resolve(for: retained), .notSent)
+        XCTAssertEqual(retained.attachmentsArray.map(\.objectID), [file.objectID])
+        XCTAssertEqual(file.state, .failed)
+    }
+
+    /// The writer's graph removes the draft that held the file, and the view context, which holds
+    /// the draft through the file, hears of that as a deletion it has still to save. A draft's
+    /// files are its by a Cascade rule (`ChatReplyDraft.attachments`), so the view context's next
+    /// save (the pre-transmission save a send with files makes) must not take the file with the
+    /// draft: the file is the message's by then. Both with the writer's own merge and with the
+    /// automatic merge the app's view context makes.
+    ///
+    /// Revert-check: dropping `record.attachments = []` from the writer's `removeReplyDraft` in
+    /// `GmailSendService+OffMainOptimisticGraph.swift` cascades the draft's deletion to the file.
+    func testWriterGraphWithAFileInItsDraft_theViewContextsNextSave_keepsTheFileOnTheMessage() async throws {
+        for automaticallyMergesChanges in [false, true] {
+            let harness = try makeHarness(automaticallyMergesChanges: automaticallyMergesChanges)
+            let conversation = try harness.storedConversation()
+            let file = try storedFile(in: harness)
+            try ChatReplyDraftStore(context: harness.viewContext).save(
+                StoredChatReplyDraft(text: "A photo", targetURI: nil, recoveredEnvelope: nil),
+                attachments: [file],
+                conversationID: conversation.id
+            )
+            XCTAssertNotNil(file.replyDraft, "Precondition: the view context holds the draft through its file")
+            let handle = try await harness.service.createOptimisticMessage(
+                to: ["friend@example.com"],
+                body: "A photo",
+                subject: "Re: Plans",
+                threadId: "plans-thread",
+                attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+                optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+                replyMetadata: Self.replyMetadata
+            )
+            XCTAssertEqual(harness.routes.routes, [.offMainWriter], "Precondition (merge: \(automaticallyMergesChanges))")
+
+            harness.service.markAttachmentsAsUploading(references: [LocalAttachmentReference(objectID: file.objectID)])
+            try harness.service.persistOptimisticMessageBeforeTransmission(optimisticMessageID: handle.optimisticMessageID)
+
+            XCTAssertFalse(harness.viewContext.hasUnsavedObjectChanges)
+            XCTAssertEqual(try harness.storedCount("ChatReplyDraft"), 0)
+            XCTAssertEqual(try harness.storedCount("Attachment"), 1, "The file went with the draft (merge: \(automaticallyMergesChanges))")
+            let message = try XCTUnwrap(harness.service.fetchMessageSync(byID: handle.optimisticMessageID))
+            XCTAssertEqual(message.attachmentsArray.map(\.objectID), [file.objectID])
+            XCTAssertFalse(file.isDeleted)
+        }
     }
 
     // MARK: - Anchors the writer refuses
@@ -365,6 +613,12 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
                 summary.recordNewlyInserted = record.newlyInsertedConversation
                 summary.recordEnvelope = try record.replyEnvelopeData.map { try JSONDecoder().decode(StoredReplyEnvelope.self, from: $0) }
                 summary.draftCount = try context.count(for: ChatReplyDraft.fetchRequest())
+                let attachmentRequest = Attachment.fetchRequest()
+                summary.attachments = try context.fetch(attachmentRequest).map { attachment in
+                    let owner = attachment.message?.id == messageID ? "message"
+                        : attachment.replyDraft != nil ? "draft" : "none"
+                    return "\(attachment.filename):\(attachment.stateRaw):\(owner)"
+                }.sorted()
                 return summary
             }
         }
@@ -379,17 +633,69 @@ final class GmailSendServiceOffMainGraphTests: XCTestCase {
         }
     }
 
-    private func makeHarness(forcing route: OptimisticSendWriteRoute? = nil) throws -> Harness {
+    private func makeHarness(
+        forcing route: OptimisticSendWriteRoute? = nil,
+        offMainGraphWillSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil,
+        automaticallyMergesChanges: Bool = false
+    ) throws -> Harness {
         let stack = TestCoreDataStack()
         let viewContext = stack.makeMainQueueViewContext()
+        viewContext.automaticallyMergesChangesFromParent = automaticallyMergesChanges
         let routes = OptimisticWriteRouteRecorder(forcing: route)
         let fixedNow = Self.fixedNow
         let service = GmailSendService(
             viewContext: viewContext,
             stampClock: OptimisticSendClock(deviceNow: { fixedNow }, estimatedServerNow: { nil }),
-            optimisticWriteRoute: { routes.route(for: $0) }
+            optimisticWriteRoute: { routes.route(for: $0) },
+            offMainGraphWillSave: offMainGraphWillSave
         )
         return Harness(stack: stack, viewContext: viewContext, routes: routes, service: service)
+    }
+
+    /// A chat composer's file as its writer leaves it (`DraftAttachmentRowWriter`): a stored row
+    /// of the app's, with no owner, the view context clean.
+    private func storedFile(in harness: Harness, named filename: String = "photo.jpg") throws -> Attachment {
+        let id = "local_\(UUID().uuidString)"
+        let attachment = AttachmentBuilder()
+            .withId(id)
+            .asImage()
+            .withFilename(filename)
+            .queued()
+            .withLocalURL(AttachmentPaths.originalPath(idOrUUID: id, ext: "jpg"))
+            .build(in: harness.viewContext)
+        try harness.viewContext.save()
+        return attachment
+    }
+
+    /// A chat reply with a file, both in the conversation's draft, as a draft save leaves them.
+    private func replyWithFileGraph(route: OptimisticSendWriteRoute) async throws -> (route: [OptimisticSendWriteRoute], summary: GraphSummary) {
+        let harness = try makeHarness(forcing: route)
+        let conversation = try harness.storedConversation()
+        let file = try storedFile(in: harness)
+        try ChatReplyDraftStore(context: harness.viewContext).save(
+            StoredChatReplyDraft(text: "A photo", targetURI: nil, recoveredEnvelope: nil),
+            attachments: [file],
+            conversationID: conversation.id
+        )
+        let handle = try await harness.service.createOptimisticMessage(
+            to: ["friend@example.com"],
+            body: "A photo",
+            subject: "Re: Plans",
+            threadId: "plans-thread",
+            attachments: try OutboundAttachmentContextBuilder(viewContext: harness.viewContext).buildSendAttachments(from: [file]),
+            senderEmail: "me@example.com",
+            senderName: "Me",
+            optimisticConversation: .existingConversation(.init(objectID: conversation.objectID)),
+            replyMetadata: Self.replyMetadata
+        )
+        // The view context's own save leaves it clean. The writer's leaves it the draft's merged
+        // deletion to save, because the file it holds keeps the draft registered there: the
+        // routes' documented `hasChanges` limit, which the pre-transmission save a send with
+        // files makes on the main actor anyway (its `.uploading` state) commits.
+        XCTAssertTrue(harness.viewContext.insertedObjects.isEmpty)
+        XCTAssertTrue(harness.viewContext.updatedObjects.isEmpty)
+        XCTAssertTrue(harness.viewContext.deletedObjects.allSatisfy { $0 is ChatReplyDraft })
+        return (harness.routes.routes, try harness.summary(messageID: handle.optimisticMessageID))
     }
 
     private func replyGraph(route: OptimisticSendWriteRoute) async throws -> (route: [OptimisticSendWriteRoute], summary: GraphSummary) {
@@ -471,5 +777,6 @@ private struct GraphSummary: Equatable {
     var recordNewlyInserted = false
     var recordEnvelope: StoredReplyEnvelope?
     var draftCount = 0
-
+    /// Every stored file: its name, its state and who owns it.
+    var attachments: [String] = []
 }

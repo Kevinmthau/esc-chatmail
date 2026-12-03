@@ -22,6 +22,9 @@ struct ChatReplyBar: View {
     /// Files dropped on the chat, handed to the attachment picker to import
     /// (`ChatComposerState.pendingFileDrop`).
     var fileDrop: Binding<DraftFileDrop?> = .constant(nil)
+    /// Stores each file the pickers finish off the main actor and leases the composer's files
+    /// (`ChatComposerState.attachmentRowWriter`, `DraftAttachmentRowWriter`).
+    var attachmentRowWriter: DraftAttachmentRowWriter? = nil
     @Environment(\.managedObjectContext) private var viewContext
     /// Whether the user has opened the iPhone's quote row to see its whole label
     /// (`ChatReplyBarHeaderRow`, `ReplyIndicatorPolicy.quoteRow`).
@@ -100,7 +103,8 @@ struct ChatReplyBar: View {
                 AttachmentPicker(
                     attachments: $attachments,
                     isProcessing: $isProcessingAttachments,
-                    fileDrop: fileDrop
+                    fileDrop: fileDrop,
+                    rowWriter: attachmentRowWriter
                 )
                 .disabled(!allowsDraftMutation)
                 
@@ -223,7 +227,8 @@ struct ChatReplyBar: View {
                     attachments: $attachments,
                     isProcessing: $isProcessingAttachments,
                     style: .plusMenu(diameter: metrics.controlDiameter),
-                    fileDrop: fileDrop
+                    fileDrop: fileDrop,
+                    rowWriter: attachmentRowWriter
                 )
                 .disabled(!allowsDraftMutation)
             }

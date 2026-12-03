@@ -2,7 +2,8 @@ import SwiftUI
 
 extension View {
     /// Presents the document picker for draft attachments while `isPresented` is true, and
-    /// imports what the user picks (`DocumentAttachmentImporter`).
+    /// imports what the user picks (`DocumentAttachmentImporter`), through `rowWriter` where a
+    /// chat composer gives one (`DraftAttachmentRowWriter`).
     ///
     /// iOS keeps its `UIDocumentPickerViewController` in a sheet (`DocumentPicker`), unchanged
     /// from before the Mac port. The Mac, which has no UIKit picker, uses SwiftUI's
@@ -12,7 +13,8 @@ extension View {
         attachments: Binding<[Attachment]>,
         onProcessingChanged: @escaping @MainActor (Bool) -> Void,
         onOperationChanged: @escaping @MainActor (Task<Void, Never>?) -> Void,
-        onImportFailures: @escaping @MainActor ([String]) -> Void
+        onImportFailures: @escaping @MainActor ([String]) -> Void,
+        rowWriter: DraftAttachmentRowWriter? = nil
     ) -> some View {
         #if os(iOS)
         // SwiftUI's own `sheet`, not `appSheet`: this branch is iOS-only, and the Mac's
@@ -22,7 +24,8 @@ extension View {
                 attachments: attachments,
                 onProcessingChanged: onProcessingChanged,
                 onOperationChanged: onOperationChanged,
-                onImportFailures: onImportFailures
+                onImportFailures: onImportFailures,
+                rowWriter: rowWriter
             )
         }
         #else
@@ -31,7 +34,8 @@ extension View {
             attachments: attachments,
             onProcessingChanged: onProcessingChanged,
             onOperationChanged: onOperationChanged,
-            onImportFailures: onImportFailures
+            onImportFailures: onImportFailures,
+            rowWriter: rowWriter
         ))
         #endif
     }

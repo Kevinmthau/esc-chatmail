@@ -1197,7 +1197,8 @@ private struct ChatReplyComposerOverlay: View {
                 unavailableReplyTargetURI: $composerState.unavailableReplyTargetURI,
                 announcedReplyRecipients: composerState.announcedReplyRecipients,
                 recoveredReplyEnvelope: composerState.recoveredReplyEnvelope,
-                fileDrop: $composerState.pendingFileDrop
+                fileDrop: $composerState.pendingFileDrop,
+                attachmentRowWriter: composerState.attachmentRowWriter
             )
         }
         .background {

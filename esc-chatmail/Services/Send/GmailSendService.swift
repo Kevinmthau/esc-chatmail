@@ -28,6 +28,9 @@ final class GmailSendService: ObservableObject {
     /// (`OptimisticSendWriteRoutePolicy` in the app). A test records the answer, or keeps every
     /// send on the view context.
     let optimisticWriteRoute: @MainActor @Sendable (OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute
+    /// Runs on the writer's queue just before an optimistic graph built off the main actor is
+    /// saved (`writeOptimisticGraphOffMain`). Nil in the app: a test tells which thread saved.
+    let offMainGraphWillSave: (@Sendable (NSManagedObjectContext) -> Void)?
     /// The compose drafts whose sends' optimistic saves deleted them, by optimistic message ID,
     /// for a rollback to the composer to write back in its own save (`ComposeDraftHandOff`).
     /// Forgotten at transmission admission, after which no send is rolled back, and when the
@@ -45,7 +48,8 @@ final class GmailSendService: ObservableObject {
         stampClock: OptimisticSendClock = OptimisticSendClock(),
         optimisticWriteRoute: @escaping @MainActor @Sendable (OptimisticSendWriteRouteInputs) -> OptimisticSendWriteRoute = {
             OptimisticSendWriteRoutePolicy.route(for: $0)
-        }
+        },
+        offMainGraphWillSave: (@Sendable (NSManagedObjectContext) -> Void)? = nil
     ) {
         self.viewContext = viewContext
         self.apiClient = apiClient ?? GmailAPIClient.shared
@@ -54,6 +58,7 @@ final class GmailSendService: ObservableObject {
         self.anchorTurnDidEnqueue = anchorTurnDidEnqueue
         self.stampClock = stampClock
         self.optimisticWriteRoute = optimisticWriteRoute
+        self.offMainGraphWillSave = offMainGraphWillSave
     }
 
     // MARK: - Public API

@@ -17,9 +17,11 @@ import Foundation
 ///   too, and a draft row changed there and not saved would be written back over the writer's
 ///   by the merge policy at the view context's next save. It also answers for the attachments,
 ///   which a private context finds only where the store has them: the composer's are the view
-///   context's (every importer makes them there), so one not stored yet is an inserted row, and a
-///   file the composer has just added keeps the first save after it on the view context, which
-///   stores it. A row another context deleted under the composer, before the view context has
+///   context's, so one not stored yet is an inserted row. A chat composer's importers store each
+///   file's row as the file is finalized (`DraftAttachmentRowWriter`; concurrency-model#3 (D)),
+///   so the save after a file was added finds nothing unsaved; a file finalized in place because
+///   that write wrote nothing keeps the first save after it on the view context, which stores
+///   it. A row another context deleted under the composer, before the view context has
 ///   heard, makes the writer's `existingObject(with:)` throw: that save writes nothing and is
 ///   owed again, as any failed save is.
 /// - An account-work lease held across the write, which account teardown's quiescence waits
@@ -40,6 +42,8 @@ enum ReplyDraftSaveRoutePolicy {
 /// What `ReplyDraftSaveRoutePolicy` reads, in the turn that reads the composer.
 struct ReplyDraftSaveRouteInputs: Equatable {
     let hasDraftContent: Bool
+    /// `NSManagedObjectContext.hasUnsavedObjectChanges`, not `hasChanges`, which a placeholder
+    /// inserted and deleted unsaved leaves true with nothing to save.
     let viewContextHasChanges: Bool
     let holdsAccountWorkLease: Bool
 }
