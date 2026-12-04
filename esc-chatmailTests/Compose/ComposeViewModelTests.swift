@@ -109,6 +109,8 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.subject, "Fwd: Original Subject")
         XCTAssertEqual(viewModel.attachments.count, 1)
         XCTAssertEqual(viewModel.attachments.first?.filename, "report.pdf")
+        XCTAssertNil(viewModel.attachments.first?.contentId)
+        XCTAssertTrue(viewModel.attachmentManager.inlineAttachments.isEmpty)
         XCTAssertEqual(viewModel.skippedForwardAttachmentCount, 1)
     }
 
