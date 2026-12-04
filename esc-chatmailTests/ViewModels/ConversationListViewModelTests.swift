@@ -32,6 +32,61 @@ final class ConversationListViewModelTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFirstWindow_rowsLoadedTogether_areCached() async throws {
+        let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+        let aliases = AliasManager(contactSelfAddresses: { _ in [] }, rollupDependencyTracker: tracker)
+        _ = AccountBuilder().withEmail("me@example.com").build(in: viewContext)
+        for index in 0..<20 {
+            let email = "person\(index)@example.com"
+            let person = PersonBuilder().withEmail(email).withDisplayName("Person \(index)").build(in: viewContext)
+            _ = ConversationBuilder().withParticipant(person).withParticipantHash(calculateParticipantHash(from: [email]))
+                .withDisplayName("Stored").visible().recentlyActive().build(in: viewContext)
+        }
+        try viewContext.save()
+        let viewModel = makeViewModel()
+        var warmed = false
+        let publishes = viewModel.$filteredConversationItems.sink { items in
+            if !items.isEmpty { XCTAssertTrue(warmed, "Rows published before the first alias read finished") }
+        }
+        defer { publishes.cancel() }
+        await viewModel.appearAfterPreparingAliases(in: viewContext) { context in
+            let result = await aliases.getAliases(from: context)
+            warmed = true
+            return result
+        }
+        let rows = viewModel.filteredConversationItems
+        XCTAssertEqual(rows.count, 20)
+        let context = try XCTUnwrap(viewContext)
+        let loader = ParticipantLoader(
+            contactsResolver: NobodyContactsResolver(),
+            currentUserAliasesProvider: { _, _ in await aliases.getAliases(from: context) },
+            prefetchDisplayNames: { _ in }, cachedDisplayNameProvider: { _ in nil }, photoLoader: { _ in [] },
+            rollupDependencyTracker: tracker
+        )
+        let loads = rows.map { row in
+            Task { @MainActor in
+                await loader.loadParticipants(
+                    from: row.id, in: context, currentUserEmail: "me@example.com",
+                    participantHash: row.snapshot.participantHash, fallbackDisplayName: row.snapshot.displayNameHint,
+                    participantDisplayNameFingerprint: row.snapshot.participantDisplayNameFingerprint
+                )
+            }
+        }
+        for load in loads { _ = await load.value }
+        let cached = rows.filter { row in
+            loader.cachedParticipantInfo(
+                conversationObjectID: row.id, participantHash: row.snapshot.participantHash,
+                currentUserEmail: "me@example.com", fallbackDisplayName: row.snapshot.displayNameHint,
+                participantDisplayNameFingerprint: row.snapshot.participantDisplayNameFingerprint
+            ) != nil
+        }
+        XCTAssertEqual(cached.count, 20)
+        await viewModel.appearAfterPreparingAliases(in: context) { _ in
+            XCTFail("A pop back to the list repeated the warm-up")
+            return []
+        }
+    }
+
     func testOnAppear_recomputesWhenDebouncedSearchUpdates() async throws {
         // createdAt: see makeConversation — shields message-less fixtures
         // from the launch repair's stranded-shell sweep.

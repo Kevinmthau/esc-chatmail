@@ -55,6 +55,7 @@
         "ContactsAppLinkTests",
         "ConversationRowAccessibilityPolicyTests",
         "ConversationRowMetricsTests",
+        "ConversationRowRefreshTests",
         "ConversationRowTrailingSwipeActionsMacTests",
         "DirectoryEntryProbeTests",
         "DraftFileDropPolicyTests",

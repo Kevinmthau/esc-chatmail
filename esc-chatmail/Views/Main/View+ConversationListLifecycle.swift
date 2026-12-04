@@ -21,12 +21,14 @@ extension View {
             // launch). WebKit is deliberately warmed solely by the post-init task
             // in esc_chatmailApp.initializeApp(), off the first list layout passes.
             AppPrewarmer.prewarmAll()
-            viewModel.onAppear(in: viewContext)
             abandonedActions.refresh()
             exhaustedMessages.refresh()
             // Lookups never prompt on their own, so this is the one deliberate
             // Contacts permission request (no-op after first launch/answer).
             ContactsAuthorizationCoordinator.shared.requestAccessOnFirstAuthenticatedLaunchIfNeeded()
+        }
+        .task(id: ObjectIdentifier(viewContext)) {
+            await viewModel.appearAfterPreparingAliases(in: viewContext)
         }
         .onDisappear {
             viewModel.onDisappear(preservePreviewRepair: authSession.canAccessMailbox)

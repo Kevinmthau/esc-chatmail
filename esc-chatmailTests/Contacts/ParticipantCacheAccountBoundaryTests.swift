@@ -244,7 +244,7 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
         pollIntervalNanoseconds: UInt64 = 10_000_000
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while await resolver.captureAccountGeneration() != nil {
+        while resolver.captureAccountGeneration() != nil {
             guard Date() < deadline else { return false }
             try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }

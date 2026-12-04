@@ -13,6 +13,29 @@ import XCTest
 final class ChatHeaderPolicyTests: XCTestCase {
     // MARK: - The toolbar's principal item
 
+    func testTitle_loadHasNotLanded_isTheRowsCachedName() {
+        let cached = Self.info(names: ["Ada", "Bob"])
+        XCTAssertEqual(ChatHeaderPolicy.title(
+            displayNameForNavigation: nil, cached: cached, conversationType: .group, fallback: "Ada & Bob"
+        ), "Ada, Bob")
+    }
+
+    func testTitle_loadedAndListNamesSkipTheCache_andAMissUsesTheFallback() {
+        func unexpectedCacheRead() -> ParticipantLoader.ParticipantInfo? {
+            XCTFail("Read the cache for an already named chat or a mailing list")
+            return nil
+        }
+        XCTAssertEqual(ChatHeaderPolicy.title(
+            displayNameForNavigation: "Dad", cached: unexpectedCacheRead(), conversationType: .oneToOne, fallback: "Bob"
+        ), "Dad")
+        XCTAssertEqual(ChatHeaderPolicy.title(
+            displayNameForNavigation: nil, cached: unexpectedCacheRead(), conversationType: .list, fallback: "List"
+        ), "List")
+        XCTAssertEqual(ChatHeaderPolicy.title(
+            displayNameForNavigation: nil, cached: nil, conversationType: .group, fallback: "Ada & Bob"
+        ), "Ada & Bob")
+    }
+
     /// The iOS chat's header is its title, as before a chat had a header style.
     ///
     /// Revert-check: returning `.avatar(diameter: 40)` for `.navigationTitle` from
