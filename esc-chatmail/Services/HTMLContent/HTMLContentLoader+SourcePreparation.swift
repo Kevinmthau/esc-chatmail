@@ -126,7 +126,12 @@ extension HTMLContentLoader {
                 return nil
             }
 
-            return .html(WrappedHTMLResult(html: wrapped, shouldCache: true))
+            let candidates = cachedRewrite.pendingReaderURLs
+            let repairContext = candidates.isEmpty ? nil : ReaderImageRepairContext(
+                candidateURLs: candidates, messageId: messageId, senderEmail: senderEmail,
+                account: accountGeneration, remoteAccount: remoteImageAccountGeneration
+            )
+            return .html(PreparedOriginalHTML(html: wrapped, shouldCache: true, imageRepairContext: repairContext))
         }
 
         let rewriteImageHints = displayPurpose != .original
@@ -243,7 +248,7 @@ extension HTMLContentLoader {
             return nil
         }
 
-        return .html(WrappedHTMLResult(html: wrapped, shouldCache: shouldCache))
+        return .html(PreparedOriginalHTML(html: wrapped, shouldCache: shouldCache))
     }
 
     private func warmRemoteImageAttachmentFallback(

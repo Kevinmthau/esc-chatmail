@@ -147,9 +147,9 @@ final class RenderedMessageCacheTests: XCTestCase {
         let freshProducerCount = await freshProducer.value()
 
         XCTAssertNil(stale)
-        XCTAssertEqual(freshResult, "<html>fresh</html>")
+        XCTAssertEqual(freshResult?.html, "<html>fresh</html>")
         XCTAssertEqual(freshProducerCount, 1)
-        XCTAssertEqual(artifacts?.wrappedOriginalHTMLByVariant[variantKey], "<html>fresh</html>")
+        XCTAssertEqual(artifacts?.wrappedOriginalHTMLByVariant[variantKey]?.html, "<html>fresh</html>")
     }
 
     func testWrappedOriginalHTMLRejectsStaleAccountGenerationAfterReopen() async throws {
@@ -749,7 +749,7 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(preview?.html, "<p>Preview</p>")
         XCTAssertEqual(original, "<html><body>Original</body></html>")
         XCTAssertEqual(artifacts.wrappedPreviewHTMLByVariant[variantKey]?.html, "<p>Preview</p>")
-        XCTAssertEqual(artifacts.wrappedOriginalHTMLByVariant[variantKey], "<html><body>Original</body></html>")
+        XCTAssertEqual(artifacts.wrappedOriginalHTMLByVariant[variantKey]?.html, "<html><body>Original</body></html>")
     }
 
     func testSnapshotDiskCacheWorksIndependentlyOfRenderedMetadata() async throws {

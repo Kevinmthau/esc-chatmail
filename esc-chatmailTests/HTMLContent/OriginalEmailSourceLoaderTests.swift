@@ -985,8 +985,8 @@ final class OriginalEmailSourceLoaderTests: XCTestCase {
         await cache.recordSnapshotMetadata(snapshot, messageId: id, sourceSignature: source.sourceSignature, variantKey: "preview")
         let before = await recorder.count
         XCTAssertEqual(before, 0)
-        let wrongSource = await loader.repairBrokenReaderImages([target], request: request, sourceLocation: source.sourceLocation, sourceSignature: "stale")
-        XCTAssertTrue(wrongSource.isEmpty)
+        let context = try XCTUnwrap(source.imageRepairContext)
+        XCTAssertEqual(context.candidateURLs, [target, other] + fillers)
         let notification = expectation(description: "New readers can use the repaired HTML")
         let observer = NotificationCenter.default.addObserver(forName: HTMLContentLoader.remoteImageAttachmentFallbackDidWarmNotification,
                                                               object: nil, queue: nil) { note in
@@ -997,10 +997,10 @@ final class OriginalEmailSourceLoaderTests: XCTestCase {
         defer { NotificationCenter.default.removeObserver(observer) }
         let repaired = await loader.repairBrokenReaderImages(
             [target, privateURL, ordinary, pastCap, "https://absent.example.com/fake.webp"],
-            request: request, sourceLocation: source.sourceLocation, sourceSignature: source.sourceSignature
+            in: context
         )
         await fulfillment(of: [notification], timeout: 2)
-        XCTAssertEqual(Set(repaired.keys), [target])
+        XCTAssertEqual(Set(repaired.replacements.keys), [target])
         let invalidated = await cache.artifacts(messageId: id, sourceSignature: source.sourceSignature)
         XCTAssertEqual(invalidated?.snapshotMetadataByVariant["preview"], snapshot)
         XCTAssertEqual(invalidated?.wrappedOriginalHTMLByVariant.isEmpty, true)
@@ -1030,12 +1030,74 @@ final class OriginalEmailSourceLoaderTests: XCTestCase {
             return (request.httpMethod == "HEAD" ? Data() : data, response)
         }
         let loader = makeLoader(remoteImageAttachmentFallback: fallback)
-        let request = OriginalEmailLoadRequest(messageId: id, bodyStorageURI: storage.path, bodyText: nil, subject: nil, senderEmail: nil)
         let initial = await loader.ensureOriginalEmailAvailable(messageId: id, bodyStorageURI: storage.path, bodyText: nil, senderEmail: nil, subject: nil)
         let source = try XCTUnwrap(initial)
         XCTAssertEqual(source.sourceLocation, .storageURI)
-        let repaired = await loader.repairBrokenReaderImages([url], request: request, sourceLocation: source.sourceLocation, sourceSignature: source.sourceSignature)
-        XCTAssertEqual(Set(repaired.keys), [url])
+        let repaired = await loader.repairBrokenReaderImages([url], in: try XCTUnwrap(source.imageRepairContext))
+        XCTAssertEqual(Set(repaired.replacements.keys), [url])
+    }
+
+    @MainActor
+    func testOnlyBrokenEligibleImagesWithTransientFailuresNeedAnotherLiveOpen() async throws {
+        let id = "reader-retry-policy-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: id) }
+        let missing = "https://cdn.example.com/missing.webp"
+        let unavailable = "https://cdn.example.com/offline.avif"
+        let ordinary = "https://cdn.example.com/ordinary.jpg"
+        _ = contentHandler.saveHTML("<p>Image statuses</p><img src='\(missing)'><img src='\(unavailable)'><img src='\(ordinary)'>", for: id)
+        let recorder = RequestRecorder()
+        let fallback = HTMLRemoteImageAttachmentFallback { request in
+            await recorder.record(request)
+            let response = HTTPURLResponse(url: request.url!, statusCode: request.url?.absoluteString == missing ? 404 : 503,
+                                           httpVersion: nil, headerFields: nil)!
+            return (Data(), response)
+        }
+        let loader = makeLoader(remoteImageAttachmentFallback: fallback)
+        let source = await loader.ensureOriginalEmailAvailable(messageId: id, bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        let context = try XCTUnwrap(source?.imageRepairContext)
+        for sources in [[ordinary], [missing], [missing]] {
+            let result = await loader.repairBrokenReaderImages(sources, in: context)
+            XCTAssertFalse(result.needsRetry)
+            XCTAssertTrue(result.replacements.isEmpty)
+        }
+        let mixed = await loader.repairBrokenReaderImages([missing, unavailable], in: context)
+        XCTAssertTrue(mixed.needsRetry)
+        XCTAssertTrue(mixed.replacements.isEmpty)
+        let methods = await recorder.methods
+        XCTAssertEqual(methods, ["HEAD", "HEAD"])
+    }
+
+    @MainActor
+    func testRecoveredReaderCanRepairFromItsArtifactAfterTheBodyWriteFailed() async throws {
+        let id = "memory-recovered-\(UUID().uuidString)"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        // A directory at the body file's path deterministically refuses its atomic file write.
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("\(id).html"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = "https://cdn.example.com/recovered.webp"
+        let recovery = MutableRecoveryService(contentHandler: handler)
+        recovery.setHTML(remoteImageHTML(title: "Only in memory", imageURL: url), for: id)
+        let fallback = HTMLRemoteImageAttachmentFallback { request in
+            XCTAssertEqual(request.url?.absoluteString, url)
+            let bytes = Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")!
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/webp"])!
+            return (request.httpMethod == "HEAD" ? Data() : bytes, response)
+        }
+        let loader = OriginalEmailSourceLoader(
+            canonicalContentLoader: CanonicalEmailContentLoader(contentHandler: handler, recoveryService: recovery),
+            htmlContentLoader: HTMLContentLoader(contentHandler: handler, remoteImageAttachmentFallback: fallback, recoveryService: recovery),
+            renderedMessageCache: RenderedMessageCache()
+        )
+        let loaded = await loader.ensureOriginalEmailAvailable(messageId: id, bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        let source = try XCTUnwrap(loaded)
+        XCTAssertNil(handler.loadHTML(for: id))
+        XCTAssertEqual(source.sourceLocation, .recoveredHTML)
+        let context = try XCTUnwrap(source.imageRepairContext)
+        let result = await loader.repairBrokenReaderImages([url], in: context)
+        XCTAssertTrue(result.replacements[url]?.hasPrefix("data:image/") == true)
+        XCTAssertFalse(result.needsRetry)
+        XCTAssertEqual(recovery.recoveryRequestCount, 1)
     }
 
     @MainActor
@@ -1070,9 +1132,8 @@ final class OriginalEmailSourceLoaderTests: XCTestCase {
             }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        let request = OriginalEmailLoadRequest(messageId: id, bodyStorageURI: nil, bodyText: nil, subject: nil, senderEmail: nil)
-        let replacements = await loader.repairBrokenReaderImages([url], request: request, sourceLocation: .messageFile, sourceSignature: signature)
-        XCTAssertTrue(replacements.isEmpty)
+        let result = await loader.repairBrokenReaderImages([url], in: try XCTUnwrap(source?.imageRepairContext))
+        XCTAssertTrue(result.replacements.isEmpty)
         let artifacts = await cache.artifacts(messageId: id, sourceSignature: signature)
         XCTAssertEqual(artifacts?.wrappedOriginalHTMLByVariant.count, 1)
     }

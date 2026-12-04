@@ -29,6 +29,7 @@ struct FullEmailOpenPayload: Equatable, Sendable {
     /// The message file's signature the warm saw before reading the body
     /// (`WarmedOriginalEmailHTML.messageFileSignature`); nil for any other source.
     let messageFileSignature: String?
+    let imageRepairContext: ReaderImageRepairContext?
 
     init(
         messageId: String,
@@ -41,7 +42,8 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         checkoutAvailability: CheckoutAvailability,
         htmlFingerprint: String? = nil,
         referencedInlineContentIDs: Set<String>? = nil,
-        messageFileSignature: String? = nil
+        messageFileSignature: String? = nil,
+        imageRepairContext: ReaderImageRepairContext? = nil
     ) {
         self.messageId = messageId
         self.sourceSignature = sourceSignature
@@ -55,6 +57,7 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         self.referencedInlineContentIDs = referencedInlineContentIDs
             ?? InlineCIDAttachmentAvailabilityFingerprint.referencedInlineContentIDs(in: html)
         self.messageFileSignature = messageFileSignature
+        self.imageRepairContext = imageRepairContext
     }
 
     var originalEmailSource: OriginalEmailSource {
@@ -65,7 +68,8 @@ struct FullEmailOpenPayload: Equatable, Sendable {
             sourceKind: sourceKind,
             sourceLocation: sourceLocation,
             sourceSignature: sourceSignature,
-            hasHTMLSource: hasHTMLSource
+            hasHTMLSource: hasHTMLSource,
+            imageRepairContext: imageRepairContext
         )
     }
 
@@ -87,7 +91,8 @@ struct FullEmailOpenPayload: Equatable, Sendable {
             sourceKind: sourceKind,
             sourceLocation: sourceLocation,
             hasHTMLSource: hasHTMLSource,
-            producedAt: producedAt
+            producedAt: producedAt,
+            imageRepairContext: imageRepairContext
         )
     }
 }

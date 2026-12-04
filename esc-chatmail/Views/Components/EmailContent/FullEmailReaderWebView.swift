@@ -17,7 +17,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     var webViewAdoptionProvider: (any FullEmailWebViewAdopting)? = nil
     /// Invoked after the live WebView confirms a render pass, so the reader can drop its placeholder.
     var onLoadFinished: (() -> Void)?
-    var repairBrokenImages: (([String]) async -> [String: String])? = nil
+    var imageRepairCandidates: [String] = []
+    var repairBrokenImages: (([String]) async -> ReaderImageRepairResult)? = nil
     /// Invoked when a live navigation fails after starting, so a previously removed placeholder can
     /// be restored instead of leaving a blank WebView exposed.
     var onLoadFailed: (() -> Void)? = nil
@@ -127,6 +128,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private var shouldReloadAfterCurrentLoad = false
         private let imageProber: any FullEmailReaderImageProbing
         private var imageRepairTask: Task<Void, Never>?
+        private var imageRepairNeedsRetry = false
         private let paintConfirmer: FullEmailReaderPaintConfirming
         private var paintConfirmationGeneration = 0
         private var isPaintConfirmationInFlight = false
@@ -458,7 +460,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !isInvalidated,
                   adoptedPrerenderedMessageId == nil,
                   hasConfirmedPaintForCurrentLoad,
-                  imageRepairTask == nil, // An adopted view never probes the document again.
+                  imageRepairTask == nil, !imageRepairNeedsRetry, // An adopted view never probes the document again.
                   !isLoading,
                   !needsReload,
                   let layoutAwareWebView = webView as? LayoutAwareWKWebView,
@@ -630,7 +632,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private func probeBrokenImages(in webView: WKWebView) {
             guard !showsAdoptedPrerenderedWebView, webView.window != nil,
                   let repair = parent.repairBrokenImages else { return }
-            guard imageRepairTask == nil else { return }
+            let candidates = parent.imageRepairCandidates
+            guard !candidates.isEmpty, imageRepairTask == nil else { return }
             let generation = paintConfirmationGeneration
             let documentID = UUID().uuidString
             imageRepairTask = Task { @MainActor [weak self, weak webView] in
@@ -641,13 +644,21 @@ struct FullEmailReaderWebView: WebViewRepresentable {
                     }
                 }
                 guard let webView, self.canRepairImages(in: webView, generation: generation) else { return }
-                let sources = await self.imageProber.brokenSources(in: webView, documentID: documentID)
+                let sources = await self.imageProber.brokenSources(in: webView, candidates: candidates, documentID: documentID)
                 guard !sources.isEmpty, self.canRepairImages(in: webView, generation: generation) else { return }
-                let replacements = await repair(sources)
-                guard !replacements.isEmpty, self.canRepairImages(in: webView, generation: generation) else { return }
-                await FullEmailReaderImageProber.apply(replacements, in: webView, documentID: documentID)
+                let result = await repair(sources)
+                guard self.canRepairImages(in: webView, generation: generation) else { return }
+                self.imageRepairNeedsRetry = result.needsRetry
+                guard !result.replacements.isEmpty else { return }
+                await FullEmailReaderImageProber.apply(result.replacements, in: webView, documentID: documentID)
             }
         }
+
+        #if DEBUG
+        func waitForImageRepairForTesting() async {
+            await imageRepairTask?.value
+        }
+        #endif
 
         private func canRepairImages(in webView: WKWebView, generation: Int) -> Bool {
             !Task.isCancelled && !isInvalidated && generation == paintConfirmationGeneration &&
@@ -736,6 +747,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         }
 
         private func resetPaintConfirmationState() {
+            imageRepairNeedsRetry = false
             imageRepairTask?.cancel()
             imageRepairTask = nil
             paintConfirmationGeneration &+= 1
@@ -802,23 +814,24 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 }
 
 protocol FullEmailReaderImageProbing {
-    @MainActor func brokenSources(in webView: WKWebView, documentID: String) async -> [String]
+    @MainActor func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String]
 }
 
 struct FullEmailReaderImageProber: FullEmailReaderImageProbing {
-    func brokenSources(in webView: WKWebView, documentID: String) async -> [String] {
+    func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String] {
         let result = try? await webView.callAsyncJavaScript("""
             globalThis.escReaderImageDocument = documentID;
             const images = Object.getOwnPropertyDescriptor(Document.prototype, 'images').get.call(document);
+            const eligible = new Set(candidates);
             const sources = new Set();
             for (const image of images) {
                 if (!image.complete || image.naturalWidth !== 0 || (image.currentSrc && image.currentSrc !== image.src)) continue;
                 const src = image.getAttribute('src');
-                if (src && /^(http|https):/.test(src.toLowerCase())) sources.add(src);
-                if (sources.size === limit) break;
+                if (eligible.has(src)) sources.add(src);
+                if (sources.size === eligible.size) break;
             }
             return [...sources];
-            """, arguments: ["documentID": documentID, "limit": HTMLRemoteImageAttachmentFallback.maxCandidatesPerDocument],
+            """, arguments: ["documentID": documentID, "candidates": candidates],
             in: nil, contentWorld: .defaultClient)
         return result as? [String] ?? []
     }

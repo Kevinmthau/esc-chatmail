@@ -738,7 +738,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             checkoutAvailability: checkoutAvailability,
             htmlFingerprint: warmed.htmlFingerprint,
             referencedInlineContentIDs: warmed.referencedInlineContentIDs,
-            messageFileSignature: warmed.messageFileSignature
+            messageFileSignature: warmed.messageFileSignature,
+            imageRepairContext: warmed.imageRepairContext
         )
     }
 

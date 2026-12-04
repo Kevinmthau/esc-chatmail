@@ -7,6 +7,26 @@ struct HTMLRemoteImageAccountGeneration: Equatable, Sendable {
     fileprivate let value: UInt64
 }
 
+/// Bound to the preparation that selected these URLs, including its sender (the cache key's
+/// Referer) and account epochs. The open session selects this alongside the rendered body.
+struct ReaderImageRepairContext: Equatable, Sendable {
+    let candidateURLs: [String]
+    let messageId: String
+    let senderEmail: String?
+    let account: HTMLContentAccountGeneration
+    let remoteAccount: HTMLRemoteImageAccountGeneration
+
+    var estimatedSizeBytes: Int {
+        candidateURLs.reduce(messageId.utf8.count + (senderEmail?.utf8.count ?? 0)) { $0 + $1.utf8.count }
+    }
+}
+
+struct ReaderImageRepairResult: Sendable {
+    var replacements: [String: String] = [:]
+    var needsRetry = false
+    static let empty = Self()
+}
+
 /// Rewrites a narrow set of remote HTML images to data URLs when the host serves them as
 /// downloadable attachments or advertises modern formats (AVIF/WEBP) that WKWebView does not
 /// always decode reliably in newsletter previews.
@@ -19,6 +39,7 @@ actor HTMLRemoteImageAttachmentFallback {
         let html: String
         let hasPendingUpdates: Bool
         let needsWarmup: Bool
+        var pendingReaderURLs: [String] = []
     }
 
     private struct ImageSourceMatch {
@@ -151,7 +172,7 @@ actor HTMLRemoteImageAttachmentFallback {
     private var unchangedURLCache = BoundedSet<String>(maxSize: 500, prunePercentage: 0.2)
     private struct InFlightResolution: Sendable {
         let accountGeneration: UInt64
-        let task: Task<DataURLResolutionResult, Never>
+        let task: Task<FinalizedDataURLResolutionResult, Never>
     }
     private var inFlightResolutions: [String: InFlightResolution] = [:]
     private var acceptsAccountWork = true
@@ -252,6 +273,7 @@ actor HTMLRemoteImageAttachmentFallback {
         }
 
         var rewrittenURLs: [String: String] = [:]
+        var pendingReaderURLs: [String] = []
         var hasPendingUpdates = false
         var needsWarmup = false
 
@@ -267,6 +289,7 @@ actor HTMLRemoteImageAttachmentFallback {
                 continue
             }
 
+            if eligibility == .riskyModernFormat { pendingReaderURLs.append(url) }
             hasPendingUpdates = true
             if inFlightResolutions[cacheKey] == nil {
                 needsWarmup = true
@@ -276,7 +299,8 @@ actor HTMLRemoteImageAttachmentFallback {
         return CachedRewriteResult(
             html: Self.rewritingHTML(html, matches: matches, replacements: rewrittenURLs),
             hasPendingUpdates: hasPendingUpdates,
-            needsWarmup: needsWarmup
+            needsWarmup: needsWarmup,
+            pendingReaderURLs: pendingReaderURLs
         )
     }
 
@@ -371,23 +395,37 @@ actor HTMLRemoteImageAttachmentFallback {
         )
     }
 
-    /// Intersect after the document cap: a forged, unrelated or seventh URL cannot initiate work.
     func resolveBrokenReaderImages(
-        _ brokenSources: [String],
-        in html: String,
-        senderEmail: String?,
-        expectedAccountGeneration: HTMLRemoteImageAccountGeneration
-    ) async -> [String: String] {
-        guard let generation = resolvedAccountGeneration(expectedAccountGeneration) else { return [:] }
+        _ brokenSources: [String], in context: ReaderImageRepairContext
+    ) async -> ReaderImageRepairResult {
+        guard let generation = resolvedAccountGeneration(context.remoteAccount) else { return .empty }
         let reported = Set(brokenSources.prefix(Self.maxCandidatesPerDocument))
-        let candidates = eligibleCandidateURLs(from: Self.imageSourceMatches(in: html), eligibility: .riskyModernFormat)
-        let replacements = await resolveCandidateDataURLs(
-            candidates.filter(reported.contains),
-            senderBaseURL: EmailSenderBaseURLResolver.baseURL(from: senderEmail),
-            perURLTimeoutNanoseconds: nil,
-            accountGeneration: generation
-        )
-        return isCurrentAccountGeneration(generation) ? replacements : [:]
+        let sender = EmailSenderBaseURLResolver.baseURL(from: context.senderEmail)
+        return await withTaskGroup(of: (String, FinalizedDataURLResolutionResult).self) { group in
+            var result = ReaderImageRepairResult()
+            for source in context.candidateURLs.prefix(Self.maxCandidatesPerDocument) where reported.contains(source) {
+                guard !Task.isCancelled, let url = URL(string: source),
+                      isEligibleCandidate(url, eligibility: .riskyModernFormat) else { continue }
+                let key = cacheKey(for: source, senderBaseURL: sender)
+                if let cached = rewrittenDataURLCache.value(forKey: key) {
+                    result.replacements[source] = cached
+                } else if !unchangedURLCache.contains(key),
+                          let task = dataURLResolutionTask(for: source, senderBaseURL: sender, cacheKey: key, accountGeneration: generation) {
+                    group.addTask { (source, await task.value) }
+                }
+            }
+            for await (source, resolution) in group {
+                switch resolution {
+                case .rewritten(let replacement):
+                    result.replacements[source] = replacement
+                case .transientFailure:
+                    result.needsRetry = true
+                case .unchanged:
+                    break
+                }
+            }
+            return isCurrentAccountGeneration(generation) ? result : .empty
+        }
     }
 
     func inlineRiskyModernFormatImages(
@@ -521,14 +559,8 @@ actor HTMLRemoteImageAttachmentFallback {
         return await withCheckedContinuation { continuation in
             let gate = SingleFireContinuationGate<PreviewDataURLResolutionResult>(continuation)
 
-            Task { [self] in
-                let result = await task.value
-                let finalized = finalizeResolution(
-                    result,
-                    cacheKey: cacheKey,
-                    accountGeneration: accountGeneration
-                )
-                switch finalized {
+            Task {
+                switch await task.value {
                 case .rewritten(let dataURL):
                     gate.resume(returning: .rewritten(dataURL))
                 case .unchanged:
@@ -595,17 +627,11 @@ actor HTMLRemoteImageAttachmentFallback {
         if let timeoutNanoseconds {
             return await racedResolvedDataURL(
                 task: task,
-                cacheKey: cacheKey,
-                timeoutNanoseconds: timeoutNanoseconds,
-                accountGeneration: accountGeneration
+                timeoutNanoseconds: timeoutNanoseconds
             )
         }
 
-        switch await finalizeResolution(
-            task,
-            cacheKey: cacheKey,
-            accountGeneration: accountGeneration
-        ) {
+        switch await task.value {
         case .rewritten(let dataURL):
             return dataURL
         case .unchanged, .transientFailure:
@@ -614,22 +640,14 @@ actor HTMLRemoteImageAttachmentFallback {
     }
 
     private func racedResolvedDataURL(
-        task: Task<DataURLResolutionResult, Never>,
-        cacheKey: String,
-        timeoutNanoseconds: UInt64,
-        accountGeneration: UInt64
+        task: Task<FinalizedDataURLResolutionResult, Never>,
+        timeoutNanoseconds: UInt64
     ) async -> String? {
         await withCheckedContinuation { continuation in
             let gate = SingleFireContinuationGate<String?>(continuation)
 
-            Task { [self] in
-                let result = await task.value
-                let finalized = finalizeResolution(
-                    result,
-                    cacheKey: cacheKey,
-                    accountGeneration: accountGeneration
-                )
-                switch finalized {
+            Task {
+                switch await task.value {
                 case .rewritten(let dataURL):
                     gate.resume(returning: dataURL)
                 case .unchanged, .transientFailure:
@@ -649,7 +667,7 @@ actor HTMLRemoteImageAttachmentFallback {
         senderBaseURL: URL?,
         cacheKey: String,
         accountGeneration: UInt64
-    ) -> Task<DataURLResolutionResult, Never>? {
+    ) -> Task<FinalizedDataURLResolutionResult, Never>? {
         guard isCurrentAccountGeneration(accountGeneration) else { return nil }
         if let inFlight = inFlightResolutions[cacheKey],
            inFlight.accountGeneration == accountGeneration {
@@ -663,32 +681,22 @@ actor HTMLRemoteImageAttachmentFallback {
 
         let requestExecutor = self.requestExecutor
         let maxInlineBytes = Self.maxInlineBytes
-        let task = Task<DataURLResolutionResult, Never> {
-            await Self.resolveDataURL(
+        let task = Task<FinalizedDataURLResolutionResult, Never> {
+            let result = await Self.resolveDataURL(
                 for: url,
                 senderBaseURL: senderBaseURL,
                 requestExecutor: requestExecutor,
                 maxInlineBytes: maxInlineBytes
             )
+            // The shared fetch retires itself once. A caller resuming late must never
+            // remove a newer retry that account teardown still needs to cancel and drain.
+            return finalizeResolution(result, cacheKey: cacheKey, accountGeneration: accountGeneration)
         }
         inFlightResolutions[cacheKey] = InFlightResolution(
             accountGeneration: accountGeneration,
             task: task
         )
         return task
-    }
-
-    private func finalizeResolution(
-        _ task: Task<DataURLResolutionResult, Never>,
-        cacheKey: String,
-        accountGeneration: UInt64
-    ) async -> FinalizedDataURLResolutionResult {
-        let result = await task.value
-        return finalizeResolution(
-            result,
-            cacheKey: cacheKey,
-            accountGeneration: accountGeneration
-        )
     }
 
     private func finalizeResolution(

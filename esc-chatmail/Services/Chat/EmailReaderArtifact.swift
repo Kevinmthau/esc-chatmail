@@ -163,6 +163,7 @@ struct EmailReaderArtifact: Equatable, Sendable {
     let sourceLocation: CanonicalEmailSourceLocation
     let hasHTMLSource: Bool
     let producedAt: Date
+    let imageRepairContext: ReaderImageRepairContext?
 
     /// `bodyFingerprint` is the body's `ReaderContentFingerprint`, when the caller already has it
     /// (a prepared payload computed it off the main actor); without it, it is computed here.
@@ -177,7 +178,8 @@ struct EmailReaderArtifact: Equatable, Sendable {
         sourceKind: CanonicalEmailSourceKind,
         sourceLocation: CanonicalEmailSourceLocation,
         hasHTMLSource: Bool,
-        producedAt: Date = Date()
+        producedAt: Date = Date(),
+        imageRepairContext: ReaderImageRepairContext? = nil
     ) {
         // A fingerprint handed in stands in for the body's in the render signature, so one for
         // other content would let an adopted view show what the signature does not say. Debug
@@ -195,6 +197,7 @@ struct EmailReaderArtifact: Equatable, Sendable {
         self.sourceLocation = sourceLocation
         self.hasHTMLSource = hasHTMLSource
         self.producedAt = producedAt
+        self.imageRepairContext = imageRepairContext
         self.renderSignature = renderSignature ?? Self.makeRenderSignature(
             messageID: messageID,
             sourceSignature: sourceSignature,
@@ -231,7 +234,8 @@ struct EmailReaderArtifact: Equatable, Sendable {
                 sourceKind: source.sourceKind,
                 sourceLocation: source.sourceLocation,
                 hasHTMLSource: source.hasHTMLSource,
-                producedAt: producedAt
+                producedAt: producedAt,
+                imageRepairContext: source.imageRepairContext
             )
         case .nativePlainText:
             guard let plainText = source.plainText else {

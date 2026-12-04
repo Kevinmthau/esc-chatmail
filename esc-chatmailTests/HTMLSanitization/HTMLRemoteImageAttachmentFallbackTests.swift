@@ -507,6 +507,52 @@ final class HTMLRemoteImageAttachmentFallbackTests: XCTestCase {
         XCTAssertTrue(resolved.contains("src=\"data:image/"))
     }
 
+    func testClosingAccountDrainsTheRetryAfterMultipleReadersSharedATransientFailure() async {
+        let attempts = AttemptCounter()
+        let original = AccountTransitionRequestGate()
+        let retry = AccountTransitionRequestGate()
+        let retryCancelled = RemoteImageFallbackThreadSafeFlag()
+        let service = HTMLRemoteImageAttachmentFallback { _ in
+            if await attempts.increment(for: "image") == 1 {
+                await original.waitForReleaseIgnoringCancellation()
+            } else {
+                await withTaskCancellationHandler {
+                    await retry.waitForReleaseIgnoringCancellation()
+                } onCancel: {
+                    retryCancelled.set()
+                }
+            }
+            throw URLError(.networkConnectionLost)
+        }
+        let html = #"<img src="https://cdn.example.com/image.webp">"#
+        let first = Task { await service.inlineRiskyModernFormatImages(in: html, senderEmail: nil) }
+        await original.waitUntilStarted()
+        // Each timed-out caller leaves a completion waiting on the same original transfer.
+        for _ in 0..<8 {
+            let timedOut = await service.inlineRiskyModernFormatImages(
+                in: html, senderEmail: nil, perURLTimeoutNanoseconds: 1
+            )
+            XCTAssertEqual(timedOut, html)
+        }
+        await original.release()
+        _ = await first.value
+        let second = Task { await service.inlineRiskyModernFormatImages(in: html, senderEmail: nil) }
+        await retry.waitUntilStarted()
+
+        let closed = RemoteImageFallbackThreadSafeFlag()
+        let close = Task {
+            await service.closeAccountWorkAndAwait()
+            closed.set()
+        }
+        while await service.captureAccountGeneration() != nil { await Task.yield() }
+        XCTAssertTrue(retryCancelled.isSet)
+        XCTAssertFalse(closed.isSet)
+        await retry.release()
+        await close.value
+        let result = await second.value
+        XCTAssertEqual(result, html)
+    }
+
     func testAccountTransitionDrainsOldResolutionAndDoesNotRestoreItsCache() async {
         let gate = AccountTransitionRequestGate()
         let imageData = onePixelPNG
