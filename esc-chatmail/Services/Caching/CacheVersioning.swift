@@ -24,6 +24,8 @@ enum CacheVersioning {
     /// Power Mode or heat (`LaunchPassPowerPolicy`), so on an iPhone it spreads
     /// over sessions and days. It has no recency window: a bubble shows a stored
     /// preview as it is, so a row the pass has not reached keeps the old one.
+    /// The 2026-12 joiner fix does not re-arm this mailbox-wide walk: stored
+    /// previews retain the old text until refetched or a later bump.
     static let chatPreviewDerivationVersion = "2026-11-17-trailing-legal-disclaimer-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
@@ -51,6 +53,8 @@ enum CacheVersioning {
     /// Valid range 1...16383: the stored value is an Int16 holding `epoch * 2 + bit`.
     /// 6: `RawEmailSourceSanitizer.extractHTMLText` reads an inner part's bytes by its charset
     /// (gap-mime-decoding-i18n#1, its second step).
+    /// The 2026-12 joiner fix reaches the classifier only in preserved sign-offs;
+    /// only exact threshold margins can change, and disagreeing loads repair verdicts.
     static let richContentVerdictEpoch: Int16 = 6
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

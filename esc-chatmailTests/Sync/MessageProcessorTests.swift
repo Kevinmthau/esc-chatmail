@@ -79,6 +79,31 @@ final class MessageProcessorTests: XCTestCase {
         )
     }
 
+    func testProcessGmailMessage_ownReplyWithZWJEmoji_keepsJoinerInPreviewAndSnippet() async throws {
+        let body = "No idea 🤦‍♀️"
+        let sender = "me@example.com"
+        let subject = "Re: News"
+        let data = MimeBuilder.buildReply(
+            to: ["other@example.com"], from: sender, body: body, subject: subject,
+            inReplyTo: nil, references: []
+        )
+        let source = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let html = try XCTUnwrap(RawEmailSourceSanitizer.extractHTMLText(from: source))
+        let message = GmailMessageBuilder()
+            .withId("own-joiner-reply")
+            .sent()
+            .withFrom(sender, name: "Me")
+            .withSubject(subject)
+            .withBodyText(body)
+            .withBodyHtml(html)
+            .build()
+        let result = try await processor.processGmailMessage(message, myAliases: [sender])
+        let processed = try XCTUnwrap(result)
+        XCTAssertTrue(processed.headers.isFromMe)
+        XCTAssertEqual(processed.chatPreviewText, body)
+        XCTAssertEqual(processed.cleanedSnippet, body)
+    }
+
     // MARK: - Canonical MIME Content
 
     func testProcessGmailMessage_multipartAlternativePlainFirstPersistsHTMLAsCanonicalSource() async throws {

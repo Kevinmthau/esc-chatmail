@@ -351,18 +351,27 @@ enum EmailPreviewContentExtractor {
     }
 
     private static func normalizePreviewScalars(_ text: String) -> String {
-        text.unicodeScalars.map { scalar in
-            if isInvisiblePreviewScalar(scalar) {
-                return ""
+        let scalars = text.unicodeScalars
+        var result = String.UnicodeScalarView()
+        var previous: Unicode.Scalar?
+        var index = scalars.startIndex
+        while index < scalars.endIndex {
+            let scalar = scalars[index]
+            let nextIndex = scalars.index(after: index)
+            if scalar.value == 0x200C || scalar.value == 0x200D {
+                let next = nextIndex < scalars.endIndex ? scalars[nextIndex] : nil
+                if ZeroWidthJoinerPolicy.keepsJoiner(previous: previous, next: next) {
+                    result.append(scalar)
+                    previous = scalar
+                }
+            } else if !isInvisiblePreviewScalar(scalar) {
+                let kept: Unicode.Scalar = isPreviewSpaceScalar(scalar) ? " " : scalar
+                result.append(kept)
+                if !kept.properties.isVariationSelector { previous = kept }
             }
-
-            if isPreviewSpaceScalar(scalar) {
-                return " "
-            }
-
-            return String(scalar)
+            index = nextIndex
         }
-        .joined()
+        return String(result)
     }
 
     private static func isInvisiblePreviewScalar(_ scalar: Unicode.Scalar) -> Bool {

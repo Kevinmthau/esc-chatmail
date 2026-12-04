@@ -155,9 +155,7 @@ enum TextProcessing {
     private static func normalizePlainTextInput(_ text: String) -> String {
         var normalized = decodeHTMLEntities(text)
 
-        normalized = normalized.unicodeScalars.filter { scalar in
-            scalar.value != 0x200B && scalar.value != 0x200C && scalar.value != 0x200D
-        }.map { String($0) }.joined()
+        normalized = ZeroWidthJoinerPolicy.clean(normalized)
 
         normalized = normalizingWhitespace(normalized)
         normalized = normalized.split(separator: "\n", omittingEmptySubsequences: false)
@@ -202,10 +200,8 @@ enum TextProcessing {
         // Decode HTML entities in a single pass using the pre-built lookup table
         text = decodeHTMLEntities(text)
 
-        // Strip zero-width Unicode characters in one pass
-        text = text.unicodeScalars.filter { scalar in
-            scalar.value != 0x200B && scalar.value != 0x200C && scalar.value != 0x200D
-        }.map { String($0) }.joined()
+        // Strip padding while preserving meaningful joiners.
+        text = ZeroWidthJoinerPolicy.clean(text)
 
         // Clean up whitespace: collapse runs of spaces/tabs, whitespace-only
         // lines to a single newline, then any newline sequence to at most two.

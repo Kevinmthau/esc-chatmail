@@ -573,6 +573,18 @@
   ],
   "htmlToBubbleTextCases": [
     {
+      "id": "apple_mail_zwj_emoji",
+      "notes": "Preserve meaningful joiners.",
+      "inputHTML": "<html><body><div>No idea 🤦‍♀️</div></body></html>",
+      "expected": "No idea 🤦‍♀️"
+    },
+    {
+      "id": "persian_zwnj_across_inline_markup",
+      "notes": "Inline formatting can split a word at its zero-width non-joiner.",
+      "inputHTML": "<div>می<span>&zwnj;</span>خواهم</div>",
+      "expected": "می‌خواهم"
+    },
+    {
       "id": "gmail_quote_removed_from_html",
       "notes": "HTML quote containers should not leak into the bubble text.",
       "inputHTML": "<div>Great. Will do! Have a nice weekend!</div><div class=\"gmail_quote\"><div>On Feb 14, Kevin wrote:</div><blockquote><div>Hi,</div></blockquote></div>",
@@ -2187,6 +2199,22 @@
     }
   ],
   "cleanedSnippetCases": [
+    {
+      "id": "apple_mail_zwj_emoji",
+      "html": "<html><body><div>No idea 🤦‍♀️</div></body></html>",
+      "plainText": null,
+      "snippet": null,
+      "isFromMe": false,
+      "expected": "No idea 🤦‍♀️"
+    },
+    {
+      "id": "persian_zwnj",
+      "html": "<div>می‌خواهم</div>",
+      "plainText": null,
+      "snippet": null,
+      "isFromMe": false,
+      "expected": "می‌خواهم"
+    },
     {
       "id": "html_precedes_plain_and_raw",
       "html": "<div>Visible HTML.</div>",

@@ -34,7 +34,7 @@ enum EmailDOMTextExtractor {
             divsAsLineBreaks: divsAsLineBreaks,
             shouldSkipElement: shouldSkipElement
         )
-        return normalize(buffer.string)
+        return buffer.finish()
     }
 
     /// Extracts paragraph-aware plain text from a subtree.
@@ -50,7 +50,7 @@ enum EmailDOMTextExtractor {
             divsAsLineBreaks: divsAsLineBreaks,
             shouldSkipElement: shouldSkipElement
         )
-        return normalize(buffer.string)
+        return buffer.finish()
     }
 
     // MARK: - Walk
@@ -101,7 +101,7 @@ enum EmailDOMTextExtractor {
             buffer.appendNewline()
             return
         case "hr":
-            buffer.appendParagraphBreak()
+            buffer.markBlockBoundary()
             return
         case "img":
             // Skip alt text by default; emails frequently use it for tracking
@@ -117,7 +117,6 @@ enum EmailDOMTextExtractor {
         let isCell = cellTags.contains(tag)
 
         if isBlock {
-            buffer.flushPendingInlineSpace()
             if usesLineBoundary {
                 buffer.markLineBoundary()
             } else {
@@ -151,16 +150,39 @@ enum EmailDOMTextExtractor {
     // MARK: - Buffer
 
     private final class TextBuffer {
-        private(set) var string: String = ""
+        // Inline markup can split a single emoji or word. Delay one text node
+        // so a joiner at its end can see the first scalar of the next node.
+        private var pendingText = ""
+        private var precedingScalar: Unicode.Scalar?
+        private var string = ""
         private var pendingInlineSpace = false
         private var blockBoundary = true   // suppresses leading whitespace
 
         func appendText(_ text: String) {
             guard !text.isEmpty else { return }
+            flushText(followedBy: text.unicodeScalars.first)
+            pendingText = text
+        }
 
-            // Strip zero-width characters that show up in marketing emails.
-            let cleaned = stripZeroWidth(text)
+        func finish() -> String {
+            endInlineRun()
+            return normalize(string)
+        }
+
+        private func endInlineRun() {
+            flushText(followedBy: nil)
+            precedingScalar = nil
+        }
+
+        private func flushText(followedBy next: Unicode.Scalar?) {
+            guard !pendingText.isEmpty else { return }
+            // Strip marketing padding while keeping joiners between visible non-ASCII characters.
+            let cleaned = ZeroWidthJoinerPolicy.clean(pendingText, preceding: precedingScalar, following: next)
+            pendingText = ""
             guard !cleaned.isEmpty else { return }
+            if let last = cleaned.unicodeScalars.last(where: { !$0.properties.isVariationSelector }) {
+                precedingScalar = last
+            }
 
             var startIndex = cleaned.startIndex
             // Skip leading whitespace if we're at a block boundary.
@@ -211,34 +233,19 @@ enum EmailDOMTextExtractor {
         }
 
         func appendInlineSpace() {
+            endInlineRun()
             pendingInlineSpace = true
         }
 
-        func flushPendingInlineSpace() {
-            pendingInlineSpace = false
-        }
-
         func appendNewline() {
+            endInlineRun()
             pendingInlineSpace = false
             string.append("\n")
             blockBoundary = false
         }
 
-        func appendParagraphBreak() {
-            pendingInlineSpace = false
-            if string.hasSuffix("\n\n") || string.isEmpty {
-                blockBoundary = true
-                return
-            }
-            if string.hasSuffix("\n") {
-                string.append("\n")
-            } else {
-                string.append("\n\n")
-            }
-            blockBoundary = true
-        }
-
         func markLineBoundary() {
+            endInlineRun()
             pendingInlineSpace = false
             if string.isEmpty || string.hasSuffix("\n") {
                 blockBoundary = true
@@ -249,6 +256,7 @@ enum EmailDOMTextExtractor {
         }
 
         func markBlockBoundary() {
+            endInlineRun()
             pendingInlineSpace = false
             if string.isEmpty || string.hasSuffix("\n\n") {
                 blockBoundary = true
@@ -264,18 +272,6 @@ enum EmailDOMTextExtractor {
     }
 
     // MARK: - Helpers
-
-    private static func stripZeroWidth(_ text: String) -> String {
-        let scalars = text.unicodeScalars.filter { scalar in
-            switch scalar.value {
-            case 0x200B, 0x200C, 0x200D, 0xFEFF:
-                return false
-            default:
-                return true
-            }
-        }
-        return String(String.UnicodeScalarView(scalars))
-    }
 
     private static func normalize(_ text: String) -> String {
         // Collapse runs of >2 newlines to exactly 2.
