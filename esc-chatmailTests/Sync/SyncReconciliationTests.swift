@@ -31,6 +31,30 @@ final class SyncReconciliationTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testCheckForMissedMessages_unsavedRowInTheRunsContext_isNotMissing() async throws {
+        let api = MockGmailAPIClient()
+        api.listMessagesResponse = MessagesListResponse(messages: [MessageListItem(id: "pending", threadId: "thread")], nextPageToken: nil, resultSizeEstimate: 1)
+        let context = stack.makeMainQueueViewContext()
+        MessageBuilder().withId("pending").withThreadId("thread").build(in: context)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = await sut.checkForMissedMessagesWithDiagnostics(in: context, installTimestamp: Date().addingTimeInterval(-86400).timeIntervalSince1970)
+        XCTAssertEqual(result.missingIds, [])
+    }
+
+    func testDeferredMissedMessageIds_idTheRunInsertedUnsaved_isNotStillMissing() async throws {
+        let suite = "SyncReconciliationTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: MockGmailAPIClient()), defaults: defaults)
+        sut.deferMissedMessageFetches(["pending"])
+        let context = stack.makeMainQueueViewContext()
+        MessageBuilder().withId("pending").withThreadId("thread").build(in: context)
+        let result = await sut.deferredMissedMessageIds(in: context)
+        XCTAssertEqual(result.deferred, ["pending"])
+        XCTAssertEqual(result.stillMissing, [])
+    }
+
     func testCheckForMissedMessages_pagesThroughRecentResults() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.paginatedListMessagesResponses = [

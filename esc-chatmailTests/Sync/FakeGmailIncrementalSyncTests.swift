@@ -177,6 +177,18 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 
+    @MainActor
+    func testNonFlushingSlice_missedMessageCheckFetchesEachNewMessageOnce() async throws {
+        mailbox.deliver(makeMessage(id: "gone", labels: ["INBOX"]))
+        mailbox.delete(messageID: "gone")
+        mailbox.deliver(makeMessage(id: "new-1", labels: ["INBOX"]))
+        mailbox.deliver(makeMessage(id: "new-2", labels: ["INBOX"]))
+        try await runSync()
+        XCTAssertEqual(fetchCount(of: "new-1", format: "full"), 1)
+        XCTAssertEqual(fetchCount(of: "new-2", format: "full"), 1)
+        XCTAssertEqual(Set(try fetchMessages().map(\.id)), ["new-1", "new-2"])
+    }
+
     /// A message that arrived and was deleted between two runs is in the history as both, and
     /// Gmail answers its fetch with a 404: nothing is stored, and the cursor still advances.
     @MainActor

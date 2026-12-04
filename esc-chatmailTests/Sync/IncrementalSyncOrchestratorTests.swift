@@ -92,6 +92,38 @@ final class IncrementalSyncOrchestratorTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testSaveHoldClass_deletionOfAnUnstoredUnfetchedMessage_isReleased() async {
+        let stack = TestCoreDataStack()
+        let record = HistoryRecord(id: "h", messages: nil, messagesAdded: nil,
+            messagesDeleted: [HistoryMessageDeleted(message: MessageListItem(id: "gone", threadId: nil))],
+            labelsAdded: nil, labelsRemoved: nil)
+        let result = await IncrementalSyncOrchestrator.saveHoldClass(for: [record], fetchedIds: [], in: stack.makeMainQueueViewContext())
+        XCTAssertEqual(result, .release)
+    }
+
+    @MainActor
+    func testSaveHoldClass_deletionOfStoredMessage_stillRefuses() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        MessageBuilder().withId("stored").withThreadId("thread").build(in: context)
+        try context.save()
+        let record = HistoryRecord(id: "h", messages: nil, messagesAdded: nil,
+            messagesDeleted: [HistoryMessageDeleted(message: MessageListItem(id: "stored", threadId: nil))],
+            labelsAdded: nil, labelsRemoved: nil)
+        let result = await IncrementalSyncOrchestrator.saveHoldClass(for: [record], fetchedIds: [], in: context)
+        XCTAssertEqual(result, .refuse)
+    }
+
+    @MainActor
+    func testSaveHoldClass_trashAddOfAFetchedMessage_stillRefuses() async {
+        let stack = TestCoreDataStack()
+        let record = HistoryRecord(id: "h", messages: nil, messagesAdded: nil, messagesDeleted: nil,
+            labelsAdded: [HistoryLabelAdded(message: MessageListItem(id: "new", threadId: nil), labelIds: ["TRASH"])], labelsRemoved: nil)
+        let result = await IncrementalSyncOrchestrator.saveHoldClass(for: [record], fetchedIds: ["new"], in: stack.makeMainQueueViewContext())
+        XCTAssertEqual(result, .refuse)
+    }
+
     // MARK: - Label reconciliation gating
 
     private let ttl: TimeInterval = 20 * 60
