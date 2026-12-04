@@ -34,12 +34,30 @@ private final class CalendarInviteNoteEntry {
     }
 }
 
+/// The detector interprets an undated weekday, "tomorrow" or a time without a
+/// date against the local day. Calendar carries its time zone and week rules.
+struct ForwardDateDetectionEnvironment: Equatable {
+    let calendar: Calendar
+    let locale: Locale
+    let hourCycle: Locale.HourCycle
+    let localDay: Date
+
+    init(calendar: Calendar = .current, locale: Locale = .current, now: Date = Date()) {
+        self.calendar = calendar
+        self.locale = locale
+        self.hourCycle = locale.hourCycle
+        self.localDay = calendar.startOfDay(for: now)
+    }
+}
+
 private final class OutgoingForwardEntry {
     let fingerprint: Int
+    let environment: ForwardDateDetectionEnvironment
     let fields: ForwardedMessageDisplayParser.ParsedForward?
 
-    init(fingerprint: Int, fields: ForwardedMessageDisplayParser.ParsedForward?) {
+    init(fingerprint: Int, environment: ForwardDateDetectionEnvironment, fields: ForwardedMessageDisplayParser.ParsedForward?) {
         self.fingerprint = fingerprint
+        self.environment = environment
         self.fields = fields
     }
 }
@@ -612,18 +630,24 @@ extension Message {
     }
 
     /// The row model's forward card summary before its bubble load finishes. The
-    /// expensive body parse belongs to this object ID and exact body only. Format
-    /// the small timestamp header on read so a relative date, New Year, or change
-    /// of calendar, locale, time zone or 12/24-hour preference takes effect.
+    /// body and date scans belong to this object ID, exact body and detection
+    /// environment. Each display formats the detected Date with the current year
+    /// and hour preference; a detector miss displays the original cleaned header.
     var parsedOutgoingForward: ForwardedMessageDisplayParser.ParsedForward? {
-        guard isFromMe, isForwardedEmail else { return nil }
+        parsedOutgoingForward(in: ForwardDateDetectionEnvironment())
+    }
 
+    func parsedOutgoingForward(
+        in environment: @autoclosure () -> ForwardDateDetectionEnvironment
+    ) -> ForwardedMessageDisplayParser.ParsedForward? {
+        guard isFromMe, isForwardedEmail else { return nil }
+        let environment = environment()
         let text = bodyText ?? snippet
         var hasher = Hasher()
         hasher.combineTranscriptText(text)
         let fingerprint = hasher.finalize()
         if let cached = Self.outgoingForwardCache.object(forKey: objectID),
-           cached.fingerprint == fingerprint {
+           cached.fingerprint == fingerprint, cached.environment == environment {
             return cached.fields
         }
 
@@ -632,7 +656,7 @@ extension Message {
         NotificationCenter.default.post(name: Self.didParseOutgoingForward, object: objectID)
         #endif
         Self.outgoingForwardCache.setObject(
-            OutgoingForwardEntry(fingerprint: fingerprint, fields: fields), forKey: objectID
+            OutgoingForwardEntry(fingerprint: fingerprint, environment: environment, fields: fields), forKey: objectID
         )
         return fields
     }

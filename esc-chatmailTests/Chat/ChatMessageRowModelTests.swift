@@ -465,6 +465,46 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.subject, "Second")
         wait(for: [parses], timeout: 1)
     }
+
+    func testRelativeForwardDateIsRedetectedWhenItsLocalDayCalendarZoneOrLocaleChanges() throws {
+        let message = MessageBuilder().fromMe().withSubject("Fwd: Plan")
+            .withBody("---------- Forwarded message ---------\nFrom: J <j@example.test>\nDate: tomorrow at noon")
+            .build(in: viewContext)
+        try viewContext.save()
+        let parses = expectation(description: "one detection environment per parse")
+        parses.expectedFulfillmentCount = 5
+        parses.assertForOverFulfill = true
+        let token = NotificationCenter.default.addObserver(
+            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+        ) { _ in parses.fulfill() }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
+        func read(_ calendar: Calendar, _ now: Date, _ locale: String = "en_US") throws -> ForwardedMessageDisplayParser.ParsedForward {
+            try XCTUnwrap(message.parsedOutgoingForward(in: ForwardDateDetectionEnvironment(
+                calendar: calendar, locale: Locale(identifier: locale), now: now
+            )))
+        }
+        let parsed = try read(calendar, noon)
+        // The real system detector uses the actual local day, independent of the
+        // injected cache key used below to exercise a midnight without waiting for one.
+        let expected = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: Date()))
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        XCTAssertEqual(parsed.displayContent { _ in formatter }.timestampText, formatter.string(from: expected))
+        _ = try read(calendar, noon.addingTimeInterval(3600))
+        let tomorrow = noon.addingTimeInterval(86400)
+        _ = try read(calendar, tomorrow)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 3600))
+        _ = try read(calendar, tomorrow)
+        _ = try read(calendar, tomorrow, "fr_FR")
+        var otherCalendar = Calendar(identifier: .buddhist)
+        otherCalendar.timeZone = calendar.timeZone
+        _ = try read(otherCalendar, tomorrow, "fr_FR")
+        wait(for: [parses], timeout: 1)
+    }
     #endif
 
     func testCachedForwardTimestampFollowsYearLocaleTimeZoneAndHourPreference() throws {

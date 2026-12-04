@@ -50,6 +50,61 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         )
     }
 
+    /// A final Date in a flattened forward can contain all the following prose, and a
+    /// multiline header can simply be long. On a miss the whole header stays visible.
+    /// Revert-check: moving date detection back to displayContent rescans every row on main.
+    func testWarmedMalformedForwardDatesNeverRescanTheirBodiesOnRemap() async throws {
+        let state = state()
+        defer { state.cleanup() }
+        for repeatCount in [100, 800] {
+            let raw = String(repeating: "Unrecognized date and synthetic trailing prose, still undated. ", count: repeatCount)
+                .trimmingCharacters(in: .whitespaces)
+            var rows = [Message]()
+            for index in 0..<20 {
+                let separator = index.isMultiple(of: 2) ? " " : "\n"
+                let body = ["---------- Forwarded message ---------", "From: Jamie <jamie@example.test>",
+                            "Subject: Notice", "Date: " + raw].joined(separator: separator)
+                rows.append(MessageBuilder().withSubject("Fwd: Notice").withBody(body).fromMe()
+                    .inConversation(conversation).build(in: view))
+            }
+            try view.save()
+            let ids = rows.map(\.objectID)
+            let counts = OSAllocatedUnfairLock(initialState: (main: 0, background: 0))
+            let observer = NotificationCenter.default.addObserver(
+                forName: ForwardedMessageDisplayParser.didScanDate, object: nil, queue: nil
+            ) { note in
+                guard let length = note.object as? NSNumber, length.intValue >= 6000 else { return }
+                counts.withLock {
+                    if Thread.isMainThread { $0.main += 1 } else { $0.background += 1 }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            await VirtualScrollState.warmRowMemos(ids, in: stack.newBackgroundContext())
+            let start = ProcessInfo.processInfo.systemUptime
+            let first = try state.resolveRowsOnViewContextThrowing(for: ids)
+            let middle = ProcessInfo.processInfo.systemUptime
+            let second = try state.resolveRowsOnViewContextThrowing(for: ids)
+            let end = ProcessInfo.processInfo.systemUptime
+            let times = String(format: "Forward date remap: %d rows × %d bytes; first %.3f ms, second %.3f ms",
+                               ids.count, raw.utf8.count, (middle - start) * 1000, (end - middle) * 1000)
+            let attachment = XCTAttachment(string: times)
+            attachment.name = "SQLite malformed forward date remap"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            print(times)
+            XCTAssertEqual(first.map { $0.outgoingForwardedDisplayContent?.timestampText }, Array(repeating: raw, count: 20))
+            XCTAssertEqual(first, second)
+            let warmCounts = counts.withLock { $0 }
+            XCTAssertGreaterThanOrEqual(warmCounts.background, ids.count)
+            XCTAssertEqual(warmCounts.main, 0)
+            let changed = try XCTUnwrap(rows.last)
+            changed.bodyText = try XCTUnwrap(changed.bodyText) + " edited"
+            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(counts.withLock { $0.main } - warmCounts.main, 1)
+        }
+    }
+
     // Revert-check: bypass the warm in the corresponding load. The cold computation
     // notifications move from the context's private queue to the main thread.
     func testInitialAndBothHistoryDirectionsDeriveOnlyOnThePrivateQueue() async throws {

@@ -57,21 +57,21 @@ enum ForwardedMessageDisplayParser {
         )
     }()
 
-    /// Only the timestamp depends on the current date and the user's formatting
-    /// settings. Keep its source (including relative dates) for each display.
+    /// Date detection can scan a flattened forward's entire body. Preserve both a
+    /// detected date and an unrecognized header's verbatim display value during the parse.
     struct ParsedForward {
         fileprivate let fields: ForwardedMessageDisplayContent
-        fileprivate let timestampHeader: String?
+        fileprivate let detectedDate: Date?
 
         func displayContent(
             calendar: Calendar = .current,
             now: Date = Date(),
             makeFormatter: (Bool) -> DateFormatter = ForwardedMessageDisplayParser.makeTimestampFormatter
         ) -> ForwardedMessageDisplayContent {
+            guard let detectedDate else { return fields }
             var content = fields
-            content.timestampText = formattedTimestamp(
-                timestampHeader, calendar: calendar, now: now, makeFormatter: makeFormatter
-            )
+            let includesYear = calendar.component(.year, from: detectedDate) != calendar.component(.year, from: now)
+            content.timestampText = makeFormatter(includesYear).string(from: detectedDate)
             return content
         }
     }
@@ -117,6 +117,7 @@ enum ForwardedMessageDisplayParser {
         let sender = resolvedParticipant(from: parsedForward.headers["from"])
         let subject = cleanedHeaderValue(parsedForward.headers["subject"])
         let timestampHeader = cleanedHeaderValue(parsedForward.headers["date"])
+        let detectedDate = timestampHeader.flatMap { firstDateMatch(in: $0)?.date }
         let recipientSummary = resolvedRecipientSummary(from: parsedForward.headers["to"])
         let previewSnippet = resolvedPreviewSnippet(from: parsedForward.body)
 
@@ -125,13 +126,13 @@ enum ForwardedMessageDisplayParser {
             senderDisplayName: sender.displayName,
             senderEmail: sender.email,
             subject: subject,
-            timestampText: nil,
+            timestampText: detectedDate == nil ? timestampHeader : nil,
             recipientSummary: recipientSummary,
             previewSnippet: previewSnippet
         )
 
-        guard content.hasVisibleSummary || timestampHeader != nil else { return nil }
-        return ParsedForward(fields: content, timestampHeader: timestampHeader)
+        guard content.hasVisibleSummary || detectedDate != nil else { return nil }
+        return ParsedForward(fields: content, detectedDate: detectedDate)
     }
 
     private static func markerRange(in text: String) -> Range<String.Index>? {
@@ -287,31 +288,16 @@ enum ForwardedMessageDisplayParser {
         return trimmed(RFC2047Decoder.decode(decoded))
     }
 
-    private static func formattedTimestamp(
-        _ header: String?,
-        calendar: Calendar,
-        now: Date,
-        makeFormatter: (Bool) -> DateFormatter
-    ) -> String? {
-        guard let rawValue = header else {
-            return nil
-        }
+    #if DEBUG
+    static let didScanDate = Notification.Name("ForwardedMessageDisplayParser.didScanDate")
+    #endif
 
-        guard let detector = dateDetector,
-              let match = detector.firstMatch(
-                in: rawValue,
-                options: [],
-                range: NSRange(rawValue.startIndex..., in: rawValue)
-              ),
-              let detectedDate = match.date else {
-            return rawValue
-        }
-
-        let formatter = makeFormatter(
-            calendar.component(.year, from: detectedDate) != calendar.component(.year, from: now)
-        )
-
-        return formatter.string(from: detectedDate)
+    private static func firstDateMatch(in text: String) -> NSTextCheckingResult? {
+        let range = NSRange(text.startIndex..., in: text)
+        #if DEBUG
+        NotificationCenter.default.post(name: didScanDate, object: NSNumber(value: range.length))
+        #endif
+        return dateDetector?.firstMatch(in: text, options: [], range: range)
     }
 
     fileprivate static func makeTimestampFormatter(includesYear: Bool) -> DateFormatter {
@@ -461,12 +447,7 @@ enum ForwardedMessageDisplayParser {
     }
 
     private static func splitTrailingBodyFromDate(_ rawValue: String) -> (headerValue: String, body: String) {
-        guard let detector = dateDetector,
-              let match = detector.firstMatch(
-                in: rawValue,
-                options: [],
-                range: NSRange(rawValue.startIndex..., in: rawValue)
-              ),
+        guard let match = firstDateMatch(in: rawValue),
               let dateRange = Range(match.range, in: rawValue) else {
             return (rawValue, "")
         }
@@ -631,14 +612,6 @@ enum ForwardedMessageDisplayParser {
             return false
         }
 
-        guard let dateDetector else {
-            return false
-        }
-
-        return dateDetector.firstMatch(
-            in: value,
-            options: [],
-            range: NSRange(value.startIndex..., in: value)
-        )?.date != nil
+        return firstDateMatch(in: value)?.date != nil
     }
 }
