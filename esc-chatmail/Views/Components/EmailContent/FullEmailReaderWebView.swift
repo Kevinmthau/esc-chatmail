@@ -15,6 +15,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     var readerWidth: CGFloat = 0
     let message: Message?
     var webViewAdoptionProvider: (any FullEmailWebViewAdopting)? = nil
+    var suppressesLinkActivation = false
     /// Invoked after the live WebView confirms a render pass, so the reader can drop its placeholder.
     var onLoadFinished: (() -> Void)?
     var imageRepairCandidates: [String] = []
@@ -83,6 +84,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 
     func updateWebView(_ webView: WKWebView, context: Context) {
+        (webView as? LayoutAwareWKWebView)?.suppressesPageTaps = suppressesLinkActivation
         context.coordinator.updateParent(self)
         context.coordinator.observeAttachmentAvailabilityChanges(reloading: webView)
         FullInteractiveEmailWebView.applyBackgroundAppearance(to: webView)
@@ -90,6 +92,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 
     static func dismantleWebView(_ webView: WKWebView, coordinator: Coordinator) {
+        (webView as? LayoutAwareWKWebView)?.suppressesPageTaps = false
         // An adopted view goes back to the pool by its checkin and by nothing else: one the pool no
         // longer takes is scrubbed, never offered as a live render, which it was not. A view this
         // reader rendered live is offered to the pool, so the next open of the email adopts what
@@ -130,6 +133,12 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private var imageRepairTask: Task<Void, Never>?
         private var imageRepairNeedsRetry = false
         private let paintConfirmer: FullEmailReaderPaintConfirming
+        private let readinessProber: (WKWebView, @escaping (Bool) -> Void) -> Void
+        private let scheduler: (TimeInterval, @escaping () -> Void) -> Void
+        private let linkOpener: @MainActor (URL) -> Void
+        private var checkingFirstScreen = false
+        private var firstScreenDeadlineArmed = false
+        private var paintInterval: AppSignposts.Interval?
         private var paintConfirmationGeneration = 0
         private var isPaintConfirmationInFlight = false
         private var hasConfirmedPaintForCurrentLoad = false
@@ -160,11 +169,19 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             _ parent: FullEmailReaderWebView,
             paintConfirmer: FullEmailReaderPaintConfirming = FullEmailReaderSnapshotPaintConfirmer(),
             imageProber: any FullEmailReaderImageProbing = FullEmailReaderImageProber(),
+            scheduler: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, action in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
+            },
+            readinessProber: @escaping (WKWebView, @escaping (Bool) -> Void) -> Void = FullEmailReaderFirstScreenReadiness.probe,
+            linkOpener: @escaping @MainActor (URL) -> Void = ExternalURLOpener.open,
             networkRules: EmailWebContentNetworkRules? = nil
         ) {
             self.parent = parent
             self.imageProber = imageProber
             self.paintConfirmer = paintConfirmer
+            self.scheduler = scheduler
+            self.readinessProber = readinessProber
+            self.linkOpener = linkOpener
             self.networkRules = networkRules ?? .shared
         }
 
@@ -311,6 +328,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             shouldReloadAfterCurrentLoad = false
             cidHandler?.beginLoad()
             recordLoadedSignature()
+            paintInterval = AppSignposts.begin("FullEmailReaderLoadToPaint")
 
             let baseURL = FullInteractiveEmailWebView.baseURL(
                 message: parent.message,
@@ -593,7 +611,15 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         // MARK: - WKNavigationDelegate
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            decideNavigation(type: navigationAction.navigationType, url: navigationAction.request.url, decisionHandler: decisionHandler)
+        }
+
+        func decideNavigation(type: WKNavigationType, url: URL?, decisionHandler: (WKNavigationActionPolicy) -> Void) {
             guard !isInvalidated else {
+                decisionHandler(.cancel)
+                return
+            }
+            if parent.suppressesLinkActivation && type == .linkActivated {
                 decisionHandler(.cancel)
                 return
             }
@@ -602,8 +628,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             // lockstep. This wrapper only performs the WebKit-side side effects: opening external
             // links and logging blocked private/reserved ones.
             switch FullInteractiveEmailWebView.navigationDecision(
-                navigationType: navigationAction.navigationType,
-                url: navigationAction.request.url
+                navigationType: type,
+                url: url
             ) {
             case .allow:
                 decisionHandler(.allow)
@@ -613,7 +639,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
                 FullInteractiveEmailWebView.logBlockedPrivateNetworkLink(url)
                 decisionHandler(.cancel)
             case .openExternally(let url):
-                ExternalURLOpener.open(url)
+                linkOpener(url)
                 decisionHandler(.cancel)
             }
         }
@@ -621,6 +647,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !isInvalidated else { return }
             isLoading = false
+            checkingFirstScreen = false
+            paintConfirmationAttemptCount = 0
             recordFinishedLoad()
             probeBrokenImages(in: webView)
             confirmPaintIfNeeded(in: webView)
@@ -667,14 +695,48 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             guard !isInvalidated else { return }
-            // A committed navigation has not necessarily painted the new document. Keep the
-            // placeholder until didFinish starts a snapshot-backed paint confirmation.
+            // Commit can precede visible text while web fonts load. Probe readiness before
+            // asking for a snapshot, with a bounded fallback for stalled resources.
+            checkingFirstScreen = true
+            firstScreenDeadlineArmed = true
+            let generation = paintConfirmationGeneration
+            scheduleFirstScreenCheck(in: webView, generation: generation)
+            scheduler(3) { [weak self, weak webView] in
+                guard let self, let webView, !self.isInvalidated, self.firstScreenDeadlineArmed,
+                      generation == self.paintConfirmationGeneration, !self.shouldReloadAfterCurrentLoad,
+                      !self.needsReload else { return }
+                self.completePaintGate(in: webView)
+            }
+        }
+
+        private func canCheckFirstScreen(_ generation: Int) -> Bool {
+            !isInvalidated && checkingFirstScreen && generation == paintConfirmationGeneration &&
+                !hasConfirmedPaintForCurrentLoad && !shouldReloadAfterCurrentLoad
+        }
+
+        private func scheduleFirstScreenCheck(in webView: WKWebView, generation: Int) {
+            scheduler(0.15) { [weak self, weak webView] in
+                guard let self, let webView, self.canCheckFirstScreen(generation) else { return }
+                self.readinessProber(webView) { [weak self, weak webView] ready in
+                    guard let self, let webView, self.canCheckFirstScreen(generation) else { return }
+                    if ready {
+                        // Recheck the signature before a snapshot. Checking it on every poll would
+                        // stat CID attachment files on the main thread while an image is pending.
+                        guard !self.needsReload else { return }
+                        self.confirmPaintIfNeeded(in: webView)
+                    } else {
+                        self.scheduleFirstScreenCheck(in: webView, generation: generation)
+                    }
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             guard !isInvalidated else { return }
             guard !EmailWebViewLoadCoordination.isWebContentProcessTerminationError(error) else { return }
             isLoading = false
+            checkingFirstScreen = false
+            endPaintInterval()
             let didResetLoad = resetLoadedSignatureAfterFailure(for: error)
             if didResetLoad {
                 parent.onLoadFailed?()
@@ -687,6 +749,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !isInvalidated else { return }
             guard !EmailWebViewLoadCoordination.isWebContentProcessTerminationError(error) else { return }
             isLoading = false
+            checkingFirstScreen = false
+            endPaintInterval()
             let didResetLoad = resetLoadedSignatureAfterFailure(for: error)
             if didResetLoad {
                 parent.onLoadFailed?()
@@ -746,10 +810,20 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             loadContentIfReady(in: webView)
         }
 
+        private func endPaintInterval() {
+            if let paintInterval {
+                AppSignposts.end(paintInterval)
+                self.paintInterval = nil
+            }
+        }
+
         private func resetPaintConfirmationState() {
+            endPaintInterval()
             imageRepairNeedsRetry = false
             imageRepairTask?.cancel()
             imageRepairTask = nil
+            checkingFirstScreen = false
+            firstScreenDeadlineArmed = false
             paintConfirmationGeneration &+= 1
             isPaintConfirmationInFlight = false
             hasConfirmedPaintForCurrentLoad = false
@@ -806,7 +880,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
                 return
             }
 
+            checkingFirstScreen = false
+            firstScreenDeadlineArmed = false
             hasConfirmedPaintForCurrentLoad = true
+            endPaintInterval()
             parent.onLoadFinished?()
             reloadAfterCurrentLoadIfNeeded(in: webView)
         }
@@ -859,12 +936,11 @@ protocol FullEmailReaderPaintConfirming {
 
 /// Confirms first paint by taking a snapshot.
 ///
-/// Navigation finish reports load completion, not paint completion, so the reader still needs a real
-/// paint signal before the placeholder is removed. After finish, `takeSnapshot` forces WebKit to
-/// rasterize the loaded content instead of trusting a timer or an empty Core Animation transaction.
+/// The reader requests a snapshot when the first screen is ready, the resource deadline expires,
+/// or navigation finishes. The snapshot forces WebKit to rasterize the loaded content.
 struct FullEmailReaderSnapshotPaintConfirmer: FullEmailReaderPaintConfirming {
     func confirmPaint(in webView: WKWebView, completion: @escaping (Bool) -> Void) {
-        // Give the completed navigation one UI runloop turn before forcing its render pass. Snapshot
+        // Give the document one UI runloop turn before forcing its render pass. Snapshot
         // completion remains the readiness signal; the tick itself never reveals the WebView.
         DispatchQueue.main.async { [weak webView] in
             guard let webView else { return }
@@ -984,5 +1060,32 @@ enum InlineCIDAttachmentAvailabilityFingerprint {
 
     private static func sortKey(for attachment: Attachment) -> String {
         attachment.id ?? attachment.objectID.uriRepresentation().absoluteString
+    }
+}
+
+/// Read-only first-screen check; zero-sized pending images can acquire dimensions on load.
+enum FullEmailReaderFirstScreenReadiness {
+    static let script = """
+    (() => {
+        try {
+            const images = Object.getOwnPropertyDescriptor(Document.prototype, 'images').get.call(document);
+            const fonts = Object.getOwnPropertyDescriptor(Document.prototype, 'fonts').get.call(document);
+            const state = Object.getOwnPropertyDescriptor(Document.prototype, 'readyState').get.call(document);
+            if (state === 'loading' || fonts.status !== 'loaded') return false;
+            for (const image of images) {
+                if (image.complete) continue;
+                // An unsized image has a zero-height box. A display:none image has no box at all.
+                const box = image.getClientRects()[0];
+                if (box && box.bottom >= 0 && box.top <= innerHeight && box.right >= 0 && box.left <= innerWidth) return false;
+            }
+            return true;
+        } catch (_) { return false; }
+    })()
+    """
+
+    static func probe(_ webView: WKWebView, completion: @escaping (Bool) -> Void) {
+        webView.evaluateJavaScript(script) { value, error in
+            completion(error == nil && (value as? Bool == true))
+        }
     }
 }

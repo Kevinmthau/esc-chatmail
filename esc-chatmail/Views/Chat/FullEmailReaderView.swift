@@ -8,7 +8,7 @@ struct FullEmailReaderView: View {
     /// The already-rendered chat preview snapshot, shown instantly until the live WebView confirms paint.
     @State private var snapshotPlaceholder: PlatformImage?
     /// Set once the live WebView reports paint-confirmed readiness, cross-fading the snapshot away.
-    @State private var webViewPainted = false
+    @StateObject private var coverTransition = FullEmailReaderCoverTransition()
     @State private var loadedContentSignature: String?
 
     init(session: FullEmailOpenSession) {
@@ -100,6 +100,9 @@ struct FullEmailReaderView: View {
         if let message = session.message {
             let html = artifact.body.content
             let contentSignature = artifact.renderSignature
+            let coverIsVisible = FullEmailReaderCoverPolicy.isVisible(
+                hasSnapshot: snapshotPlaceholder != nil, webViewPainted: coverTransition.webViewPainted
+            )
             ZStack {
                 HTMLMessageView(
                     message: message,
@@ -107,6 +110,10 @@ struct FullEmailReaderView: View {
                     sourceSignature: artifact.sourceSignature,
                     readerWidth: readerWidth,
                     webViewAdoptionProvider: session.webViewAdoptionProvider,
+                    suppressesLinkActivation: FullEmailReaderCoverPolicy.suppressesLinkActivation(
+                        hasSnapshot: snapshotPlaceholder != nil, webViewPainted: coverTransition.webViewPainted,
+                        isFading: coverTransition.isFading
+                    ),
                     onLoadFinished: handleWebViewPainted,
                     imageRepairCandidates: artifact.imageRepairContext?.candidateURLs ?? [],
                     repairBrokenImages: { sources in
@@ -117,7 +124,7 @@ struct FullEmailReaderView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if let snapshotPlaceholder, !webViewPainted {
+                if coverIsVisible, let snapshotPlaceholder {
                     snapshotPlaceholderView(snapshotPlaceholder)
                         .transition(.opacity)
                         .allowsHitTesting(false)
@@ -185,21 +192,16 @@ struct FullEmailReaderView: View {
     }
 
     private func handleWebViewPainted() {
-        guard !webViewPainted else {
-            return
-        }
-        withAnimation(.easeOut(duration: 0.25)) {
-            webViewPainted = true
-        }
+        coverTransition.reveal()
     }
 
     private func handleWebViewLoadFailed() {
-        webViewPainted = false
+        coverTransition.reset()
     }
 
     /// A pre-rendered WebView was adopted, so the email is already painted and no masking is needed.
     private func handleAdoptedPrerendered() {
-        webViewPainted = true
+        coverTransition.showImmediately()
     }
 
     private func loadSnapshotPlaceholder() async {
@@ -226,7 +228,7 @@ struct FullEmailReaderView: View {
         }
 
         loadedContentSignature = signature
-        webViewPainted = false
+        coverTransition.reset()
     }
 }
 
@@ -351,5 +353,48 @@ private struct OriginalEmailReadableView: View {
         }
 
         return AttributedString(attributed)
+    }
+}
+
+struct FullEmailReaderCoverPolicy {
+    static func isVisible(hasSnapshot: Bool, webViewPainted: Bool) -> Bool {
+        hasSnapshot && !webViewPainted
+    }
+
+    static func suppressesLinkActivation(hasSnapshot: Bool, webViewPainted: Bool, isFading: Bool) -> Bool {
+        hasSnapshot && (!webViewPainted || isFading)
+    }
+}
+
+/// Keeps navigation blocked until SwiftUI has removed the fading snapshot.
+@MainActor
+final class FullEmailReaderCoverTransition: ObservableObject {
+    @Published private(set) var webViewPainted = false
+    @Published private(set) var isFading = false
+    private var generation = 0
+
+    func reveal() {
+        guard !webViewPainted else { return }
+        generation += 1
+        let currentGeneration = generation
+        isFading = true
+        withAnimation(.easeOut(duration: 0.25), completionCriteria: .removed) {
+            webViewPainted = true
+        } completion: {
+            guard self.generation == currentGeneration else { return }
+            self.isFading = false
+        }
+    }
+
+    func reset() {
+        generation += 1
+        isFading = false
+        webViewPainted = false
+    }
+
+    func showImmediately() {
+        generation += 1
+        isFading = false
+        webViewPainted = true
     }
 }

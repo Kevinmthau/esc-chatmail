@@ -31,6 +31,9 @@ import WebKit
 /// where there is no chat (the reader's sheet), is refused.
 final class LayoutAwareWKWebView: WKWebView {
     var onLayoutChange: ((WKWebView) -> Void)?
+    /// WebKit can deliver link activation after the reader's cover has finished fading.
+    /// A pointer that starts under the cover must not begin a gesture on the document.
+    var suppressesPageTaps = false
 
     #if !canImport(UIKit) && canImport(AppKit)
     /// False once `makeNonInteractive()` runs: `hitTest(_:)` then returns nil.
@@ -55,6 +58,13 @@ final class LayoutAwareWKWebView: WKWebView {
     }
 
     #if canImport(UIKit)
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        guard suppressesPageTaps, hit != nil else { return hit }
+        // Keep the reader scrollable while bypassing WebKit's document touch handlers.
+        return scrollView
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         onLayoutChange?(self)
@@ -77,6 +87,10 @@ final class LayoutAwareWKWebView: WKWebView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard acceptsUserInput else {
+            return nil
+        }
+        if suppressesPageTaps, let event = NSApp.currentEvent,
+           [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
             return nil
         }
         return super.hitTest(point)

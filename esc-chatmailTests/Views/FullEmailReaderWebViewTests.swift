@@ -1,6 +1,8 @@
 #if os(iOS)
+import Combine
 import XCTest
 import UIKit
+import SwiftUI
 import WebKit
 @testable import esc_chatmail
 
@@ -489,7 +491,257 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         )
     }
 
-    func testLiveLoadCommitDoesNotStartPaintConfirmationBeforeFinish() {
+    func testLiveLoadCommit_firstScreenReady_revealsBeforeFinish() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 1)
+        confirmer.completeNext()
+        XCTAssertEqual(reveals, 1)
+    }
+
+    func testLiveLoadCommit_firstScreenNotReady_keepsTheCover() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil), paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(false) }
+        )
+        let webView = WKWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+    }
+
+    func testCoverCap_withoutFinishOrAProbeReply_revealsOnce() throws {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        var reply: ((Bool) -> Void)?
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in reply = completion }
+        )
+        let webView = WKWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        let lateReply = try XCTUnwrap(reply)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+        clock.run(delay: 3)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+        XCTAssertEqual(reveals, 1)
+        lateReply(true)
+        coordinator.webView(webView, didFinish: nil)
+        XCTAssertEqual(reveals, 1)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+    }
+
+    func testCoverCap_withPendingConfirmationAndFinish_revealsOnce() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = WKWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        coordinator.webView(webView, didFinish: nil)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 1)
+        clock.run(delay: 3)
+        XCTAssertEqual(reveals, 1)
+        confirmer.completeNext()
+        XCTAssertEqual(reveals, 1)
+    }
+
+    func testCoverCap_lateConfirmationAfterTermination_doesNotRevealReplacement() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        clock.run(delay: 3)
+        XCTAssertEqual(reveals, 1)
+        coordinator.webViewWebContentProcessDidTerminate(webView)
+        confirmer.completeNext()
+        XCTAssertEqual(reveals, 1)
+    }
+
+    func testReadinessCheck_afterWebContentTermination_revealsNothing() throws {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reply: ((Bool) -> Void)?
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil), paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in reply = completion }
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        let deadDocumentReply = try XCTUnwrap(reply)
+        coordinator.webViewWebContentProcessDidTerminate(webView)
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+
+        deadDocumentReply(true)
+        clock.run(delay: 3) // The dead document's deadline, after the replacement committed.
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+        clock.run(delay: 3)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+    }
+
+    func testReadinessCheck_withDeferredContentChange_cannotConfirmTheOldPage() throws {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reply: ((Bool) -> Void)?
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil), paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in reply = completion }
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.loadContent(in: webView)
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        let staleReply = try XCTUnwrap(reply)
+        coordinator.updateParent(makeReader(message: nil, htmlContent: "<p>Replacement</p>"))
+        coordinator.loadContentIfReady(in: webView)
+        staleReply(true)
+        clock.run(delay: 3)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+    }
+
+    func testLinkActivation_underTheCover_opensNothing() {
+        var reader = makeReader(message: nil)
+        reader.suppressesLinkActivation = true
+        var opened = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, linkOpener: { _ in opened += 1 })
+        var policy: WKNavigationActionPolicy?
+        coordinator.decideNavigation(type: .linkActivated, url: URL(string: "https://example.com")) { policy = $0 }
+        XCTAssertEqual(policy, .cancel)
+        XCTAssertEqual(opened, 0)
+    }
+
+    func testLinkActivation_uncoveredLiveLoad_opensExternally() {
+        var opened = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(makeReader(message: nil), linkOpener: { _ in opened += 1 })
+        coordinator.recordLoadedSignature()
+        var policy: WKNavigationActionPolicy?
+        coordinator.decideNavigation(type: .linkActivated, url: URL(string: "https://example.com")) { policy = $0 }
+        XCTAssertEqual(policy, .cancel)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testPaintConfirmation_failedBeforeFinish_keepsBothPostFinishAttempts() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = WKWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        confirmer.completeNext(didPaint: false)
+        clock.run(delay: 0.15)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 1, "A ready document does not keep probing and taking snapshots")
+        coordinator.webView(webView, didFinish: nil)
+        confirmer.completeNext(didPaint: false)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 3)
+        XCTAssertEqual(reveals, 0)
+        confirmer.completeNext(didPaint: true)
+        XCTAssertEqual(reveals, 1)
+    }
+
+    func testCoveredReader_routesTouchesToTheScrollViewUntilUncovered() throws {
+        let window = try makeTestHostWindow()
+        let webView = LayoutAwareWKWebView(frame: window.bounds)
+        window.addSubview(webView)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        webView.layoutIfNeeded()
+
+        let point = CGPoint(x: webView.bounds.midX, y: webView.bounds.midY)
+        let documentHit = try XCTUnwrap(webView.hitTest(point, with: nil))
+        XCTAssertFalse(documentHit === webView.scrollView)
+        webView.suppressesPageTaps = true
+        XCTAssertTrue(webView.hitTest(point, with: nil) === webView.scrollView)
+        XCTAssertNil(webView.hitTest(CGPoint(x: -50, y: -50), with: nil))
+        webView.suppressesPageTaps = false
+        XCTAssertTrue(webView.hitTest(point, with: nil) === documentHit)
+    }
+
+    func testLinkActivation_duringCoverFade_opensNothing() async throws {
+        let transition = FullEmailReaderCoverTransition()
+        let window = try makeTestHostWindow()
+        let host = UIHostingController(rootView: ReaderCoverFadeHarness(transition: transition))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        let finished = expectation(description: "SwiftUI removed the cover")
+        let observation = transition.$isFading.drop(while: { !$0 }).first(where: { !$0 }).sink { _ in
+            finished.fulfill()
+        }
+        defer { observation.cancel() }
+
+        var opened: [URL] = []
+        let coordinator = FullEmailReaderWebView.Coordinator(makeReader(message: nil), linkOpener: { opened.append($0) })
+        let link = try XCTUnwrap(URL(string: "https://example.com"))
+        func activateLink() {
+            var reader = makeReader(message: nil)
+            reader.suppressesLinkActivation = FullEmailReaderCoverPolicy.suppressesLinkActivation(
+                hasSnapshot: true, webViewPainted: transition.webViewPainted, isFading: transition.isFading
+            )
+            coordinator.updateParent(reader)
+            coordinator.decideNavigation(type: .linkActivated, url: link) { XCTAssertEqual($0, .cancel) }
+        }
+
+        transition.reveal()
+        XCTAssertTrue(transition.webViewPainted)
+        XCTAssertTrue(transition.isFading)
+        activateLink()
+        XCTAssertTrue(opened.isEmpty)
+
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertFalse(transition.isFading)
+        activateLink()
+        XCTAssertEqual(opened, [link])
+    }
+
+    func testCoverPolicy_requiresUnpaintedSnapshot() {
+        XCTAssertTrue(FullEmailReaderCoverPolicy.isVisible(hasSnapshot: true, webViewPainted: false))
+        XCTAssertFalse(FullEmailReaderCoverPolicy.isVisible(hasSnapshot: true, webViewPainted: true))
+        XCTAssertFalse(FullEmailReaderCoverPolicy.isVisible(hasSnapshot: false, webViewPainted: false))
+    }
+
+    func testLiveLoadCommit_armsTheCheckWithoutConfirmingPaintImmediately() {
         let paintConfirmer = DeferredPaintConfirmer()
         var loadFinishedCount = 0
         let coordinator = FullEmailReaderWebView.Coordinator(
@@ -1338,6 +1590,29 @@ private final class DeferredPaintConfirmer: FullEmailReaderPaintConfirming {
         }
 
         completions.removeFirst()(didPaint)
+    }
+}
+
+private final class ReaderCheckScheduler {
+    private var scheduled: [(TimeInterval, () -> Void)] = []
+    func schedule(_ delay: TimeInterval, _ action: @escaping () -> Void) {
+        scheduled.append((delay, action))
+    }
+    func run(delay: TimeInterval) {
+        guard let index = scheduled.firstIndex(where: { $0.0 == delay }) else { return }
+        scheduled.remove(at: index).1()
+    }
+}
+
+private struct ReaderCoverFadeHarness: View {
+    @ObservedObject var transition: FullEmailReaderCoverTransition
+    var body: some View {
+        ZStack {
+            Color.white
+            if !transition.webViewPainted {
+                Color.blue.transition(.opacity)
+            }
+        }
     }
 }
 #endif

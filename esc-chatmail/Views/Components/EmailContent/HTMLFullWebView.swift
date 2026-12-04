@@ -8,6 +8,7 @@ struct HTMLWebView: View {
     /// Optional message for resolving cid: URLs to inline attachments
     var message: Message?
     var webViewAdoptionProvider: (any FullEmailWebViewAdopting)?
+    var suppressesLinkActivation = false
     /// Invoked when the WebView reports paint-confirmed readiness, so the reader can cross-fade its placeholder.
     var onLoadFinished: (() -> Void)? = nil
     var imageRepairCandidates: [String] = []
@@ -25,6 +26,7 @@ struct HTMLWebView: View {
             readerWidth: readerWidth,
             message: message,
             webViewAdoptionProvider: webViewAdoptionProvider,
+            suppressesLinkActivation: suppressesLinkActivation,
             onLoadFinished: onLoadFinished,
             imageRepairCandidates: imageRepairCandidates,
             repairBrokenImages: repairBrokenImages,
