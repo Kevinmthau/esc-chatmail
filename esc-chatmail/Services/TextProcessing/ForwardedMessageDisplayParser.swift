@@ -9,6 +9,12 @@ struct ForwardedMessageDisplayContent: Equatable, Sendable {
     let recipientSummary: String?
     let previewSnippet: String?
 
+    /// The UTF-16 storage cost of every string retained by the forward-summary memo.
+    var retainedStringBytes: Int {
+        [leadInText, senderDisplayName, senderEmail, subject, timestampText, recipientSummary, previewSnippet]
+            .reduce(0) { $0 + ($1?.utf16.count ?? 0) * 2 }
+    }
+
     var hasVisibleSummary: Bool {
         senderDisplayName != nil ||
         subject != nil ||

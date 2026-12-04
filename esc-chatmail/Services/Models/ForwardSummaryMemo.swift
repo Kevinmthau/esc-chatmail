@@ -42,11 +42,13 @@ final class ForwardSummaryMemo: @unchecked Sendable {
     private let lock = NSLock()
     private let environmentProvider: @Sendable () -> ForwardDateDetectionEnvironment
     private var entries: NSCache<NSManagedObjectID, Entry>?
+    private static let maximumEntryCost = 256 * 1024
 
     init(environmentProvider: @escaping @Sendable () -> ForwardDateDetectionEnvironment = { .init() }) {
         self.environmentProvider = environmentProvider
         let cache = NSCache<NSManagedObjectID, Entry>()
         cache.countLimit = 512
+        cache.totalCostLimit = 8 * 1024 * 1024
         entries = cache
     }
 
@@ -81,9 +83,17 @@ final class ForwardSummaryMemo: @unchecked Sendable {
 #endif
         let content = ForwardedRowSummary.parse(isFromMe: isFromMe, chatPreviewText: chatPreviewText,
             bodyText: bodyText, cleanedSnippet: cleanedSnippet, snippet: snippet, environment: environment)
+        let cost = content?.retainedStringBytes ?? 0
         return lock.withLock {
             guard let cache = entries else { return nil }
-            if let objectID { cache.setObject(Entry(fingerprint: fingerprint, environment: environment, content: content), forKey: objectID) }
+            if let objectID {
+                if cost <= Self.maximumEntryCost {
+                    cache.setObject(Entry(fingerprint: fingerprint, environment: environment, content: content),
+                                    forKey: objectID, cost: cost)
+                } else {
+                    cache.removeObject(forKey: objectID)
+                }
+            }
             return content
         }
     }

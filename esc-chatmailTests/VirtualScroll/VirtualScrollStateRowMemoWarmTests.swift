@@ -172,6 +172,61 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         XCTAssertEqual(parses.withLock { $0 }, 1, "A retired memo refuses reads and writes")
     }
 
+    func testOversizedForwardHeaderIsDisplayedButNotRetainedInMemo() throws {
+        let raw = String(repeating: "undated synthetic prose ", count: 6_000)
+        let expected = raw.trimmingCharacters(in: .whitespaces)
+        for isFromMe in [true, false] {
+            let message = try syntheticForward()
+            message.isFromMe = isFromMe
+            let memo = ForwardSummaryMemo()
+            let loader = MessageBubbleLoader(forwardMemo: memo)
+            let smallRow = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            if !isFromMe { _ = loader.forwardedDisplayContent(from: smallRow.makeContentRequest()) }
+            XCTAssertTrue(memo.containsCachedEntry(for: message.objectID))
+            message.bodyText = "---------- Forwarded message --------- From: Jamie <jamie@example.test> Subject: Plan Date: " + raw
+            let parses = OSAllocatedUnfairLock(initialState: 0)
+            let observer = NotificationCenter.default.addObserver(
+                forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
+            ) { _ in parses.withLock { $0 += 1 } }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            let row = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            if isFromMe {
+                XCTAssertEqual(row.forwardedRowSummary?.timestampText, expected)
+                XCTAssertEqual(ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary?.timestampText, expected)
+            } else {
+                XCTAssertNil(row.forwardedRowSummary)
+                XCTAssertEqual(loader.forwardedDisplayContent(from: row.makeContentRequest())?.timestampText, expected)
+                XCTAssertNil(ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary)
+                XCTAssertEqual(loader.forwardedDisplayContent(from: row.makeContentRequest())?.timestampText, expected)
+            }
+            XCTAssertFalse(memo.containsCachedEntry(for: message.objectID))
+            XCTAssertEqual(parses.withLock { $0 }, 2, "Oversized summaries must not remain in the memo")
+        }
+    }
+
+    func testOversizedForwardLeadInIsDisplayedButNotRetained() throws {
+        let lead = String(repeating: "Synthetic lead text ", count: 7_000)
+        for isFromMe in [true, false] {
+            let message = try syntheticForward()
+            message.isFromMe = isFromMe
+            message.chatPreviewText = lead
+            let memo = ForwardSummaryMemo()
+            let row = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            let content = isFromMe ? row.forwardedRowSummary
+                : MessageBubbleLoader(forwardMemo: memo).forwardedDisplayContent(from: row.makeContentRequest())
+            XCTAssertEqual(content?.leadInText, lead)
+            XCTAssertFalse(memo.containsCachedEntry(for: message.objectID))
+        }
+    }
+
+    func testForwardSummaryCostIncludesAllRetainedFields() {
+        let content = ForwardedMessageDisplayContent(
+            leadInText: "a", senderDisplayName: "bb", senderEmail: "ccc", subject: "dddd",
+            timestampText: "eeeee", recipientSummary: "ffffff", previewSnippet: "😀"
+        )
+        XCTAssertEqual(content.retainedStringBytes, 46)
+    }
+
     func testForwardParseFinishingAfterReopenCannotRefillEitherAccountMemo() throws {
         let message = try syntheticForward()
         let previous = ForwardSummaryMemo.current
