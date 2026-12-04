@@ -404,7 +404,9 @@ final class ComposeViewModel: ObservableObject {
     func addPickedContact(email: String, displayName: String?) {
         guard !isSending, !hasDiscarded else { return }
         addRecipientFromInput()
-        recipientManager.addRecipient(email: email, displayName: displayName)
+        if RecipientInputPolicy.classify(email, recipients: recipients) != .alreadyRecipient {
+            recipientManager.addRecipient(email: email, displayName: displayName)
+        }
         recipientInput = ""
         clearAutocomplete()
     }

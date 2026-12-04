@@ -326,6 +326,18 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.recipientInput, "")
     }
 
+    /// Revert-check: add the picked spelling without checking the committed recipient identity.
+    func testPickerSelection_aliasOfTypedAddress_keepsOneRecipient() {
+        for commitOnFocusLoss in [false, true] {
+            let viewModel = makeNewMessageViewModel()
+            viewModel.recipientInput = "first.last+work@gmail.com"
+            if commitOnFocusLoss { viewModel.addRecipientFromInput() }
+            viewModel.addPickedContact(email: "firstlast@googlemail.com", displayName: "First")
+            XCTAssertEqual(viewModel.recipients.map(\.email), ["first.last+work@gmail.com"])
+            XCTAssertEqual(viewModel.recipientInput, "")
+        }
+    }
+
     /// Revert-check: allow a focus-loss commit in ComposeViewModel.addRecipientFromInput after discard.
     func testCommit_afterDiscard_keepsTheEndedComposerUntouched() {
         let viewModel = makeNewMessageViewModel()

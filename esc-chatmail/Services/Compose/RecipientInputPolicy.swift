@@ -12,7 +12,7 @@ enum RecipientInputPolicy: Equatable {
         guard !trimmed.isEmpty else { return .empty }
         guard EmailValidator.isValid(trimmed) else { return .notAnAddress }
         let normalized = EmailNormalizer.normalize(trimmed)
-        if recipients.contains(where: { $0.normalizedEmail == normalized }) {
+        if recipients.contains(where: { $0.isValid && $0.normalizedEmail == normalized }) {
             return .alreadyRecipient
         }
         return .address(trimmed)

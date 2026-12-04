@@ -17,6 +17,13 @@ final class RecipientInputPolicyTests: XCTestCase {
         }
     }
 
+    /// Revert-check: include invalid saved chips when matching a normalized address.
+    func testClassify_validCorrectionOfInvalidChip_keepsTheCorrection() {
+        let invalid = Recipient(email: "a..b@gmail.com")
+        XCTAssertFalse(invalid.isValid)
+        XCTAssertEqual(RecipientInputPolicy.classify("ab@gmail.com", recipients: [invalid]), .address("ab@gmail.com"))
+    }
+
     /// Revert-check: extract a substring instead of validating the entire To field.
     func testClassify_partialOrNamedText_isNotAnAddress() {
         for text in ["jo", "bob@exam", "Name <a@x.com>"] {
