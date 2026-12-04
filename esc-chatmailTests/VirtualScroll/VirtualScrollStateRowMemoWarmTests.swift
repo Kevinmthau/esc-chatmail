@@ -50,6 +50,94 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         )
     }
 
+    func testWarm_longInviteUsesCompleteStoredTextAndInvalidatesOnChange() async throws {
+        let filler = (0..<80).map { "Synthetic line \($0)" }.joined(separator: "\n")
+        let body = "Invitation from Google Calendar\n" + filler + "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm"
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(body)
+            .inConversation(conversation).build(in: view)
+        try view.save()
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(canonicalHTML: "", bodyText: body, subject: message.subject))
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: stack.newBackgroundContext())
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.bodyText = "Invitation from Google Calendar\nNo event date"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testWarm_inviteEligibilityTracksCleanedSnippet() async throws {
+        let body = "Invitation from Google Calendar\nSynthetic planning\nWhen"
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(body)
+            .inConversation(conversation).build(in: view)
+        message.cleanedSnippet = "Friday Apr 24, 2026 • 5:30pm – 6:30pm"
+        try view.save()
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(canonicalHTML: "", bodyText: body,
+            cleanedSnippet: message.cleanedSnippet, subject: message.subject))
+        await VirtualScrollState.warmRowMemos([message.objectID], in: stack.newBackgroundContext())
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.cleanedSnippet = "No event date"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testDelayedPageWarmCannotRepopulateForwardCacheAfterAccountReopen() async throws {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Private synthetic subject
+
+        Private excerpt.
+        """).inConversation(conversation).build(in: view)
+        try view.save()
+        let entered = expectation(description: "page warmer is parked")
+        let gate = ForwardWarmTestGate()
+        let state = state { ids, context, memo in
+            entered.fulfill()
+            await gate.wait()
+            await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
+        }
+        defer { state.cleanup(); ForwardSummaryMemo.reopenAccountWork() }
+        let id = message.objectID
+        let task = Task { await state.warmRows(for: [id]) }
+        await fulfillment(of: [entered], timeout: 5)
+        ForwardSummaryMemo.closeAccountWorkAndClear()
+        ForwardSummaryMemo.reopenAccountWork()
+        await gate.release()
+        await task.value
+        XCTAssertFalse(state.forwardMemo.containsCachedEntry(for: id))
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+    }
+
+    func testLoadWindow_pageWithReceivedForward_fillsMemoBeforeMapping() async throws {
+        let body = """
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic meeting
+
+        Synthetic details.
+        """
+        let message = MessageBuilder().withSubject("Fwd: Synthetic meeting").withBody(body)
+            .inConversation(conversation).build(in: view)
+        message.internalDate = Date(timeIntervalSince1970: 0)
+        for index in 1...10 { _ = insert(index) }
+        try view.save()
+        let state = state()
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        let count = OSAllocatedUnfairLock(initialState: (main: 0, background: 0))
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { _ in
+            count.withLock { if Thread.isMainThread { $0.main += 1 } else { $0.background += 1 } }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        _ = await state.loadWindow(startIndex: 0, endIndex: 5)
+        let row = try XCTUnwrap(state.visibleMessages.first { $0.objectID == message.objectID })
+        XCTAssertEqual(row.forwardedRowSummary?.subject, "Synthetic meeting")
+        XCTAssertEqual(count.withLock { $0.background }, 1)
+        XCTAssertEqual(count.withLock { $0.main }, 0)
+        let result = MessageBubbleLoader().forwardedDisplayContent(from: row.makeContentRequest())
+        XCTAssertEqual(result, row.forwardedRowSummary)
+        XCTAssertEqual(count.withLock { $0.background + $0.main }, 1)
+    }
+
     private func syntheticForward() throws -> Message {
         let message = MessageBuilder().fromMe().withSubject("Fwd: Plan").withBody("""
             ---------- Forwarded message ---------
@@ -67,37 +155,76 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         let previous = ForwardSummaryMemo.current
         let parses = OSAllocatedUnfairLock(initialState: 0)
         let observer = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
         ) { _ in parses.withLock { $0 += 1 } }
         defer { NotificationCenter.default.removeObserver(observer) }
 
         func read(_ memo: ForwardSummaryMemo) {
-            XCTAssertEqual(message.parsedOutgoingForward(memo: memo)?.displayContent().subject, "Plan")
+            XCTAssertEqual(message.forwardedRowSummary(computeOnMiss: true, memo: memo)?.subject, "Plan")
         }
         read(previous)
         read(previous)
         XCTAssertEqual(parses.withLock { $0 }, 1)
         ForwardSummaryMemo.closeAccountWorkAndClear()
         defer { ForwardSummaryMemo.reopenAccountWork() }
-        read(previous)
-        read(.current)
-        XCTAssertEqual(parses.withLock { $0 }, 3, "Holding the old transcript cannot keep or refill its memo")
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true, memo: previous))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true, memo: .current))
+        XCTAssertEqual(parses.withLock { $0 }, 1, "A retired memo refuses reads and writes")
     }
 
     func testOversizedForwardHeaderIsDisplayedButNotRetainedInMemo() throws {
-        let message = try syntheticForward()
-        let raw = String(repeating: "undated synthetic prose ", count: 20_000)
-        message.bodyText = "---------- Forwarded message --------- From: Jamie <jamie@example.test> Subject: Plan Date: " + raw
-        let parses = OSAllocatedUnfairLock(initialState: 0)
-        let observer = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
-        ) { _ in parses.withLock { $0 += 1 } }
-        defer { NotificationCenter.default.removeObserver(observer) }
-
+        let raw = String(repeating: "undated synthetic prose ", count: 6_000)
         let expected = raw.trimmingCharacters(in: .whitespaces)
-        XCTAssertEqual(message.parsedOutgoingForward(memo: .current)?.displayContent().timestampText, expected)
-        XCTAssertEqual(message.parsedOutgoingForward(memo: .current)?.displayContent().timestampText, expected)
-        XCTAssertEqual(parses.withLock { $0 }, 2, "Oversized parsed fields must not remain in the memo")
+        for isFromMe in [true, false] {
+            let message = try syntheticForward()
+            message.isFromMe = isFromMe
+            let memo = ForwardSummaryMemo()
+            let loader = MessageBubbleLoader(forwardMemo: memo)
+            let smallRow = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            if !isFromMe { _ = loader.forwardedDisplayContent(from: smallRow.makeContentRequest()) }
+            XCTAssertTrue(memo.containsCachedEntry(for: message.objectID))
+            message.bodyText = "---------- Forwarded message --------- From: Jamie <jamie@example.test> Subject: Plan Date: " + raw
+            let parses = OSAllocatedUnfairLock(initialState: 0)
+            let observer = NotificationCenter.default.addObserver(
+                forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
+            ) { _ in parses.withLock { $0 += 1 } }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            let row = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            if isFromMe {
+                XCTAssertEqual(row.forwardedRowSummary?.timestampText, expected)
+                XCTAssertEqual(ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary?.timestampText, expected)
+            } else {
+                XCTAssertNil(row.forwardedRowSummary)
+                XCTAssertEqual(loader.forwardedDisplayContent(from: row.makeContentRequest())?.timestampText, expected)
+                XCTAssertNil(ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary)
+                XCTAssertEqual(loader.forwardedDisplayContent(from: row.makeContentRequest())?.timestampText, expected)
+            }
+            XCTAssertFalse(memo.containsCachedEntry(for: message.objectID))
+            XCTAssertEqual(parses.withLock { $0 }, 2, "Oversized summaries must not remain in the memo")
+        }
+    }
+
+    func testOversizedForwardLeadInIsDisplayedButNotRetained() throws {
+        let lead = String(repeating: "Synthetic lead text ", count: 7_000)
+        for isFromMe in [true, false] {
+            let message = try syntheticForward()
+            message.isFromMe = isFromMe
+            message.chatPreviewText = lead
+            let memo = ForwardSummaryMemo()
+            let row = ChatMessageRowModelMapper.map(message, forwardMemo: memo)
+            let content = isFromMe ? row.forwardedRowSummary
+                : MessageBubbleLoader(forwardMemo: memo).forwardedDisplayContent(from: row.makeContentRequest())
+            XCTAssertEqual(content?.leadInText, lead)
+            XCTAssertFalse(memo.containsCachedEntry(for: message.objectID))
+        }
+    }
+
+    func testForwardSummaryCostIncludesAllRetainedFields() {
+        let content = ForwardedMessageDisplayContent(
+            leadInText: "a", senderDisplayName: "bb", senderEmail: "ccc", subject: "dddd",
+            timestampText: "eeeee", recipientSummary: "ffffff", previewSnippet: "😀"
+        )
+        XCTAssertEqual(content.retainedStringBytes, 46)
     }
 
     func testForwardParseFinishingAfterReopenCannotRefillEitherAccountMemo() throws {
@@ -105,7 +232,7 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         let previous = ForwardSummaryMemo.current
         let parses = OSAllocatedUnfairLock(initialState: 0)
         let observer = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
         ) { _ in
             let first = parses.withLock { count in
                 count += 1
@@ -119,12 +246,12 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         }
         defer { NotificationCenter.default.removeObserver(observer) }
 
-        _ = message.parsedOutgoingForward(memo: previous)
-        _ = message.parsedOutgoingForward(memo: previous)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: previous)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: previous)
+        XCTAssertEqual(parses.withLock { $0 }, 1)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: .current)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: .current)
         XCTAssertEqual(parses.withLock { $0 }, 2)
-        _ = message.parsedOutgoingForward(memo: .current)
-        _ = message.parsedOutgoingForward(memo: .current)
-        XCTAssertEqual(parses.withLock { $0 }, 3)
     }
 
     func testOldTranscriptStartingItsWarmAndMapAfterReopenCannotFillNewMemo() async throws {
@@ -135,7 +262,7 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
             defer { old.cleanup() }
             let parses = OSAllocatedUnfairLock(initialState: 0)
             let observer = NotificationCenter.default.addObserver(
-                forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+                forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
             ) { _ in parses.withLock { $0 += 1 } }
             defer { NotificationCenter.default.removeObserver(observer) }
 
@@ -147,12 +274,12 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
             let ids = [message.objectID]
             await old.warmRows(for: ids)
             _ = try old.resolveRowsOnViewContextThrowing(for: ids)
-            XCTAssertEqual(parses.withLock { $0 }, 2)
+            XCTAssertEqual(parses.withLock { $0 }, 0)
             let fresh = state()
             defer { fresh.cleanup() }
             _ = try fresh.resolveRowsOnViewContextThrowing(for: ids)
             _ = try fresh.resolveRowsOnViewContextThrowing(for: ids)
-            XCTAssertEqual(parses.withLock { $0 }, 3, "Only the new transcript can populate its memo")
+            XCTAssertEqual(parses.withLock { $0 }, 1, "Only the new transcript can populate its memo")
         }
     }
 
@@ -205,8 +332,8 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
             XCTAssertEqual(warmCounts.main, 0)
             let changed = try XCTUnwrap(rows.last)
             changed.bodyText = try XCTUnwrap(changed.bodyText) + " edited"
-            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
-            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(ChatMessageRowModelMapper.map(changed, forwardMemo: state.forwardMemo).outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(ChatMessageRowModelMapper.map(changed, forwardMemo: state.forwardMemo).outgoingForwardedDisplayContent?.timestampText, raw + " edited")
             XCTAssertEqual(counts.withLock { $0.main } - warmCounts.main, 1)
         }
     }
@@ -404,6 +531,22 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         state.loadInitialMessages()
         await state.taskManager.waitForCompletion(of: "loadInitial")
         XCTAssertEqual(state.visibleMessages.map(\.objectID), [message.objectID])
+    }
+}
+
+private actor ForwardWarmTestGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 

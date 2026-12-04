@@ -214,12 +214,12 @@ final class MessageExtensionsTests: XCTestCase {
             )
             .build(in: context)
 
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.leadInText, "FYI")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.senderDisplayName, "Jane Example")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.subject, "Spring plans")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.recipientSummary, "me@example.com")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.leadInText, "FYI")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.senderDisplayName, "Jane Example")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.subject, "Spring plans")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.recipientSummary, "me@example.com")
         XCTAssertEqual(
-            message.outgoingForwardedDisplayContent?.previewSnippet,
+            ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.previewSnippet,
             "Looking forward to seeing you there."
         )
     }
@@ -234,12 +234,12 @@ final class MessageExtensionsTests: XCTestCase {
             .build(in: context)
         message.bodyText = nil
 
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.leadInText, "FYI")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.senderDisplayName, "Jane Example")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.subject, "Spring plans")
-        XCTAssertEqual(message.outgoingForwardedDisplayContent?.recipientSummary, "me@example.com +1")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.leadInText, "FYI")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.senderDisplayName, "Jane Example")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.subject, "Spring plans")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.recipientSummary, "me@example.com +1")
         XCTAssertEqual(
-            message.outgoingForwardedDisplayContent?.previewSnippet,
+            ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.previewSnippet,
             "Looking forward to seeing you there."
         )
     }

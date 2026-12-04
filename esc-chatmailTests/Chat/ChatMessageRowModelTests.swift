@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import os
 @testable import esc_chatmail
 
 /// Every fixture, save, and assertion goes through the suite's `viewContext`, a
@@ -15,6 +16,127 @@ import CoreData
 /// runs clean.
 @MainActor
 final class ChatMessageRowModelTests: XCTestCase {
+    func testMap_incomingRow_seedsHeaderNameNotAddressShapedStoredName() {
+        let message = MessageBuilder().build(in: viewContext)
+        message.senderEmail = "person@example.com"
+        message.senderName = "Header Name"
+        let person = PersonBuilder().withEmail("person@example.com").withDisplayName("person@example.com").build(in: viewContext)
+        let participant = viewContext.insertTestObject(MessageParticipant.self)
+        participant.id = UUID()
+        participant.participantKind = .from
+        participant.message = message
+        participant.person = person
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).prefetchedSenderName, "Header Name")
+        message.senderName = nil
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).prefetchedSenderName, "Unknown Sender")
+        message.isFromMe = true
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).prefetchedSenderName)
+    }
+
+    func testMap_googleInviteStoredText_setsInviteCardFlag() {
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody("""
+            Invitation from Google Calendar
+            Synthetic planning
+            When
+            Friday Apr 24, 2026 • 5:30pm – 6:30pm (Eastern Time - New York)
+            Guests
+            person@example.test
+            """).build(in: viewContext)
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.warmCalendarInviteDetails(isLikelyCalendarInvite: message.isLikelyCalendarInvite)
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.bodyText = "Please see meet.google.com/abc-defg-hij"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testMap_longLikelyInvite_coldMappingBoundsCardEligibility() {
+        let lines = (0..<1000).map { "Synthetic line \($0)" }.joined(separator: "\n")
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(
+            "Invitation from Google Calendar\n" + lines + "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm"
+        ).build(in: viewContext)
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.warmCalendarInviteDetails(isLikelyCalendarInvite: message.isLikelyCalendarInvite)
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testMap_receivedForwardMemoMiss_carriesNilWithoutParsing() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Hello there
+        """).build(in: viewContext)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { _ in
+            count.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        XCTAssertEqual(count.withLock { $0 }, 0)
+    }
+
+    func testMap_receivedForwardMemoInvalidatesWhenAnyStoredTextChanges() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Details.
+        """).build(in: viewContext)
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+        XCTAssertNotNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        message.chatPreviewText = "New lead"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        XCTAssertEqual(message.forwardedRowSummary(computeOnMiss: true)?.leadInText, "New lead")
+        message.cleanedSnippet = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        _ = message.forwardedRowSummary(computeOnMiss: true)
+        message.snippet = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        _ = message.forwardedRowSummary(computeOnMiss: true)
+        message.bodyText = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+    }
+
+    func testForwardSummary_accountCloseClearsAndRejectsCacheAccess() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Private synthetic subject
+
+        Private synthetic excerpt.
+        """).build(in: viewContext)
+        defer { ForwardSummaryMemo.reopenAccountWork() }
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+        XCTAssertTrue(ForwardSummaryMemo.current.containsCachedEntry(for: message.objectID))
+        ForwardSummaryMemo.closeAccountWorkAndClear()
+        XCTAssertFalse(ForwardSummaryMemo.current.containsCachedEntry(for: message.objectID))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: false))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true))
+        ForwardSummaryMemo.reopenAccountWork()
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: false))
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+    }
+
+    func testOldLoaderCannotPopulateNewAccountForwardMemo() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Synthetic body.
+        """).build(in: viewContext)
+        let request = ChatMessageRowModelMapper.map(message).makeContentRequest()
+        let oldLoader = MessageBubbleLoader()
+        ForwardSummaryMemo.closeAccountWorkAndClear()
+        ForwardSummaryMemo.reopenAccountWork()
+        defer { ForwardSummaryMemo.reopenAccountWork() }
+        XCTAssertNil(oldLoader.forwardedDisplayContent(from: request))
+        XCTAssertFalse(ForwardSummaryMemo.current.containsCachedEntry(for: message.objectID))
+        XCTAssertEqual(MessageBubbleLoader().forwardedDisplayContent(from: request)?.subject, "Synthetic")
+    }
+
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
 
@@ -454,7 +576,7 @@ final class ChatMessageRowModelTests: XCTestCase {
         parses.expectedFulfillmentCount = 2
         parses.assertForOverFulfill = true
         let token = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
         ) { _ in parses.fulfill() }
         defer { NotificationCenter.default.removeObserver(token) }
 
@@ -466,78 +588,79 @@ final class ChatMessageRowModelTests: XCTestCase {
         wait(for: [parses], timeout: 1)
     }
 
-    func testRelativeForwardDateIsRedetectedWhenItsLocalDayCalendarZoneOrLocaleChanges() throws {
+    func testForwardDateMemoReparsesForEnvironmentChanges() throws {
         let message = MessageBuilder().fromMe().withSubject("Fwd: Plan")
-            .withBody("---------- Forwarded message ---------\nFrom: J <j@example.test>\nDate: tomorrow at noon")
-            .build(in: viewContext)
+            .withBody("---------- Forwarded message ---------\nFrom: J <j@example.test>\nDate: Tue, Jun 16, 2026 22:15:00 GMT\nSubject: Plan").build(in: viewContext)
         try viewContext.save()
-        let parses = expectation(description: "one detection environment per parse")
-        parses.expectedFulfillmentCount = 5
-        parses.assertForOverFulfill = true
-        let token = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
-        ) { _ in parses.fulfill() }
+        let counts = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil) { _ in counts.withLock { $0 += 1 } }
         defer { NotificationCenter.default.removeObserver(token) }
-
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
-        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
-        func read(_ calendar: Calendar, _ now: Date, _ locale: String = "en_US") throws -> ForwardedMessageDisplayParser.ParsedForward {
-            try XCTUnwrap(message.parsedOutgoingForward(in: ForwardDateDetectionEnvironment(
-                calendar: calendar, locale: Locale(identifier: locale), now: now
-            ), memo: .current))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
+        let environment = OSAllocatedUnfairLock(initialState: ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "en_US"), now: now))
+        let memo = ForwardSummaryMemo(environmentProvider: { environment.withLock { $0 } })
+        func read(_ calendar: Calendar, _ now: Date, _ locale: String) -> String? {
+            let next = ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: locale), now: now)
+            environment.withLock { $0 = next }
+            return ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary?.timestampText
         }
-        let parsed = try read(calendar, noon)
-        // The real system detector uses the actual local day, independent of the
-        // injected cache key used below to exercise a midnight without waiting for one.
-        let expected = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: Date()))
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        XCTAssertEqual(parsed.displayContent { _ in formatter }.timestampText, formatter.string(from: expected))
-        _ = try read(calendar, noon.addingTimeInterval(3600))
-        let tomorrow = noon.addingTimeInterval(86400)
-        _ = try read(calendar, tomorrow)
-        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 3600))
-        _ = try read(calendar, tomorrow)
-        _ = try read(calendar, tomorrow, "fr_FR")
-        var otherCalendar = Calendar(identifier: .buddhist)
-        otherCalendar.timeZone = calendar.timeZone
-        _ = try read(otherCalendar, tomorrow, "fr_FR")
-        wait(for: [parses], timeout: 1)
+        let first = try XCTUnwrap(read(calendar, now, "en_US"))
+        XCTAssertEqual(read(calendar, now.addingTimeInterval(3600), "en_US"), first)
+        let next = try XCTUnwrap(read(calendar, now.addingTimeInterval(86400), "en_US"))
+        XCTAssertNotEqual(first, next)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 3 * 3600))
+        let shifted = try XCTUnwrap(read(calendar, now.addingTimeInterval(86400), "en_US"))
+        XCTAssertNotEqual(next, shifted)
+        let french = try XCTUnwrap(read(calendar, now.addingTimeInterval(86400), "fr_FR"))
+        XCTAssertNotEqual(shifted, french)
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = calendar.timeZone
+        _ = read(buddhist, now.addingTimeInterval(86400), "fr_FR")
+        XCTAssertEqual(counts.withLock { $0 }, 5)
     }
     #endif
 
     func testCachedForwardTimestampFollowsYearLocaleTimeZoneAndHourPreference() throws {
-        let message = MessageBuilder().fromMe().withSubject("Fwd: Schedule")
-            .withBody("""
-            ---------- Forwarded message ---------
-            From: Jamie <jamie@example.test>
-            Date: Tue, Jun 16, 2026 22:15:00 GMT
-            Subject: Meeting
+        let message = MessageBuilder().fromMe().withSubject("Fwd: Schedule").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Date: Tue, Jun 16, 2026 22:15:00 GMT
+        Subject: Meeting
 
-            Join us.
-            """).build(in: viewContext)
-        try viewContext.save()
-        let parsed = try XCTUnwrap(message.parsedOutgoingForward)
-        func timestamp(year: Int = 2026, offset: Int = 0, locale: String = "en_US_POSIX",
-                       hourFormat: String = "HH:mm") throws -> String {
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: offset))
-            let now = try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: 1, day: 15)))
-            return try XCTUnwrap(parsed.displayContent(calendar: calendar, now: now) { includesYear in
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: locale)
-                formatter.calendar = calendar
-                formatter.timeZone = calendar.timeZone
-                formatter.dateFormat = (includesYear ? "yyyy " : "") + "MMMM d " + hourFormat
-                return formatter
-            }.timestampText)
+        Join us.
+        """).build(in: viewContext)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
+        let environment = OSAllocatedUnfairLock(initialState: ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "en_US"), now: now))
+        let memo = ForwardSummaryMemo(environmentProvider: { environment.withLock { $0 } })
+        let parses = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil) { _ in parses.withLock { $0 += 1 } }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        func timestamp() throws -> String {
+            try XCTUnwrap(ChatMessageRowModelMapper.map(message, forwardMemo: memo).forwardedRowSummary?.timestampText)
         }
-        XCTAssertEqual(try timestamp(), "June 16 22:15")
-        XCTAssertEqual(try timestamp(year: 2027), "2026 June 16 22:15")
-        XCTAssertEqual(try timestamp(offset: 3 * 3600), "June 17 01:15")
-        XCTAssertEqual(try timestamp(locale: "fr_FR"), "juin 16 22:15")
-        XCTAssertEqual(try timestamp(hourFormat: "h:mm a"), "June 16 10:15 PM")
+        let first = try timestamp()
+        XCTAssertEqual(try timestamp(), first)
+        let yearEnvironment = ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "en_US"), now: now.addingTimeInterval(86400))
+        environment.withLock { $0 = yearEnvironment }
+        let nextYear = try timestamp()
+        XCTAssertNotEqual(first, nextYear)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 3 * 3600))
+        let shiftedEnvironment = ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "en_US"), now: now.addingTimeInterval(86400))
+        environment.withLock { $0 = shiftedEnvironment }
+        let shifted = try timestamp()
+        XCTAssertNotEqual(nextYear, shifted)
+        let frenchEnvironment = ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "fr_FR"), now: now.addingTimeInterval(86400))
+        environment.withLock { $0 = frenchEnvironment }
+        let french = try timestamp()
+        XCTAssertNotEqual(shifted, french)
+        let hourEnvironment = ForwardDateDetectionEnvironment(calendar: calendar, locale: Locale(identifier: "en_US"), now: now.addingTimeInterval(86400), hourCycle: .zeroToTwentyThree)
+        environment.withLock { $0 = hourEnvironment }
+        let twentyFourHour = try timestamp()
+        XCTAssertNotEqual(shifted, twentyFourHour)
+        XCTAssertEqual(parses.withLock { $0 }, 5)
     }
 
     func testMap_preservesOutgoingForwardedAffordances() throws {

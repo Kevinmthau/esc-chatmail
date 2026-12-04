@@ -155,3 +155,15 @@ enum AttachmentDisplayFilter {
         return score
     }
 }
+
+/// Holds uncertain attachment views until analysis can decide whether the card includes them.
+enum MessageBubbleAnalysisHoldPolicy {
+    static func holds<A: DisplayFilterableAttachment>(
+        _ attachment: A, hasResolvedAnalysis: Bool, isFromMe: Bool,
+        showsCard: Bool, storedTextBuildsInviteCard: Bool
+    ) -> Bool {
+        guard !hasResolvedAnalysis, !isFromMe, showsCard else { return false }
+        return EmailDocument.normalizedContentID(attachment.contentId) != nil ||
+            (storedTextBuildsInviteCard && attachment.isCalendarInviteAttachment)
+    }
+}

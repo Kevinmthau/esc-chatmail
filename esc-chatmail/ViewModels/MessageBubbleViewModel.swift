@@ -47,9 +47,11 @@ final class MessageBubbleViewModel: ObservableObject {
     init(
         loader: any MessageBubbleLoading,
         initialHasHTMLSource: Bool = false,
+        initialSenderName: String? = nil,
         initialContentRequest: MessageBubbleContentRequest? = nil
     ) {
         self.loader = loader
+        self.senderName = initialSenderName
         let cachedAnalysis = initialContentRequest.flatMap { loader.cachedHTMLAnalysis(for: $0) }
         self.htmlAnalysis = cachedAnalysis ?? .placeholder(
             hasHTMLSource: initialContentRequest?.hasHTMLSource ?? initialHasHTMLSource

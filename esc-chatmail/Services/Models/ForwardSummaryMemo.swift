@@ -10,10 +10,10 @@ struct ForwardDateDetectionEnvironment: Equatable {
     let hourCycle: Locale.HourCycle
     let localDay: Date
 
-    init(calendar: Calendar = .current, locale: Locale = .current, now: Date = Date()) {
+    init(calendar: Calendar = .current, locale: Locale = .current, now: Date = Date(), hourCycle: Locale.HourCycle? = nil) {
         self.calendar = calendar
         self.locale = locale
-        self.hourCycle = locale.hourCycle
+        self.hourCycle = hourCycle ?? locale.hourCycle
         self.localDay = calendar.startOfDay(for: now)
     }
 }
@@ -40,10 +40,12 @@ final class ForwardSummaryMemo: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let environmentProvider: @Sendable () -> ForwardDateDetectionEnvironment
     private var entries: NSCache<NSManagedObjectID, Entry>?
     private static let maximumEntryCost = 256 * 1024
 
-    private init() {
+    init(environmentProvider: @escaping @Sendable () -> ForwardDateDetectionEnvironment = { .init() }) {
+        self.environmentProvider = environmentProvider
         let cache = NSCache<NSManagedObjectID, Entry>()
         cache.countLimit = 512
         cache.totalCostLimit = 8 * 1024 * 1024
@@ -54,50 +56,61 @@ final class ForwardSummaryMemo: @unchecked Sendable {
         lock.withLock { entries = nil }
     }
 
-    func parsedFields(
-        for objectID: NSManagedObjectID,
-        text: String?,
-        environment: ForwardDateDetectionEnvironment
-    ) -> ForwardedMessageDisplayParser.ParsedForward? {
+    /// Stores only the row's forward summary, equal to recomputing the shared parsing rule.
+    func value(objectID: NSManagedObjectID?, isForwardedEmail: Bool, isFromMe: Bool,
+               chatPreviewText: String?, bodyText: String?, cleanedSnippet: String?, snippet: String?,
+               computeOnMiss: Bool, environment: ForwardDateDetectionEnvironment? = nil) -> ForwardedMessageDisplayContent? {
+        guard isForwardedEmail else { return nil }
+        let environment = environment ?? environmentProvider()
         var hasher = Hasher()
-        hasher.combineTranscriptText(text)
+        hasher.combine(isFromMe)
+        hasher.combineTranscriptText(chatPreviewText)
+        hasher.combineTranscriptText(bodyText)
+        hasher.combineTranscriptText(cleanedSnippet)
+        hasher.combineTranscriptText(snippet)
         let fingerprint = hasher.finalize()
-        if let cached = lock.withLock({ entries?.object(forKey: objectID) }),
-           cached.fingerprint == fingerprint, cached.environment == environment {
-            return cached.fields
+        lock.lock()
+        guard let cache = entries else { lock.unlock(); return nil }
+        if let objectID, let entry = cache.object(forKey: objectID),
+           entry.fingerprint == fingerprint, entry.environment == environment {
+            lock.unlock()
+            return entry.content
         }
-
-        let fields = ForwardedMessageDisplayParser.parseFields(from: text)
-        #if DEBUG
-        NotificationCenter.default.post(name: Message.didParseOutgoingForward, object: objectID)
-        #endif
-        let cost = fields?.retainedStringBytes ?? 0
-        lock.withLock {
-            if cost <= Self.maximumEntryCost {
-                entries?.setObject(
-                    Entry(fingerprint: fingerprint, environment: environment, fields: fields),
-                    forKey: objectID, cost: cost
-                )
-            } else {
-                entries?.removeObject(forKey: objectID)
+        lock.unlock()
+        guard computeOnMiss else { return nil }
+#if DEBUG
+        NotificationCenter.default.post(name: ForwardedRowSummary.didParse, object: objectID)
+#endif
+        let content = ForwardedRowSummary.parse(isFromMe: isFromMe, chatPreviewText: chatPreviewText,
+            bodyText: bodyText, cleanedSnippet: cleanedSnippet, snippet: snippet, environment: environment)
+        let cost = content?.retainedStringBytes ?? 0
+        return lock.withLock {
+            guard let cache = entries else { return nil }
+            if let objectID {
+                if cost <= Self.maximumEntryCost {
+                    cache.setObject(Entry(fingerprint: fingerprint, environment: environment, content: content),
+                                    forKey: objectID, cost: cost)
+                } else {
+                    cache.removeObject(forKey: objectID)
+                }
             }
+            return content
         }
-        return fields
     }
 
+#if DEBUG
+    func containsCachedEntry(for objectID: NSManagedObjectID) -> Bool {
+        lock.withLock { entries?.object(forKey: objectID) != nil }
+    }
+#endif
     private final class Entry {
         let fingerprint: Int
         let environment: ForwardDateDetectionEnvironment
-        let fields: ForwardedMessageDisplayParser.ParsedForward?
-
-        init(
-            fingerprint: Int,
-            environment: ForwardDateDetectionEnvironment,
-            fields: ForwardedMessageDisplayParser.ParsedForward?
-        ) {
+        let content: ForwardedMessageDisplayContent?
+        init(fingerprint: Int, environment: ForwardDateDetectionEnvironment, content: ForwardedMessageDisplayContent?) {
             self.fingerprint = fingerprint
             self.environment = environment
-            self.fields = fields
+            self.content = content
         }
     }
 }

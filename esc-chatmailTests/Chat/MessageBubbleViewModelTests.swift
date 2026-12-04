@@ -3,6 +3,23 @@ import XCTest
 
 @MainActor
 final class MessageBubbleViewModelTests: XCTestCase {
+    func testInit_withInitialSenderName_publishesItBeforeAnyLoad() {
+        let loader = MockMessageBubbleLoader(senderResults: [], contentResults: [])
+        let model = MessageBubbleViewModel(loader: loader, initialSenderName: "Header Name")
+        XCTAssertEqual(model.senderName, "Header Name")
+    }
+
+    func testLoadIfNeeded_freshLoadWhileLookupPending_keepsTheSeed() async {
+        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [], gatedCallIndex: 1)
+        let model = MessageBubbleViewModel(loader: loader, initialSenderName: "Header Name")
+        let task = Task { await model.loadIfNeeded(using: self.makeContext(prefetchedSenderName: "Header Name")) }
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        XCTAssertEqual(model.senderName, "Header Name")
+        await loader.release()
+        await task.value
+    }
+
     // MARK: - Initial state
 
     /// The bubble's first body pass runs before its `.task` has started the load, and reads the
@@ -11,8 +28,7 @@ final class MessageBubbleViewModelTests: XCTestCase {
     /// the state every pass sees until the load lands. The seed is the hint and nothing else: no
     /// load has run, so the calendar-invite verdict and the inline content IDs are still unknown.
     ///
-    /// The parked load carries no prefetched sender name, as in the transcript, where
-    /// `ChatMessagesView` passes none.
+    /// This sample carries no prefetched sender name so it isolates the HTML-source seed.
     ///
     /// Revert-check: seeding `htmlAnalysis` with `.empty` in `MessageBubbleViewModel.init`
     /// (ignoring `initialHasHTMLSource`) fails the first assertion and the comparison with the

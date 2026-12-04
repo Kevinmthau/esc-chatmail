@@ -1,4 +1,5 @@
 import Foundation
+import CoreData
 
 private extension ForwardedMessageDisplayContent {
     var hasForwardedHeaderFields: Bool {
@@ -36,22 +37,27 @@ private extension ForwardedMessageDisplayContent {
     }
 }
 
-extension MessageBubbleLoader {
-    func forwardedDisplayContent(
-        from request: MessageBubbleContentRequest
-    ) -> ForwardedMessageDisplayContent? {
-        guard request.isForwardedEmail else {
-            return nil
-        }
+/// Memoizes only the row's forward summary, equal to recomputing the shared rule. It is
+/// not a bubble-text cache. Object IDs scope entries to their persistent store; all text and
+/// date-formatting inputs are checked before reuse. Account teardown clears the entries and
+/// fences in-flight producers so prior-account content cannot return after reopening.
+enum ForwardedRowSummary {
+#if DEBUG
+    static let didParse = Notification.Name("ForwardedRowSummary.didParse")
+#endif
 
-        if let chatPreviewText = nonEmptyText(request.chatPreviewText) {
+    static func parse(
+        isFromMe: Bool, chatPreviewText: String?, bodyText: String?,
+        cleanedSnippet: String?, snippet: String?, environment: ForwardDateDetectionEnvironment = .init()
+    ) -> ForwardedMessageDisplayContent? {
+        if let chatPreviewText, !chatPreviewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let fallbackContent = firstForwardedDisplayContent(
-                from: [request.bodyText, request.cleanedSnippet, request.snippet]
+                from: [bodyText, cleanedSnippet, snippet], environment: environment
             )
 
-            guard let chatPreviewContent = ForwardedMessageDisplayParser.parseForward(from: chatPreviewText) else {
+            guard let chatPreviewContent = ForwardedMessageDisplayParser.parseForward(from: chatPreviewText, environment: environment) else {
                 return fallbackContent?.replacingLeadInText(
-                    with: leadInTextForUnparsedChatPreview(chatPreviewText, request: request)
+                    with: leadInTextForUnparsedChatPreview(chatPreviewText, isFromMe: isFromMe, candidates: [bodyText, cleanedSnippet, snippet])
                 )
             }
 
@@ -64,25 +70,24 @@ extension MessageBubbleLoader {
         }
 
         return firstForwardedDisplayContent(
-            from: [request.bodyText, request.cleanedSnippet, request.snippet]
+            from: [bodyText, cleanedSnippet, snippet], environment: environment
         )
     }
 
-    private func leadInTextForUnparsedChatPreview(
-        _ chatPreviewText: String,
-        request: MessageBubbleContentRequest
+    private static func leadInTextForUnparsedChatPreview(
+        _ chatPreviewText: String, isFromMe: Bool, candidates: [String?]
     ) -> String? {
-        guard request.isFromMe else {
+        guard isFromMe else {
             return chatPreviewText
         }
 
         return isForwardedBodyEcho(
             chatPreviewText,
-            in: [request.bodyText, request.cleanedSnippet, request.snippet]
+            in: candidates
         ) ? nil : chatPreviewText
     }
 
-    private func isForwardedBodyEcho(
+    private static func isForwardedBodyEcho(
         _ text: String,
         in candidates: [String?]
     ) -> Bool {
@@ -102,7 +107,7 @@ extension MessageBubbleLoader {
         }
     }
 
-    private func forwardedBlock(afterMarkerIn text: String?) -> String? {
+    private static func forwardedBlock(afterMarkerIn text: String?) -> String? {
         guard let text, !text.isEmpty,
               let markerPattern = Self.forwardMarkerPattern else {
             return nil
@@ -122,7 +127,7 @@ extension MessageBubbleLoader {
         return String(normalized[range.upperBound...])
     }
 
-    private func comparableForwardText(_ text: String) -> String? {
+    private static func comparableForwardText(_ text: String) -> String? {
         let normalized = HTMLEntityDecoder.decode(text)
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -139,15 +144,27 @@ extension MessageBubbleLoader {
         )
     }()
 
-    private func firstForwardedDisplayContent(
-        from texts: [String?]
+    private static func firstForwardedDisplayContent(
+        from texts: [String?], environment: ForwardDateDetectionEnvironment
     ) -> ForwardedMessageDisplayContent? {
         for text in texts {
-            if let content = ForwardedMessageDisplayParser.parseForward(from: text) {
+            if let content = ForwardedMessageDisplayParser.parseForward(from: text, environment: environment) {
                 return content
             }
         }
 
         return nil
+    }
+}
+
+
+extension MessageBubbleLoader {
+    func forwardedDisplayContent(from request: MessageBubbleContentRequest, memo: ForwardSummaryMemo? = nil) -> ForwardedMessageDisplayContent? {
+        (memo ?? forwardMemo).value(
+            objectID: request.messageObjectID, isForwardedEmail: request.isForwardedEmail,
+            isFromMe: request.isFromMe, chatPreviewText: request.chatPreviewText,
+            bodyText: request.bodyText, cleanedSnippet: request.cleanedSnippet,
+            snippet: request.snippet, computeOnMiss: true
+        )
     }
 }

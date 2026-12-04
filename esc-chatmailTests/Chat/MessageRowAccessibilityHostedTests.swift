@@ -2,6 +2,7 @@
 import CoreData
 import SwiftUI
 import UIKit
+import os
 import XCTest
 @testable import esc_chatmail
 
@@ -229,6 +230,175 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         XCTAssertEqual(row.elements.first { $0.label.contains("Standup moved") }?.label, "Bob Contact, Team, Standup moved", row.dump)
     }
 
+    func testGroupRow_senderLookupGated_keepsOneHeight() async throws {
+        let message = fixture.message(id: "group-seed", subject: "Re: Update", body: "Hello team")
+        let loader = GatedMessageBubbleLoader(
+            senderResults: [MessageBubbleSenderResult(name: "Alice Contact", avatarURL: nil, imageData: nil)],
+            contentResults: [], gatedCallIndex: 1
+        )
+        let row = ChatMessageRowModelMapper.map(message)
+        let host = UIHostingController(rootView: probe(row, loader: loader, isOneToOne: false))
+        host.safeAreaRegions = []
+        let before = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
+        let window = try makeTestHostWindow()
+        window.rootViewController = host
+        window.isHidden = false
+        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil }
+        let entered = await loader.waitForSenderGateEntry()
+        XCTAssertTrue(entered)
+        let firstElements = await hostedAccessibilityElements(in: host.view) { $0.contains { $0.label.contains("Hello team") } }
+        XCTAssertTrue(firstElements.contains { $0.label.contains("Alice Header") })
+        await loader.release()
+        let settled = await hostedAccessibilityElements(in: host.view) { $0.contains { $0.label.contains("Alice Contact") } }
+        XCTAssertFalse(settled.isEmpty)
+        let after = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
+        print("Synthetic group row heights: first=\(before), settled=\(after)")
+        XCTAssertEqual(before, after, accuracy: 0.5)
+    }
+
+    func testReceivedForward_memoFilled_firstTreeHasCardNotLoading() async throws {
+        let message = fixture.message(id: "forward-warm", subject: "Fwd: Synthetic plan", body: """
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic plan
+
+        Synthetic details.
+        """)
+        let parses = OSAllocatedUnfairLock(initialState: (main: 0, background: 0))
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { _ in
+            parses.withLock { if Thread.isMainThread { $0.main += 1 } else { $0.background += 1 } }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
+        let row = ChatMessageRowModelMapper.map(message)
+        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [], gatedCallIndex: 1)
+        let host = try mountProbe(row, loader: loader)
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        let elements = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
+        let labels = elements.map(\.label).joined(separator: " | ")
+        XCTAssertTrue(labels.contains("Forwarded message"), labels)
+        XCTAssertTrue(labels.contains("Synthetic plan"), labels)
+        XCTAssertFalse(labels.contains("Loading"), labels)
+        XCTAssertEqual(parses.withLock { $0.background }, 1)
+        XCTAssertEqual(parses.withLock { $0.main }, 0)
+        print("Synthetic forward parse counts: warm=\(parses.withLock { $0.background }), main=\(parses.withLock { $0.main })")
+        await loader.release()
+    }
+
+    func testInviteRow_analysisUnresolved_noICSNoSubjectNoDownload() async throws {
+        let subject = "Invitation: Synthetic planning"
+        let message = fixture.message(id: "invite-hold", subject: subject, body: """
+        Please join the synthetic planning session.
+
+        Invitation from Google Calendar
+        Synthetic planning
+        When
+        Friday Apr 24, 2026 • 5:30pm – 6:30pm (Eastern Time - New York)
+        Guests
+        person@example.test
+        """)
+        message.bodyStorageURI = "synthetic-unavailable-html"
+        let attachment = AttachmentBuilder().withId("invite-ics-\(UUID().uuidString)")
+            .withFilename("invite.ics").withMimeType("text/calendar").withByteSize(2048)
+            .queued().forMessage(message).build(in: fixture.context)
+        message.hasAttachments = true
+        try fixture.context.save()
+        let analysis = MessageBubbleHTMLAnalysis(hasHTMLSource: true, referencedInlineContentIDs: [],
+            nonDisplayableInlineContentIDs: [], supportsCalendarInvitePreviewCard: true)
+        let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
+            sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
+        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
+        let row = ChatMessageRowModelMapper.map(message)
+        XCTAssertTrue(row.storedTextBuildsInviteCard)
+        let host = try mountProbe(row, loader: loader)
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        let first = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
+        let labels = first.map(\.label)
+        XCTAssertFalse(labels.contains { $0.contains("invite.ics") }, "\(labels)")
+        XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
+        XCTAssertTrue(labels.contains { $0.contains("Please join the synthetic planning session") }, "\(labels)")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let firstHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
+        await loader.release()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let settled = HostedAccessibility.elements(in: host.view)
+        let settledHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
+        print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
+        print("Synthetic invite row heights: first=\(firstHeight), settled=\(settledHeight)")
+        XCTAssertEqual(firstHeight, settledHeight, accuracy: 0.5)
+        XCTAssertTrue(settled.contains { $0.label.contains("Please join the synthetic planning session") })
+        XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        print("Synthetic invite ICS requests while held and settled: 0")
+    }
+
+    func testLongInviteRow_warmedAnalysisUnresolved_noICSNoSubjectNoDownload() async throws {
+        let subject = "Invitation: Synthetic planning"
+        let message = fixture.message(id: "long-invite-hold", subject: subject, body: "Invitation from Google Calendar\n" +
+            (0..<1000).map { "Synthetic line \($0)" }.joined(separator: "\n") +
+            "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm")
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(
+            canonicalHTML: "", bodyText: message.bodyText, subject: subject))
+        message.bodyStorageURI = "synthetic-unavailable-html"
+        let attachment = AttachmentBuilder().withId("invite-ics-\(UUID().uuidString)")
+            .withFilename("invite.ics").withMimeType("text/calendar").withByteSize(2048)
+            .queued().forMessage(message).build(in: fixture.context)
+        message.hasAttachments = true
+        try fixture.context.save()
+        let analysis = MessageBubbleHTMLAnalysis(hasHTMLSource: true, referencedInlineContentIDs: [],
+            nonDisplayableInlineContentIDs: [], supportsCalendarInvitePreviewCard: true)
+        let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
+            sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
+        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
+        let row = ChatMessageRowModelMapper.map(message)
+        XCTAssertTrue(row.storedTextBuildsInviteCard)
+        let host = try mountProbe(row, loader: loader)
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        let first = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
+        let labels = first.map(\.label)
+        XCTAssertFalse(labels.contains { $0.contains("invite.ics") }, "\(labels)")
+        XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
+        XCTAssertFalse(labels.isEmpty)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
+        await loader.release()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let settled = HostedAccessibility.elements(in: host.view)
+        print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
+        XCTAssertFalse(settled.isEmpty)
+        XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        print("Synthetic invite ICS requests while held and settled: 0")
+    }
+
+    private func mountProbe(
+        _ row: ChatMessageRowModel, loader: any MessageBubbleLoading, isOneToOne: Bool = true
+    ) throws -> UIHostingController<some View> {
+        let host = try mountInTestWindow(probe(row, loader: loader, isOneToOne: isOneToOne))
+        addTeardownBlock { @MainActor in host.view.window?.rootViewController = nil }
+        return host
+    }
+
+    private func probe(_ row: ChatMessageRowModel, loader: any MessageBubbleLoading, isOneToOne: Bool) -> some View {
+        MessageBubble(message: row, messageBubbleLoader: loader,
+            fullEmailOpener: InertRowFullEmailOpener(), originalEmailSourceWarmer: InertRowSourceWarmer(),
+            prefetchedSenderName: row.prefetchedSenderName,
+            isEffectivelyOneToOneConversation: isOneToOne, transcriptWidth: 370,
+            onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in })
+            .frame(width: 370)
+            .environment(\.managedObjectContext, fixture.context)
+            .environmentObject(fixture.dependencies)
+            .environment(\.openURL, OpenURLAction { _ in .handled })
+    }
+
     /// What a cell's spinner says while its image downloads: the system's label for an
     /// indeterminate `ProgressView`.
     private static let downloadingLabel = "In progress"
@@ -309,6 +479,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let stack: TestCoreDataStack
         let dependencies: Dependencies
         let htmlContentHandler: HTMLContentHandler
+        let api = MockGmailAPIClient()
         var context: NSManagedObjectContext { dependencies.viewContext }
         private let idSuffix = UUID().uuidString
         private let start = Date(timeIntervalSince1970: 1_800_000_000)
@@ -342,7 +513,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
                 contactsResolver: NobodyContactsResolver(),
                 htmlContentHandler: htmlContentHandler,
                 attachmentDownloader: AttachmentDownloader(
-                    apiClient: MockGmailAPIClient(),
+                    apiClient: api,
                     coreDataStack: downloaderSeesTheStore
                         ? coreDataStack
                         : CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)

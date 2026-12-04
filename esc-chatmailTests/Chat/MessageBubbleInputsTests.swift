@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import SwiftUI
 @testable import esc_chatmail
 
 /// What makes two transcript rows' bubbles equal, which is what lets the transcript skip a
@@ -10,7 +11,8 @@ import CoreData
 /// private-queue: the mapper reads the message on the calling thread. In the default plan and in
 /// `Mac.xctestplan`, so its bubbles take inert services (`InertBubbleFullEmailOpener`,
 /// `InertBubbleSourceWarmer`) rather than the shared reader pool and source loader, whose loaders
-/// are the real container's on the Mac. No bubble is mounted, so none is called.
+/// are the real container's on the Mac. The Mac layout test mounts a bubble with isolated
+/// dependencies and a gated loader.
 @MainActor
 final class MessageBubbleInputsTests: XCTestCase {
     private var stack: TestCoreDataStack!
@@ -134,6 +136,50 @@ final class MessageBubbleInputsTests: XCTestCase {
             "viewModel"
         ])
     }
+
+    #if os(macOS)
+    /// The Mac's first row of a group run includes its sender from the first layout.
+    func testMacGroupRow_senderLookupGated_keepsOneHeight() async throws {
+        let message = MessageBuilder().withId("mac-seed-\(UUID().uuidString)")
+            .withSender(email: "alice@example.test", name: "Alice Header")
+            .withSubject("Re: Update").withBody("Hello team").build(in: viewContext)
+        let row = ChatMessageRowModelMapper.map(message)
+        let loader = GatedMessageBubbleLoader(
+            senderResults: [MessageBubbleSenderResult(name: "Alice Contact", avatarURL: nil, imageData: nil)],
+            contentResults: [], gatedCallIndex: 1
+        )
+        let tokenManager = MockTokenManager()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bubble-mac-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let coreDataStack = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
+        let dependencies = Dependencies(
+            coreDataStack: coreDataStack,
+            keychainService: MockKeychainService(),
+            authSession: AuthSession(tokenManagerProvider: { MockTokenManager() }, keychainService: MockKeychainService(),
+                userDefaults: UserDefaults(suiteName: "bubble-mac-\(UUID().uuidString)")!,
+                clearConversationCaches: {}, cleanupDownloads: {}, resetCoreDataStore: {}, clearAttachmentCache: {}),
+            tokenManager: tokenManager, gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
+            contactsResolver: NobodyContactsResolver(), htmlContentHandler: HTMLContentHandler(messagesDirectory: directory),
+            attachmentDownloader: AttachmentDownloader(apiClient: MockGmailAPIClient(), coreDataStack: coreDataStack)
+        )
+        let host = MacOffscreenHost(window: try makeTestHostWindow(), size: CGSize(width: 370, height: 300),
+            rootView: MessageBubble(message: row, messageBubbleLoader: loader,
+                fullEmailOpener: InertBubbleFullEmailOpener(), originalEmailSourceWarmer: InertBubbleSourceWarmer(),
+                prefetchedSenderName: row.prefetchedSenderName, isEffectivelyOneToOneConversation: false,
+                transcriptWidth: 370, style: .mac, onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in })
+                .frame(width: 370).fixedSize(horizontal: false, vertical: true)
+                .environment(\.managedObjectContext, viewContext).environmentObject(dependencies))
+        defer { host.close() }
+        let first = host.hostingView.fittingSize.height
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        await loader.release()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.settle()
+        let settled = host.hostingView.fittingSize.height
+        XCTAssertEqual(first, settled, accuracy: 0.5)
+    }
+    #endif
 
     // MARK: - Helpers
 

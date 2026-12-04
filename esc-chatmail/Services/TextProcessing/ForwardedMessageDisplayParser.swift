@@ -9,6 +9,12 @@ struct ForwardedMessageDisplayContent: Equatable, Sendable {
     let recipientSummary: String?
     let previewSnippet: String?
 
+    /// The UTF-16 storage cost of every string retained by the forward-summary memo.
+    var retainedStringBytes: Int {
+        [leadInText, senderDisplayName, senderEmail, subject, timestampText, recipientSummary, previewSnippet]
+            .reduce(0) { $0 + ($1?.utf16.count ?? 0) * 2 }
+    }
+
     var hasVisibleSummary: Bool {
         senderDisplayName != nil ||
         subject != nil ||
@@ -63,13 +69,6 @@ enum ForwardedMessageDisplayParser {
         fileprivate let fields: ForwardedMessageDisplayContent
         fileprivate let detectedDate: Date?
 
-        /// Conservative storage estimate for the strings retained by the memo.
-        var retainedStringBytes: Int {
-            [fields.leadInText, fields.senderDisplayName, fields.senderEmail, fields.subject,
-             fields.timestampText, fields.recipientSummary, fields.previewSnippet]
-                .reduce(0) { $0 + ($1?.utf16.count ?? 0) * 2 }
-        }
-
         func displayContent(
             calendar: Calendar = .current,
             now: Date = Date(),
@@ -83,8 +82,23 @@ enum ForwardedMessageDisplayParser {
         }
     }
 
-    static func parseForward(from text: String?) -> ForwardedMessageDisplayContent? {
-        parseFields(from: text)?.displayContent()
+    static func parseForward(from text: String?, environment: ForwardDateDetectionEnvironment = .init()) -> ForwardedMessageDisplayContent? {
+        parseFields(from: text)?.displayContent(calendar: environment.calendar, now: environment.localDay) { includesYear in
+            let formatter = DateFormatter()
+            formatter.locale = environment.locale
+            formatter.calendar = environment.calendar
+            formatter.timeZone = environment.calendar.timeZone
+            let hourTemplate: String
+            switch environment.hourCycle {
+            case .zeroToEleven: hourTemplate = "K:mm a"
+            case .oneToTwelve: hourTemplate = "h:mm a"
+            case .zeroToTwentyThree: hourTemplate = "HH:mm"
+            case .oneToTwentyFour: hourTemplate = "k:mm"
+            @unknown default: hourTemplate = "j:mm"
+            }
+            formatter.setLocalizedDateFormatFromTemplate((includesYear ? "MMM d yyyy " : "MMM d ") + hourTemplate)
+            return formatter
+        }
     }
 
     static func parseFields(from text: String?) -> ParsedForward? {

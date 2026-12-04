@@ -57,9 +57,9 @@ extension VirtualScrollState {
                     for message in messages {
                         guard !cancelled.withLock({ $0 }) else { return }
                         let isInvite = message.isLikelyCalendarInvite
-                        _ = message.calendarInviteNote(isLikelyCalendarInvite: isInvite)
+                        message.warmCalendarInviteDetails(isLikelyCalendarInvite: isInvite)
                         _ = message.storedSharedDocumentLinks
-                        _ = message.parsedOutgoingForward(memo: forwardMemo)
+                        _ = message.forwardedRowSummary(computeOnMiss: true, memo: forwardMemo)
                     }
                 }
             }

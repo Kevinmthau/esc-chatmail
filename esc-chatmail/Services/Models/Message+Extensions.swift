@@ -27,10 +27,12 @@ private final class StoredSharedDocumentLinksEntry {
 private final class CalendarInviteNoteEntry {
     let fingerprint: Int
     let value: String?
+    let buildsCard: Bool?
 
-    init(fingerprint: Int, value: String?) {
+    init(fingerprint: Int, value: String?, buildsCard: Bool?) {
         self.fingerprint = fingerprint
         self.value = value
+        self.buildsCard = buildsCard
     }
 }
 
@@ -292,7 +294,6 @@ extension Message {
 
     #if DEBUG
     static let didComputeCalendarInviteLikelihood = Notification.Name("Message.didComputeCalendarInviteLikelihood")
-    static let didParseOutgoingForward = Notification.Name("Message.didParseOutgoingForward")
     #endif
 
     private static let calendarInviteLikelihoodCache: NSCache<NSManagedObjectID, CalendarInviteLikelihoodEntry> = {
@@ -452,29 +453,44 @@ extension Message {
     ///   (its memo's fingerprint), on every row, for nearly every row's answer of nil.
     ///
     /// Window loads warm the note alongside the likelihood. Only an incoming invite
-    /// reaches the fingerprint, which binds the entry to its body and subject.
+    /// reaches the fingerprint, which binds the entry to its body, subject and cleaned snippet.
     func calendarInviteNote(isLikelyCalendarInvite: Bool) -> String? {
-        guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else {
-            return nil
-        }
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: false)?.value
+    }
+
+    func storedTextBuildsInviteCard(isLikelyCalendarInvite: Bool) -> Bool {
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: false)?.buildsCard ?? false
+    }
+
+    /// Called by the private-context page warmer. Cold mapping does not run the full builder.
+    func warmCalendarInviteDetails(isLikelyCalendarInvite: Bool) {
+        _ = calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: true)
+    }
+
+    private func calendarInviteDetails(isLikelyCalendarInvite: Bool, computeCard: Bool) -> CalendarInviteNoteEntry? {
+        guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else { return nil }
 
         let bodyText = bodyText
         let subject = subject
+        let cleanedSnippet = cleanedSnippet
         var hasher = Hasher()
         hasher.combineTranscriptText(bodyText)
         hasher.combineTranscriptText(subject)
+        hasher.combineTranscriptText(cleanedSnippet)
         let fingerprint = hasher.finalize()
-        if let cached = Self.calendarInviteNoteCache.object(forKey: objectID),
-           cached.fingerprint == fingerprint {
-            return cached.value
+        let cached = Self.calendarInviteNoteCache.object(forKey: objectID)
+        let matching = cached?.fingerprint == fingerprint ? cached : nil
+        if let matching, !computeCard || matching.buildsCard != nil {
+            return matching
         }
 
-        let value = CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
-        Self.calendarInviteNoteCache.setObject(
-            CalendarInviteNoteEntry(fingerprint: fingerprint, value: value),
-            forKey: objectID
-        )
-        return value
+        let value = matching.map { $0.value } ?? CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
+        let buildsCard = computeCard ? CalendarInvitePreviewBuilder().canBuildPreview(
+            canonicalHTML: "", bodyText: bodyText, cleanedSnippet: cleanedSnippet, subject: subject
+        ) : nil
+        let entry = CalendarInviteNoteEntry(fingerprint: fingerprint, value: value, buildsCard: buildsCard)
+        Self.calendarInviteNoteCache.setObject(entry, forKey: objectID)
+        return entry
     }
 
     private static let calendarInviteNoteCache: NSCache<NSManagedObjectID, CalendarInviteNoteEntry> = {
@@ -658,24 +674,13 @@ extension Message {
         return normalizedForwardSubject(from: subject)
     }
 
-    var outgoingForwardedDisplayContent: ForwardedMessageDisplayContent? {
-        parsedOutgoingForward?.displayContent()
-    }
-
-    /// The row model's forward card summary before its bubble load finishes. The
-    /// body and date scans belong to this object ID, exact body and detection
-    /// environment. Each display formats the detected Date with the current year
-    /// and hour preference; a detector miss displays the original cleaned header.
-    var parsedOutgoingForward: ForwardedMessageDisplayParser.ParsedForward? {
-        parsedOutgoingForward(memo: .current)
-    }
-
-    func parsedOutgoingForward(
-        in environment: @autoclosure () -> ForwardDateDetectionEnvironment = ForwardDateDetectionEnvironment(),
-        memo: ForwardSummaryMemo
-    ) -> ForwardedMessageDisplayParser.ParsedForward? {
-        guard isFromMe, isForwardedEmail else { return nil }
-        return memo.parsedFields(for: objectID, text: bodyText ?? snippet, environment: environment())
+    /// A store-scoped memo of the exact summary the bubble loader recomputes. A received
+    /// row only reads it; page warming and the loader fill it away from the main actor.
+    func forwardedRowSummary(computeOnMiss: Bool, memo: ForwardSummaryMemo = .current,
+                             environment: ForwardDateDetectionEnvironment? = nil) -> ForwardedMessageDisplayContent? {
+        memo.value(objectID: objectID, isForwardedEmail: isForwardedEmail, isFromMe: isFromMe,
+            chatPreviewText: chatPreviewText, bodyText: bodyText, cleanedSnippet: cleanedSnippet,
+            snippet: snippet, computeOnMiss: computeOnMiss, environment: environment)
     }
 
     private func normalizedForwardSubject(from subject: String) -> String {
