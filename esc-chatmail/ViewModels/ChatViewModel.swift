@@ -1052,7 +1052,7 @@ final class ChatViewModel: ObservableObject {
     private func openForwardCompose(for message: Message, source: GmailAttachmentSource? = nil) {
         do {
             let context = try composeForwardModeContextBuilder.build(
-                input: makeForwardModeInput(message, source: source)
+                input: makeForwardModeInput(message, attachmentSource: source)
             )
             destination = .forwardCompose(context)
         } catch {
@@ -2425,11 +2425,14 @@ final class ChatViewModel: ObservableObject {
         return participantDisplayName
     }
 
-    private func makeForwardModeInput(_ message: Message, source: GmailAttachmentSource?) throws -> ComposeForwardModeContextBuilder.Input {
-        let attachments = try makeForwardAttachmentPayload(message, source: source)
+    private func makeForwardModeInput(_ message: Message, attachmentSource: GmailAttachmentSource?) throws -> ComposeForwardModeContextBuilder.Input {
+        let source = makeForwardSource(message)
+        let attachments = try AppSignposts.measure("ForwardAttachmentPayload") {
+            try makeForwardAttachmentPayload(message.attachmentsForForwarding(using: attachmentSource), originalHTML: source.originalHTML)
+        }
 
         return ComposeForwardModeContextBuilder.Input(
-            source: makeForwardSource(message),
+            source: source,
             forwardedInlineAttachmentInfos: attachments.inlineAttachmentInfos,
             forwardedRegularAttachments: attachments.regularAttachments
         )
@@ -2494,22 +2497,27 @@ final class ChatViewModel: ObservableObject {
         return htmlContentHandler.loadHTML(from: resolvedURL)
     }
 
-    private func makeForwardAttachmentPayload(_ message: Message, source: GmailAttachmentSource?) throws -> ForwardAttachmentPayload {
-        let attachments = message.attachmentsForForwarding(using: source)
-        let inlineAttachments = attachments.filter { attachment in
-            guard let contentId = attachment.contentId else { return false }
-            return !contentId.isEmpty
-        }
-        let regularAttachments = attachments.filter { attachment in
-            guard let contentId = attachment.contentId else { return true }
-            return contentId.isEmpty
+    private func makeForwardAttachmentPayload(_ attachments: [Attachment], originalHTML: String?) throws -> ForwardAttachmentPayload {
+        let normalizedIDs = attachments.map { EmailDocument.normalizedContentID($0.contentId) }
+        let inlineIDs = ForwardInlineAttachmentPolicy.inlineContentIDs(
+            in: originalHTML,
+            candidates: Set(normalizedIDs.compactMap { $0 })
+        )
+        var inlineAttachments: [Attachment] = []
+        var regularAttachments: [ForwardAttachmentSnapshot] = []
+        for (attachment, contentID) in zip(attachments, normalizedIDs) {
+            if let contentID, inlineIDs.contains(contentID) {
+                inlineAttachments.append(attachment)
+            } else {
+                regularAttachments.append(makeForwardAttachmentSnapshot(attachment))
+            }
         }
 
         return ForwardAttachmentPayload(
             inlineAttachmentInfos: try outboundAttachmentContextBuilder.buildInlineAttachmentInfos(
                 from: inlineAttachments
             ),
-            regularAttachments: regularAttachments.map(makeForwardAttachmentSnapshot)
+            regularAttachments: regularAttachments
         )
     }
 
