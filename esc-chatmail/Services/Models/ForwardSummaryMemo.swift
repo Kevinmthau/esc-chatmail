@@ -41,10 +41,12 @@ final class ForwardSummaryMemo: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: NSCache<NSManagedObjectID, Entry>?
+    private static let maximumEntryCost = 256 * 1024
 
     private init() {
         let cache = NSCache<NSManagedObjectID, Entry>()
         cache.countLimit = 512
+        cache.totalCostLimit = 8 * 1024 * 1024
         entries = cache
     }
 
@@ -69,10 +71,16 @@ final class ForwardSummaryMemo: @unchecked Sendable {
         #if DEBUG
         NotificationCenter.default.post(name: Message.didParseOutgoingForward, object: objectID)
         #endif
+        let cost = fields?.retainedStringBytes ?? 0
         lock.withLock {
-            entries?.setObject(
-                Entry(fingerprint: fingerprint, environment: environment, fields: fields), forKey: objectID
-            )
+            if cost <= Self.maximumEntryCost {
+                entries?.setObject(
+                    Entry(fingerprint: fingerprint, environment: environment, fields: fields),
+                    forKey: objectID, cost: cost
+                )
+            } else {
+                entries?.removeObject(forKey: objectID)
+            }
         }
         return fields
     }

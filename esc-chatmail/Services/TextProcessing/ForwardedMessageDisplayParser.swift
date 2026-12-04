@@ -63,6 +63,13 @@ enum ForwardedMessageDisplayParser {
         fileprivate let fields: ForwardedMessageDisplayContent
         fileprivate let detectedDate: Date?
 
+        /// Conservative storage estimate for the strings retained by the memo.
+        var retainedStringBytes: Int {
+            [fields.leadInText, fields.senderDisplayName, fields.senderEmail, fields.subject,
+             fields.timestampText, fields.recipientSummary, fields.previewSnippet]
+                .reduce(0) { $0 + ($1?.utf16.count ?? 0) * 2 }
+        }
+
         func displayContent(
             calendar: Calendar = .current,
             now: Date = Date(),

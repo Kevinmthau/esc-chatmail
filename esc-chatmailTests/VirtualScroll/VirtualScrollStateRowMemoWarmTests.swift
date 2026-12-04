@@ -84,6 +84,22 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         XCTAssertEqual(parses.withLock { $0 }, 3, "Holding the old transcript cannot keep or refill its memo")
     }
 
+    func testOversizedForwardHeaderIsDisplayedButNotRetainedInMemo() throws {
+        let message = try syntheticForward()
+        let raw = String(repeating: "undated synthetic prose ", count: 20_000)
+        message.bodyText = "---------- Forwarded message --------- From: Jamie <jamie@example.test> Subject: Plan Date: " + raw
+        let parses = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(
+            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+        ) { _ in parses.withLock { $0 += 1 } }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let expected = raw.trimmingCharacters(in: .whitespaces)
+        XCTAssertEqual(message.parsedOutgoingForward(memo: .current)?.displayContent().timestampText, expected)
+        XCTAssertEqual(message.parsedOutgoingForward(memo: .current)?.displayContent().timestampText, expected)
+        XCTAssertEqual(parses.withLock { $0 }, 2, "Oversized parsed fields must not remain in the memo")
+    }
+
     func testForwardParseFinishingAfterReopenCannotRefillEitherAccountMemo() throws {
         let message = try syntheticForward()
         let previous = ForwardSummaryMemo.current
