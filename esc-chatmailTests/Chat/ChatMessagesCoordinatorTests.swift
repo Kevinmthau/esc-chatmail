@@ -2048,8 +2048,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 eventID: event.id,
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
-            ),
-            isShowingLatestWindow: true
+            )
         )
         XCTAssertTrue(markedArrivalIDs.isEmpty)
 
@@ -2276,9 +2275,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     /// consumed the arrivals and dropped them, so the report with the anchor in view that
     /// followed marked nothing.
     ///
-    /// Revert-check: taking `hasBottomAnchorGeometry` out of the first guard in
-    /// `ChatMessagesCoordinator.handleLatestWindowLayout` drops the arrival at the first
-    /// report and leaves nothing marked.
+    /// Consuming the arrival on the geometry-less report leaves nothing for the visible
+    /// report. The mounted suite also exercises measured frames outside the viewport.
     func testLayoutReportWithNoBottomAnchorGeometry_leavesTheArrivalForTheReportThatHasIt() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         let coordinator = makeUnreadCoordinator(
@@ -2299,8 +2297,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 eventID: event.id,
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
-            ),
-            isShowingLatestWindow: true
+            )
         )
 
         // The anchor's reader appeared under the new layout; the anchor is not laid out yet.
@@ -2588,8 +2585,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 eventID: event.id,
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
-            ),
-            isShowingLatestWindow: true
+            )
         )
 
         XCTAssertTrue(markedArrivalIDs.isEmpty)
@@ -2620,8 +2616,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             let layoutID = UUID()
             coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
             coordinator.handleRefreshedInsertedMessageEvent(
-                .init(eventID: event.id, layoutID: layoutID, messageIDsInLatestWindow: event.messageIDs),
-                isShowingLatestWindow: true
+                .init(eventID: event.id, layoutID: layoutID, messageIDsInLatestWindow: event.messageIDs)
             )
             coordinator.handleLatestWindowLayout(
                 layoutID: layoutID, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
@@ -2674,8 +2669,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 eventID: event.id,
                 layoutID: layoutID,
                 messageIDsInLatestWindow: [arrivalID]
-            ),
-            isShowingLatestWindow: true
+            )
         )
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
@@ -2714,8 +2708,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                     eventID: event.id,
                     layoutID: layoutID,
                     messageIDsInLatestWindow: event.messageIDs
-                ),
-                isShowingLatestWindow: true
+                )
             )
         }
         coordinator.handleLatestWindowLayout(
@@ -2750,13 +2743,11 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         }
         let firstLayoutID = UUID()
         coordinator.handleRefreshedInsertedMessageEvent(
-            .init(eventID: firstEvent.id, layoutID: firstLayoutID, messageIDsInLatestWindow: [firstID]),
-            isShowingLatestWindow: true
+            .init(eventID: firstEvent.id, layoutID: firstLayoutID, messageIDsInLatestWindow: [firstID])
         )
         let secondLayoutID = UUID()
         coordinator.handleRefreshedInsertedMessageEvent(
-            .init(eventID: secondEvent.id, layoutID: secondLayoutID, messageIDsInLatestWindow: [secondID]),
-            isShowingLatestWindow: true
+            .init(eventID: secondEvent.id, layoutID: secondLayoutID, messageIDsInLatestWindow: [secondID], publishedLatestWindowIDs: [firstID, secondID])
         )
 
         // SwiftUI can still deliver an earlier layout's callback after the next refresh.
@@ -2779,6 +2770,144 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
 
         XCTAssertEqual(markedArrivalIDs, [[firstID, secondID]])
+    }
+
+    /// Count-first reconciliation, in-place append, and two events coalesced into a single
+    /// render all scroll the published rows. A backdated insert advances the layout but
+    /// contributes no read; one of the previously eligible IDs has fallen out of the window.
+    func testArrivalScrollUsesThePublishedLatestWindowInEitherCallbackOrder() async {
+        for countFirst in [true, false] {
+            let firstID = makeMessageObjectID("first")
+            let removedID = makeMessageObjectID("removed")
+            let backdatedID = makeMessageObjectID("backdated")
+            let secondID = makeMessageObjectID("second")
+            var marked: [NSManagedObjectID] = []
+            var steps: [Bool] = []
+            var loadRequests: [Int?] = []
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {},
+                markUnreadInboxMessagesAsReadIfNeeded: { marked += $0 },
+                loadLatestWindowIfNeeded: { loadRequests.append($0) }
+            )
+            handleEmptyAppear(coordinator)
+            func register(_ ids: [NSManagedObjectID]) -> UUID {
+                let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: ids)
+                coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+                return event.id
+            }
+            let oldLayout = UUID()
+            let first = register([firstID, removedID])
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: first, layoutID: oldLayout, messageIDsInLatestWindow: [firstID, removedID])
+            )
+
+            // A's slide is already scheduled when B arrives. A count-first B invalidates
+            // the old task before it runs and waits for the new publication.
+            coordinator.handleMessageCountChange(
+                oldCount: 3, newCount: 4, lastMessage: nil, visibleMessages: [], totalMessageCount: 4,
+                stabilizeBottomAnchor: false, isInitialWindowLoaded: true, isShowingLatestWindow: true,
+                isBottomAnchorVisible: true
+            ) { steps.append($0.animated) }
+            let backdated = register([backdatedID])
+            let second = register([secondID])
+            func countChanged() {
+                coordinator.handleMessageCountChange(
+                    oldCount: 4, newCount: 6, lastMessage: nil, visibleMessages: [],
+                    totalMessageCount: 6, stabilizeBottomAnchor: false, isInitialWindowLoaded: true,
+                    isShowingLatestWindow: true, isBottomAnchorVisible: true
+                ) { steps.append($0.animated) }
+            }
+            if countFirst {
+                countChanged()
+                await coordinator.waitForBottomAnchorScrollCompletion()
+                XCTAssertTrue(steps.isEmpty, "Wait for the reload, even when an older layout owes a read")
+            }
+            let currentLayout = UUID()
+            let currentIDs: Set<NSManagedObjectID> = [firstID, backdatedID, secondID]
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: backdated, layoutID: currentLayout, messageIDsInLatestWindow: [],
+                      publishedLatestWindowIDs: currentIDs)
+            ) { steps.append($0.animated) }
+            XCTAssertTrue(coordinator.hasPendingArrivals(for: currentLayout), "The backdated insert carries the earlier arrival")
+            XCTAssertFalse(coordinator.hasPendingArrivals(for: oldLayout))
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: second, layoutID: currentLayout, messageIDsInLatestWindow: [secondID],
+                      publishedLatestWindowIDs: currentIDs)
+            ) { steps.append($0.animated) }
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: first, layoutID: oldLayout, messageIDsInLatestWindow: [firstID, removedID]),
+                currentLayoutID: currentLayout
+            ) { _ in XCTFail("A stale publication must not take over the current slide") }
+            if !countFirst { countChanged() }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            XCTAssertEqual(steps, [true, false], "One slide and one still-owed correction")
+            XCTAssertTrue(loadRequests.isEmpty, "Follow the reload already published by the window")
+            coordinator.handleLatestWindowLayout(
+                layoutID: currentLayout, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
+                isShowingLatestWindow: true, isBottomAnchorVisible: true
+            )
+            XCTAssertEqual(marked, [firstID, secondID])
+        }
+    }
+
+    func testComposerStabilizationSurvivesArrivalReadButYieldsToSubsequentTakeover() async {
+        for takesOver in [false, true] {
+            let arrival = makeMessageObjectID("composer-arrival")
+            let layout = UUID()
+            var marked: [NSManagedObjectID] = []
+            var steps: [Bool] = []
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {}, markUnreadInboxMessagesAsReadIfNeeded: { marked += $0 }
+            )
+            handleEmptyAppear(coordinator)
+            let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrival])
+            coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: event.id, layoutID: layout, messageIDsInLatestWindow: [arrival])
+            )
+            coordinator.handleMessageCountChange(
+                oldCount: 2, newCount: 3, lastMessage: nil, visibleMessages: [], totalMessageCount: 3,
+                stabilizeBottomAnchor: true, isInitialWindowLoaded: true, isShowingLatestWindow: true,
+                isBottomAnchorVisible: true
+            ) { step in
+                steps.append(step.animated)
+                guard step.animated else { return }
+                coordinator.handleLatestWindowLayout(
+                    layoutID: layout, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
+                    isShowingLatestWindow: true, isBottomAnchorVisible: true
+                )
+                if takesOver { coordinator.handleUserScrollPhaseBegan() }
+            }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            XCTAssertEqual(marked, [arrival])
+            XCTAssertEqual(steps, takesOver ? [true] : [true, false])
+        }
+    }
+
+    func testCountScrollChecksUserIntentBeforeEachWindowLoad() async {
+        for interruptBeforeTaskStarts in [true, false] {
+            var requests: [Int?] = []
+            var interruptDuringDelay: (() -> Void)?
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {}, markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+                loadLatestWindowIfNeeded: { requests.append($0) },
+                sleep: { _ in interruptDuringDelay?() }
+            )
+            handleEmptyAppear(coordinator)
+            coordinator.handleBottomAnchorGeometryUpdate(isBottomAnchorVisible: true, contentMinY: -200) { _ in }
+            interruptDuringDelay = {
+                coordinator.handleBottomAnchorGeometryUpdate(isBottomAnchorVisible: false, contentMinY: -170) { _ in }
+            }
+            coordinator.handleMessageCountChange(
+                oldCount: 2, newCount: 3, lastMessage: nil, visibleMessages: [], totalMessageCount: 3,
+                stabilizeBottomAnchor: false, isInitialWindowLoaded: true, isShowingLatestWindow: true,
+                isBottomAnchorVisible: true
+            ) { _ in XCTFail("A cancelled count-change scroll must leave history in place") }
+            if interruptBeforeTaskStarts { coordinator.handleUserScrollPhaseBegan() }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            XCTAssertEqual(requests, interruptBeforeTaskStarts ? [] : [3])
+            interruptDuringDelay = nil
+        }
     }
 
     func testHandleDisplayedMessagesChange_prefetchesTrailingVisibleWindow() async throws {
@@ -9631,6 +9760,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
         announceArrivals: @escaping ([NSManagedObjectID]) -> Void = { _ in },
         announcer: ChatAnnouncer? = nil,
+        loadLatestWindowIfNeeded: @escaping (Int?) async -> Void = { _ in },
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         now: @escaping ChatMessagesCoordinator.Now = {
             ProcessInfo.processInfo.systemUptime
@@ -9645,7 +9775,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void = { _ in }
     ) -> ChatMessagesCoordinator {
         ChatMessagesCoordinator(
-            loadLatestWindowIfNeeded: { _ in },
+            loadLatestWindowIfNeeded: loadLatestWindowIfNeeded,
             markConversationAsReadIfNeeded: markConversationAsReadIfNeeded,
             markUnreadInboxMessagesAsReadIfNeeded: markUnreadInboxMessagesAsReadIfNeeded,
             markedUnreadInboxMessageIDs: markedUnreadInboxMessageIDs,
@@ -9757,8 +9887,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
                 eventID: event.id,
                 layoutID: layoutID,
                 messageIDsInLatestWindow: messageIDsInLatestWindow
-            ),
-            isShowingLatestWindow: true
+            )
         )
         coordinator.handleLatestWindowLayout(
             layoutID: layoutID,
@@ -9889,7 +10018,22 @@ private actor WatchdogWaitRecorder {
 /// must decide `hasBottomAnchorGeometry` explicitly (a never-laid-out anchor
 /// frame must not charge the initial retry budget), while the vast majority
 /// of coordinator tests model a laid-out anchor.
+private extension VirtualScrollInsertedMessageRefresh {
+    init(eventID: UUID, layoutID: UUID, messageIDsInLatestWindow: [NSManagedObjectID]) {
+        self.init(
+            eventID: eventID, layoutID: layoutID, messageIDsInLatestWindow: messageIDsInLatestWindow,
+            publishedLatestWindowIDs: Set(messageIDsInLatestWindow)
+        )
+    }
+}
+
 private extension ChatMessagesCoordinator {
+    func handleRefreshedInsertedMessageEvent(
+        _ refresh: VirtualScrollInsertedMessageRefresh, scrollAction: @escaping BottomAnchorAction = { _ in }
+    ) {
+        handleRefreshedInsertedMessageEvent(refresh, currentLayoutID: refresh.layoutID, scrollAction: scrollAction)
+    }
+
     /// `isNewestRowRealized` defaults to true for the same reason: production
     /// callers pass the view's realization evidence explicitly, while the
     /// vast majority of coordinator tests model a tail the lazy stack has

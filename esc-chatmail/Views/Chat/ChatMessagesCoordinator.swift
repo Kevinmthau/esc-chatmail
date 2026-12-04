@@ -475,6 +475,14 @@ final class ChatMessagesCoordinator: ObservableObject {
     private var pendingArrivalLayoutID: UUID?
     private var pendingArrivalMessageIDs: [NSManagedObjectID] = []
 
+    /// A count can change before the asynchronous latest-window reload publishes its rows.
+    private struct CountChangeScroll {
+        let messageCount: Int
+        let stabilizeForComposer: Bool
+    }
+    private var countScrollAwaitingArrivalRefresh: CountChangeScroll?
+    private var countScrollRevision: UInt = 0
+
     /// Arrivals laid out at the bottom of the latest window while nobody could be looking at
     /// the chat (`ChatView.isChatActiveAndUncovered` false: the Mac's window behind another
     /// app, the iPhone's scene not active, a sheet over the chat), in the order they came, each
@@ -734,25 +742,28 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     func handleRefreshedInsertedMessageEvent(
         _ refresh: VirtualScrollInsertedMessageRefresh,
-        isShowingLatestWindow: Bool
+        currentLayoutID: UUID,
+        scrollAction: @escaping BottomAnchorAction
     ) {
-        guard let pendingMessageIDs = pendingAutoReadMessageIDsByEventID.removeValue(
-            forKey: refresh.eventID
-        ) else {
+        guard refresh.layoutID == currentLayoutID else { return }
+        let registeredIDs = pendingAutoReadMessageIDsByEventID.removeValue(forKey: refresh.eventID) ?? []
+        guard isReadyToShow, isVisible, !refresh.publishedLatestWindowIDs.isEmpty else {
+            discardPendingArrivals()
             return
         }
-
-        let latestWindowMessageIDs = Set(refresh.messageIDsInLatestWindow)
-        let verifiedMessageIDs = pendingMessageIDs.filter(latestWindowMessageIDs.contains)
-        guard !verifiedMessageIDs.isEmpty,
-              isReadyToShow,
-              isVisible,
-              isShowingLatestWindow else {
-            return
+        if pendingArrivalLayoutID != refresh.layoutID {
+            // A backdated insertion can publish a new layout without contributing a read.
+            // Carry forward only already-eligible IDs that the new latest window still shows.
+            pendingArrivalMessageIDs.removeAll { !refresh.publishedLatestWindowIDs.contains($0) }
         }
+        let eligibleIDs = Set(refresh.messageIDsInLatestWindow)
+        pendingArrivalMessageIDs.append(contentsOf: registeredIDs.filter(eligibleIDs.contains))
+        pendingArrivalLayoutID = pendingArrivalMessageIDs.isEmpty ? nil : refresh.layoutID
 
-        pendingArrivalLayoutID = refresh.layoutID
-        pendingArrivalMessageIDs.append(contentsOf: verifiedMessageIDs)
+        if pendingAutoReadMessageIDsByEventID.isEmpty, let request = countScrollAwaitingArrivalRefresh {
+            countScrollAwaitingArrivalRefresh = nil
+            scheduleCountChangeScroll(request, windowAlreadyPublished: true, scrollAction: scrollAction)
+        }
     }
 
     func hasPendingArrivals(for layoutID: UUID) -> Bool {
@@ -760,6 +771,8 @@ final class ChatMessagesCoordinator: ObservableObject {
     }
 
     private func discardPendingArrivals() {
+        countScrollRevision &+= 1
+        countScrollAwaitingArrivalRefresh = nil
         pendingAutoReadMessageIDsByEventID.removeAll()
         pendingArrivalLayoutID = nil
         pendingArrivalMessageIDs.removeAll()
@@ -1720,26 +1733,44 @@ final class ChatMessagesCoordinator: ObservableObject {
                     "ChatView count change during local send; deferring to post-send anchor messages=\(newCount)",
                     category: .ui
                 )
-            } else if isBottomAnchorVisible && !isUserScrollTakeoverActive && !isTrackedScrollPhaseUserDriven {
-                let arrivalLayoutID = pendingArrivalLayoutID
-                scrollToBottom(
-                    messageCount: newCount,
-                    delay: UIConfig.contentChangeScrollDelay,
-                    // The lazy stack can revise its height during the slide (notably when
-                    // another arrival retargets it). Correct a short landing once, using
-                    // the measured layout, only while that arrival still awaits its read.
-                    includeStabilizationStep: stabilizeBottomAnchor || arrivalLayoutID != nil,
-                    knownTotalCount: newCount
-                ) { [weak self] step in
-                    // A gesture, a move into history or a newer arrival can supersede
-                    // this layout while its animated scroll is still scheduled.
-                    if let arrivalLayoutID, self?.hasPendingArrivals(for: arrivalLayoutID) != true { return }
-                    scrollAction(step)
+            } else if !isUserScrollTakeoverActive && !isTrackedScrollPhaseUserDriven {
+                let request = CountChangeScroll(messageCount: newCount, stabilizeForComposer: stabilizeBottomAnchor)
+                if !pendingAutoReadMessageIDsByEventID.isEmpty {
+                    // A count-first merge owns a latest-window reload. Wait for its
+                    // publication so the slide targets its new end and does no second load.
+                    countScrollRevision &+= 1
+                    countScrollAwaitingArrivalRefresh = request
+                } else if isBottomAnchorVisible {
+                    scheduleCountChangeScroll(
+                        request, windowAlreadyPublished: pendingArrivalLayoutID != nil, scrollAction: scrollAction
+                    )
                 }
             }
         }
 
         loadResolvedDisplayName()
+    }
+
+    private func scheduleCountChangeScroll(
+        _ request: CountChangeScroll,
+        windowAlreadyPublished: Bool,
+        scrollAction: @escaping BottomAnchorAction
+    ) {
+        let revision = countScrollRevision
+        scrollToBottom(
+            messageCount: request.messageCount,
+            delay: UIConfig.contentChangeScrollDelay,
+            includeStabilizationStep: request.stabilizeForComposer || pendingArrivalLayoutID != nil,
+            knownTotalCount: request.messageCount,
+            reloadLatestWindow: !windowAlreadyPublished,
+            isCurrent: { [weak self] in self?.countScrollRevision == revision }
+        ) { [weak self] step in
+            // A short landing still owes the arrival its correction. The composer's
+            // existing stabilization also runs when the animated slide already marked it.
+            if step.animated || request.stabilizeForComposer || self?.pendingArrivalLayoutID != nil {
+                scrollAction(step)
+            }
+        }
     }
 
     /// Whether a count increase is the user's own just-sent reply, whose
@@ -1904,6 +1935,8 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// it before `sendReply` (whose optimistic save bumps the count) and must
     /// pair it with `endLocalReplySend` on every exit; disappearing clears it.
     func beginLocalReplySend() -> PostSendAnchorIntent {
+        countScrollRevision &+= 1
+        countScrollAwaitingArrivalRefresh = nil
         let localReplySendID = UUID()
         localReplySendsInFlight.insert(localReplySendID)
         localReplySendsAwaitingPublication.insert(localReplySendID)
@@ -2933,6 +2966,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         includeStabilizationStep: Bool = false,
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         scrollAction: @escaping BottomAnchorAction
     ) {
         guard messageCount > 0 else { return }
@@ -2960,6 +2994,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             knownTotalCount: knownTotalCount,
             reloadLatestWindow: reloadLatestWindow,
             steps: steps,
+            isCurrent: isCurrent,
             scrollAction: scrollAction
         )
     }
@@ -2969,25 +3004,27 @@ final class ChatMessagesCoordinator: ObservableObject {
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
         steps: [BottomAnchorStep],
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         scrollAction: @escaping BottomAnchorAction
     ) {
         taskManager.run(taskKey) { [loadLatestWindowIfNeeded, sleep] in
+            guard !Task.isCancelled, isCurrent() else { return }
             if reloadLatestWindow {
                 await loadLatestWindowIfNeeded(knownTotalCount)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent() else { return }
 
             for step in steps {
                 if step.delay > 0 {
                     await sleep(UInt64(step.delay * 1_000_000_000))
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isCurrent() else { return }
                 if reloadLatestWindow {
                     await loadLatestWindowIfNeeded(knownTotalCount)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, isCurrent() else { return }
                 }
                 await Task.yield()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isCurrent() else { return }
 
                 scrollAction(step)
             }

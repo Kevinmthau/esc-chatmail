@@ -266,8 +266,8 @@ struct ChatMessagesView: View {
             .onReceive(scrollState.refreshedInsertedMessageEvents) { refresh in
                 coordinator.handleRefreshedInsertedMessageEvent(
                     refresh,
-                    isShowingLatestWindow: scrollState.isShowingLatestWindow
-                )
+                    currentLayoutID: scrollState.latestWindowLayoutID
+                ) { performBottomAnchor($0, proxy: proxy) }
             }
             .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
                 // Someone can look at the chat again (the Mac's window came forward, the
