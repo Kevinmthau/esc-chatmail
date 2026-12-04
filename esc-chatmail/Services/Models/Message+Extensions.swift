@@ -34,34 +34,6 @@ private final class CalendarInviteNoteEntry {
     }
 }
 
-/// The detector interprets an undated weekday, "tomorrow" or a time without a
-/// date against the local day. Calendar carries its time zone and week rules.
-struct ForwardDateDetectionEnvironment: Equatable {
-    let calendar: Calendar
-    let locale: Locale
-    let hourCycle: Locale.HourCycle
-    let localDay: Date
-
-    init(calendar: Calendar = .current, locale: Locale = .current, now: Date = Date()) {
-        self.calendar = calendar
-        self.locale = locale
-        self.hourCycle = locale.hourCycle
-        self.localDay = calendar.startOfDay(for: now)
-    }
-}
-
-private final class OutgoingForwardEntry {
-    let fingerprint: Int
-    let environment: ForwardDateDetectionEnvironment
-    let fields: ForwardedMessageDisplayParser.ParsedForward?
-
-    init(fingerprint: Int, environment: ForwardDateDetectionEnvironment, fields: ForwardedMessageDisplayParser.ParsedForward?) {
-        self.fingerprint = fingerprint
-        self.environment = environment
-        self.fields = fields
-    }
-}
-
 enum MessagePreviewText {
     static func nonEmpty(_ text: String?) -> String? {
         guard let text else { return nil }
@@ -634,38 +606,16 @@ extension Message {
     /// environment. Each display formats the detected Date with the current year
     /// and hour preference; a detector miss displays the original cleaned header.
     var parsedOutgoingForward: ForwardedMessageDisplayParser.ParsedForward? {
-        parsedOutgoingForward(in: ForwardDateDetectionEnvironment())
+        parsedOutgoingForward(memo: .current)
     }
 
     func parsedOutgoingForward(
-        in environment: @autoclosure () -> ForwardDateDetectionEnvironment
+        in environment: @autoclosure () -> ForwardDateDetectionEnvironment = ForwardDateDetectionEnvironment(),
+        memo: ForwardSummaryMemo
     ) -> ForwardedMessageDisplayParser.ParsedForward? {
         guard isFromMe, isForwardedEmail else { return nil }
-        let environment = environment()
-        let text = bodyText ?? snippet
-        var hasher = Hasher()
-        hasher.combineTranscriptText(text)
-        let fingerprint = hasher.finalize()
-        if let cached = Self.outgoingForwardCache.object(forKey: objectID),
-           cached.fingerprint == fingerprint, cached.environment == environment {
-            return cached.fields
-        }
-
-        let fields = ForwardedMessageDisplayParser.parseFields(from: text)
-        #if DEBUG
-        NotificationCenter.default.post(name: Self.didParseOutgoingForward, object: objectID)
-        #endif
-        Self.outgoingForwardCache.setObject(
-            OutgoingForwardEntry(fingerprint: fingerprint, environment: environment, fields: fields), forKey: objectID
-        )
-        return fields
+        return memo.parsedFields(for: objectID, text: bodyText ?? snippet, environment: environment())
     }
-
-    private static let outgoingForwardCache: NSCache<NSManagedObjectID, OutgoingForwardEntry> = {
-        let cache = NSCache<NSManagedObjectID, OutgoingForwardEntry>()
-        cache.countLimit = 512
-        return cache
-    }()
 
     private func normalizedForwardSubject(from subject: String) -> String {
         MessagePreviewText.normalizedForwardSubject(from: subject)

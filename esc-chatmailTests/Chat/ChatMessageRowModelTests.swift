@@ -485,7 +485,7 @@ final class ChatMessageRowModelTests: XCTestCase {
         func read(_ calendar: Calendar, _ now: Date, _ locale: String = "en_US") throws -> ForwardedMessageDisplayParser.ParsedForward {
             try XCTUnwrap(message.parsedOutgoingForward(in: ForwardDateDetectionEnvironment(
                 calendar: calendar, locale: Locale(identifier: locale), now: now
-            )))
+            ), memo: .current))
         }
         let parsed = try read(calendar, noon)
         // The real system detector uses the actual local day, independent of the
