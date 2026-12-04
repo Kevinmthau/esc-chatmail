@@ -10,6 +10,7 @@ struct HTMLWebView: View {
     var webViewAdoptionProvider: (any FullEmailWebViewAdopting)?
     /// Invoked when the WebView reports paint-confirmed readiness, so the reader can cross-fade its placeholder.
     var onLoadFinished: (() -> Void)? = nil
+    var repairBrokenImages: (([String]) async -> [String: String])? = nil
     /// Invoked when the live navigation fails, so the reader can restore its placeholder.
     var onLoadFailed: (() -> Void)? = nil
     /// Invoked when the guarded pre-render adoption path supplies an already-painted WebView, so the
@@ -24,6 +25,7 @@ struct HTMLWebView: View {
             message: message,
             webViewAdoptionProvider: webViewAdoptionProvider,
             onLoadFinished: onLoadFinished,
+            repairBrokenImages: repairBrokenImages,
             onLoadFailed: onLoadFailed,
             onAdoptedPrerendered: onAdoptedPrerendered
         )

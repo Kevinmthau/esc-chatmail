@@ -521,9 +521,21 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
         loadingGeneration &+= 1
     }
 
+    func repairBrokenReaderImages(_ sources: [String], renderSignature: String) async -> [String: String] {
+        guard !isInvalidatedForAccountTransition, let artifact = readerState.artifact,
+              artifact.renderSignature == renderSignature else { return [:] }
+        let replacements = await originalEmailSourceLoader.repairBrokenReaderImages(
+            sources, request: loadRequest, sourceLocation: artifact.sourceLocation, sourceSignature: artifact.sourceSignature
+        )
+        guard !isInvalidatedForAccountTransition, readerState.artifact?.renderSignature == renderSignature else { return [:] }
+        return replacements
+    }
+
     func reloadIfRemoteImageFallbackWarmed(_ notification: Notification) {
         guard !isInvalidatedForAccountTransition else { return }
-        guard let warmedMessageId = notification.userInfo?[HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey] as? String,
+        // A live reader applies these repairs to the existing images, retaining its scroll and paint.
+        guard notification.userInfo?[HTMLContentLoader.readerImageRepairGenerationKey] == nil,
+              let warmedMessageId = notification.userInfo?[HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey] as? String,
               warmedMessageId == messageId else {
             return
         }

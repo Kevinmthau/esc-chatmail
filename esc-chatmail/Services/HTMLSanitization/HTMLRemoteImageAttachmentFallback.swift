@@ -156,7 +156,7 @@ actor HTMLRemoteImageAttachmentFallback {
     private var inFlightResolutions: [String: InFlightResolution] = [:]
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
-    private let maxCandidatesPerDocument = 6
+    static let maxCandidatesPerDocument = 6
     /// The most bytes of one image this takes, as fetched and again as the data URL's
     /// payload.
     static let maxInlineBytes = 2 * 1024 * 1024
@@ -179,9 +179,11 @@ actor HTMLRemoteImageAttachmentFallback {
                 for: request,
                 maxBytes: HTMLRemoteImageAttachmentFallback.maxInlineBytes,
                 acceptResponse: { response in
-                    guard let httpResponse = response as? HTTPURLResponse,
-                          (200...299).contains(httpResponse.statusCode) else {
-                        throw URLError(.badServerResponse)
+                    guard let httpResponse = response as? HTTPURLResponse else {
+                        throw RemoteImageFetchError.invalidStatusCode(-1)
+                    }
+                    guard (200...299).contains(httpResponse.statusCode) else {
+                        throw RemoteImageFetchError.invalidStatusCode(httpResponse.statusCode)
                     }
                 }
             )
@@ -369,6 +371,25 @@ actor HTMLRemoteImageAttachmentFallback {
         )
     }
 
+    /// Intersect after the document cap: a forged, unrelated or seventh URL cannot initiate work.
+    func resolveBrokenReaderImages(
+        _ brokenSources: [String],
+        in html: String,
+        senderEmail: String?,
+        expectedAccountGeneration: HTMLRemoteImageAccountGeneration
+    ) async -> [String: String] {
+        guard let generation = resolvedAccountGeneration(expectedAccountGeneration) else { return [:] }
+        let reported = Set(brokenSources.prefix(Self.maxCandidatesPerDocument))
+        let candidates = eligibleCandidateURLs(from: Self.imageSourceMatches(in: html), eligibility: .riskyModernFormat)
+        let replacements = await resolveCandidateDataURLs(
+            candidates.filter(reported.contains),
+            senderBaseURL: EmailSenderBaseURLResolver.baseURL(from: senderEmail),
+            perURLTimeoutNanoseconds: nil,
+            accountGeneration: generation
+        )
+        return isCurrentAccountGeneration(generation) ? replacements : [:]
+    }
+
     func inlineRiskyModernFormatImages(
         in html: String,
         senderEmail: String?,
@@ -539,7 +560,7 @@ actor HTMLRemoteImageAttachmentFallback {
             }
 
             candidates.append(match.resolvedURL)
-            if candidates.count >= maxCandidatesPerDocument {
+            if candidates.count >= Self.maxCandidatesPerDocument {
                 break
             }
         }
@@ -770,9 +791,10 @@ actor HTMLRemoteImageAttachmentFallback {
             // the same body, so it is remembered as unchanged and the page keeps its URL.
             return .unchanged
         } catch is CancellationError {
-            return .transientFailure("cancelled for \(url.host ?? "unknown")")
+            return .transientFailure("cancelled for \(Log.redact(url: url))")
         } catch {
-            return .transientFailure("\(url.host ?? "unknown"): \(error.localizedDescription)")
+            if RemoteImageFailurePolicy.isDefinitive(error) { return .unchanged }
+            return .transientFailure("\(Log.redact(url: url)): \(Log.redact(error: error))")
         }
     }
 
@@ -781,9 +803,11 @@ actor HTMLRemoteImageAttachmentFallback {
         requestExecutor: @escaping RequestExecutor
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         let (data, response) = try await requestExecutor(request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw RemoteImageFetchError.invalidStatusCode(-1)
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw RemoteImageFetchError.invalidStatusCode(httpResponse.statusCode)
         }
 
         return (data, httpResponse)

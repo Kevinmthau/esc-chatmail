@@ -205,6 +205,79 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         XCTAssertNil(reader.navigationDelegate, "The kept view was torn down")
     }
 
+    #if os(iOS)
+    /// A downloaded CID that WebKit already drew cannot interrupt an outstanding paint check,
+    /// reset a reader's scroll, or make the next open discard this same rendered view.
+    func testHandOver_afterAServedChange_keepsPaintScrollAndTheNextCheckout() async throws {
+        let id = "reader-test@example.com"
+        let source = "<html><body><p>Reader</p><img src='cid:\(id)'><p style='height:3000px'>Long email</p></body></html>"
+        let fixture = try await makeFixture(html: source)
+        defer { fixture.manager.clear() }
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let message = MessageBuilder().withId(fixture.messageId).withAttachments().build(in: context)
+        let attachment = AttachmentBuilder().withId("reader-image").withFilename("image.png")
+            .withMimeType("image/png").withContentId(id).queued().forMessage(message).build(in: context)
+        try context.save()
+        let bytes = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { r in
+            UIColor.blue.setFill()
+            r.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let handler = CIDSchemeHandler(
+            message: message,
+            localResources: [.init(contentID: id, localURL: "fixture", mimeType: "image/png")],
+            loadData: { _ in bytes }
+        )
+        var paints = 0
+        let reader = FullEmailReaderWebView(
+            htmlContent: fixture.html, sourceSignature: fixture.sourceSignature, readerWidth: 390,
+            message: message, webViewAdoptionProvider: fixture.manager, onLoadFinished: { paints += 1 }
+        )
+        let held = HeldCIDPaint()
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: held)
+        coordinator.cidHandler = handler
+        let webView = LayoutAwareWKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 600),
+            configuration: FullInteractiveEmailWebView.makeConfiguration(cidHandler: handler)
+        )
+        let window = try makeTestHostWindow()
+        window.rootViewController = UIViewController()
+        window.rootViewController?.view.addSubview(webView)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        webView.navigationDelegate = coordinator
+        coordinator.loadContentIfReady(in: webView)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while (held.completion == nil || !handler.servedContentIDs.contains(id)) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let confirm = try XCTUnwrap(held.completion)
+        let offset = try await webView.evaluateJavaScript("window.scrollTo(0, 200); window.scrollY") as? NSNumber
+        XCTAssertGreaterThan(try XCTUnwrap(offset).intValue, 0)
+        attachment.state = .downloaded
+        try context.save()
+        XCTAssertFalse(coordinator.needsReload)
+        confirm(true)
+        XCTAssertEqual(paints, 1)
+        let after = try await webView.evaluateJavaScript("window.scrollY") as? NSNumber
+        XCTAssertEqual(after, offset)
+        FullEmailReaderWebView.dismantleUIView(webView, coordinator: coordinator)
+        let checkout = fixture.manager.checkout(
+            messageId: fixture.messageId, sourceSignature: fixture.sourceSignature, wrappedHTML: fixture.html,
+            message: message, width: 390
+        )
+        XCTAssertTrue(checkout?.webView === webView)
+    }
+
+    private final class HeldCIDPaint: FullEmailReaderPaintConfirming {
+        var completion: ((Bool) -> Void)?
+
+        func confirmPaint(in webView: WKWebView, completion: @escaping (Bool) -> Void) {
+            self.completion = completion
+        }
+    }
+    #endif
+
     // MARK: - Fixtures
 
     private struct Fixture {
@@ -251,12 +324,12 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
     }
 
     /// A manager holding a prepared payload for one message, as a visible row's warm leaves it.
-    private func makeFixture(backgroundEventSource: AppBackgroundEventSource? = nil) async throws -> Fixture {
+    private func makeFixture(
+        backgroundEventSource: AppBackgroundEventSource? = nil,
+        html: String = "<!DOCTYPE html><html><body><h1>Hand over</h1><p>Reader content.</p></body></html>"
+    ) async throws -> Fixture {
         let messageId = "hand-over-\(UUID().uuidString)"
-        _ = contentHandler.saveHTML(
-            "<!DOCTYPE html><html><body><h1>Hand over</h1><p>Reader content.</p></body></html>",
-            for: messageId
-        )
+        _ = contentHandler.saveHTML(html, for: messageId)
         let request = OriginalEmailWarmRequest(
             messageId: messageId,
             bodyStorageURI: nil,

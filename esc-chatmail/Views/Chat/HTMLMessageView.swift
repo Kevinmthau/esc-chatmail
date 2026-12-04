@@ -10,6 +10,7 @@ struct HTMLMessageView: View {
     let readerWidth: CGFloat
     let webViewAdoptionProvider: (any FullEmailWebViewAdopting)?
     var onLoadFinished: (() -> Void)?
+    var repairBrokenImages: (([String]) async -> [String: String])? = nil
     var onLoadFailed: (() -> Void)?
     var onAdoptedPrerendered: (() -> Void)?
 
@@ -21,6 +22,7 @@ struct HTMLMessageView: View {
             message: message,
             webViewAdoptionProvider: webViewAdoptionProvider,
             onLoadFinished: onLoadFinished,
+            repairBrokenImages: repairBrokenImages,
             onLoadFailed: onLoadFailed,
             onAdoptedPrerendered: onAdoptedPrerendered
         )

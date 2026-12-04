@@ -30,6 +30,11 @@ final class HTMLContentResultCache {
     private var keyByVariantKey: [String: String] = [:]
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
+    private var readerRepairRevision: UInt64 = 0
+
+    func captureReaderRepairRevision() -> UInt64 {
+        lifecycleLock.withLock { readerRepairRevision }
+    }
 
     init() {
         // Limit cache to ~50MB with both count and cost limits for proper memory pressure response
@@ -90,11 +95,16 @@ final class HTMLContentResultCache {
         variantKey: NSString,
         messageId: String,
         cost: Int,
+        readerRevision: UInt64? = nil,
         expectedGeneration: HTMLContentResultCacheAccountGeneration? = nil
     ) {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         guard accepts(expectedGeneration) else { return }
+        // A reader preparation which saw the previous image cache must not replace the entry
+        // a repair just invalidated. A simultaneous preparation of another message can skip
+        // one inner-cache write; its result is still returned and its outer cache is intact.
+        if let readerRevision, readerRevision != readerRepairRevision { return }
         let trackedCacheKey = cacheKey as String
         let trackedVariantKey = variantKey as String
         let staleCacheKey = trackCacheKey(trackedCacheKey, variantKey: trackedVariantKey, for: messageId)
@@ -119,12 +129,14 @@ final class HTMLContentResultCache {
     /// `shouldInvalidate`. Untracked-but-evicted keys are dropped too.
     func invalidate(
         messageId: String,
+        variantKey: String? = nil,
         matching shouldInvalidate: (HTMLLoadResult.HTMLLoadSource) -> Bool,
         expectedGeneration: HTMLContentResultCacheAccountGeneration? = nil
     ) {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         guard accepts(expectedGeneration) else { return }
+        if variantKey != nil { readerRepairRevision &+= 1 }
         let keys: [String]
         lock.lock()
         let trackedKeys = keysByMessageID[messageId] ?? []
@@ -132,7 +144,7 @@ final class HTMLContentResultCache {
             guard let box = cache.object(forKey: key as NSString) else {
                 return true
             }
-            return shouldInvalidate(box.result.source)
+            return (variantKey == nil || variantKey == box.variantKey) && shouldInvalidate(box.result.source)
         }
         if !keys.isEmpty {
             let keySet = Set(keys)

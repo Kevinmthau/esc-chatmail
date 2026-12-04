@@ -164,6 +164,21 @@ final class FullEmailReaderHandOverTests: XCTestCase {
 
     // MARK: - Fixtures
 
+    func testReaderCanBeHandedOverOnlyAfterItsLiveImageProbeCompletes() async throws {
+        let adopter = RecordingHandOverAdopter(accepts: true)
+        let (coordinator, webView, _) = makeLoadedReader(adopter: adopter)
+        var reader = coordinator.parent
+        reader.repairBrokenImages = { _ in [:] }
+        coordinator.updateParent(reader)
+        coordinator.webView(webView, didFinish: nil)
+        XCTAssertFalse(coordinator.handOverLiveWebViewIfPossible(webView))
+        for _ in 0..<100 {
+            if coordinator.handOverLiveWebViewIfPossible(webView) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(adopter.handOvers.count, 1)
+    }
+
     private func makeReader(
         adopter: RecordingHandOverAdopter,
         html: String? = nil,

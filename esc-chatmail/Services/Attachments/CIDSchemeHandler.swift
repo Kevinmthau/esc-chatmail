@@ -24,6 +24,18 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private var unavailableIDs: Set<String> = []
+    private var servedIDs: Set<String> = []
+    private var loadGeneration: UInt64 = 0
+
+    var servedContentIDs: Set<String> { resourceLock.withLock { servedIDs } }
+
+    func beginLoad() {
+        resourceLock.withLock {
+            loadGeneration &+= 1
+            servedIDs.removeAll()
+        }
+    }
+
     /// The normalized Content-IDs this handler answered with its transparent stand-in because their
     /// bytes could not be had now and a later render may have them: an attachment with no file
     /// whose on-demand fetch failed (offline, a 5xx), and a read of the message or its attachments
@@ -98,12 +110,14 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        let generation = resourceLock.withLock { loadGeneration }
         let operation = Task { [weak self] in
             guard let self else { return }
             await self.handleRequest(
                 urlSchemeTask,
                 taskID: taskID,
-                contentId: contentId
+                contentId: contentId,
+                generation: generation
             )
         }
 
@@ -119,7 +133,8 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     private func handleRequest(
         _ urlSchemeTask: WKURLSchemeTask,
         taskID: ObjectIdentifier,
-        contentId: String
+        contentId: String,
+        generation: UInt64
     ) async {
         defer {
             activeTasks.finish(taskID)
@@ -135,7 +150,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             let data = await readOffMainActor(resource.localURL)
             guard activeTasks.isActive(taskID) else { return }
             if let data {
-                respond(urlSchemeTask, taskID: taskID, with: data, mimeType: resource.mimeType)
+                respond(urlSchemeTask, taskID: taskID, with: data, mimeType: resource.mimeType, contentID: contentId, generation: generation)
             } else {
                 respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
             }
@@ -156,7 +171,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             guard activeTasks.isActive(taskID) else { return }
             Log.debug("CIDSchemeHandler: Attachment lookup failed for Content-ID: \(contentId)", category: .ui)
             recordUnavailableForNow(contentId)
-            respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
+            respondWithTransparentPixel(urlSchemeTask, taskID: taskID, noStore: true)
             return
         }
 
@@ -179,7 +194,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             guard activeTasks.isActive(taskID) else { return }
             if let data {
                 Log.debug("CIDSchemeHandler: local hit for Content-ID: \(contentId)", category: .ui)
-                respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType)
+                respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType, contentID: contentId, generation: generation)
                 return
             }
         }
@@ -192,11 +207,11 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         guard activeTasks.isActive(taskID) else { return }
         switch outcome {
         case .data(let data):
-            respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType)
+            respond(urlSchemeTask, taskID: taskID, with: data, mimeType: attachment.mimeType, contentID: contentId, generation: generation)
         case .unavailableForNow:
             Log.debug("CIDSchemeHandler: Attachment not downloaded for Content-ID: \(contentId)", category: .ui)
             recordUnavailableForNow(contentId)
-            respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
+            respondWithTransparentPixel(urlSchemeTask, taskID: taskID, noStore: true)
         case .unavailableForGood:
             Log.debug("CIDSchemeHandler: Attachment cannot be downloaded for Content-ID: \(contentId)", category: .ui)
             respondWithTransparentPixel(urlSchemeTask, taskID: taskID)
@@ -434,7 +449,7 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    private func respond(_ urlSchemeTask: WKURLSchemeTask, taskID: ObjectIdentifier, with data: Data, mimeType: String) {
+    private func respond(_ urlSchemeTask: WKURLSchemeTask, taskID: ObjectIdentifier, with data: Data, mimeType: String, contentID: String, generation: UInt64) {
         guard activeTasks.isActive(taskID) else { return }
 
         guard let url = urlSchemeTask.request.url else {
@@ -455,11 +470,15 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         guard activeTasks.isActive(taskID) else { return }
         urlSchemeTask.didReceive(data)
         guard activeTasks.isActive(taskID) else { return }
+        resourceLock.withLock {
+            // A previous document’s in-flight answer cannot satisfy the next document.
+            if generation == loadGeneration { servedIDs.insert(contentID) }
+        }
         urlSchemeTask.didFinish()
     }
 
     /// Responds with a transparent 1x1 GIF pixel for missing attachments
-    private func respondWithTransparentPixel(_ urlSchemeTask: WKURLSchemeTask, taskID: ObjectIdentifier) {
+    private func respondWithTransparentPixel(_ urlSchemeTask: WKURLSchemeTask, taskID: ObjectIdentifier, noStore: Bool = false) {
         guard activeTasks.isActive(taskID) else { return }
 
         guard let url = urlSchemeTask.request.url else {
@@ -474,12 +493,15 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        let response = URLResponse(
-            url: url,
-            mimeType: "image/gif",
-            expectedContentLength: data.count,
-            textEncodingName: nil
-        )
+        let response: URLResponse
+        if noStore, let temporaryResponse = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "image/gif", "Cache-Control": "no-store"]
+        ) {
+            response = temporaryResponse
+        } else {
+            response = URLResponse(url: url, mimeType: "image/gif", expectedContentLength: data.count, textEncodingName: nil)
+        }
 
         guard activeTasks.isActive(taskID) else { return }
         urlSchemeTask.didReceive(response)

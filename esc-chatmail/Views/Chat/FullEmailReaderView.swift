@@ -108,6 +108,9 @@ struct FullEmailReaderView: View {
                     readerWidth: readerWidth,
                     webViewAdoptionProvider: session.webViewAdoptionProvider,
                     onLoadFinished: handleWebViewPainted,
+                    repairBrokenImages: { sources in
+                        await session.repairBrokenReaderImages(sources, renderSignature: contentSignature)
+                    },
                     onLoadFailed: handleWebViewLoadFailed,
                     onAdoptedPrerendered: handleAdoptedPrerendered
                 )

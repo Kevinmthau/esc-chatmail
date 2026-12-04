@@ -537,6 +537,19 @@ actor RenderedMessageCache: MemoryWarningHandler {
         return entry.artifacts
     }
 
+    func invalidateWrappedOriginalHTML(messageId: String, expectedAccountGeneration: RenderedMessageCacheAccountGeneration) {
+        guard accepts(expectedAccountGeneration) else { return }
+        for key in keysByMessageId[messageId] ?? [] {
+            guard var entry = entries[key], !entry.artifacts.wrappedOriginalHTMLByVariant.isEmpty else { continue }
+            totalEstimatedSizeBytes -= entry.estimatedSizeBytes
+            entry.artifacts.wrappedOriginalHTMLByVariant.removeAll()
+            entry.estimatedSizeBytes = Self.estimatedSizeBytes(for: entry.artifacts)
+            totalEstimatedSizeBytes += entry.estimatedSizeBytes
+            entries[key] = entry
+        }
+        cancelInFlight(messageId: messageId, sourceSignature: nil, artifactType: .wrappedOriginalHTML)
+    }
+
     func invalidate(
         messageId: String,
         sourceSignature: String? = nil,
@@ -848,9 +861,10 @@ actor RenderedMessageCache: MemoryWarningHandler {
         remove([key], reason: .capacity)
     }
 
-    private func cancelInFlight(messageId: String, sourceSignature: String?) {
+    private func cancelInFlight(messageId: String, sourceSignature: String?, artifactType: RenderedMessageArtifactType? = nil) {
         let keysToCancel = inFlight.keys.filter { key in
             key.messageKey.messageId == messageId &&
+                (artifactType == nil || key.artifactType == artifactType) &&
                 (sourceSignature.map { key.messageKey.sourceSignature == $0 } ?? true)
         }
 

@@ -253,6 +253,32 @@ final class HTMLRemoteImageAttachmentFallbackTests: XCTestCase {
         ])
     }
 
+    func testInlineRiskyModernFormatImages_headAnswering404_isRememberedAndNotAskedAgain() async {
+        await assertRiskyHeadStatus(404, expected: ["HEAD"])
+    }
+
+    func testInlineRiskyModernFormatImages_headAnswering503_isAskedAgain() async {
+        await assertRiskyHeadStatus(503, expected: ["HEAD", "HEAD"])
+    }
+
+    func testInlineRiskyModernFormatImages_headAnswering408Or429_isAskedAgain() async {
+        await assertRiskyHeadStatus(408, expected: ["HEAD", "HEAD"])
+        await assertRiskyHeadStatus(429, expected: ["HEAD", "HEAD"])
+    }
+
+    private func assertRiskyHeadStatus(_ status: Int, expected: [String]) async {
+        let recorder = RequestRecorder()
+        let service = HTMLRemoteImageAttachmentFallback { request in
+            await recorder.record(request)
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+        let html = #"<img src="https://cdn.example.com/photo.webp">"#
+        _ = await service.inlineRiskyModernFormatImages(in: html, senderEmail: "sender@example.com")
+        _ = await service.inlineRiskyModernFormatImages(in: html, senderEmail: "sender@example.com")
+        let snapshot = await recorder.snapshot()
+        XCTAssertEqual(snapshot.methods, expected)
+    }
+
     func testInlineAttachmentStyleImages_doesNotNegativeCacheTransientFailures() async {
         let recorder = RequestRecorder()
         let attempts = AttemptCounter()

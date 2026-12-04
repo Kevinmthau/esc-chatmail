@@ -100,6 +100,11 @@ struct WarmedOriginalEmailHTML: Sendable, Equatable {
 }
 
 protocol OriginalEmailSourceLoading: Sendable {
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], request: OriginalEmailLoadRequest, sourceLocation: CanonicalEmailSourceLocation, sourceSignature: String
+    ) async -> [String: String]
+
     func loadOriginalEmailSource(
         messageId: String,
         bodyStorageURI: String?,
@@ -119,6 +124,11 @@ protocol OriginalEmailSourceLoading: Sendable {
 }
 
 extension OriginalEmailSourceLoading {
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], request: OriginalEmailLoadRequest, sourceLocation: CanonicalEmailSourceLocation, sourceSignature: String
+    ) async -> [String: String] { [:] }
+
     /// Default "run to completion" implementation for conformers that don't supply
     /// their own. `.greatestFiniteMagnitude` means "no deadline" — `withSoftTimeout`
     /// treats a non-representable deadline as no timeout and simply awaits the work.
@@ -647,6 +657,15 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
             sourceLocation: canonicalContent.sourceLocation,
             hasHTMLSource: canonicalContent.hasHTMLSource,
             messageFileSignature: messageFileSignature
+        )
+    }
+
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], request: OriginalEmailLoadRequest, sourceLocation: CanonicalEmailSourceLocation, sourceSignature: String
+    ) async -> [String: String] {
+        await htmlContentLoader.repairBrokenReaderImages(
+            sources, request: request, sourceLocation: sourceLocation, sourceSignature: sourceSignature, renderedCache: renderedMessageCache
         )
     }
 
