@@ -403,21 +403,25 @@ final class SyncTimeCalculatorTests: XCTestCase {
         XCTAssertEqual(recovery, lastSync - SyncConfig.timestampBufferSeconds)
     }
 
-    /// The reconciliation listing never reaches before the mailbox start's buffer when
-    /// the start is newer than the last sync. This does not test a rescue fetch's floor:
+    /// The reconciliation listing never reaches before the mailbox start's buffer,
+    /// even when a device-clock lead would move the primary start before it.
+    /// This does not test a rescue fetch's floor:
     /// that fetch path does not exist yet (sync-persist-7).
-    func testReconciliationFloor_whenMailboxStartIsAfterLastSync_usesLastSyncMinusBuffer() throws {
+    func testReconciliationFloor_whenClockLeadExceedsMailboxAge_usesMailboxStartMinusBuffer() throws {
         let suiteName = "SyncTimeCalculatorTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let now: TimeInterval = 1_800_000_000
         let lastSync = now - 3_600
         defaults.set(lastSync, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
-        defaults.set(lastSync + 600, forKey: SyncConfig.mailboxStartTimestampKey)
+        let mailboxStart = lastSync - 600
+        defaults.set(mailboxStart, forKey: SyncConfig.mailboxStartTimestampKey)
 
-        let start = SyncTimeCalculator.calculateStartTime(config: .reconciliation, now: now, defaults: defaults)
+        let start = SyncTimeCalculator.calculateStartTime(
+            config: .reconciliation, now: now, deviceClockLead: 1_200, defaults: defaults
+        )
 
-        XCTAssertEqual(start, lastSync - SyncConfig.timestampBufferSeconds)
+        XCTAssertEqual(start, mailboxStart - SyncConfig.timestampBufferSeconds)
     }
 
     /// A last-sync time an earlier build stamped with a device clock that is still ahead
