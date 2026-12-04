@@ -45,18 +45,17 @@ struct ConversationRowView: View {
         let refreshToken: Int
     }
 
-    private struct UncachedParticipantLoad {
+    private struct HeldParticipantInfo: Equatable {
         let request: ParticipantRequest
         let accountGeneration: ParticipantCacheAccountGenerationToken
         let info: ParticipantLoader.ParticipantInfo
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.accountGeneration === rhs.accountGeneration && lhs.request == rhs.request && lhs.info == rhs.info
+        }
     }
 
-    private enum ParticipantTask: Equatable {
-        case load(ParticipantRequest)
-        case rememberCached(ParticipantRequest)
-    }
-
-    @State private var uncachedLoad: UncachedParticipantLoad?
+    @State private var heldInfo: HeldParticipantInfo?
     /// Bumped by `refreshParticipantInfoIfNeeded` so `participantInfoKey` changes after a
     /// `.personDisplayInfoDidChange` notification even when every snapshot field is
     /// unchanged — the key change re-triggers `.task(id:)` and reloads participant info
@@ -103,17 +102,19 @@ struct ConversationRowView: View {
             conversationType: snapshot.conversationType
         )
         let infoKey = participantInfoKey
-        let cachedFull = loadsParticipantInfo ? cachedParticipantInfo(includePhotos: true) : nil
+        let generation = loadsParticipantInfo ? participantLoader.captureAccountGeneration() : nil
+        let cachedFull = generation != nil ? cachedParticipantInfo(includePhotos: true) : nil
+        let holdingAcrossRefresh = heldInfo?.request.refreshToken != infoKey.refreshToken
+            ? displayedParticipantInfo(for: infoKey.key) : nil
         // resolvedParticipantInfo's first branch returns the full entry on a hit, so the
         // base entry is consulted only on a full miss — an eager base lookup would defeat
         // the rollup cache's fast path.
-        let info = loadsParticipantInfo
+        let info = generation != nil
             ? ConversationRowPolicy.resolvedParticipantInfo(
                 cachedFull: cachedFull,
                 cachedBase: cachedParticipantInfo(includePhotos: false),
                 uncached: uncachedParticipantInfo(for: infoKey),
-                holdingAcrossRefresh: uncachedLoad?.request.refreshToken != infoKey.refreshToken
-                    ? displayedParticipantInfo(for: infoKey.key) : nil,
+                holdingAcrossRefresh: holdingAcrossRefresh,
                 lastKnown: Self.lastKnownParticipantInfo(
                     snapshot: snapshot,
                     conversationObjectID: conversationObjectID,
@@ -141,14 +142,17 @@ struct ConversationRowView: View {
             conversationType: snapshot.conversationType,
             participantInfo: info
         )
-        let participantTask: ParticipantTask?
-        if needsParticipantLoad(loadsParticipantInfo: loadsParticipantInfo, cachedFull: cachedFull, infoKey: infoKey) {
-            participantTask = .load(infoKey)
-        } else if cachedFull != nil, uncachedParticipantInfo(for: infoKey) == nil {
-            // A re-mounted row may first draw a cache hit without ever running its own load.
-            participantTask = .rememberCached(infoKey)
+        let loadRequest = needsParticipantLoad(
+            loadsParticipantInfo: generation != nil, cachedFull: cachedFull, infoKey: infoKey
+        ) ? infoKey : nil
+        // Retain exactly what this evaluation draws, including a cache hit filled by a
+        // different caller. A held result keeps its original refresh token so it can never
+        // satisfy the request for new data.
+        let drawing: HeldParticipantInfo?
+        if let generation, let info, cachedFull != nil || holdingAcrossRefresh == nil {
+            drawing = HeldParticipantInfo(request: infoKey, accountGeneration: generation, info: info)
         } else {
-            participantTask = nil
+            drawing = nil
         }
         let rowContent = HStack(spacing: metrics.avatarToTextSpacing) {
             HStack(spacing: metrics.unreadIndicatorToAvatarSpacing) {
@@ -256,9 +260,14 @@ struct ConversationRowView: View {
             // Voice Control matches what is said to the element's label, which is now the
             // whole row (name, date and preview): "Tap Swift Evolution" needs the name alone.
             .accessibilityInputLabels([Text(displayName)])
-            .task(id: participantTask) {
-                guard let participantTask else { return }
-                await updateContactInfo(for: participantTask)
+            .onChange(of: drawing, initial: true) { _, drawing in
+                if let drawing, drawing.accountGeneration.isActive, heldInfo != drawing {
+                    heldInfo = drawing
+                }
+            }
+            .task(id: loadRequest) {
+                guard let loadRequest, let generation else { return }
+                await loadContactInfo(for: loadRequest, generation: generation)
             }
             .onReceive(NotificationCenter.default.publisher(for: .personDisplayInfoDidChange).receive(on: DispatchQueue.main)) { notification in
                 refreshParticipantInfoIfNeeded(for: notification)
@@ -316,8 +325,8 @@ struct ConversationRowView: View {
     ///
     /// HONEST SCOPE: this is the fallback wherever the cache holds nothing, while the row shows
     /// its own previous result. This includes a row with no participant hash, a refresh
-    /// after an invalidation, or a load whose dependencies changed before it finished. The list warms its aliases
-    /// before the first window so that first read doesn't invalidate the first rows' loads.
+    /// after an invalidation, or a load whose dependencies changed before it finished. The list
+    /// warms its aliases before the first window so their first read doesn't invalidate the first rows' loads.
     @MainActor
     static func displayedName(
         snapshot: ConversationSnapshot,
@@ -348,14 +357,14 @@ struct ConversationRowView: View {
 
     /// The previous refresh may supply the pixels, but only an exact request can satisfy a load.
     private func displayedParticipantInfo(for key: ParticipantKey) -> ParticipantLoader.ParticipantInfo? {
-        guard let uncachedLoad, uncachedLoad.request.key == key, uncachedLoad.accountGeneration.isActive else {
+        guard let heldInfo, heldInfo.request.key == key, heldInfo.accountGeneration.isActive else {
             return nil
         }
-        return uncachedLoad.info
+        return heldInfo.info
     }
 
     private func uncachedParticipantInfo(for request: ParticipantRequest) -> ParticipantLoader.ParticipantInfo? {
-        guard uncachedLoad?.request == request else { return nil }
+        guard heldInfo?.request == request else { return nil }
         return displayedParticipantInfo(for: request.key)
     }
 
@@ -406,40 +415,21 @@ struct ConversationRowView: View {
         return uncachedParticipantInfo(for: infoKey) == nil
     }
 
-    private func updateContactInfo(for task: ParticipantTask) async {
-        guard let generation = await participantLoader.captureAccountGeneration(),
-              !Task.isCancelled else { return }
-        let request: ParticipantRequest
-        let info: ParticipantLoader.ParticipantInfo
-        switch task {
-        case .rememberCached(let cachedRequest):
-            // Read again inside this account generation before keeping row-local photo bytes.
-            guard let cached = cachedParticipantInfo(includePhotos: true) else { return }
-            request = cachedRequest
-            info = cached
-        case .load(let loadRequest):
-            request = loadRequest
-            // If this mount started on an expired entry, it too may be drawn across a
-            // broadcast while its first load is suspended. A hashless row has no such entry.
-            if displayedParticipantInfo(for: request.key) == nil,
-               let lastKnown = Self.lastKnownParticipantInfo(
-                   snapshot: snapshot, conversationObjectID: conversationObjectID,
-                   currentUserEmail: currentUserEmail, participantLoader: participantLoader
-               ) {
-                uncachedLoad = UncachedParticipantLoad(request: request, accountGeneration: generation, info: lastKnown)
-            }
-            info = await participantLoader.loadParticipants(
-                from: conversationObjectID,
-                in: conversationContext,
-                currentUserEmail: currentUserEmail,
-                maxParticipants: Self.maxDisplayedParticipants,
-                participantHash: snapshot.participantHash,
-                fallbackDisplayName: snapshot.displayNameHint,
-                participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
-            )
-        }
+    private func loadContactInfo(
+        for request: ParticipantRequest, generation: ParticipantCacheAccountGenerationToken
+    ) async {
+        guard !Task.isCancelled, generation.isActive else { return }
+        let info = await participantLoader.loadParticipants(
+            from: conversationObjectID,
+            in: conversationContext,
+            currentUserEmail: currentUserEmail,
+            maxParticipants: Self.maxDisplayedParticipants,
+            participantHash: snapshot.participantHash,
+            fallbackDisplayName: snapshot.displayNameHint,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+        )
         guard !Task.isCancelled, request == participantInfoKey, generation.isActive else { return }
-        uncachedLoad = UncachedParticipantLoad(request: request, accountGeneration: generation, info: info)
+        heldInfo = HeldParticipantInfo(request: request, accountGeneration: generation, info: info)
     }
 
     private func refreshParticipantInfoIfNeeded(for notification: Notification) {

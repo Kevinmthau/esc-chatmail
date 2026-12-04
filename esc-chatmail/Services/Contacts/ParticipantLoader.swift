@@ -83,7 +83,7 @@ final class ParticipantLoader {
 
     // MARK: - Public Types
 
-    struct ParticipantInfo {
+    struct ParticipantInfo: Equatable {
         let emails: [String]
         let displayNames: [String]
         let photos: [ProfilePhoto]
@@ -143,8 +143,8 @@ final class ParticipantLoader {
     }
 
     /// A mounted row keeps its own display data only while the account that supplied it is open.
-    func captureAccountGeneration() async -> ParticipantCacheAccountGenerationToken? {
-        await photoResolver.captureAccountGeneration()
+    func captureAccountGeneration() -> ParticipantCacheAccountGenerationToken? {
+        photoResolver.captureAccountGeneration()
     }
 
     /// For drawing until a load finishes. A hit here never satisfies the load itself.

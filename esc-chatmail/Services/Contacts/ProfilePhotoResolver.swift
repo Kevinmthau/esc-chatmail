@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -47,9 +48,12 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// re-ask would join it. The memory tier is all the resolver stores: it writes no
     /// avatar file and no `Person.avatarURL` (contacts-person#4).
     private var cacheGeneration: UInt64 = 0
-    private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
-    private var accountGenerationToken = ParticipantCacheAccountGenerationToken(value: 0)
+    // A row must capture the account synchronously with the cache result it draws.
+    // Lifecycle changes still run on the actor. Nil closes capture for all readers.
+    private let accountGenerationToken = OSAllocatedUnfairLock<ParticipantCacheAccountGenerationToken?>(
+        initialState: ParticipantCacheAccountGenerationToken(value: 0)
+    )
     private var activeOperationCounts: [UInt64: Int] = [:]
     private var drainWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
 
@@ -290,9 +294,9 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     /// over before the clear or answers nothing.
     func closeAccountWorkAndClear() async {
         let closingGeneration = accountGeneration
-        if acceptsAccountWork {
-            acceptsAccountWork = false
-            accountGenerationToken.invalidate()
+        accountGenerationToken.withLock { token in
+            token?.invalidate()
+            token = nil
         }
         cache.removeAllObjects()
 
@@ -309,20 +313,18 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     }
 
     func reopenAccountWork() {
-        guard !acceptsAccountWork else { return }
+        guard captureAccountGeneration() == nil else { return }
         accountGeneration &+= 1
-        accountGenerationToken = ParticipantCacheAccountGenerationToken(value: accountGeneration)
-        acceptsAccountWork = true
+        let token = ParticipantCacheAccountGenerationToken(value: accountGeneration)
+        accountGenerationToken.withLock { $0 = token }
     }
 
-    func captureAccountGeneration() -> ParticipantCacheAccountGenerationToken? {
-        guard acceptsAccountWork else { return nil }
-        return accountGenerationToken
+    nonisolated func captureAccountGeneration() -> ParticipantCacheAccountGenerationToken? {
+        accountGenerationToken.withLock { $0 }
     }
 
     private func beginAccountOperation() -> ParticipantCacheAccountGenerationToken? {
-        guard acceptsAccountWork, accountGenerationToken.isActive else { return nil }
-        let generation = accountGenerationToken
+        guard let generation = captureAccountGeneration(), generation.isActive else { return nil }
         activeOperationCounts[generation.value, default: 0] += 1
         return generation
     }
@@ -348,10 +350,7 @@ actor ProfilePhotoResolver: MemoryWarningHandler {
     private func isCurrentAccountGeneration(
         _ generation: ParticipantCacheAccountGenerationToken
     ) -> Bool {
-        acceptsAccountWork
-            && generation.value == accountGeneration
-            && generation === accountGenerationToken
-            && generation.isActive
+        generation.value == accountGeneration && generation === captureAccountGeneration() && generation.isActive
     }
 }
 
@@ -370,7 +369,7 @@ struct ProfilePhotoAccountGeneration: Sendable {
     }
 }
 
-struct ProfilePhoto {
+struct ProfilePhoto: Equatable {
     enum Source {
         case contacts
         case cached

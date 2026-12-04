@@ -379,7 +379,7 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
         )
     }
 
-    /// The row's load (`ConversationRowView.updateContactInfo`), with the row's number of
+    /// The row's load (`ConversationRowView.loadContactInfo`), with the row's number of
     /// participants written out.
     private func loadAsTheRowDoes(_ conversation: Conversation, loader: ParticipantLoader) async {
         _ = await loader.loadParticipants(

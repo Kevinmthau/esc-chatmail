@@ -23,8 +23,26 @@ final class ConversationRowRefreshTests: XCTestCase {
         try await exerciseRefresh(hasParticipantHash: true, changesAccount: true)
     }
 
+    func testContactsBroadcast_keepsTheNameAndPhotoLastDisplayedFromAnotherCallersLoad() async throws {
+        try await exerciseRefresh(hasParticipantHash: true, replacement: .nameAndPhoto)
+    }
+
+    func testContactsBroadcast_keepsAnotherCallersNewPhotoWhenTheNameIsUnchanged() async throws {
+        try await exerciseRefresh(hasParticipantHash: true, replacement: .photoOnly)
+    }
+
+    private enum Replacement {
+        case nameAndPhoto, photoOnly
+    }
+
+    private struct HostedRow<Content: View>: View {
+        @ObservedObject var conversation: Conversation
+        let row: (ConversationSnapshot) -> Content
+        var body: some View { row(ConversationSnapshot(from: conversation)) }
+    }
+
     private func exerciseRefresh(
-        hasParticipantHash: Bool, preload: Bool = false, changesAccount: Bool = false
+        hasParticipantHash: Bool, preload: Bool = false, changesAccount: Bool = false, replacement: Replacement? = nil
     ) async throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()
@@ -56,10 +74,12 @@ final class ConversationRowRefreshTests: XCTestCase {
         let metrics = ConversationRowMetrics.mac
         #endif
         let size = CGSize(width: 360, height: 90)
-        let row = ConversationRowView(
-            snapshot: snapshot, conversationObjectID: conversation.objectID, conversationContext: context,
-            currentUserEmail: "me@example.com", participantLoader: loader, metrics: metrics
-        ).frame(width: size.width, height: size.height)
+        let row = HostedRow(conversation: conversation) { snapshot in
+            ConversationRowView(
+                snapshot: snapshot, conversationObjectID: conversation.objectID, conversationContext: context,
+                currentUserEmail: "me@example.com", participantLoader: loader, metrics: metrics
+            ).frame(width: size.width, height: size.height)
+        }
         #if os(iOS)
         let host = try mountInTestWindow(row)
         func waitForName(_ name: String) async {
@@ -90,7 +110,7 @@ final class ConversationRowRefreshTests: XCTestCase {
             return bitmap.cgImage
         }
         #endif
-        func showsContactPhoto() -> Bool {
+        func showsContactPhoto(blue: Bool = false) -> Bool {
             guard let image = drawing() else { return false }
             // Sample the center of the avatar, in points, in a fixed RGBA color space.
             let centerX = metrics.rowLeadingPadding + metrics.unreadIndicatorDiameter
@@ -102,9 +122,27 @@ final class ConversationRowRefreshTests: XCTestCase {
                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
                 bitmap?.draw(image, in: CGRect(x: -centerX, y: -size.height / 2, width: size.width, height: size.height))
             }
-            return rgba[0] > 205 && rgba[1] < 50 && rgba[2] < 50
+            return blue ? rgba[2] > 205 && rgba[0] < 50 && rgba[1] < 50
+                : rgba[0] > 205 && rgba[1] < 50 && rgba[2] < 50
         }
         try await waitUntil("the original contact photo is drawn") { showsContactPhoto() }
+        let nameBeforeReload = replacement == .nameAndPhoto ? "Second Friend" : "Original Friend"
+        if let replacement {
+            await contacts.useSecondCard(rename: replacement == .nameAndPhoto)
+            await photos.clearCache()
+            tracker.invalidateAll()
+            _ = await loader.loadParticipants(
+                from: conversation.objectID, in: context, currentUserEmail: "me@example.com",
+                participantHash: snapshot.participantHash, fallbackDisplayName: snapshot.displayNameHint,
+                participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+            )
+            // The pin redraws the mounted row without changing its participant request.
+            conversation.pinned.toggle()
+            #if os(iOS)
+            await waitForName(nameBeforeReload)
+            #endif
+            try await waitUntil("the replacement cached photo is drawn") { showsContactPhoto(blue: true) }
+        }
         #if os(macOS)
         let original = try XCTUnwrap(drawing()?.dataProvider?.data) as Data
         #endif
@@ -128,18 +166,18 @@ final class ConversationRowRefreshTests: XCTestCase {
         defer { Task { await contacts.releaseRefresh() } }
         try await waitUntil("the broadcast reaches the refreshing lookup") { await contacts.isWaiting }
         #if os(iOS)
-        await waitForName(changesAccount ? "Stored Title" : "Original Friend")
+        await waitForName(changesAccount ? "Stored Title" : nameBeforeReload)
         #else
         let during = try XCTUnwrap(drawing()?.dataProvider?.data) as Data
         XCTAssertEqual(during == original, !changesAccount, "Only a same-account row keeps its displayed data")
         #endif
-        XCTAssertEqual(showsContactPhoto(), !changesAccount, "Only a same-account row keeps its red photo")
+        XCTAssertEqual(showsContactPhoto(blue: replacement != nil), !changesAccount, "Keep the last drawn photo")
 
         await contacts.releaseRefresh()
         #if os(iOS)
         await waitForName("Updated Friend")
         #endif
-        try await waitUntil("the refreshed avatar replaces the red photo") { !showsContactPhoto() }
+        try await waitUntil("the refreshed avatar replaces the red photo") { !showsContactPhoto(blue: replacement != nil) }
     }
 
     private func waitUntil(_ description: String, condition: () async -> Bool) async throws {
@@ -162,6 +200,14 @@ final class ConversationRowRefreshTests: XCTestCase {
         // A 4 by 4 opaque red PNG.
         private let redPhoto = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg==")!
 
+        private let bluePhoto = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGNgYPiPhIjiAACOsw/xs6MvMwAAAABJRU5ErkJggg==")!
+        private var cardName = "Original Friend"
+        private var usesBluePhoto = false
+        func useSecondCard(rename: Bool) {
+            if rename { cardName = "Second Friend" }
+            usesBluePhoto = true
+        }
+
         func holdRefresh() { holding = true }
         func observeHeldLookup(_ observer: (@Sendable () -> Void)?) { onHeldLookup = observer }
         func releaseRefresh() {
@@ -178,8 +224,9 @@ final class ConversationRowRefreshTests: XCTestCase {
                 onHeldLookup?()
                 await withCheckedContinuation { waiters.append($0) }
             }
-            return ContactMatch(displayName: updated ? "Updated Friend" : "Original Friend", email: email,
-                                imageData: updated ? nil : redPhoto, contactIdentifier: "friend")
+            let photo = usesBluePhoto ? bluePhoto : redPhoto
+            return ContactMatch(displayName: updated ? "Updated Friend" : cardName, email: email,
+                                imageData: updated ? nil : photo, contactIdentifier: "friend")
         }
     }
 }
