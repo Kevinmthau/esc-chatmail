@@ -1,6 +1,8 @@
 #if os(iOS)
+import Combine
 import XCTest
 import UIKit
+import SwiftUI
 import WebKit
 @testable import esc_chatmail
 
@@ -674,6 +676,63 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         XCTAssertEqual(reveals, 0)
         confirmer.completeNext(didPaint: true)
         XCTAssertEqual(reveals, 1)
+    }
+
+    func testCoveredReader_routesTouchesToTheScrollViewUntilUncovered() throws {
+        let window = try makeTestHostWindow()
+        let webView = LayoutAwareWKWebView(frame: window.bounds)
+        window.addSubview(webView)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        webView.layoutIfNeeded()
+
+        let point = CGPoint(x: webView.bounds.midX, y: webView.bounds.midY)
+        let documentHit = try XCTUnwrap(webView.hitTest(point, with: nil))
+        XCTAssertFalse(documentHit === webView.scrollView)
+        webView.suppressesPageTaps = true
+        XCTAssertTrue(webView.hitTest(point, with: nil) === webView.scrollView)
+        XCTAssertNil(webView.hitTest(CGPoint(x: -50, y: -50), with: nil))
+        webView.suppressesPageTaps = false
+        XCTAssertTrue(webView.hitTest(point, with: nil) === documentHit)
+    }
+
+    func testLinkActivation_duringCoverFade_opensNothing() async throws {
+        let transition = FullEmailReaderCoverTransition()
+        let window = try makeTestHostWindow()
+        let host = UIHostingController(rootView: ReaderCoverFadeHarness(transition: transition))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        let finished = expectation(description: "SwiftUI removed the cover")
+        let observation = transition.$isFading.drop(while: { !$0 }).first(where: { !$0 }).sink { _ in
+            finished.fulfill()
+        }
+        defer { observation.cancel() }
+
+        var opened: [URL] = []
+        let coordinator = FullEmailReaderWebView.Coordinator(makeReader(message: nil), linkOpener: { opened.append($0) })
+        let link = try XCTUnwrap(URL(string: "https://example.com"))
+        func activateLink() {
+            var reader = makeReader(message: nil)
+            reader.suppressesLinkActivation = FullEmailReaderCoverPolicy.suppressesLinkActivation(
+                hasSnapshot: true, webViewPainted: transition.webViewPainted, isFading: transition.isFading
+            )
+            coordinator.updateParent(reader)
+            coordinator.decideNavigation(type: .linkActivated, url: link) { XCTAssertEqual($0, .cancel) }
+        }
+
+        transition.reveal()
+        XCTAssertTrue(transition.webViewPainted)
+        XCTAssertTrue(transition.isFading)
+        activateLink()
+        XCTAssertTrue(opened.isEmpty)
+
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertFalse(transition.isFading)
+        activateLink()
+        XCTAssertEqual(opened, [link])
     }
 
     func testCoverPolicy_requiresUnpaintedSnapshot() {
@@ -1542,6 +1601,18 @@ private final class ReaderCheckScheduler {
     func run(delay: TimeInterval) {
         guard let index = scheduled.firstIndex(where: { $0.0 == delay }) else { return }
         scheduled.remove(at: index).1()
+    }
+}
+
+private struct ReaderCoverFadeHarness: View {
+    @ObservedObject var transition: FullEmailReaderCoverTransition
+    var body: some View {
+        ZStack {
+            Color.white
+            if !transition.webViewPainted {
+                Color.blue.transition(.opacity)
+            }
+        }
     }
 }
 #endif

@@ -32,9 +32,11 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         let adopter = RecordingHandOverAdopter(accepts: true)
         let (coordinator, webView, cidHandler) = makeLoadedReader(adopter: adopter)
         coordinator.webView(webView, didFinish: nil)
+        webView.suppressesPageTaps = true // Closed while the cover was fading.
 
         FullEmailReaderWebView.dismantleUIView(webView, coordinator: coordinator)
 
+        XCTAssertFalse(webView.suppressesPageTaps)
         let handOver = try XCTUnwrap(adopter.handOvers.first)
         XCTAssertEqual(adopter.handOvers.count, 1)
         XCTAssertTrue(handOver.webView === webView)

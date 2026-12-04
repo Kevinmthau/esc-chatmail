@@ -84,6 +84,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 
     func updateWebView(_ webView: WKWebView, context: Context) {
+        (webView as? LayoutAwareWKWebView)?.suppressesPageTaps = suppressesLinkActivation
         context.coordinator.updateParent(self)
         context.coordinator.observeAttachmentAvailabilityChanges(reloading: webView)
         FullInteractiveEmailWebView.applyBackgroundAppearance(to: webView)
@@ -91,6 +92,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 
     static func dismantleWebView(_ webView: WKWebView, coordinator: Coordinator) {
+        (webView as? LayoutAwareWKWebView)?.suppressesPageTaps = false
         // An adopted view goes back to the pool by its checkin and by nothing else: one the pool no
         // longer takes is scrubbed, never offered as a live render, which it was not. A view this
         // reader rendered live is offered to the pool, so the next open of the email adopts what
