@@ -958,9 +958,10 @@ final class MockOutboundMessageCoordinator: OutboundMessageCoordinating {
         if let errorAfterResume {
             throw errorAfterResume
         }
-        let message = coreDataStack.viewContext.insertTestObject(Message.self)
+        let context = coreDataStack.makeMainQueueViewContext()
+        let message = context.insertTestObject(Message.self)
         message.id = "optimistic-1"
-        try coreDataStack.viewContext.obtainPermanentIDs(for: [message])
+        try context.obtainPermanentIDs(for: [message])
         let result = OutboundMessageResult(
             optimisticMessageID: message.id,
             optimisticMessageObjectID: message.objectID,

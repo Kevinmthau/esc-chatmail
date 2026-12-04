@@ -34,9 +34,29 @@ final class MessageFieldSourceTests: XCTestCase {
                 + "            showsSendArrow:"
         ))
         XCTAssertTrue(inputBar.contains(
-            "                    text: $viewModel.body,\n"
-                + "                    placeholder: MessageFieldPolicy.placeholder,\n"
+            "            text: $viewModel.body,\n"
+                + "            placeholder: MessageFieldPolicy.placeholder,\n"
         ))
+        XCTAssertTrue(inputBar.contains("accessibilityLabel: MessageFieldPolicy.placeholder,"))
+        XCTAssertTrue(inputBar.contains(
+            "Text(MessageFieldPolicy.placeholder)\n"
+                + "                    .font(.body)\n"
+                + "                    .foregroundStyle(Color.placeholderText)\n"
+                + "                    .allowsHitTesting(false)\n"
+                + "                    .accessibilityHidden(true)\n"
+        ))
+    }
+
+    /// The hosted suites drive both field sections. Pin the owning sheet's shared focus
+    /// bridge, Escape target, and the common send route the shortcut and button must use.
+    func testMacNewMessageSheet_wiresItsFocusAndSendRoutes() throws {
+        let compose = try source("esc-chatmail/Views/Compose/ComposeView.swift")
+        let input = try source("esc-chatmail/Views/Compose/ComposeInputBar.swift")
+        XCTAssertEqual(compose.components(separatedBy: "bodyFocusBridge: bodyFocusBridge,").count - 1, 2)
+        XCTAssertTrue(compose.contains("onCancel: cancel,"))
+        XCTAssertTrue(input.contains("onSend: send,"))
+        XCTAssertTrue(input.contains("SendButton(isEnabled: viewModel.canSend, isSending: viewModel.isSending, action: send)"))
+        XCTAssertTrue(input.contains("private func send() {\n        bodyFocusBridge.commitPendingInput()"))
     }
 
     /// The body of the compose sheet that has a Subject field is an editor of its own, not a

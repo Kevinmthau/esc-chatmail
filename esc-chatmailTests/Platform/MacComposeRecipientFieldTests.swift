@@ -31,6 +31,7 @@ final class MacComposeRecipientFieldTests: XCTestCase {
             let section = RecipientInputSection(
                 viewModel: model,
                 focusedField: $focus,
+                bodyFocusBridge: ReplyFieldFocusBridge(),
                 recipientRowHeight: $rowHeight,
                 showSubjectField: true,
                 style: .standard,
@@ -110,24 +111,7 @@ final class MacComposeRecipientFieldTests: XCTestCase {
     }
 
     private func mount() throws -> (MacOffscreenHost, ComposeViewModel) {
-        let stack = CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)
-        let base = Dependencies(
-            coreDataStack: stack,
-            keychainService: MockKeychainService(),
-            outboundMessageCoordinator: MockOutboundMessageCoordinator()
-        ).makeComposeDependencies()
-        let contacts = ContactsService()
-        // Searching while typing can only return empty. The suggestion test supplies its
-        // one in-memory match explicitly, regardless of Contacts permission on the host.
-        contacts.authorizationStatus = .denied
-        let model = ComposeViewModel(dependencies: ComposeDependencies(
-            storage: base.storage,
-            messaging: base.messaging,
-            makeRecipientManager: base.makeRecipientManager,
-            makeContactAutocompleteService: { ContactAutocompleteService(contactsService: contacts) },
-            makeComposeAttachmentManager: base.makeComposeAttachmentManager,
-            currentAccountEmail: { nil }
-        ))
+        let model = makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator())
         let host = MacOffscreenHost(
             window: try makeTestHostWindow(InputWindow.self),
             size: CGSize(width: 500, height: 300),
@@ -150,5 +134,29 @@ final class MacComposeRecipientFieldTests: XCTestCase {
         if let field = view as? NSTextField, field.isEditable { return [field] }
         return view.subviews.flatMap { editableFields(in: $0) }
     }
+}
+
+/// A recording send coordinator, in-memory store and denied Contacts access for both
+/// production compose field suites. No test requests or searches the user's contacts.
+@MainActor
+func makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator) -> ComposeViewModel {
+    let stack = CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)
+    let base = Dependencies(
+        coreDataStack: stack,
+        keychainService: MockKeychainService(),
+        outboundMessageCoordinator: coordinator
+    ).makeComposeDependencies()
+    let contacts = ContactsService()
+    // Searching while typing can only return empty. The suggestion test supplies its
+    // one in-memory match explicitly, regardless of Contacts permission on the host.
+    contacts.authorizationStatus = .denied
+    return ComposeViewModel(dependencies: ComposeDependencies(
+        storage: base.storage,
+        messaging: base.messaging,
+        makeRecipientManager: base.makeRecipientManager,
+        makeContactAutocompleteService: { ContactAutocompleteService(contactsService: contacts) },
+        makeComposeAttachmentManager: base.makeComposeAttachmentManager,
+        currentAccountEmail: { nil }
+    ))
 }
 #endif

@@ -51,6 +51,18 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
     func attach(_ textView: MacReplyTextView) {
         self.textView = textView
         textView.delegate = self
+        textView.onCommandReturn = { [weak self, weak textView] isRepeat in
+            guard let self, let textView, self.field.use.keyField == .newMessage else { return false }
+            // A key equivalent belongs to the sheet, even while To is composing a word.
+            let responder = textView.window?.firstResponder as? NSTextView
+            let hasMarkedText = textView.hasMarkedText() || responder?.hasMarkedText() == true
+            if !isRepeat, !hasMarkedText { self.synchronizeFocusedRecipient() }
+            return self.handle(
+                .commandReturn, in: textView,
+                key: MacReplyKeyEvent(isShiftDown: false, isRepeat: isRepeat),
+                hasMarkedText: hasMarkedText
+            )
+        }
         let bridge = field.focusBridge
         textView.onFocusChange = { [weak bridge] isFocused in
             // On the next turn of the run loop: the chat observes the bridge, and AppKit says
@@ -68,7 +80,10 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
                 bridge.attach(
                     field: self,
                     applyFocus: { [weak self] wantsFocus in self?.applyFocus(wantsFocus) },
-                    commitPendingInput: { [weak self] in self?.commitMarkedText() }
+                    commitPendingInput: { [weak self] in
+                        self?.commitMarkedText()
+                        self?.synchronizeFocusedRecipient()
+                    }
                 )
             } else {
                 self.detachFromBridgeSoon()
@@ -183,6 +198,19 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
         giveComposerTheViewsText(textView)
     }
 
+    /// New Message has one NSTextField, To. After Undo its field editor can show a
+    /// restored address while the SwiftUI binding still holds the replacement. Send
+    /// must validate and capture the address the user sees.
+    private func synchronizeFocusedRecipient() {
+        guard case .newMessage(_, let synchronize) = field.use,
+              let editor = textView?.window?.firstResponder as? NSTextView,
+              editor.isFieldEditor else { return }
+        // A keyboard shortcut over marked text never gets here. A click on the arrow
+        // commits To as it does the body before either one is read.
+        if editor.hasMarkedText() { editor.unmarkText() }
+        synchronize(editor.string)
+    }
+
     func undoManager(for view: NSTextView) -> UndoManager? {
         fieldUndoManager
     }
@@ -195,13 +223,23 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
         ) else {
             return false
         }
-        let key = field.currentKey()
+        return handle(command, in: textView, key: field.currentKey(), hasMarkedText: textView.hasMarkedText())
+    }
+
+    private func handle(
+        _ command: ReplyFieldKeyPolicy.Command,
+        in textView: NSTextView,
+        key: MacReplyKeyEvent,
+        hasMarkedText: Bool
+    ) -> Bool {
+        guard field.isEditable else { return true }
         let action = ReplyFieldKeyPolicy.action(
             for: command,
             context: ReplyFieldKeyPolicy.Context(
+                field: field.use.keyField,
                 isShiftDown: key.isShiftDown,
                 isKeyRepeat: key.isRepeat,
-                hasMarkedText: textView.hasMarkedText(),
+                hasMarkedText: hasMarkedText,
                 // Asked of the text in the view now, not of the composer's copy, which this
                 // key's own change may not have reached yet.
                 canSend: field.canSend(textView.string)
@@ -220,6 +258,10 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
             break
         case .cancel:
             field.onCancel()
+        case .focusRecipient:
+            if case .newMessage(let focus, _) = field.use { focus() }
+        case .passToTextView:
+            return false
         }
         // Every command the policy names is taken here; the text view does nothing more.
         return true

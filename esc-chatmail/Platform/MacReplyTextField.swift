@@ -33,6 +33,20 @@ struct MacReplyTextField: NSViewRepresentable {
     let onSend: () -> Void
     /// Escape was pressed.
     let onCancel: () -> Void
+    enum Use {
+        case chatReply
+        case newMessage(focusRecipient: () -> Void, synchronizeRecipient: (String) -> Void)
+
+        var keyField: ReplyFieldKeyPolicy.Field {
+            switch self {
+            case .chatReply: return .chatReply
+            case .newMessage: return .newMessage
+            }
+        }
+    }
+
+    var use: Use = .chatReply
+    var isEditable = true
     /// The key being handled, for Shift and key repeat. Tests give their own.
     var currentKey: @MainActor () -> MacReplyKeyEvent = MacReplyKeyEvent.current
 
@@ -88,6 +102,8 @@ struct MacReplyTextField: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.field = self
         if let textView = context.coordinator.textView {
+            if textView.isEditable != isEditable { textView.isEditable = isEditable }
+            textView.acceptsPastedAttachments = use.keyField == .chatReply
             let font = context.coordinator.font
             if textView.font != font {
                 textView.font = font

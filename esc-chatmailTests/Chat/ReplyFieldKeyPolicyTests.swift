@@ -12,12 +12,14 @@ import XCTest
 /// method keeps its Return from the field at all has not been seen in the app.
 final class ReplyFieldKeyPolicyTests: XCTestCase {
     private func context(
+        field: ReplyFieldKeyPolicy.Field = .chatReply,
         isShiftDown: Bool = false,
         isKeyRepeat: Bool = false,
         hasMarkedText: Bool = false,
         canSend: Bool = true
     ) -> ReplyFieldKeyPolicy.Context {
         ReplyFieldKeyPolicy.Context(
+            field: field,
             isShiftDown: isShiftDown,
             isKeyRepeat: isKeyRepeat,
             hasMarkedText: hasMarkedText,
@@ -136,7 +138,37 @@ final class ReplyFieldKeyPolicyTests: XCTestCase {
         )
     }
 
-    /// The four commands the field decides, by the names the text system gives them, and no
+    func testNewMessage_returnAddsALineAfterTheInputMethodCommits() {
+        for canSend in [true, false] {
+            for shift in [true, false] {
+                let state = context(field: .newMessage, isShiftDown: shift, canSend: canSend)
+                XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .insertNewline, context: state), .insertNewline)
+            }
+        }
+        let marked = context(field: .newMessage, hasMarkedText: true)
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .insertNewline, context: marked), .commitMarkedText)
+    }
+
+    func testCommandReturn_onlySendsAnEligibleNewMessage() {
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .commandReturn, context: context()), .passToTextView)
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .commandReturn, context: context(field: .newMessage)), .send)
+        for state in [
+            context(field: .newMessage, isKeyRepeat: true),
+            context(field: .newMessage, hasMarkedText: true),
+            context(field: .newMessage, canSend: false)
+        ] {
+            XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .commandReturn, context: state), .ignore)
+        }
+    }
+
+    func testTab_movesToTheNewMessageRecipientAfterTheInputMethodCommits() {
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .tab, context: context()), .passToTextView)
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .tab, context: context(field: .newMessage)), .focusRecipient)
+        let marked = context(field: .newMessage, hasMarkedText: true)
+        XCTAssertEqual(ReplyFieldKeyPolicy.action(for: .tab, context: marked), .commitMarkedText)
+    }
+
+    /// The commands the field decides, by the names the text system gives them, and no
     /// other: typing, deleting and moving the caret stay the text view's.
     ///
     /// Revert-check: misspelling a name in `Command.init(selectorName:)` (`"insertNewline"`
@@ -149,7 +181,9 @@ final class ReplyFieldKeyPolicyTests: XCTestCase {
         )
         XCTAssertEqual(ReplyFieldKeyPolicy.Command(selectorName: "insertLineBreak:"), .insertLineBreak)
         XCTAssertEqual(ReplyFieldKeyPolicy.Command(selectorName: "cancelOperation:"), .cancelOperation)
-        for name in ["deleteBackward:", "insertTab:", "moveLeft:", "insertText:", "noop:"] {
+        XCTAssertEqual(ReplyFieldKeyPolicy.Command(selectorName: "insertTab:"), .tab)
+        XCTAssertEqual(ReplyFieldKeyPolicy.Command(selectorName: "insertBacktab:"), .tab)
+        for name in ["deleteBackward:", "moveLeft:", "insertText:", "noop:"] {
             XCTAssertNil(ReplyFieldKeyPolicy.Command(selectorName: name), name)
         }
     }

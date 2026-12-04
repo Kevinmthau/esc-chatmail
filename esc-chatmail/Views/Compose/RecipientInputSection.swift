@@ -10,6 +10,7 @@ struct RecipientInputSection: View {
 
     @ObservedObject var viewModel: ComposeViewModel
     var focusedField: FocusState<ComposeView.FocusField?>.Binding
+    let bodyFocusBridge: ReplyFieldFocusBridge
     @Binding var recipientRowHeight: CGFloat
     let showSubjectField: Bool
     let style: Style
@@ -129,6 +130,12 @@ struct RecipientInputSection: View {
                         if showSubjectField {
                             focusedField.wrappedValue = .subject
                         } else {
+                            #if os(macOS)
+                            if isIMessageStyle {
+                                bodyFocusBridge.requestFocus(true)
+                                return
+                            }
+                            #endif
                             focusedField.wrappedValue = .body
                         }
                     }

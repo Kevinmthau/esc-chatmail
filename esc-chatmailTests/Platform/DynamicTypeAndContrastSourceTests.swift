@@ -35,7 +35,8 @@ final class DynamicTypeAndContrastSourceTests: XCTestCase {
     func testNewMessageBody_takesTheBodyStyle() throws {
         let source = try repositorySource("esc-chatmail/Views/Compose/ComposeInputBar.swift")
 
-        XCTAssertTrue(source.contains("                    textFont: .body,\n"))
+        XCTAssertTrue(source.contains("            textFont: .body,\n"))
+        XCTAssertTrue(source.contains("fontSize: ChatComposerMetrics.mac.fontSize,"))
         XCTAssertFalse(source.contains("iMessageBodyTextSize"))
         XCTAssertFalse(source.contains("textFont: style == .iMessage ?"))
     }
