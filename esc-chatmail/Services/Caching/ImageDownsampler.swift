@@ -27,8 +27,8 @@ enum ImageDownsampler {
     static let defaultMaxPixelDimension: CGFloat = 1440
 
     /// Decodes `data` into a PlatformImage whose larger pixel dimension is at most
-    /// `maxPixelDimension`. Images already within the cap decode directly
-    /// (dimension gate); undecodable data returns nil.
+    /// `maxPixelDimension`. Images within the cap are eagerly decoded at their original size;
+    /// undecodable data returns nil.
     ///
     /// Returns nil, decoding nothing, where the header declares more than
     /// `maxSourcePixelCount` pixels, and where it declares no size at all: an
@@ -54,22 +54,14 @@ enum ImageDownsampler {
             return nil
         }
 
-        // Dimension gate (same pattern as AttachmentCacheActor): small images
-        // decode directly instead of paying the thumbnail path.
-        if sourcePixelSize.width <= maxPixelDimension, sourcePixelSize.height <= maxPixelDimension {
-            return PlatformImage(data: data)
-        }
-
         let thumbnailOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelDimension, max(sourcePixelSize.width, sourcePixelSize.height))
         ] as CFDictionary
 
-        // No full-resolution fallback. This image is past the cap, so decoding
-        // it whole is the multi-megapixel bitmap the cap is there to prevent,
-        // for an image ImageIO has just failed to read.
+        // A failed thumbnail must never fall back to a potentially unbounded decode.
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else {
             return nil
         }

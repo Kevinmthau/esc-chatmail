@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 #if canImport(UIKit)
@@ -104,7 +105,7 @@ actor DiskImageCache: PeriodicCleanupHandler {
     /// Gets cached image for a URL, decoded with a bounded bitmap size.
     /// What disk keeps depends on the writer: `save(_ data:)` keeps the bytes
     /// it is given, and `save(_ image:)`, the remote image tier's only writer,
-    /// keeps a JPEG re-encoding of an image `RemoteImageFetcher` has already
+    /// keeps a PNG or JPEG re-encoding of an image `RemoteImageFetcher` has already
     /// downsampled. Either way the decoded bitmap is capped here, and an entry
     /// past `ImageDownsampler`'s source-pixel budget (one an earlier build
     /// wrote) is refused undecoded. Consumers render at most full-screen
@@ -140,9 +141,33 @@ actor DiskImageCache: PeriodicCleanupHandler {
         }
     }
 
-    /// Saves PlatformImage to cache (as JPEG)
+    /// Uses PNG unless every pixel of an alpha-capable image is known to be opaque.
+    private static func needsPNG(_ image: PlatformImage) -> Bool {
+        guard let cg = image.cgImage else { return true }
+        switch cg.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: break
+        }
+        let width = cg.width, height = cg.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        return pixels.withUnsafeMutableBufferPointer { pixels in
+            guard let context = CGContext(
+                data: pixels.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return true }
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            // A sample finds common transparent borders. JPEG requires proof for every pixel.
+            if stride(from: 3, to: pixels.count, by: 4 * 256).contains(where: { pixels[$0] != 255 }) {
+                return true
+            }
+            return stride(from: 3, to: pixels.count, by: 4).contains { pixels[$0] != 255 }
+        }
+    }
+
+    /// Saves a capped image, preserving transparency.
     func save(_ image: PlatformImage, for urlString: String, compressionQuality: CGFloat = 0.8) {
-        guard let data = image.jpegData(compressionQuality: compressionQuality) else { return }
+        guard let data = Self.needsPNG(image) ? image.pngData() : image.jpegData(compressionQuality: compressionQuality) else { return }
         save(data, for: urlString)
     }
 

@@ -203,7 +203,11 @@ private struct TransactionalPreviewThumbnail: View {
             isLoading = true
         }
 
-        let image = await EmailPreviewCardImageLoader.loadImage(from: requestedURL)
+        let image = await EmailPreviewCardImageLoader.loadImageReasking {
+            await EmailPreviewCardImageLoader.loadImage(from: requestedURL)
+        } onFirstMiss: {
+            await MainActor.run { if activeImageURL == requestedURL { isLoading = false } }
+        }
         guard !Task.isCancelled else {
             return
         }

@@ -1,4 +1,6 @@
 import XCTest
+import CoreGraphics
+import ImageIO
 @testable import esc_chatmail
 
 final class DiskImageCacheTests: XCTestCase {
@@ -14,6 +16,49 @@ final class DiskImageCacheTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
         directory = nil
         super.tearDown()
+    }
+
+    private func bitmap(transparent: Bool) throws -> PlatformImage {
+        let width = 32, height = 32
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let buffer = UnsafeMutableBufferPointer(start: bytes, count: width * height * 4)
+        buffer.initialize(repeating: 255)
+        if transparent {
+            // The sole translucent pixel falls outside the sparse scan.
+            for channel in 0..<4 { buffer[(width * height - 1) * 4 + channel] = 128 }
+        }
+        return PlatformImage(cgImage: try XCTUnwrap(context.makeImage()))
+    }
+
+    func testSaveImage_transparentCorner_readsBackTransparent() async throws {
+        let cache = DiskImageCache(cacheDirectory: directory, startsPeriodicCleanup: false)
+        await cache.save(try bitmap(transparent: true), for: "alpha")
+        let saved = await cache.getData(for: "alpha")
+        let data = try XCTUnwrap(saved)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, "public.png")
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let alpha = stride(from: 3, to: image.width * image.height * 4, by: 4).map { bytes[$0] }
+        XCTAssertEqual(alpha.filter { $0 != 255 }, [128])
+    }
+
+    func testSaveImage_opaqueBitmapWithAlphaChannel_isStoredAsJPEG() async throws {
+        let cache = DiskImageCache(cacheDirectory: directory, startsPeriodicCleanup: false)
+        await cache.save(try bitmap(transparent: false), for: "opaque")
+        let saved = await cache.getData(for: "opaque")
+        let data = try XCTUnwrap(saved)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, "public.jpeg")
     }
 
     /// Two URLs that agree on their first 48 bytes (one CDN path, two pictures)
