@@ -35,6 +35,34 @@ final class ScaleQueryPlanTests: XCTestCase {
 
     // MARK: - Chat transcript
 
+    /// Revert-check: removing SELF IN from the production warm reads messages outside
+    /// the requested page (and replaces the primary-key search with a table scan).
+    func testTranscriptRowWarmSearchesOnlyThePagePrimaryKeys() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, manifest) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let page = await VirtualScrollState.loadMessagePage(
+                conversationId: manifest.largestConversationID.uuidString,
+                range: 20..<70, in: stack.newBackgroundContext()
+            )
+            XCTAssertEqual(page.messageIDs.count, 50)
+            let context = stack.newBackgroundContext()
+            await context.perform { context.retainsRegisteredObjects = true }
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                await VirtualScrollState.warmRowMemos(page.messageIDs, in: context)
+            }
+            let loaded = await context.perform {
+                Set(context.registeredObjects.compactMap { ($0 as? Message)?.objectID })
+            }
+            XCTAssertEqual(loaded, Set(page.messageIDs))
+            let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
+            XCTAssertEqual(messagePlans.count, 1, "\(statistics): \(messagePlans)")
+            let plan = try XCTUnwrap(messagePlans.first)
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertTrue(plan.sql.contains(".Z_PK IN "), "\(statistics): \(plan)")
+            XCTAssertTrue(plan.steps.contains { $0.hasPrefix("SEARCH t0 USING INTEGER PRIMARY KEY") }, "\(statistics): \(plan)")
+        }
+    }
+
     /// The newest page of the largest chat and the count that goes with it,
     /// as `VirtualScrollState.loadMessagePage` fetches them.
     private func transcriptPlans(

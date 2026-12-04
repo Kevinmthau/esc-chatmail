@@ -98,23 +98,12 @@ struct MessageBubbleLoadSignatureComponents: Equatable {
         )
     }
 
-    /// An in-process fingerprint of `text`'s UTF-8 bytes; nil for nil, so a
-    /// nil field and an empty one still differ.
-    ///
-    /// The signature is only ever compared within one process (the bubble's
-    /// `.task(id:)` and `MessageBubbleViewModel`'s applied/requested
-    /// signatures); it is never persisted or used as a cache key, so a
-    /// per-process-seeded `Hasher` is enough. It replaced a SHA-256 per field
-    /// hex-encoded with one `String(format:)` per byte — eight digests and
-    /// about 250 format calls per mapped row, multiplied across every row of
-    /// every window re-map on the main actor. The bytes are hashed rather than
-    /// the `String`, whose hash folds canonically equivalent spellings
-    /// together, so exactly the byte-level changes that refreshed a bubble
-    /// before still do (bar a 64-bit collision).
+    /// The load signature is compared only within this process. Preserve exact
+    /// scalar changes (including canonically equivalent spellings) as well as nil.
     private static func contentFingerprint(for text: String?) -> Int? {
-        guard var text else { return nil }
+        guard let text else { return nil }
         var hasher = Hasher()
-        text.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+        hasher.combineTranscriptText(text)
         return hasher.finalize()
     }
 
@@ -378,8 +367,8 @@ enum ChatMessageRowModelMapper {
     /// when the record fetch fails, where `OutboundSendDeliveryState.resolve`
     /// would `try?` the failure into a `.none` indistinguishable from "accepted".
     @MainActor
-    static func map(_ message: Message) -> ChatMessageRowModel {
-        map([message])[0]
+    static func map(_ message: Message, forwardMemo: ForwardSummaryMemo = .current) -> ChatMessageRowModel {
+        map([message], forwardMemo: forwardMemo)[0]
     }
 
     /// The optimistic message ID a row's RFC Message-ID encodes, decoded once
@@ -417,6 +406,7 @@ enum ChatMessageRowModelMapper {
     @MainActor
     private static func map(
         _ message: Message,
+        forwardMemo: ForwardSummaryMemo,
         outboundSendDecoding: OutboundSendDecoding,
         outboundSendDeliveryState: OutboundSendDeliveryState,
         isConfirmedInGmail: Bool
@@ -485,7 +475,7 @@ enum ChatMessageRowModelMapper {
             isAwaitingSyncEcho: outboundSendDecoding.localOptimisticMessageID != nil,
             isConfirmedInGmail: isConfirmedInGmail,
             forwardedDisplaySubject: message.forwardedDisplaySubject,
-            outgoingForwardedDisplayContent: message.outgoingForwardedDisplayContent,
+            outgoingForwardedDisplayContent: message.parsedOutgoingForward(memo: forwardMemo)?.displayContent(),
             storedSharedDocumentLinks: message.storedSharedDocumentLinks,
             calendarInviteNote: message.calendarInviteNote(isLikelyCalendarInvite: isLikelyCalendarInvite),
             loadSignatureComponents: MessageBubbleLoadSignatureComponents(
@@ -572,8 +562,8 @@ enum ChatMessageRowModelMapper {
     }
 
     @MainActor
-    static func map(_ messages: [Message]) -> [ChatMessageRowModel] {
-        map(messages) { context, optimisticMessageIDs in
+    static func map(_ messages: [Message], forwardMemo: ForwardSummaryMemo = .current) -> [ChatMessageRowModel] {
+        map(messages, forwardMemo: forwardMemo) { context, optimisticMessageIDs in
             let request = OutboundSendMutationRecord.fetchRequest()
             request.predicate = NSPredicate(
                 format: "id IN %@",
@@ -590,6 +580,7 @@ enum ChatMessageRowModelMapper {
     @MainActor
     static func map(
         _ messages: [Message],
+        forwardMemo: ForwardSummaryMemo = .current,
         fetchOutboundSendMutationRecords: (
             _ context: NSManagedObjectContext,
             _ optimisticMessageIDs: Set<String>
@@ -668,6 +659,7 @@ enum ChatMessageRowModelMapper {
             let isOptimistic = decoding.localOptimisticMessageID != nil
             return map(
                 message,
+                forwardMemo: forwardMemo,
                 outboundSendDecoding: decoding,
                 outboundSendDeliveryState:
                     statesByMessageObjectID[message.objectID] ?? .none,

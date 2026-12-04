@@ -268,11 +268,10 @@ extension Message {
         }
     }
 
-    /// Memoized: the signal evaluation (raw-source sanitizer pass plus three
-    /// text normalizations and regex scans) runs once per row-model mapping
-    /// on the main actor, so repeated window resolutions re-paid it for every
-    /// message. Keyed by objectID and invalidated by a fingerprint of the
-    /// inputs; CalendarInviteSignals stays the single source of truth.
+    /// Window loads warm this memo on a private context before main-actor row
+    /// mapping. Both contexts key the signal result by object ID and the exact
+    /// input fields. A changed field or an evicted entry runs the normal
+    /// evaluation on the caller's context.
     var isLikelyCalendarInvite: Bool {
         let fingerprint = calendarInviteSignalFingerprint
         if let cached = Self.calendarInviteLikelihoodCache.object(forKey: objectID),
@@ -281,12 +280,20 @@ extension Message {
         }
 
         let value = computeIsLikelyCalendarInvite()
+        #if DEBUG
+        NotificationCenter.default.post(name: Self.didComputeCalendarInviteLikelihood, object: objectID)
+        #endif
         Self.calendarInviteLikelihoodCache.setObject(
             CalendarInviteLikelihoodEntry(fingerprint: fingerprint, value: value),
             forKey: objectID
         )
         return value
     }
+
+    #if DEBUG
+    static let didComputeCalendarInviteLikelihood = Notification.Name("Message.didComputeCalendarInviteLikelihood")
+    static let didParseOutgoingForward = Notification.Name("Message.didParseOutgoingForward")
+    #endif
 
     private static let calendarInviteLikelihoodCache: NSCache<NSManagedObjectID, CalendarInviteLikelihoodEntry> = {
         let cache = NSCache<NSManagedObjectID, CalendarInviteLikelihoodEntry>()
@@ -296,9 +303,9 @@ extension Message {
 
     private var calendarInviteSignalFingerprint: Int {
         var hasher = Hasher()
-        hasher.combine(subject)
-        hasher.combine(cleanedSnippet ?? snippet)
-        hasher.combine(bodyText)
+        hasher.combineTranscriptText(subject)
+        hasher.combineTranscriptText(cleanedSnippet ?? snippet)
+        hasher.combineTranscriptText(bodyText)
         hasher.combine(attachmentsArray.contains { $0.isCalendarInviteAttachment })
         return hasher.finalize()
     }
@@ -357,15 +364,17 @@ extension Message {
         let hasCalendarAttachment = inputs.hasCalendarAttachment
         let hasGoogleCalendarMarker = CalendarInviteSignals.containsGoogleCalendarMarker(combinedText)
         let hasInviteSubjectPrefix = CalendarInviteSignals.hasInviteSubjectPrefix(normalizedSubject)
-        let hasCalendarStructure =
-            CalendarInviteSignals.structuralTextMarkers.filter { combinedText.contains($0) }.count >= 2
-        let hasDateSignal = CalendarInviteSignals.containsDateTimeSignal(combinedText)
-
-        if hasGoogleCalendarMarker {
+        if hasGoogleCalendarMarker || (hasCalendarAttachment && hasInviteSubjectPrefix) {
             return true
         }
+        guard hasCalendarAttachment || hasInviteSubjectPrefix else { return false }
 
-        if hasCalendarAttachment && (hasInviteSubjectPrefix || hasCalendarStructure || hasDateSignal) {
+        let hasCalendarStructure =
+            CalendarInviteSignals.structuralTextMarkers.filter { combinedText.contains($0) }.count >= 2
+        guard hasCalendarAttachment else {
+            return hasCalendarStructure && CalendarInviteSignals.containsDateTimeSignal(combinedText)
+        }
+        if hasCalendarStructure || CalendarInviteSignals.containsDateTimeSignal(combinedText) {
             return true
         }
 
@@ -374,30 +383,20 @@ extension Message {
         // `hasDateSignal`, and without this the row stayed a long text bubble. Parsed from
         // the stored body alone, the prefix of what `ReservationSummaryPreviewBuilder`
         // parses, so a row routed here is one the pipeline cards.
-        if hasCalendarAttachment,
-           ReservationSummaryParser.parse(
+        return ReservationSummaryParser.parse(
             subject: subject,
             lines: ReservationSummaryPreviewBuilder.lines(bodyText: bodyText)
-           ) != nil {
-            return true
-        }
-
-        return hasInviteSubjectPrefix && hasCalendarStructure && hasDateSignal
+        ) != nil
     }
 
     /// The shared-document links this row's bubble load will publish, from stored fields
     /// alone (`SharedDocumentLinkExtractor.storedRowLinks`, which says where they decide
     /// them), so the row model can carry them and the bubble mount in its final form.
     ///
-    /// Memoized like `isLikelyCalendarInvite`, and for the same reason: this runs once per
-    /// row-model mapping on the main actor, and the extraction is a data-detector pass over
-    /// the whole plain-text body. The cheap gate runs ahead of the memo, so a row that
-    /// cannot carry a link (nearly every row) pays one substring search and never hashes
-    /// its body. Keyed by objectID and invalidated by a fingerprint of the three inputs.
-    ///
-    /// Not fenced by the account boundary, and it does not need to be: an entry is returned
-    /// only to the object ID it was stored under, and only while that row's three texts hash
-    /// to the fingerprint it was computed from, so it is the value recomputing would give.
+    /// Window loads warm the data detector's whole-body result alongside the invite
+    /// likelihood. The cheap gate precedes the fingerprint, so most rows pay only the
+    /// substring check. An entry belongs to one object ID and its three source texts,
+    /// including when the read and the warm use different contexts.
     var storedSharedDocumentLinks: [SharedDocumentLink] {
         let chatPreviewText = chatPreviewText
         let bodyText = bodyText
@@ -413,9 +412,9 @@ extension Message {
         }
 
         var hasher = Hasher()
-        hasher.combine(chatPreviewText)
-        hasher.combine(bodyText)
-        hasher.combine(snippet)
+        hasher.combineTranscriptText(chatPreviewText)
+        hasher.combineTranscriptText(bodyText)
+        hasher.combineTranscriptText(snippet)
         let fingerprint = hasher.finalize()
         if let cached = Self.storedSharedDocumentLinksCache.object(forKey: objectID),
            cached.fingerprint == fingerprint {
@@ -452,11 +451,8 @@ extension Message {
     ///   has already read. Asking the flag here again would hash the row's body a second time
     ///   (its memo's fingerprint), on every row, for nearly every row's answer of nil.
     ///
-    /// Memoized like `isLikelyCalendarInvite`, and for the same reason: this runs once per
-    /// row-model mapping on the main actor. The gate runs ahead of the memo, so a row that is no
-    /// invite, nearly every row, never hashes its body for it. Keyed by objectID and invalidated
-    /// by a fingerprint of the two inputs, so an entry is only ever the value recomputing would
-    /// give.
+    /// Window loads warm the note alongside the likelihood. Only an incoming invite
+    /// reaches the fingerprint, which binds the entry to its body and subject.
     func calendarInviteNote(isLikelyCalendarInvite: Bool) -> String? {
         guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else {
             return nil
@@ -465,8 +461,8 @@ extension Message {
         let bodyText = bodyText
         let subject = subject
         var hasher = Hasher()
-        hasher.combine(bodyText)
-        hasher.combine(subject)
+        hasher.combineTranscriptText(bodyText)
+        hasher.combineTranscriptText(subject)
         let fingerprint = hasher.finalize()
         if let cached = Self.calendarInviteNoteCache.object(forKey: objectID),
            cached.fingerprint == fingerprint {
@@ -663,13 +659,23 @@ extension Message {
     }
 
     var outgoingForwardedDisplayContent: ForwardedMessageDisplayContent? {
-        guard isFromMe, isForwardedEmail else {
-            return nil
-        }
+        parsedOutgoingForward?.displayContent()
+    }
 
-        return ForwardedMessageDisplayParser.parseOutgoingForward(
-            from: bodyTextValue ?? snippet
-        )
+    /// The row model's forward card summary before its bubble load finishes. The
+    /// body and date scans belong to this object ID, exact body and detection
+    /// environment. Each display formats the detected Date with the current year
+    /// and hour preference; a detector miss displays the original cleaned header.
+    var parsedOutgoingForward: ForwardedMessageDisplayParser.ParsedForward? {
+        parsedOutgoingForward(memo: .current)
+    }
+
+    func parsedOutgoingForward(
+        in environment: @autoclosure () -> ForwardDateDetectionEnvironment = ForwardDateDetectionEnvironment(),
+        memo: ForwardSummaryMemo
+    ) -> ForwardedMessageDisplayParser.ParsedForward? {
+        guard isFromMe, isForwardedEmail else { return nil }
+        return memo.parsedFields(for: objectID, text: bodyText ?? snippet, environment: environment())
     }
 
     private func normalizedForwardSubject(from subject: String) -> String {

@@ -39,6 +39,86 @@ final class PerformanceRegressionTests: XCTestCase {
         super.tearDown()
     }
 
+    /// The two loads emit ChatInitialLoad and ChatRowMapping for the same 20 SQLite
+    /// rows, first cold and then on a fresh scroll state with the process memos warm.
+    func testPerformance_initialTranscriptColdAndReopened() async throws {
+        let sqlite = TestCoreDataStack(storeKind: .sqlite)
+        let view = sqlite.makeMainQueueViewContext()
+        for newsletter in [false, true] {
+            let conversation = ConversationBuilder().visible().recentlyActive().build(in: view)
+            let id = conversation.id.uuidString
+            let line = newsletter
+                ? "A Montréal edition with a tracked link https://example.test/read?a=1&b=2 and a zero-width mark\u{200B}.\n"
+                : "A personal reply about our next café meeting. Here are the details for tomorrow.\n"
+            let body = String(repeating: line, count: 10_240 / line.utf8.count)
+            for index in 0..<20 {
+                let builder = MessageBuilder().withId("\(id)-\(index)").withBody(body)
+                    .withDate(Date(timeIntervalSince1970: TimeInterval(index))).inConversation(conversation)
+                if newsletter { _ = builder.asNewsletter() }
+                let message = builder.build(in: view)
+                message.cleanedSnippet = newsletter ? body : "Our next café meeting."
+            }
+            try view.save()
+            view.reset()
+            for opened in ["cold", "reopened"] {
+                let state = VirtualScrollState(
+                    conversationId: id, initialWindowPosition: .end, viewContext: view,
+                    makeBackgroundContext: { sqlite.newBackgroundContext() }, autoLoad: false
+                )
+                let start = ProcessInfo.processInfo.systemUptime
+                state.loadInitialMessages()
+                await state.taskManager.waitForCompletion(of: "loadInitial")
+                let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+                XCTAssertEqual(state.visibleMessages.count, 20)
+                let attachment = XCTAttachment(string: "\(id) \(opened) \(elapsed) ms")
+                attachment.name = "20 synthetic \(newsletter ? "newsletters" : "replies") \(opened)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+                state.cleanup()
+                view.reset()
+            }
+        }
+    }
+
+    /// Map the same 20 stored forwards twice, including the real row-model,
+    /// timestamp and signature costs on both passes. Synthetic text only.
+    func testPerformance_remapOutgoingForwards() throws {
+        let sqlite = TestCoreDataStack(storeKind: .sqlite)
+        let context = sqlite.makeMainQueueViewContext()
+        let text = String(repeating: "Résumé of the planning meeting. ", count: 940)
+        for index in 0..<20 {
+            MessageBuilder().fromMe().withId("forward-\(index)").withSubject("Fwd: Schedule")
+                .withBody("""
+                ---------- Forwarded message ---------
+                From: Jamie <jamie@example.test>
+                Date: Tue, Jun 16, 2026 22:15:00 GMT
+                Subject: Schedule \(index)
+
+                \(text)
+                """).build(in: context)
+        }
+        try context.save()
+        context.reset()
+        let request = NSFetchRequest<Message>(entityName: "Message")
+        request.relationshipKeyPathsForPrefetching = ["participants", "participants.person", "attachments"]
+        let messages = try context.fetch(request)
+        XCTAssertEqual(messages.count, 20)
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let first = ChatMessageRowModelMapper.map(messages)
+        let midpoint = ProcessInfo.processInfo.systemUptime
+        let second = ChatMessageRowModelMapper.map(messages)
+        let end = ProcessInfo.processInfo.systemUptime
+        XCTAssertEqual(first.compactMap(\.outgoingForwardedDisplayContent).count, 20)
+        XCTAssertEqual(first, second)
+        let report = String(format: "20 synthetic forwards, %.0f KB/body: cold %.3f ms, warm %.3f ms",
+                            Double(text.utf8.count) / 1000, (midpoint - start) * 1000, (end - midpoint) * 1000)
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Outgoing forward row mapping"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     /// Protects the inbox-open path: fetch active conversations, materialize row snapshots,
     /// and publish the bounded visible list model on a realistically large seeded dataset.
     /// The first iteration runs cold; later iterations re-fetch against registered objects.

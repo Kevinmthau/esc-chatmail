@@ -1,5 +1,6 @@
 import Foundation
 import CoreData
+import os
 
 // MARK: - Row cache and page loading
 
@@ -25,6 +26,48 @@ extension VirtualScrollState {
         }
     }
 
+    /// Only permanent IDs cross to the private queue. A row still unsaved in the view
+    /// context, an evicted memo or a failed warm takes the mapper's ordinary cold path.
+    func warmRows(for messageIDs: [NSManagedObjectID]) async {
+        let savedIDs = messageIDs.filter { !$0.isTemporaryID }
+        guard !savedIDs.isEmpty, !Task.isCancelled else { return }
+        await rowMemoWarmer(savedIDs, makeBackgroundContext(), forwardMemo)
+    }
+
+    /// Run in the requesting task at its priority. The Core Data queue does not carry the
+    /// current Swift task, so relay cancellation into the row loop explicitly.
+    nonisolated static func warmRowMemos(
+        _ messageIDs: [NSManagedObjectID],
+        in context: NSManagedObjectContext,
+        forwardMemo: ForwardSummaryMemo = .current
+    ) async {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        await withTaskCancellationHandler {
+            await context.perform {
+                // A reload can span several history pages. Fetch a page at a time so
+                // cancellation or a large window does not fault every body up front.
+                let batchSize = 50
+                for start in stride(from: 0, to: messageIDs.count, by: batchSize) {
+                    guard !cancelled.withLock({ $0 }) else { return }
+                    let end = min(start + batchSize, messageIDs.count)
+                    let request = NSFetchRequest<Message>(entityName: "Message")
+                    request.predicate = NSPredicate(format: "SELF IN %@", Array(messageIDs[start..<end]))
+                    request.relationshipKeyPathsForPrefetching = ["attachments"]
+                    guard let messages = try? context.fetch(request) else { return }
+                    for message in messages {
+                        guard !cancelled.withLock({ $0 }) else { return }
+                        let isInvite = message.isLikelyCalendarInvite
+                        _ = message.calendarInviteNote(isLikelyCalendarInvite: isInvite)
+                        _ = message.storedSharedDocumentLinks
+                        _ = message.parsedOutgoingForward(memo: forwardMemo)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
     // The original bug was caused by fetching `Message` instances in a background
     // context and then storing those managed objects on `@MainActor` state. We now
     // re-resolve background-fetched object IDs on the viewContext before mapping
@@ -34,13 +77,16 @@ extension VirtualScrollState {
     ) throws -> [ChatMessageRowModel] {
         guard !messageIDs.isEmpty else { return [] }
 
+        let interval = AppSignposts.begin("ChatRowMapping")
+        defer { AppSignposts.end(interval) }
+
         let request = NSFetchRequest<Message>(entityName: "Message")
         request.predicate = NSPredicate(format: "SELF IN %@", messageIDs)
         request.fetchBatchSize = messageIDs.count
         request.relationshipKeyPathsForPrefetching = ["participants", "participants.person", "attachments"]
 
         let fetchedMessages = try viewContext.fetch(request)
-        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages)
+        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo)
         let resolvedRows: [NSManagedObjectID: ChatMessageRowModel] = Dictionary(
             uniqueKeysWithValues: zip(fetchedMessages, fetchedRows).compactMap { message, row in
                 guard !message.isDeleted else { return nil }
@@ -69,14 +115,18 @@ extension VirtualScrollState {
     func resolveRowsReusingCacheThrowing(
         for messageIDs: [NSManagedObjectID]
     ) throws -> [ChatMessageRowModel] {
-        let trustedMessageIDs = Set(messageWindow?.messageIDs ?? [])
-        let uncachedMessageIDs = messageIDs.filter {
-            !trustedMessageIDs.contains($0) || resolvedRowsByID[$0] == nil
-        }
+        let uncachedMessageIDs = uncachedRowsForSlide(messageIDs)
         if !uncachedMessageIDs.isEmpty {
             _ = try resolveRowsOnViewContextThrowing(for: uncachedMessageIDs)
         }
         return messageIDs.compactMap { resolvedRowsByID[$0] }
+    }
+
+    func uncachedRowsForSlide(_ messageIDs: [NSManagedObjectID]) -> [NSManagedObjectID] {
+        let trustedMessageIDs = Set(messageWindow?.messageIDs ?? [])
+        return messageIDs.filter {
+            !trustedMessageIDs.contains($0) || resolvedRowsByID[$0] == nil
+        }
     }
 
     func row(atAbsoluteIndex index: Int) -> ChatMessageRowModel? {
@@ -142,7 +192,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
         resolvedRowsByID[message.objectID] = row
         resolvedRowsByAbsoluteIndex[index] = row
         return row
@@ -210,7 +260,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
         resolvedRowsByID[message.objectID] = row
         return row
     }
@@ -248,7 +298,7 @@ extension VirtualScrollState {
 
         if let registered = viewContext.registeredObject(for: objectID) as? Message,
            !registered.isDeleted {
-            let row = ChatMessageRowModelMapper.map(registered)
+            let row = ChatMessageRowModelMapper.map(registered, forwardMemo: forwardMemo)
             resolvedRowsByID[objectID] = row
             return row
         }
@@ -260,7 +310,7 @@ extension VirtualScrollState {
                 return nil
             }
 
-            let row = ChatMessageRowModelMapper.map(resolved)
+            let row = ChatMessageRowModelMapper.map(resolved, forwardMemo: forwardMemo)
             resolvedRowsByID[objectID] = row
             return row
         } catch {

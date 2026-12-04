@@ -42,6 +42,10 @@ extension VirtualScrollState {
                     self.publishInitialWindow(loadedWindow)
                     return
 
+                case .failure(.cancelled):
+                    self.finishInitialLoadSignpost(outcome: "superseded")
+                    return
+
                 case .failure(let failure):
                     if retryCount < self.maximumAutomaticInitialLoadRetryCount {
                         Log.diagnostic(
@@ -68,7 +72,7 @@ extension VirtualScrollState {
         }
     }
 
-    private func loadInitialWindowAttempt() async -> Result<InitialWindowLoad, InitialLoadAttemptFailure> {
+    private func loadInitialWindowAttempt(warmRereadsRemaining: Int = 2) async -> Result<InitialWindowLoad, InitialLoadAttemptFailure> {
         do {
             let expectedDatasetGeneration = messageDatasetGeneration
             var preferPendingConversationMessages =
@@ -171,6 +175,18 @@ extension VirtualScrollState {
                 )
             }
 
+            if warmRereadsRemaining > 0 {
+                guard ownsInitialPublish else { return .failure(.cancelled) }
+                await warmRows(for: page.messageIDs)
+                guard !Task.isCancelled, ownsInitialPublish else { return .failure(.cancelled) }
+                if expectedDatasetGeneration != messageDatasetGeneration ||
+                    shouldReloadInitialEndWindowForPendingLocalMessages(preferredPendingMessages: preferPendingConversationMessages) {
+                    // Re-read the range and its IDs without spending the fetch-failure retry.
+                    // If merges keep overtaking the warm, map the final fresh page directly.
+                    return await loadInitialWindowAttempt(warmRereadsRemaining: warmRereadsRemaining - 1)
+                }
+            }
+
             let messages: [ChatMessageRowModel]
             do {
                 messages = try resolveRowsOnViewContextThrowing(for: page.messageIDs)
@@ -253,6 +269,10 @@ extension VirtualScrollState {
         return page
     }
 
+    private var ownsInitialPublish: Bool {
+        windowLoadLifecycle == .loadingInitialWindow || (windowLoadLifecycle == .idle && !isInitialLoadComplete)
+    }
+
     private func publishInitialWindow(_ loadedWindow: InitialWindowLoad) {
         // A window load begun while this initial load was in flight (a reply
         // sent under the loading overlay) owns the lifecycle and the
@@ -265,8 +285,6 @@ extension VirtualScrollState {
         // (cancelled mid-flight) must not strand the spinner — an idle
         // lifecycle with the phase still unresolved means nobody else will
         // publish, so this snapshot is better than nothing.
-        let ownsInitialPublish = windowLoadLifecycle == .loadingInitialWindow ||
-            (windowLoadLifecycle == .idle && !isInitialLoadComplete)
         guard ownsInitialPublish else {
             finishInitialLoadSignpost(outcome: "superseded")
             Log.diagnostic(
@@ -328,9 +346,7 @@ extension VirtualScrollState {
         // it does not own. Same rescue: if the owner retired without
         // resolving the phase, report the failure rather than strand the
         // spinner with no Try Again.
-        let ownsFailurePublish = windowLoadLifecycle == .loadingInitialWindow ||
-            (windowLoadLifecycle == .idle && !isInitialLoadComplete)
-        guard ownsFailurePublish else {
+        guard ownsInitialPublish else {
             finishInitialLoadSignpost(outcome: "superseded")
             Log.diagnostic(
                 .chatView,
