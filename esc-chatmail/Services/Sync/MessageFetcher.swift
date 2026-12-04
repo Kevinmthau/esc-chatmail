@@ -574,8 +574,8 @@ final class MessageFetcher: @unchecked Sendable {
     /// Fetches Gmail metadata for a single message.
     ///
     /// Paced like the full GETs (`MessageFetchPacer`): label reconciliation
-    /// makes about one of these for each recent message, against the same
-    /// per-user limit. The client keeps its own retries here (no
+    /// uses these for recent messages whose listings disagree with the store,
+    /// against the same per-user limit. The client keeps its own retries here (no
     /// `maxRetries: 1`), so only the 429 it finally throws reaches the pacer;
     /// the backoff it sleeps before that is what its `RateLimitTracker`
     /// records, as before. A pause longer than the run may wait throws
@@ -587,7 +587,7 @@ final class MessageFetcher: @unchecked Sendable {
             throw APIError.rateLimited(retryAfter: refusal.remaining)
         }
         do {
-            let message = try await apiClient.getMessage(id: id, format: "metadata")
+            let message = try await apiClient.getMessage(id: id, format: "minimal")
             await pacer.recordSuccess()
             return message
         } catch {

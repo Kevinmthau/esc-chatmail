@@ -1,3 +1,4 @@
+import CoreData
 import XCTest
 @testable import esc_chatmail
 
@@ -610,6 +611,225 @@ final class SyncReconciliationTests: XCTestCase {
         XCTAssertEqual(result.cursorUpdate, .unchanged)
     }
 
+    func testReconcileLabelStates_matchingRowsNeedNoGetsAndDisagreementNeedsOne() async throws {
+        let mockAPI = MockGmailAPIClient()
+        let ids = (0..<30).map { "row-\($0)" }
+        mockAPI.setMessageList(ids + ["unstored"])
+        let seedContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder.simple(in: seedContext)
+        for id in ids {
+            _ = MessageBuilder().withId(id).read().inConversation(conversation).build(in: seedContext)
+        }
+        try seedContext.save()
+        mockAPI.listMessagesResponder = { query in
+            guard query.hasPrefix("in:inbox ") || query.hasPrefix("is:unread ") else { return nil }
+            return MessagesListResponse(messages: [], nextPageToken: nil, resultSizeEstimate: 0)
+        }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+        let context = stack.newBackgroundContext()
+        let first = await sut.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(first.outcome, .completed)
+        XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
+        XCTAssertEqual(mockAPI.getMessageCallCount, 0)
+
+        mockAPI.addMessage(GmailMessageBuilder().withId(ids[0]).withLabels([]).build())
+        mockAPI.listMessagesResponder = { query in
+            guard query.hasPrefix("in:inbox ") || query.hasPrefix("is:unread ") else { return nil }
+            let listed = query.hasPrefix("in:inbox ") ? [ids[0]] : []
+            return MessagesListResponse(messages: listed.map { MessageListItem(id: $0, threadId: "t-\($0)") }, nextPageToken: nil, resultSizeEstimate: listed.count)
+        }
+        let second = await sut.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(second.outcome, .completed)
+        XCTAssertEqual(mockAPI.getMessageCalledIds, [ids[0]])
+        XCTAssertEqual(mockAPI.getMessageCalledFormats, ["minimal"])
+        let inbox = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = NSPredicate(format: "id == %@", ids[0])
+            return try context.fetch(request).first!.hasInboxLabel
+        }
+        XCTAssertFalse(inbox, "A listing alone cannot change the stored row")
+    }
+
+    func testLabelListingFailureLeavesThePassIncomplete() async throws {
+        for prefix in ["after:", "in:inbox ", "is:unread "] {
+            let api = MockGmailAPIClient()
+            api.setMessageList(["row"])
+            api.listMessagesResponder = { query in
+                if query.hasPrefix(prefix) { throw APIError.serverError(503) }
+                return nil
+            }
+            let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+            let result = try await sut.reconcileLabelStatesThrowing(
+                in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil
+            )
+            XCTAssertEqual(result.outcome, .incomplete, prefix)
+            XCTAssertEqual(api.getMessageCallCount, 0, prefix)
+        }
+    }
+
+    func testAccountFailureInComparisonListingWinsOverTransientBaseFailure() async throws {
+        let api = MockGmailAPIClient()
+        api.listMessagesResponder = { query in
+            if query.hasPrefix("after:") { throw APIError.serverError(503) }
+            if query.hasPrefix("in:inbox ") { throw APIError.authenticationError }
+            return nil
+        }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        do {
+            _ = try await sut.reconcileLabelStatesThrowing(
+                in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil
+            )
+            XCTFail("The account failed in another concurrent listing")
+        } catch APIError.authenticationError {
+            XCTAssertEqual(api.getMessageCallCount, 0)
+        }
+    }
+
+    func testUndecodableAndDeletedAnswersLeaveTheRowsUntouched() async throws {
+        let api = MockGmailAPIClient()
+        let ids = ["deleted", "malformed"]
+        api.setMessageList(ids)
+        api.getMessageErrors[ids[0]] = APIError.notFound(ids[0])
+        api.getMessageErrors[ids[1]] = APIError.decodingError(CocoaError(.coderReadCorrupt))
+        let seed = stack.makeMainQueueViewContext()
+        for id in ids { _ = MessageBuilder().withId(id).read().build(in: seed) }
+        try seed.save()
+        let context = stack.newBackgroundContext()
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(result.outcome, .completed)
+        XCTAssertEqual(result.diagnostics.skippedChecks, 2)
+        XCTAssertEqual(Set(api.getMessageCalledIds), Set(ids))
+        let changed = await context.perform { context.hasChanges }
+        XCTAssertFalse(changed)
+    }
+
+    func testPendingArchiveQueuedDuringMinimalGETProtectsLocalInboxAtApply() async throws {
+        let api = MockGmailAPIClient()
+        let id = "pending-archive"
+        api.setMessageList([id])
+        let seed = stack.makeMainQueueViewContext()
+        _ = MessageBuilder().withId(id).read().build(in: seed)
+        try seed.save()
+        let context = stack.newBackgroundContext()
+        let actionContext = stack.newBackgroundContext()
+        api.getMessageOperation = { id, _ in
+            try await actionContext.perform {
+                _ = PendingActionBuilder().archive().forMessage(id).withStatus("pending").build(in: actionContext)
+                try actionContext.save()
+            }
+            return GmailMessageBuilder().withId(id).withLabels(["INBOX", "UNREAD"]).build()
+        }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(api.getMessageCalledIds, [id])
+        XCTAssertEqual(result.diagnostics.skippedChecks, 1)
+        let flags = try await context.perform {
+            let row = try XCTUnwrap(context.fetch(Message.fetchRequest()).first)
+            return [row.hasInboxLabel, row.isUnread]
+        }
+        XCTAssertEqual(flags, [false, false])
+    }
+
+    func testNewerUnsavedDuplicateWinsOverAnOlderStoredRow() async throws {
+        let api = MockGmailAPIClient()
+        let id = "duplicate"
+        api.setMessageList([id])
+        let seed = stack.makeMainQueueViewContext()
+        _ = MessageBuilder().withId(id).withDate(Date(timeIntervalSince1970: 1)).read().build(in: seed)
+        try seed.save()
+        // The uniqueness constraint resolves at save. A held run can still contain both candidates.
+        let context = stack.newBackgroundContext()
+        await context.perform {
+            let latest = MessageBuilder().withId(id).withDate(Date(timeIntervalSince1970: 2)).unread().build(in: context)
+            latest.setSystemLabel(.inbox, present: true)
+        }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(result.outcome, .completed)
+        XCTAssertEqual(api.getMessageCallCount, 0)
+    }
+
+    func testFailedLocalLabelProjectionLeavesThePassIncompleteWithoutGETs() async throws {
+        let api = MockGmailAPIClient()
+        api.setMessageList(["recent"])
+        let failing = EntityFetchFailingContext(
+            failingEntityName: "Message", coordinator: stack.persistentContainer.persistentStoreCoordinator
+        )
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: failing, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(result.outcome, .incomplete)
+        XCTAssertEqual(api.getMessageCallCount, 0)
+    }
+
+    func testDetachedStoreLeavesLabelPassIncompleteWithoutGETs() async throws {
+        let api = MockGmailAPIClient()
+        api.setMessageList(["recent"])
+        let detached = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        detached.persistentStoreCoordinator = NSPersistentStoreCoordinator(
+            managedObjectModel: stack.persistentContainer.managedObjectModel
+        )
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: detached, labelIds: [], modificationTransaction: nil)
+        XCTAssertEqual(result.outcome, .incomplete)
+        XCTAssertEqual(api.getMessageCallCount, 0)
+    }
+
+    func testMatchingSQLiteRowsStayUnregistered() async throws {
+        let sqlite = TestCoreDataStack(storeKind: .sqlite)
+        let api = MockGmailAPIClient()
+        let ids = (0..<30).map { "matching-\($0)" }
+        let seed = sqlite.makeMainQueueViewContext()
+        for id in ids { _ = MessageBuilder().withId(id).read().build(in: seed) }
+        try seed.save()
+        api.setMessageList(ids)
+        api.listMessagesResponder = { query in
+            guard !query.hasPrefix("after:") else { return nil }
+            return MessagesListResponse(messages: [], nextPageToken: nil, resultSizeEstimate: 0)
+        }
+        let context = sqlite.newBackgroundContext()
+        await context.perform { context.retainsRegisteredObjects = true }
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        let registered = await context.perform { context.registeredObjects.filter { $0 is Message }.count }
+        XCTAssertEqual(result.outcome, .completed)
+        XCTAssertEqual(api.getMessageCallCount, 0)
+        XCTAssertEqual(registered, 0)
+    }
+
+    func testReconcileLabelStates_accountFailureStopsBeforeNextChunk() async throws {
+        let mockAPI = MockGmailAPIClient()
+        let ids = (0..<25).map { "abort-\($0)" }
+        mockAPI.setMessageList(ids)
+        for id in ids { mockAPI.getMessageErrors[id] = APIError.authenticationError }
+        let seedContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder.simple(in: seedContext)
+        for id in ids {
+            _ = MessageBuilder().withId(id).read().inConversation(conversation).build(in: seedContext)
+        }
+        try seedContext.save()
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+        do {
+            _ = try await sut.reconcileLabelStatesThrowing(in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil)
+            XCTFail("Account failure must abort the run")
+        } catch APIError.authenticationError {
+            XCTAssertLessThanOrEqual(mockAPI.getMessageCallCount, 10)
+            XCTAssertGreaterThan(mockAPI.getMessageCallCount, 0)
+        }
+    }
+
+    func testMissedMessageCheck_propagatesAccountFailure() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.listMessagesError = APIError.authenticationError
+        let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
+        do {
+            _ = try await sut.checkForMissedMessagesThrowing(in: stack.newBackgroundContext(), installTimestamp: Date().timeIntervalSince1970)
+            XCTFail("Account failure must abort the run")
+        } catch APIError.authenticationError {
+            XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
+        }
+    }
+
     func testReconcileLabelStates_fetchesMetadataThroughInjectedClient() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.setMessageList(["message-needs-inbox"])
@@ -652,10 +872,10 @@ final class SyncReconciliationTests: XCTestCase {
             return (isUnread: message.isUnread, labelIds: labelIds)
         }
 
-        XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
+        XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
         XCTAssertEqual(mockAPI.getMessageCallCount, 1)
         XCTAssertEqual(mockAPI.getMessageCalledIds, ["message-needs-inbox"])
-        XCTAssertEqual(mockAPI.getMessageCalledFormats, ["metadata"])
+        XCTAssertEqual(mockAPI.getMessageCalledFormats, ["minimal"])
         XCTAssertEqual(result.outcome, .completed)
         XCTAssertTrue(reconciledState.isUnread)
         XCTAssertTrue(reconciledState.labelIds.contains("INBOX"))
@@ -681,6 +901,7 @@ final class SyncReconciliationTests: XCTestCase {
             .read()
             .inConversation(conversation)
             .build(in: seedContext)
+        _ = MessageBuilder().withId("message-metadata-fails").read().inConversation(conversation).build(in: seedContext)
         try seedContext.save()
 
         let sut = SyncReconciliation(
@@ -870,16 +1091,23 @@ final class SyncReconciliationTests: XCTestCase {
         )
 
         XCTAssertEqual(result.outcome, .incomplete)
-        XCTAssertEqual(mockAPI.listMessagesCallCount, 1)
+        XCTAssertGreaterThanOrEqual(mockAPI.listMessagesCallCount, 1)
+        XCTAssertLessThanOrEqual(mockAPI.listMessagesCallCount, 3)
     }
 
-    func testReconcileLabelStatesWithDiagnosticsIsIncompleteWhenAllMetadataRequestsFail() async {
+    func testReconcileLabelStatesWithDiagnosticsIsIncompleteWhenAllMetadataRequestsFail() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.setMessageList(["message-1", "message-2"])
         mockAPI.getMessageErrors = [
             "message-1": APIError.serverError(500),
             "message-2": APIError.serverError(500)
         ]
+        let seedContext = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder.simple(in: seedContext)
+        for id in ["message-1", "message-2"] {
+            _ = MessageBuilder().withId(id).read().inConversation(conversation).build(in: seedContext)
+        }
+        try seedContext.save()
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(

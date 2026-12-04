@@ -104,7 +104,46 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         XCTAssertEqual(stored.first?.bodyText?.contains("Are you free at noon?"), true, "The body was read from Gmail's base64url")
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
         XCTAssertEqual(fetchCount(of: "m1", format: "full"), 1, "Fetched in full once")
-        XCTAssertEqual(fetchCount(of: "m1", format: "metadata"), 1, "Label reconciliation read its labels")
+        XCTAssertEqual(fetchCount(of: "m1", format: "minimal"), 0, "Matching listings need no label GET")
+    }
+
+    /// The fake exercises the real query and minimal response encoding with synthetic mail.
+    @MainActor
+    func testLabelReconciliation_matchesThirtyRowsThenVerifiesOneDrift() async throws {
+        for index in 0..<30 {
+            mailbox.deliver(makeMessage(id: "recon-\(index)", labels: ["INBOX", "UNREAD"]))
+        }
+        try await runSync()
+        let context = coreDataStack.newBackgroundContext()
+        let reconciliation = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: client, clock: FakeSyncClock()), serverTime: serverTime)
+        let before = mailbox.requests.count
+        let matching = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let matchingRequests = Array(mailbox.requests.dropFirst(before))
+        XCTAssertEqual(matching.outcome, .completed)
+        XCTAssertEqual(matchingRequests.filter { $0.route == .listMessages }.count, 3)
+        XCTAssertEqual(matchingRequests.filter { if case .getMessage = $0.route { return true }; return false }.count, 0)
+
+        try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = NSPredicate(format: "id == %@", "recon-0")
+            let row = try XCTUnwrap(context.fetch(request).first)
+            row.setSystemLabel(.inbox, present: false)
+        }
+        let beforeDrift = mailbox.requests.count
+        let drift = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let driftRequests = Array(mailbox.requests.dropFirst(beforeDrift))
+        XCTAssertEqual(drift.outcome, .completed)
+        XCTAssertEqual(driftRequests.filter { $0.route == .listMessages }.count, 3)
+        let gets = driftRequests.filter { if case .getMessage = $0.route { return true }; return false }
+        XCTAssertEqual(gets.count, 1)
+        XCTAssertEqual(gets.first?.route, .getMessage(id: "recon-0"))
+        XCTAssertEqual(gets.first?.queryItems["format"], "minimal")
+        let repaired = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = NSPredicate(format: "id == %@", "recon-0")
+            return try XCTUnwrap(context.fetch(request).first).hasInboxLabel
+        }
+        XCTAssertTrue(repaired)
     }
 
     /// A message archived in Gmail leaves the inbox at the next run.

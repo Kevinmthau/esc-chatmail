@@ -149,6 +149,15 @@ final class SyncReconciliation: Sendable {
         installTimestamp: TimeInterval,
         listsNewestPageOnly: Bool = false
     ) async -> MissedMessageReconciliationResult {
+        (try? await checkForMissedMessagesThrowing(in: context, installTimestamp: installTimestamp, listsNewestPageOnly: listsNewestPageOnly))
+            ?? MissedMessageReconciliationResult(missingIds: [], diagnostics: SyncReconciliationDiagnostics())
+    }
+
+    func checkForMissedMessagesThrowing(
+        in context: NSManagedObjectContext,
+        installTimestamp: TimeInterval,
+        listsNewestPageOnly: Bool = false
+    ) async throws -> MissedMessageReconciliationResult {
         var diagnostics = SyncReconciliationDiagnostics()
         var cursorUpdate = MissedMessageCursorUpdate.unchanged
 
@@ -213,6 +222,7 @@ final class SyncReconciliation: Sendable {
                 cursorUpdate: cursorUpdate
             )
         } catch let failure as ResumeFailure {
+            try HistoryRecoveryRepair.rethrowIfRunAborting(failure.underlying)
             log.error("Reconciliation check failed", error: failure.underlying)
             // What was listed before the failure is checked as any listing is.
             // The run still records the sync, so the next check lists only from
@@ -228,6 +238,7 @@ final class SyncReconciliation: Sendable {
                 cursorUpdate: failure.cursorUpdate
             )
         } catch {
+            try HistoryRecoveryRepair.rethrowIfRunAborting(error)
             log.error("Reconciliation check failed", error: error)
             return MissedMessageReconciliationResult(missingIds: [], diagnostics: diagnostics)
         }
@@ -806,11 +817,17 @@ final class SyncReconciliation: Sendable {
         labelIds: Set<String>,
         modificationTransaction: ModificationTracker.Transaction?
     ) async -> LabelReconciliationResult {
-        var diagnostics = SyncReconciliationDiagnostics()
+        (try? await reconcileLabelStatesThrowing(in: context, labelIds: labelIds, modificationTransaction: modificationTransaction))
+            ?? LabelReconciliationResult(diagnostics: SyncReconciliationDiagnostics(), outcome: .incomplete)
+    }
 
-        guard !Task.isCancelled else {
-            return LabelReconciliationResult(diagnostics: diagnostics, outcome: .incomplete)
-        }
+    func reconcileLabelStatesThrowing(
+        in context: NSManagedObjectContext,
+        labelIds: Set<String>,
+        modificationTransaction: ModificationTracker.Transaction?
+    ) async throws -> LabelReconciliationResult {
+        var diagnostics = SyncReconciliationDiagnostics()
+        try Task.checkCancellation()
 
         do {
             // Query recent messages (last 24 hours)
@@ -818,38 +835,52 @@ final class SyncReconciliation: Sendable {
             let epochSeconds = Int(oneDayAgo.timeIntervalSince1970)
             let query = "after:\(epochSeconds) -label:spam -label:drafts -label:trash"
 
-            let (recentMessageIds, _) = try await messageFetcher.listMessages(
-                query: query,
-                maxResults: 100
-            )
-
-            guard !recentMessageIds.isEmpty else {
-                log.debug("No recent messages to reconcile labels for")
-                return LabelReconciliationResult(diagnostics: diagnostics, outcome: .completed)
+            async let base = labelPage(query, limit: 100)
+            async let inbox = labelPage("in:inbox " + query, limit: 150)
+            async let unread = labelPage("is:unread " + query, limit: 150)
+            let pages = await (base, inbox, unread)
+            // A transient failure on one listing must not swallow an account failure on another.
+            for case .failure(let error) in [pages.0, pages.1, pages.2] {
+                try HistoryRecoveryRepair.rethrowIfRunAborting(error)
             }
-
+            try Task.checkCancellation()
+            let recentMessageIds = try pages.0.get()
             diagnostics.labelMessagesChecked = recentMessageIds.count
-            log.debug("Reconciling labels for \(recentMessageIds.count) recent messages")
-
-            // Step 1: Fetch Gmail metadata in parallel with bounded concurrency
-            let metadataSummary: MetadataFetchSummary
-            do {
-                metadataSummary = try await fetchGmailMetadataInParallel(messageIds: recentMessageIds)
-            } catch let error as MetadataFetchFailure {
-                diagnostics.metadataFetchFailures = error.failureCount
-                log.error("Label reconciliation failed", error: error.underlyingError)
-                return LabelReconciliationResult(diagnostics: diagnostics, outcome: .incomplete)
+            let inboxIDs = Set(try pages.1.get())
+            let unreadIDs = Set(try pages.2.get())
+            let candidates = try await context.perform {
+                let rows = try LabelReconciliationRow.fetch(ids: recentMessageIds, in: context)
+                let targets = try PendingActionTargets.liveTargetMessageIDs(in: context)
+                let grouped = Dictionary(grouping: rows, by: { $0.id })
+                var nominated: [String: NSManagedObjectID] = [:]
+                for (id, messages) in grouped {
+                    if messages.count > 1 {
+                        self.log.error("Duplicate Message id \(hashed: id) in local DB during reconciliation; keeping most recent")
+                    }
+                    let preferred = messages.max {
+                        ($0.localModifiedAt ?? $0.internalDate) < ($1.localModifiedAt ?? $1.internalDate)
+                    }!
+                    guard !HistoryProcessor.hasPendingLocalModification(at: preferred.localModifiedAt),
+                          !targets.contains(id) else { continue }
+                    if preferred.hasInboxLabel != inboxIDs.contains(id) || preferred.isUnread != unreadIDs.contains(id) {
+                        nominated[id] = preferred.objectID
+                    }
+                }
+                return nominated
             }
+            try Task.checkCancellation()
+            let metadataSummary = try await fetchGmailMetadataInParallel(messageIds: Array(candidates.keys))
             diagnostics.metadataFetchFailures = metadataSummary.failureCount
             diagnostics.skippedChecks += metadataSummary.deletedCount
 
             // Step 2: Process mismatches (local messages fetched inside context.perform for thread safety)
             let stats = await processReconciliationMismatches(
                 gmailMetadata: metadataSummary.metadata,
-                messageIds: recentMessageIds,
+                objectIDs: candidates,
                 context: context,
                 modificationTransaction: modificationTransaction
             )
+            try Task.checkCancellation()
             diagnostics.skippedChecks += stats.skippedChecks
             diagnostics.driftFound = stats.driftFound
             diagnostics.driftRepaired = stats.driftRepaired
@@ -861,15 +892,27 @@ final class SyncReconciliation: Sendable {
             }
 
             let outcome: LabelReconciliationOutcome =
-                metadataSummary.failureCount == 0 && !stats.processingFailed && !Task.isCancelled
+                metadataSummary.failureCount == 0 && !stats.processingFailed
                 ? .completed
                 : .incomplete
             return LabelReconciliationResult(diagnostics: diagnostics, outcome: outcome)
-        } catch is CancellationError {
-            return LabelReconciliationResult(diagnostics: diagnostics, outcome: .incomplete)
         } catch {
+            if let failure = error as? MetadataFetchFailure {
+                diagnostics.metadataFetchFailures = failure.failureCount
+                try HistoryRecoveryRepair.rethrowIfRunAborting(failure.underlyingError)
+            }
+            try HistoryRecoveryRepair.rethrowIfRunAborting(error)
             log.error("Label reconciliation failed", error: error)
             return LabelReconciliationResult(diagnostics: diagnostics, outcome: .incomplete)
+        }
+    }
+
+    private func labelPage(_ query: String, limit: Int) async -> Result<[String], Error> {
+        do {
+            let page = try await messageFetcher.listMessages(query: query, maxResults: limit)
+            return .success(page.messageIds)
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -883,7 +926,7 @@ final class SyncReconciliation: Sendable {
     /// Result of fetching Gmail metadata - either successful metadata or an error
     private enum MetadataFetchResult {
         case success(GmailMetadata)
-        case deleted(String)  // Message ID that was deleted
+        case unavailable(String)  // Terminal answer for this ID. Preserve the local row.
         case error(String, Error)  // Message ID and the error
     }
 
@@ -909,6 +952,7 @@ final class SyncReconciliation: Sendable {
         let messageFetcher = self.messageFetcher
 
         for chunk in chunks {
+            try Task.checkCancellation()
             let results = await withTaskGroup(of: MetadataFetchResult.self) { group -> [MetadataFetchResult] in
                 for messageId in chunk {
                     group.addTask {
@@ -921,10 +965,8 @@ final class SyncReconciliation: Sendable {
                                 isUnread: labelIds.contains("UNREAD")
                             ))
                         } catch let error as APIError {
-                            // Only treat 404 (notFound) as "deleted"
-                            if case .notFound = error {
-                                return .deleted(messageId)
-                            }
+                            if case .notFound = error { return .unavailable(messageId) }
+                            if case .decodingError = error { return .unavailable(messageId) }
                             // All other API errors (rate limit, auth, server errors) are transient
                             return .error(messageId, error)
                         } catch {
@@ -945,10 +987,11 @@ final class SyncReconciliation: Sendable {
                 switch result {
                 case .success(let metadata):
                     allMetadata[metadata.messageId] = metadata
-                case .deleted(let messageId):
+                case .unavailable(let messageId):
                     deletedCount += 1
-                    log.debug("Message \(messageId) was deleted from Gmail, skipping reconciliation")
+                    log.debug("Message \(messageId) has no usable label response, skipping reconciliation")
                 case .error(let messageId, let error):
+                    try HistoryRecoveryRepair.rethrowIfRunAborting(error)
                     transientErrors.append((messageId, error))
                 }
             }
@@ -983,48 +1026,30 @@ final class SyncReconciliation: Sendable {
     /// Returns stats and conversation ObjectIDs that were modified
     private func processReconciliationMismatches(
         gmailMetadata: [String: GmailMetadata],
-        messageIds: [String],
+        objectIDs: [String: NSManagedObjectID],
         context: NSManagedObjectContext,
         modificationTransaction: ModificationTracker.Transaction?
     ) async -> ReconciliationStats {
-        // Capture only Sendable data for the closure
+        guard !gmailMetadata.isEmpty else { return ReconciliationStats() }
         let gmailData = gmailMetadata
 
         let (stats, conversationObjectIDs): (ReconciliationStats, [NSManagedObjectID]) = await context.perform {
             var stats = ReconciliationStats()
             var modifiedConversationIDs: [NSManagedObjectID] = []
 
-            // Fetch local messages inside context.perform for thread safety
-            let messageRequest = Message.fetchRequest()
-            messageRequest.predicate = NSPredicate(format: "id IN %@", messageIds)
-            messageRequest.relationshipKeyPathsForPrefetching = ["conversation"]
-            messageRequest.fetchBatchSize = 50
-
-            let localMessages: [Message]
+            var localMessageDict: [String: Message] = [:]
             do {
-                localMessages = try context.fetch(messageRequest)
+                try CoreDataStack.requireAttachedStore(in: context)
+                for (id, objectID) in objectIDs where gmailData[id] != nil {
+                    let object = try context.registeredObject(for: objectID) ?? context.existingObject(with: objectID)
+                    if let message = object as? Message, !message.isDeleted, message.id == id {
+                        localMessageDict[id] = message
+                    }
+                }
             } catch {
                 Log.error("Failed to fetch local messages for label reconciliation", category: .sync, error: error)
                 stats.processingFailed = true
                 return (stats, modifiedConversationIDs)
-            }
-
-            let groupedMessages = Dictionary(grouping: localMessages, by: { $0.id })
-            var localMessageDict: [String: Message] = [:]
-            localMessageDict.reserveCapacity(groupedMessages.count)
-
-            for (id, messages) in groupedMessages {
-                if messages.count > 1 {
-                    self.log.error("Duplicate Message id \(hashed: id) in local DB during reconciliation; keeping most recent")
-                }
-
-                let preferred = messages.max { lhs, rhs in
-                    let lhsDate = lhs.localModifiedAt ?? lhs.internalDate
-                    let rhsDate = rhs.localModifiedAt ?? rhs.internalDate
-                    return lhsDate < rhsDate
-                } ?? messages[0]
-
-                localMessageDict[id] = preferred
             }
 
             // A live pending action still has to change these in Gmail, so
