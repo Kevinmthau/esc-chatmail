@@ -28,11 +28,18 @@ private final class ChatMessagesSession: ObservableObject {
         )
         self.scrollState = scrollState
         self.messageBubbleLoader = chatDependencies.content.makeMessageBubbleLoader()
+        let pinsContentEndWhileHidden: Bool
+        if #available(iOS 18.0, *) {
+            pinsContentEndWhileHidden = true
+        } else {
+            pinsContentEndWhileHidden = false
+        }
         self.coordinator = ChatMessagesCoordinator(
             scrollState: scrollState,
             viewModel: viewModel,
             chatDependencies: chatDependencies,
             initialPresentationAnchor: .bottom,
+            pinsContentEndWhileHidden: pinsContentEndWhileHidden,
             onInitialReveal: onInitialReveal
         )
 
@@ -113,8 +120,7 @@ struct ChatMessagesView: View {
         // `onInitialReveal` is taken with the session, once for the chat's
         // life, like the rest of the session's inputs: how the transcript was
         // revealed (`ChatMessagesCoordinator.InitialRevealOutcome`). The app
-        // passes none; the hosted reveal test does
-        // (`ChatTranscriptRevealHostedTests`).
+        // records a signpost; the hosted reveal test also reads it.
         _session = StateObject(
             wrappedValue: ChatMessagesSession(
                 conversation: conversation,

@@ -46,6 +46,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         let coordinator = ChatMessagesCoordinator(
             initialPresentationAnchor: .top,
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowRequests.append(knownTotalCount)
             },
@@ -100,6 +101,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         let coordinator = ChatMessagesCoordinator(
             initialPresentationAnchor: .top,
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowRequests.append(knownTotalCount)
             },
@@ -157,6 +159,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
 
         let coordinator = ChatMessagesCoordinator(
             initialPresentationAnchor: .top,
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowRequests.append(knownTotalCount)
             },
@@ -253,6 +256,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -398,6 +402,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -1839,6 +1844,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 if hasUserTakenOver {
                     unexpectedRestart.fulfill()
@@ -2981,6 +2987,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -3027,6 +3034,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -3089,6 +3097,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var groupingRequests: [[String]] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -3148,6 +3157,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var groupingRequests: [[String]] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -3192,6 +3202,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowKnownCounts.append(knownTotalCount)
             },
@@ -3263,6 +3274,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowKnownCounts.append(knownTotalCount)
             },
@@ -3331,6 +3343,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 loadLatestWindowCount += 1
                 latestWindowKnownCounts.append(knownTotalCount)
@@ -3429,6 +3442,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 if isRejectingLatestLoads {
                     unexpectedLatestLoad.fulfill()
@@ -3584,6 +3598,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -3646,6 +3661,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -3721,6 +3737,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 latestWindowKnownCounts.append(knownTotalCount)
             },
@@ -5534,6 +5551,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { knownTotalCount in
                 if isRejectingPassiveLatestLoads {
                     unexpectedPassiveLatestLoad.fulfill()
@@ -5627,6 +5645,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 if isRejectingPostDisappearLoads {
                     unexpectedPostDisappearLatestLoad.fulfill()
@@ -5681,6 +5700,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -5796,6 +5816,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 loadLatestWindowCount += 1
             },
@@ -5900,6 +5921,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in
                 if isRejectingLatestLoads {
                     unexpectedLatestLoad.fulfill()
@@ -5959,6 +5981,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -6036,6 +6059,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -7084,6 +7108,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
 
         let coordinator = ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -9410,6 +9435,69 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(waits, [4_000_000_000, 500_000_000, 1_000_000_000])
     }
 
+    func testInitialReveal_confirmationAfterAProbe_waitsOnlyTheRestOfTheMinimum() async throws {
+        var clock: TimeInterval = 100
+        var waits: [UInt64] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            pinsContentEndWhileHidden: true,
+            sleep: { nanos in waits.append(nanos); clock += Double(nanos) / 1_000_000_000 },
+            now: { clock }
+        )
+        appear(coordinator, rows: rows) { _ in }
+        let check = coordinator.initialAnchorGeometryCheckID
+        reportParkedTestGeometry(coordinator, isBottomAnchorVisible: false,
+                                 isNewestRowRealized: false, contentMinY: Self.contentEndMinY) { _ in }
+        await waitUntil { coordinator.initialAnchorGeometryCheckID != check }
+        await confirmInitialBottomAnchor(coordinator, contentMinY: Self.contentEndMinY,
+                                         contentHeight: Self.parkedTestContentHeight,
+                                         viewportHeight: Self.parkedTestViewportHeight)
+        XCTAssertEqual(waits.count, 3)
+        XCTAssertEqual(Double(waits[2]) / 1_000_000_000, 0.10, accuracy: 0.001)
+    }
+
+    func testInitialReveal_nudgeReturnWithNoReport_rechecksAfterTwoFrames() async throws {
+        var waits: [UInt64] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            pinsContentEndWhileHidden: true, sleep: { waits.append($0) }
+        )
+        appear(coordinator, rows: rows) { _ in }
+        let check = coordinator.initialAnchorGeometryCheckID
+        reportParkedTestGeometry(coordinator, isBottomAnchorVisible: false,
+                                 isNewestRowRealized: false, contentMinY: Self.contentEndMinY) { _ in }
+        await waitUntil { coordinator.initialAnchorGeometryCheckID != check }
+        XCTAssertEqual(waits, [UInt64(UIConfig.postSendLayoutCommitDelay * 1_000_000_000),
+                               UInt64(2 * UIConfig.postSendLayoutCommitDelay * 1_000_000_000)])
+    }
+
+    func testInitialReveal_firstVisibleReport_stillWaitsTheMinimumFromThePassStart() async throws {
+        var clock: TimeInterval = 100
+        var waits: [UInt64] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            pinsContentEndWhileHidden: true,
+            sleep: { nanos in waits.append(nanos); clock += Double(nanos) / 1_000_000_000 },
+            now: { clock }
+        )
+        appear(coordinator, rows: rows) { _ in }
+        clock += 0.02
+        await confirmInitialBottomAnchor(coordinator)
+        XCTAssertEqual(waits.count, 1)
+        XCTAssertEqual(Double(waits[0]) / 1_000_000_000, 0.13, accuracy: 0.001)
+    }
+
+    func testInitialReveal_withoutPinnedEnd_keepsTheFullConfirmation() async throws {
+        var clock: TimeInterval = 100
+        var waits: [UInt64] = []
+        let (coordinator, rows) = try makeParkedTestCoordinator(
+            pinsContentEndWhileHidden: false,
+            sleep: { nanos in waits.append(nanos); clock += Double(nanos) / 1_000_000_000 },
+            now: { clock }
+        )
+        appear(coordinator, rows: rows) { _ in }
+        clock += 0.12
+        await confirmInitialBottomAnchor(coordinator)
+        XCTAssertEqual(waits, [UInt64(UIConfig.initialScrollDelay * 1_000_000_000)])
+    }
+
     // MARK: - Reveal outcome
 
     /// A pass that sees the anchor and the newest row through its
@@ -9623,6 +9711,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let rows = messages.map { ChatMessageRowModelMapper.map($0) }
         let coordinator = ChatMessagesCoordinator(
             initialPresentationAnchor: .top,
+            pinsContentEndWhileHidden: false,
             loadLatestWindowIfNeeded: { _ in },
             markConversationAsReadIfNeeded: {},
             initializeReplyingTo: { _ in },
@@ -9644,6 +9733,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     }
 
     private func makeParkedTestCoordinator(
+        pinsContentEndWhileHidden: Bool = false,
         sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         now: @escaping ChatMessagesCoordinator.Now = {
             ProcessInfo.processInfo.systemUptime
@@ -9656,6 +9746,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             "second@example.com"
         ])
         let coordinator = makeUnreadCoordinator(
+            pinsContentEndWhileHidden: pinsContentEndWhileHidden,
             markConversationAsReadIfNeeded: {},
             markUnreadInboxMessagesAsReadIfNeeded: { _ in },
             sleep: sleep,
@@ -9815,6 +9906,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     }
 
     private func makeUnreadCoordinator(
+        pinsContentEndWhileHidden: Bool = false,
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void,
         markedUnreadInboxMessageIDs: (([NSManagedObjectID]) -> [NSManagedObjectID])? = nil,
@@ -9835,6 +9927,7 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void = { _ in }
     ) -> ChatMessagesCoordinator {
         ChatMessagesCoordinator(
+            pinsContentEndWhileHidden: pinsContentEndWhileHidden,
             loadLatestWindowIfNeeded: loadLatestWindowIfNeeded,
             markConversationAsReadIfNeeded: markConversationAsReadIfNeeded,
             markUnreadInboxMessagesAsReadIfNeeded: markUnreadInboxMessagesAsReadIfNeeded,

@@ -107,6 +107,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         /// every offscreen geometry report, and by the pass's watchdog when
         /// no report has revealed the pass within
         /// `initialRevealWatchdogGrace` of it.
+        let startedAt: TimeInterval
         let revealDeadline: TimeInterval
         /// When `handleBottomAnchorGeometryUpdate` last ran during this pass,
         /// for the watchdog's log line: it tells a geometry signal that went
@@ -146,7 +147,8 @@ final class ChatMessagesCoordinator: ObservableObject {
         /// is logged (`ChatTranscriptRealizationPolicy.nudgeLog`).
         var realizationNudgesIssued = 0
 
-        init(revealDeadline: TimeInterval) {
+        init(startedAt: TimeInterval, revealDeadline: TimeInterval) {
+            self.startedAt = startedAt
             self.revealDeadline = revealDeadline
         }
     }
@@ -355,11 +357,12 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// sharing it would consume and reorder their calls.
     private let watchdogSleep: Sleep
     private let now: Now
+    private let pinsContentEndWhileHidden: Bool
     private let initialPresentationAnchor: InitialPresentationAnchor
     /// Told how each reveal happened, right after `isReadyToShow` became
     /// true for it (`InitialRevealOutcome`). Once per reveal: an empty
     /// conversation's reveal and the pass a first message restarts are two.
-    /// The app passes nothing; the hosted reveal test reads it.
+    /// The app signposts it; the hosted reveal test reads it.
     private let onInitialReveal: @MainActor (InitialRevealOutcome) -> Void
     private let taskManager = ViewModelTaskManager()
     /// The one writer of `isReadyToShow`: the transcript is revealed exactly
@@ -506,6 +509,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         viewModel: ChatViewModel,
         chatDependencies: ChatDependencies,
         initialPresentationAnchor: InitialPresentationAnchor,
+        pinsContentEndWhileHidden: Bool,
         announcer: ChatAnnouncer? = nil,
         sleep: @escaping Sleep = ChatMessagesCoordinator.systemSleep,
         now: @escaping Now = { ProcessInfo.processInfo.systemUptime },
@@ -558,12 +562,14 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
+        self.pinsContentEndWhileHidden = pinsContentEndWhileHidden
         self.initialPresentationAnchor = initialPresentationAnchor
         self.onInitialReveal = onInitialReveal
     }
 
     init(
         initialPresentationAnchor: InitialPresentationAnchor = .bottom,
+        pinsContentEndWhileHidden: Bool,
         loadLatestWindowIfNeeded: @escaping LatestWindowLoader,
         markConversationAsReadIfNeeded: @escaping () -> Void,
         markUnreadInboxMessagesAsReadIfNeeded: @escaping ([NSManagedObjectID]) -> Void = { _ in },
@@ -606,6 +612,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         self.sleep = sleep
         self.watchdogSleep = watchdogSleep
         self.now = now
+        self.pinsContentEndWhileHidden = pinsContentEndWhileHidden
         self.initialPresentationAnchor = initialPresentationAnchor
         self.onInitialReveal = onInitialReveal
     }
@@ -1368,7 +1375,10 @@ final class ChatMessagesCoordinator: ObservableObject {
             // bare Task.yield() sampled the first, possibly unconverged
             // layout pass of a lazy scroll-to-tail and burned the budget
             // within a couple of commits.
-            await sleep(UInt64(UIConfig.initialScrollDelay * 1_000_000_000))
+            let recheckDelay = probeKind == .realizationNudge
+                ? 2 * UIConfig.postSendLayoutCommitDelay
+                : UIConfig.initialScrollDelay
+            await sleep(UInt64(recheckDelay * 1_000_000_000))
             guard !Task.isCancelled,
                   let self,
                   self.isInitialProbePending(attempt: nextAttempt) else {
@@ -2507,8 +2517,9 @@ final class ChatMessagesCoordinator: ObservableObject {
 
         // The one place a pass starts. Everything it records begins at its
         // initial value because it begins in a new `InitialPass`.
-        let revealDeadline = now() + Self.initialAnchorRevealTimeLimit
-        initialRevealState = .pending(InitialPass(revealDeadline: revealDeadline))
+        let startedAt = now()
+        let revealDeadline = startedAt + Self.initialAnchorRevealTimeLimit
+        initialRevealState = .pending(InitialPass(startedAt: startedAt, revealDeadline: revealDeadline))
         initialAnchorGeometryCheckID = UUID()
         Log.diagnostic(
             .chatView,
@@ -2588,8 +2599,12 @@ final class ChatMessagesCoordinator: ObservableObject {
         pass.phase = .confirmingVisibility
         initialRevealState = .pending(pass)
         let scrollAttempts = pass.scrollAttempts
+        let confirmationDelay = pinsContentEndWhileHidden
+            ? max(2 * UIConfig.postSendLayoutCommitDelay,
+                  pass.startedAt + UIConfig.initialRevealMinimumHiddenTime - now())
+            : UIConfig.initialScrollDelay
         taskManager.run(TaskKey.initialGeometryCheck) { [weak self, sleep] in
-            await sleep(UInt64(UIConfig.initialScrollDelay * 1_000_000_000))
+            await sleep(UInt64(confirmationDelay * 1_000_000_000))
             guard !Task.isCancelled,
                   let self,
                   case .pending(let currentPass) = self.initialRevealState,

@@ -100,6 +100,11 @@ struct ChatView: View {
                     source: source,
                     initialMode: .original
                 )
+            },
+            onInitialReveal: { outcome in
+                ChatViewPerformanceSignposts.revealOutcome(
+                    conversationID: conversation.id.uuidString, outcome: outcome
+                )
             }
         )
         // The Mac header's name capsule, in a bar under the toolbar. On the transcript, so the
