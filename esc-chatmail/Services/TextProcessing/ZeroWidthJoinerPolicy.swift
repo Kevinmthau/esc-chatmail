@@ -10,7 +10,11 @@ enum ZeroWidthJoinerPolicy {
         return visibleNonASCII(previous) && visibleNonASCII(next)
     }
 
-    static func clean(_ text: String) -> String {
+    static func clean(
+        _ text: String,
+        preceding: Unicode.Scalar? = nil,
+        following: Unicode.Scalar? = nil
+    ) -> String {
         let scalars = text.unicodeScalars
         guard scalars.contains(where: { scalar in
             switch scalar.value {
@@ -19,7 +23,7 @@ enum ZeroWidthJoinerPolicy {
             }
         }) else { return text }
         var result = String.UnicodeScalarView()
-        var previous: Unicode.Scalar?
+        var previous = preceding
         var index = scalars.startIndex
         while index < scalars.endIndex {
             let scalar = scalars[index]
@@ -28,7 +32,7 @@ enum ZeroWidthJoinerPolicy {
             switch scalar.value {
             case 0x200B, 0xFEFF: keep = false
             case 0x200C, 0x200D:
-                let next = nextIndex < scalars.endIndex ? scalars[nextIndex] : nil
+                let next = nextIndex < scalars.endIndex ? scalars[nextIndex] : following
                 keep = keepsJoiner(previous: previous, next: next)
             default: keep = true
             }

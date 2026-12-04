@@ -579,9 +579,9 @@
       "expected": "No idea 🤦‍♀️"
     },
     {
-      "id": "persian_zwnj",
-      "notes": "Preserve meaningful joiners.",
-      "inputHTML": "<div>می‌خواهم</div>",
+      "id": "persian_zwnj_across_inline_markup",
+      "notes": "Inline formatting can split a word at its zero-width non-joiner.",
+      "inputHTML": "<div>می<span>&zwnj;</span>خواهم</div>",
       "expected": "می‌خواهم"
     },
     {
