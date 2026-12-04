@@ -1412,10 +1412,11 @@ final class ChatViewModelTests: XCTestCase {
             .withBody("Original forward body")
             .inConversation(conversation)
             .build(in: context)
-        _ = deps.htmlContentHandler.saveHTML(
-            "<html><body><p>Forwarded HTML body</p></body></html>",
+        XCTAssertNotNil(deps.htmlContentHandler.saveHTML(
+            "<html><body><p>Forwarded HTML body</p><img src='CID:Inline%40example.com'></body></html>",
             for: message.id
-        )
+        ))
+        defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
 
         let firstRegularAttachmentID = "attachment-regular-1"
         let secondRegularAttachmentID = "attachment-regular-2"
@@ -1468,7 +1469,7 @@ final class ChatViewModelTests: XCTestCase {
             .withFilename("inline.png")
             .withMimeType("image/png")
             .withLocalURL(inlinePath)
-            .withContentId("cid-inline")
+            .withContentId("INLINE@example.com")
             .downloaded()
             .forMessage(message)
             .build(in: context)
@@ -1488,7 +1489,7 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertTrue(context.forwardedPlainTextBody.contains("Original forward body"))
         XCTAssertTrue(context.forwardedHTMLBody?.contains("Forwarded HTML body") == true)
         XCTAssertEqual(context.forwardedInlineAttachmentInfos.count, 1)
-        XCTAssertEqual(context.forwardedInlineAttachmentInfos.first?.contentId, "cid-inline")
+        XCTAssertEqual(context.forwardedInlineAttachmentInfos.first?.contentId, "INLINE@example.com")
         XCTAssertEqual(
             context.forwardedInlineAttachmentInfos.first?.localURL,
             inlinePath
@@ -1516,11 +1517,13 @@ final class ChatViewModelTests: XCTestCase {
             .inConversation(conversation)
             .build(in: context)
         let attachmentID = "legacy-inline"
+        XCTAssertNotNil(deps.htmlContentHandler.saveHTML("<img src='CID:Inline%40example.com'>", for: message.id))
+        defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
         _ = AttachmentBuilder()
             .withId(attachmentID)
             .withFilename("inline.png")
             .withMimeType("image/png")
-            .withContentId("inline@example.com")
+            .withContentId("INLINE@example.com")
             .withLocalURL(
                 AttachmentPaths.originalPath(idOrUUID: attachmentID, ext: "png")
             )
@@ -1550,6 +1553,118 @@ final class ChatViewModelTests: XCTestCase {
             viewModel.sendErrorAlert?.message,
             "inline.png is still being prepared. Wait for it to finish before sending."
         )
+    }
+
+    func testSetMessageToForward_entityEncodedReferencedImage_keepsContentIDAndInlineMIME() async throws {
+        let authSession = makeTestAuthSession(userEmail: "me@example.com")
+        let deps = makeDependencies(authSession: authSession)
+        let context = deps.viewContext
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let message = MessageBuilder().withId(UUID().uuidString).inConversation(conversation).build(in: context)
+        let source = "<img src='&#99;id:logo&#64;example.com'>"
+        XCTAssertNotNil(deps.htmlContentHandler.saveHTML(source, for: message.id))
+        defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
+
+        AttachmentPaths.setupDirectories()
+        let parts = [("logo", "png", "image/png", "logo@example.com"),
+                     ("report", "pdf", "application/pdf", "f_lrosxhxg0")]
+        var paths: [String] = []
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        for (name, ext, mimeType, contentID) in parts {
+            let path = AttachmentPaths.originalPath(messageId: message.id, attachmentId: name, ext: ext)
+            XCTAssertTrue(AttachmentPaths.saveData(Data(name.utf8), to: path))
+            paths.append(path)
+            _ = AttachmentBuilder().withId(name).withFilename("\(name).\(ext)").withMimeType(mimeType)
+                .withContentId(contentID).withLocalURL(path).downloaded().forMessage(message).build(in: context)
+        }
+
+        let chat = ChatViewModel(conversation: conversation, chatDependencies: deps.makeChatDependencies())
+        chat.setMessageToForward(message)
+        guard case .forwardCompose(let forward) = chat.destination else { return XCTFail("Expected forward compose") }
+        let compose = ComposeViewModel(mode: .forward(forward), dependencies: deps.makeComposeDependencies())
+        compose.setupForMode()
+        defer { compose.attachmentManager.clear() }
+        XCTAssertEqual(compose.attachments.map(\.filename), ["report.pdf"])
+
+        let api = MockGmailAPIClient()
+        let service = GmailSendService(viewContext: context, apiClient: api, authSession: authSession)
+        let builder = OutboundAttachmentContextBuilder(viewContext: context)
+        _ = try await service.sendNew(
+            to: ["recipient@example.com"], body: forward.forwardedPlainTextBody, htmlBody: forward.forwardedHTMLBody,
+            attachmentInfos: builder.buildSendAttachments(from: compose.attachments).map(\.info),
+            inlineAttachmentInfos: builder.buildInlineAttachmentInfos(from: compose.attachmentManager.inlineAttachments),
+            messageId: MimeBuilder.messageId(forOptimisticMessageID: message.id), beforeTransmission: {}
+        )
+
+        let raw = try XCTUnwrap(api.sendMessageCalls.first?.rawMessage)
+        let mime = try FakeGmailMIME.messagePart(of: XCTUnwrap(Data(base64UrlEncoded: raw)), partId: "")
+        let related = try XCTUnwrap(mime.parts?.first { $0.mimeType == "multipart/related" })
+        let alternative = try XCTUnwrap(related.parts?.first { $0.mimeType == "multipart/alternative" })
+        let html = try XCTUnwrap(alternative.parts?.first { $0.mimeType == "text/html" }?.body?.data)
+        let htmlBytes = try XCTUnwrap(Data(base64UrlEncoded: html))
+        XCTAssertTrue(String(decoding: htmlBytes, as: UTF8.self).contains(source))
+        let logo = try XCTUnwrap(related.parts?.first { $0.filename == "logo.png" })
+        XCTAssertEqual(logo.headers?.first { $0.name == "Content-ID" }?.value, "<logo@example.com>")
+        XCTAssertEqual(logo.headers?.first { $0.name == "Content-Disposition" }?.value, "inline; filename=\"logo.png\"")
+        let report = try XCTUnwrap(mime.parts?.first { $0.filename == "report.pdf" })
+        XCTAssertEqual(report.headers?.first { $0.name == "Content-Disposition" }?.value, "attachment; filename=\"report.pdf\"")
+        XCTAssertNil(report.headers?.first { $0.name == "Content-ID" })
+    }
+
+    func testSetMessageToForward_gmailComposedFileWithUnreferencedContentID_isRegularAttachment() {
+        assertContentIDFileIsRegular(html: "<p>No inline resources</p>")
+    }
+
+    func testSetMessageToForward_noStoredHTML_contentIDFileIsRegular() {
+        assertContentIDFileIsRegular(html: nil)
+    }
+
+    func testSetMessageToForward_failedDownloadOfUnreferencedContentIDFile_opensDraftNotAlert() async throws {
+        let deps = makeDependencies(authSession: makeTestAuthSession(userEmail: "me@example.com"))
+        let context = deps.viewContext
+        let conversation = ConversationBuilder().withDisplayName("Test").visible().recentlyActive().build(in: context)
+        let message = MessageBuilder().withId(UUID().uuidString).withSubject("Forward").withAttachments().inConversation(conversation).build(in: context)
+        XCTAssertNotNil(deps.htmlContentHandler.saveHTML("<p>Attached</p>", for: message.id))
+        defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
+        _ = AttachmentBuilder().withId("missing").withFilename("file.pdf").withMimeType("application/pdf")
+            .withContentId("f_lrosxhxg0").forMessage(message).build(in: context)
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: deps.makeChatDependencies(
+            downloadAttachmentForForwarding: { _ in }
+        ))
+        viewModel.isModalShownOverApp = { false }
+        viewModel.setMessageToForward(message)
+        await (try XCTUnwrap(viewModel.forwardPreparationTask)).value
+        guard case .forwardCompose(let forward) = viewModel.destination else { return XCTFail("Expected forward compose") }
+        XCTAssertNil(viewModel.sendErrorAlert)
+        XCTAssertTrue(forward.forwardedInlineAttachmentInfos.isEmpty)
+        let compose = ComposeViewModel(mode: .forward(forward), dependencies: deps.makeComposeDependencies())
+        compose.setupForMode()
+        XCTAssertEqual(compose.skippedForwardAttachmentCount, 1)
+        XCTAssertTrue(compose.attachments.isEmpty)
+    }
+
+    private func assertContentIDFileIsRegular(html: String?, file: StaticString = #filePath, line: UInt = #line) {
+        let deps = makeDependencies(authSession: makeTestAuthSession(userEmail: "me@example.com"))
+        let context = deps.viewContext
+        let conversation = ConversationBuilder().withDisplayName("Test").visible().recentlyActive().build(in: context)
+        let message = MessageBuilder().withId(UUID().uuidString).withSubject("Forward").inConversation(conversation).build(in: context)
+        if let html {
+            XCTAssertNotNil(deps.htmlContentHandler.saveHTML(html, for: message.id), file: file, line: line)
+        }
+        defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
+        AttachmentPaths.setupDirectories()
+        let path = AttachmentPaths.originalPath(messageId: message.id, attachmentId: "file", ext: "pdf")
+        XCTAssertTrue(AttachmentPaths.saveData(Data("pdf".utf8), to: path), file: file, line: line)
+        defer { AttachmentPaths.deleteFile(at: path) }
+        _ = AttachmentBuilder().withId("file").withFilename("file.pdf").withMimeType("application/pdf")
+            .withContentId("f_lrosxhxg0").withLocalURL(path).downloaded().forMessage(message).build(in: context)
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: deps.makeChatDependencies())
+        viewModel.setMessageToForward(message)
+        guard case .forwardCompose(let forward) = viewModel.destination else {
+            return XCTFail("Expected forward compose", file: file, line: line)
+        }
+        XCTAssertTrue(forward.forwardedInlineAttachmentInfos.isEmpty, file: file, line: line)
+        XCTAssertEqual(forward.forwardedRegularAttachments.count, 1, file: file, line: line)
     }
 
     /// Attachments download only when asked for, so a forward of a message the chat never
