@@ -7,9 +7,10 @@ extension Attachment {
     }
 
     @NSManaged public var id: String?
-    /// The immutable, message-scoped Gmail MIME part proven during group recovery.
+    /// The immutable Gmail MIME part and its position among this message’s files.
     /// History and file paths keep using the original attachment ID.
     @NSManaged public var gmailPartID: String?
+    @NSManaged public var gmailPartOrdinal: NSNumber?
     @NSManaged public var contentId: String?
     @NSManaged public var filename: String
     @NSManaged public var mimeType: String
@@ -34,6 +35,14 @@ extension Attachment {
     @NSManaged public var width: Int16
     @NSManaged public var height: Int16
     @NSManaged public var message: Message?
+
+    func recordGmailPosition(_ position: GmailAttachmentSource.Position?) {
+        guard let position, gmailPartID == nil || gmailPartID == position.partID else { return }
+        if gmailPartID == nil { gmailPartID = position.partID }
+        if gmailPartOrdinal?.intValue != position.ordinal {
+            gmailPartOrdinal = NSNumber(value: position.ordinal)
+        }
+    }
 
     /// Whether this is a locally-created attachment (not yet synced)
     var isLocalAttachment: Bool {

@@ -992,6 +992,8 @@ final class AttachmentDownloader: ObservableObject {
             let apiClient = self.apiClient
             let downloadToken = sourcePart?.attachmentID ?? attachmentId
             let expectedPartID = sourcePart?.partID ?? attachmentInfo.partID
+            var recoveredPosition = sourcePart?.position
+            let rememberPosition: @MainActor @Sendable (GmailAttachmentSource.Position) -> Void = { recoveredPosition = $0 }
             let transfer: Result<URL, Error>
             do {
                 transfer = .success(try await AttachmentTransferDeadline.run(
@@ -1015,19 +1017,14 @@ final class AttachmentDownloader: ObservableObject {
                         guard message.id == messageId, let payload = message.payload,
                               let source = GmailAttachmentSource(payload: payload) else { throw error }
                         await self.recordForwardSource(source, messageID: messageId, generation: generation)
-                        let replacement: String?
-                        if let expectedPartID {
-                            replacement = source.parts.first {
-                                $0.partID == expectedPartID && $0.metadata == metadata && !$0.attachmentID.hasPrefix("local_")
-                            }?.attachmentID
-                        } else {
-                            replacement = source.uniqueDownloadToken(for: metadata)
-                        }
-                        guard let token = replacement, token != downloadToken else { throw error }
+                        guard let part = source.downloadPart(for: metadata, expectedPartID: expectedPartID),
+                              part.attachmentID != downloadToken else { throw error }
                         try Task.checkCancellation()
-                        return try await apiClient.downloadAttachmentFile(
-                            messageId: messageId, attachmentId: token, into: attachmentsDirectory
+                        let file = try await apiClient.downloadAttachmentFile(
+                            messageId: messageId, attachmentId: part.attachmentID, into: attachmentsDirectory
                         )
+                        await rememberPosition(part.position)
+                        return file
                     }
                 })
             } catch {
@@ -1198,6 +1195,7 @@ final class AttachmentDownloader: ObservableObject {
                 return
             }
 
+            let savedPosition = recoveredPosition
             let saveSucceeded = await context.perform {
                 guard !generation.isCancelled else { return false }
                 guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
@@ -1206,6 +1204,7 @@ final class AttachmentDownloader: ObservableObject {
 
                 context.refresh(attachmentInContext, mergeChanges: true)
                 guard attachmentInContext.id == attachmentId else { return false }
+                if processedResult.savedOriginal { attachmentInContext.recordGmailPosition(savedPosition) }
 
                 if restoresEvictedOriginal {
                     // The original is back beside its preview: the row stays `downloaded` with its

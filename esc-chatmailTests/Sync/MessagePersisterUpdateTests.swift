@@ -2378,6 +2378,8 @@ final class MessagePersisterUpdateTests: XCTestCase {
         let source = await downloader.downloadAttachmentForForwarding(row)
         context.refresh(row, mergeChanges: true)
         XCTAssertEqual(source?.parts.map(\.attachmentID), ["newest"])
+        XCTAssertEqual(row.gmailPartID, source?.parts.first?.partID)
+        XCTAssertEqual(row.gmailPartOrdinal?.intValue, 0)
         XCTAssertEqual(AttachmentPaths.loadData(from: row.readableLocalURLValue), bytes)
         XCTAssertEqual(row.readableLocalURLValue, path)
         XCTAssertFalse(row.originalEvicted)

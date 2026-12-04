@@ -26,6 +26,7 @@ final class AttachmentPartIDMigrationTests: XCTestCase {
             let directory = try XCTUnwrap(Bundle.main.url(forResource: "ESCChatmail", withExtension: "momd"))
             let model = try XCTUnwrap(NSManagedObjectModel(contentsOf: directory.appendingPathComponent("ESCChatmail 10.mom")))
             XCTAssertNil(model.entitiesByName["Attachment"]?.attributesByName["gmailPartID"])
+            XCTAssertNil(model.entitiesByName["Attachment"]?.attributesByName["gmailPartOrdinal"])
             let container = NSPersistentContainer(name: "HistoricalMailbox", managedObjectModel: model)
             let coordinator = container.persistentStoreCoordinator
             let store = try coordinator.addPersistentStore(type: .sqlite, at: url, options: [NSPersistentHistoryTrackingKey: true])
@@ -73,7 +74,7 @@ final class AttachmentPartIDMigrationTests: XCTestCase {
         XCTAssertEqual(store.identifier, identifier)
         let context = container.viewContext
         let request = NSFetchRequest<Attachment>(entityName: "Attachment")
-        request.predicate = NSPredicate(format: "gmailPartID == nil")
+        request.predicate = NSPredicate(format: "gmailPartID == nil AND gmailPartOrdinal == nil")
         XCTAssertEqual(try context.count(for: request), attachmentCount)
         XCTAssertEqual(try context.count(for: Message.fetchRequest()), ScaleStoreShape.s1.messageCount)
         request.predicate = NSPredicate(format: "id == %@", token)
@@ -83,9 +84,12 @@ final class AttachmentPartIDMigrationTests: XCTestCase {
         XCTAssertEqual(row.readablePreviewURLValue, preview)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(AttachmentPaths.fullURL(for: row.readableLocalURLValue))), Data("original".utf8))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(AttachmentPaths.fullURL(for: row.readablePreviewURLValue))), Data("preview".utf8))
-        row.gmailPartID = "1.2"
+        row.recordGmailPosition(.init(partID: "1.2", ordinal: 0))
         try context.save()
         context.reset()
+        let saved = try XCTUnwrap(context.fetch(request).first)
+        XCTAssertEqual(saved.gmailPartID, "1.2")
+        XCTAssertEqual(saved.gmailPartOrdinal?.intValue, 0)
         try container.persistentStoreCoordinator.remove(store)
 
         let after = try StoreSchemaInspection.indexNames(inStoreAt: url)

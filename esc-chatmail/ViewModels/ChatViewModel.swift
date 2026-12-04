@@ -1009,7 +1009,7 @@ final class ChatViewModel: ObservableObject {
                 return
             }
             var complete = true
-            if let source, source.hasEqualMetadataRemoteParts {
+            if let source, !source.parts.isEmpty {
                 let restore = self.restoreMissingForwardParts
                 complete = await Task { await restore(message, source) }.value
             }

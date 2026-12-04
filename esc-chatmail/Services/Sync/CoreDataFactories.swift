@@ -347,6 +347,7 @@ struct AttachmentFactory {
             throw CoreDataError.entityCreationFailed("Attachment")
         }
         attachment.setValue(info.id, forKey: "id")
+        attachment.recordGmailPosition(info.sourcePosition)
         attachment.setValue(info.contentId, forKey: "contentId")
         attachment.setValue(info.filename, forKey: "filename")
         attachment.setValue(info.mimeType, forKey: "mimeType")

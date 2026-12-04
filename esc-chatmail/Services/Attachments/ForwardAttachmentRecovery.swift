@@ -17,36 +17,37 @@ enum ForwardAttachmentRecovery {
         in context: NSManagedObjectContext,
         busyRows: Set<NSManagedObjectID>
     ) throws -> [Item] {
-        let groups = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
+        let groups = Dictionary(grouping: source.parts, by: \.metadata)
         let currentTokens = Set(source.parts.map(\.attachmentID))
-        let rows = message.attachmentsForForwarding.filter { !($0.id ?? "").hasPrefix("local_") }
+        let rows = message.attachmentsForForwarding
         let rowsByMetadata = Dictionary(grouping: rows, by: GmailAttachmentSource.Metadata.init)
-        var rowsByToken: [String: Attachment] = [:]
-        for row in rows {
-            if let id = row.id, !id.isEmpty { rowsByToken[id] = row }
-        }
         var required: [(Attachment, GmailAttachmentSource.Part)] = []
-        for (metadata, parts) in groups where parts.count > 1 {
+        for (metadata, parts) in groups {
             let matching = rowsByMetadata[metadata] ?? []
-            // A file's storage token can expire. Its MIME part ID still belongs
-            // to the same part after a relaunch, even if the original was evicted.
+            let partsByID = Dictionary(uniqueKeysWithValues: parts.map { ($0.partID, $0) })
+            let partsByToken = Dictionary(uniqueKeysWithValues: parts.map { ($0.attachmentID, $0) })
             var rowsByPartID: [String: Attachment] = [:]
             for row in matching {
-                if let partID = row.gmailPartID { rowsByPartID[partID] = row }
-            }
-            for part in parts where rowsByPartID[part.partID] == nil {
-                if let row = rowsByToken[part.attachmentID], row.gmailPartID == nil,
-                   GmailAttachmentSource.Metadata(row) == metadata {
-                    row.gmailPartID = part.partID
-                    rowsByPartID[part.partID] = row
+                let part = row.gmailPartID.flatMap { partsByID[$0] } ?? row.id.flatMap { partsByToken[$0] }
+                if let part {
+                    row.recordGmailPosition(part.position)
+                    if row.gmailPartID == part.partID { rowsByPartID[part.partID] = row }
                 }
             }
-            guard matching.count < parts.count || matching.contains(where: ForwardAttachmentDownloadPolicy.needsDownload) else {
+            let parts = parts.filter { !$0.attachmentID.hasPrefix("local_") }
+            let remoteRows = matching.filter { row in
+                guard let id = row.id else { return false }
+                return !id.isEmpty && !id.hasPrefix("local_")
+            }
+            if parts.count == 1, remoteRows.count == 1 {
+                remoteRows[0].recordGmailPosition(parts[0].position)
+            }
+            guard parts.count > 1 else { continue }
+            guard remoteRows.count < parts.count || remoteRows.contains(where: ForwardAttachmentDownloadPolicy.needsDownload) else {
                 continue
             }
-            var vacant = matching.filter { row in
-                guard let id = row.id, !id.isEmpty else { return false }
-                return row.gmailPartID == nil && !currentTokens.contains(id) && !busyRows.contains(row.objectID) &&
+            var vacant = remoteRows.filter { row in
+                row.gmailPartID == nil && !currentTokens.contains(row.id ?? "") && !busyRows.contains(row.objectID) &&
                     row.localURL == nil && row.previewURL == nil && !row.originalEvicted
             }
             for part in parts {
@@ -61,7 +62,7 @@ enum ForwardAttachmentRecovery {
                 } else {
                     row = try AttachmentFactory.create(from: part.info, for: message, in: context)
                 }
-                if row.gmailPartID == nil { row.gmailPartID = part.partID }
+                row.recordGmailPosition(part.position)
                 required.append((row, part))
             }
         }

@@ -59,8 +59,14 @@ struct GmailAttachmentSource: Sendable {
         }
     }
 
-    struct Part: Sendable {
+    struct Position: Sendable {
         let partID: String
+        let ordinal: Int
+    }
+
+    struct Part: Sendable {
+        let position: Position
+        var partID: String { position.partID }
         let info: AttachmentInfo
         var attachmentID: String { info.id }
         let metadata: Metadata
@@ -68,32 +74,21 @@ struct GmailAttachmentSource: Sendable {
 
     let parts: [Part]
 
-    var hasEqualMetadataRemoteParts: Bool {
-        var seen = Set<Metadata>()
-        return parts.contains { !$0.attachmentID.hasPrefix("local_") && !seen.insert($0.metadata).inserted }
-    }
-
     init?(payload: MessagePart) {
-        var parts: [Part] = []
-        var partIDs = Set<String>()
-        var attachmentIDs = Set<String>()
-        var complete = true
-        MessageProcessor.visitAttachmentParts(in: payload, includeInlineBytes: false) { part, info in
-            guard let partID = part.partId, partIDs.insert(partID).inserted,
-                  !info.id.isEmpty, attachmentIDs.insert(info.id).inserted else {
-                complete = false
-                return
-            }
-            parts.append(Part(partID: partID, info: info, metadata: Metadata(info)))
+        let files = MessageProcessor.extractAttachments(from: payload, includeInlineBytes: false)
+        let parts = files.compactMap { info -> Part? in
+            guard let position = info.sourcePosition else { return nil }
+            return Part(position: position, info: info, metadata: Metadata(info))
         }
-        guard complete else { return nil }
+        guard parts.count == files.count else { return nil }
         self.parts = parts
     }
 
     /// A stored remote row of this immutable message can map by metadata
     /// only if exactly one of its remote source parts has that metadata.
-    func uniqueDownloadToken(for metadata: Metadata) -> String? {
+    func downloadPart(for metadata: Metadata, expectedPartID: String?) -> Part? {
         let matches = parts.filter { !$0.attachmentID.hasPrefix("local_") && $0.metadata == metadata }
-        return matches.count == 1 ? matches[0].attachmentID : nil
+        if let expectedPartID { return matches.first { $0.partID == expectedPartID } }
+        return matches.count == 1 ? matches[0] : nil
     }
 }

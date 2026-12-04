@@ -529,7 +529,15 @@ extension Message {
     /// as removable chips, after the parts whose source order is known.
     func attachmentsForForwarding(using source: GmailAttachmentSource?) -> [Attachment] {
         let candidates = attachmentsForForwarding
-        guard let source, !candidates.isEmpty else { return candidates }
+        guard let source else {
+            guard candidates.contains(where: { $0.gmailPartOrdinal != nil }) else { return candidates }
+            // Legacy candidates already have deterministic storage-ID order.
+            // Swift’s stable sort leaves them in that order after known parts.
+            return candidates.sorted {
+                ($0.gmailPartOrdinal?.intValue ?? .max) < ($1.gmailPartOrdinal?.intValue ?? .max)
+            }
+        }
+        guard !candidates.isEmpty else { return [] }
         let partsByID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.attachmentID, $0) })
         let partsByMIMEID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.partID, $0) })
         let byMetadata = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
@@ -562,9 +570,8 @@ extension Message {
                 ?? rows.first
         }
         guard !ambiguous.isEmpty else { return ordered }
-        // An empty obsolete slot contributes no file if every source part of
-        // its group has its own readable original. Preserve every cached or
-        // otherwise unresolved candidate.
+        // When every source part is present, an unproven preview contributes
+        // no original to the draft. Its row and thumbnail stay in the cache.
         let complete = Set(byMetadata.compactMap { metadata, parts in
             parts.allSatisfy { part in
                 rowsByPart[part.partID]?.contains { row in
@@ -574,8 +581,9 @@ extension Message {
             } ? metadata : nil
         })
         return ordered + ambiguous.filter { row in
-            row.isLocalAttachment || row.localURL != nil || row.previewURL != nil || row.originalEvicted ||
-                !complete.contains(GmailAttachmentSource.Metadata(row))
+            if row.isLocalAttachment || !complete.contains(GmailAttachmentSource.Metadata(row)) { return true }
+            guard let original = AttachmentPaths.fullURL(for: row.localURL) else { return false }
+            return FileManager.default.fileExists(atPath: original.path)
         }
     }
 

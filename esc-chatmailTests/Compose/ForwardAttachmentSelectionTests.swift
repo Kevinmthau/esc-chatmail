@@ -24,6 +24,22 @@ final class ForwardAttachmentSelectionTests: XCTestCase {
         XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 3)
     }
 
+    func testStaleOriginalPathAndLivePreviewStayUnresolvedUntilEverySourcePartIsAvailable() throws {
+        let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("b", "BBBB")])
+        let preview = AttachmentPaths.previewPath(messageId: message.id, attachmentId: "obsolete")
+        XCTAssertTrue(AttachmentPaths.saveData(Data("thumbnail".utf8), to: preview))
+        defer { (paths + [preview]).forEach { AttachmentPaths.deleteFile(at: $0) } }
+        let stale = AttachmentBuilder().withId("obsolete").withFilename("report.pdf").withMimeType("application/pdf")
+            .withByteSize(4).withLocalURL(AttachmentPaths.originalPath(messageId: message.id, attachmentId: "obsolete", ext: "pdf"))
+            .downloaded().forMessage(message).build(in: try XCTUnwrap(message.managedObjectContext))
+        stale.previewURL = preview
+        let source = try makeSource(["b", "a"])
+        XCTAssertEqual(message.attachmentsForForwarding(using: source).compactMap(\.id), ["b", "a"])
+        AttachmentPaths.deleteFile(at: paths[0])
+        XCTAssertEqual(message.attachmentsForForwarding(using: source).compactMap(\.id), ["b", "a", "obsolete"])
+        XCTAssertEqual(AttachmentPaths.loadData(from: stale.readablePreviewURLValue), Data("thumbnail".utf8))
+    }
+
     func testTwoIntentionalPartsWithIdenticalBytes_forwardBothInMIMEOrder() throws {
         let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "AAAA")])
         defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }

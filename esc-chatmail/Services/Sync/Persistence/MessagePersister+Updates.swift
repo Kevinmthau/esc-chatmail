@@ -472,7 +472,6 @@ extension MessagePersister {
             }
             let currentHasInboxLabel = existingMessage.hasInboxLabel
 
-            var existingAttachmentIds = Set(existingMessage.attachmentsArray.compactMap(\.id))
             var existingContentIds = Set(
                 existingMessage.attachmentsArray.compactMap { EmailDocument.normalizedContentID($0.contentId) }
             )
@@ -483,7 +482,8 @@ extension MessagePersister {
             context.processPendingChanges()
 
             // Rebuild after dedup so the sets reflect current state.
-            existingAttachmentIds = Set(existingMessage.attachmentsArray.compactMap(\.id))
+            let existingRowsByID = Dictionary(grouping: existingMessage.attachmentsArray, by: \.id)
+            var existingAttachmentIds = Set(existingRowsByID.keys.compactMap { $0 })
             let optimisticAttachmentMatchPlan = self.optimisticLocalAttachmentMatchPlan(
                 for: processedMessage.attachmentInfo,
                 in: existingMessage.attachmentsArray
@@ -492,11 +492,22 @@ extension MessagePersister {
             // Reserve rows whose IDs are still present in this read, even if the
             // corresponding part appears later in the source's order.
             let incomingIDs = Set(processedMessage.attachmentInfo.map(\.id))
-            let oldRemoteRows = existingMessage.attachmentsArray.filter { row in
-                guard let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), !incomingIDs.contains(id) else { return false }
-                return EmailDocument.normalizedContentID(row.contentId) == nil
+            let partsByID = Dictionary(uniqueKeysWithValues: processedMessage.attachmentInfo.compactMap { info in
+                info.sourcePosition.map { ($0.partID, info) }
+            })
+            var remainingRows: [GmailAttachmentSource.Metadata: [Attachment]] = [:]
+            for row in existingMessage.attachmentsArray {
+                guard let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), !incomingIDs.contains(id) else { continue }
+                let metadata = GmailAttachmentSource.Metadata(row)
+                if let partID = row.gmailPartID, !partsByID.isEmpty {
+                    if let part = partsByID[partID], GmailAttachmentSource.Metadata(part) == metadata {
+                        row.recordGmailPosition(part.sourcePosition)
+                        existingAttachmentIds.insert(part.id)
+                    }
+                } else if metadata.contentID == nil {
+                    remainingRows[metadata, default: []].append(row)
+                }
             }
-            var remainingRows = Dictionary(grouping: oldRemoteRows, by: GmailAttachmentSource.Metadata.init)
 
             // Build fingerprint set for inline-data attachments to prevent
             // re-adding the same content under a new deterministic ID.
@@ -532,6 +543,9 @@ extension MessagePersister {
                 }
 
                 if existingAttachmentIds.contains(attachmentInfo.id) {
+                    for row in existingRowsByID[attachmentInfo.id] ?? [] {
+                        row.recordGmailPosition(attachmentInfo.sourcePosition)
+                    }
                     continue
                 }
 
@@ -1132,6 +1146,7 @@ extension MessagePersister {
 
     nonisolated func reconcileOptimisticLocalAttachment(_ attachment: Attachment, with attachmentInfo: AttachmentInfo) {
         attachment.id = attachmentInfo.id
+        attachment.recordGmailPosition(attachmentInfo.sourcePosition)
         attachment.filename = attachmentInfo.filename
         attachment.mimeType = attachmentInfo.mimeType
         attachment.contentId = attachmentInfo.contentId

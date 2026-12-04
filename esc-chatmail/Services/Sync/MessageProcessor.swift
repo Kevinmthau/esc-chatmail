@@ -1013,13 +1013,25 @@ class MessageProcessor: @unchecked Sendable {
         return false
     }
     
-    private static func extractAttachments(from payload: MessagePart) -> [AttachmentInfo] {
+    static func extractAttachments(from payload: MessagePart, includeInlineBytes: Bool = true) -> [AttachmentInfo] {
         var attachments: [AttachmentInfo] = []
-        var seenIDs = Set<String>()
-        visitAttachmentParts(in: payload, includeInlineBytes: true) { _, info in
-            if seenIDs.insert(info.id).inserted {
-                attachments.append(info)
+        var tokens = Set<String>()
+        var partIDs = Set<String>()
+        var complete = true
+        visitAttachmentParts(in: payload, includeInlineBytes: includeInlineBytes) { part, attachment in
+            let newToken = tokens.insert(attachment.id).inserted
+            var info = attachment
+            if let id = part.partId, partIDs.insert(id).inserted, !info.id.isEmpty, newToken {
+                info.sourcePosition = .init(partID: id, ordinal: attachments.count)
+            } else {
+                complete = false
             }
+            if newToken { attachments.append(info) }
+        }
+        // A malformed identity must not turn a sibling into proof of a known
+        // part. Still ingest the files that older versions would have kept.
+        if !complete {
+            for index in attachments.indices { attachments[index].sourcePosition = nil }
         }
         return attachments
     }
@@ -1027,7 +1039,7 @@ class MessageProcessor: @unchecked Sendable {
     /// Sync and recovery must agree on which MIME leaves are files. Recovery
     /// needs their identities and order, so it skips decoding embedded files
     /// whenever Gmail already supplied their size.
-    static func visitAttachmentParts(
+    private static func visitAttachmentParts(
         in part: MessagePart,
         includeInlineBytes: Bool,
         visit: (MessagePart, AttachmentInfo) -> Void
@@ -1163,6 +1175,7 @@ struct AttachmentInfo: Sendable {
     let size: Int
     let contentId: String?
     let inlineData: Data?
+    var sourcePosition: GmailAttachmentSource.Position?
 
     init(
         id: String,

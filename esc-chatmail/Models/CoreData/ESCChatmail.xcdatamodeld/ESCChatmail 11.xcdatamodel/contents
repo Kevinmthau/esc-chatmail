@@ -12,6 +12,7 @@
         <attribute name="contentId" optional="YES" attributeType="String"/>
         <attribute name="filename" attributeType="String"/>
         <attribute name="gmailPartID" optional="YES" attributeType="String"/>
+        <attribute name="gmailPartOrdinal" optional="YES" attributeType="Integer 64" usesScalarValueType="NO"/>
         <attribute name="height" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
         <attribute name="id" optional="YES" attributeType="String"/>
         <attribute name="localURL" optional="YES" attributeType="String"/>
