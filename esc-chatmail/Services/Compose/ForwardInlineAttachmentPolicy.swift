@@ -12,6 +12,12 @@ enum ForwardInlineAttachmentPolicy {
         // libxml's HTML reader knows HTML4 entities. Shield ampersands so callbacks receive
         // the original attribute spelling, then decode once using the HTML5 attribute rules.
         if hasEntities { html = html.replacingOccurrences(of: "&", with: "&amp;") }
+        return scanHTML(html, candidates: candidates, hasEntities: hasEntities, isConditionalFragment: false)
+    }
+
+    private static func scanHTML(
+        _ html: String, candidates: Set<String>, hasEntities: Bool, isConditionalFragment: Bool
+    ) -> Set<String> {
         guard let length = Int32(exactly: html.utf8.count) else { return candidates }
         let scan = ResourceScan(candidates: candidates, shieldedAmpersands: hasEntities)
         var sax = htmlSAXHandler()
@@ -31,6 +37,13 @@ enum ForwardInlineAttachmentPolicy {
             scan.styleBytes?.append(contentsOf: UnsafeBufferPointer(start: bytes, count: Int(length)))
         }
         sax.cdataBlock = sax.characters
+        if !isConditionalFragment {
+            sax.comment = { context, bytes in
+                guard let context, let bytes else { return }
+                let scan = Unmanaged<ResourceScan>.fromOpaque(context).takeUnretainedValue()
+                scan.readConditionalComment(bytes)
+            }
+        }
         guard let parser = htmlCreatePushParserCtxt(
             &sax, Unmanaged.passUnretained(scan).toOpaque(), nil, 0, nil, XML_CHAR_ENCODING_UTF8
         ) else { return candidates }
@@ -41,6 +54,11 @@ enum ForwardInlineAttachmentPolicy {
         // HTML5 names such as svg/use are reported as unknown by HTML4 but still deliver
         // their attributes. Keep the prior disposition if a truncated or refused parse may
         // have lost a resource.
+        // A conditional often contains only the closing half of an Outlook table. SAX
+        // still delivered its start tags even if their enclosing element lived outside it.
+        if isConditionalFragment, parser.pointee.lastError.code == XML_ERR_TAG_NAME_MISMATCH.rawValue {
+            return scan.inline
+        }
         guard scan.inline == candidates || result == 0 || result == XML_HTML_UNKNOWN_TAG.rawValue
                 || result == XML_ERR_ATTRIBUTE_REDEFINED.rawValue else { return candidates }
         return scan.inline
@@ -58,6 +76,28 @@ enum ForwardInlineAttachmentPolicy {
         init(candidates: Set<String>, shieldedAmpersands: Bool) {
             self.candidates = candidates
             self.shieldedAmpersands = shieldedAmpersands
+        }
+
+        // Only a complete downlevel-hidden Office conditional makes comment text markup.
+        // A downlevel-revealed branch is already visible to the outer HTML parser.
+        private static let officeConditional = try! NSRegularExpression(
+            pattern: #"\A\s*\[if\s+(?=[^\]]*\b(?:mso|vml|ie)\b)[^\]]+\]>([\s\S]*)<!\[endif\]\s*\z"#,
+            options: .caseInsensitive
+        )
+
+        func readConditionalComment(_ bytes: UnsafePointer<xmlChar>) {
+            guard ignoredElement == nil, inline != candidates else { return }
+            var first = bytes
+            while first.pointee != 0, first.pointee <= 0x20 { first += 1 }
+            guard first.pointee == UInt8(ascii: "[") else { return }
+            let comment = String(cString: first)
+            let source = comment as NSString
+            guard let match = Self.officeConditional.firstMatch(in: comment, range: NSRange(location: 0, length: source.length)) else { return }
+            let body = source.substring(with: match.range(at: 1))
+            // The outer pass already shielded the ampersands in this source.
+            inline.formUnion(ForwardInlineAttachmentPolicy.scanHTML(
+                body, candidates: candidates.subtracting(inline), hasEntities: shieldedAmpersands, isConditionalFragment: true
+            ))
         }
 
         func start(_ tag: String, attributes: UnsafeMutablePointer<UnsafePointer<xmlChar>?>?) {
@@ -165,7 +205,7 @@ enum ForwardInlineAttachmentPolicy {
         // Match comments and quoted CSS strings as whole tokens: url(...) text inside them
         // does not load a resource. Quoted @import values also name a resource.
         private static let cssTokens = try! NSRegularExpression(
-            pattern: #"/\*[\s\S]*?(?:\*/|\z)|"(?:\\[\s\S]|[^"\\])*+"|'(?:\\[\s\S]|[^'\\])*+'|@import\s+(?:"((?:\\[\s\S]|[^"\\])*+)"|'((?:\\[\s\S]|[^'\\])*+)')|(?<![\w-])url\(\s*(?:"((?:\\[\s\S]|[^"\\])*+)"|'((?:\\[\s\S]|[^'\\])*+)'|((?:\\[\s\S]|[^()\s\\])*+))\s*\)"#,
+            pattern: #"/\*[\s\S]*?(?:\*/|\z)|"(?:\\[\s\S]|[^"\\])*+"|'(?:\\[\s\S]|[^'\\])*+'|@import\s+(?:"((?:\\[\s\S]|[^"\\])*+)"|'((?:\\[\s\S]|[^'\\])*+)')|(?<![\w-])url\(\s*(?:"((?:\\[\s\S]|[^"\\])*+)"|'((?:\\[\s\S]|[^'\\])*+)'|((?:\\[\s\S]|[^()\s\\])*+))\s*\)|(?<![\w-])(?:-webkit-)?image-set\(|[(),]"#,
             options: .caseInsensitive
         )
 
@@ -179,14 +219,45 @@ enum ForwardInlineAttachmentPolicy {
             }
             guard couldLoadURL else { return }
             let string = source as NSString
+            var imageSetScopes: [Bool] = []
+            var candidateStart: Int?
             Self.cssTokens.enumerateMatches(in: source, range: NSRange(location: 0, length: string.length)) { match, _, _ in
                 guard let match else { return }
-                for index in 1..<match.numberOfRanges where match.range(at: index).location != NSNotFound {
-                    let url = string.substring(with: match.range(at: index))
-                    self.readURL(Self.unescapedCSSURL(url)[...])
+                let token = string.substring(with: match.range)
+                let end = NSMaxRange(match.range)
+                // A quoted string is a URL only at the beginning of an image-set candidate,
+                // allowing whitespace and comments there. Strings in type(...) are descriptors.
+                if let start = candidateStart {
+                    let gap = NSRange(location: start, length: match.range.location - start)
+                    if string.rangeOfCharacter(from: Self.cssNonWhitespace, options: [], range: gap).location == NSNotFound {
+                        if token.hasPrefix("/*") {
+                            candidateStart = end
+                            return
+                        }
+                        if token.first == "\"" || token.first == "'" {
+                            self.readURL(Self.unescapedCSSURL(String(token.dropFirst().dropLast()))[...])
+                        }
+                    }
+                }
+                candidateStart = nil
+                switch token {
+                case "(": imageSetScopes.append(false)
+                case ")": _ = imageSetScopes.popLast()
+                case ",": candidateStart = imageSetScopes.last == true ? end : nil
+                default:
+                    if token.hasSuffix("(") { // The only named opening token is (prefixed) image-set.
+                        imageSetScopes.append(true)
+                        candidateStart = end
+                    }
+                    for index in 1..<match.numberOfRanges where match.range(at: index).location != NSNotFound {
+                        let url = string.substring(with: match.range(at: index))
+                        self.readURL(Self.unescapedCSSURL(url)[...])
+                    }
                 }
             }
         }
+
+        private static let cssNonWhitespace = CharacterSet(charactersIn: " \t\n\r\u{c}").inverted
 
         private static let cssEscape = try! NSRegularExpression(
             pattern: #"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\f\r ])?|(\r\n|[\r\n\f])|([\s\S]))"#

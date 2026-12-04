@@ -67,6 +67,34 @@ final class ForwardInlineAttachmentPolicyTests: XCTestCase {
         ), ["logo", "sheet"])
     }
 
+    func testOutlookConditionalVMLReferencesAreInlineButOrdinaryCommentsAreInert() {
+        let html = """
+        <!--[if gte vml 1]><v:shape><v:imagedata src="&#99;id:office&#64;example.com"/></v:shape><![endif]-->
+        <!--[if (gte mso 9)|(IE)]><img src="cid:second"><p>cid:prose</p><![endif]-->
+        <!--[if mso]></td></tr></table><![endif]-->
+        <!--[if other]><img src="cid:example"><![endif]-->
+        <!-- Example: [if mso]><img src="cid:example"><![endif] -->
+        <!-- <v:imagedata src="cid:comment"/> -->
+        """
+        XCTAssertEqual(ForwardInlineAttachmentPolicy.inlineContentIDs(
+            in: html, candidates: ["office@example.com", "second", "prose", "example", "comment"]
+        ), ["office@example.com", "second"])
+    }
+
+    func testImageSetsOnlyReadURLsFromTheirImageCandidates() {
+        let html = """
+        <style>
+        p { background:image-set(/* option */ 'cid:first' type('cid:type') 1x, url(cid:second) 2x, "cid:third" 3x) }
+        p::before { content:"image-set('cid:prose' 1x)" }
+        /* image-set("cid:comment") */
+        </style>
+        <div style="background:-webkit-image-set(&quot;cid:webkit&quot; 1x)"></div>
+        """
+        XCTAssertEqual(ForwardInlineAttachmentPolicy.inlineContentIDs(
+            in: html, candidates: ["first", "second", "third", "webkit", "prose", "comment", "type"]
+        ), ["first", "second", "third", "webkit"])
+    }
+
     func testIncompleteResourceAttributePreservesExistingDisposition() {
         XCTAssertEqual(ForwardInlineAttachmentPolicy.inlineContentIDs(
             in: "<img src='&#99;id:logo", candidates: ["logo", "unknown"]

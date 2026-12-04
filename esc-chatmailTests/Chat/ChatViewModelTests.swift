@@ -1561,12 +1561,21 @@ final class ChatViewModelTests: XCTestCase {
         let context = deps.viewContext
         let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
         let message = MessageBuilder().withId(UUID().uuidString).inConversation(conversation).build(in: context)
-        let source = "<p>Reference cid:f_lrosxhxg0 in your notes.</p><img src='&#99;id:logo&#64;&#10;example.com#mark'>"
+        let source = """
+        <p>Reference cid:f_lrosxhxg0 in your notes.</p><img src='&#99;id:logo&#64;&#10;example.com#mark'>
+        <!-- <img src="cid:f_lrosxhxg0"> -->
+        <!--[if mso]><v:imagedata src="cid:outlook@example.com"/><![endif]-->
+        <div style="background-image:image-set('cid:background@example.com' 1x)"></div>
+        <style>.retina { background:-webkit-image-set("cid:retina@example.com" 2x) }</style>
+        """
         XCTAssertNotNil(deps.htmlContentHandler.saveHTML(source, for: message.id))
         defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
 
         AttachmentPaths.setupDirectories()
         let parts = [("logo", "png", "image/png", "logo@example.com"),
+                     ("outlook", "png", "image/png", "outlook@example.com"),
+                     ("background", "png", "image/png", "background@example.com"),
+                     ("retina", "png", "image/png", "retina@example.com"),
                      ("report", "pdf", "application/pdf", "f_lrosxhxg0")]
         var paths: [String] = []
         defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
@@ -1603,9 +1612,11 @@ final class ChatViewModelTests: XCTestCase {
         let html = try XCTUnwrap(alternative.parts?.first { $0.mimeType == "text/html" }?.body?.data)
         let htmlBytes = try XCTUnwrap(Data(base64UrlEncoded: html))
         XCTAssertTrue(String(decoding: htmlBytes, as: UTF8.self).contains(source))
-        let logo = try XCTUnwrap(related.parts?.first { $0.filename == "logo.png" })
-        XCTAssertEqual(logo.headers?.first { $0.name == "Content-ID" }?.value, "<logo@example.com>")
-        XCTAssertEqual(logo.headers?.first { $0.name == "Content-Disposition" }?.value, "inline; filename=\"logo.png\"")
+        for name in ["logo", "outlook", "background", "retina"] {
+            let image = try XCTUnwrap(related.parts?.first { $0.filename == "\(name).png" })
+            XCTAssertEqual(image.headers?.first { $0.name == "Content-ID" }?.value, "<\(name)@example.com>")
+            XCTAssertEqual(image.headers?.first { $0.name == "Content-Disposition" }?.value, "inline; filename=\"\(name).png\"")
+        }
         let report = try XCTUnwrap(mime.parts?.first { $0.filename == "report.pdf" })
         XCTAssertEqual(report.headers?.first { $0.name == "Content-Disposition" }?.value, "attachment; filename=\"report.pdf\"")
         XCTAssertNil(report.headers?.first { $0.name == "Content-ID" })
