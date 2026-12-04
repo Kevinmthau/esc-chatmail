@@ -566,6 +566,21 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(try store.loadNewest()?.attachments ?? [], [])
     }
 
+    /// Revert-check: lowercase invalid addresses in Recipient.init; the Kelvin sign then becomes ASCII k.
+    func testReopenedDraft_unverifiedContactAddress_staysUnsendable() throws {
+        let sheet = makeSheet()
+        let address = "K@example.com"
+        sheet.viewModel.addPickedContact(email: address, displayName: "Contact")
+        sheet.viewModel.body = "Hello"
+        XCTAssertFalse(sheet.viewModel.canSend)
+        try store.save(sheet.viewModel.currentDraftSnapshot(), attachments: [], draftID: sheet.viewModel.draftID)
+
+        let restored = try makeSheet(restoring: XCTUnwrap(store.loadNewest()))
+        restored.viewModel.setupForMode()
+        XCTAssertFalse(restored.viewModel.canSend)
+        XCTAssertEqual(Array(try XCTUnwrap(restored.viewModel.recipients.first).email.utf8), Array(address.utf8))
+    }
+
     /// A re-opened draft fills its sheet, attachments included, and all of it counts as the
     /// user's, so it keeps being saved and Cancel asks on the Mac.
     func testReopenedDraft_fillsTheSheet_asTheUsersOwn() throws {

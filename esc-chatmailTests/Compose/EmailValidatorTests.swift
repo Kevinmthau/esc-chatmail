@@ -38,4 +38,11 @@ final class EmailValidatorTests: XCTestCase {
         }
     }
 
+    /// HONEST SCOPE: these spellings remain gated pending a synthetic Gmail outbound-and-echo test.
+    func testIsValid_unverifiedInternationalizedAddresses_areRefused() {
+        for address in ["δοκιμή@example.com", "a@bücher.example", "a@example.xn--p1ai",
+                        "ſ@example.com", "a@K.example"] {
+            XCTAssertFalse(EmailValidator.isValid(address), address)
+        }
+    }
 }
