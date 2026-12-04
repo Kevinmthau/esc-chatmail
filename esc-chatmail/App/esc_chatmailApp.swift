@@ -187,12 +187,11 @@ struct esc_chatmailApp: App {
                     .onOpenURL { url in
                         GIDSignIn.sharedInstance.handle(url)
                     }
-                    .onChange(of: dependencies.authSession.isAuthenticated) { _, isAuthenticated in
-                        handleAuthStateChange(isAuthenticated)
-                    }
-                    .onChange(of: dependencies.authSession.requiresReauthentication) { _, isRequired in
-                        handleReauthenticationRequirementChange(isRequired)
-                    }
+                    .modifier(AuthSessionTransitionObservers(
+                        authSession: dependencies.authSession,
+                        onAuthenticationChange: handleAuthStateChange,
+                        onReauthenticationRequirementChange: handleReauthenticationRequirementChange
+                    ))
             } else {
                 AppLoadingView()
                     .task {

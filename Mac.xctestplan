@@ -36,6 +36,7 @@
         "AttachmentOpenCopyTests",
         "AttachmentOpenPolicyTests",
         "AuthSessionTests",
+        "AuthSessionTransitionObserversHostedTests",
         "AvatarStackViewLayoutTests",
         "BackgroundActivitySchedulePolicyTests",
         "BubbleShapeTests",

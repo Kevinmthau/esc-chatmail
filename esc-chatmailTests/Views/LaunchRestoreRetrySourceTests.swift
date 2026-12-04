@@ -4,6 +4,19 @@ import XCTest
 /// The `App` struct and `ContentView` run under no test, so where they start the retries
 /// and show the held account is pinned from source.
 final class LaunchRestoreRetrySourceTests: XCTestCase {
+    // Revert-check: moving either observer back into the App body leaves it waiting on
+    // an unrelated App update before it delivers the change.
+    func testRootContent_authObservers_applyThroughTheModifier() throws {
+        let source = try repositorySource("esc-chatmail/App/esc_chatmailApp.swift")
+        let root = try XCTUnwrap(source.range(of: "private var rootContent: some View {"))
+        let loading = try XCTUnwrap(source[root.upperBound...].range(of: "AppLoadingView()"))
+        let content = source[root.upperBound..<loading.lowerBound]
+        XCTAssertTrue(content.contains(".modifier(AuthSessionTransitionObservers("))
+        XCTAssertTrue(content.contains("onAuthenticationChange: handleAuthStateChange"))
+        XCTAssertTrue(content.contains("onReauthenticationRequirementChange: handleReauthenticationRequirementChange"))
+        XCTAssertFalse(source.contains(".onChange(of: dependencies.authSession."))
+    }
+
     // Revert-check: fails if `initializeApp()` stops starting the coordinator, or starts it
     // before `isInitialized = true` (a retry could then run ahead of the launch's restore).
     func testInitializeApp_startsRetriesOnlyOnceInitialized() throws {
