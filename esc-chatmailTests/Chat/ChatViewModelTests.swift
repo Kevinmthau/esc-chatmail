@@ -1896,7 +1896,7 @@ final class ChatViewModelTests: XCTestCase {
                 XCTAssertEqual(bytes, pdf)
             }
         }
-        let expected = [twins, pdf, trigger, twins, unknown]
+        let expected = [twins, pdf, trigger, twins] + (hasExactToken ? [oldBytes] : []) + [unknown]
         let chat = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
         chat.isModalShownOverApp = { false }
         chat.setMessageToForward(message)
@@ -1916,7 +1916,7 @@ final class ChatViewModelTests: XCTestCase {
         defer { removeForwardRecoveryFiles(cached) }
         XCTAssertEqual(cached.attachmentsArray.count, 6)
         let aliases = cached.attachmentsArray.filter { $0.filename == "report.pdf" }
-        XCTAssertEqual(aliases.compactMap(\.gmailPartID), ["2", "2"])
+        XCTAssertEqual(aliases.compactMap(\.gmailPartID), hasExactToken ? ["2"] : ["2", "2"])
         for row in aliases {
             XCTAssertEqual(AttachmentPaths.loadData(from: row.readableLocalURLValue), row.id == "old-a" ? oldBytes : pdf)
         }
@@ -1927,8 +1927,8 @@ final class ChatViewModelTests: XCTestCase {
         await repeated.forwardPreparationTask?.value
         let bytes = try await forwardWireFiles(repeated, dependencies: reopened, expected: expected.count)
         XCTAssertEqual(bytes, expected)
-        if !alreadyOnDisk {
-            // A readable sibling supplies this proven part after one original is evicted.
+        if !hasExactToken {
+            // Both provider downloads and equal hash-verified originals can supply the part.
             let first = try XCTUnwrap(aliases.first { $0.id == "old-a" })
             AttachmentPaths.deleteFile(at: try XCTUnwrap(first.localURL))
             let chat = ChatViewModel(conversation: try XCTUnwrap(cached.conversation), chatDependencies: reopened.makeChatDependencies())
@@ -1940,6 +1940,85 @@ final class ChatViewModelTests: XCTestCase {
         }
         XCTAssertEqual(offline.getMessageCallCountSnapshot(), 0)
         XCTAssertTrue(offline.getAttachmentCalls.isEmpty)
+    }
+
+    func testEvictedExactSingletonRefetchesItsOwnBytesAfterRotationDespiteConflictingCache() async throws {
+        let api = MockGmailAPIClient()
+        let deps = makeForwardRecoveryDependencies(TestCoreDataStack(), api: api)
+        let message = makeForwardRecoveryMessage(deps)
+        let actual = Data("hello".utf8), older = Data("older".utf8), trigger = Data("fetch".utf8)
+        let exact = makeForwardRecoveryRow(message, token: "singleton", filename: "report.pdf", size: 5, bytes: actual)
+        let old = makeForwardRecoveryRow(message, token: "old-a", filename: "report.pdf", size: 5, bytes: older)
+        _ = makeForwardRecoveryRow(message, token: "stale-trigger", filename: "fetch.pdf", size: 5)
+        try deps.viewContext.save()
+        defer { removeForwardRecoveryFiles(message) }
+        func source(_ token: String) -> GmailMessage {
+            GmailMessageBuilder().withId(message.id)
+                .withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: token, size: 5)
+                .withAttachment(filename: "fetch.pdf", mimeType: "application/pdf", attachmentId: "trigger", size: 5).build()
+        }
+        api.getMessageResponses[message.id] = source("singleton")
+        api.attachmentResponses["\(message.id):trigger"] = trigger
+        let expected = [actual, trigger, older]
+        func forward() async throws -> [Data] {
+            let chat = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
+            chat.isModalShownOverApp = { false }
+            chat.setMessageToForward(message)
+            await chat.forwardPreparationTask?.value
+            return try await forwardWireFiles(chat, dependencies: deps, expected: expected.count)
+        }
+        let first = try await forward()
+        XCTAssertEqual(first, expected)
+        AttachmentPaths.deleteFile(at: try XCTUnwrap(exact.localURL))
+        api.getMessageResponses[message.id] = source("rotated")
+        api.attachmentResponses["\(message.id):rotated"] = actual
+        let repeated = try await forward()
+        XCTAssertEqual(repeated, expected)
+        XCTAssertTrue(api.getAttachmentCalls.contains { $0.attachmentId == "rotated" })
+        XCTAssertEqual(AttachmentPaths.loadData(from: exact.readableLocalURLValue), actual)
+        XCTAssertEqual(AttachmentPaths.loadData(from: old.readableLocalURLValue), older)
+        AttachmentPaths.deleteFile(at: try XCTUnwrap(exact.localURL))
+        api.getMessageResponses[message.id] = nil
+        api.getMessageErrors[message.id] = URLError(.notConnectedToInternet)
+        let offline = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
+        offline.isModalShownOverApp = { false }
+        offline.setMessageToForward(message)
+        await offline.forwardPreparationTask?.value
+        XCTAssertNil(offline.destination)
+        XCTAssertEqual(offline.sendErrorAlert?.title, "Couldn’t Forward Message")
+        XCTAssertEqual(AttachmentPaths.loadData(from: old.readableLocalURLValue), older)
+    }
+
+    func testConflictingCachedSingletonCandidatesFetchActualPartAndPreserveUnmappedBytes() async throws {
+        for sourceBytes in ["later", "third"] {
+            let api = MockGmailAPIClient()
+            let deps = makeForwardRecoveryDependencies(TestCoreDataStack(), api: api)
+            let message = makeForwardRecoveryMessage(deps)
+            let earlier = Data("older".utf8), later = Data("later".utf8), actual = Data(sourceBytes.utf8), trigger = Data("fetch".utf8)
+            let a = makeForwardRecoveryRow(message, token: "a", filename: "report.pdf", size: 5, bytes: earlier)
+            let z = makeForwardRecoveryRow(message, token: "z", filename: "report.pdf", size: 5, bytes: later)
+            _ = makeForwardRecoveryRow(message, token: "stale-trigger", filename: "fetch.pdf", size: 5)
+            try deps.viewContext.save()
+            defer { removeForwardRecoveryFiles(message) }
+            api.getMessageResponses[message.id] = GmailMessageBuilder().withId(message.id)
+                .withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: "current", size: 5)
+                .withAttachment(filename: "fetch.pdf", mimeType: "application/pdf", attachmentId: "trigger", size: 5).build()
+            api.attachmentResponses["\(message.id):current"] = actual
+            api.attachmentResponses["\(message.id):trigger"] = trigger
+            let expected = [actual, trigger, earlier] + (actual == later ? [] : [later])
+            for _ in 0..<2 {
+                let chat = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
+                chat.isModalShownOverApp = { false }
+                chat.setMessageToForward(message)
+                await chat.forwardPreparationTask?.value
+                let bytes = try await forwardWireFiles(chat, dependencies: deps, expected: expected.count)
+                XCTAssertEqual(bytes, expected)
+            }
+            XCTAssertEqual(api.getAttachmentCalls.filter { $0.attachmentId == "current" }.count, 1)
+            XCTAssertEqual(api.getMessageCallCountSnapshot(), 1)
+            XCTAssertEqual(AttachmentPaths.loadData(from: a.readableLocalURLValue), earlier)
+            XCTAssertEqual(AttachmentPaths.loadData(from: z.readableLocalURLValue), later)
+        }
     }
 
     func testRepeatedRotationsAfterReopenReuseSourceRowsAndKeepAmbiguousPreviewAndOriginal() async throws {

@@ -531,7 +531,7 @@ extension Message {
         let candidates = attachmentsForForwarding
         guard let source else {
             guard candidates.contains(where: { $0.gmailPartID != nil }) else { return candidates }
-            let groups = Dictionary(grouping: candidates, by: \.gmailPartID)
+            let groups = Dictionary(grouping: candidates, by: \.verifiedGmailPartID)
             var excluded = Set<NSManagedObjectID>()
             var position: [NSManagedObjectID: Int] = [:]
             for (id, rows) in groups where id != nil {
@@ -551,8 +551,7 @@ extension Message {
         var rowsByPart: [String: [Attachment]] = [:]
         var ambiguous: [Attachment] = []
         for row in candidates {
-            let matches = byMetadata[GmailAttachmentSource.Metadata(row)]
-            if let proven = row.gmailPartID {
+            if let proven = row.verifiedGmailPartID {
                 if let part = partsByMIMEID[proven], part.metadata == GmailAttachmentSource.Metadata(row) {
                     rowsByPart[proven, default: []].append(row)
                 } else {
@@ -560,8 +559,6 @@ extension Message {
                 }
             } else if let id = row.id, let part = partsByID[id] {
                 rowsByPart[part.partID, default: []].append(row)
-            } else if let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), let matches, matches.count == 1 {
-                rowsByPart[matches[0].partID, default: []].append(row)
             } else {
                 ambiguous.append(row)
             }

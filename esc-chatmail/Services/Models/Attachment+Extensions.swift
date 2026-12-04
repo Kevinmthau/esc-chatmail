@@ -10,8 +10,7 @@ extension Attachment {
     /// The immutable Gmail MIME part and its position among this message’s files.
     /// History and file paths keep using the original attachment ID.
     @NSManaged public var gmailPartID: String?
-    /// A legacy alias inferred from a singleton can share its part ID while the
-    /// chosen original carries the group's ordinal. Both files stay on disk.
+    /// A matched legacy copy gets the same ordinal after its original bytes are verified.
     @NSManaged public var gmailPartOrdinal: NSNumber?
     @NSManaged public var contentId: String?
     @NSManaged public var filename: String
@@ -38,9 +37,12 @@ extension Attachment {
     @NSManaged public var height: Int16
     @NSManaged public var message: Message?
 
+    /// Rows inferred from metadata alone can have a part ID without a verified position.
+    var verifiedGmailPartID: String? { gmailPartOrdinal == nil ? nil : gmailPartID }
+
     func recordGmailPosition(_ position: GmailAttachmentSource.Position?) {
-        guard let position, gmailPartID == nil || gmailPartID == position.partID else { return }
-        if gmailPartID == nil { gmailPartID = position.partID }
+        guard let position, gmailPartOrdinal == nil || gmailPartID == position.partID else { return }
+        if gmailPartID != position.partID { gmailPartID = position.partID }
         if gmailPartOrdinal?.intValue != position.ordinal {
             gmailPartOrdinal = NSNumber(value: position.ordinal)
         }

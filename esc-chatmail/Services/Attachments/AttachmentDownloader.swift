@@ -932,7 +932,7 @@ final class AttachmentDownloader: ObservableObject {
                 filename: attachmentInContext.filename,
                 byteSize: attachmentInContext.byteSize,
                 contentID: attachmentInContext.contentId,
-                partID: attachmentInContext.gmailPartID,
+                partID: attachmentInContext.verifiedGmailPartID,
                 restoresEvictedOriginal: attachmentInContext.isEvictedOriginalBesideItsPreview
             )
         }
@@ -1521,11 +1521,22 @@ final class AttachmentDownloader: ObservableObject {
             // The separate context saves only the source rows, never other UI edits.
             let context = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
             context.persistentStoreCoordinator = coreDataStack.persistentContainer.persistentStoreCoordinator
-            let busyRows = Set(activeRowReads.keys)
-            guard let stored = try? context.existingObject(with: objectID) as? Message else { return }
+            @MainActor func currentMessage() -> Message? {
+                context.reset()
+                return try? context.existingObject(with: objectID) as? Message
+            }
+            @MainActor func fileProofs(reusing old: ForwardAttachmentRecovery.FileProofs) async -> ForwardAttachmentRecovery.FileProofs {
+                guard let stored = currentMessage() else { return [:] }
+                let urls = ForwardAttachmentRecovery.comparisonURLs(source, message: stored)
+                return await ForwardAttachmentFileProof.read(urls, reusing: old) { !generation.isCancelled }
+            }
+            let proofs = await fileProofs(reusing: [:])
+            guard isActive(generation), let stored = currentMessage() else { return }
             let plan: [ForwardAttachmentRecovery.Item]
             do {
-                plan = try ForwardAttachmentRecovery.prepare(source, message: stored, in: context, busyRows: busyRows)
+                plan = try ForwardAttachmentRecovery.prepare(
+                    source, message: stored, in: context, busyRows: Set(activeRowReads.keys), proofs: proofs
+                )
             } catch {
                 context.rollback()
                 return
@@ -1540,11 +1551,26 @@ final class AttachmentDownloader: ObservableObject {
             }
             for task in downloads { await task.value }
             guard isActive(generation) else { return }
-            complete = plan.allSatisfy { item in
+            let originalsPresent = plan.allSatisfy { item in
                 guard let row = try? context.existingObject(with: item.rowID) as? Attachment else { return false }
                 context.refresh(row, mergeChanges: true)
                 return row.readableLocalURLValue != nil && !ForwardAttachmentDownloadPolicy.needsDownload(row)
             }
+            guard originalsPresent else { return }
+            if !downloads.isEmpty {
+                let updated = await fileProofs(reusing: proofs)
+                guard isActive(generation), let stored = currentMessage() else { return }
+                ForwardAttachmentRecovery.reconcileDownloadedSingletons(
+                    source, message: stored, proofs: updated, busyRows: Set(activeRowReads.keys)
+                )
+                do {
+                    if context.hasChanges { try context.save() }
+                } catch {
+                    context.rollback()
+                    return
+                }
+            }
+            complete = true
         }) else { return false }
         await awaitDownloadOperation(operation)
         return complete

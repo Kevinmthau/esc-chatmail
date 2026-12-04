@@ -4,14 +4,19 @@ import XCTest
 
 @MainActor
 final class ForwardAttachmentSelectionTests: XCTestCase {
-    func testOneSourcePartAndTwoLegacyRows_forwardOnePart() throws {
+    func testOneSourcePartAndTwoLegacyRows_forwardOnePart() async throws {
         let (message, paths) = try makeStoredFiles([("old", "AAAA"), ("current", "AAAA")])
         defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
         let source = try makeSource(["current"])
+        XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 2)
+        let context = try XCTUnwrap(message.managedObjectContext)
+        let urls = ForwardAttachmentRecovery.comparisonURLs(source, message: message)
+        let proofs = await ForwardAttachmentFileProof.read(urls, reusing: [:]) { true }
+        _ = try ForwardAttachmentRecovery.prepare(source, message: message, in: context, busyRows: [], proofs: proofs)
         let rows = message.attachmentsForForwarding(using: source)
         XCTAssertEqual(rows.compactMap(\.id), ["current"])
         XCTAssertEqual(try exportedAttachmentBytes(rows), [Data("AAAA".utf8)])
-        XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 2)
+        XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 1)
     }
 
     func testCompleteSourceDoesNotCountAFilelessLegacySlotAsASkippedFile() throws {
@@ -48,6 +53,25 @@ final class ForwardAttachmentSelectionTests: XCTestCase {
         let rows = message.attachmentsForForwarding(using: nil)
         XCTAssertEqual(rows.compactMap(\.id), ["z"])
         XCTAssertEqual(try exportedAttachmentBytes(rows), [Data("AAAA".utf8)])
+    }
+
+    func testByteProofChecksTheLastChunkAndExpiresAfterAtomicReplacement() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let a = directory.appendingPathComponent("a"), b = directory.appendingPathComponent("b")
+        var bytes = Data(repeating: 0, count: 256 * 1024 + 1)
+        try bytes.write(to: a)
+        bytes[bytes.count - 1] = 1
+        try bytes.write(to: b)
+        let proofs = await ForwardAttachmentFileProof.read([a, b], reusing: [:]) { true }
+        XCTAssertNotEqual(try XCTUnwrap(proofs[a]?.digest(whileUnchangedAt: a)),
+                          try XCTUnwrap(proofs[b]?.digest(whileUnchangedAt: b)))
+        try bytes.write(to: a, options: .atomic)
+        XCTAssertNil(proofs[a]?.digest(whileUnchangedAt: a))
+        let updated = await ForwardAttachmentFileProof.read([a, b], reusing: proofs) { true }
+        XCTAssertEqual(try XCTUnwrap(updated[a]?.digest(whileUnchangedAt: a)),
+                       try XCTUnwrap(updated[b]?.digest(whileUnchangedAt: b)))
     }
 
     func testTwoIntentionalPartsWithIdenticalBytes_forwardBothInMIMEOrder() throws {

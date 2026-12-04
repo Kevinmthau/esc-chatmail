@@ -971,8 +971,8 @@ final class ChatViewModel: ObservableObject {
             guard forwardPreparation?.messageObjectID != messageObjectID else { return }
             cancelForwardPreparation()
         }
-        let missingFileIDs = message.attachmentsForForwarding(using: nil)
-            .filter(ForwardAttachmentDownloadPolicy.needsDownload)
+        let cachedFiles = message.attachmentsForForwarding(using: nil)
+        let missingFileIDs = cachedFiles.filter(ForwardAttachmentDownloadPolicy.needsDownload)
             .map(\.objectID)
         // A body the content eviction pass removed is fetched again first (`Message.bodyEvicted`):
         // the forward quotes the original HTML, and without its file it quoted the plain text.
@@ -980,7 +980,7 @@ final class ChatViewModel: ObservableObject {
             ? message.id
             : nil
         guard !missingFileIDs.isEmpty || evictedBodyMessageID != nil else {
-            openForwardCompose(for: message)
+            openForwardCompose(for: message, attachments: cachedFiles)
             return
         }
         let preparationID = UUID()
@@ -1017,16 +1017,22 @@ final class ChatViewModel: ObservableObject {
             self.forwardPreparation = nil
             guard !Task.isCancelled, !self.hasOpenScreenOverChat,
                   let message = self.resolveMessage(with: messageObjectID) else { return }
-            guard complete else {
-                self.sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Forward Message",
-                                                        message: "Some original attachments couldn’t be downloaded. Please try again.")
-                return
-            }
             self.viewContext.refresh(message, mergeChanges: true)
             for attachment in message.attachmentsArray where !attachment.isDeleted {
                 self.viewContext.refresh(attachment, mergeChanges: true)
             }
-            self.openForwardCompose(for: message, source: source)
+            let files = message.attachmentsForForwarding(using: source)
+            let missingSourceOriginal = files.contains { row in
+                guard row.verifiedGmailPartID != nil else { return false }
+                guard let url = AttachmentPaths.fullURL(for: row.readableLocalURLValue) else { return true }
+                return !FileManager.default.isReadableFile(atPath: url.path)
+            }
+            guard complete, !missingSourceOriginal else {
+                self.sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Forward Message",
+                                                        message: "Some original attachments couldn’t be downloaded. Please try again.")
+                return
+            }
+            self.openForwardCompose(for: message, attachments: files)
         }
         forwardPreparation = ForwardPreparation(
             id: preparationID,
@@ -1064,10 +1070,10 @@ final class ChatViewModel: ObservableObject {
         return attachment
     }
 
-    private func openForwardCompose(for message: Message, source: GmailAttachmentSource? = nil) {
+    private func openForwardCompose(for message: Message, attachments: [Attachment]) {
         do {
             let context = try composeForwardModeContextBuilder.build(
-                input: makeForwardModeInput(message, attachmentSource: source)
+                input: makeForwardModeInput(message, attachments: attachments)
             )
             destination = .forwardCompose(context)
         } catch {
@@ -2440,16 +2446,16 @@ final class ChatViewModel: ObservableObject {
         return participantDisplayName
     }
 
-    private func makeForwardModeInput(_ message: Message, attachmentSource: GmailAttachmentSource?) throws -> ComposeForwardModeContextBuilder.Input {
+    private func makeForwardModeInput(_ message: Message, attachments: [Attachment]) throws -> ComposeForwardModeContextBuilder.Input {
         let source = makeForwardSource(message)
-        let attachments = try AppSignposts.measure("ForwardAttachmentPayload") {
-            try makeForwardAttachmentPayload(message.attachmentsForForwarding(using: attachmentSource), originalHTML: source.originalHTML)
+        let payload = try AppSignposts.measure("ForwardAttachmentPayload") {
+            try makeForwardAttachmentPayload(attachments, originalHTML: source.originalHTML)
         }
 
         return ComposeForwardModeContextBuilder.Input(
             source: source,
-            forwardedInlineAttachmentInfos: attachments.inlineAttachmentInfos,
-            forwardedRegularAttachments: attachments.regularAttachments
+            forwardedInlineAttachmentInfos: payload.inlineAttachmentInfos,
+            forwardedRegularAttachments: payload.regularAttachments
         )
     }
 

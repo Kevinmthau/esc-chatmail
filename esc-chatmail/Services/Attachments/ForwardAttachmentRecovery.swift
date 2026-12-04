@@ -1,4 +1,5 @@
 import CoreData
+import CryptoKit
 
 /// Restores the source files of an indistinguishable group as a set. An old row
 /// with bytes has no proven correspondence to either part and must keep them.
@@ -9,9 +10,7 @@ enum ForwardAttachmentRecovery {
         let needsDownload: Bool
     }
 
-    /// The same choice feeds the draft before and after the source tree leaves memory.
-    /// An inferred alias may have a part ID alone. The row carrying its source
-    /// position is preferred when both originals are readable.
+    /// Call only for rows already linked to the same source part.
     static func preferredCopy(in rows: [Attachment], currentToken: String? = nil) -> Attachment? {
         guard rows.count > 1 else { return rows.first }
         let readable = rows.filter { row in
@@ -23,13 +22,90 @@ enum ForwardAttachmentRecovery {
         return available.first { $0.gmailPartOrdinal != nil } ?? available.first
     }
 
+    typealias FileProofs = [URL: ForwardAttachmentFileProof]
+
+    private static func remoteID(_ row: Attachment) -> Bool {
+        guard let id = row.id else { return false }
+        return !id.isEmpty && !id.hasPrefix("local_")
+    }
+
+    private static func singletonGroups(
+        _ source: GmailAttachmentSource, message: Message
+    ) -> [(part: GmailAttachmentSource.Part, rows: [Attachment])] {
+        let groups = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
+        let candidates = Dictionary(grouping: message.attachmentsForForwarding.filter(remoteID), by: GmailAttachmentSource.Metadata.init)
+        return groups.compactMap { metadata, parts in
+            guard parts.count == 1, let rows = candidates[metadata], rows.count > 1 else { return nil }
+            return (parts[0], rows)
+        }
+    }
+
+    /// Distinct MIME parts with identical metadata can deliberately carry the
+    /// same bytes. Only files competing for a singleton source need comparison.
+    static func comparisonURLs(_ source: GmailAttachmentSource, message: Message) -> Set<URL> {
+        var urls = Set<URL>()
+        for (part, rows) in singletonGroups(source, message: message)
+        where rows.contains(where: { $0.gmailPartOrdinal == nil && $0.id != part.attachmentID }) {
+            for row in rows {
+                if let url = AttachmentPaths.fullURL(for: row.readableLocalURLValue) { urls.insert(url) }
+            }
+        }
+        return urls
+    }
+
+    /// Returns a source row if the token or prior evidence identifies it, or
+    /// if the singleton admits only one possible set of local bytes. A
+    /// conflicting cache file is kept as a separate, unproven forward candidate.
+    @discardableResult
+    private static func reconcileSingleton(
+        _ part: GmailAttachmentSource.Part, rows: [Attachment], proofs: FileProofs, busyRows: Set<NSManagedObjectID>
+    ) -> Attachment? {
+        let verified = rows.filter { $0.verifiedGmailPartID == part.partID }
+        let anchor = preferredCopy(in: verified, currentToken: part.attachmentID)
+        let unproven = rows.filter { $0.gmailPartID == nil && $0.localURL != nil }
+        guard !unproven.isEmpty else { return anchor }
+        // A path that exists but cannot be safely read is never evidence of equality.
+        func digest(_ row: Attachment) -> SHA256.Digest? {
+            guard !busyRows.contains(row.objectID),
+                  let url = AttachmentPaths.fullURL(for: row.readableLocalURLValue) else { return nil }
+            return proofs[url]?.digest(whileUnchangedAt: url, expectedSize: part.metadata.size)
+        }
+        let byDigest = Dictionary(grouping: unproven, by: digest)
+        if let anchor {
+            if let hash = digest(anchor) {
+                for row in byDigest[hash] ?? [] { row.recordGmailPosition(part.position) }
+            }
+            return anchor
+        }
+        if unproven.count == 1, rows.count == 1, let only = unproven.first,
+           !busyRows.contains(only.objectID), !ForwardAttachmentDownloadPolicy.needsDownload(only),
+           let url = AttachmentPaths.fullURL(for: only.readableLocalURLValue), FileManager.default.isReadableFile(atPath: url.path),
+           (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == part.info.size {
+            only.recordGmailPosition(part.position)
+            return only
+        }
+        guard unproven.count == rows.count, byDigest.count == 1, byDigest[nil] == nil else { return nil }
+        for row in unproven { row.recordGmailPosition(part.position) }
+        return unproven.first
+    }
+
+    /// A downloaded source original can now prove which legacy copies it matches.
+    static func reconcileDownloadedSingletons(
+        _ source: GmailAttachmentSource, message: Message, proofs: FileProofs, busyRows: Set<NSManagedObjectID>
+    ) {
+        for (part, rows) in singletonGroups(source, message: message) {
+            reconcileSingleton(part, rows: rows, proofs: proofs, busyRows: busyRows)
+        }
+    }
+
     /// The caller serializes this save with download admission. Slots in use by
     /// other downloads are reserved even if those downloads have no file yet.
     static func prepare(
         _ source: GmailAttachmentSource,
         message: Message,
         in context: NSManagedObjectContext,
-        busyRows: Set<NSManagedObjectID>
+        busyRows: Set<NSManagedObjectID>,
+        proofs: FileProofs
     ) throws -> [Item] {
         let groups = Dictionary(grouping: source.parts, by: \.metadata)
         let currentTokens = Set(source.parts.map(\.attachmentID))
@@ -42,30 +118,25 @@ enum ForwardAttachmentRecovery {
             let partsByToken = Dictionary(uniqueKeysWithValues: parts.map { ($0.attachmentID, $0) })
             var rowsByPartID: [String: [Attachment]] = [:]
             for row in matching {
+                // A part ID without an ordinal was inferred from metadata by an
+                // earlier build. Recheck its bytes before treating it as a copy.
+                if row.gmailPartOrdinal == nil, row.gmailPartID != nil { row.gmailPartID = nil }
                 let part = row.gmailPartID.flatMap { partsByID[$0] } ?? row.id.flatMap { partsByToken[$0] }
                 if let part {
-                    if row.id == part.attachmentID || row.gmailPartOrdinal != nil {
-                        row.recordGmailPosition(part.position)
-                    }
+                    row.recordGmailPosition(part.position)
                     if row.gmailPartID == part.partID { rowsByPartID[part.partID, default: []].append(row) }
                 }
             }
             let parts = parts.filter { !$0.attachmentID.hasPrefix("local_") }
-            let remoteRows = matching.filter { row in
-                guard let id = row.id else { return false }
-                return !id.isEmpty && !id.hasPrefix("local_")
-            }
+            let remoteRows = matching.filter(remoteID)
             if parts.count == 1 {
+                guard !remoteRows.isEmpty else { continue }
                 let part = parts[0]
-                let aliases = remoteRows.filter { $0.gmailPartID == nil || $0.gmailPartID == part.partID }
-                if !aliases.contains(where: { $0.gmailPartOrdinal != nil }) {
-                    preferredCopy(in: aliases, currentToken: part.attachmentID)?.recordGmailPosition(part.position)
+                if let row = reconcileSingleton(part, rows: remoteRows, proofs: proofs, busyRows: busyRows) {
+                    required.append((row, part))
+                    continue
                 }
-                for row in aliases where row.gmailPartID == nil { row.gmailPartID = part.partID }
-                continue
-            }
-            guard !parts.isEmpty else { continue }
-            guard remoteRows.count < parts.count || remoteRows.contains(where: ForwardAttachmentDownloadPolicy.needsDownload) else {
+            } else if parts.isEmpty || (remoteRows.count >= parts.count && !remoteRows.contains(where: ForwardAttachmentDownloadPolicy.needsDownload)) {
                 continue
             }
             var vacant = remoteRows.filter { row in

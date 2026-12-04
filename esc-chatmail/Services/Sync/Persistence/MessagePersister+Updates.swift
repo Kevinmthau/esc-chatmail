@@ -499,9 +499,9 @@ extension MessagePersister {
             for row in existingMessage.attachmentsArray {
                 guard let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), !incomingIDs.contains(id) else { continue }
                 let metadata = GmailAttachmentSource.Metadata(row)
-                if let partID = row.gmailPartID, !partsByID.isEmpty {
+                if let partID = row.verifiedGmailPartID, !partsByID.isEmpty {
                     if let part = partsByID[partID], GmailAttachmentSource.Metadata(part) == metadata {
-                        if row.gmailPartOrdinal != nil { row.recordGmailPosition(part.sourcePosition) }
+                        row.recordGmailPosition(part.sourcePosition)
                         existingAttachmentIds.insert(part.id)
                     }
                 } else if metadata.contentID == nil {
