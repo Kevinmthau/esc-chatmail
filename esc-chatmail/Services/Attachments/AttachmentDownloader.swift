@@ -763,7 +763,7 @@ final class AttachmentDownloader: ObservableObject {
         in context: NSManagedObjectContext,
         generation: AttachmentDownloadGenerationToken,
         priority: AttachmentDownloadSlots.Priority = .asked,
-        expectedPartID: String? = nil
+        sourcePart: GmailAttachmentSource.Part? = nil
     ) async {
         guard isActive(generation) else { return }
         activeRowReads[attachmentObjectID, default: 0] += 1
@@ -815,7 +815,7 @@ final class AttachmentDownloader: ObservableObject {
             in: context,
             generation: generation,
             priority: priority,
-            expectedPartID: expectedPartID
+            sourcePart: sourcePart
         )
     }
 
@@ -826,7 +826,7 @@ final class AttachmentDownloader: ObservableObject {
         in context: NSManagedObjectContext,
         generation: AttachmentDownloadGenerationToken,
         priority: AttachmentDownloadSlots.Priority,
-        expectedPartID: String?
+        sourcePart: GmailAttachmentSource.Part?
     ) async {
         guard isActive(generation) else { return }
         let downloadKey = AttachmentDownloadKey(
@@ -922,13 +922,17 @@ final class AttachmentDownloader: ObservableObject {
 
         let attachmentInfo = await context.perform {
             guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
-                return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0), contentID: nil as String?, restoresEvictedOriginal: false)
+                return (
+                    mimeType: "application/octet-stream", filename: "", byteSize: Int64(0),
+                    contentID: nil as String?, partID: nil as String?, restoresEvictedOriginal: false
+                )
             }
             return (
                 mimeType: attachmentInContext.mimeType,
                 filename: attachmentInContext.filename,
                 byteSize: attachmentInContext.byteSize,
                 contentID: attachmentInContext.contentId,
+                partID: attachmentInContext.gmailPartID,
                 restoresEvictedOriginal: attachmentInContext.isEvictedOriginalBesideItsPreview
             )
         }
@@ -986,6 +990,8 @@ final class AttachmentDownloader: ObservableObject {
             }
             queuedSlotTickets.removeValue(forKey: downloadKey)
             let apiClient = self.apiClient
+            let downloadToken = sourcePart?.attachmentID ?? attachmentId
+            let expectedPartID = sourcePart?.partID ?? attachmentInfo.partID
             let transfer: Result<URL, Error>
             do {
                 transfer = .success(try await AttachmentTransferDeadline.run(
@@ -993,7 +999,7 @@ final class AttachmentDownloader: ObservableObject {
                 ) {
                     do {
                         return try await apiClient.downloadAttachmentFile(
-                            messageId: messageId, attachmentId: attachmentId, into: attachmentsDirectory
+                            messageId: messageId, attachmentId: downloadToken, into: attachmentsDirectory
                         )
                     } catch let error as APIError {
                         guard case .notFound = error else { throw error }
@@ -1017,7 +1023,7 @@ final class AttachmentDownloader: ObservableObject {
                         } else {
                             replacement = source.uniqueDownloadToken(for: metadata)
                         }
-                        guard let token = replacement, token != attachmentId else { throw error }
+                        guard let token = replacement, token != downloadToken else { throw error }
                         try Task.checkCancellation()
                         return try await apiClient.downloadAttachmentFile(
                             messageId: messageId, attachmentId: token, into: attachmentsDirectory
@@ -1529,7 +1535,7 @@ final class AttachmentDownloader: ObservableObject {
                 startDownloadOperation { [self] fileGeneration in
                     await performDownloadAttachment(
                         attachmentObjectID: item.rowID, messageId: messageID,
-                        in: coreDataStack.newBackgroundContext(), generation: fileGeneration, expectedPartID: item.partID
+                        in: coreDataStack.newBackgroundContext(), generation: fileGeneration, sourcePart: item.part
                     )
                 }
             }

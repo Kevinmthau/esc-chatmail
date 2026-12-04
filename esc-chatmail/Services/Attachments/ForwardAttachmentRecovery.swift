@@ -5,7 +5,7 @@ import CoreData
 enum ForwardAttachmentRecovery {
     struct Item {
         let rowID: NSManagedObjectID
-        let partID: String
+        let part: GmailAttachmentSource.Part
         let needsDownload: Bool
     }
 
@@ -28,17 +28,30 @@ enum ForwardAttachmentRecovery {
         var required: [(Attachment, GmailAttachmentSource.Part)] = []
         for (metadata, parts) in groups where parts.count > 1 {
             let matching = rowsByMetadata[metadata] ?? []
+            // A file's storage token can expire. Its MIME part ID still belongs
+            // to the same part after a relaunch, even if the original was evicted.
+            var rowsByPartID: [String: Attachment] = [:]
+            for row in matching {
+                if let partID = row.gmailPartID { rowsByPartID[partID] = row }
+            }
+            for part in parts where rowsByPartID[part.partID] == nil {
+                if let row = rowsByToken[part.attachmentID], row.gmailPartID == nil,
+                   GmailAttachmentSource.Metadata(row) == metadata {
+                    row.gmailPartID = part.partID
+                    rowsByPartID[part.partID] = row
+                }
+            }
             guard matching.count < parts.count || matching.contains(where: ForwardAttachmentDownloadPolicy.needsDownload) else {
                 continue
             }
             var vacant = matching.filter { row in
                 guard let id = row.id, !id.isEmpty else { return false }
-                return !currentTokens.contains(id) && !busyRows.contains(row.objectID) &&
+                return row.gmailPartID == nil && !currentTokens.contains(id) && !busyRows.contains(row.objectID) &&
                     row.localURL == nil && row.previewURL == nil && !row.originalEvicted
             }
             for part in parts {
                 let row: Attachment
-                if let exact = rowsByToken[part.attachmentID] {
+                if let exact = rowsByPartID[part.partID] {
                     row = exact
                 } else if let slot = vacant.popLast() {
                     slot.id = part.attachmentID
@@ -48,12 +61,13 @@ enum ForwardAttachmentRecovery {
                 } else {
                     row = try AttachmentFactory.create(from: part.info, for: message, in: context)
                 }
+                if row.gmailPartID == nil { row.gmailPartID = part.partID }
                 required.append((row, part))
             }
         }
         if context.hasChanges { try context.save() }
         return required.map { row, part in
-            Item(rowID: row.objectID, partID: part.partID, needsDownload: ForwardAttachmentDownloadPolicy.needsDownload(row))
+            Item(rowID: row.objectID, part: part, needsDownload: ForwardAttachmentDownloadPolicy.needsDownload(row))
         }
     }
 }

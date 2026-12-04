@@ -7,6 +7,9 @@ extension Attachment {
     }
 
     @NSManaged public var id: String?
+    /// The immutable, message-scoped Gmail MIME part proven during group recovery.
+    /// History and file paths keep using the original attachment ID.
+    @NSManaged public var gmailPartID: String?
     @NSManaged public var contentId: String?
     @NSManaged public var filename: String
     @NSManaged public var mimeType: String

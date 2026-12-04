@@ -531,12 +531,19 @@ extension Message {
         let candidates = attachmentsForForwarding
         guard let source, !candidates.isEmpty else { return candidates }
         let partsByID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.attachmentID, $0) })
+        let partsByMIMEID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.partID, $0) })
         let byMetadata = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
         var rowsByPart: [String: [Attachment]] = [:]
         var ambiguous: [Attachment] = []
         for row in candidates {
             let matches = byMetadata[GmailAttachmentSource.Metadata(row)]
-            if let id = row.id, let part = partsByID[id] {
+            if let proven = row.gmailPartID {
+                if let part = partsByMIMEID[proven], part.metadata == GmailAttachmentSource.Metadata(row) {
+                    rowsByPart[proven, default: []].append(row)
+                } else {
+                    ambiguous.append(row)
+                }
+            } else if let id = row.id, let part = partsByID[id] {
                 rowsByPart[part.partID, default: []].append(row)
             } else if let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), let matches, matches.count == 1 {
                 rowsByPart[matches[0].partID, default: []].append(row)
@@ -561,7 +568,7 @@ extension Message {
         let complete = Set(byMetadata.compactMap { metadata, parts in
             parts.allSatisfy { part in
                 rowsByPart[part.partID]?.contains { row in
-                    row.id == part.attachmentID && row.readableLocalURLValue != nil &&
+                    (row.gmailPartID == part.partID || row.id == part.attachmentID) && row.readableLocalURLValue != nil &&
                         !ForwardAttachmentDownloadPolicy.needsDownload(row)
                 } == true
             } ? metadata : nil
