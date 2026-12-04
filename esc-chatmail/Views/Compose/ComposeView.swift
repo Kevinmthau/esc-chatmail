@@ -12,6 +12,7 @@ struct ComposeView: View {
 
     @StateObject private var viewModel: ComposeViewModel
     @FocusState private var focusedField: FocusField?
+    @StateObject private var bodyFocusBridge = ReplyFieldFocusBridge()
 
     @State private var recipientRowHeight: CGFloat = 44
     @State private var showingContactPicker = false
@@ -84,6 +85,7 @@ struct ComposeView: View {
         RecipientInputSection(
             viewModel: viewModel,
             focusedField: $focusedField,
+            bodyFocusBridge: bodyFocusBridge,
             recipientRowHeight: $recipientRowHeight,
             showSubjectField: viewModel.showSubjectField,
             style: usesIMessagePresentation ? .iMessage : .standard,
@@ -137,7 +139,9 @@ struct ComposeView: View {
                         ComposeInputBar(
                             viewModel: viewModel,
                             focusedField: $focusedField,
-                            onSendSuccess: { handleSendSuccess() },
+                            bodyFocusBridge: bodyFocusBridge,
+                            onSendSuccess: handleSendSuccess,
+                            onCancel: cancel,
                             style: usesIMessagePresentation ? .iMessage : .standard
                         )
                     }
@@ -304,6 +308,7 @@ struct ComposeView: View {
     /// Cancel, the close button and, on the Mac, Escape. iOS discards at once; the Mac asks
     /// first when the user's edits would be lost (`ComposeCancelPolicy`).
     private func cancel() {
+        guard !viewModel.isSending else { return }
         switch ComposeCancelPolicy.action(platform: .current, hasUserEdits: viewModel.hasUserEdits) {
         case .discard:
             discardAndDismiss()

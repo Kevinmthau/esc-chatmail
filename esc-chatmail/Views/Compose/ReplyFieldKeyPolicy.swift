@@ -13,10 +13,16 @@ import Foundation
 /// through. Nothing here is on the send path: `.send` only calls the composer's `onSend`,
 /// the closure the send button calls, behind the same `canSend` check.
 enum ReplyFieldKeyPolicy {
+    enum Field { case chatReply, newMessage }
+
     /// A command the reply field decides for itself. Every other command is the text view's.
     enum Command: Equatable {
         /// `insertNewline:`. Return and Enter, with or without Shift.
         case insertNewline
+        /// The New Message sheet's Command-Return key equivalent.
+        case commandReturn
+        /// `insertTab:` and `insertBacktab:`.
+        case tab
         /// `insertNewlineIgnoringFieldEditor:`. Option-Return.
         case insertNewlineIgnoringFieldEditor
         /// `insertLineBreak:`. Control-Return.
@@ -31,6 +37,7 @@ enum ReplyFieldKeyPolicy {
             case "insertNewline:": self = .insertNewline
             case "insertNewlineIgnoringFieldEditor:": self = .insertNewlineIgnoringFieldEditor
             case "insertLineBreak:": self = .insertLineBreak
+            case "insertTab:", "insertBacktab:": self = .tab
             case "cancelOperation:": self = .cancelOperation
             default: return nil
             }
@@ -39,6 +46,7 @@ enum ReplyFieldKeyPolicy {
 
     /// What was true of the key and the field when the command arrived.
     struct Context: Equatable {
+        var field: Field = .chatReply
         /// Shift was down for the key that made the command.
         var isShiftDown: Bool
         /// The key is repeating: it was held down.
@@ -60,6 +68,8 @@ enum ReplyFieldKeyPolicy {
         case ignore
         /// Take the command and tell the composer Escape was pressed.
         case cancel
+        case focusRecipient
+        case passToTextView
     }
 
     static func action(for command: Command, context: Context) -> Action {
@@ -71,7 +81,7 @@ enum ReplyFieldKeyPolicy {
             if context.hasMarkedText { return .commitMarkedText }
             // Shift-Return adds a line, as in the web app and in Messages. Left to a SwiftUI
             // `TextField`, it submitted (the spike).
-            if context.isShiftDown { return .insertNewline }
+            if context.field == .newMessage || context.isShiftDown { return .insertNewline }
             // A held Return sends once. The first send empties the field, so a repeat would
             // normally find nothing to send, but a reply restored by a failed send must not go
             // out again because the key was still down.
@@ -80,6 +90,13 @@ enum ReplyFieldKeyPolicy {
             // read: Return does nothing. It never adds a line, so a Return pressed a moment
             // early does not leave a stray blank line in the mail that is then sent.
             return context.canSend ? .send : .ignore
+        case .commandReturn:
+            guard context.field == .newMessage else { return .passToTextView }
+            guard !context.hasMarkedText, !context.isKeyRepeat, context.canSend else { return .ignore }
+            return .send
+        case .tab:
+            guard context.field == .newMessage else { return .passToTextView }
+            return context.hasMarkedText ? .commitMarkedText : .focusRecipient
         case .insertNewlineIgnoringFieldEditor, .insertLineBreak:
             // Option-Return and Control-Return add a line. Both insert a plain newline: left
             // alone, Control-Return inserts U+2028, which is not a line ending in mail.

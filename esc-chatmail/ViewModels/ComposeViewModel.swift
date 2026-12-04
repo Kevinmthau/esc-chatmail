@@ -128,7 +128,10 @@ final class ComposeViewModel: ObservableObject {
         }
     }
 
-    var canSend: Bool {
+    var canSend: Bool { canSend(body: body) }
+
+    /// A keyboard send checks the text currently in the field before publishing it to the draft.
+    func canSend(body: String) -> Bool {
         let pending = recipientManager.pendingInput
         guard pending != .notAnAddress,
               !recipients.isEmpty || pending != .empty,

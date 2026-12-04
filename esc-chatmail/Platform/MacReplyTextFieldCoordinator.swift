@@ -51,6 +51,24 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
     func attach(_ textView: MacReplyTextView) {
         self.textView = textView
         textView.delegate = self
+        if case .newMessage = field.use {
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(recipientUndoDidChange(_:)), name: name, object: nil
+                )
+            }
+        }
+        textView.onCommandReturn = { [weak self, weak textView] isRepeat in
+            guard let self, let textView, self.field.use.keyField == .newMessage else { return false }
+            // A key equivalent belongs to the sheet, even while To is composing a word.
+            let responder = textView.window?.firstResponder as? NSTextView
+            let hasMarkedText = textView.hasMarkedText() || responder?.hasMarkedText() == true
+            return self.handle(
+                .commandReturn, in: textView,
+                key: MacReplyKeyEvent(isShiftDown: false, isRepeat: isRepeat),
+                hasMarkedText: hasMarkedText
+            )
+        }
         let bridge = field.focusBridge
         textView.onFocusChange = { [weak bridge] isFocused in
             // On the next turn of the run loop: the chat observes the bridge, and AppKit says
@@ -68,7 +86,10 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
                 bridge.attach(
                     field: self,
                     applyFocus: { [weak self] wantsFocus in self?.applyFocus(wantsFocus) },
-                    commitPendingInput: { [weak self] in self?.commitMarkedText() }
+                    commitPendingInput: { [weak self] in
+                        self?.commitMarkedText()
+                        self?.commitMarkedRecipient()
+                    }
                 )
             } else {
                 self.detachFromBridgeSoon()
@@ -77,6 +98,7 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
     }
 
     func detach() {
+        NotificationCenter.default.removeObserver(self)
         isDismantled = true
         textView?.onFocusChange = nil
         textView?.onWindowChange = nil
@@ -183,6 +205,33 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
         giveComposerTheViewsText(textView)
     }
 
+    /// New Message has one field editor, To. SwiftUI can leave its binding unchanged
+    /// after Undo or Redo. Read the restored text at that edit, while its editor owns it.
+    /// Reading it later, at Send, could restore a prefix autocomplete has already cleared.
+    @objc private nonisolated func recipientUndoDidChange(_ notification: Notification) {
+        guard Thread.isMainThread, let manager = notification.object as? UndoManager else { return }
+        let sender = ObjectIdentifier(manager)
+        MainActor.assumeIsolated {
+            guard let editor = focusedRecipientEditor, let undo = editor.undoManager,
+                  ObjectIdentifier(undo) == sender, !editor.hasMarkedText(),
+                  case .newMessage(_, let synchronize) = field.use else { return }
+            synchronize(editor.string)
+        }
+    }
+
+    private var focusedRecipientEditor: NSTextView? {
+        guard case .newMessage = field.use,
+              let editor = textView?.window?.firstResponder as? NSTextView, editor.isFieldEditor else { return nil }
+        return editor
+    }
+
+    private func commitMarkedRecipient() {
+        guard let editor = focusedRecipientEditor, editor.hasMarkedText(),
+              case .newMessage(_, let synchronize) = field.use else { return }
+        editor.unmarkText()
+        synchronize(editor.string)
+    }
+
     func undoManager(for view: NSTextView) -> UndoManager? {
         fieldUndoManager
     }
@@ -195,13 +244,23 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
         ) else {
             return false
         }
-        let key = field.currentKey()
+        return handle(command, in: textView, key: field.currentKey(), hasMarkedText: textView.hasMarkedText())
+    }
+
+    private func handle(
+        _ command: ReplyFieldKeyPolicy.Command,
+        in textView: NSTextView,
+        key: MacReplyKeyEvent,
+        hasMarkedText: Bool
+    ) -> Bool {
+        guard field.isEditable else { return true }
         let action = ReplyFieldKeyPolicy.action(
             for: command,
             context: ReplyFieldKeyPolicy.Context(
+                field: field.use.keyField,
                 isShiftDown: key.isShiftDown,
                 isKeyRepeat: key.isRepeat,
-                hasMarkedText: textView.hasMarkedText(),
+                hasMarkedText: hasMarkedText,
                 // Asked of the text in the view now, not of the composer's copy, which this
                 // key's own change may not have reached yet.
                 canSend: field.canSend(textView.string)
@@ -220,6 +279,10 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
             break
         case .cancel:
             field.onCancel()
+        case .focusRecipient:
+            if case .newMessage(let focus, _) = field.use { focus() }
+        case .passToTextView:
+            return false
         }
         // Every command the policy names is taken here; the text view does nothing more.
         return true
