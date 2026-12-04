@@ -1,4 +1,5 @@
 import Foundation
+import CoreData
 
 struct MessageBubbleSenderRequest: Sendable {
     let email: String
@@ -99,6 +100,7 @@ struct MessageBubbleHTMLAnalysis: Sendable, Equatable {
 
 struct MessageBubbleContentRequest: Sendable {
     let messageID: String
+    let messageObjectID: NSManagedObjectID?
     let bodyText: String?
     let chatPreviewText: String?
     let bodyStorageURI: String?
@@ -150,9 +152,11 @@ struct MessageBubbleContentRequest: Sendable {
         isLikelyCalendarInvite: Bool,
         effectiveSenderEmail: String?,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot],
-        storedRichContentVerdict: RichContentVerdict = .unknown
+        storedRichContentVerdict: RichContentVerdict = .unknown,
+        messageObjectID: NSManagedObjectID? = nil
     ) {
         self.messageID = messageID
+        self.messageObjectID = messageObjectID
         self.bodyText = bodyText
         self.chatPreviewText = chatPreviewText
         self.bodyStorageURI = bodyStorageURI

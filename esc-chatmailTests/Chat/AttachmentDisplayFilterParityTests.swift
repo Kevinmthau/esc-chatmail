@@ -20,6 +20,42 @@ import CoreData
 /// runs clean.
 @MainActor
 final class AttachmentDisplayFilterParityTests: XCTestCase {
+    func testHold_unresolvedIncomingCardRow_holdsContentIDAttachments() {
+        let attachment = context.insertTestObject(Attachment.self)
+        attachment.contentId = "image@example.test"
+        XCTAssertTrue(MessageBubbleAnalysisHoldPolicy.holds(
+            attachment, hasResolvedAnalysis: false, isFromMe: false,
+            showsCard: true, storedTextBuildsInviteCard: false
+        ))
+        XCTAssertFalse(MessageBubbleAnalysisHoldPolicy.holds(
+            attachment, hasResolvedAnalysis: false, isFromMe: false,
+            showsCard: false, storedTextBuildsInviteCard: false
+        ))
+    }
+
+    func testHold_inviteCalendarFileOnlyWhileUnresolved() {
+        let attachment = context.insertTestObject(Attachment.self)
+        attachment.filename = "invite.ics"
+        attachment.mimeType = "text/calendar"
+        XCTAssertTrue(MessageBubbleAnalysisHoldPolicy.holds(
+            attachment, hasResolvedAnalysis: false, isFromMe: false,
+            showsCard: true, storedTextBuildsInviteCard: true
+        ))
+        XCTAssertFalse(MessageBubbleAnalysisHoldPolicy.holds(
+            attachment, hasResolvedAnalysis: false, isFromMe: false,
+            showsCard: true, storedTextBuildsInviteCard: false
+        ))
+    }
+
+    func testHold_resolvedAnalysis_holdsNothing() {
+        let attachment = context.insertTestObject(Attachment.self)
+        attachment.contentId = "image@example.test"
+        XCTAssertFalse(MessageBubbleAnalysisHoldPolicy.holds(
+            attachment, hasResolvedAnalysis: true, isFromMe: false,
+            showsCard: true, storedTextBuildsInviteCard: true
+        ))
+    }
+
     private var stack: TestCoreDataStack!
     private var context: NSManagedObjectContext!
 

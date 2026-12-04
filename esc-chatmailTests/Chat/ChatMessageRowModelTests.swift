@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import os
 @testable import esc_chatmail
 
 /// Every fixture, save, and assertion goes through the suite's `viewContext`, a
@@ -15,6 +16,77 @@ import CoreData
 /// runs clean.
 @MainActor
 final class ChatMessageRowModelTests: XCTestCase {
+    func testMap_incomingRow_seedsHeaderNameNotAddressShapedStoredName() {
+        let message = MessageBuilder().build(in: viewContext)
+        message.senderEmail = "person@example.com"
+        message.senderName = "Header Name"
+        let person = PersonBuilder().withEmail("person@example.com").withDisplayName("person@example.com").build(in: viewContext)
+        let participant = viewContext.insertTestObject(MessageParticipant.self)
+        participant.id = UUID()
+        participant.participantKind = .from
+        participant.message = message
+        participant.person = person
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).prefetchedSenderName, "Header Name")
+        message.senderName = nil
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).prefetchedSenderName, "Unknown Sender")
+        message.isFromMe = true
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).prefetchedSenderName)
+    }
+
+    func testMap_googleInviteStoredText_setsInviteCardFlag() {
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody("""
+            Invitation from Google Calendar
+            Synthetic planning
+            When
+            Friday Apr 24, 2026 • 5:30pm – 6:30pm (Eastern Time - New York)
+            Guests
+            person@example.test
+            """).build(in: viewContext)
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.bodyText = "Please see meet.google.com/abc-defg-hij"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testMap_receivedForwardMemoMiss_carriesNilWithoutParsing() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Hello there
+        """).build(in: viewContext)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { _ in
+            count.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        XCTAssertEqual(count.withLock { $0 }, 0)
+    }
+
+    func testMap_receivedForwardMemoInvalidatesWhenAnyStoredTextChanges() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Details.
+        """).build(in: viewContext)
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+        XCTAssertNotNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        message.chatPreviewText = "New lead"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        XCTAssertEqual(message.forwardedRowSummary(computeOnMiss: true)?.leadInText, "New lead")
+        message.cleanedSnippet = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        _ = message.forwardedRowSummary(computeOnMiss: true)
+        message.snippet = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+        _ = message.forwardedRowSummary(computeOnMiss: true)
+        message.bodyText = "changed"
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+    }
+
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
 
@@ -454,7 +526,7 @@ final class ChatMessageRowModelTests: XCTestCase {
         parses.expectedFulfillmentCount = 2
         parses.assertForOverFulfill = true
         let token = NotificationCenter.default.addObserver(
-            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
         ) { _ in parses.fulfill() }
         defer { NotificationCenter.default.removeObserver(token) }
 

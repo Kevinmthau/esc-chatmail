@@ -409,6 +409,7 @@ struct ChatMessagesView: View {
                         messageBubbleLoader: session.messageBubbleLoader,
                         fullEmailOpener: chatDependencies.fullEmailOpener,
                         originalEmailSourceWarmer: chatDependencies.content.originalEmailSourceWarmer,
+                        prefetchedSenderName: message.prefetchedSenderName,
                         isEffectivelyOneToOneConversation: isEffectivelyOneToOneConversation,
                         contactRefreshToken: coordinator.contactRefreshToken,
                         runPlacement: runPlacement,

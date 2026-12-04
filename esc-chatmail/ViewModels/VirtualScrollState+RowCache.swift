@@ -58,7 +58,7 @@ extension VirtualScrollState {
                         let isInvite = message.isLikelyCalendarInvite
                         _ = message.calendarInviteNote(isLikelyCalendarInvite: isInvite)
                         _ = message.storedSharedDocumentLinks
-                        _ = message.parsedOutgoingForward
+                        _ = message.forwardedRowSummary(computeOnMiss: true)
                     }
                 }
             }

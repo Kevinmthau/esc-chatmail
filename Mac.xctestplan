@@ -29,6 +29,7 @@
       "selectedTests" : [
         "AppLifecyclePolicyTests",
         "AppTerminationWaitTests",
+        "AttachmentDisplayFilterParityTests",
         "AttachmentDragPolicyTests",
         "AttachmentExportItemTests",
         "AttachmentExportPolicyTests",

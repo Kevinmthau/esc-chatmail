@@ -50,6 +50,38 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         )
     }
 
+    func testLoadWindow_pageWithReceivedForward_fillsMemoBeforeMapping() async throws {
+        let body = """
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic meeting
+
+        Synthetic details.
+        """
+        let message = MessageBuilder().withSubject("Fwd: Synthetic meeting").withBody(body)
+            .inConversation(conversation).build(in: view)
+        message.internalDate = Date(timeIntervalSince1970: 0)
+        for index in 1...10 { _ = insert(index) }
+        try view.save()
+        let state = state()
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        let count = OSAllocatedUnfairLock(initialState: (main: 0, background: 0))
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { _ in
+            count.withLock { if Thread.isMainThread { $0.main += 1 } else { $0.background += 1 } }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        _ = await state.loadWindow(startIndex: 0, endIndex: 5)
+        let row = try XCTUnwrap(state.visibleMessages.first { $0.objectID == message.objectID })
+        XCTAssertEqual(row.forwardedRowSummary?.subject, "Synthetic meeting")
+        XCTAssertEqual(count.withLock { $0.background }, 1)
+        XCTAssertEqual(count.withLock { $0.main }, 0)
+        let result = MessageBubbleLoader().forwardedDisplayContent(from: row.makeContentRequest())
+        XCTAssertEqual(result, row.forwardedRowSummary)
+        XCTAssertEqual(count.withLock { $0.background + $0.main }, 1)
+    }
+
     /// A final Date in a flattened forward can contain all the following prose, and a
     /// multiline header can simply be long. On a miss the whole header stays visible.
     /// Revert-check: moving date detection back to displayContent rescans every row on main.

@@ -223,6 +223,7 @@ struct ChatMessageRowModel: Equatable {
     let senderGroupingKeyInput: String?
     let senderInfoEmail: String?
     let senderInfoDisplayName: String?
+    let prefetchedSenderName: String?
     /// The Person of the message's From participant, whatever its address, nil where the
     /// message has none: the only Person a row reads (`senderInfoDisplayName`, and
     /// `effectiveSenderEmail` where the header names no address;
@@ -266,6 +267,7 @@ struct ChatMessageRowModel: Equatable {
     let isConfirmedInGmail: Bool
     let forwardedDisplaySubject: String?
     let outgoingForwardedDisplayContent: ForwardedMessageDisplayContent?
+    let forwardedRowSummary: ForwardedMessageDisplayContent?
     /// The shared-document links this row's content load will publish, where stored fields
     /// alone decide them (`Message.storedSharedDocumentLinks`): a non-forwarded row with a
     /// stored `chatPreviewText`. Empty for every other row, and for one with no links. The
@@ -281,6 +283,7 @@ struct ChatMessageRowModel: Equatable {
     /// row mounts in its final form (`MessageContentView`). Its inputs (the stored body and
     /// subject) are read when the row is mapped; no load publishes it.
     let calendarInviteNote: String?
+    let storedTextBuildsInviteCard: Bool
     /// Precomputed so MessageBubble body recomputation does not hash message text.
     let loadSignatureComponents: MessageBubbleLoadSignatureComponents
     /// The transcript's view identity, shared by an optimistic reply and its
@@ -342,7 +345,8 @@ struct ChatMessageRowModel: Equatable {
             isLikelyCalendarInvite: isLikelyCalendarInvite,
             effectiveSenderEmail: effectiveSenderEmail,
             attachmentSnapshots: attachments.map(\.bubbleSnapshot),
-            storedRichContentVerdict: storedRichContentVerdict
+            storedRichContentVerdict: storedRichContentVerdict,
+            messageObjectID: messageObjectID
         )
     }
 
@@ -431,6 +435,7 @@ enum ChatMessageRowModelMapper {
             hasAttachments: message.hasAttachments
         )
 
+        let forwardSummary = message.forwardedRowSummary(computeOnMiss: message.isFromMe)
         let attachments = message.attachmentsArray.map(map)
         let storedRichContentVerdict = message.storedRichContentVerdict
         return ChatMessageRowModel(
@@ -453,6 +458,12 @@ enum ChatMessageRowModelMapper {
             senderGroupingKeyInput: effectiveSenderEmail,
             senderInfoEmail: effectiveSenderEmail,
             senderInfoDisplayName: sender.displayName,
+            prefetchedSenderName: !message.isFromMe ? effectiveSenderEmail.map {
+                PersonDisplayNameResolver.senderDisplayName(
+                    email: $0, contactDisplayName: nil, headerDisplayName: message.senderName,
+                    storedDisplayName: sender.displayName
+                )
+            } : nil,
             senderPersonObjectID: senderPerson?.objectID,
             isNewsletter: message.isNewsletter,
             hasHTMLSource: message.hasHTMLSource,
@@ -474,9 +485,11 @@ enum ChatMessageRowModelMapper {
             isAwaitingSyncEcho: outboundSendDecoding.localOptimisticMessageID != nil,
             isConfirmedInGmail: isConfirmedInGmail,
             forwardedDisplaySubject: message.forwardedDisplaySubject,
-            outgoingForwardedDisplayContent: message.outgoingForwardedDisplayContent,
+            outgoingForwardedDisplayContent: message.isFromMe ? forwardSummary : nil,
+            forwardedRowSummary: forwardSummary,
             storedSharedDocumentLinks: message.storedSharedDocumentLinks,
             calendarInviteNote: message.calendarInviteNote(isLikelyCalendarInvite: isLikelyCalendarInvite),
+            storedTextBuildsInviteCard: message.storedTextBuildsInviteCard(isLikelyCalendarInvite: isLikelyCalendarInvite),
             loadSignatureComponents: MessageBubbleLoadSignatureComponents(
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyTextValue,

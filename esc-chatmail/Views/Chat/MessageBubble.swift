@@ -128,7 +128,7 @@ struct MessageBubble: View, Equatable {
     }
 
     private var resolvedForwardedDisplayContent: ForwardedMessageDisplayContent? {
-        viewModel.forwardedDisplayContent ?? message.outgoingForwardedDisplayContent
+        viewModel.forwardedDisplayContent ?? message.forwardedRowSummary
     }
 
     /// The row's own links until the load has published its own, so a row that renders before
@@ -192,6 +192,7 @@ struct MessageBubble: View, Equatable {
         // hint. Gmail's echo retains this view model and refreshes through loadIfNeeded.
         self._viewModel = StateObject(wrappedValue: MessageBubbleViewModel(
             loader: messageBubbleLoader,
+            initialSenderName: prefetchedSenderName,
             initialContentRequest: message.makeContentRequest()
         ))
     }
@@ -199,12 +200,19 @@ struct MessageBubble: View, Equatable {
     var body: some View {
         let currentLoadSignature = loadSignature
         let htmlAnalysis = viewModel.htmlAnalysis
-        let showsCalendarInvitePreviewCard = showHTMLPreview && htmlAnalysis.supportsCalendarInvitePreviewCard
+        let showsCalendarInvitePreviewCard = showHTMLPreview && (htmlAnalysis.supportsCalendarInvitePreviewCard ||
+            (!viewModel.hasResolvedHTMLAnalysis && message.storedTextBuildsInviteCard))
         let displayableAttachments = message.displayableAttachments(
             using: htmlAnalysis,
             hidingInlineReferencedInHTML: showHTMLPreview,
-            hidingCalendarInviteAttachments: showsCalendarInvitePreviewCard
-        )
+            hidingCalendarInviteAttachments: showHTMLPreview && htmlAnalysis.supportsCalendarInvitePreviewCard
+        ).filter { attachment in
+            !MessageBubbleAnalysisHoldPolicy.holds(
+                attachment, hasResolvedAnalysis: viewModel.hasResolvedHTMLAnalysis,
+                isFromMe: message.isFromMe, showsCard: showHTMLPreview,
+                storedTextBuildsInviteCard: message.storedTextBuildsInviteCard
+            )
+        }
         let sendStatus = sendStatusPresentation
         let isSendPending = sendStatus == .sending
         let statusLine = MessageSendStatusLinePolicy.line(

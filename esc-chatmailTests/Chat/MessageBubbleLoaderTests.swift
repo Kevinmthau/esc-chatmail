@@ -3,6 +3,30 @@ import CoreData
 @testable import esc_chatmail
 
 final class MessageBubbleLoaderTests: XCTestCase {
+    func testForwardedDisplayContent_receivedAndOwnForwards_matchSharedRule() {
+        let body = """
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Synthetic
+
+        Synthetic details for the meeting.
+        """
+        for isFromMe in [false, true] {
+            let request = MessageBubbleContentRequest(
+                messageID: UUID().uuidString, bodyText: body, chatPreviewText: "Please read",
+                bodyStorageURI: nil, cleanedSnippet: nil, snippet: nil, subject: "Fwd: Synthetic",
+                senderName: nil, hasHTMLSource: false, hasAttachments: false, isFromMe: isFromMe,
+                isForwardedEmail: true, isLikelyCalendarInvite: false, effectiveSenderEmail: nil,
+                attachmentSnapshots: []
+            )
+            let actual = MessageBubbleLoader().forwardedDisplayContent(from: request)
+            let expected = ForwardedRowSummary.parse(isFromMe: isFromMe, chatPreviewText: "Please read", bodyText: body, cleanedSnippet: nil, snippet: nil)
+            XCTAssertEqual(actual, expected)
+            XCTAssertEqual(actual?.subject, "Synthetic")
+            XCTAssertEqual(actual?.leadInText, "Please read")
+        }
+    }
+
 
     /// The loader is a Sendable class (not an actor) precisely so concurrent
     /// per-row loads don't serialize; this pins that concurrent use from many

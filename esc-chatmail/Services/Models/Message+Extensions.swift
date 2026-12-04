@@ -27,10 +27,12 @@ private final class StoredSharedDocumentLinksEntry {
 private final class CalendarInviteNoteEntry {
     let fingerprint: Int
     let value: String?
+    let buildsCard: Bool
 
-    init(fingerprint: Int, value: String?) {
+    init(fingerprint: Int, value: String?, buildsCard: Bool) {
         self.fingerprint = fingerprint
         self.value = value
+        self.buildsCard = buildsCard
     }
 }
 
@@ -482,9 +484,15 @@ extension Message {
     /// Window loads warm the note alongside the likelihood. Only an incoming invite
     /// reaches the fingerprint, which binds the entry to its body and subject.
     func calendarInviteNote(isLikelyCalendarInvite: Bool) -> String? {
-        guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else {
-            return nil
-        }
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite)?.value
+    }
+
+    func storedTextBuildsInviteCard(isLikelyCalendarInvite: Bool) -> Bool {
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite)?.buildsCard ?? false
+    }
+
+    private func calendarInviteDetails(isLikelyCalendarInvite: Bool) -> CalendarInviteNoteEntry? {
+        guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else { return nil }
 
         let bodyText = bodyText
         let subject = subject
@@ -494,15 +502,16 @@ extension Message {
         let fingerprint = hasher.finalize()
         if let cached = Self.calendarInviteNoteCache.object(forKey: objectID),
            cached.fingerprint == fingerprint {
-            return cached.value
+            return cached
         }
 
         let value = CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
-        Self.calendarInviteNoteCache.setObject(
-            CalendarInviteNoteEntry(fingerprint: fingerprint, value: value),
-            forKey: objectID
+        let buildsCard = CalendarInvitePreviewBuilder().canBuildPreview(
+            canonicalHTML: "", bodyText: bodyText, subject: subject
         )
-        return value
+        let entry = CalendarInviteNoteEntry(fingerprint: fingerprint, value: value, buildsCard: buildsCard)
+        Self.calendarInviteNoteCache.setObject(entry, forKey: objectID)
+        return entry
     }
 
     private static let calendarInviteNoteCache: NSCache<NSManagedObjectID, CalendarInviteNoteEntry> = {
@@ -625,8 +634,19 @@ extension Message {
         return normalizedForwardSubject(from: subject)
     }
 
+    /// A store-scoped memo of the exact summary the bubble loader recomputes. A received
+    /// row only reads it; page warming and the loader fill it away from the main actor.
+    func forwardedRowSummary(computeOnMiss: Bool) -> ForwardedMessageDisplayContent? {
+        ForwardedRowSummary.value(
+            objectID: objectID, isForwardedEmail: isForwardedEmail, isFromMe: isFromMe,
+            chatPreviewText: chatPreviewText, bodyText: bodyText,
+            cleanedSnippet: cleanedSnippet, snippet: snippet, computeOnMiss: computeOnMiss
+        )
+    }
+
     var outgoingForwardedDisplayContent: ForwardedMessageDisplayContent? {
-        parsedOutgoingForward?.displayContent()
+        guard isFromMe else { return nil }
+        return forwardedRowSummary(computeOnMiss: true)
     }
 
     /// The row model's forward card summary before its bubble load finishes. The
