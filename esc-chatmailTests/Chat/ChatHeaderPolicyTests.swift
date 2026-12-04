@@ -13,10 +13,6 @@ import XCTest
 final class ChatHeaderPolicyTests: XCTestCase {
     // MARK: - The toolbar's principal item
 
-    /// The iOS chat's header is its title, as before a chat had a header style.
-    ///
-    /// Revert-check: returning `.avatar(diameter: 40)` for `.navigationTitle` from
-    /// `ChatHeaderPolicy.principalItem(for:)` makes this fail.
     func testTitle_loadHasNotLanded_isTheRowsCachedName() {
         let cached = Self.info(names: ["Ada", "Bob"])
         XCTAssertEqual(ChatHeaderPolicy.title(
@@ -40,6 +36,10 @@ final class ChatHeaderPolicyTests: XCTestCase {
         ), "Ada & Bob")
     }
 
+    /// The iOS chat's header is its title, as before a chat had a header style.
+    ///
+    /// Revert-check: returning `.avatar(diameter: 40)` for `.navigationTitle` from
+    /// `ChatHeaderPolicy.principalItem(for:)` makes this fail.
     func testPrincipalItem_navigationTitleStyle_isTheTitle() {
         XCTAssertEqual(ChatHeaderPolicy.principalItem(for: .navigationTitle), .title)
     }

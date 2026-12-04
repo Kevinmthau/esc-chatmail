@@ -1,4 +1,5 @@
 import CoreData
+import SwiftUI
 import XCTest
 @testable import esc_chatmail
 
@@ -122,9 +123,7 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
     /// Opened from its row, a chat finds the row's participants in the cache before its own
     /// load has run, photos included.
     ///
-    /// Revert-check: changing `includePhotos: true` to `includePhotos: false` in
-    /// `ChatViewModel.cachedParticipantInfo()` makes this fail: the header would get the names
-    /// and show initials until the load lands.
+    /// A drawing that took only the base rollup would lose the cached photo here.
     func testCachedParticipantInfo_rowHasLoaded_isTheRowsEntryWithItsPhotos() async {
         let loader = makeLoader(photoURLs: ["https://example.com/ada.png"])
         let conversation = makeConversation(name: "Ada Lovelace", email: "ada@example.com")
@@ -261,6 +260,51 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
         XCTAssertEqual(viewModel.resolvedDisplayName, "Ada New")
     }
 
+    #if os(iOS)
+    /// Draw the real navigation bar with the chat's own load parked after the row filled
+    /// the cache. The drawing and the name exposed by the toolbar are in the test result.
+    func testOpenedGroupChat_drawsItsCachedRowNameBeforeItsOwnLoad() async throws {
+        try enableHostedAccessibility()
+        var holdChatLoad = false
+        let loader = ParticipantLoader(
+            contactsResolver: NobodyContactsResolver(),
+            currentUserAliasesProvider: { _, _ in
+                while holdChatLoad && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+                return []
+            },
+            prefetchDisplayNames: { _ in }, cachedDisplayNameProvider: { _ in nil },
+            photoLoader: { _ in [] }, rollupDependencyTracker: ParticipantRollupDependencyTracker()
+        )
+        let ada = PersonBuilder().withEmail("ada@example.com").withDisplayName("Ada Lovelace").build(in: context)
+        let bob = PersonBuilder().withEmail("bob@example.com").withDisplayName("Bob Baker").build(in: context)
+        let conversation = ConversationBuilder().withParticipant(ada).withParticipant(bob)
+            .withParticipantHash("p|test-group").withDisplayName("Ada & Bob").visible().recentlyActive().build(in: context)
+        conversation.conversationType = .group
+        try context.save()
+        await loadAsTheRowDoes(conversation, loader: loader)
+        holdChatLoad = true
+        defer { holdChatLoad = false }
+        let dependencies = makeDependencies(loader: loader)
+        let host = try mountInTestWindow(NavigationStack {
+            ChatView(conversation: conversation, chatDependencies: dependencies,
+                     headerStyle: .navigationTitle, bubbleStyle: .standard, composerStyle: .bar)
+        }.environment(\.managedObjectContext, context))
+        let titles = ["Ada, Bob", "Ada & Bob"]
+        let elements = await hostedAccessibilityElements(in: host.view) { elements in
+            elements.contains { titles.contains($0.label) }
+        }
+        let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "Group chat while its participant load is held"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertTrue(elements.contains { $0.label == "Ada, Bob" }, "The toolbar displays the group's row name")
+        XCTAssertFalse(elements.contains { $0.label == "Ada & Bob" }, "The stored title flashed in the toolbar")
+    }
+    #endif
+
     // MARK: - Fixtures
 
     private static let myEmail = "me@example.com"
@@ -300,6 +344,10 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
     }
 
     private func makeViewModel(conversation: Conversation, loader: ParticipantLoader) -> ChatViewModel {
+        ChatViewModel(conversation: conversation, chatDependencies: makeDependencies(loader: loader))
+    }
+
+    private func makeDependencies(loader: ParticipantLoader) -> ChatDependencies {
         let authSession = AuthSession(
             tokenManagerProvider: { MockTokenManager() },
             keychainService: MockKeychainService(),
@@ -318,23 +366,20 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
             participantLoader: loader
         ).makeChatDependencies()
         let stack: TestCoreDataStack = self.stack
-        return ChatViewModel(
-            conversation: conversation,
-            chatDependencies: ChatDependencies(
-                session: base.session,
-                content: base.content,
-                messaging: base.messaging,
-                contacts: base.contacts,
-                storage: ChatStorageDependencies(
-                    viewContext: context,
-                    makeBackgroundContext: { stack.newBackgroundContext() }
-                ),
-                fullEmailOpener: base.fullEmailOpener
-            )
+        return ChatDependencies(
+            session: base.session,
+            content: base.content,
+            messaging: base.messaging,
+            contacts: base.contacts,
+            storage: ChatStorageDependencies(
+                viewContext: context,
+                makeBackgroundContext: { stack.newBackgroundContext() }
+            ),
+            fullEmailOpener: base.fullEmailOpener
         )
     }
 
-    /// The row's load (`ConversationRowView.loadContactInfo`), with the row's number of
+    /// The row's load (`ConversationRowView.updateContactInfo`), with the row's number of
     /// participants written out.
     private func loadAsTheRowDoes(_ conversation: Conversation, loader: ParticipantLoader) async {
         _ = await loader.loadParticipants(
