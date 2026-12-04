@@ -20,9 +20,6 @@ final class QuickLookPreviewController: QLPreviewController, QLPreviewController
     /// The presentation is an immutable snapshot; QLPreviewController owns
     /// subsequent paging without SwiftUI resetting it.
     private let previewItems: [AttachmentPreviewItem]
-    /// Called once Quick Look has finished dismissing itself (Done or pull-down),
-    /// so the SwiftUI owner can clear the state that opened it.
-    var onDismiss: (() -> Void)?
 
     init(presentation: QuickLookPresentation) {
         previewItems = presentation.previewItems
@@ -52,20 +49,22 @@ final class QuickLookPreviewController: QLPreviewController, QLPreviewController
     /// Presents `presentation` over whatever is on screen, from the topmost
     /// presentable controller (`TopPresentableViewController`, which retries
     /// briefly through a transition). Reports whether it presented, or why not,
-    /// so the caller can clear the state of a presentation that never appeared.
+    /// so the caller can tell a missing presenter from a replaced run.
+    ///
+    /// Nothing is reported when Quick Look closes: the SwiftUI owner clears the state
+    /// that asked for it as soon as this returns (`QuickLookPresentationPolicy`), because
+    /// state kept until the close presented the attachment a second time.
     ///
     /// - Parameter present: Presents the controller and reports what it did;
     ///   tests inject one that presents from a test window.
     @discardableResult
     static func present(
         _ presentation: QuickLookPresentation,
-        onDismiss: @escaping () -> Void,
         present: @MainActor (UIViewController) async -> TopPresentableViewController.Outcome = {
             await TopPresentableViewController.present($0)
         }
     ) async -> TopPresentableViewController.Outcome {
         let controller = QuickLookPreviewController(presentation: presentation)
-        controller.onDismiss = onDismiss
         // Before it can be shown: its share button hands on the files it shows.
         QuickLookBackupMark.handOver(controller.previewedFileURLs)
         let outcome = await present(controller)
@@ -115,7 +114,6 @@ final class QuickLookPreviewController: QLPreviewController, QLPreviewController
 
     func previewControllerDidDismiss(_ controller: QLPreviewController) {
         QuickLookBackupMark.takeBack(previewedFileURLs)
-        onDismiss?()
     }
 }
 #endif
