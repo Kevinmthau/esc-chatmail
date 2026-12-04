@@ -20,6 +20,7 @@ final class ParticipantLoader {
 
     private let currentUserAliasesProvider: ((NSManagedObjectContext?, String) async -> Set<String>)?
     private let rollupCache: ParticipantRollupCache
+    private let photoResolver: ProfilePhotoResolver
     private let resolver: ParticipantInfoResolver
     /// Makes the context a saved conversation's snapshot is read on, from the passed
     /// context's coordinator (`snapshotReadContext`): by default a private-queue context on
@@ -61,6 +62,7 @@ final class ParticipantLoader {
         maxParticipantRollupCacheEntries: Int = 600,
         makeSnapshotContext: @escaping (NSPersistentStoreCoordinator) -> NSManagedObjectContext? = ParticipantLoader.makePrivateSnapshotContext(on:)
     ) {
+        self.photoResolver = photoResolver
         self.makeSnapshotContext = makeSnapshotContext
         self.currentUserAliasesProvider = currentUserAliasesProvider
         self.rollupCache = ParticipantRollupCache(
@@ -138,6 +140,11 @@ final class ParticipantLoader {
             participantDisplayNameFingerprint: participantDisplayNameFingerprint,
             evictOnTokenMismatch: evictOnTokenMismatch
         )
+    }
+
+    /// A mounted row keeps its own display data only while the account that supplied it is open.
+    func captureAccountGeneration() async -> ParticipantCacheAccountGenerationToken? {
+        await photoResolver.captureAccountGeneration()
     }
 
     /// For drawing until a load finishes. A hit here never satisfies the load itself.

@@ -7,15 +7,20 @@ import Foundation
 enum ConversationRowPolicy {
     static func resolvedParticipantInfo(
         cachedFull: ParticipantLoader.ParticipantInfo?,
-        cachedBase: ParticipantLoader.ParticipantInfo?,
+        cachedBase: @autoclosure () -> ParticipantLoader.ParticipantInfo?,
         uncached: ParticipantLoader.ParticipantInfo?,
+        holdingAcrossRefresh: ParticipantLoader.ParticipantInfo? = nil,
         lastKnown: @autoclosure () -> ParticipantLoader.ParticipantInfo? = nil
     ) -> ParticipantLoader.ParticipantInfo? {
         if let cachedFull {
             return cachedFull
         }
 
-        guard let cachedBase else {
+        // Another surface may already have refreshed the names without the photos. Keep
+        // the old pair together until the full result lands, as contact edits can reorder slots.
+        if let holdingAcrossRefresh { return holdingAcrossRefresh }
+
+        guard let cachedBase = cachedBase() else {
             return uncached ?? lastKnown()
         }
 

@@ -56,6 +56,17 @@ final class ConversationRowViewTests: XCTestCase {
         )?.formattedDisplayName, "Bob")
     }
 
+    func testHeldRefresh_namesAndPhotoSlotsStayTogetherWhileOnlyNewNamesAreCached() {
+        let photo = ProfilePhoto(source: .contacts, imageData: Data([1]), url: nil)
+        let held = makeParticipantInfo(displayNames: ["Old Card"], photos: [photo], formattedDisplayName: "Old Card")
+        let base = makeParticipantInfo(displayNames: ["New Card"], photos: [], formattedDisplayName: "New Card")
+        let drawn = ConversationRowPolicy.resolvedParticipantInfo(
+            cachedFull: nil, cachedBase: base, uncached: nil, holdingAcrossRefresh: held
+        )
+        XCTAssertEqual(drawn?.formattedDisplayName, "Old Card")
+        XCTAssertEqual(drawn?.photos.first?.imageData, Data([1]))
+    }
+
     func testResolvedParticipantInfoPrefersCachedFullWhenAvailable() {
         let cachedFull = makeParticipantInfo(
             displayNames: ["Cached Friend"],
