@@ -246,6 +246,18 @@ final class ChatTranscriptPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(isBottomAnchorVisibleForFollowing(isBottomAnchorInViewport: false))
     }
 
+    func testArrivalWaitsForTheNewContentEndEvenWhenTheOldAnchorIsVisible() {
+        func endIsVisible(_ contentFrame: CGRect) -> Bool {
+            Policy.isContentEndVisibleForArrival(contentFrame: contentFrame, viewportHeight: 724, anchorHeight: 1)
+        }
+        // The old anchor still ends at 724, but the enlarged content ends at 863.33.
+        // UIKit has not scrolled yet (iPhone 17 Pro, iOS 26.5).
+        let grown = CGRect(x: 0, y: -1054.67, width: 400, height: 1918)
+        XCTAssertFalse(endIsVisible(grown))
+        XCTAssertTrue(endIsVisible(grown.offsetBy(dx: 0, dy: -139)))
+        XCTAssertFalse(endIsVisible(.null))
+    }
+
     func testFollowingAnOffscreenAnchorRequiresAPendingArrivalAndNoUserScroll() {
         for pending in [false, true] {
             for scrolling in [false, true] {

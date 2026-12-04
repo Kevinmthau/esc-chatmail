@@ -522,6 +522,11 @@ struct ChatMessagesView: View {
                 },
                 onUserScrollInteractionEnded: {
                     handleUserScrollPhaseEnded(scrollProxy: scrollProxy)
+                },
+                onProgrammaticScrollPhaseChange: { isAnimating in
+                    coordinator.handleProgrammaticScrollPhaseChange(isAnimating: isAnimating) {
+                        performBottomAnchor($0, proxy: scrollProxy)
+                    }
                 }
             )
         )
@@ -986,7 +991,9 @@ struct ChatMessagesView: View {
             hasBottomAnchorGeometry: !frame.isNull && !frame.isEmpty,
             isChatActiveAndUncovered: isChatActiveAndUncovered,
             isShowingLatestWindow: scrollState.isShowingLatestWindow,
-            isBottomAnchorVisible: isVisible
+            isBottomAnchorVisible: isVisible && ChatTranscriptPresentationPolicy.isContentEndVisibleForArrival(
+                contentFrame: geometry.contentFrame, viewportHeight: geometry.viewportSize.height, anchorHeight: frame.height
+            )
         )
     }
 

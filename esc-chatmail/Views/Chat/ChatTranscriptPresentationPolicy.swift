@@ -121,6 +121,15 @@ enum ChatTranscriptPresentationPolicy {
             isBottomAnchorInViewport
     }
 
+    /// The lazy stack can report the previous anchor's visible frame in the same pass
+    /// that reports the new, taller content. A read waits until the end of that content
+    /// is in the viewport too, allowing the trailing anchor to be partly visible.
+    static func isContentEndVisibleForArrival(
+        contentFrame: CGRect, viewportHeight: CGFloat, anchorHeight: CGFloat
+    ) -> Bool {
+        !contentFrame.isEmpty && contentFrame.maxY > 0 && contentFrame.maxY - anchorHeight <= viewportHeight
+    }
+
     /// Registration already required a visible bottom before the append. Retain that
     /// intent through the current layout's slide so a second arrival follows the first.
     static func followsLatestInsertions(

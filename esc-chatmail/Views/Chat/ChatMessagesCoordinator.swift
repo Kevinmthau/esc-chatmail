@@ -482,6 +482,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     }
     private var countScrollAwaitingArrivalRefresh: CountChangeScroll?
     private var countScrollRevision: UInt = 0
+    /// An arrival published during our slide shares its landing. Starting another
+    /// animation near the end can briefly scroll back toward history.
+    private var arrivalSlideSettlesAt: TimeInterval = 0
+    private var isProgrammaticScrollAnimating = false
+    private var arrivalLandingAfterAnimation: (revision: UInt, step: BottomAnchorStep, stabilizeForComposer: Bool)?
 
     /// Arrivals laid out at the bottom of the latest window while nobody could be looking at
     /// the chat (`ChatView.isChatActiveAndUncovered` false: the Mac's window behind another
@@ -662,6 +667,7 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     func handleDisappear() {
         isVisible = false
+        isProgrammaticScrollAnimating = false
         postRevealBottomFollowState = .inactive
         compensatedShiftHold = nil
         if isUserScrollTakeoverActive {
@@ -773,6 +779,8 @@ final class ChatMessagesCoordinator: ObservableObject {
     private func discardPendingArrivals() {
         countScrollRevision &+= 1
         countScrollAwaitingArrivalRefresh = nil
+        arrivalSlideSettlesAt = 0
+        arrivalLandingAfterAnimation = nil
         pendingAutoReadMessageIDsByEventID.removeAll()
         pendingArrivalLayoutID = nil
         pendingArrivalMessageIDs.removeAll()
@@ -1756,7 +1764,10 @@ final class ChatMessagesCoordinator: ObservableObject {
         windowAlreadyPublished: Bool,
         scrollAction: @escaping BottomAnchorAction
     ) {
+        arrivalLandingAfterAnimation = nil
         let revision = countScrollRevision
+        let sharesArrivalSlide = pendingArrivalLayoutID != nil && arrivalSlideSettlesAt > 0
+            && (isProgrammaticScrollAnimating || now() < arrivalSlideSettlesAt)
         scrollToBottom(
             messageCount: request.messageCount,
             delay: UIConfig.contentChangeScrollDelay,
@@ -1767,10 +1778,33 @@ final class ChatMessagesCoordinator: ObservableObject {
         ) { [weak self] step in
             // A short landing still owes the arrival its correction. The composer's
             // existing stabilization also runs when the animated slide already marked it.
-            if step.animated || request.stabilizeForComposer || self?.pendingArrivalLayoutID != nil {
-                scrollAction(step)
+            guard let self else { return }
+            if step.animated {
+                guard !sharesArrivalSlide else { return }
+                if self.pendingArrivalLayoutID != nil {
+                    self.arrivalSlideSettlesAt = self.now() + UIConfig.scrollAnimationDuration
+                }
+            } else if !request.stabilizeForComposer && self.pendingArrivalLayoutID == nil {
+                return
+            } else if self.pendingArrivalLayoutID != nil, self.isProgrammaticScrollAnimating {
+                // The native scroll can retarget the appended rows and outlast the
+                // scheduled correction. A scrollTo issued mid-animation is swallowed.
+                self.arrivalLandingAfterAnimation = (revision, step, request.stabilizeForComposer)
+                return
             }
+            scrollAction(step)
         }
+    }
+
+    func handleProgrammaticScrollPhaseChange(isAnimating: Bool, scrollAction: BottomAnchorAction) {
+        isProgrammaticScrollAnimating = isAnimating
+        guard !isAnimating else { return }
+        if pendingArrivalLayoutID == nil { arrivalSlideSettlesAt = 0 }
+        guard let landing = arrivalLandingAfterAnimation else { return }
+        arrivalLandingAfterAnimation = nil
+        guard landing.revision == countScrollRevision,
+              pendingArrivalLayoutID != nil || landing.stabilizeForComposer else { return }
+        scrollAction(landing.step)
     }
 
     /// Whether a count increase is the user's own just-sent reply, whose
@@ -1937,6 +1971,8 @@ final class ChatMessagesCoordinator: ObservableObject {
     func beginLocalReplySend() -> PostSendAnchorIntent {
         countScrollRevision &+= 1
         countScrollAwaitingArrivalRefresh = nil
+        arrivalSlideSettlesAt = 0
+        arrivalLandingAfterAnimation = nil
         let localReplySendID = UUID()
         localReplySendsInFlight.insert(localReplySendID)
         localReplySendsAwaitingPublication.insert(localReplySendID)

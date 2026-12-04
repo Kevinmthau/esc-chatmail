@@ -2850,6 +2850,66 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         }
     }
 
+    func testArrivalDuringAnAnimatedCountScrollSharesItsLanding() async {
+        for readerTakesOver in [false, true] {
+            var time: TimeInterval = 10
+            var steps: [Bool] = []
+            var marked: [NSManagedObjectID] = []
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {},
+                markUnreadInboxMessagesAsReadIfNeeded: { marked += $0 },
+                now: { time }
+            )
+            handleEmptyAppear(coordinator)
+            let first = makeMessageObjectID("first")
+            let second = makeMessageObjectID("second")
+            func publish(_ id: NSManagedObjectID, window: Set<NSManagedObjectID>) -> UUID {
+                let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [id])
+                let layout = UUID()
+                coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+                coordinator.handleRefreshedInsertedMessageEvent(
+                    .init(eventID: event.id, layoutID: layout, messageIDsInLatestWindow: [id],
+                          publishedLatestWindowIDs: window)
+                )
+                return layout
+            }
+            func countChanged(to count: Int, scroll: @escaping ChatMessagesCoordinator.BottomAnchorAction) {
+                coordinator.handleMessageCountChange(
+                    oldCount: count - 1, newCount: count, lastMessage: nil, visibleMessages: [],
+                    totalMessageCount: count, stabilizeBottomAnchor: false, isInitialWindowLoaded: true,
+                    isShowingLatestWindow: true, isBottomAnchorVisible: true, scrollAction: scroll
+                )
+            }
+            var landingLayout = publish(first, window: [first])
+            func land(_ step: ChatMessagesCoordinator.BottomAnchorStep) {
+                steps.append(step.animated)
+                guard !step.animated else { return }
+                coordinator.handleLatestWindowLayout(
+                    layoutID: landingLayout, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
+                    isShowingLatestWindow: true, isBottomAnchorVisible: true
+                )
+            }
+            countChanged(to: 61) { firstStep in
+                steps.append(firstStep.animated)
+                guard firstStep.animated else { return }
+                coordinator.handleProgrammaticScrollPhaseChange(isAnimating: true, scrollAction: land)
+                // The native animation can still own the scroll beyond its nominal duration.
+                time += UIConfig.scrollAnimationDuration
+                landingLayout = publish(second, window: [first, second])
+                countChanged(to: 62, scroll: land)
+            }
+            // The first scroll scheduled its replacement from inside its animated step.
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            XCTAssertEqual(steps, [true], "The scheduled correction waits for the native animation to finish")
+            XCTAssertTrue(marked.isEmpty)
+            if readerTakesOver { coordinator.handleUserScrollPhaseBegan() }
+            coordinator.handleProgrammaticScrollPhaseChange(isAnimating: false, scrollAction: land)
+            XCTAssertEqual(steps, readerTakesOver ? [true] : [true, false])
+            XCTAssertEqual(marked, readerTakesOver ? [] : [first, second])
+        }
+    }
+
     func testComposerStabilizationSurvivesArrivalReadButYieldsToSubsequentTakeover() async {
         for takesOver in [false, true] {
             let arrival = makeMessageObjectID("composer-arrival")

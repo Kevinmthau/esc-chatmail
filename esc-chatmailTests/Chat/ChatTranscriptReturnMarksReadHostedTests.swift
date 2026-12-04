@@ -130,7 +130,15 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
     /// Revert-check: without the pending arrival's stabilization step the second slide
     /// can finish about ten points short, with both arrivals still unread.
     func testMountedTranscript_secondArrivalDuringFirstSlide_marksBoth() async throws {
-        try await checkArrivals(.duringSlide)
+        try await checkArrivals(.duringSlide(remainingDistance: 2 ... .infinity))
+    }
+
+    func testMountedTranscript_secondArrivalNearTheEndOfFirstSlide_marksBoth() async throws {
+        try await checkArrivals(.duringSlide(remainingDistance: 2...14))
+    }
+
+    func testMountedTranscript_secondArrivalAsTheFirstSlideLands_marksBoth() async throws {
+        try await checkArrivals(.duringSlide(remainingDistance: 0...2))
     }
 
     func testMountedTranscript_twoArrivalsInOneSave_marksBoth() async throws {
@@ -141,8 +149,9 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         try await checkArrivals(.readingHistory)
     }
 
-    private enum ArrivalTiming {
-        case duringInitialFollow, single, returnedToBottom, duringSlide, sameSave, readingHistory
+    private enum ArrivalTiming: Equatable {
+        case duringInitialFollow, single, returnedToBottom, sameSave, readingHistory
+        case duringSlide(remainingDistance: ClosedRange<CGFloat>)
     }
 
     private func checkArrivals(_ timing: ArrivalTiming, messageCount: Int = 60) async throws {
@@ -188,10 +197,10 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         }
         let startingOffset = transcript.contentOffset.y
         var arrivals = try await saveArrivals(in: fixture, indices: timing == .sameSave ? [1, 2] : [1])
-        if timing == .duringSlide {
+        if case let .duringSlide(remainingDistance) = timing {
             // Observe UIKit's actual motion, between its old and new ends.
             await waitUntil(pollIntervalNanoseconds: 2_000_000) {
-                transcript.contentOffset.y > startingOffset + 1 && distanceToBottom() > 2
+                transcript.contentOffset.y > startingOffset + 1 && remainingDistance.contains(distanceToBottom())
             }
             arrivals += try await saveArrivals(in: fixture, indices: [2])
         }
