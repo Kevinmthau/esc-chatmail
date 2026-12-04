@@ -100,6 +100,9 @@ struct FullEmailReaderView: View {
         if let message = session.message {
             let html = artifact.body.content
             let contentSignature = artifact.renderSignature
+            let coverIsVisible = FullEmailReaderCoverPolicy.isVisible(
+                hasSnapshot: snapshotPlaceholder != nil, webViewPainted: webViewPainted
+            )
             ZStack {
                 HTMLMessageView(
                     message: message,
@@ -107,6 +110,7 @@ struct FullEmailReaderView: View {
                     sourceSignature: artifact.sourceSignature,
                     readerWidth: readerWidth,
                     webViewAdoptionProvider: session.webViewAdoptionProvider,
+                    suppressesLinkActivation: coverIsVisible,
                     onLoadFinished: handleWebViewPainted,
                     imageRepairCandidates: artifact.imageRepairContext?.candidateURLs ?? [],
                     repairBrokenImages: { sources in
@@ -117,7 +121,7 @@ struct FullEmailReaderView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if let snapshotPlaceholder, !webViewPainted {
+                if coverIsVisible, let snapshotPlaceholder {
                     snapshotPlaceholderView(snapshotPlaceholder)
                         .transition(.opacity)
                         .allowsHitTesting(false)
@@ -351,5 +355,11 @@ private struct OriginalEmailReadableView: View {
         }
 
         return AttributedString(attributed)
+    }
+}
+
+struct FullEmailReaderCoverPolicy {
+    static func isVisible(hasSnapshot: Bool, webViewPainted: Bool) -> Bool {
+        hasSnapshot && !webViewPainted
     }
 }

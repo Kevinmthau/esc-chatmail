@@ -61,6 +61,21 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         XCTAssertNil(webView.navigationDelegate)
     }
 
+    func testEarlyReveal_closedBeforeFinish_isNotHandedOver() {
+        let adopter = RecordingHandOverAdopter(accepts: true)
+        var actions: [() -> Void] = []
+        let (coordinator, webView, _) = makeLoadedReader(
+            adopter: adopter,
+            scheduler: { delay, action in if delay == 0.15 { actions.append(action) } },
+            readinessProber: { _, completion in completion(true) }
+        )
+        coordinator.webView(webView, didCommit: nil)
+        XCTAssertEqual(actions.count, 1)
+        actions.first?()
+        XCTAssertFalse(coordinator.handOverLiveWebViewIfPossible(webView))
+        XCTAssertTrue(adopter.handOvers.isEmpty)
+    }
+
     /// A view still loading is not offered.
     func testDismantle_loadingReader_isScrubbed() {
         let adopter = RecordingHandOverAdopter(accepts: true)
@@ -215,10 +230,17 @@ final class FullEmailReaderHandOverTests: XCTestCase {
     private func makeLoadedReader(
         adopter: RecordingHandOverAdopter,
         paintConfirmer: FullEmailReaderPaintConfirming = ImmediatePaintConfirmer(),
-        imageProber: any FullEmailReaderImageProbing = FullEmailReaderImageProber()
+        imageProber: any FullEmailReaderImageProbing = FullEmailReaderImageProber(),
+        scheduler: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, action in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
+        },
+        readinessProber: @escaping (WKWebView, @escaping (Bool) -> Void) -> Void = FullEmailReaderFirstScreenReadiness.probe
     ) -> (FullEmailReaderWebView.Coordinator, LayoutAwareWKWebView, CIDSchemeHandler) {
         let reader = makeReader(adopter: adopter)
-        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: paintConfirmer, imageProber: imageProber)
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            reader, paintConfirmer: paintConfirmer, imageProber: imageProber,
+            scheduler: scheduler, readinessProber: readinessProber
+        )
         let cidHandler = CIDSchemeHandler(message: reader.message)
         coordinator.cidHandler = cidHandler
         let webView = LayoutAwareWKWebView(
