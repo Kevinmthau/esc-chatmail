@@ -65,17 +65,16 @@ enum ChatViewPerformanceSignposts {
         )
     }
 
-    static func revealOutcome(conversationID: String, outcome: ChatMessagesCoordinator.InitialRevealOutcome) {
+    static func revealOutcome(conversationID: String, outcome: ChatMessagesCoordinator.InitialRevealOutcome, nudges: Int) {
         let name: String
-        let nudges: Int
         switch outcome {
-        case .confirmed(let count): name = "confirmed"; nudges = count
-        case .timeLimitReached: name = "timeLimitReached"; nudges = 0
-        case .attemptsExhausted: name = "attemptsExhausted"; nudges = 0
-        case .watchdog: name = "watchdog"; nudges = 0
-        case .userScroll: name = "userScroll"; nudges = 0
-        case .emptyConversation: name = "emptyConversation"; nudges = 0
-        case .revealedAtTop: name = "revealedAtTop"; nudges = 0
+        case .confirmed: name = "confirmed"
+        case .timeLimitReached: name = "timeLimitReached"
+        case .attemptsExhausted: name = "attemptsExhausted"
+        case .watchdog: name = "watchdog"
+        case .userScroll: name = "userScroll"
+        case .emptyConversation: name = "emptyConversation"
+        case .revealedAtTop: name = "revealedAtTop"
         }
         os_signpost(.event, log: log, name: "ChatRevealOutcome",
                     "conversation=%{public}@ outcome=%{public}@ nudges=%d", conversationID, name, nudges)

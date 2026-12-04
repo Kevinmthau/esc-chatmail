@@ -101,9 +101,9 @@ struct ChatView: View {
                     initialMode: .original
                 )
             },
-            onInitialReveal: { outcome in
+            onInitialRevealMetrics: { outcome, nudges in
                 ChatViewPerformanceSignposts.revealOutcome(
-                    conversationID: conversation.id.uuidString, outcome: outcome
+                    conversationID: conversation.id.uuidString, outcome: outcome, nudges: nudges
                 )
             }
         )

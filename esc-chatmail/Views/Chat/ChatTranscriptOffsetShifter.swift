@@ -114,7 +114,10 @@ extension ChatTranscriptOffsetShifter {
                     // top), but `contentOffset` is inset-relative (-116 at the
                     // top under the navigation bar on iPhone 17 Pro). The raw
                     // value made every probe shift 116pt wrong.
-                    geometry.contentOffset.y + geometry.contentInsets.top
+                    let contentOffsetY = geometry.contentOffset.y + geometry.contentInsets.top
+                    // The transform sees every value; SwiftUI can limit the action to two per update.
+                    tracking.contentOffsetY = contentOffsetY
+                    return contentOffsetY
                 } action: { _, contentOffsetY in
                     tracking.contentOffsetY = contentOffsetY
                 }

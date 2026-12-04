@@ -18,7 +18,8 @@ private final class ChatMessagesSession: ObservableObject {
         conversation: Conversation,
         viewModel: ChatViewModel,
         chatDependencies: ChatDependencies,
-        onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void
+        onInitialReveal: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void,
+        onInitialRevealMetrics: @escaping @MainActor (ChatMessagesCoordinator.InitialRevealOutcome, Int) -> Void
     ) {
         let scrollState = VirtualScrollState(
             conversationId: conversation.id.uuidString,
@@ -40,7 +41,8 @@ private final class ChatMessagesSession: ObservableObject {
             chatDependencies: chatDependencies,
             initialPresentationAnchor: .bottom,
             pinsContentEndWhileHidden: pinsContentEndWhileHidden,
-            onInitialReveal: onInitialReveal
+            onInitialReveal: onInitialReveal,
+            onInitialRevealMetrics: onInitialRevealMetrics
         )
 
         scrollState.objectWillChange
@@ -105,7 +107,8 @@ struct ChatMessagesView: View {
         composerStyle: ChatComposerStyle,
         isTextFieldFocused: ChatComposerFocus,
         onOpenFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void,
-        onInitialReveal: (@MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void)? = nil
+        onInitialReveal: (@MainActor (ChatMessagesCoordinator.InitialRevealOutcome) -> Void)? = nil,
+        onInitialRevealMetrics: (@MainActor (ChatMessagesCoordinator.InitialRevealOutcome, Int) -> Void)? = nil
     ) {
         self.conversation = conversation
         self.viewModel = viewModel
@@ -117,16 +120,16 @@ struct ChatMessagesView: View {
         self.isTextFieldFocused = isTextFieldFocused
         self.onOpenFullMessage = onOpenFullMessage
 
-        // `onInitialReveal` is taken with the session, once for the chat's
-        // life, like the rest of the session's inputs: how the transcript was
-        // revealed (`ChatMessagesCoordinator.InitialRevealOutcome`). The app
-        // records a signpost; the hosted reveal test also reads it.
+        // Both reveal callbacks belong to the session for the chat's life.
+        // The hosted test reads the outcome; the app signposts the outcome and
+        // the pass's nudge count through the metrics callback.
         _session = StateObject(
             wrappedValue: ChatMessagesSession(
                 conversation: conversation,
                 viewModel: viewModel,
                 chatDependencies: chatDependencies,
-                onInitialReveal: onInitialReveal ?? { _ in }
+                onInitialReveal: onInitialReveal ?? { _ in },
+                onInitialRevealMetrics: onInitialRevealMetrics ?? { _, _ in }
             )
         )
         _rowActions = StateObject(
