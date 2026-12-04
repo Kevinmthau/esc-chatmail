@@ -299,6 +299,67 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         XCTAssertNotNil(reply.conversationID)
     }
 
+    /// Synthetic label-only history; this is not a capture of Gmail's response.
+    @MainActor
+    func testNotSpamForOldMessage_isRestoredFromLabelOnlyHistory() async throws {
+        defaults.set(Date().addingTimeInterval(-7200).timeIntervalSince1970, forKey: SyncConfig.mailboxStartTimestampKey)
+        mailbox.deliver(makeMessage(id: "spam-rescue", labels: ["SPAM"], date: Date().addingTimeInterval(-3600)))
+        try await runSync()
+        XCTAssertTrue(try fetchMessages().isEmpty)
+        let before = mailbox.historyId
+        mailbox.changeLabels(ofMessage: "spam-rescue", adding: ["INBOX"], removing: ["SPAM"])
+
+        let history = try await client.listHistory(startHistoryId: before)
+        let records = try XCTUnwrap(history.history)
+        XCTAssertEqual(records.flatMap { $0.messagesAdded ?? [] }.count, 0)
+        XCTAssertEqual(records.flatMap { $0.labelsRemoved ?? [] }.flatMap(\.labelIds), ["SPAM"])
+        XCTAssertEqual(records.flatMap { $0.labelsAdded ?? [] }.flatMap(\.labelIds), ["INBOX"])
+        try await runSync()
+
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+        let stored = try fetchMessages()
+        XCTExpectFailure("sync-persist-7: label-only Not spam is not fetched outside the recent scan") {
+            XCTAssertEqual(stored.map(\.id), ["spam-rescue"])
+        }
+        XCTExpectFailure("sync-persist-7: the rescue does not request the full message yet") {
+            XCTAssertEqual(fetchCount(of: "spam-rescue", format: "full"), 1)
+        }
+    }
+
+    /// An old stored message is deleted by Trash and must come back on a later untrash.
+    @MainActor
+    func testUntrashOfOldStoredMessageInLaterSlice_isRestored() async throws {
+        defaults.set(Date().addingTimeInterval(-7200).timeIntervalSince1970, forKey: SyncConfig.mailboxStartTimestampKey)
+        mailbox.deliver(makeMessage(id: "trash-rescue", labels: ["INBOX"], date: Date().addingTimeInterval(-3600)))
+        try await runSync()
+        XCTAssertEqual(try fetchMessages().map(\.id), ["trash-rescue"])
+        mailbox.changeLabels(ofMessage: "trash-rescue", adding: ["TRASH"], removing: ["INBOX"])
+        try await runSync()
+        XCTAssertTrue(try fetchMessages().isEmpty)
+        mailbox.changeLabels(ofMessage: "trash-rescue", adding: ["INBOX"], removing: ["TRASH"])
+        try await runSync()
+        let stored = try fetchMessages()
+        XCTExpectFailure("sync-persist-7: label-only untrash is not fetched outside the recent scan") {
+            XCTAssertEqual(stored.map(\.id), ["trash-rescue"])
+        }
+    }
+
+    /// Both changes in one slice exercise the pending deletion as well as history ordering.
+    @MainActor
+    func testTrashAndUndoInOneSlice_restoresOldMessage() async throws {
+        defaults.set(Date().addingTimeInterval(-7200).timeIntervalSince1970, forKey: SyncConfig.mailboxStartTimestampKey)
+        mailbox.deliver(makeMessage(id: "undo", labels: ["INBOX"], date: Date().addingTimeInterval(-3600)))
+        try await runSync()
+        XCTAssertEqual(try fetchMessages().map(\.id), ["undo"])
+        mailbox.changeLabels(ofMessage: "undo", adding: ["TRASH"], removing: ["INBOX"])
+        mailbox.changeLabels(ofMessage: "undo", adding: ["INBOX"], removing: ["TRASH"])
+        try await runSync()
+        let stored = try fetchMessages()
+        XCTExpectFailure("sync-persist-7: a pending Trash deletion is not rescued by Undo") {
+            XCTAssertEqual(stored.map(\.id), ["undo"])
+        }
+    }
+
     // MARK: - Running
 
     @MainActor
@@ -353,7 +414,8 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         id: String,
         subject: String = "Hello",
         body: String = "Hello there.",
-        labels: [String]
+        labels: [String],
+        date: Date = Date()
     ) -> GmailMessage {
         GmailMessageBuilder()
             .withId(id)
@@ -365,7 +427,7 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
             .withSnippet(body)
             .withMessageId("<\(id)@test.example.com>")
             .withBodyText(body)
-            .withInternalDate(Date())
+            .withInternalDate(date)
             .build()
     }
 
