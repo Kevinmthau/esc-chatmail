@@ -158,7 +158,7 @@ enum EmailDOMTextExtractor {
         func appendText(_ text: String) {
             guard !text.isEmpty else { return }
 
-            // Strip zero-width characters that show up in marketing emails.
+            // Strip marketing padding while keeping joiners between visible non-ASCII characters.
             let cleaned = stripZeroWidth(text)
             guard !cleaned.isEmpty else { return }
 
@@ -266,15 +266,7 @@ enum EmailDOMTextExtractor {
     // MARK: - Helpers
 
     private static func stripZeroWidth(_ text: String) -> String {
-        let scalars = text.unicodeScalars.filter { scalar in
-            switch scalar.value {
-            case 0x200B, 0x200C, 0x200D, 0xFEFF:
-                return false
-            default:
-                return true
-            }
-        }
-        return String(String.UnicodeScalarView(scalars))
+        ZeroWidthJoinerPolicy.clean(text)
     }
 
     private static func normalize(_ text: String) -> String {

@@ -731,6 +731,12 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
         XCTAssertTrue(result.contains("5 < 10 & 10 > 5"))
     }
 
+    func testExtractPlainText_tagFreeAndMalformedInputWithZWJEmoji_keepsJoiner() {
+        let expected = "No idea 🤦‍♀️"
+        XCTAssertEqual(TextProcessing.extractPlainText(from: expected), expected)
+        XCTAssertEqual(TextProcessing.extractPlainText(from: "<div>\(expected)<broken"), expected)
+    }
+
     func testExtractPlainText_handlesZeroWidthCharacters() {
         let html = "<p>Hello&zwnj;World&zwj;!</p>"
         let result = TextProcessing.extractPlainText(from: html)

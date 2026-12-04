@@ -6,6 +6,13 @@ import CoreData
 final class NewsletterPreviewBuilderTests: XCTestCase {
     private let sut = NewsletterPreviewBuilder()
 
+    func testBuildPreview_cardTextWithZWJEmoji_keepsJoiner() {
+        let html = "<html><body><h1>This week in science 🤦‍♀️</h1><p>Today the family 👨‍👩‍👧 shares a sufficiently long update for readers.</p></body></html>"
+        let result = sut.buildPreview(canonicalHTML: html, bodyText: nil, senderEmail: "news@example.com", subject: "News")
+        XCTAssertEqual(result?.title, "This week in science 🤦‍♀️")
+        XCTAssertTrue(result?.snippet.contains("👨‍👩‍👧") == true)
+    }
+
     func testBuildPreview_extractsHeroTitleAndSnippet() {
         let html = """
         <!DOCTYPE html>

@@ -82,6 +82,23 @@ final class EmailDocumentTests: XCTestCase {
         XCTAssertEqual(text, "Hello, world!")
     }
 
+    func testPlainText_emojiZWJSequences_keepsJoiners() {
+        for joiner in ["\u{200D}", "&#8205;", "&zwj;"] {
+            let html = "<p>🤦\(joiner)♀️ 👨\(joiner)👩\(joiner)👧 🏳️\(joiner)🌈</p>"
+            XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true), "🤦‍♀️ 👨‍👩‍👧 🏳️‍🌈")
+        }
+    }
+
+    func testPlainText_persianWordWithZWNJ_keepsJoiner() {
+        XCTAssertEqual(EmailDocument.tryParse("<p>می‌خواهم</p>")?.plainText(preserveParagraphs: true), "می‌خواهم")
+    }
+
+    func testPlainText_joinerPadding_dropsJoiners() {
+        let padding = String(repeating: "&zwnj;&nbsp;", count: 40)
+        XCTAssertEqual(EmailDocument.tryParse("<div>\(padding)</div><div>Body</div>")?.plainText(preserveParagraphs: true), "Body")
+        XCTAssertEqual(EmailDocument.tryParse("<p><span>&zwnj;</span>Hi</p>")?.plainText(preserveParagraphs: true), "Hi")
+    }
+
     // MARK: - Inline content IDs
 
     func testReferencedInlineContentIDs_imgSrc() {
