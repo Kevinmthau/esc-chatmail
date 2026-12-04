@@ -129,8 +129,10 @@ final class ComposeViewModel: ObservableObject {
     }
 
     var canSend: Bool {
-        let hasValidRecipients = !recipients.isEmpty && recipients.allSatisfy { $0.isValid }
-        guard hasValidRecipients,
+        let pending = recipientManager.pendingInput
+        guard pending != .notAnAddress,
+              !recipients.isEmpty || pending != .empty,
+              recipients.allSatisfy(\.isValid),
               !hasDiscarded,
               !isSending,
               !isImportingAttachments,
@@ -387,7 +389,7 @@ final class ComposeViewModel: ObservableObject {
     }
 
     func addRecipientFromInput() {
-        guard !isSending else { return }
+        guard !isSending, !hasDiscarded else { return }
         if recipientManager.addRecipientFromInput() {
             autocompleteService.clearAutocomplete()
         }
@@ -395,6 +397,16 @@ final class ComposeViewModel: ObservableObject {
 
     func searchContacts(query: String) {
         autocompleteService.searchContacts(query: query)
+    }
+
+    /// A system picker selection is independent of the typed address. An autocomplete
+    /// selection below replaces its query, even when the query itself looks like an address.
+    func addPickedContact(email: String, displayName: String?) {
+        guard !isSending, !hasDiscarded else { return }
+        addRecipientFromInput()
+        recipientManager.addRecipient(email: email, displayName: displayName)
+        recipientInput = ""
+        clearAutocomplete()
     }
 
     func selectContact(_ contact: ContactsService.ContactMatch, email: String? = nil) {
@@ -712,6 +724,7 @@ final class ComposeViewModel: ObservableObject {
         lastSentConversationReference = nil
         guard canSend else { return false }
 
+        addRecipientFromInput()
         isSending = true
         defer {
             isSending = false

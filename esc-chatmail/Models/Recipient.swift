@@ -10,7 +10,7 @@ struct Recipient: Identifiable, Equatable, Hashable {
     let isValid: Bool
 
     /// Normalized email used for matching/deduplication (Gmail dots removed, etc.)
-    private let normalizedEmail: String
+    let normalizedEmail: String
 
     /// Display text - shows name if available, otherwise email
     var display: String {

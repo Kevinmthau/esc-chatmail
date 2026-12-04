@@ -77,6 +77,8 @@
         "MacConversationSidebarSelectionGuardTests",
         "ComposeFileDropSourceTests",
         "MacComposeFileDropOverlayTests",
+        "MacComposeRecipientFieldTests",
+        "RecipientInputPolicyTests",
         "MacDraftFileDropViewTests",
         "MacReplyTextFieldTests",
         "MacMainWindowCloseObserverTests",
