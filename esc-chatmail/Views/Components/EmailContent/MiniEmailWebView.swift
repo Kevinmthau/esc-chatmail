@@ -27,6 +27,7 @@ struct MiniEmailWebView: View {
         isDarkMode: Bool = false,
         senderEmail: String? = nil,
         message: Message? = nil,
+        seedHeight: CGFloat? = nil,
         onSettledHeight: @escaping (CGFloat) -> Void = { _ in }
     ) {
         self.htmlContent = htmlContent
@@ -41,7 +42,7 @@ struct MiniEmailWebView: View {
             htmlContent: htmlContent
         )
         self._measuredHeight = State(
-            initialValue: Self.cachedPreviewHeight(for: self.previewHeightCacheKey)
+            initialValue: Self.cachedPreviewHeight(for: self.previewHeightCacheKey, seedHeight: seedHeight)
         )
     }
 
@@ -75,12 +76,12 @@ struct MiniEmailWebView: View {
     private func updateMeasuredHeight(_ height: CGFloat) {
         let clampedHeight = HTMLPreviewSizing.clampedHeight(height)
         onSettledHeight(clampedHeight)
+        Self.previewHeightCache.setHeight(clampedHeight, forKey: previewHeightCacheKey)
         guard abs(clampedHeight - measuredHeight) > 1 else {
             return
         }
 
         measuredHeight = clampedHeight
-        Self.previewHeightCache.setHeight(clampedHeight, forKey: previewHeightCacheKey)
     }
 
     private static func previewHeightCacheKey(messageID: String?, htmlContent: String) -> String {
@@ -94,9 +95,12 @@ struct MiniEmailWebView: View {
         return "html|\(fingerprint)"
     }
 
-    private static func cachedPreviewHeight(for key: String) -> CGFloat {
-        let cachedHeight = previewHeightCache.height(forKey: key) ?? HTMLPreviewSizing.defaultPreviewHeight
-        return HTMLPreviewSizing.clampedHeight(cachedHeight)
+    private static func cachedPreviewHeight(for key: String, seedHeight: CGFloat? = nil) -> CGFloat {
+        initialPreviewHeight(cachedHeight: previewHeightCache.height(forKey: key), seedHeight: seedHeight)
+    }
+
+    static func initialPreviewHeight(cachedHeight: CGFloat?, seedHeight: CGFloat?) -> CGFloat {
+        HTMLPreviewSizing.clampedHeight(cachedHeight ?? seedHeight ?? HTMLPreviewSizing.defaultPreviewHeight)
     }
 }
 

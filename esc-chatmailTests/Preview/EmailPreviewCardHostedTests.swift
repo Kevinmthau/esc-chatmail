@@ -134,6 +134,52 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         XCTAssertTrue(fixture.heights.dropFirst(firstTransitionHeight).allSatisfy { abs($0 - light) < 0.5 }, "\(fixture.heights)")
     }
 
+    func testAppearanceChange_failedSnapshotKeepsHeightUntilLiveFallbackMeasures() async throws {
+        let fixture = makeFixture()
+        let host = try mount(fixture)
+        try await wait { fixture.pipeline.requests.count == 1 }
+        fixture.pipeline.release(.html(Self.payload(dark: false)))
+        _ = await sample(host)
+        try await wait { fixture.renderer.requests.count == 1 }
+        fixture.renderer.releaseNext()
+        _ = await sample(host)
+        try await wait { fixture.memo.height(for: fixture.key) == 240 }
+        let settled = await sample(host)
+        fixture.dark = true
+        try await wait { fixture.pipeline.requests.count == 2 }
+        let darkPayload = HTMLPreviewPayload(
+            html: "<html><body><p>Synthetic dark fallback</p></body></html>",
+            previewCacheKey: UUID().uuidString,
+            isDarkMode: true
+        )
+        fixture.pipeline.release(.html(darkPayload))
+        _ = await sample(host)
+        try await wait { fixture.renderer.requests.count == 2 }
+        let waiting = await sample(host)
+        let beforeFailure = fixture.heights.count
+        fixture.renderer.failNext()
+        let fallback = await sample(host)
+        let observed = Array(fixture.heights.dropFirst(beforeFailure))
+        print("CARD_DARK_FAILURE_HEIGHTS settled=\(settled) waiting=\(waiting) fallback=\(fallback) changes=\(observed)")
+        XCTAssertEqual(waiting, settled, accuracy: 0.5)
+        XCTAssertNotEqual(fallback, 180, accuracy: 0.5)
+        XCTAssertFalse(observed.contains { abs($0 - 180) < 0.5 }, "Unexpected default height: \(observed)")
+        try await wait { fixture.memo.height(for: fixture.key) != settled }
+        let measured = await sample(host)
+        XCTAssertEqual(fixture.memo.height(for: fixture.key), measured)
+        let throughMeasurement = Array(fixture.heights.dropFirst(beforeFailure))
+        XCTAssertFalse(throughMeasurement.contains { abs($0 - 180) < 0.5 }, "Unexpected default height: \(throughMeasurement)")
+        print("CARD_DARK_FALLBACK_MEASURED \(measured) changes=\(throughMeasurement)")
+        fixture.renderer.failAll()
+    }
+
+    func testMiniFallbackHeight_prefersCachedMeasurementThenSeed() {
+        XCTAssertEqual(MiniEmailWebView.initialPreviewHeight(cachedHeight: 205, seedHeight: 240), 205)
+        XCTAssertEqual(MiniEmailWebView.initialPreviewHeight(cachedHeight: nil, seedHeight: 240), 240)
+        XCTAssertEqual(MiniEmailWebView.initialPreviewHeight(cachedHeight: nil, seedHeight: nil), HTMLPreviewSizing.defaultPreviewHeight)
+        XCTAssertEqual(MiniEmailWebView.initialPreviewHeight(cachedHeight: nil, seedHeight: 1_000), HTMLPreviewSizing.clampedHeight(1_000))
+    }
+
     func testPendingLoad_afterAccountRotationCannotPublishOrWriteHeight() async throws {
         let fixture = makeFixture()
         let host = try mount(fixture)
