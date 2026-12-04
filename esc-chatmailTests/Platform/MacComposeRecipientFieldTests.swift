@@ -79,10 +79,13 @@ final class MacComposeRecipientFieldTests: XCTestCase {
         }
     }
 
-    /// HONEST SCOPE: this pins the suggestion button's focus behavior when committing on focus loss.
+    /// Revert-check: committing the typed prefix in the suggestion button's action adds two recipients.
     func testRecipientField_suggestionClickAfterTypedPrefix_addsOnlyTheSuggestion() throws {
         let (host, model) = try mount()
         defer { host.close() }
+        // SwiftUI only tracks the button's mouse sequence in an ordered window. The host's
+        // frame stays far offscreen, and ordering it at the back does not activate the app.
+        host.window.orderBack(nil)
         try enter("bob@example.co", in: host)
         XCTAssertEqual(model.recipientInput, "bob@example.co")
         XCTAssertTrue(model.recipients.isEmpty)
@@ -100,9 +103,8 @@ final class MacComposeRecipientFieldTests: XCTestCase {
         let toField = try XCTUnwrap(editableFields(in: host.hostingView).first { $0.currentEditor() != nil })
         let centerOfTo = toField.convert(toField.bounds, to: nil).midY
         let point = NSPoint(x: host.hostingView.bounds.midX, y: centerOfTo - 22 - 32)
-        let down = try host.mouse(.leftMouseDown, at: point)
-        NSApp.postEvent(try host.mouse(.leftMouseUp, at: point), atStart: true)
-        host.window.sendEvent(down)
+        host.window.sendEvent(try host.mouse(.leftMouseDown, at: point))
+        host.window.sendEvent(try host.mouse(.leftMouseUp, at: point))
         host.settle()
 
         XCTAssertEqual(model.recipients.map(\.email), ["bob@example.com"])
