@@ -4,7 +4,7 @@ import XCTest
 /// The `App` struct and `ContentView` run under no test, so where they start the retries
 /// and show the held account is pinned from source.
 final class LaunchRestoreRetrySourceTests: XCTestCase {
-    // Revert-check: moving either observer back into the App body leaves it waiting on
+    // Revert-check: moving account observation back into the App body leaves it waiting on
     // an unrelated App update before it delivers the change.
     func testRootContent_authObservers_applyThroughTheModifier() throws {
         let source = try repositorySource("esc-chatmail/App/esc_chatmailApp.swift")
@@ -12,8 +12,9 @@ final class LaunchRestoreRetrySourceTests: XCTestCase {
         let loading = try XCTUnwrap(source[root.upperBound...].range(of: "AppLoadingView()"))
         let content = source[root.upperBound..<loading.lowerBound]
         XCTAssertTrue(content.contains(".modifier(AuthSessionTransitionObservers("))
-        XCTAssertTrue(content.contains("onAuthenticationChange: handleAuthStateChange"))
-        XCTAssertTrue(content.contains("onReauthenticationRequirementChange: handleReauthenticationRequirementChange"))
+        XCTAssertTrue(content.contains("reconcileAbandonedSends: { reconcileAbandonedOptimisticSendsIfAuthenticated() }"))
+        XCTAssertTrue(content.contains("performRecoverySyncAction: { performSyncAction($0,"))
+        XCTAssertTrue(content.contains("onMailboxAccessLost: handleMailboxAccessLost"))
         XCTAssertFalse(source.contains(".onChange(of: dependencies.authSession."))
     }
 
@@ -32,7 +33,6 @@ final class LaunchRestoreRetrySourceTests: XCTestCase {
         let source = try repositorySource("esc-chatmail/App/esc_chatmailApp.swift")
         XCTAssertTrue(source.contains("LaunchRestoreRetryPolicy.response(toScenePhase: newPhase, platform: .current)"))
         XCTAssertTrue(source.contains("LaunchRestoreRetryPolicy.response(toSystemEvent: event)"))
-        XCTAssertTrue(source.contains("AppLifecyclePolicy.armsBackgroundTasksOnAuthChange("))
     }
 
     // Revert-check: fails if `ContentView` stops showing `HeldAccountView` for a held

@@ -189,8 +189,11 @@ struct esc_chatmailApp: App {
                     }
                     .modifier(AuthSessionTransitionObservers(
                         authSession: dependencies.authSession,
-                        onAuthenticationChange: handleAuthStateChange,
-                        onReauthenticationRequirementChange: handleReauthenticationRequirementChange
+                        scenePhase: scenePhase,
+                        isApplicationInBackground: { isApplicationInBackground },
+                        reconcileAbandonedSends: { reconcileAbandonedOptimisticSendsIfAuthenticated() },
+                        performRecoverySyncAction: { performSyncAction($0, reason: "mailboxAccessRestored") },
+                        onMailboxAccessLost: handleMailboxAccessLost
                     ))
             } else {
                 AppLoadingView()
@@ -471,46 +474,12 @@ struct esc_chatmailApp: App {
         #endif
     }
 
-    private func handleAuthStateChange(_ isAuthenticated: Bool) {
-        if isAuthenticated,
-           dependencies.authSession.canAccessMailbox,
-           AppLifecyclePolicy.allowsForegroundSyncStartOnAuthChange(platform: .current, scenePhase: scenePhase) {
-            reconcileAbandonedOptimisticSendsIfAuthenticated()
-            startForegroundSyncSession(
-                reason: "authBecameAuthenticated",
-                triggerImmediateSync: true,
-                processPendingActionsIfStarted: true
-            )
-        } else if isAuthenticated,
-                  dependencies.authSession.canAccessMailbox,
-                  AppLifecyclePolicy.armsBackgroundTasksOnAuthChange(
-                      platform: .current,
-                      isApplicationInBackground: isApplicationInBackground
-                  ) {
-            // A held account's restore that finished after the app went to the
-            // background: the scene's background arm ran while nobody was signed
-            // in and armed nothing, so nothing else would before the next launch.
-            armBackgroundTasksForSceneBackground()
-        } else if !isAuthenticated {
-            dependencies.foregroundSyncCoordinator.stop(reason: "authBecameUnauthenticated")
-            dependencies.mailboxLaunchPasses.cancel()
-        }
-    }
-
-    private func handleReauthenticationRequirementChange(_ isRequired: Bool) {
-        if isRequired {
-            dependencies.foregroundSyncCoordinator.stop(reason: "reauthenticationRequired")
-            // Stopped as they were started, with the session.
-            dependencies.mailboxLaunchPasses.cancel()
-        } else if dependencies.authSession.canAccessMailbox,
-                  AppLifecyclePolicy.allowsForegroundSyncStartOnAuthChange(platform: .current, scenePhase: scenePhase) {
-            reconcileAbandonedOptimisticSendsIfAuthenticated()
-            startForegroundSyncSession(
-                reason: "reauthenticationCompleted",
-                triggerImmediateSync: true,
-                processPendingActionsIfStarted: true
-            )
-        }
+    private func handleMailboxAccessLost() {
+        let reason = dependencies.authSession.requiresReauthentication
+            ? "reauthenticationRequired"
+            : "authBecameUnauthenticated"
+        dependencies.foregroundSyncCoordinator.stop(reason: reason)
+        dependencies.mailboxLaunchPasses.cancel()
     }
 
     @discardableResult
