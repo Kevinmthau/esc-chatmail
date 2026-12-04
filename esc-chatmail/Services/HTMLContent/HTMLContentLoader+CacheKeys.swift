@@ -25,6 +25,9 @@ extension HTMLContentLoader {
                 cacheFingerprint(for: subject),
                 cacheFingerprint(for: senderEmail)
             ].joined(separator: "_")
+        } else if displayPurpose == .original, originalHTMLPreference == .preferHTML {
+            // Prepared reader images inherit this Referer even when the body stays the same.
+            evaluatorInputsKey = cacheFingerprint(for: EmailSenderBaseURLResolver.baseURL(from: senderEmail)?.absoluteString)
         } else {
             evaluatorInputsKey = "static"
         }

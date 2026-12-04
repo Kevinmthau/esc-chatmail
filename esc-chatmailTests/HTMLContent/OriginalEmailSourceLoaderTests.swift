@@ -951,6 +951,34 @@ final class OriginalEmailSourceLoaderTests: XCTestCase {
     }
 
     @MainActor
+    func testReaderRepreparedAfterSenderBackfillUsesNewRefererForImageRepair() async throws {
+        let id = "sender-backfill-\(UUID().uuidString)"
+        let url = "https://cdn.example.com/logo.webp"
+        defer { contentHandler.deleteHTML(for: id) }
+        _ = contentHandler.saveHTML(remoteImageHTML(title: "Sender backfill", imageURL: url), for: id)
+        let fallback = HTMLRemoteImageAttachmentFallback { request in
+            let hasExpectedReferer = request.value(forHTTPHeaderField: "Referer") == "https://example.org/"
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url), statusCode: hasExpectedReferer ? 200 : 403,
+                httpVersion: nil, headerFields: ["Content-Type": "image/webp"]
+            )!
+            let data = try XCTUnwrap(Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"))
+            return (request.httpMethod == "HEAD" ? Data() : data, response)
+        }
+        let loader = makeLoader(renderedMessageCache: RenderedMessageCache(), remoteImageAttachmentFallback: fallback)
+        let first = await loader.ensureOriginalEmailAvailable(
+            messageId: id, bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil
+        )
+        XCTAssertNotNil(first?.imageRepairContext)
+        let second = await loader.ensureOriginalEmailAvailable(
+            messageId: id, bodyStorageURI: nil, bodyText: nil, senderEmail: "sender@example.org", subject: nil
+        )
+        let current = try XCTUnwrap(second?.imageRepairContext)
+        let result = await loader.repairBrokenReaderImages([url], in: current)
+        XCTAssertNotNil(result.replacements[url], "The origin only serves this image with the current sender Referer.")
+    }
+
+    @MainActor
     func testProbeTriggeredRewrite_afterItLands_returnsTheRewrittenHTML() async throws {
         let id = "reader-probe-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: id) }
