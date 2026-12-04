@@ -46,13 +46,18 @@ actor EnhancedImageCache: MemoryWarningHandler {
         }
 
         // Check disk cache
-        if let diskImage = await diskCache.getImage(for: key) {
+        if let data = await diskCache.getData(for: key),
+           let diskImage = await Self.decodedImage(from: data) {
             // Promote to memory cache
             memoryCache.setObject(diskImage, forKey: key as NSString, cost: diskImage.estimatedCacheCost)
             return diskImage
         }
 
         return nil
+    }
+
+    private nonisolated static func decodedImage(from data: Data) async -> PlatformImage? {
+        ImageDownsampler.decode(data: data)
     }
 
     /// Sets image in both caches

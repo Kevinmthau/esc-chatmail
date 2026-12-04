@@ -1,6 +1,7 @@
 #if os(iOS)
 import XCTest
 import UIKit
+import ImageIO
 @testable import esc_chatmail
 
 final class ImageDownsamplerTests: XCTestCase {
@@ -18,6 +19,18 @@ final class ImageDownsamplerTests: XCTestCase {
 
     private func pixelSize(of image: UIImage) -> CGSize {
         CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+    }
+
+    func testDecode_withinCapImage_isDecodedUpright() throws {
+        let original = try XCTUnwrap(UIImage(data: makeImageData(width: 40, height: 30))?.cgImage)
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, original, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let image = try XCTUnwrap(ImageDownsampler.decode(data: data as Data))
+        XCTAssertEqual(image.imageOrientation, .up)
+        XCTAssertEqual(image.size.width, 30)
+        XCTAssertEqual(image.size.height, 40)
     }
 
     func testDecode_capsLargeImageToMaxDimension() throws {

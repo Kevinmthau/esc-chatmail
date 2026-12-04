@@ -138,7 +138,8 @@ final class GoogleDriveSharedFileMetadataProviderTests: XCTestCase {
             url: URL(string: "https://docs.google.com/document/d/doc123/edit?usp=sharing")!,
             kind: .googleDoc
         )
-        let provider = GoogleDriveSharedFileMetadataProvider(session: makeTestSession())
+        let clock = MetadataTestClock()
+        let provider = GoogleDriveSharedFileMetadataProvider(session: makeTestSession(), now: { clock.date })
 
         TestURLProtocol.responders = [
             { request in
@@ -168,6 +169,7 @@ final class GoogleDriveSharedFileMetadataProviderTests: XCTestCase {
         ]
 
         let firstResult = await provider.metadata(for: link)
+        clock.advance(601)
         let secondResult = await provider.metadata(for: link)
 
         XCTAssertEqual(firstResult, GoogleDriveSharedFileMetadataProvider.fallbackMetadata(for: link))
@@ -215,6 +217,55 @@ final class GoogleDriveSharedFileMetadataProviderTests: XCTestCase {
         )
         XCTAssertEqual(secondResult.title, "Recovered Title")
         XCTAssertEqual(TestURLProtocol.requestedURLs, [failedLink.url, recoveredLink.url])
+    }
+
+    func testParseMetadata_metaContentValueStopsAtItsClosingQuote_returnsTheOgTitle() {
+        let link = SharedDocumentLink(id: "doc", url: URL(string: "https://docs.google.com/document/d/doc/edit")!, kind: .googleDoc)
+        let html = """
+        <meta content="earlier > value" name="other"><meta content="Correct - Google Docs" property="og:title">
+        """
+        XCTAssertEqual(GoogleDriveSharedFileMetadataProvider.parseMetadata(from: html, link: link)?.title, "Correct")
+    }
+
+    func testMetadata_blockedPage_isAnsweredFromMemoryWithinTheInterval_andFetchedAfterIt() async {
+        let link = SharedDocumentLink(id: "doc", url: URL(string: "https://docs.google.com/document/d/doc/edit")!, kind: .googleDoc)
+        let clock = MetadataTestClock()
+        let provider = GoogleDriveSharedFileMetadataProvider(session: makeTestSession(), now: { clock.date })
+        TestURLProtocol.responders = (0..<2).map { _ in { request in try Self.makeHTMLResponse(for: request, html: "<title>Sign in - Google Accounts</title>") } }
+        _ = await provider.metadata(for: link)
+        _ = await provider.metadata(for: link)
+        XCTAssertEqual(TestURLProtocol.requestedURLs.count, 1)
+        clock.advance(601)
+        _ = await provider.metadata(for: link)
+        XCTAssertEqual(TestURLProtocol.requestedURLs.count, 2)
+    }
+
+    func testClearCache_whileMetadataIsLoading_discardsTheRetiredResponse() async {
+        let link = SharedDocumentLink(
+            id: "doc", url: URL(string: "https://docs.google.com/document/d/doc/edit")!, kind: .googleDoc
+        )
+        let provider = GoogleDriveSharedFileMetadataProvider(session: makeTestSession())
+        let requestStarted = expectation(description: "The first request is in flight")
+        let releaseResponse = DispatchSemaphore(value: 0)
+        TestURLProtocol.responders = [
+            { request in
+                requestStarted.fulfill()
+                guard releaseResponse.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
+                return try Self.makeHTMLResponse(for: request, html: "<title>Previous title</title>")
+            },
+            { request in try Self.makeHTMLResponse(for: request, html: "<title>Current title</title>") }
+        ]
+
+        let pending = Task { await provider.metadata(for: link) }
+        await fulfillment(of: [requestStarted], timeout: 3)
+        await provider.clearCache()
+        releaseResponse.signal()
+
+        let retired = await pending.value
+        let current = await provider.metadata(for: link)
+        XCTAssertEqual(retired, GoogleDriveSharedFileMetadataProvider.fallbackMetadata(for: link))
+        XCTAssertEqual(current.title, "Current title")
+        XCTAssertEqual(TestURLProtocol.requestedURLs.count, 2)
     }
 
     private func makeTestSession() -> URLSession {
@@ -302,4 +353,48 @@ private final class TestURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class MetadataTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date(timeIntervalSince1970: 0)
+    var date: Date { lock.lock(); defer { lock.unlock() }; return value }
+    func advance(_ seconds: TimeInterval) { lock.lock(); defer { lock.unlock() }; value.addTimeInterval(seconds) }
+}
+
+final class EmailPreviewCardImageLoaderTests: XCTestCase {
+    func testLoadImageReasking_nilThenImage_returnsTheImageAfterOneSleep() async {
+        var asks = 0
+        var sleeps: [UInt64] = []
+        let expected = PlatformImage()
+        let result = await EmailPreviewCardImageLoader.loadImageReasking(using: {
+            asks += 1
+            return asks == 2 ? expected : nil
+        }, sleep: { sleeps.append($0) }, onFirstMiss: {})
+        XCTAssertNotNil(result)
+        XCTAssertEqual(asks, 2)
+        XCTAssertEqual(sleeps, [30])
+    }
+
+    func testLoadImageReasking_alwaysNil_asksOnceThenThreeTimesMore() async {
+        var asks = 0
+        var sleeps: [UInt64] = []
+        let result = await EmailPreviewCardImageLoader.loadImageReasking(using: {
+            asks += 1
+            return nil
+        }, sleep: { sleeps.append($0) }, onFirstMiss: {})
+        XCTAssertNil(result)
+        XCTAssertEqual(asks, 4)
+        XCTAssertEqual(sleeps, [30, 60, 120])
+    }
+
+    func testLoadImageReasking_cancelledDuringSleep_asksNoMore() async {
+        var asks = 0
+        let result = await EmailPreviewCardImageLoader.loadImageReasking(using: {
+            asks += 1
+            return nil
+        }, sleep: { _ in throw CancellationError() }, onFirstMiss: {})
+        XCTAssertNil(result)
+        XCTAssertEqual(asks, 1)
+    }
 }

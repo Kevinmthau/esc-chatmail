@@ -9,13 +9,20 @@ actor GoogleDriveSharedFileMetadataProvider {
     static let shared = GoogleDriveSharedFileMetadataProvider()
 
     private let session: URLSession
-    private let requestManager = InFlightRequestManager<String, GoogleDriveSharedFileMetadata>(
+    private var requestManager = InFlightRequestManager<String, FetchResult>(
         maxFailedKeys: 256
     )
+    private enum FetchResult: Sendable {
+        case success(GoogleDriveSharedFileMetadata)
+        case failure(TimeInterval)
+    }
+    private var failures: [String: Date] = [:]
+    private let now: @Sendable () -> Date
     private var cachedMetadata: [String: GoogleDriveSharedFileMetadata] = [:]
 
-    init(session: URLSession = SSRFGuardingURLSession.shared) {
+    init(session: URLSession = SSRFGuardingURLSession.shared, now: @escaping @Sendable () -> Date = { Date() }) {
         self.session = session
+        self.now = now
     }
 
     /// Hosts allowed to be fetched for shared-file metadata. Defense-in-depth:
@@ -38,19 +45,37 @@ actor GoogleDriveSharedFileMetadataProvider {
             return Self.fallbackMetadata(for: link)
         }
 
-        let session = self.session
         let requestKey = link.url.absoluteString
-        let fetchedMetadata = await requestManager.deduplicated(key: requestKey) {
+        if let expiry = failures[requestKey], expiry > now() {
+            return Self.fallbackMetadata(for: link)
+        }
+        failures[requestKey] = nil
+        let session = self.session
+        let manager = requestManager
+        let fetchedMetadata = await manager.deduplicated(key: requestKey) {
             await Self.fetchMetadata(for: link, session: session)
         }
 
-        let resolvedMetadata = fetchedMetadata ?? Self.fallbackMetadata(for: link)
-
-        if let fetchedMetadata {
-            cachedMetadata[cacheKey] = fetchedMetadata
+        // Clearing the account cache also retires requests that are still returning.
+        guard manager === requestManager else { return Self.fallbackMetadata(for: link) }
+        switch fetchedMetadata {
+        case .success(let metadata):
+            cachedMetadata[cacheKey] = metadata
+            failures[requestKey] = nil
+            return metadata
+        case .failure(let interval):
+            if failures.count >= 256, let key = failures.keys.first { failures[key] = nil }
+            failures[requestKey] = now().addingTimeInterval(interval)
+        case nil:
+            break
         }
+        return Self.fallbackMetadata(for: link)
+    }
 
-        return resolvedMetadata
+    func clearCache() {
+        requestManager = InFlightRequestManager(maxFailedKeys: 256)
+        cachedMetadata.removeAll()
+        failures.removeAll()
     }
 
     static func fallbackMetadata(for link: SharedDocumentLink) -> GoogleDriveSharedFileMetadata {
@@ -91,7 +116,7 @@ actor GoogleDriveSharedFileMetadataProvider {
     private static func fetchMetadata(
         for link: SharedDocumentLink,
         session: URLSession
-    ) async -> GoogleDriveSharedFileMetadata? {
+    ) async -> FetchResult? {
         guard link.supportsAttachmentPreviewCard else {
             return nil
         }
@@ -115,19 +140,17 @@ actor GoogleDriveSharedFileMetadataProvider {
 
         do {
             let (data, response) = try await session.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode),
-                  !data.isEmpty else {
-                return nil
+            guard let httpResponse = response as? HTTPURLResponse else { return .failure(30) }
+            guard (200...299).contains(httpResponse.statusCode) else {
+                return .failure((400...499).contains(httpResponse.statusCode) ? 600 : 30)
             }
+            guard !data.isEmpty else { return .failure(30) }
 
-            guard let html = decodedHTML(from: data) else {
-                return nil
-            }
-
-            return parseMetadata(from: html, link: link)
+            guard let html = decodedHTML(from: data) else { return .failure(30) }
+            guard let metadata = parseMetadata(from: html, link: link) else { return .failure(600) }
+            return .success(metadata)
         } catch {
-            return nil
+            return .failure(30)
         }
     }
 
@@ -151,8 +174,8 @@ actor GoogleDriveSharedFileMetadataProvider {
     private static func extractMetaContent(named name: String, from html: String) -> String? {
         let escapedName = NSRegularExpression.escapedPattern(for: name)
         let patterns = [
-            "<meta\\b[^>]*(?:property|name)\\s*=\\s*[\"']\(escapedName)[\"'][^>]*content\\s*=\\s*([\"'])([\\s\\S]*?)\\1[^>]*>",
-            "<meta\\b[^>]*content\\s*=\\s*([\"'])([\\s\\S]*?)\\1[^>]*(?:property|name)\\s*=\\s*([\"'])\(escapedName)\\3[^>]*>",
+            "<meta\\b[^>]*(?:property|name)\\s*=\\s*[\"']\(escapedName)[\"'][^>]*content\\s*=\\s*([\"'])((?:(?!\\1)[\\s\\S])*?)\\1[^>]*>",
+            "<meta\\b[^>]*content\\s*=\\s*([\"'])((?:(?!\\1)[\\s\\S])*?)\\1[^>]*(?:property|name)\\s*=\\s*([\"'])\(escapedName)\\3[^>]*>",
         ]
 
         for pattern in patterns {

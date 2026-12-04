@@ -7,8 +7,11 @@ struct GoogleDriveSharedFileCardView: View {
     let link: SharedDocumentLink
 
     @Environment(\.openURL) private var openURL
-    @State private var metadata: GoogleDriveSharedFileMetadata?
-    @State private var isLoadingMetadata = false
+    @State private var resolved: (url: URL, metadata: GoogleDriveSharedFileMetadata)?
+
+    private var metadata: GoogleDriveSharedFileMetadata? {
+        resolved?.url == link.url ? resolved?.metadata : nil
+    }
 
     var body: some View {
         Button {
@@ -17,12 +20,14 @@ struct GoogleDriveSharedFileCardView: View {
             GoogleDriveSharedFileCardContent(
                 link: link,
                 metadata: metadata,
-                isLoadingMetadata: isLoadingMetadata
+                isLoadingMetadata: metadata == nil
             )
         }
         .buttonStyle(.plain)
-        .task(id: link.id) {
-            await loadMetadata()
+        .task(id: link.url) {
+            let result = await GoogleDriveSharedFileMetadataProvider.shared.metadata(for: link)
+            guard !Task.isCancelled else { return }
+            resolved = (link.url, result)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
@@ -34,25 +39,6 @@ struct GoogleDriveSharedFileCardView: View {
         return "\(resolvedTitle), \(link.sourceLabel)"
     }
 
-    private func loadMetadata() async {
-        if metadata != nil || isLoadingMetadata {
-            return
-        }
-
-        await MainActor.run {
-            isLoadingMetadata = true
-        }
-
-        let resolvedMetadata = await GoogleDriveSharedFileMetadataProvider.shared.metadata(for: link)
-        guard !Task.isCancelled else {
-            return
-        }
-
-        await MainActor.run {
-            metadata = resolvedMetadata
-            isLoadingMetadata = false
-        }
-    }
 }
 
 /// The card's layout for one metadata state. It owns no state and starts no metadata load
@@ -302,7 +288,11 @@ private struct GoogleDriveSharedFilePreview: View {
             isLoadingImage = true
         }
 
-        let image = await EnhancedImageCache.shared.loadImage(from: requestedURL)
+        let image = await EmailPreviewCardImageLoader.loadImageReasking {
+            await EnhancedImageCache.shared.loadImage(from: requestedURL)
+        } onFirstMiss: {
+            await MainActor.run { if activeThumbnailURL == requestedURL { isLoadingImage = false } }
+        }
         guard !Task.isCancelled else {
             return
         }

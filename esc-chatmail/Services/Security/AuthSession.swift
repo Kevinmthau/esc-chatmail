@@ -1125,6 +1125,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         #endif
         await AvatarStorage.shared.deleteAllAvatars()
         await EnhancedImageCache.shared.clearAll()
+        await GoogleDriveSharedFileMetadataProvider.shared.clearCache()
         URLCache.shared.removeAllCachedResponses()
         await clearWebViewData()
         #if os(macOS)
