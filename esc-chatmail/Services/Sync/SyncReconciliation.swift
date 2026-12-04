@@ -766,7 +766,8 @@ final class SyncReconciliation: Sendable {
                 return ids  // If fetch fails, assume all missing
             }
 
-            let existingIds = Set(results.compactMap { $0["id"] })
+            var existingIds = Set(results.compactMap { $0["id"] })
+            existingIds.formUnion(context.insertedObjects.compactMap { ($0 as? Message)?.id })
             return ids.filter { !existingIds.contains($0) }
         }
     }

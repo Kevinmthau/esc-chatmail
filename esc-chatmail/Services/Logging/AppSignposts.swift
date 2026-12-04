@@ -25,6 +25,10 @@ enum AppSignposts {
         Interval(name: name, state: signposter.beginInterval(name))
     }
 
+    static func event(_ name: StaticString) {
+        signposter.emitEvent(name)
+    }
+
     static func end(_ interval: Interval) {
         signposter.endInterval(interval.name, interval.state)
     }

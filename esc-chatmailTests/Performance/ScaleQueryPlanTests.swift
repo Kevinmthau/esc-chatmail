@@ -1132,6 +1132,37 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    // MARK: - Sync save-hold classification
+
+    /// The classifier reads the destructive IDs on every held slice. Its own
+    /// lookup must search the message ID index, with and without statistics.
+    func testSaveHoldClassification_searchesTheIndexOnTheMessageID() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let ids = (0..<100).map { ScaleStoreSeeder.messageID(at: $0 * 1_000) }
+            let record = HistoryRecord(
+                id: "history", messages: nil, messagesAdded: nil,
+                messagesDeleted: ids.map {
+                    HistoryMessageDeleted(message: MessageListItem(id: $0, threadId: nil))
+                }, labelsAdded: nil, labelsRemoved: nil
+            )
+
+            var classification: IncrementalSyncOrchestrator.SaveHoldClass?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                classification = await IncrementalSyncOrchestrator.saveHoldClass(
+                    for: [record], fetchedIds: [], in: stack.newBackgroundContext()
+                )
+            }
+
+            XCTAssertEqual(classification, .refuse, "\(statistics)")
+            let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
+            XCTAssertEqual(messagePlans.count, 1, "\(statistics):\n\(plans)")
+            let plan = try XCTUnwrap(messagePlans.first, "\(statistics):\n\(plans)")
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertTrue(plan.indexes(on: "ZMESSAGE").contains("Z_Message_UNIQUE_id"), "\(statistics): \(plan)")
+        }
+    }
+
     // MARK: - History-recovery repair
 
     /// The repair a history recovery owes reads one batch of stored rows per run, newest

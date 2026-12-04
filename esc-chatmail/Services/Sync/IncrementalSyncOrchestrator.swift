@@ -407,6 +407,13 @@ final class IncrementalSyncOrchestrator {
             let allowsIntermediateContextSaves = Self.allowsIntermediateContextSaves(
                 for: historyResult.records
             )
+            if !allowsIntermediateContextSaves {
+                switch await Self.saveHoldClass(for: historyResult.records, fetchedIds: historyResult.newMessageIds, in: context) {
+                case .refuse: AppSignposts.event("SyncSaveHoldRefuse")
+                case .release: AppSignposts.event("SyncSaveHoldRelease")
+                case .unknown: AppSignposts.event("SyncSaveHoldUnknown")
+                }
+            }
             let phaseContext = SyncPhaseContext(
                 coreDataContext: context,
                 labelIds: labelIds,
@@ -1586,6 +1593,41 @@ final class IncrementalSyncOrchestrator {
             }
 
             return false
+        }
+    }
+
+    enum SaveHoldClass {
+        case refuse, release, unknown
+    }
+
+    /// Observes a possible narrower save hold without changing the run's save policy.
+    nonisolated static func saveHoldClass(
+        for records: [HistoryRecord], fetchedIds: [String], in context: NSManagedObjectContext
+    ) async -> SaveHoldClass {
+        var destructiveIds = Set<String>()
+        var excludedLabelIds = Set<String>()
+        for record in records {
+            destructiveIds.formUnion((record.messagesDeleted ?? []).map { $0.message.id })
+            destructiveIds.formUnion((record.messagesAdded ?? []).filter { $0.message.labelIds == nil }.map { $0.message.id })
+            let excluded = (record.labelsAdded ?? []).filter {
+                $0.labelIds.contains(where: MessagePersister.excludedMailboxLabelIDs.contains)
+            }.map { $0.message.id }
+            destructiveIds.formUnion(excluded)
+            excludedLabelIds.formUnion(excluded)
+        }
+        let ids = Array(destructiveIds)
+        return await context.perform {
+            guard CoreDataStack.hasAttachedStore(context) else { return .unknown }
+            let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Message")
+            request.predicate = MessagePredicates.ids(ids)
+            request.resultType = .dictionaryResultType
+            request.propertiesToFetch = ["id"]
+            guard let rows = try? context.fetch(request) as? [[String: String]] else { return .unknown }
+            let storedIds = Set(rows.compactMap { $0["id"] })
+            if !storedIds.isDisjoint(with: destructiveIds) || !excludedLabelIds.isDisjoint(with: fetchedIds) {
+                return .refuse
+            }
+            return .release
         }
     }
 
