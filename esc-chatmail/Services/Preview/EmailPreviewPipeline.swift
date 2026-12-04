@@ -26,12 +26,14 @@ enum NativePreviewCardRoute: Equatable, Sendable {
 struct HTMLPreviewPayload: Equatable, Sendable {
     let html: String
     let previewCacheKey: String
+    let isDarkMode: Bool
     /// What the snapshot view and its render read off `html`, computed where the payload is made,
     /// off the main actor (`EmailPreviewPipeline.loadPreview`), instead of at every body evaluation
     /// of the card and every render (architecture review 2026-11, `web-content-rendering#4`).
     let derivedValues: HTMLPreviewDerivedValues
 
-    init(html: String, previewCacheKey: String) {
+    init(html: String, previewCacheKey: String, isDarkMode: Bool = false) {
+        self.isDarkMode = isDarkMode
         self.html = html
         self.previewCacheKey = previewCacheKey
         self.derivedValues = HTMLPreviewDerivedValues(html: html)
@@ -316,7 +318,8 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                     sourceSignature: previewSource.sourceSignature,
                     isDarkMode: request.isDarkMode,
                     cleanupMode: request.cleanupMode
-                )
+                ),
+                isDarkMode: request.isDarkMode
             )
         }) else {
             // As in `loadPreview`: a cancelled render-model producer's nil is no lack of HTML, and
@@ -463,7 +466,8 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                     sourceSignature: fallback.sourceSignature ?? "plainText:unknown",
                     isDarkMode: request.isDarkMode,
                     cleanupMode: request.cleanupMode
-                )
+                ),
+                isDarkMode: request.isDarkMode
             )
         )
     }
