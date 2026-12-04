@@ -2375,7 +2375,9 @@ final class MessagePersisterUpdateTests: XCTestCase {
         let downloader = AttachmentDownloader(
             apiClient: api, coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
         )
-        let source = await downloader.downloadAttachmentForForwarding(row)
+        let result = await downloader.downloadAttachmentForForwarding(row)
+        XCTAssertEqual(result.attemptedTokens, ["old", "newest"])
+        let source = result.source
         context.refresh(row, mergeChanges: true)
         XCTAssertEqual(source?.parts.map(\.attachmentID), ["newest"])
         XCTAssertEqual(row.gmailPartID, source?.parts.first?.partID)

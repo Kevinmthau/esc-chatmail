@@ -600,7 +600,7 @@ final class AttachmentDownloaderTests: XCTestCase {
         // The legacy row is "downloaded" at a path that is not this message's,
         // so the view that shows it asks for it again (`needsRedownload`).
         XCTAssertTrue(attachment.needsRedownload)
-        let source = await downloader.downloadAttachmentForForwarding(attachment)
+        let source = await downloader.downloadAttachmentForForwarding(attachment).source
         XCTAssertEqual(source?.parts.map(\.partID), ["1.2"])
         XCTAssertEqual(source?.parts.map(\.attachmentID), [recoveredMessage.attachmentID])
 

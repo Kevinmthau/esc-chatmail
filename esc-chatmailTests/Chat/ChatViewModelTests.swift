@@ -1758,6 +1758,80 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(forwardContext.forwardedRegularAttachments.compactMap(\.localURL), [downloadedPath])
     }
 
+    func testFreshRegularPDFDownloadFailureOpensDraftWithExplicitSkip() async throws {
+        try await assertFreshRegularPDFForward(evictedBody: false, sourceToken: "original")
+    }
+
+    func testFreshRegularPDFFailureWithBodyRecoveryUsesSameTokenOnlyOnce() async throws {
+        try await assertFreshRegularPDFForward(evictedBody: true, sourceToken: "original")
+    }
+
+    func testFreshRegularPDFCanUseANewTokenFromBodyRecovery() async throws {
+        try await assertFreshRegularPDFForward(evictedBody: true, sourceToken: "rotated", replacementSucceeds: true)
+    }
+
+    func testFreshRegularPDFSkipAfterReplacementTokenFailsDoesNotRetryIt() async throws {
+        try await assertFreshRegularPDFForward(evictedBody: false, sourceToken: "rotated", expiredToken: true)
+    }
+
+    func testFreshRegularPDFRecoveryDoesNotCycleBackToAnExhaustedToken() async throws {
+        try await assertFreshRegularPDFForward(evictedBody: true, sourceToken: "rotated", revertsToOriginal: true)
+    }
+
+    private func assertFreshRegularPDFForward(
+        evictedBody: Bool, sourceToken: String, expiredToken: Bool = false, replacementSucceeds: Bool = false,
+        revertsToOriginal: Bool = false
+    ) async throws {
+        let api = MockGmailAPIClient()
+        let deps = makeForwardRecoveryDependencies(TestCoreDataStack(), api: api)
+        let id = UUID().uuidString
+        func source(_ token: String) -> GmailMessage {
+            GmailMessageBuilder().withId(id).withBodyHtml("<p>Original message</p>")
+                .withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: token, size: 5).build()
+        }
+        let processed = try await MessageProcessor().processGmailMessage(source("original"), myAliases: [])
+        let persister = MessagePersister(coreDataStack: deps.coreDataStack, photoPrefetcher: { _ in })
+        try await persister.createNewMessage(try XCTUnwrap(processed), labelIds: nil, myAliases: [], in: deps.viewContext)
+        let request = Message.fetchRequest()
+        request.predicate = NSPredicate(format: "id == %@", id)
+        let message = try XCTUnwrap(deps.viewContext.fetch(request).first)
+        XCTAssertNotNil(try XCTUnwrap(message.attachmentsArray.first).verifiedGmailPartID)
+        if evictedBody {
+            deps.htmlContentHandler.deleteHTML(for: id)
+            message.bodyStorageURI = nil
+            message.bodyEvicted = true
+        }
+        try deps.viewContext.save()
+        defer {
+            deps.htmlContentHandler.deleteHTML(for: id)
+            removeForwardRecoveryFiles(message)
+        }
+        let actual = Data("hello".utf8)
+        let original = source("original")
+        let remote = ForwardRecoveryResponse(source(sourceToken))
+        api.getMessageOperation = { _, _ in await remote.message }
+        api.getAttachmentOperation = { _, token in
+            if token == "rotated", revertsToOriginal {
+                await remote.replace(with: original)
+                throw APIError.notFound(token)
+            }
+            if token == "original", expiredToken { throw APIError.notFound(token) }
+            if token == "rotated", replacementSucceeds { return actual }
+            throw URLError(.notConnectedToInternet)
+        }
+        let chat = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
+        chat.isModalShownOverApp = { false }
+        chat.setMessageToForward(message)
+        await chat.forwardPreparationTask?.value
+        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), sourceToken == "rotated" ? ["original", "rotated"] : ["original"])
+        let fullReads = (evictedBody ? 1 : 0) + (expiredToken ? 1 : 0) + (revertsToOriginal ? 1 : 0)
+        XCTAssertEqual(api.getMessageCallCountSnapshot(), fullReads)
+        XCTAssertNil(chat.sendErrorAlert)
+        let bytes = try await forwardWireFiles(chat, dependencies: deps, expected: replacementSucceeds ? 1 : 0,
+                                               skipped: replacementSucceeds ? 0 : 1)
+        XCTAssertEqual(bytes, replacementSucceeds ? [actual] : [])
+    }
+
     func testOrdinaryDownloaderRecoversBothEqualPartsAfterFreshIngestOrExactRefetch() async throws {
         for initialIngest in [true, false] {
             let api = MockGmailAPIClient()
@@ -2250,7 +2324,8 @@ final class ChatViewModelTests: XCTestCase {
     ) -> Dependencies {
         let core = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
         return Dependencies(coreDataStack: core, authSession: makeTestAuthSession(userEmail: userEmail),
-                            tokenManager: MockTokenManager(), attachmentDownloader: AttachmentDownloader(apiClient: api, coreDataStack: core))
+                            tokenManager: MockTokenManager(), htmlContentRecoveryService: HTMLContentRecoveryService(gmailAPIClientProvider: { api }),
+                            attachmentDownloader: AttachmentDownloader(apiClient: api, coreDataStack: core))
     }
 
     private func makeForwardRecoveryMessage(_ deps: Dependencies) -> Message {

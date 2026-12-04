@@ -2,6 +2,11 @@ import Foundation
 
 /// Only the MIME identities from one full Gmail response, in document order.
 struct GmailAttachmentSource: Sendable {
+    struct DownloadResult: Sendable {
+        var source: GmailAttachmentSource?
+        var attemptedTokens: Set<String> = []
+    }
+
     /// Owned by the recovery service or downloader on its own actor. A source
     /// is retained while the producing download or a forward is active. Replacing
     /// the collection at sign-out invalidates all its outstanding requests.
@@ -9,6 +14,7 @@ struct GmailAttachmentSource: Sendable {
         final class Request {
             fileprivate var readers = 0
             fileprivate var source: GmailAttachmentSource?
+            fileprivate var attemptedTokens: [String: Set<String>] = [:]
         }
 
         private var requests: [Key: Request] = [:]
@@ -25,11 +31,17 @@ struct GmailAttachmentSource: Sendable {
             request.source = source()
         }
 
-        mutating func finish(_ request: Request, for key: Key) -> GmailAttachmentSource? {
-            guard requests[key] === request else { return nil }
+        // A joining forward gets only this file’s attempts, including the
+        // replacement token an already-running download may have exhausted.
+        func recordAttempt(_ token: String, storageID: String, for key: Key) {
+            requests[key]?.attemptedTokens[storageID, default: []].insert(token)
+        }
+
+        mutating func finish(_ request: Request, for key: Key, storageID: String? = nil) -> DownloadResult {
+            guard requests[key] === request else { return DownloadResult() }
             request.readers -= 1
             if request.readers == 0 { requests[key] = nil }
-            return request.source
+            return DownloadResult(source: request.source, attemptedTokens: storageID.flatMap { request.attemptedTokens[$0] } ?? [])
         }
     }
 

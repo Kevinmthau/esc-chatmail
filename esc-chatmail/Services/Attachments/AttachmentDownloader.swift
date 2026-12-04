@@ -763,7 +763,8 @@ final class AttachmentDownloader: ObservableObject {
         in context: NSManagedObjectContext,
         generation: AttachmentDownloadGenerationToken,
         priority: AttachmentDownloadSlots.Priority = .asked,
-        sourcePart: GmailAttachmentSource.Part? = nil
+        sourcePart: GmailAttachmentSource.Part? = nil,
+        previouslyAttempted: Set<String> = []
     ) async {
         guard isActive(generation) else { return }
         activeRowReads[attachmentObjectID, default: 0] += 1
@@ -815,7 +816,8 @@ final class AttachmentDownloader: ObservableObject {
             in: context,
             generation: generation,
             priority: priority,
-            sourcePart: sourcePart
+            sourcePart: sourcePart,
+            previouslyAttempted: previouslyAttempted
         )
     }
 
@@ -826,7 +828,8 @@ final class AttachmentDownloader: ObservableObject {
         in context: NSManagedObjectContext,
         generation: AttachmentDownloadGenerationToken,
         priority: AttachmentDownloadSlots.Priority,
-        sourcePart: GmailAttachmentSource.Part?
+        sourcePart: GmailAttachmentSource.Part?,
+        previouslyAttempted: Set<String>
     ) async {
         guard isActive(generation) else { return }
         let downloadKey = AttachmentDownloadKey(
@@ -991,6 +994,7 @@ final class AttachmentDownloader: ObservableObject {
             queuedSlotTickets.removeValue(forKey: downloadKey)
             let apiClient = self.apiClient
             let downloadToken = sourcePart?.attachmentID ?? attachmentId
+            recordForwardTokenAttempt(downloadToken, for: downloadKey, generation: generation)
             let expectedPartID = sourcePart?.partID ?? attachmentInfo.partID
             var recoveredPosition = sourcePart?.position
             let rememberPosition: @MainActor @Sendable (GmailAttachmentSource.Position) -> Void = { recoveredPosition = $0 }
@@ -1018,8 +1022,9 @@ final class AttachmentDownloader: ObservableObject {
                               let source = GmailAttachmentSource(payload: payload) else { throw error }
                         await self.recordForwardSource(source, messageID: messageId, generation: generation)
                         guard let part = source.downloadPart(for: metadata, expectedPartID: expectedPartID),
-                              part.attachmentID != downloadToken else { throw error }
+                              part.attachmentID != downloadToken, !previouslyAttempted.contains(part.attachmentID) else { throw error }
                         try Task.checkCancellation()
+                        await self.recordForwardTokenAttempt(part.attachmentID, for: downloadKey, generation: generation)
                         let file = try await apiClient.downloadAttachmentFile(
                             messageId: messageId, attachmentId: part.attachmentID, into: attachmentsDirectory
                         )
@@ -1501,17 +1506,20 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
     
-    func downloadAttachmentForForwarding(_ attachment: Attachment) async -> GmailAttachmentSource? {
-        guard acceptsNewDownloads, let id = attachment.message?.id else { return nil }
+    func downloadAttachmentForForwarding(_ attachment: Attachment) async -> GmailAttachmentSource.DownloadResult {
+        guard acceptsNewDownloads, let id = attachment.message?.id else { return .init() }
+        let storageID = attachment.id
         let request = forwardSources.begin(for: id)
         await downloadAttachmentIfNeeded(for: attachment)
-        return forwardSources.finish(request, for: id)
+        return forwardSources.finish(request, for: id, storageID: storageID)
     }
 
     /// Legacy rows can have indistinguishable metadata and expired tokens.
     /// Once their initial transfers have joined, populate vacant slots from
     /// the authoritative parts. No existing file or preview is relabelled.
-    func restoreMissingForwardParts(of message: Message, source: GmailAttachmentSource) async -> Bool {
+    func restoreMissingForwardParts(
+        of message: Message, source: GmailAttachmentSource, attemptedTokens: Set<String>
+    ) async -> Bool {
         let messageID = message.id
         let objectID = message.objectID
         var complete = false
@@ -1541,17 +1549,18 @@ final class AttachmentDownloader: ObservableObject {
                 context.rollback()
                 return
             }
-            let downloads = plan.filter(\.needsDownload).compactMap { item in
+            let downloads = plan.filter { $0.needsDownload && !attemptedTokens.contains($0.part.attachmentID) }.compactMap { item in
                 startDownloadOperation { [self] fileGeneration in
                     await performDownloadAttachment(
                         attachmentObjectID: item.rowID, messageId: messageID,
-                        in: coreDataStack.newBackgroundContext(), generation: fileGeneration, sourcePart: item.part
+                        in: coreDataStack.newBackgroundContext(), generation: fileGeneration, sourcePart: item.part,
+                        previouslyAttempted: attemptedTokens
                     )
                 }
             }
             for task in downloads { await task.value }
             guard isActive(generation) else { return }
-            let originalsPresent = plan.allSatisfy { item in
+            let originalsPresent = plan.filter(\.requiredForDisambiguation).allSatisfy { item in
                 guard let row = try? context.existingObject(with: item.rowID) as? Attachment else { return false }
                 context.refresh(row, mergeChanges: true)
                 return row.readableLocalURLValue != nil && !ForwardAttachmentDownloadPolicy.needsDownload(row)
@@ -1574,6 +1583,11 @@ final class AttachmentDownloader: ObservableObject {
         }) else { return false }
         await awaitDownloadOperation(operation)
         return complete
+    }
+
+    private func recordForwardTokenAttempt(_ token: String, for key: AttachmentDownloadKey, generation: AttachmentDownloadGenerationToken) {
+        guard isActive(generation) else { return }
+        forwardSources.recordAttempt(token, storageID: key.attachmentId, for: key.messageId)
     }
 
     private func recordForwardSource(_ source: GmailAttachmentSource, messageID: String, generation: AttachmentDownloadGenerationToken) {

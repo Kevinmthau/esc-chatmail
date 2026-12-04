@@ -241,8 +241,8 @@ final class ChatViewModel: ObservableObject {
     private let outboundAttachmentContextBuilder: OutboundAttachmentContextBuilder
     private let outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
-    private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource?
-    private let restoreMissingForwardParts: @MainActor (Message, GmailAttachmentSource) async -> Bool
+    private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource.DownloadResult
+    private let restoreMissingForwardParts: @MainActor (Message, GmailAttachmentSource, Set<String>) async -> Bool
     private let recoverBodyForForwarding: @MainActor (String) async -> GmailAttachmentSource?
     private struct ForwardPreparation {
         let id: UUID
@@ -993,15 +993,17 @@ final class ChatViewModel: ObservableObject {
                 Task { await recover(messageID) }
             }
             let downloads = missingFileIDs.map { attachmentID in
-                Task { [weak self] () -> GmailAttachmentSource? in
-                    guard let self, let attachment = self.liveAttachment(with: attachmentID) else { return nil }
+                Task { [weak self] () -> GmailAttachmentSource.DownloadResult in
+                    guard let self, let attachment = self.liveAttachment(with: attachmentID) else { return .init() }
                     return await self.downloadAttachmentForForwarding(attachment)
                 }
             }
             var source = await recovery?.value
+            var attemptedTokens = Set<String>()
             for download in downloads {
-                let downloadedSource = await download.value
-                if source == nil { source = downloadedSource }
+                let result = await download.value
+                if source == nil { source = result.source }
+                attemptedTokens.formUnion(result.attemptedTokens)
             }
             guard let self, self.forwardPreparation?.id == preparationID else { return }
             guard let message = self.resolveMessage(with: messageObjectID) else {
@@ -1011,7 +1013,7 @@ final class ChatViewModel: ObservableObject {
             var complete = true
             if let source, !source.parts.isEmpty {
                 let restore = self.restoreMissingForwardParts
-                complete = await Task { await restore(message, source) }.value
+                complete = await Task { await restore(message, source, attemptedTokens) }.value
             }
             guard self.forwardPreparation?.id == preparationID else { return }
             self.forwardPreparation = nil
@@ -1022,12 +1024,7 @@ final class ChatViewModel: ObservableObject {
                 self.viewContext.refresh(attachment, mergeChanges: true)
             }
             let files = message.attachmentsForForwarding(using: source)
-            let missingSourceOriginal = files.contains { row in
-                guard row.verifiedGmailPartID != nil else { return false }
-                guard let url = AttachmentPaths.fullURL(for: row.readableLocalURLValue) else { return true }
-                return !FileManager.default.isReadableFile(atPath: url.path)
-            }
-            guard complete, !missingSourceOriginal else {
+            guard complete, !ForwardAttachmentRecovery.hasMissingDisputedOriginal(in: message, selected: files) else {
                 self.sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Forward Message",
                                                         message: "Some original attachments couldn’t be downloaded. Please try again.")
                 return

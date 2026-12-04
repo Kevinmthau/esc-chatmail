@@ -141,7 +141,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
         let key = RecoveryKey(messageId: messageId, accountGeneration: accountGeneration)
         let request = forwardSources.begin(for: key)
         _ = await recoverHTMLContent(messageId: messageId)
-        let source = forwardSources.finish(request, for: key)
+        let source = forwardSources.finish(request, for: key).source
         return isCurrent(key, htmlGeneration: htmlGeneration) ? source : nil
     }
 

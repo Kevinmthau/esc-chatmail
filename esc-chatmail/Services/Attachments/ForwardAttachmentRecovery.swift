@@ -8,6 +8,7 @@ enum ForwardAttachmentRecovery {
         let rowID: NSManagedObjectID
         let part: GmailAttachmentSource.Part
         let needsDownload: Bool
+        let requiredForDisambiguation: Bool
     }
 
     /// Call only for rows already linked to the same source part.
@@ -27,6 +28,21 @@ enum ForwardAttachmentRecovery {
     private static func remoteID(_ row: Attachment) -> Bool {
         guard let id = row.id else { return false }
         return !id.isEmpty && !id.hasPrefix("local_")
+    }
+
+    /// An ordinary missing file gets compose’s skipped-file warning. A competing
+    /// unverified row cannot stand in for a missing, identified original.
+    static func hasMissingDisputedOriginal(in message: Message, selected: [Attachment]) -> Bool {
+        let missing = selected.filter { row in
+            guard row.verifiedGmailPartID != nil else { return false }
+            guard let url = AttachmentPaths.fullURL(for: row.readableLocalURLValue) else { return true }
+            return !FileManager.default.isReadableFile(atPath: url.path)
+        }
+        guard !missing.isEmpty else { return false }
+        let metadata = Set(missing.map(GmailAttachmentSource.Metadata.init))
+        return message.attachmentsForForwarding.contains { row in
+            remoteID(row) && row.verifiedGmailPartID == nil && metadata.contains(GmailAttachmentSource.Metadata(row))
+        }
     }
 
     private static func singletonGroups(
@@ -111,7 +127,7 @@ enum ForwardAttachmentRecovery {
         let currentTokens = Set(source.parts.map(\.attachmentID))
         let rows = message.attachmentsForForwarding
         let rowsByMetadata = Dictionary(grouping: rows, by: GmailAttachmentSource.Metadata.init)
-        var required: [(Attachment, GmailAttachmentSource.Part)] = []
+        var planned: [(Attachment, GmailAttachmentSource.Part, Bool)] = []
         for (metadata, parts) in groups {
             let matching = rowsByMetadata[metadata] ?? []
             let partsByID = Dictionary(uniqueKeysWithValues: parts.map { ($0.partID, $0) })
@@ -129,11 +145,13 @@ enum ForwardAttachmentRecovery {
             }
             let parts = parts.filter { !$0.attachmentID.hasPrefix("local_") }
             let remoteRows = matching.filter(remoteID)
+            let disputed = (parts.count > 1 && parts.contains { rowsByPartID[$0.partID] == nil }) ||
+                (remoteRows.count > 1 && remoteRows.contains { $0.verifiedGmailPartID == nil })
             if parts.count == 1 {
                 guard !remoteRows.isEmpty else { continue }
                 let part = parts[0]
                 if let row = reconcileSingleton(part, rows: remoteRows, proofs: proofs, busyRows: busyRows) {
-                    required.append((row, part))
+                    planned.append((row, part, disputed))
                     continue
                 }
             } else if parts.isEmpty || (remoteRows.count >= parts.count && !remoteRows.contains(where: ForwardAttachmentDownloadPolicy.needsDownload)) {
@@ -156,12 +174,13 @@ enum ForwardAttachmentRecovery {
                     row = try AttachmentFactory.create(from: part.info, for: message, in: context)
                 }
                 row.recordGmailPosition(part.position)
-                required.append((row, part))
+                planned.append((row, part, disputed))
             }
         }
         if context.hasChanges { try context.save() }
-        return required.map { row, part in
-            Item(rowID: row.objectID, part: part, needsDownload: ForwardAttachmentDownloadPolicy.needsDownload(row))
+        return planned.map { row, part, disputed in
+            Item(rowID: row.objectID, part: part, needsDownload: ForwardAttachmentDownloadPolicy.needsDownload(row),
+                 requiredForDisambiguation: disputed)
         }
     }
 }
