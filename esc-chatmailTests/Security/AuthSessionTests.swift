@@ -2696,6 +2696,24 @@ final class AuthSessionTests: XCTestCase {
     // EmailPreviewSnapshots. The literals here deliberately duplicate
     // `AttachmentPaths`/`EmailPreviewSnapshotCache.directoryName` so renaming a
     // constant without updating the cleanup path is caught too.
+    func testProductionAccountlessInspectorRegistersUploadDirectory() throws {
+        let source = try repositorySource("esc-chatmail/Services/Security/AuthSession.swift")
+        let start = try XCTUnwrap(source.range(of: "static func hasStoredFiles(fileManager:"))
+        let end = try XCTUnwrap(source.range(of: "    static func hasStoredFiles(\n", range: start.upperBound..<source.endIndex))
+        XCTAssertTrue(source[start.lowerBound..<end.lowerBound].contains(
+            "uploadDirectory: GmailMultipartSendUpload.defaultDirectory"
+        ))
+    }
+
+    func testProductionSignOutRegistersUploadDirectory() throws {
+        let source = try repositorySource("esc-chatmail/Services/Security/AuthSession.swift")
+        let start = try XCTUnwrap(source.range(of: "private nonisolated static func deleteAttachmentFilesFromDisk()"))
+        let end = try XCTUnwrap(source.range(of: "    nonisolated static func retireAttachmentDirectories(", range: start.upperBound..<source.endIndex))
+        XCTAssertTrue(source[start.lowerBound..<end.lowerBound].contains(
+            "uploadDirectory: GmailMultipartSendUpload.defaultDirectory"
+        ))
+    }
+
     func testAccountScopedMailboxFileInspectorDetectsEveryCleanupDirectory() throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory

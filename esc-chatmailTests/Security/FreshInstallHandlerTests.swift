@@ -12,6 +12,28 @@ final class FreshInstallHandlerTests: XCTestCase {
         FreshInstallHandler.resetIndeterminateReadBackstopForTesting()
     }
 
+    func testFreshInstallRetiresInterruptedUpload() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let uploads = root.appendingPathComponent("OutboundSendUploads", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try fileManager.createDirectory(at: uploads, withIntermediateDirectories: true)
+        try Data("synthetic upload".utf8).write(to: uploads.appendingPathComponent("old.multipart"))
+        var tombstones: [URL] = []
+        FreshInstallHandler.retireAccountDirectories(
+            RetiredAccountDirectory.accountDirectories(uploadDirectory: uploads).filter { $0 == uploads },
+            removeTombstone: { if let url = $0 { tombstones.append(url) } }
+        )
+        XCTAssertFalse(fileManager.fileExists(atPath: uploads.path))
+        let tombstone = try XCTUnwrap(tombstones.first { $0.lastPathComponent.hasPrefix("OutboundSendUploads.deleting-") })
+        XCTAssertTrue(fileManager.fileExists(atPath: tombstone.appendingPathComponent("old.multipart").path))
+    }
+
+    func testFreshInstallCleanupUsesAccountDirectoryRegistry() throws {
+        let source = try repositorySource("esc-chatmail/App/FreshInstallHandler.swift")
+        XCTAssertTrue(source.contains("Self.retireAccountDirectories(RetiredAccountDirectory.accountDirectories())"))
+    }
+
     // Revert-check: fails if the `indeterminateReadBackstop` guard is removed
     // from `checkAndHandleFreshInstall()`'s generic catch — a permanently
     // failing keychain (e.g. a missing entitlement) would then defer forever
