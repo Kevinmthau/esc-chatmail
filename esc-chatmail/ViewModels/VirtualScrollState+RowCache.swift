@@ -30,8 +30,11 @@ extension VirtualScrollState {
     /// context, an evicted memo or a failed warm takes the mapper's ordinary cold path.
     func warmRows(for messageIDs: [NSManagedObjectID]) async {
         let savedIDs = messageIDs.filter { !$0.isTemporaryID }
-        guard !savedIDs.isEmpty, !Task.isCancelled else { return }
-        await rowMemoWarmer(savedIDs, makeBackgroundContext())
+        guard !savedIDs.isEmpty, !Task.isCancelled,
+              let generation = ForwardedRowSummary.captureAccountGeneration() else { return }
+        await ForwardedRowSummary.$accountWorkGeneration.withValue(generation) {
+            await rowMemoWarmer(savedIDs, makeBackgroundContext())
+        }
     }
 
     /// Run in the requesting task at its priority. The Core Data queue does not carry the
@@ -40,6 +43,8 @@ extension VirtualScrollState {
         _ messageIDs: [NSManagedObjectID],
         in context: NSManagedObjectContext
     ) async {
+        guard let forwardGeneration = ForwardedRowSummary.accountWorkGeneration
+                ?? ForwardedRowSummary.captureAccountGeneration() else { return }
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         await withTaskCancellationHandler {
             await context.perform {
@@ -58,7 +63,7 @@ extension VirtualScrollState {
                         let isInvite = message.isLikelyCalendarInvite
                         message.warmCalendarInviteDetails(isLikelyCalendarInvite: isInvite)
                         _ = message.storedSharedDocumentLinks
-                        _ = message.forwardedRowSummary(computeOnMiss: true)
+                        _ = message.forwardedRowSummary(computeOnMiss: true, expectedGeneration: forwardGeneration)
                     }
                 }
             }

@@ -644,11 +644,12 @@ extension Message {
 
     /// A store-scoped memo of the exact summary the bubble loader recomputes. A received
     /// row only reads it; page warming and the loader fill it away from the main actor.
-    func forwardedRowSummary(computeOnMiss: Bool) -> ForwardedMessageDisplayContent? {
+    func forwardedRowSummary(computeOnMiss: Bool, expectedGeneration: UInt64? = nil) -> ForwardedMessageDisplayContent? {
         ForwardedRowSummary.value(
             objectID: objectID, isForwardedEmail: isForwardedEmail, isFromMe: isFromMe,
             chatPreviewText: chatPreviewText, bodyText: bodyText,
-            cleanedSnippet: cleanedSnippet, snippet: snippet, computeOnMiss: computeOnMiss
+            cleanedSnippet: cleanedSnippet, snippet: snippet, computeOnMiss: computeOnMiss,
+            expectedGeneration: expectedGeneration
         )
     }
 

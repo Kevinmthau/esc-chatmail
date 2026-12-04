@@ -99,6 +99,77 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
     }
 
+    func testForwardSummary_accountCloseClearsAndRejectsCacheAccess() {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Private synthetic subject
+
+        Private synthetic excerpt.
+        """).build(in: viewContext)
+        defer { ForwardedRowSummary.reopenAccountWork() }
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+        XCTAssertTrue(ForwardedRowSummary.containsCachedEntry(for: message.objectID))
+        ForwardedRowSummary.closeAccountWorkAndClear()
+        XCTAssertFalse(ForwardedRowSummary.containsCachedEntry(for: message.objectID))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: false))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true))
+        ForwardedRowSummary.reopenAccountWork()
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: false))
+        XCTAssertNotNil(message.forwardedRowSummary(computeOnMiss: true))
+    }
+
+    func testForwardSummary_oldProducerCannotStartAfterReopen() throws {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Private synthetic subject
+
+        Private excerpt.
+        """).build(in: viewContext)
+        let generation = try XCTUnwrap(ForwardedRowSummary.captureAccountGeneration())
+        defer { ForwardedRowSummary.reopenAccountWork() }
+        ForwardedRowSummary.closeAccountWorkAndClear()
+        ForwardedRowSummary.reopenAccountWork()
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true, expectedGeneration: generation))
+        XCTAssertFalse(ForwardedRowSummary.containsCachedEntry(for: message.objectID))
+    }
+
+    func testForwardSummary_inFlightOldGenerationCannotRepopulateAfterReopen() async throws {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").build(in: viewContext)
+        let id = message.objectID
+        let body = "---------- Forwarded message ---------\nFrom: Jamie <jamie@example.test>\nSubject: Private synthetic subject\n\nPrivate excerpt."
+        message.bodyText = body
+        message.chatPreviewText = nil
+        message.cleanedSnippet = nil
+        message.snippet = nil
+        let entered = expectation(description: "old generation parse started")
+        let release = DispatchSemaphore(value: 0)
+        let observer = NotificationCenter.default.addObserver(forName: ForwardedRowSummary.didParse, object: nil, queue: nil) { note in
+            guard let objectID = note.object as? NSManagedObjectID, objectID == id else { return }
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }
+        defer {
+            release.signal()
+            NotificationCenter.default.removeObserver(observer)
+            ForwardedRowSummary.reopenAccountWork()
+        }
+        let task = Task.detached {
+            ForwardedRowSummary.value(objectID: id, isForwardedEmail: true, isFromMe: false,
+                chatPreviewText: nil, bodyText: body,
+                cleanedSnippet: nil, snippet: nil, computeOnMiss: true)
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        ForwardedRowSummary.closeAccountWorkAndClear()
+        ForwardedRowSummary.reopenAccountWork()
+        release.signal()
+        let result = await task.value
+        XCTAssertNil(result)
+        XCTAssertFalse(ForwardedRowSummary.containsCachedEntry(for: id))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: false))
+    }
+
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
 

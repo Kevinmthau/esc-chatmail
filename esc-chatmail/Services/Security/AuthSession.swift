@@ -486,6 +486,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         },
         cleanupHTMLContent: @escaping @MainActor @Sendable () async throws -> Void = {
             var firstError: Error?
+            ForwardedRowSummary.closeAccountWorkAndClear()
             await CacheCoordinator.shared.closeAccountWorkAndAwait()
             HTMLContentHandler.shared.closeAccountWork()
             do {
@@ -516,6 +517,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             HTMLContentRecoveryService.shared.reopenAccountWork()
             await HTMLContentLoader.shared.reopenAccountWork()
             MessageBubbleHTMLAnalysisCache.shared.reopenAccountWork()
+            ForwardedRowSummary.reopenAccountWork()
             try EmailPreviewSnapshotCache.shared.reopenAccountWork()
             EmailPreviewSnapshotRenderer.shared.reopenAccountWork()
             FullEmailWebViewManager.shared.reopenAccountWork()

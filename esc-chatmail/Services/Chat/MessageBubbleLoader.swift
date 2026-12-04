@@ -64,7 +64,8 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
     }
 
     func loadContent(from request: MessageBubbleContentRequest) async -> MessageBubbleContentResult {
-        guard let accountContext = await captureAccountWorkContext() else {
+        guard let forwardGeneration = ForwardedRowSummary.captureAccountGeneration(),
+              let accountContext = await captureAccountWorkContext() else {
             return unavailableContentResult()
         }
         guard let htmlAnalysis = await loadHTMLAnalysis(for: request, accountContext: accountContext),
@@ -72,7 +73,7 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
               await isAccountWorkContextCurrent(accountContext) else {
             return unavailableContentResult()
         }
-        let forwardedDisplayContent = forwardedDisplayContent(from: request)
+        let forwardedDisplayContent = forwardedDisplayContent(from: request, expectedGeneration: forwardGeneration)
         let storedChatPreviewText = nonEmptyText(request.chatPreviewText)
         let loadedContent: (plainText: String?, hasRichContent: Bool)
         // The resolver's verdict when this load computed one: the stored-preview branch

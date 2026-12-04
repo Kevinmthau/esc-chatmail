@@ -78,6 +78,34 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
     }
 
+    func testDelayedPageWarmCannotRepopulateForwardCacheAfterAccountReopen() async throws {
+        let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: Private synthetic subject
+
+        Private excerpt.
+        """).inConversation(conversation).build(in: view)
+        try view.save()
+        let entered = expectation(description: "page warmer is parked")
+        let gate = ForwardWarmTestGate()
+        let state = state { ids, context in
+            entered.fulfill()
+            await gate.wait()
+            await VirtualScrollState.warmRowMemos(ids, in: context)
+        }
+        defer { state.cleanup(); ForwardedRowSummary.reopenAccountWork() }
+        let id = message.objectID
+        let task = Task { await state.warmRows(for: [id]) }
+        await fulfillment(of: [entered], timeout: 5)
+        ForwardedRowSummary.closeAccountWorkAndClear()
+        ForwardedRowSummary.reopenAccountWork()
+        await gate.release()
+        await task.value
+        XCTAssertFalse(ForwardedRowSummary.containsCachedEntry(for: id))
+        XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
+    }
+
     func testLoadWindow_pageWithReceivedForward_fillsMemoBeforeMapping() async throws {
         let body = """
         ---------- Forwarded message ---------
@@ -358,6 +386,22 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         state.loadInitialMessages()
         await state.taskManager.waitForCompletion(of: "loadInitial")
         XCTAssertEqual(state.visibleMessages.map(\.objectID), [message.objectID])
+    }
+}
+
+private actor ForwardWarmTestGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 
