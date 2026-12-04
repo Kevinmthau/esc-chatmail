@@ -166,11 +166,10 @@ final class QuickLookPreviewControllerTests: XCTestCase {
         )
     }
 
-    /// Revert-check: `QuickLookPreviewController.previewControllerDidDismiss` forwarding to
-    /// `onDismiss` is what clears `AttachmentGridView`'s presentation state after a Done
-    /// tap or pull-down, releasing the snapshot's `Attachment` objects. (A stale state
-    /// would not block the next tap: each tap stores a presentation with a new id.)
-    func testController_dismissedByQuickLook_invokesOnDismissAndServesSnapshot() throws {
+    /// The controller is its own data source and delegate and serves the presentation's
+    /// snapshot. Its dismissal reports nothing to the SwiftUI owner, which cleared its state
+    /// as soon as Quick Look was presented (`AttachmentQuickLookPresentRunTests`).
+    func testController_servesSnapshotAsItsOwnDataSource() throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()
         let message = MessageBuilder()
@@ -200,8 +199,6 @@ final class QuickLookPreviewControllerTests: XCTestCase {
             QuickLookPresentation(attachments: [attachment], selectedAttachment: attachment)
         )
         let controller = QuickLookPreviewController(presentation: presentation)
-        var dismissCount = 0
-        controller.onDismiss = { dismissCount += 1 }
 
         XCTAssertTrue(controller.dataSource === controller)
         XCTAssertTrue(controller.delegate === controller)
@@ -210,10 +207,6 @@ final class QuickLookPreviewControllerTests: XCTestCase {
             controller.previewController(controller, previewItemAt: 0) as? AttachmentPreviewItem
         )
         XCTAssertEqual(item.previewItemTitle, "dismiss.pdf")
-
-        controller.previewControllerDidDismiss(controller)
-
-        XCTAssertEqual(dismissCount, 1)
     }
 
     /// The mailbox closing (sign-out, revoked credentials) must take Quick Look down: it is a
@@ -261,7 +254,7 @@ final class QuickLookPreviewControllerTests: XCTestCase {
             window.isHidden = true
         }
 
-        let outcome = await QuickLookPreviewController.present(presentation, onDismiss: {}) { controller in
+        let outcome = await QuickLookPreviewController.present(presentation) { controller in
             rootViewController.present(controller, animated: false)
             return .presented
         }
@@ -315,7 +308,7 @@ final class QuickLookPreviewControllerTests: XCTestCase {
 
         var markedWhenShown: Bool?
         var shown: QuickLookPreviewController?
-        let outcome = await QuickLookPreviewController.present(presentation, onDismiss: {}) { controller in
+        let outcome = await QuickLookPreviewController.present(presentation) { controller in
             markedWhenShown = BackupExclusion.isExcluded(url)
             shown = controller as? QuickLookPreviewController
             return .presented
@@ -327,7 +320,7 @@ final class QuickLookPreviewControllerTests: XCTestCase {
         controller.previewControllerDidDismiss(controller)
         XCTAssertTrue(BackupExclusion.isExcluded(url), "The mark did not go back when Quick Look closed")
 
-        let notShown = await QuickLookPreviewController.present(presentation, onDismiss: {}) { _ in
+        let notShown = await QuickLookPreviewController.present(presentation) { _ in
             .noPresenter
         }
         XCTAssertEqual(notShown, .noPresenter)

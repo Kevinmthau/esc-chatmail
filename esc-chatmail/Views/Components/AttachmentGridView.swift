@@ -86,8 +86,8 @@ struct AttachmentGridView: View {
                     .modifier(MessageRowAccessibilityLabel(prefix: leadAccessibilityPrefix))
             }
         }
-        // A UIKit modal on iOS, the Quick Look panel on the Mac; either clears
-        // the state when it closes (`AttachmentQuickLookModifier`).
+        // A UIKit modal on iOS, cleared once it has been asked to open; the Quick
+        // Look panel on the Mac, cleared when it closes (`AttachmentQuickLookModifier`).
         .modifier(AttachmentQuickLookModifier(presentation: $quickLookPresentation))
     }
 
