@@ -42,6 +42,8 @@ final class ChatMessageRowModelTests: XCTestCase {
             Guests
             person@example.test
             """).build(in: viewContext)
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.warmCalendarInviteDetails(isLikelyCalendarInvite: message.isLikelyCalendarInvite)
         XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
         message.bodyText = "Please see meet.google.com/abc-defg-hij"
         XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
@@ -53,6 +55,8 @@ final class ChatMessageRowModelTests: XCTestCase {
             "Invitation from Google Calendar\n" + lines + "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm"
         ).build(in: viewContext)
         XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.warmCalendarInviteDetails(isLikelyCalendarInvite: message.isLikelyCalendarInvite)
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
     }
 
     func testMap_receivedForwardMemoMiss_carriesNilWithoutParsing() {

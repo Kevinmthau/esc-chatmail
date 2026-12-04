@@ -44,22 +44,6 @@ enum CalendarInviteNoteExtractor {
     /// builder's per-line date detection off the rest of a long body on the main actor.
     static let eventBlockHeadLineLimit = 60
 
-    /// Bound the builder's line comparisons on cold transcript mapping as well as warming.
-    static func storedTextBuildsCard(bodyText: String?, subject: String?) -> Bool {
-        guard let bodyText, !bodyText.isEmpty else { return false }
-        let displayText = RawEmailSourceSanitizer.extractDisplayText(from: bodyText)
-        let scannedText = CalendarInviteSignals.normalizedSignalText(
-            String(displayText.prefix(scannedCharacterLimit))
-        )
-        let lines = scannedText.components(separatedBy: "\n")
-        let title = comparableLine(CalendarInviteSignals.eventTitle(fromSubject: subject))
-        let start = eventBlockStart(in: lines, eventTitle: title) ?? 0
-        let end = min(lines.count, start + eventBlockHeadLineLimit)
-        return CalendarInvitePreviewBuilder().canBuildPreview(
-            canonicalHTML: "", bodyText: lines[start..<end].joined(separator: "\n"), subject: subject
-        )
-    }
-
     /// The note above `bodyText`'s event block, cleaned as a plain-text chat bubble is
     /// (`ChatBubbleTextProcessor.plainTextOnlyFallback`), or nil where there is none.
     ///

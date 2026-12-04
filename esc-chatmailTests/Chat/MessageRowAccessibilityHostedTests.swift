@@ -309,6 +309,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
             sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
         let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
         let row = ChatMessageRowModelMapper.map(message)
         XCTAssertTrue(row.storedTextBuildsInviteCard)
         let host = try mountProbe(row, loader: loader)
@@ -327,6 +328,48 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let settled = HostedAccessibility.elements(in: host.view)
         print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
         XCTAssertTrue(settled.contains { $0.label.contains("Please join the synthetic planning session") })
+        XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        print("Synthetic invite ICS requests while held and settled: 0")
+    }
+
+    func testLongInviteRow_warmedAnalysisUnresolved_noICSNoSubjectNoDownload() async throws {
+        let subject = "Invitation: Synthetic planning"
+        let message = fixture.message(id: "long-invite-hold", subject: subject, body: "Invitation from Google Calendar\n" +
+            (0..<1000).map { "Synthetic line \($0)" }.joined(separator: "\n") +
+            "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm")
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(
+            canonicalHTML: "", bodyText: message.bodyText, subject: subject))
+        message.bodyStorageURI = "synthetic-unavailable-html"
+        let attachment = AttachmentBuilder().withId("invite-ics-\(UUID().uuidString)")
+            .withFilename("invite.ics").withMimeType("text/calendar").withByteSize(2048)
+            .queued().forMessage(message).build(in: fixture.context)
+        message.hasAttachments = true
+        try fixture.context.save()
+        let analysis = MessageBubbleHTMLAnalysis(hasHTMLSource: true, referencedInlineContentIDs: [],
+            nonDisplayableInlineContentIDs: [], supportsCalendarInvitePreviewCard: true)
+        let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
+            sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
+        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
+        let row = ChatMessageRowModelMapper.map(message)
+        XCTAssertTrue(row.storedTextBuildsInviteCard)
+        let host = try mountProbe(row, loader: loader)
+        let entered = await loader.waitForGateEntry()
+        XCTAssertTrue(entered)
+        let first = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
+        let labels = first.map(\.label)
+        XCTAssertFalse(labels.contains { $0.contains("invite.ics") }, "\(labels)")
+        XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
+        XCTAssertFalse(labels.isEmpty)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
+        await loader.release()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let settled = HostedAccessibility.elements(in: host.view)
+        print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
+        XCTAssertFalse(settled.isEmpty)
         XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
         print("Synthetic invite ICS requests while held and settled: 0")

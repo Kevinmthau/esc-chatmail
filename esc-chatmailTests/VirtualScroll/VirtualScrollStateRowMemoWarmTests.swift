@@ -50,6 +50,34 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         )
     }
 
+    func testWarm_longInviteUsesCompleteStoredTextAndInvalidatesOnChange() async throws {
+        let filler = (0..<80).map { "Synthetic line \($0)" }.joined(separator: "\n")
+        let body = "Invitation from Google Calendar\n" + filler + "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm"
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(body)
+            .inConversation(conversation).build(in: view)
+        try view.save()
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(canonicalHTML: "", bodyText: body, subject: message.subject))
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        await VirtualScrollState.warmRowMemos([message.objectID], in: stack.newBackgroundContext())
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.bodyText = "Invitation from Google Calendar\nNo event date"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
+    func testWarm_inviteEligibilityTracksCleanedSnippet() async throws {
+        let body = "Invitation from Google Calendar\nSynthetic planning\nWhen"
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(body)
+            .inConversation(conversation).build(in: view)
+        message.cleanedSnippet = "Friday Apr 24, 2026 • 5:30pm – 6:30pm"
+        try view.save()
+        XCTAssertTrue(CalendarInvitePreviewBuilder().canBuildPreview(canonicalHTML: "", bodyText: body,
+            cleanedSnippet: message.cleanedSnippet, subject: message.subject))
+        await VirtualScrollState.warmRowMemos([message.objectID], in: stack.newBackgroundContext())
+        XCTAssertTrue(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+        message.cleanedSnippet = "No event date"
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
     func testLoadWindow_pageWithReceivedForward_fillsMemoBeforeMapping() async throws {
         let body = """
         ---------- Forwarded message ---------

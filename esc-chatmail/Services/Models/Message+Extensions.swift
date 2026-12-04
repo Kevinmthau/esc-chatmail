@@ -27,9 +27,9 @@ private final class StoredSharedDocumentLinksEntry {
 private final class CalendarInviteNoteEntry {
     let fingerprint: Int
     let value: String?
-    let buildsCard: Bool
+    let buildsCard: Bool?
 
-    init(fingerprint: Int, value: String?, buildsCard: Bool) {
+    init(fingerprint: Int, value: String?, buildsCard: Bool?) {
         self.fingerprint = fingerprint
         self.value = value
         self.buildsCard = buildsCard
@@ -482,31 +482,41 @@ extension Message {
     ///   (its memo's fingerprint), on every row, for nearly every row's answer of nil.
     ///
     /// Window loads warm the note alongside the likelihood. Only an incoming invite
-    /// reaches the fingerprint, which binds the entry to its body and subject.
+    /// reaches the fingerprint, which binds the entry to its body, subject and cleaned snippet.
     func calendarInviteNote(isLikelyCalendarInvite: Bool) -> String? {
-        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite)?.value
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: false)?.value
     }
 
     func storedTextBuildsInviteCard(isLikelyCalendarInvite: Bool) -> Bool {
-        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite)?.buildsCard ?? false
+        calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: false)?.buildsCard ?? false
     }
 
-    private func calendarInviteDetails(isLikelyCalendarInvite: Bool) -> CalendarInviteNoteEntry? {
+    /// Called by the private-context page warmer. Cold mapping does not run the full builder.
+    func warmCalendarInviteDetails(isLikelyCalendarInvite: Bool) {
+        _ = calendarInviteDetails(isLikelyCalendarInvite: isLikelyCalendarInvite, computeCard: true)
+    }
+
+    private func calendarInviteDetails(isLikelyCalendarInvite: Bool, computeCard: Bool) -> CalendarInviteNoteEntry? {
         guard !isFromMe, !isForwardedEmail, isLikelyCalendarInvite else { return nil }
 
         let bodyText = bodyText
         let subject = subject
+        let cleanedSnippet = cleanedSnippet
         var hasher = Hasher()
         hasher.combineTranscriptText(bodyText)
         hasher.combineTranscriptText(subject)
+        hasher.combineTranscriptText(cleanedSnippet)
         let fingerprint = hasher.finalize()
-        if let cached = Self.calendarInviteNoteCache.object(forKey: objectID),
-           cached.fingerprint == fingerprint {
-            return cached
+        let cached = Self.calendarInviteNoteCache.object(forKey: objectID)
+        let matching = cached?.fingerprint == fingerprint ? cached : nil
+        if let matching, !computeCard || matching.buildsCard != nil {
+            return matching
         }
 
-        let value = CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
-        let buildsCard = CalendarInviteNoteExtractor.storedTextBuildsCard(bodyText: bodyText, subject: subject)
+        let value = matching.map { $0.value } ?? CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
+        let buildsCard = computeCard ? CalendarInvitePreviewBuilder().canBuildPreview(
+            canonicalHTML: "", bodyText: bodyText, cleanedSnippet: cleanedSnippet, subject: subject
+        ) : nil
         let entry = CalendarInviteNoteEntry(fingerprint: fingerprint, value: value, buildsCard: buildsCard)
         Self.calendarInviteNoteCache.setObject(entry, forKey: objectID)
         return entry
