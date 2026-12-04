@@ -160,7 +160,10 @@ enum RetiredAccountDirectory {
     // MARK: - Leftovers
 
     /// Every directory a cleanup takes out of use, for the launch sweep to look beside.
-    static func accountDirectories(fileManager: FileManager = .default) -> [URL] {
+    static func accountDirectories(
+        fileManager: FileManager = .default,
+        uploadDirectory: URL = GmailMultipartSendUpload.defaultDirectory
+    ) -> [URL] {
         var directories: [URL] = []
         if let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
             directories.append(documents.appendingPathComponent("Messages", isDirectory: true))
@@ -176,6 +179,7 @@ enum RetiredAccountDirectory {
                 caches.appendingPathComponent(AttachmentPaths.legacyAttachmentCacheFolder, isDirectory: true)
             )
         }
+        directories.append(uploadDirectory)
         return directories
     }
 

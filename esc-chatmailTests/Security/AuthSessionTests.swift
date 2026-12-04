@@ -2702,6 +2702,7 @@ final class AuthSessionTests: XCTestCase {
             .appendingPathComponent("AuthSessionFileInspection-\(UUID().uuidString)", isDirectory: true)
         let appSupportDirectory = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
         let cachesDirectory = root.appendingPathComponent("Caches", isDirectory: true)
+        let uploads = root.appendingPathComponent("OutboundSendUploads", isDirectory: true)
         defer { try? fileManager.removeItem(at: root) }
         try fileManager.createDirectory(
             at: appSupportDirectory,
@@ -2716,6 +2717,7 @@ final class AuthSessionTests: XCTestCase {
             AccountScopedMailboxFileInspector.hasStoredFiles(
                 appSupportDirectory: appSupportDirectory,
                 cachesDirectory: cachesDirectory,
+                uploadDirectory: uploads,
                 fileManager: fileManager
             )
         )
@@ -2724,7 +2726,8 @@ final class AuthSessionTests: XCTestCase {
             appSupportDirectory.appendingPathComponent("Attachments", isDirectory: true),
             appSupportDirectory.appendingPathComponent("Previews", isDirectory: true),
             cachesDirectory.appendingPathComponent("AttachmentCache", isDirectory: true),
-            cachesDirectory.appendingPathComponent("EmailPreviewSnapshots", isDirectory: true)
+            cachesDirectory.appendingPathComponent("EmailPreviewSnapshots", isDirectory: true),
+            uploads
         ]
         for directory in directories {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2733,6 +2736,7 @@ final class AuthSessionTests: XCTestCase {
                 AccountScopedMailboxFileInspector.hasStoredFiles(
                     appSupportDirectory: appSupportDirectory,
                     cachesDirectory: cachesDirectory,
+                    uploadDirectory: uploads,
                     fileManager: fileManager
                 ),
                 "\(directory.lastPathComponent) must make an accountless store require cleanup"
@@ -2801,6 +2805,10 @@ final class AuthSessionTests: XCTestCase {
         let appSupport = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
         let caches = root.appendingPathComponent("Caches", isDirectory: true)
         let messages = root.appendingPathComponent("Documents/Messages", isDirectory: true)
+        let uploads = root.appendingPathComponent("OutboundSendUploads", isDirectory: true)
+        try fileManager.createDirectory(at: uploads, withIntermediateDirectories: true)
+        let oldUpload = uploads.appendingPathComponent("old.multipart")
+        try Data("synthetic upload".utf8).write(to: oldUpload)
         let held = AuthSessionHeldTombstones()
         defer {
             held.urls.forEach { RetiredAccountDirectory.remove($0) }
@@ -2830,13 +2838,15 @@ final class AuthSessionTests: XCTestCase {
             hasStoredAccountScopedMailboxData: {
                 try handler.hasStoredHTMLFiles() || AccountScopedMailboxFileInspector.hasStoredFiles(
                     appSupportDirectory: appSupport,
-                    cachesDirectory: caches
+                    cachesDirectory: caches,
+                    uploadDirectory: uploads
                 )
             },
             deleteAttachmentFiles: {
                 try AuthSession.retireAttachmentDirectories(
                     appSupportDirectory: appSupport,
                     cachesDirectory: caches,
+                    uploadDirectory: uploads,
                     removeTombstone: { held.add($0) }
                 )
             },
@@ -2851,14 +2861,16 @@ final class AuthSessionTests: XCTestCase {
 
         XCTAssertTrue(didSignOut)
         XCTAssertEqual(resetScript.attemptCount, 1)
-        XCTAssertEqual(held.urls.count, 3, "Messages, Attachments and Previews each became one tombstone")
+        XCTAssertEqual(held.urls.count, 4, "Each old account directory became a tombstone")
         let filesStillOnDisk = try held.urls.reduce(0) { count, tombstone in
             count + (try fileManager.contentsOfDirectory(atPath: tombstone.path).count)
         }
-        XCTAssertEqual(filesStillOnDisk, 9, "The sign-out returned without unlinking a file")
+        XCTAssertEqual(filesStillOnDisk, 10, "The sign-out returned without unlinking a file")
         XCTAssertFalse(fileManager.fileExists(atPath: messages.path))
         XCTAssertFalse(fileManager.fileExists(atPath: appSupport.appendingPathComponent("Attachments").path))
         XCTAssertFalse(fileManager.fileExists(atPath: appSupport.appendingPathComponent("Previews").path))
+
+        XCTAssertFalse(fileManager.fileExists(atPath: oldUpload.path))
 
         // The next sign-in, with the removal still not done, in the app's order: the
         // preparation runs with the handler still closed (`signIn` reopens account work
@@ -2878,6 +2890,11 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertNil(handler.loadHTML(for: "message-0"))
         XCTAssertNotNil(handler.saveHTML("<p>next account</p>", for: "message-0"))
         XCTAssertEqual(handler.loadHTML(for: "message-0"), "<p>next account</p>")
+        try fileManager.createDirectory(at: uploads, withIntermediateDirectories: true)
+        let newUpload = uploads.appendingPathComponent("new.multipart")
+        try Data("new account".utf8).write(to: newUpload)
+        held.urls.forEach { RetiredAccountDirectory.remove($0) }
+        XCTAssertTrue(fileManager.fileExists(atPath: newUpload.path))
     }
 
     func testAccountPreparationReplacesAccountlessStoreWithOrphanedMailboxData() async throws {
