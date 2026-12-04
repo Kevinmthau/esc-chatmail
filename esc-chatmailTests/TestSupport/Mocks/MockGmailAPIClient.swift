@@ -78,7 +78,7 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// Answers a listMessages() query the test cannot spell out in full (one with
     /// computed date bounds), checked after `listMessagesResponsesByQuery`; nil falls
     /// through to the rest.
-    var listMessagesResponder: (@Sendable (String) -> MessagesListResponse?)?
+    var listMessagesResponder: (@Sendable (String) throws -> MessagesListResponse?)?
     /// listMessages() errors keyed by the exact query (reset after throwing).
     var listMessagesErrorsByQuery: [String: Error] = [:]
     /// Error to throw on listMessages() (resets after throwing)
@@ -295,7 +295,7 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             if let query, let response = listMessagesResponsesByQuery[query] {
                 return response
             }
-            if let query, let response = listMessagesResponder?(query) {
+            if let query, let response = try listMessagesResponder?(query) {
                 return response
             }
             if let error = listMessagesError {

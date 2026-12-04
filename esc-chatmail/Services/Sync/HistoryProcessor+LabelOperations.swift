@@ -53,7 +53,11 @@ extension HistoryProcessor {
     /// Check if a message has local modifications that haven't been synced yet
     /// Note: This method is kept for use by other components (e.g., SyncReconciliation, LabelOperationProcessor)
     nonisolated static func hasPendingLocalModification(message: Message) -> Bool {
-        guard let localModifiedAt = message.localModifiedAtValue else { return false }
+        hasPendingLocalModification(at: message.localModifiedAtValue)
+    }
+
+    nonisolated static func hasPendingLocalModification(at localModifiedAt: Date?) -> Bool {
+        guard let localModifiedAt else { return false }
 
         let now = Date()
         let modificationAge = now.timeIntervalSince(localModifiedAt)

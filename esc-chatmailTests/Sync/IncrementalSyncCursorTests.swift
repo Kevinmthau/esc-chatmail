@@ -3458,7 +3458,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
         )
 
         XCTAssertEqual(asked.ids, ["archived-elsewhere", "deleted-elsewhere", "trashed-elsewhere"])
-        XCTAssertEqual(asked.formats, ["metadata"])
+        XCTAssertEqual(asked.formats, ["minimal"])
         let archived = try await fetchRepairRowState(id: "archived-elsewhere")
         XCTAssertEqual(archived?.inbox, false)
         XCTAssertEqual(archived?.unread, false)

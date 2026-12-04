@@ -72,7 +72,7 @@ struct ReconciliationPhase: SyncPhase {
 
         // Check for missed messages
         // An app refresh lists one page and leaves the resume cursor alone.
-        let missedResult = await reconciliation.checkForMissedMessagesWithDiagnostics(
+        let missedResult = try await reconciliation.checkForMissedMessagesThrowing(
             in: context.coreDataContext,
             installTimestamp: installTimestamp,
             listsNewestPageOnly: input.defersMissedMessageFetches
@@ -175,7 +175,7 @@ struct ReconciliationPhase: SyncPhase {
             labelOutcome = .notRequested
         } else {
             await context.reportProgress(0.8, status: "Reconciling labels...", phase: self)
-            let labelResult = await reconciliation.reconcileLabelStatesWithDiagnostics(
+            let labelResult = try await reconciliation.reconcileLabelStatesThrowing(
                 in: context.coreDataContext,
                 labelIds: context.labelIds,
                 modificationTransaction: context.modificationTransaction

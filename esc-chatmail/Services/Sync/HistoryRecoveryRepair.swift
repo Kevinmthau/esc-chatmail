@@ -21,7 +21,7 @@ import Foundation
 ///   them (`Exclusions`). A week offline leaves a queued archive's `localModifiedAt`
 ///   stale, and the pending action is what is left of it. Both are asked again when the
 ///   plan is applied.
-/// - A row changes only on Gmail's own answer for it (`format=metadata`), never because a
+/// - A row changes only on Gmail's own answer for it (`format=minimal`), never because a
 ///   listing left it out: see `HistoryRecoveryRepairPolicy`. Metadata is never persisted
 ///   as a message.
 /// - Cancellation and account-scoped failures (`APIError.isAccountScopedSyncAbort`) are
