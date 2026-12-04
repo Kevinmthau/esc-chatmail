@@ -538,13 +538,53 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         let lateReply = try XCTUnwrap(reply)
         XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
         clock.run(delay: 3)
-        XCTAssertEqual(confirmer.confirmPaintCallCount, 1)
-        confirmer.completeNext(didPaint: false)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
         XCTAssertEqual(reveals, 1)
         lateReply(true)
         coordinator.webView(webView, didFinish: nil)
         XCTAssertEqual(reveals, 1)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
+    }
+
+    func testCoverCap_withPendingConfirmationAndFinish_revealsOnce() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = WKWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        coordinator.webView(webView, didFinish: nil)
         XCTAssertEqual(confirmer.confirmPaintCallCount, 1)
+        clock.run(delay: 3)
+        XCTAssertEqual(reveals, 1)
+        confirmer.completeNext()
+        XCTAssertEqual(reveals, 1)
+    }
+
+    func testCoverCap_lateConfirmationAfterTermination_doesNotRevealReplacement() {
+        let clock = ReaderCheckScheduler()
+        let confirmer = DeferredPaintConfirmer()
+        var reveals = 0
+        let coordinator = FullEmailReaderWebView.Coordinator(
+            makeReader(message: nil, onLoadFinished: { reveals += 1 }),
+            paintConfirmer: confirmer, scheduler: clock.schedule,
+            readinessProber: { _, completion in completion(true) }
+        )
+        let webView = RecordingReaderWebView()
+        coordinator.recordLoadedSignature()
+        coordinator.webView(webView, didCommit: nil)
+        clock.run(delay: 0.15)
+        clock.run(delay: 3)
+        XCTAssertEqual(reveals, 1)
+        coordinator.webViewWebContentProcessDidTerminate(webView)
+        confirmer.completeNext()
+        XCTAssertEqual(reveals, 1)
     }
 
     func testReadinessCheck_afterWebContentTermination_revealsNothing() throws {
@@ -568,7 +608,7 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         clock.run(delay: 3) // The dead document's deadline, after the replacement committed.
         XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
         clock.run(delay: 3)
-        XCTAssertEqual(confirmer.confirmPaintCallCount, 1)
+        XCTAssertEqual(confirmer.confirmPaintCallCount, 0)
     }
 
     func testReadinessCheck_withDeferredContentChange_cannotConfirmTheOldPage() throws {

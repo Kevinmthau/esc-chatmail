@@ -135,7 +135,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private let scheduler: (TimeInterval, @escaping () -> Void) -> Void
         private let linkOpener: @MainActor (URL) -> Void
         private var checkingFirstScreen = false
-        private var firstScreenDeadlineReached = false
+        private var firstScreenDeadlineArmed = false
         private var paintInterval: AppSignposts.Interval?
         private var paintConfirmationGeneration = 0
         private var isPaintConfirmationInFlight = false
@@ -646,7 +646,6 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !isInvalidated else { return }
             isLoading = false
             checkingFirstScreen = false
-            firstScreenDeadlineReached = false
             paintConfirmationAttemptCount = 0
             recordFinishedLoad()
             probeBrokenImages(in: webView)
@@ -697,13 +696,14 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             // Commit can precede visible text while web fonts load. Probe readiness before
             // asking for a snapshot, with a bounded fallback for stalled resources.
             checkingFirstScreen = true
+            firstScreenDeadlineArmed = true
             let generation = paintConfirmationGeneration
             scheduleFirstScreenCheck(in: webView, generation: generation)
             scheduler(3) { [weak self, weak webView] in
-                guard let self, let webView, self.canCheckFirstScreen(generation), !self.needsReload else { return }
-                self.checkingFirstScreen = false
-                self.firstScreenDeadlineReached = true
-                self.confirmPaintIfNeeded(in: webView)
+                guard let self, let webView, !self.isInvalidated, self.firstScreenDeadlineArmed,
+                      generation == self.paintConfirmationGeneration, !self.shouldReloadAfterCurrentLoad,
+                      !self.needsReload else { return }
+                self.completePaintGate(in: webView)
             }
         }
 
@@ -821,7 +821,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             imageRepairTask?.cancel()
             imageRepairTask = nil
             checkingFirstScreen = false
-            firstScreenDeadlineReached = false
+            firstScreenDeadlineArmed = false
             paintConfirmationGeneration &+= 1
             isPaintConfirmationInFlight = false
             hasConfirmedPaintForCurrentLoad = false
@@ -843,10 +843,6 @@ struct FullEmailReaderWebView: WebViewRepresentable {
                 self.isPaintConfirmationInFlight = false
 
                 guard didPaint else {
-                    if self.firstScreenDeadlineReached {
-                        self.completePaintGate(in: webView)
-                        return
-                    }
                     // Retry once after navigation has finished. A second failure uses the completed
                     // navigation as a fallback rather than trapping the user behind a permanent
                     // placeholder.
@@ -883,6 +879,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             }
 
             checkingFirstScreen = false
+            firstScreenDeadlineArmed = false
             hasConfirmedPaintForCurrentLoad = true
             endPaintInterval()
             parent.onLoadFinished?()
