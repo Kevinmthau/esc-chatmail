@@ -321,12 +321,16 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
         XCTAssertTrue(labels.contains { $0.contains("Please join the synthetic planning session") }, "\(labels)")
         try await Task.sleep(nanoseconds: 300_000_000)
+        let firstHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
         XCTAssertEqual(attachment.state, .queued)
         await loader.release()
         try await Task.sleep(nanoseconds: 300_000_000)
         let settled = HostedAccessibility.elements(in: host.view)
+        let settledHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
         print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
+        print("Synthetic invite row heights: first=\(firstHeight), settled=\(settledHeight)")
+        XCTAssertEqual(firstHeight, settledHeight, accuracy: 0.5)
         XCTAssertTrue(settled.contains { $0.label.contains("Please join the synthetic planning session") })
         XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
