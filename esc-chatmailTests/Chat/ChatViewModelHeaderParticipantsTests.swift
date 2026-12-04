@@ -55,6 +55,46 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
         XCTAssertEqual(viewModel.effectiveParticipantCount, 1)
     }
 
+    func testCachedParticipantInfo_rowsEntryOlderThanTheTTL_isStillTheRowsEntry() async throws {
+        let loader = makeLoader(photoURLs: [], ttl: 0.05)
+        let conversation = makeConversation(name: "Ada Lovelace", email: "ada@example.com")
+        let viewModel = makeViewModel(conversation: conversation, loader: loader)
+        await loadAsTheRowDoes(conversation, loader: loader)
+        try await Task.sleep(for: .milliseconds(75))
+
+        XCTAssertEqual(viewModel.cachedParticipantInfo()?.formattedDisplayName, "Ada Lovelace")
+    }
+
+    func testCachedParticipantInfo_photoGoneFromTheResolver_stillGivesTheNames() async {
+        let photos = ProfilePhotoResolver(contactsResolver: PhotoContact())
+        let loader = ParticipantLoader(
+            photoResolver: photos,
+            contactsResolver: NobodyContactsResolver(),
+            currentUserAliasesProvider: { _, _ in [] },
+            prefetchDisplayNames: { _ in },
+            cachedDisplayNameProvider: { _ in nil },
+            rollupDependencyTracker: ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+        )
+        let conversation = makeConversation(name: "Ada Lovelace", email: "ada@example.com")
+        let viewModel = makeViewModel(conversation: conversation, loader: loader)
+        await loadAsTheRowDoes(conversation, loader: loader)
+        XCTAssertEqual(viewModel.cachedParticipantInfo()?.photos.first?.imageData, Data([1]))
+
+        await photos.clearCache()
+
+        let displayed = viewModel.cachedParticipantInfo()
+        XCTAssertEqual(displayed?.formattedDisplayName, "Ada Lovelace")
+        XCTAssertEqual(displayed?.photos.count, 0)
+    }
+
+    private struct PhotoContact: ContactsResolving {
+        func ensureAuthorization() async throws {}
+        func lookup(email: String) async -> ContactMatch? {
+            ContactMatch(displayName: "Ada Lovelace", email: email, imageData: Data([1]), contactIdentifier: "ada")
+        }
+        func prewarm(emails: [String]) async {}
+    }
+
     /// The chat's load fills the cache entry the row reads, so opening a chat never costs the
     /// list a second load of the same participants.
     ///
@@ -169,6 +209,12 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
         ada.displayName = "Ada New"
 
         XCTAssertNil(viewModel.cachedParticipantInfo())
+        XCTAssertEqual(ChatHeaderPolicy.title(
+            displayNameForNavigation: viewModel.displayNameForNavigation,
+            cached: viewModel.cachedParticipantInfo(),
+            conversationType: conversation.conversationType,
+            fallback: "Fallback"
+        ), "Fallback")
     }
 
     /// A load the next one replaced is cancelled and still runs to its end
@@ -221,6 +267,7 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
 
     private func makeLoader(
         photoURLs: [String],
+        ttl: TimeInterval = 300,
         contactsResolver: any ContactsResolving = NobodyContactsResolver()
     ) -> ParticipantLoader {
         let myEmail = Self.myEmail
@@ -232,7 +279,8 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
             photoLoader: { _ in
                 photoURLs.map { ProfilePhoto(source: .cached, imageData: nil, url: $0) }
             },
-            rollupDependencyTracker: ParticipantRollupDependencyTracker()
+            rollupDependencyTracker: ParticipantRollupDependencyTracker(),
+            participantRollupCacheTTL: ttl
         )
     }
 

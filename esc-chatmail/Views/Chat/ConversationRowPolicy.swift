@@ -8,14 +8,15 @@ enum ConversationRowPolicy {
     static func resolvedParticipantInfo(
         cachedFull: ParticipantLoader.ParticipantInfo?,
         cachedBase: ParticipantLoader.ParticipantInfo?,
-        uncached: ParticipantLoader.ParticipantInfo?
+        uncached: ParticipantLoader.ParticipantInfo?,
+        lastKnown: @autoclosure () -> ParticipantLoader.ParticipantInfo? = nil
     ) -> ParticipantLoader.ParticipantInfo? {
         if let cachedFull {
             return cachedFull
         }
 
         guard let cachedBase else {
-            return uncached
+            return uncached ?? lastKnown()
         }
 
         guard let uncached, !uncached.photos.isEmpty else {

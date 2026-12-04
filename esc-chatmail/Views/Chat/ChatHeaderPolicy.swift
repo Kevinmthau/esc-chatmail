@@ -72,6 +72,17 @@ enum ChatHeaderPolicy {
         loaded ?? cached()
     }
 
+    static func title(
+        displayNameForNavigation: String?,
+        cached: @autoclosure () -> ParticipantLoader.ParticipantInfo?,
+        conversationType: ConversationType,
+        fallback: @autoclosure () -> String
+    ) -> String {
+        if let displayNameForNavigation { return displayNameForNavigation }
+        if conversationType != .list, let name = cached()?.formattedDisplayName { return name }
+        return fallback()
+    }
+
     /// The header's avatar: the avatar of the conversation's row in the list, from the same
     /// rules (`ConversationRowPolicy`), so the two cannot show different faces for one
     /// conversation.

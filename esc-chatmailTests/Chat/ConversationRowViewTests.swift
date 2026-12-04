@@ -45,6 +45,17 @@ final class ConversationRowViewTests: XCTestCase {
         XCTAssertNil(resolved?.photos.first?.url)
     }
 
+    func testResolvedParticipantInfo_strictMissWithLastKnown_isTheLastKnown() {
+        let known = makeParticipantInfo(displayNames: ["Ada"], photos: [], formattedDisplayName: "Ada")
+        XCTAssertEqual(ConversationRowPolicy.resolvedParticipantInfo(
+            cachedFull: nil, cachedBase: nil, uncached: nil, lastKnown: known
+        )?.formattedDisplayName, "Ada")
+        let own = makeParticipantInfo(displayNames: ["Bob"], photos: [], formattedDisplayName: "Bob")
+        XCTAssertEqual(ConversationRowPolicy.resolvedParticipantInfo(
+            cachedFull: nil, cachedBase: nil, uncached: own, lastKnown: known
+        )?.formattedDisplayName, "Bob")
+    }
+
     func testResolvedParticipantInfoPrefersCachedFullWhenAvailable() {
         let cachedFull = makeParticipantInfo(
             displayNames: ["Cached Friend"],

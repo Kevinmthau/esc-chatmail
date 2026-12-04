@@ -78,10 +78,7 @@ struct ConversationRowView: View {
     private static let textColumnLeading = HorizontalAlignment(TextColumnLeadingAlignmentID.self)
 
     var body: some View {
-        // Bind participant data once per body evaluation. The previous per-call-site
-        // computed properties repeated the rollup-cache lookups and key builds for every
-        // consumer (~9 lookups and 5 key builds per render); this resolution performs at
-        // most one full lookup, one base lookup on a full miss, and one key build.
+        // The full, current entry alone can satisfy the load.
         let loadsParticipantInfo = ConversationRowPolicy.shouldLoadParticipantInfo(
             conversationType: snapshot.conversationType
         )
@@ -94,7 +91,13 @@ struct ConversationRowView: View {
             ? ConversationRowPolicy.resolvedParticipantInfo(
                 cachedFull: cachedFull,
                 cachedBase: cachedFull == nil ? cachedParticipantInfo(includePhotos: false) : nil,
-                uncached: uncachedParticipantInfo(for: infoKey)
+                uncached: uncachedParticipantInfo(for: infoKey),
+                lastKnown: Self.lastKnownParticipantInfo(
+                    snapshot: snapshot,
+                    conversationObjectID: conversationObjectID,
+                    currentUserEmail: currentUserEmail,
+                    participantLoader: participantLoader
+                )
             )
             : nil
         let fallbackName = fallbackDisplayName
@@ -251,35 +254,30 @@ struct ConversationRowView: View {
     /// base and full cache entries so the two lookups cannot drift in their other
     /// arguments.
     private func cachedParticipantInfo(includePhotos: Bool) -> ParticipantLoader.ParticipantInfo? {
-        Self.cachedParticipantInfo(
-            snapshot: snapshot,
+        participantLoader.cachedParticipantInfo(
             conversationObjectID: conversationObjectID,
+            participantHash: snapshot.participantHash,
             currentUserEmail: currentUserEmail,
-            participantLoader: participantLoader,
-            includePhotos: includePhotos
+            maxParticipants: Self.maxDisplayedParticipants,
+            fallbackDisplayName: snapshot.displayNameHint,
+            includePhotos: includePhotos,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
     }
 
-    /// The rollup-cache lookup every reader of a row's participants makes: the row's body,
-    /// and `displayedName` for the lists that ask about a row. It names the snapshot's
-    /// display-name fingerprint, so an entry a load made from the participants' names before
-    /// a merge changed one misses once the merge has rebuilt the snapshot (architecture review
-    /// 2026-11, gap-change-propagation-pipeline#4).
     @MainActor
-    private static func cachedParticipantInfo(
+    private static func lastKnownParticipantInfo(
         snapshot: ConversationSnapshot,
         conversationObjectID: NSManagedObjectID,
         currentUserEmail: String,
-        participantLoader: ParticipantLoader,
-        includePhotos: Bool
+        participantLoader: ParticipantLoader
     ) -> ParticipantLoader.ParticipantInfo? {
-        participantLoader.cachedParticipantInfo(
+        participantLoader.lastKnownParticipantInfo(
             conversationObjectID: conversationObjectID,
             participantHash: snapshot.participantHash,
             currentUserEmail: currentUserEmail,
             maxParticipants: maxDisplayedParticipants,
             fallbackDisplayName: snapshot.displayNameHint,
-            includePhotos: includePhotos,
             participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
         )
     }
@@ -293,15 +291,8 @@ struct ConversationRowView: View {
     /// HONEST SCOPE: this is the fallback wherever the cache holds nothing, while the row shows
     /// the names its load kept in its own state (`uncachedLoad`). That is a row whose
     /// conversation has no participant hash, and any row whose load the cache refused: one
-    /// whose participants were invalidated after it began. Every load that begins before
-    /// `AliasManager` has its aliases is one, as is every load that begins before its first
-    /// load after an `AliasManager.invalidate()`: that load of the aliases invalidates
-    /// everything (`cacheAliases`, the aliases having gone from none to some) from inside the
-    /// alias read a participant load makes after its mark. The refusal
-    /// stays, because an entry built before the aliases loaded could name the user. So the
-    /// first rows a launch draws ask the spam-report question with the stored title or the
-    /// addresses until a later load caches, and the Mac header's avatar reads nothing from the
-    /// cache before its own load lands (`ChatViewModel.cachedParticipantInfo()`).
+    /// whose participants were invalidated after it began. The list warms its aliases
+    /// before the first window so that first read doesn't invalidate the first rows' loads.
     @MainActor
     static func displayedName(
         snapshot: ConversationSnapshot,
@@ -311,18 +302,11 @@ struct ConversationRowView: View {
     ) -> String {
         let info: ParticipantLoader.ParticipantInfo?
         if ConversationRowPolicy.shouldLoadParticipantInfo(conversationType: snapshot.conversationType) {
-            info = cachedParticipantInfo(
+            info = lastKnownParticipantInfo(
                 snapshot: snapshot,
                 conversationObjectID: conversationObjectID,
                 currentUserEmail: currentUserEmail,
-                participantLoader: participantLoader,
-                includePhotos: true
-            ) ?? cachedParticipantInfo(
-                snapshot: snapshot,
-                conversationObjectID: conversationObjectID,
-                currentUserEmail: currentUserEmail,
-                participantLoader: participantLoader,
-                includePhotos: false
+                participantLoader: participantLoader
             )
         } else {
             info = nil

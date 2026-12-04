@@ -68,6 +68,67 @@ final class ParticipantLoaderTests: XCTestCase {
         XCTAssertTrue(info.photos.isEmpty)
     }
 
+    func testLastKnown_entryOlderThanTheTTL_isDrawnWhileTheStrictLookupMisses() async throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice Baker")
+        let loader = makeLoader(factory: SnapshotContextFactory(), ttl: 0.05)
+        var loads = 0
+        _ = await appearAsARow(conversation, loader: loader, loads: &loads)
+        try await Task.sleep(for: .milliseconds(75))
+
+        XCTAssertNil(rowLookup(conversation, loader: loader))
+        XCTAssertEqual(lastKnown(conversation, loader: loader)?.formattedDisplayName, "Alice Baker")
+        XCTAssertEqual(ConversationRowView.displayedName(
+            snapshot: ConversationSnapshot(from: conversation),
+            conversationObjectID: conversation.objectID,
+            currentUserEmail: "me@example.com",
+            participantLoader: loader
+        ), "Alice Baker")
+        XCTAssertNil(rowLookup(conversation, loader: loader), "Drawing an expired name must not renew it")
+    }
+
+    func testLastKnown_afterInvalidateAll_isNil() async throws {
+        let (conversation, person) = try makeConversationWithAlice(named: "Alice Baker")
+        let tracker = ParticipantRollupDependencyTracker(notificationCenter: NotificationCenter())
+        let loader = makeLoader(factory: SnapshotContextFactory(), tracker: tracker)
+        var loads = 0
+        _ = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertEqual(lastKnown(conversation, loader: loader)?.formattedDisplayName, "Alice Baker")
+        XCTAssertNil(lastKnown(conversation, loader: loader, email: "other@example.com"))
+        person.displayName = "Alicia"
+        XCTAssertNil(lastKnown(conversation, loader: loader), "A new snapshot fingerprint cannot draw the old name")
+        person.displayName = "Alice Baker"
+        tracker.invalidateAll()
+        XCTAssertNil(lastKnown(conversation, loader: loader))
+    }
+
+    func testLoadParticipants_afterTheTTL_readsTheSnapshotAgain() async throws {
+        let (conversation, _) = try makeConversationWithAlice(named: "Alice Baker")
+        let factory = SnapshotContextFactory()
+        let loader = makeLoader(factory: factory, ttl: 0.05)
+        var loads = 0
+        _ = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertEqual(factory.contexts.count, 1)
+        _ = MessageBuilder().withId("latest-header").withSender(email: "alice@example.com", name: "Alice New")
+            .inConversation(conversation).build(in: context)
+        try saveViewContext()
+        try await Task.sleep(for: .milliseconds(75))
+
+        let info = await appearAsARow(conversation, loader: loader, loads: &loads)
+        XCTAssertEqual(factory.contexts.count, 2)
+        XCTAssertEqual(info.formattedDisplayName, "Alice New")
+    }
+
+    private func lastKnown(
+        _ conversation: Conversation, loader: ParticipantLoader, email: String = "me@example.com"
+    ) -> ParticipantLoader.ParticipantInfo? {
+        let snapshot = ConversationSnapshot(from: conversation)
+        return loader.lastKnownParticipantInfo(
+            conversationObjectID: conversation.objectID, participantHash: snapshot.participantHash,
+            currentUserEmail: email, fallbackDisplayName: snapshot.displayNameHint,
+            participantDisplayNameFingerprint: snapshot.participantDisplayNameFingerprint
+        )
+    }
+
     func testExtractNonMeParticipants_excludesHideMyEmailRelay() throws {
         let conversation = ConversationBuilder()
             .withDisplayName("San, Hide")
@@ -2434,7 +2495,7 @@ final class ParticipantLoaderTests: XCTestCase {
                 currentUserEmail: "me@example.com",
                 maxParticipants: 4,
                 fallbackDisplayName: "Stored Title",
-                includePhotos: false
+                read: .current(includePhotos: false)
             ),
             "An entry stored around an invalidation of its participant is not served after it"
         )
@@ -3332,7 +3393,8 @@ final class ParticipantLoaderTests: XCTestCase {
 
     private func makeLoader(
         factory: SnapshotContextFactory,
-        tracker: ParticipantRollupDependencyTracker = ParticipantRollupDependencyTracker()
+        tracker: ParticipantRollupDependencyTracker = ParticipantRollupDependencyTracker(),
+        ttl: TimeInterval = 300
     ) -> ParticipantLoader {
         ParticipantLoader(
             contactsResolver: MockContactsResolving(contactMap: [:]),
@@ -3341,6 +3403,7 @@ final class ParticipantLoaderTests: XCTestCase {
             cachedDisplayNameProvider: { _ in nil },
             photoLoader: { _ in [] },
             rollupDependencyTracker: tracker,
+            participantRollupCacheTTL: ttl,
             makeSnapshotContext: { factory.make(on: $0) }
         )
     }

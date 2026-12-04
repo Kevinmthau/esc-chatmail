@@ -2321,19 +2321,8 @@ final class ChatViewModel: ObservableObject {
     /// `cachedParticipantInfo()` would never find the row's.
     private static let rollupMaxParticipants = 4
 
-    /// What the rollup cache already holds for this conversation, with photos: what its row in
-    /// the list loaded. The Mac chat header draws its avatar from this until
-    /// `loadResolvedDisplayName()` lands (`ChatHeaderPolicy.participantInfo`).
-    ///
-    /// A read of the cache and nothing else: it loads nothing and publishes nothing. Nil for a
-    /// mailing list, whose row loads no participants either.
-    ///
-    /// It names the conversation's display-name fingerprint, as the row's lookup names its
-    /// snapshot's, so an entry built from the participants' names before a rename the view
-    /// context has merged is not drawn as current (architecture review 2026-11,
-    /// gap-change-propagation-pipeline#4). Working it out walks the conversation's
-    /// participants, which the header's fallback name walks in the same body; it is asked only
-    /// until the load lands (`ChatHeaderPolicy.participantInfo` takes it as an autoclosure).
+    /// The row's names and any photos still held by the resolver, including after the TTL
+    /// while the chat loads. Match the current fingerprint so a merged rename misses.
     func cachedParticipantInfo() -> ParticipantLoader.ParticipantInfo? {
         guard Self.shouldLoadResolvedDisplayName(
             conversationType: conversation.conversationType
@@ -2341,13 +2330,12 @@ final class ChatViewModel: ObservableObject {
             return nil
         }
 
-        return participantLoader.cachedParticipantInfo(
+        return participantLoader.lastKnownParticipantInfo(
             conversationObjectID: conversationObjectID,
             participantHash: conversation.participantHash,
             currentUserEmail: myEmail,
             maxParticipants: Self.rollupMaxParticipants,
             fallbackDisplayName: conversationDisplayNameHint,
-            includePhotos: true,
             participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
                 of: conversation
             )

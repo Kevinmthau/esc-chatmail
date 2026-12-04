@@ -133,10 +133,30 @@ final class ParticipantLoader {
             currentUserEmail: currentUserEmail,
             maxParticipants: maxParticipants,
             fallbackDisplayName: fallbackDisplayName,
-            includePhotos: includePhotos,
+            read: .current(includePhotos: includePhotos),
             headerDisplayNamesByEmail: headerDisplayNamesByEmail,
             participantDisplayNameFingerprint: participantDisplayNameFingerprint,
             evictOnTokenMismatch: evictOnTokenMismatch
+        )
+    }
+
+    /// For drawing until a load finishes. A hit here never satisfies the load itself.
+    func lastKnownParticipantInfo(
+        conversationObjectID: NSManagedObjectID,
+        participantHash: String?,
+        currentUserEmail: String,
+        maxParticipants: Int = 4,
+        fallbackDisplayName: String?,
+        participantDisplayNameFingerprint: String
+    ) -> ParticipantInfo? {
+        rollupCache.cachedParticipantInfo(
+            conversationObjectID: conversationObjectID,
+            participantHash: participantHash,
+            currentUserEmail: currentUserEmail,
+            maxParticipants: maxParticipants,
+            fallbackDisplayName: fallbackDisplayName,
+            read: .lastKnown,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         )
     }
 
