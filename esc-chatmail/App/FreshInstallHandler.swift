@@ -290,11 +290,7 @@ struct FreshInstallHandler {
         // Support, and the legacy cache. Each is renamed out of use and removed in the
         // background: this runs before the app has started, and it used to unlink every
         // file of the installation it cleans up after (`RetiredAccountDirectory`).
-        for directory in RetiredAccountDirectory.accountDirectories() {
-            RetiredAccountDirectory.removeInBackground(
-                try? RetiredAccountDirectory.takeOutOfUse(directory)
-            )
-        }
+        Self.retireAccountDirectories(RetiredAccountDirectory.accountDirectories())
 
         Log.debug("Attachment files cleared", category: .attachment)
 
@@ -303,4 +299,14 @@ struct FreshInstallHandler {
         HTMLContentHandler.shared.ensureDirectoryExists()
         Log.debug("Storage directories recreated", category: .attachment)
     }
+    /// Retires the fresh-install directories before storage is recreated.
+    static func retireAccountDirectories(
+        _ directories: [URL],
+        removeTombstone: (URL?) -> Void = RetiredAccountDirectory.removeInBackground
+    ) {
+        for directory in directories {
+            removeTombstone(try? RetiredAccountDirectory.takeOutOfUse(directory))
+        }
+    }
+
 }

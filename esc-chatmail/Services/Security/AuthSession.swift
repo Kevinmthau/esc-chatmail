@@ -145,6 +145,7 @@ enum AccountScopedMailboxFileInspector {
         return hasStoredFiles(
             appSupportDirectory: appSupportDirectory,
             cachesDirectory: cachesDirectory,
+            uploadDirectory: GmailMultipartSendUpload.defaultDirectory,
             fileManager: fileManager
         )
     }
@@ -152,14 +153,17 @@ enum AccountScopedMailboxFileInspector {
     static func hasStoredFiles(
         appSupportDirectory: URL,
         cachesDirectory: URL,
+        uploadDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) -> Bool {
-        let directories = [
+        var directories = [
             appSupportDirectory.appendingPathComponent(AttachmentPaths.attachmentsFolder, isDirectory: true),
             appSupportDirectory.appendingPathComponent(AttachmentPaths.previewsFolder, isDirectory: true),
             cachesDirectory.appendingPathComponent(AttachmentPaths.legacyAttachmentCacheFolder, isDirectory: true),
             cachesDirectory.appendingPathComponent(EmailPreviewSnapshotCache.directoryName, isDirectory: true)
         ]
+
+        if let uploadDirectory { directories.append(uploadDirectory) }
 
         for directory in directories {
             do {
@@ -1066,12 +1070,13 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         try retireAttachmentDirectories(
             appSupportDirectory: appSupportURL,
             cachesDirectory: fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first,
+            uploadDirectory: GmailMultipartSendUpload.defaultDirectory,
             fileManager: fileManager
         )
     }
 
     /// Takes the attachment folders out of use: `Attachments`, `Previews` and the legacy
-    /// attachment cache. Each is one rename to a tombstone that a background task removes
+    /// attachment cache, plus interrupted send uploads. Each is one rename to a tombstone that a background task removes
     /// (`RetiredAccountDirectory`), where this used to unlink every file with the
     /// auth-transition gate held. `reopenDownloads` makes the two folders again.
     ///
@@ -1080,6 +1085,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
     nonisolated static func retireAttachmentDirectories(
         appSupportDirectory: URL,
         cachesDirectory: URL?,
+        uploadDirectory: URL? = nil,
         fileManager: FileManager = .default,
         removeTombstone: (URL?) -> Void = RetiredAccountDirectory.removeInBackground
     ) throws {
@@ -1092,6 +1098,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
                 cachesDirectory.appendingPathComponent(AttachmentPaths.legacyAttachmentCacheFolder, isDirectory: true)
             )
         }
+        if let uploadDirectory { directories.append(uploadDirectory) }
         var firstError: Error?
         for directory in directories {
             do {

@@ -182,6 +182,21 @@ final class RetiredAccountDirectoryTests: XCTestCase {
         XCTAssertEqual(try fileManager.contentsOfDirectory(atPath: unrelated.path), ["keep"])
     }
 
+    func testAccountDirectoriesRetiresAndSweepsInterruptedUploads() async throws {
+        let uploads = root.appendingPathComponent("OutboundSendUploads", isDirectory: true)
+        try fileManager.createDirectory(at: uploads, withIntermediateDirectories: true)
+        try Data("synthetic upload".utf8).write(to: uploads.appendingPathComponent("old.multipart"))
+        let directories = RetiredAccountDirectory.accountDirectories(uploadDirectory: uploads)
+        XCTAssertTrue(directories.contains(uploads))
+        let uploadDirectory = try XCTUnwrap(directories.first { $0 == uploads })
+        let tombstone = try XCTUnwrap(RetiredAccountDirectory.takeOutOfUse(uploadDirectory))
+        XCTAssertFalse(fileManager.fileExists(atPath: uploads.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: tombstone.path))
+        await RetiredAccountDirectory.sweepLeftovers(beside: directories)?.value
+        XCTAssertFalse(fileManager.fileExists(atPath: tombstone.path))
+        XCTAssertTrue(RetiredAccountDirectory.accountDirectories().contains(GmailMultipartSendUpload.defaultDirectory))
+    }
+
     // MARK: - The attachment folders
 
     // Revert-check: `RetiredAccountDirectory.takeOutOfUse` in
