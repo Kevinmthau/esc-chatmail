@@ -506,9 +506,7 @@ extension Message {
         }
 
         let value = CalendarInviteNoteExtractor.noteBesideInviteCard(bodyText: bodyText, subject: subject)
-        let buildsCard = CalendarInvitePreviewBuilder().canBuildPreview(
-            canonicalHTML: "", bodyText: bodyText, subject: subject
-        )
+        let buildsCard = CalendarInviteNoteExtractor.storedTextBuildsCard(bodyText: bodyText, subject: subject)
         let entry = CalendarInviteNoteEntry(fingerprint: fingerprint, value: value, buildsCard: buildsCard)
         Self.calendarInviteNoteCache.setObject(entry, forKey: objectID)
         return entry

@@ -47,6 +47,14 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
     }
 
+    func testMap_longLikelyInvite_coldMappingBoundsCardEligibility() {
+        let lines = (0..<1000).map { "Synthetic line \($0)" }.joined(separator: "\n")
+        let message = MessageBuilder().withSubject("Invitation: Synthetic planning").withBody(
+            "Invitation from Google Calendar\n" + lines + "\nWhen\nFriday Apr 24, 2026 • 5:30pm – 6:30pm"
+        ).build(in: viewContext)
+        XCTAssertFalse(ChatMessageRowModelMapper.map(message).storedTextBuildsInviteCard)
+    }
+
     func testMap_receivedForwardMemoMiss_carriesNilWithoutParsing() {
         let message = MessageBuilder().withSubject("Fwd: Synthetic").withBody("""
         ---------- Forwarded message ---------
