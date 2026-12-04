@@ -155,7 +155,7 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         XCTAssertEqual(after, before, accuracy: 0.5)
     }
 
-    func testMountedCard_widthAndMessageChangesDoNotReuseAnotherSeed() async throws {
+    func testMountedCard_widthChangesKeepTheCardAndDoNotReload() async throws {
         let fixture = makeFixture()
         let host = try mount(fixture)
         try await wait { fixture.pipeline.requests.count == 1 }
@@ -163,21 +163,104 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         _ = await sample(host)
         try await wait { fixture.memo.height(for: fixture.key) != nil }
         let settled = await sample(host)
-        fixture.width = 321
-        try await wait { fixture.pipeline.requests.count == 2 }
-        let widthHeight = await sample(host)
-        XCTAssertEqual(widthHeight, 160, accuracy: 0.5)
+        for width: CGFloat in [321, 322, 323] {
+            fixture.width = width
+            let height = await sample(host)
+            XCTAssertEqual(height, settled, accuracy: 0.5)
+            XCTAssertEqual(fixture.pipeline.requests.count, 1)
+            XCTAssertEqual(fixture.memo.height(for: fixture.key), settled)
+        }
+    }
+
+    func testResize_doesNotCancelAnOpenInProgress() async throws {
+        let source = try repositorySource("esc-chatmail/Views/Chat/MessageContentView.swift")
+        XCTAssertTrue(source.contains(".id(message.id)"))
+        try enableHostedAccessibility()
+        let fixture = makeFixture()
+        let host = try mount(fixture)
+        try await wait { fixture.pipeline.requests.count == 1 }
         fixture.pipeline.release(.newsletter(Self.newsletter))
         _ = await sample(host)
-        try await wait { fixture.memo.height(for: fixture.key) != nil }
-        let other = MessageBuilder().withId(UUID().uuidString).withSubject("Other synthetic")
-            .withSender(email: "other@example.com", name: "Other").build(in: context)
-        fixture.row = ChatMessageRowModelMapper.map(other)
-        try await wait { fixture.pipeline.requests.count == 3 }
-        let messageHeight = await sample(host)
-        XCTAssertEqual(messageHeight, 160, accuracy: 0.5)
-        fixture.pipeline.release(.newsletter(Self.newsletter))
-        print("CARD_IDENTITY_HEIGHTS settled=\(settled) newWidth=\(widthHeight) newMessage=\(messageHeight)")
+        try await wait { fixture.opener.warmCount > 0 }
+        fixture.opener.holdWarm = true
+        let card = try XCTUnwrap(HostedAccessibility.elements(in: host.view).first {
+            $0.label.contains("Synthetic newsletter title")
+        })
+        XCTAssertTrue(card.activate())
+        try await wait { fixture.opener.isWaiting }
+        fixture.width = 340
+        _ = await sample(host)
+        XCTAssertEqual(fixture.pipeline.requests.count, 1)
+        fixture.opener.release()
+        try await wait { fixture.opened == 1 }
+        XCTAssertFalse(fixture.opener.wasCancelled)
+    }
+
+    func testUnavailablePreview_remountUsesFallbackHeight() async throws {
+        let fixture = makeFixture()
+        let host = try mount(fixture)
+        try await wait { fixture.pipeline.requests.count == 1 }
+        fixture.pipeline.release(nil)
+        _ = await sample(host)
+        do {
+            try await wait { fixture.memo.height(for: fixture.key) != nil }
+        } catch {
+            XCTFail("The fallback never recorded its measured height")
+            return
+        }
+        let fallback = await sample(host)
+        fixture.mounted = false
+        _ = await sample(host)
+        fixture.heights.removeAll()
+        fixture.mounted = true
+        try await wait { fixture.pipeline.requests.count == 2 }
+        let waiting = await sample(host)
+        XCTAssertEqual(waiting, fallback, accuracy: 0.5)
+        fixture.pipeline.release(nil)
+        let finished = await sample(host)
+        XCTAssertEqual(finished, fallback, accuracy: 0.5)
+        print("CARD_EMPTY_FALLBACK_HEIGHTS \(fallback),\(waiting),\(finished)")
+    }
+
+    func testSnapshotFailure_remountUsesMeasuredLiveFallbackHeight() async throws {
+        let fixture = makeFixture()
+        let host = try mount(fixture)
+        let payload = HTMLPreviewPayload(html: "<html><body><p>Synthetic fallback</p></body></html>", previewCacheKey: UUID().uuidString, isDarkMode: false)
+        try await wait { fixture.pipeline.requests.count == 1 }
+        fixture.pipeline.release(.html(payload))
+        _ = await sample(host)
+        try await wait { fixture.renderer.requests.count == 1 }
+        XCTAssertNil(fixture.memo.height(for: fixture.key))
+        fixture.renderer.failNext()
+        _ = await sample(host)
+        do {
+            try await wait { fixture.memo.height(for: fixture.key) != nil }
+        } catch {
+            XCTFail("The fallback never recorded its measured height")
+            return
+        }
+        let fallback = await sample(host)
+        XCTAssertEqual(fixture.memo.height(for: fixture.key), fallback)
+        fixture.mounted = false
+        _ = await sample(host)
+        fixture.heights.removeAll()
+        fixture.lookup.blockNext = true
+        fixture.mounted = true
+        try await wait { fixture.pipeline.requests.count == 2 }
+        let waiting = await sample(host)
+        XCTAssertEqual(waiting, fallback, accuracy: 0.5)
+        fixture.pipeline.release(.html(payload))
+        _ = await sample(host)
+        try await wait { fixture.lookup.isWaiting }
+        let snapshotWait = await sample(host)
+        XCTAssertEqual(snapshotWait, fallback, accuracy: 0.5)
+        let previousRequests = fixture.renderer.requests.count
+        fixture.lookup.release()
+        try await wait { fixture.renderer.requests.count > previousRequests }
+        fixture.renderer.failAll()
+        let finished = await sample(host)
+        XCTAssertEqual(finished, fallback, accuracy: 0.5)
+        print("CARD_LIVE_FALLBACK_HEIGHTS \(fallback),\(waiting),\(snapshotWait),\(finished)")
     }
 
     func testSourceChange_clearsOldImageWhileReplacementIsPending() async throws {
@@ -341,6 +424,7 @@ private final class Fixture: ObservableObject {
     let lookup = SnapshotLookupGate()
     let cache: EmailPreviewSnapshotCache
     var heights: [CGFloat] = []
+    var opened = 0
     let opener = EmptyOpener()
     let warmer = EmptyWarmer()
     var key: EmailPreviewCardHeightMemo.Key { .init(messageID: row.id, transcriptWidth: width) }
@@ -357,7 +441,7 @@ private struct HostedCard: View {
         ScrollView {
         VStack(alignment: .leading, spacing: 0) {
             if fixture.mounted {
-                EmailContentSection(message: fixture.row, onOpenFullMessage: { _ in },
+                EmailContentSection(message: fixture.row, onOpenFullMessage: { _ in fixture.opened += 1 },
                     originalEmailSourceWarmer: fixture.warmer, fullEmailOpener: fixture.opener,
                     sourceRevision: fixture.revision, transcriptWidth: fixture.width, heightMemo: fixture.memo,
                     snapshotCache: fixture.cache,
@@ -365,7 +449,7 @@ private struct HostedCard: View {
                         await fixture.lookup.load(cache: fixture.cache, key: key, generation: generation)
                     }, snapshotRenderer: fixture.renderer,
                     loadPreview: { await fixture.pipeline.load($0) })
-                    .id(fixture.key)
+                    .id(fixture.row.id)
                     .environment(\.managedObjectContext, fixture.context)
                     .environment(\.colorScheme, fixture.dark ? .dark : .light)
                     .frame(width: 320)
@@ -421,6 +505,14 @@ private final class SnapshotGate: EmailPreviewSnapshotRendering {
         requests.append(request)
         return try await withCheckedThrowingContinuation { pending.append((request, $0)) }
     }
+    func failNext() {
+        let (_, continuation) = pending.removeFirst()
+        continuation.resume(throwing: TestFailure.render)
+    }
+    func failAll() {
+        while !pending.isEmpty { failNext() }
+    }
+    private enum TestFailure: Error { case render }
     func releaseNext() {
         let (request, continuation) = pending.removeFirst()
         let image = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10)).image { ctx in
@@ -434,6 +526,18 @@ private struct EmptyWarmer: OriginalEmailSourceWarming {
 }
 @MainActor
 private final class EmptyOpener: FullEmailOpening {
+    var warmCount = 0
+    var holdWarm = false
+    var wasCancelled = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { continuation != nil }
+    func warm(request: OriginalEmailWarmRequest, message: Message?) async {
+        warmCount += 1
+        guard holdWarm else { return }
+        await withCheckedContinuation { continuation = $0 }
+        wasCancelled = Task.isCancelled
+    }
+    func release() { continuation?.resume(); continuation = nil }
     func preparedOpenArtifact(request: OriginalEmailWarmRequest, message: Message?, width: CGFloat?) -> EmailReaderPreparedArtifact? { nil }
 }
 #endif

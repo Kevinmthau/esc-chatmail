@@ -160,6 +160,17 @@ struct EmailContentSection: View {
                 EmailContentFallback(subject: message.subject) {
                     onOpenFullMessage(.debugOrFallback)
                 }
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: EmailPreviewCardHeightPreference.self, value: geometry.size.height)
+                })
+            }
+        }
+        .onChange(of: heightKey) { _, key in
+            guard let heightGeneration, heightMemo.isAccountGenerationCurrent(heightGeneration) else { return }
+            if let height = heightMemo.height(for: key) {
+                rememberedHeight = height
+            } else if renderedKey == loadKey, let height = rememberedHeight {
+                heightMemo.record(height, for: key, generation: heightGeneration)
             }
         }
         .onPreferenceChange(EmailPreviewCardHeightPreference.self) { height in

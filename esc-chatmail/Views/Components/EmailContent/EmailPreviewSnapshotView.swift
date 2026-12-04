@@ -62,7 +62,8 @@ struct EmailPreviewSnapshotView: View {
                 previewCacheKey: previewCacheKey,
                 isDarkMode: isDarkMode,
                 senderEmail: senderEmail,
-                message: message
+                message: message,
+                onSettledHeight: onSettledHeight
             )
             .background {
                 GeometryReader { geometry in

@@ -95,7 +95,7 @@ struct MessageContentView: View {
                 sourceRevision: sourceRevision,
                 transcriptWidth: transcriptWidth
             )
-            .id(EmailPreviewCardHeightMemo.Key(messageID: message.id, transcriptWidth: transcriptWidth))
+            .id(message.id)
             .modifier(MessageRowAccessibilityLabel(prefix: prefix))
 
             if !sharedDocumentLinks.isEmpty {

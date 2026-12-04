@@ -13,6 +13,7 @@ struct MiniEmailWebView: View {
     var senderEmail: String? = nil
     /// Optional message for resolving cid: URLs to inline attachments
     var message: Message?
+    private let onSettledHeight: (CGFloat) -> Void
     @State private var measuredHeight: CGFloat
 
     private let previewHeightCacheKey: String
@@ -25,7 +26,8 @@ struct MiniEmailWebView: View {
         scale: CGFloat = 0.5,
         isDarkMode: Bool = false,
         senderEmail: String? = nil,
-        message: Message? = nil
+        message: Message? = nil,
+        onSettledHeight: @escaping (CGFloat) -> Void = { _ in }
     ) {
         self.htmlContent = htmlContent
         self.previewCacheKey = previewCacheKey
@@ -33,6 +35,7 @@ struct MiniEmailWebView: View {
         self.isDarkMode = isDarkMode
         self.senderEmail = senderEmail
         self.message = message
+        self.onSettledHeight = onSettledHeight
         self.previewHeightCacheKey = previewCacheKey ?? Self.previewHeightCacheKey(
             messageID: message?.id,
             htmlContent: htmlContent
@@ -71,6 +74,7 @@ struct MiniEmailWebView: View {
 
     private func updateMeasuredHeight(_ height: CGFloat) {
         let clampedHeight = HTMLPreviewSizing.clampedHeight(height)
+        onSettledHeight(clampedHeight)
         guard abs(clampedHeight - measuredHeight) > 1 else {
             return
         }
