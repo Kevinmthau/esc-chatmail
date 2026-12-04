@@ -10,7 +10,7 @@ struct Recipient: Identifiable, Equatable, Hashable {
     let isValid: Bool
 
     /// Normalized email used for matching/deduplication (Gmail dots removed, etc.)
-    private let normalizedEmail: String
+    let normalizedEmail: String
 
     /// Display text - shows name if available, otherwise email
     var display: String {
@@ -20,45 +20,29 @@ struct Recipient: Identifiable, Equatable, Hashable {
         return email
     }
 
-    /// Initialize with email and optional display name
-    /// Email is stored as-is for display, normalized version used for matching
     init(email: String, displayName: String? = nil) {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = UUID()
-        self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.normalizedEmail = EmailNormalizer.normalize(email)
+        self.isValid = EmailValidator.isValid(trimmed)
+        // Drafts store this spelling. Lowercasing a rejected Unicode address can turn it
+        // into a different, sendable ASCII address when the draft reopens (e.g. K → k).
+        self.email = isValid ? trimmed.lowercased() : trimmed
+        self.normalizedEmail = EmailNormalizer.normalize(trimmed)
         self.displayName = displayName
-        self.isValid = EmailValidator.isValid(email)
     }
 
-    /// Initialize from a system contact
     init(from contact: CNContact) {
-        self.id = UUID()
         let fullName = "\(contact.givenName) \(contact.familyName)".trimmingCharacters(in: .whitespaces)
-        let emailValue = contact.emailAddresses.first?.value as String? ?? ""
-
-        self.email = emailValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.normalizedEmail = EmailNormalizer.normalize(emailValue)
-        self.displayName = fullName.isEmpty ? nil : fullName
-        self.isValid = EmailValidator.isValid(emailValue)
+        let email = contact.emailAddresses.first?.value as String? ?? ""
+        self.init(email: email, displayName: fullName.isEmpty ? nil : fullName)
     }
 
-    /// Initialize from a Person Core Data entity
     init(from person: Person) {
-        self.id = UUID()
-        self.email = person.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.normalizedEmail = EmailNormalizer.normalize(person.email)
-        self.displayName = person.name
-        self.isValid = EmailValidator.isValid(person.email)
+        self.init(email: person.email, displayName: person.name)
     }
 
-    /// Initialize from ContactsService.ContactMatch
     init(from match: ContactsService.ContactMatch, email: String? = nil) {
-        self.id = UUID()
-        let selectedEmail = email ?? match.primaryEmail
-        self.email = selectedEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.normalizedEmail = EmailNormalizer.normalize(selectedEmail)
-        self.displayName = match.displayName
-        self.isValid = EmailValidator.isValid(selectedEmail)
+        self.init(email: email ?? match.primaryEmail, displayName: match.displayName)
     }
 
     // MARK: - Hashable

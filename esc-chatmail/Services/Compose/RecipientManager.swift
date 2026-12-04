@@ -7,6 +7,10 @@ final class RecipientManager: ObservableObject {
     @Published var recipients: [Recipient] = []
     @Published var recipientInput = ""
 
+    var pendingInput: RecipientInputPolicy {
+        RecipientInputPolicy.classify(recipientInput, recipients: recipients)
+    }
+
     func addRecipient(_ recipient: Recipient) {
         guard !recipients.contains(where: { $0.email == recipient.email }) else { return }
         recipients.append(recipient)
@@ -22,13 +26,14 @@ final class RecipientManager: ObservableObject {
     }
 
     func addRecipientFromInput() -> Bool {
-        let trimmed = recipientInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, EmailValidator.isValid(trimmed) else { return false }
-
-        let normalized = EmailNormalizer.normalize(trimmed)
-        guard !recipients.contains(where: { $0.email == normalized }) else { return false }
-
-        recipients.append(Recipient(email: trimmed))
+        switch pendingInput {
+        case .address(let email):
+            recipients.append(Recipient(email: email))
+        case .alreadyRecipient:
+            break
+        case .empty, .notAnAddress:
+            return false
+        }
         recipientInput = ""
         return true
     }

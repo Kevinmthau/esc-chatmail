@@ -366,6 +366,33 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(routes.answers, [.viewContext])
     }
 
+    /// Revert-check: take ComposeViewModel.send's compose draft snapshot before committing the field.
+    func testRollBackToComposer_afterSendCommittedTypedAddress_restoresItAsChip() async throws {
+        let coordinator = MockOutboundMessageCoordinator()
+        let dependencies = Dependencies(outboundMessageCoordinator: coordinator)
+        let sheet = makeSheet(dependencies: dependencies)
+        sheet.viewModel.addRecipient(email: Self.recipient)
+        sheet.viewModel.recipientInput = "second@example.com"
+        sheet.viewModel.body = "Hello"
+
+        _ = await sheet.viewModel.send()
+        guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
+        let service = GmailSendService(viewContext: context)
+        let handle = try await service.createOptimisticMessage(
+            to: request.recipientEmails, body: request.body,
+            optimisticConversation: request.optimisticConversation, composeDraft: request.composeDraft
+        )
+        let outcome = service.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID, fallbackAttachmentReferences: []
+        )
+
+        XCTAssertEqual(outcome, .rolledBack)
+        let restored = try XCTUnwrap(ComposeDraftStore(context: stack.makeMainQueueViewContext()).loadNewest())
+        XCTAssertEqual(restored.draftID, sheet.viewModel.draftID)
+        XCTAssertEqual(restored.snapshot.recipients.map(\.email), [Self.recipient, "second@example.com"])
+        XCTAssertEqual(restored.snapshot.recipientInput, "")
+    }
+
     // MARK: - The sheet
 
     /// What the user types is saved once the sheet has been still for the debounce.
@@ -537,6 +564,21 @@ final class ComposeDraftTests: XCTestCase {
         sheet.viewModel.scheduleDraftSave()
         await sheet.viewModel.pendingDraftSave?.value
         XCTAssertEqual(try store.loadNewest()?.attachments ?? [], [])
+    }
+
+    /// Revert-check: lowercase invalid addresses in Recipient.init; the Kelvin sign then becomes ASCII k.
+    func testReopenedDraft_unverifiedContactAddress_staysUnsendable() throws {
+        let sheet = makeSheet()
+        let address = "K@example.com"
+        sheet.viewModel.addPickedContact(email: address, displayName: "Contact")
+        sheet.viewModel.body = "Hello"
+        XCTAssertFalse(sheet.viewModel.canSend)
+        try store.save(sheet.viewModel.currentDraftSnapshot(), attachments: [], draftID: sheet.viewModel.draftID)
+
+        let restored = try makeSheet(restoring: XCTUnwrap(store.loadNewest()))
+        restored.viewModel.setupForMode()
+        XCTAssertFalse(restored.viewModel.canSend)
+        XCTAssertEqual(Array(try XCTUnwrap(restored.viewModel.recipients.first).email.utf8), Array(address.utf8))
     }
 
     /// A re-opened draft fills its sheet, attachments included, and all of it counts as the
@@ -743,11 +785,12 @@ final class ComposeDraftTests: XCTestCase {
 
     private func makeSheet(
         restoring restored: RestoredComposeDraft? = nil,
-        viewContext: NSManagedObjectContext? = nil
+        viewContext: NSManagedObjectContext? = nil,
+        dependencies: Dependencies? = nil
     ) -> Sheet {
         let account = AccountBox()
         let directory = ComposeSheetDirectory()
-        let base = Dependencies.shared.makeComposeDependencies()
+        let base = (dependencies ?? .shared).makeComposeDependencies()
         let context: NSManagedObjectContext = viewContext ?? self.context
         let dependencies = ComposeDependencies(
             storage: StorageDependencies(

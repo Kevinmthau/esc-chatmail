@@ -19,12 +19,16 @@ final class ComposeViewModelTests: XCTestCase {
         return authSession
     }
 
-    private func makeDependencies(authSession: AuthSession) -> Dependencies {
+    private func makeDependencies(
+        authSession: AuthSession,
+        coordinator: MockOutboundMessageCoordinator? = nil
+    ) -> Dependencies {
         let tokenManager = MockTokenManager()
         return Dependencies(
             authSession: authSession,
             tokenManager: tokenManager,
-            gmailAPIClient: GmailAPIClient(tokenManager: tokenManager)
+            gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
+            outboundMessageCoordinator: coordinator
         )
     }
 
@@ -259,6 +263,89 @@ final class ComposeViewModelTests: XCTestCase {
             request.optimisticConversation?.participantHashValue,
             calculateParticipantHash(from: [EmailNormalizer.normalize("Friend@example.com")])
         )
+    }
+
+    /// Revert-check: remove the input commit in ComposeViewModel.send.
+    func testSend_chipPlusTypedAddress_sendsToBothAndHandsOffTwoChips() async throws {
+        let coordinator = MockOutboundMessageCoordinator()
+        let viewModel = makeNewMessageViewModel(coordinator: coordinator)
+        viewModel.addRecipient(email: "friend@example.com")
+        viewModel.recipientInput = "second@example.com"
+        viewModel.body = "Hello"
+
+        let sent = await viewModel.send()
+
+        XCTAssertTrue(sent)
+        guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
+        XCTAssertEqual(request.recipientEmails, ["friend@example.com", "second@example.com"])
+        let handOff = try XCTUnwrap(request.composeDraft)
+        XCTAssertEqual(handOff.snapshot.recipients.map(\.email), request.recipientEmails)
+        XCTAssertEqual(handOff.snapshot.recipientInput, "")
+    }
+
+    /// Revert-check: require a chip in ComposeViewModel.canSend.
+    func testCanSend_typedAddressAlone_isTrueAndRequestNamesIt() async {
+        let coordinator = MockOutboundMessageCoordinator()
+        let viewModel = makeNewMessageViewModel(coordinator: coordinator)
+        viewModel.body = "Hello"
+        viewModel.recipientInput = "second@example.com"
+
+        XCTAssertTrue(viewModel.canSend)
+        let sent = await viewModel.send()
+        XCTAssertTrue(sent)
+        guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
+        XCTAssertEqual(request.recipientEmails, ["second@example.com"])
+    }
+
+    /// Revert-check: ignore an incomplete recipient in ComposeViewModel.canSend.
+    func testCanSend_chipPlusNonAddressText_isFalseAndSendMakesNoRequest() async {
+        let coordinator = MockOutboundMessageCoordinator()
+        let viewModel = makeNewMessageViewModel(coordinator: coordinator)
+        viewModel.addRecipient(email: "friend@example.com")
+        viewModel.recipientInput = "jo"
+        viewModel.body = "Hello"
+
+        XCTAssertFalse(viewModel.canSend)
+        let sent = await viewModel.send()
+        XCTAssertFalse(sent)
+        XCTAssertEqual(coordinator.sendCount, 0)
+        XCTAssertEqual(viewModel.recipientInput, "jo")
+    }
+
+    /// Revert-check: skip the pending-address commit in ComposeViewModel.addPickedContact.
+    func testPickerSelection_keepsATypedAddressAndReplacesAPartialName() {
+        let viewModel = makeNewMessageViewModel()
+        viewModel.recipientInput = "first@example.com"
+        viewModel.addPickedContact(email: "second@example.com", displayName: "Second")
+        XCTAssertEqual(viewModel.recipients.map(\.email), ["first@example.com", "second@example.com"])
+        XCTAssertEqual(viewModel.recipientInput, "")
+
+        viewModel.recipientInput = "Thi"
+        viewModel.addPickedContact(email: "third@example.com", displayName: "Third")
+        XCTAssertEqual(viewModel.recipients.last?.email, "third@example.com")
+        XCTAssertEqual(viewModel.recipientInput, "")
+    }
+
+    /// Revert-check: add the picked spelling without checking the committed recipient identity.
+    func testPickerSelection_aliasOfTypedAddress_keepsOneRecipient() {
+        for commitOnFocusLoss in [false, true] {
+            let viewModel = makeNewMessageViewModel()
+            viewModel.recipientInput = "first.last+work@gmail.com"
+            if commitOnFocusLoss { viewModel.addRecipientFromInput() }
+            viewModel.addPickedContact(email: "firstlast@googlemail.com", displayName: "First")
+            XCTAssertEqual(viewModel.recipients.map(\.email), ["first.last+work@gmail.com"])
+            XCTAssertEqual(viewModel.recipientInput, "")
+        }
+    }
+
+    /// Revert-check: allow a focus-loss commit in ComposeViewModel.addRecipientFromInput after discard.
+    func testCommit_afterDiscard_keepsTheEndedComposerUntouched() {
+        let viewModel = makeNewMessageViewModel()
+        viewModel.recipientInput = "first@example.com"
+        viewModel.discard()
+        viewModel.addRecipientFromInput()
+        XCTAssertTrue(viewModel.recipients.isEmpty)
+        XCTAssertEqual(viewModel.recipientInput, "first@example.com")
     }
 
     func testSend_forwardIncludesInlineFilesInCombinedAttachmentBudget() async throws {
@@ -814,8 +901,8 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.pendingFileDrop)
     }
 
-    private func makeNewMessageViewModel() -> ComposeViewModel {
-        let deps = makeDependencies(authSession: makeTestAuthSession())
+    private func makeNewMessageViewModel(coordinator: MockOutboundMessageCoordinator? = nil) -> ComposeViewModel {
+        let deps = makeDependencies(authSession: makeTestAuthSession(), coordinator: coordinator)
         return ComposeViewModel(mode: .newMessage, dependencies: deps.makeComposeDependencies())
     }
 
@@ -850,7 +937,7 @@ final class ComposeViewModelTests: XCTestCase {
 }
 
 @MainActor
-private final class MockOutboundMessageCoordinator: OutboundMessageCoordinating {
+final class MockOutboundMessageCoordinator: OutboundMessageCoordinating {
     private let coreDataStack: TestCoreDataStack
     private(set) var lastRequest: OutboundMessageRequest?
     private(set) var sendCount = 0
