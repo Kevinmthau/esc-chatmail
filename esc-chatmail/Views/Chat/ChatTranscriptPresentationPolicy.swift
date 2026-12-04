@@ -121,6 +121,16 @@ enum ChatTranscriptPresentationPolicy {
             isBottomAnchorInViewport
     }
 
+    /// Registration already required a visible bottom before the append. Retain that
+    /// intent through the current layout's slide so a second arrival follows the first.
+    static func followsLatestInsertions(
+        isBottomAnchorVisible: Bool,
+        hasPendingArrivalInCurrentLayout: Bool,
+        isUserScrolling: Bool
+    ) -> Bool {
+        !isUserScrolling && (isBottomAnchorVisible || hasPendingArrivalInCurrentLayout)
+    }
+
     /// The moments at which the view reconsiders the virtual window's
     /// initial-anchor hold (`VirtualScrollState.isInitialAnchorHoldActive`).
     enum InitialAnchorHoldEvent: Equatable, CaseIterable {

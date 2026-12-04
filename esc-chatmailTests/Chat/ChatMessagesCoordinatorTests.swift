@@ -2605,6 +2605,54 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertTrue(markedArrivalIDs.isEmpty)
     }
 
+    func testReaderTakingOverAnArrivalSlide_discardsItsPendingRead() {
+        enum Interruption: CaseIterable { case drag, scrollPhase, movementTowardHistory, disappear }
+        for interruption in Interruption.allCases {
+            var marked: [NSManagedObjectID] = []
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {},
+                markUnreadInboxMessagesAsReadIfNeeded: { marked += $0 }
+            )
+            handleEmptyAppear(coordinator)
+            let event = VirtualScrollInsertedMessageEvent(
+                id: UUID(), messageIDs: [makeMessageObjectID("interrupted-arrival")]
+            )
+            let layoutID = UUID()
+            coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+            coordinator.handleRefreshedInsertedMessageEvent(
+                .init(eventID: event.id, layoutID: layoutID, messageIDsInLatestWindow: event.messageIDs),
+                isShowingLatestWindow: true
+            )
+            coordinator.handleLatestWindowLayout(
+                layoutID: layoutID, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
+                isShowingLatestWindow: true, isBottomAnchorVisible: false
+            )
+            XCTAssertTrue(coordinator.hasPendingArrivals(for: layoutID), "\(interruption)")
+
+            switch interruption {
+            case .drag:
+                coordinator.handleUserScrollInteraction()
+            case .scrollPhase:
+                coordinator.handleUserScrollPhaseBegan()
+            case .movementTowardHistory:
+                for origin in [-200.0, -170.0] {
+                    coordinator.handleBottomAnchorGeometryUpdate(
+                        isBottomAnchorVisible: false, contentMinY: origin, contentHeight: 800
+                    ) { _ in }
+                }
+            case .disappear:
+                coordinator.handleDisappear()
+                handleEmptyAppear(coordinator)
+            }
+            XCTAssertFalse(coordinator.hasPendingArrivals(for: layoutID), "\(interruption)")
+            coordinator.handleLatestWindowLayout(
+                layoutID: layoutID, hasBottomAnchorGeometry: true, isChatActiveAndUncovered: true,
+                isShowingLatestWindow: true, isBottomAnchorVisible: true
+            )
+            XCTAssertTrue(marked.isEmpty, "\(interruption)")
+        }
+    }
+
     func testArrivalThatBecomesCoveredBeforeLayoutDoesNotMarkUnreadAsRead() {
         var markedArrivalIDs: [[NSManagedObjectID]] = []
         let coordinator = makeUnreadCoordinator(
@@ -2710,6 +2758,17 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
             .init(eventID: secondEvent.id, layoutID: secondLayoutID, messageIDsInLatestWindow: [secondID]),
             isShowingLatestWindow: true
         )
+
+        // SwiftUI can still deliver an earlier layout's callback after the next refresh.
+        // Its old bottom is no evidence that either arrival has landed.
+        coordinator.handleLatestWindowLayout(
+            layoutID: firstLayoutID,
+            hasBottomAnchorGeometry: true,
+            isChatActiveAndUncovered: true,
+            isShowingLatestWindow: true,
+            isBottomAnchorVisible: true
+        )
+        XCTAssertTrue(markedArrivalIDs.isEmpty)
 
         coordinator.handleLatestWindowLayout(
             layoutID: secondLayoutID,

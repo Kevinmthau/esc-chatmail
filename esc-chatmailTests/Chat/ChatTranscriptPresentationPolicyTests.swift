@@ -246,6 +246,21 @@ final class ChatTranscriptPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(isBottomAnchorVisibleForFollowing(isBottomAnchorInViewport: false))
     }
 
+    func testFollowingAnOffscreenAnchorRequiresAPendingArrivalAndNoUserScroll() {
+        for pending in [false, true] {
+            for scrolling in [false, true] {
+                XCTAssertEqual(
+                    Policy.followsLatestInsertions(
+                        isBottomAnchorVisible: false,
+                        hasPendingArrivalInCurrentLayout: pending,
+                        isUserScrolling: scrolling
+                    ),
+                    pending && !scrolling
+                )
+            }
+        }
+    }
+
     // MARK: - Initial-anchor hold
 
     /// Revert-check: returning nil for a reveal from the `.revealChanged`

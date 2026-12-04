@@ -6,19 +6,16 @@ import UIKit
 @testable import esc_chatmail
 
 /// The chat transcript mounted over a seeded store, as `ChatTranscriptRevealHostedTests` mounts
-/// it, to see what happens to mail that arrives while nobody can be looking at the chat
-/// (`ChatView.isChatActiveAndUncovered` false: the Mac's window behind another app, the
-/// iPhone's scene not active, a sheet over the chat) once someone can look at it again.
+/// it. Inserts from a background save reach the real window, its scroll view, and the
+/// chat's read queue, both during the initial follow and long after it expires.
 ///
 /// `ChatMessagesCoordinatorTests` pins the rule step by step. What it cannot show is that a
 /// mounted transcript takes an arrival through all three steps (the change in the view
 /// context, the window's publish, and the layout that reports the bottom anchor), and that
 /// the view tells the coordinator of the return. Both are SwiftUI's to do, and a chat that
 /// kept its unread dot after its mail was read is how either would show (Kevin, 2026-12-01).
-/// The first did not happen: until this suite was written no test mounted the chain, and on
-/// `cb66a39c` both tests here fail, the active one too. The first layout report after an
-/// arrival has a null anchor frame, which the coordinator read as the anchor being off
-/// screen, dropping the arrival (`ChatMessagesCoordinator.handleLatestWindowLayout`).
+/// On cb66a39c a null anchor frame dropped the ID. A later regression dropped it at
+/// the first measured frame of the arrival's slide, before the anchor entered the viewport.
 ///
 /// Hygiene is the reveal suite's: a main-queue view context, `NobodyContactsResolver`, an
 /// `HTMLContentHandler` in a temporary directory, the test's own auth session, message IDs
@@ -43,7 +40,7 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
     /// `guard isChatActiveAndUncovered` in `ChatMessagesCoordinator.handleLatestWindowLayout`
     /// without holding the arrivals, queues nothing and the last wait times out.
     func testMountedTranscript_arrivalWithNobodyLooking_isMarkedReadWhenTheChatIsActiveAgain() async throws {
-        let fixture = try makeFixture(messageCount: 12)
+        let fixture = try makeFixture(messageCount: 60)
         let activity = ChatActivitySwitch()
         var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
         var deliveredActivity: [Bool] = []
@@ -70,12 +67,15 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         let queuedBeforeArrival = await fixture.pendingActionsManager.pendingActionCount()
         XCTAssertEqual(queuedBeforeArrival, 0, "Every seeded row is read, so opening marks nothing")
 
-        // Nobody can look at the chat.
+        // After the initial follow expires, the arrival's own slide must reach a visible
+        // bottom before these IDs can be held for the return.
+        try await Task.sleep(nanoseconds: 3_500_000_000)
         activity.isChatActiveAndUncovered = false
         await waitUntil { deliveredActivity == [false] }
 
         // Mail arrives: saved on a background context and merged, as a sync's save is.
-        let arrival = try await saveArrival(in: fixture)
+        let arrivals = try await saveArrivals(in: fixture, indices: [1])
+        let arrival = try XCTUnwrap(arrivals.first)
         await waitUntil(timeout: 10) { transcript.contentSize.height > contentHeightBeforeArrival }
 
         // Laid out, and not marked: nothing is queued for as long as the chat stays inactive.
@@ -109,24 +109,51 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         XCTAssertEqual(stored.unreadCount, 0, "The row's dot is this count")
     }
 
-    /// The same arrival with the chat active throughout: laid out at the transcript's bottom
-    /// with someone looking, it is marked read and one `markRead` is queued for Gmail. The
-    /// coordinator's unit tests have long pinned this step by step; mounted, it did not
-    /// happen, because the first layout report after an arrival has no anchor geometry.
-    ///
-    /// Revert-check: taking `hasBottomAnchorGeometry` out of the first guard in
-    /// `ChatMessagesCoordinator.handleLatestWindowLayout` queues nothing and the wait times
-    /// out, here and in the test above.
     func testMountedTranscript_arrivalWithTheChatActive_isMarkedRead() async throws {
-        let fixture = try makeFixture(messageCount: 12)
-        let activity = ChatActivitySwitch()
+        try await checkArrivals(.duringInitialFollow, messageCount: 12)
+    }
+
+    func testMountedLongTranscript_arrivalDuringInitialFollow_isMarkedRead() async throws {
+        try await checkArrivals(.duringInitialFollow)
+    }
+
+    /// Revert-check: consuming the arrival at the first measured offscreen frame leaves
+    /// the mail unread, even though the slide finishes at the bottom.
+    func testMountedTranscript_arrivalAfterInitialFollow_isMarkedRead() async throws {
+        try await checkArrivals(.single)
+    }
+
+    func testMountedTranscript_arrivalAfterReturningToBottom_isMarkedRead() async throws {
+        try await checkArrivals(.returnedToBottom)
+    }
+
+    /// Revert-check: without the pending arrival's stabilization step the second slide
+    /// can finish about ten points short, with both arrivals still unread.
+    func testMountedTranscript_secondArrivalDuringFirstSlide_marksBoth() async throws {
+        try await checkArrivals(.duringSlide)
+    }
+
+    func testMountedTranscript_twoArrivalsInOneSave_marksBoth() async throws {
+        try await checkArrivals(.sameSave)
+    }
+
+    func testMountedTranscript_arrivalWhileReadingHistory_preservesPositionAndUnread() async throws {
+        try await checkArrivals(.readingHistory)
+    }
+
+    private enum ArrivalTiming {
+        case duringInitialFollow, single, returnedToBottom, duringSlide, sameSave, readingHistory
+    }
+
+    private func checkArrivals(_ timing: ArrivalTiming, messageCount: Int = 60) async throws {
+        let fixture = try makeFixture(messageCount: messageCount)
         var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
         let host = try mountInNavigationStack(
             ReturnHarness(
                 conversation: fixture.conversation,
                 viewModel: fixture.viewModel,
                 chatDependencies: fixture.chatDependencies,
-                activity: activity,
+                activity: ChatActivitySwitch(),
                 onInitialReveal: { outcomes.append($0) },
                 onActivityDelivered: { _ in }
             )
@@ -137,15 +164,53 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         guard case .confirmed? = outcomes.first else {
             return XCTFail("The reveal was not confirmed: \(outcomes)")
         }
-
-        let arrival = try await saveArrival(in: fixture)
-
-        await waitUntil(timeout: 10) {
-            await fixture.pendingActionsManager.pendingActionCount() == 1
+        let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
+        func distanceToBottom() -> CGFloat {
+            transcript.contentSize.height + transcript.adjustedContentInset.bottom
+                - transcript.bounds.maxY
         }
-        let queued = await fixture.pendingActionsManager.queuedConversationActions
-        XCTAssertEqual(queued.first?.type, .markRead)
-        XCTAssertEqual(queued.first?.messageIds, [arrival.id])
+        if timing != .duringInitialFollow {
+            // Let the three-second post-reveal follow expire before growing the transcript.
+            try await Task.sleep(nanoseconds: 3_500_000_000)
+        }
+        if timing == .returnedToBottom || timing == .readingHistory {
+            transcript.setContentOffset(
+                CGPoint(x: 0, y: transcript.contentOffset.y - 250), animated: false
+            )
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertGreaterThan(distanceToBottom(), 100)
+            if timing == .returnedToBottom {
+                transcript.setContentOffset(
+                    CGPoint(x: 0, y: transcript.contentOffset.y + distanceToBottom()), animated: false
+                )
+                try await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+        let startingOffset = transcript.contentOffset.y
+        var arrivals = try await saveArrivals(in: fixture, indices: timing == .sameSave ? [1, 2] : [1])
+        if timing == .duringSlide {
+            // Observe UIKit's actual motion, between its old and new ends.
+            await waitUntil(pollIntervalNanoseconds: 2_000_000) {
+                transcript.contentOffset.y > startingOffset + 1 && distanceToBottom() > 2
+            }
+            arrivals += try await saveArrivals(in: fixture, indices: [2])
+        }
+        // Sample the settled position and every action, including any duplicate.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let actions = await fixture.pendingActionsManager.queuedConversationActions
+        let ids = actions.filter { $0.type == .markRead }.flatMap(\.messageIds)
+        let distance = distanceToBottom()
+        let measurement = XCTAttachment(string: "read count=\(ids.count), distance to bottom=\(distance) pt")
+        measurement.name = "Arrival outcome"
+        measurement.lifetime = .keepAlways
+        add(measurement)
+        if timing == .readingHistory {
+            XCTAssertEqual(ids, [])
+            XCTAssertEqual(transcript.contentOffset.y, startingOffset, accuracy: 2)
+        } else {
+            XCTAssertEqual(ids.sorted(), arrivals.map(\.id).sorted())
+            XCTAssertEqual(distance, 0, accuracy: 2)
+        }
     }
 
     // MARK: - Fixture
@@ -275,38 +340,41 @@ final class ChatTranscriptReturnMarksReadHostedTests: XCTestCase {
         )
     }
 
-    /// Saves one unread INBOX message, newer than every seeded row, on a background context,
-    /// with the conversation's unread count as a sync's rollup leaves it.
-    private func saveArrival(in fixture: Fixture) async throws -> (id: String, objectID: NSManagedObjectID) {
+    /// One background save lets the transcript see the whole batch in one render.
+    private func saveArrivals(
+        in fixture: Fixture, indices: [Int]
+    ) async throws -> [(id: String, objectID: NSManagedObjectID)] {
         let context = fixture.stack.newBackgroundContext()
         let conversationObjectID = fixture.conversation.objectID
         let inboxLabelObjectID = fixture.inboxLabelObjectID
-        let id = "return-\(fixture.idSuffix)-arrival"
-        let date = fixture.newestSeededDate.addingTimeInterval(60)
-        let objectID: NSManagedObjectID = try await context.perform {
+        let idSuffix = fixture.idSuffix
+        let newestSeededDate = fixture.newestSeededDate
+        return try await context.perform {
             let conversation = try XCTUnwrap(
                 try context.existingObject(with: conversationObjectID) as? Conversation
             )
             let inboxLabel = try XCTUnwrap(
                 try context.existingObject(with: inboxLabelObjectID) as? esc_chatmail.Label
             )
-            let message = MessageBuilder()
-                .withId(id)
-                .withSubject("")
-                .withBody("The mail that came in while nobody was looking.")
-                .withSnippet("The mail that came in while nobody was looking.")
-                .withDate(date)
-                .withSender(email: "friend@example.com", name: "Friend")
-                .unread()
-                .inConversation(conversation)
-                .build(in: context)
-            message.addToLabels(inboxLabel)
-            conversation.inboxUnreadCount = 1
-            try context.obtainPermanentIDs(for: [message])
+            let messages = indices.map { index in
+                let message = MessageBuilder()
+                    .withId("return-\(idSuffix)-arrival-\(index)")
+                    .withSubject("")
+                    .withBody("The mail that just came in.")
+                    .withSnippet("The mail that just came in.")
+                    .withDate(newestSeededDate.addingTimeInterval(TimeInterval(60 * index)))
+                    .withSender(email: "friend@example.com", name: "Friend")
+                    .unread()
+                    .inConversation(conversation)
+                    .build(in: context)
+                message.addToLabels(inboxLabel)
+                return message
+            }
+            conversation.inboxUnreadCount += Int32(messages.count)
+            try context.obtainPermanentIDs(for: messages)
             try context.save()
-            return message.objectID
+            return messages.map { ($0.id, $0.objectID) }
         }
-        return (id, objectID)
     }
 
     // MARK: - Helpers
