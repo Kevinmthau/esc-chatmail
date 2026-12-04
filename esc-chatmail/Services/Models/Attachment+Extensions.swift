@@ -10,6 +10,8 @@ extension Attachment {
     /// The immutable Gmail MIME part and its position among this message’s files.
     /// History and file paths keep using the original attachment ID.
     @NSManaged public var gmailPartID: String?
+    /// A legacy alias inferred from a singleton can share its part ID while the
+    /// chosen original carries the group's ordinal. Both files stay on disk.
     @NSManaged public var gmailPartOrdinal: NSNumber?
     @NSManaged public var contentId: String?
     @NSManaged public var filename: String

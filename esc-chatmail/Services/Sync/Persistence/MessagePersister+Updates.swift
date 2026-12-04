@@ -501,7 +501,7 @@ extension MessagePersister {
                 let metadata = GmailAttachmentSource.Metadata(row)
                 if let partID = row.gmailPartID, !partsByID.isEmpty {
                     if let part = partsByID[partID], GmailAttachmentSource.Metadata(part) == metadata {
-                        row.recordGmailPosition(part.sourcePosition)
+                        if row.gmailPartOrdinal != nil { row.recordGmailPosition(part.sourcePosition) }
                         existingAttachmentIds.insert(part.id)
                     }
                 } else if metadata.contentID == nil {

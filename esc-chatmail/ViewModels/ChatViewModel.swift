@@ -971,7 +971,7 @@ final class ChatViewModel: ObservableObject {
             guard forwardPreparation?.messageObjectID != messageObjectID else { return }
             cancelForwardPreparation()
         }
-        let missingFileIDs = message.attachmentsForForwarding
+        let missingFileIDs = message.attachmentsForForwarding(using: nil)
             .filter(ForwardAttachmentDownloadPolicy.needsDownload)
             .map(\.objectID)
         // A body the content eviction pass removed is fetched again first (`Message.bodyEvicted`):

@@ -40,6 +40,16 @@ final class ForwardAttachmentSelectionTests: XCTestCase {
         XCTAssertEqual(AttachmentPaths.loadData(from: stale.readablePreviewURLValue), Data("thumbnail".utf8))
     }
 
+    func testCachedPartPrefersTheAliasWhoseOriginalStillExists() throws {
+        let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "AAAA")])
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        for row in message.attachmentsArray { row.recordGmailPosition(.init(partID: "one", ordinal: 0)) }
+        AttachmentPaths.deleteFile(at: paths[0])
+        let rows = message.attachmentsForForwarding(using: nil)
+        XCTAssertEqual(rows.compactMap(\.id), ["z"])
+        XCTAssertEqual(try exportedAttachmentBytes(rows), [Data("AAAA".utf8)])
+    }
+
     func testTwoIntentionalPartsWithIdenticalBytes_forwardBothInMIMEOrder() throws {
         let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "AAAA")])
         defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }

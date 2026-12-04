@@ -1853,6 +1853,95 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertTrue(cachedAPI.getAttachmentCalls.isEmpty)
     }
 
+    func testCachedForwardCollapsesOrdinarilyRecoveredSingletonAliasesAfterReopen() async throws {
+        try await assertSingletonAliasesAfterReopen(alreadyOnDisk: false)
+    }
+
+    func testCachedForwardCollapsesReadableLegacyRowsMappedBySingletonSourceAfterReopen() async throws {
+        try await assertSingletonAliasesAfterReopen(alreadyOnDisk: true)
+    }
+
+    func testCachedForwardKeepsExactTokenBytesBesideConflictingLegacyCache() async throws {
+        try await assertSingletonAliasesAfterReopen(alreadyOnDisk: true, hasExactToken: true)
+    }
+
+    private func assertSingletonAliasesAfterReopen(alreadyOnDisk: Bool, hasExactToken: Bool = false) async throws {
+        let url = TestCoreDataStack.makeTemporarySQLiteStoreURL()
+        let api = MockGmailAPIClient()
+        let deps = makeForwardRecoveryDependencies(TestCoreDataStack(storeKind: .sqliteStore(at: url)), api: api)
+        let message = makeForwardRecoveryMessage(deps)
+        let id = message.id
+        let pdf = Data("hello".utf8), twins = Data("twins".utf8), unknown = Data("extra".utf8), trigger = Data("fetch".utf8)
+        let oldBytes = hasExactToken ? Data("older".utf8) : pdf
+        let a = makeForwardRecoveryRow(message, token: "old-a", filename: "report.pdf", size: 5, bytes: alreadyOnDisk ? oldBytes : nil)
+        let b = makeForwardRecoveryRow(message, token: hasExactToken ? "singleton" : "old-b", filename: "report.pdf", size: 5,
+                                      bytes: alreadyOnDisk ? pdf : nil)
+        for (token, bytes) in [("twin-z", twins), ("twin-a", twins), ("unknown", unknown)] {
+            _ = makeForwardRecoveryRow(message, token: token, filename: "twin.pdf", size: 5, bytes: bytes)
+        }
+        _ = makeForwardRecoveryRow(message, token: "expired-trigger", filename: "fetch.pdf", size: 5)
+        try deps.viewContext.save()
+        api.getMessageResponses[id] = GmailMessageBuilder().withId(id)
+            .withAttachment(filename: "twin.pdf", mimeType: "application/pdf", attachmentId: "twin-z", size: 5)
+            .withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: "singleton", size: 5)
+            .withAttachment(filename: "fetch.pdf", mimeType: "application/pdf", attachmentId: "trigger", size: 5)
+            .withAttachment(filename: "twin.pdf", mimeType: "application/pdf", attachmentId: "twin-a", size: 5).build()
+        api.attachmentResponses["\(id):singleton"] = pdf
+        api.attachmentResponses["\(id):trigger"] = trigger
+        if !alreadyOnDisk {
+            for row in [a, b] {
+                let bytes = await deps.attachmentDownloader.downloadAttachmentData(
+                    attachmentObjectID: row.objectID, messageId: id, in: deps.viewContext
+                )
+                XCTAssertEqual(bytes, pdf)
+            }
+        }
+        let expected = [twins, pdf, trigger, twins, unknown]
+        let chat = ChatViewModel(conversation: try XCTUnwrap(message.conversation), chatDependencies: deps.makeChatDependencies())
+        chat.isModalShownOverApp = { false }
+        chat.setMessageToForward(message)
+        await chat.forwardPreparationTask?.value
+        let live = try await forwardWireFiles(chat, dependencies: deps, expected: expected.count)
+        XCTAssertEqual(live, expected)
+        XCTAssertGreaterThan(api.getMessageCallCountSnapshot(), 0)
+        let firstStore = deps.coreDataStack.persistentContainer.persistentStoreCoordinator
+        deps.viewContext.reset()
+        try firstStore.remove(XCTUnwrap(firstStore.persistentStores.first))
+
+        let offline = MockGmailAPIClient()
+        let reopened = makeForwardRecoveryDependencies(TestCoreDataStack(storeKind: .sqliteStore(at: url)), api: offline)
+        let request = Message.fetchRequest()
+        request.predicate = NSPredicate(format: "id == %@", id)
+        let cached = try XCTUnwrap(reopened.viewContext.fetch(request).first)
+        defer { removeForwardRecoveryFiles(cached) }
+        XCTAssertEqual(cached.attachmentsArray.count, 6)
+        let aliases = cached.attachmentsArray.filter { $0.filename == "report.pdf" }
+        XCTAssertEqual(aliases.compactMap(\.gmailPartID), ["2", "2"])
+        for row in aliases {
+            XCTAssertEqual(AttachmentPaths.loadData(from: row.readableLocalURLValue), row.id == "old-a" ? oldBytes : pdf)
+        }
+        XCTAssertNil(cached.attachmentsArray.first { $0.id == "unknown" }?.gmailPartID)
+        let repeated = ChatViewModel(conversation: try XCTUnwrap(cached.conversation), chatDependencies: reopened.makeChatDependencies())
+        repeated.isModalShownOverApp = { false }
+        repeated.setMessageToForward(cached)
+        await repeated.forwardPreparationTask?.value
+        let bytes = try await forwardWireFiles(repeated, dependencies: reopened, expected: expected.count)
+        XCTAssertEqual(bytes, expected)
+        if !alreadyOnDisk {
+            // A readable sibling supplies this proven part after one original is evicted.
+            let first = try XCTUnwrap(aliases.first { $0.id == "old-a" })
+            AttachmentPaths.deleteFile(at: try XCTUnwrap(first.localURL))
+            let chat = ChatViewModel(conversation: try XCTUnwrap(cached.conversation), chatDependencies: reopened.makeChatDependencies())
+            chat.isModalShownOverApp = { false }
+            chat.setMessageToForward(cached)
+            await chat.forwardPreparationTask?.value
+            let afterEviction = try await forwardWireFiles(chat, dependencies: reopened, expected: expected.count)
+            XCTAssertEqual(afterEviction, expected)
+        }
+        XCTAssertEqual(offline.getMessageCallCountSnapshot(), 0)
+        XCTAssertTrue(offline.getAttachmentCalls.isEmpty)
+    }
+
     func testRepeatedRotationsAfterReopenReuseSourceRowsAndKeepAmbiguousPreviewAndOriginal() async throws {
         try await assertRepeatedForwardRotations(firstPartAlreadyCached: false)
     }

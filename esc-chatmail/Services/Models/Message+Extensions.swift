@@ -530,11 +530,18 @@ extension Message {
     func attachmentsForForwarding(using source: GmailAttachmentSource?) -> [Attachment] {
         let candidates = attachmentsForForwarding
         guard let source else {
-            guard candidates.contains(where: { $0.gmailPartOrdinal != nil }) else { return candidates }
-            // Legacy candidates already have deterministic storage-ID order.
-            // Swift’s stable sort leaves them in that order after known parts.
-            return candidates.sorted {
-                ($0.gmailPartOrdinal?.intValue ?? .max) < ($1.gmailPartOrdinal?.intValue ?? .max)
+            guard candidates.contains(where: { $0.gmailPartID != nil }) else { return candidates }
+            let groups = Dictionary(grouping: candidates, by: \.gmailPartID)
+            var excluded = Set<NSManagedObjectID>()
+            var position: [NSManagedObjectID: Int] = [:]
+            for (id, rows) in groups where id != nil {
+                guard let preferred = ForwardAttachmentRecovery.preferredCopy(in: rows) else { continue }
+                position[preferred.objectID] = rows.compactMap { $0.gmailPartOrdinal?.intValue }.min()
+                for row in rows where row !== preferred { excluded.insert(row.objectID) }
+            }
+            // Unknown rows retain their deterministic storage-ID order after the known parts.
+            return candidates.filter { !excluded.contains($0.objectID) }.sorted {
+                position[$0.objectID, default: .max] < position[$1.objectID, default: .max]
             }
         }
         guard !candidates.isEmpty else { return [] }
@@ -561,13 +568,7 @@ extension Message {
         }
         let ordered: [Attachment] = source.parts.compactMap { part in
             guard let rows = rowsByPart[part.partID] else { return nil }
-            if rows.count == 1 { return rows[0] }
-            // A recovery may rotate the ID even for the same part. Prefer a
-            // readable original, then a row carrying the source's current ID.
-            return rows.first { $0.id == part.attachmentID && !ForwardAttachmentDownloadPolicy.needsDownload($0) }
-                ?? rows.first { !ForwardAttachmentDownloadPolicy.needsDownload($0) }
-                ?? rows.first { $0.id == part.attachmentID }
-                ?? rows.first
+            return ForwardAttachmentRecovery.preferredCopy(in: rows, currentToken: part.attachmentID)
         }
         guard !ambiguous.isEmpty else { return ordered }
         // When every source part is present, an unproven preview contributes
