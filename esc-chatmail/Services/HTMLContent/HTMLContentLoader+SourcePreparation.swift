@@ -67,6 +67,10 @@ extension HTMLContentLoader {
         return trimmed
     }
 
+    func safeOriginalReaderHTML(_ html: String) -> String {
+        sanitizer.sanitizeOriginalReaderURLs(sanitizer.removeOriginalReaderActiveMarkupAndEventHandlers(html))
+    }
+
     func wrappedHTMLIfMeaningful(
         _ html: String,
         sourceSignature: String,
@@ -94,12 +98,10 @@ extension HTMLContentLoader {
         // Keep the existing href/src URL safety pass so unsupported links stay inert and unsafe
         // image sources never reach WebKit. Broader URL/CSS/tracking rewrites are redundant work
         // here and can corrupt complex nested-table HTML. Remote http(s) images load directly via
-        // WebKit when possible; risky modern-format image candidates still use the original
-        // nonblocking attachment fallback below. The automatic-preference original path
+        // WebKit. Preparation reuses repairs already made by a visible reader. The automatic original path
         // (chat-derived previews, quality fallback) keeps full sanitization below.
         if displayPurpose == .original, originalHTMLPreference == .preferHTML {
-            let activeMarkupSafeHTML = sanitizer.removeOriginalReaderActiveMarkupAndEventHandlers(preparedHTML)
-            let safeHTML = sanitizer.sanitizeOriginalReaderURLs(activeMarkupSafeHTML)
+            let safeHTML = safeOriginalReaderHTML(preparedHTML)
             guard HTMLMeaningfulContentChecker.hasMeaningfulContent(safeHTML) else {
                 Log.debug("wrappedHTMLIfMeaningful: original preferHTML content not meaningful for \(messageId) (len=\(safeHTML.count))", category: .ui)
                 return nil
@@ -113,18 +115,6 @@ extension HTMLContentLoader {
             guard contentHandler.isAccountGenerationCurrent(accountGeneration) else {
                 return nil
             }
-            if cachedRewrite.hasPendingUpdates {
-                warmRemoteImageAttachmentFallback(
-                    in: safeHTML,
-                    currentHTML: cachedRewrite.html,
-                    messageId: messageId,
-                    senderEmail: senderEmail,
-                    scope: .riskyModernFormat,
-                    accountGeneration: accountGeneration,
-                    remoteImageAccountGeneration: remoteImageAccountGeneration
-                )
-            }
-
             let wrapped = sanitizer.wrapSanitizedHTMLForDisplay(
                 cachedRewrite.html,
                 isDarkMode: isDarkMode,
@@ -136,7 +126,12 @@ extension HTMLContentLoader {
                 return nil
             }
 
-            return .html(WrappedHTMLResult(html: wrapped, shouldCache: !cachedRewrite.hasPendingUpdates))
+            let candidates = cachedRewrite.pendingReaderURLs
+            let repairContext = candidates.isEmpty ? nil : ReaderImageRepairContext(
+                candidateURLs: candidates, messageId: messageId, senderEmail: senderEmail,
+                account: accountGeneration, remoteAccount: remoteImageAccountGeneration
+            )
+            return .html(PreparedOriginalHTML(html: wrapped, shouldCache: true, imageRepairContext: repairContext))
         }
 
         let rewriteImageHints = displayPurpose != .original
@@ -253,7 +248,7 @@ extension HTMLContentLoader {
             return nil
         }
 
-        return .html(WrappedHTMLResult(html: wrapped, shouldCache: shouldCache))
+        return .html(PreparedOriginalHTML(html: wrapped, shouldCache: shouldCache))
     }
 
     private func warmRemoteImageAttachmentFallback(
@@ -261,7 +256,6 @@ extension HTMLContentLoader {
         currentHTML: String,
         messageId: String,
         senderEmail: String?,
-        scope: RemoteImageFallbackWarmupScope = .attachmentStyle,
         accountGeneration: HTMLContentAccountGeneration,
         remoteImageAccountGeneration: HTMLRemoteImageAccountGeneration
     ) {
@@ -273,32 +267,16 @@ extension HTMLContentLoader {
             guard contentHandler.isAccountGenerationCurrent(accountGeneration) else {
                 return
             }
-            let warmedRewrite: HTMLRemoteImageAttachmentFallback.CachedRewriteResult
-            switch scope {
-            case .attachmentStyle:
-                _ = await remoteImageAttachmentFallback.inlineAttachmentStyleImages(
-                    in: html,
-                    senderEmail: senderEmail,
-                    expectedAccountGeneration: remoteImageAccountGeneration
-                )
-                warmedRewrite = await remoteImageAttachmentFallback.cachedInlineAttachmentStyleImages(
-                    in: html,
-                    senderEmail: senderEmail,
-                    expectedAccountGeneration: remoteImageAccountGeneration
-                )
-            case .riskyModernFormat:
-                _ = await remoteImageAttachmentFallback.inlineRiskyModernFormatImages(
-                    in: html,
-                    senderEmail: senderEmail,
-                    expectedAccountGeneration: remoteImageAccountGeneration
-                )
-                warmedRewrite = await remoteImageAttachmentFallback.cachedRiskyModernFormatImages(
-                    in: html,
-                    senderEmail: senderEmail,
-                    expectedAccountGeneration: remoteImageAccountGeneration
-                )
-            }
-
+            _ = await remoteImageAttachmentFallback.inlineAttachmentStyleImages(
+                in: html,
+                senderEmail: senderEmail,
+                expectedAccountGeneration: remoteImageAccountGeneration
+            )
+            let warmedRewrite = await remoteImageAttachmentFallback.cachedInlineAttachmentStyleImages(
+                in: html,
+                senderEmail: senderEmail,
+                expectedAccountGeneration: remoteImageAccountGeneration
+            )
             guard contentHandler.isAccountGenerationCurrent(accountGeneration) else {
                 return
             }

@@ -168,8 +168,11 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             guard let messageId = notification.userInfo?[HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey] as? String else {
                 return
             }
+            let repairGeneration = notification.userInfo?[HTMLContentLoader.readerImageRepairGenerationKey] as? HTMLContentAccountGeneration
+            let loader = notification.object as? HTMLContentLoader
             Task { @MainActor in
-                await self?.handleRemoteImageFallbackDidWarm(messageId: messageId)
+                if let repairGeneration, loader?.isAccountGenerationCurrent(repairGeneration) != true { return }
+                await self?.handleRemoteImageFallbackDidWarm(messageId: messageId, alreadyInvalidated: repairGeneration != nil)
             }
         }
     }
@@ -670,14 +673,16 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         acceptsAccountWork = true
     }
 
-    private func handleRemoteImageFallbackDidWarm(messageId: String) async {
+    private func handleRemoteImageFallbackDidWarm(messageId: String, alreadyInvalidated: Bool) async {
         guard acceptsAccountWork else { return }
         let generation = accountGeneration
         remoteImageFallbackBookkeeping.markFallbackWarmed(messageId: messageId)
         let warmContext = remoteImageFallbackBookkeeping.warmContext(for: messageId)
         preparedPayloads.remove(messageId)
         removeEntry(messageId: messageId)
-        await loader.invalidateWarmedOriginalEmailSource(messageId: messageId)
+        if !alreadyInvalidated {
+            await loader.invalidateWarmedOriginalEmailSource(messageId: messageId)
+        }
         guard isCurrentAccountGeneration(generation) else { return }
 
         guard let warmContext else {
@@ -733,7 +738,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             checkoutAvailability: checkoutAvailability,
             htmlFingerprint: warmed.htmlFingerprint,
             referencedInlineContentIDs: warmed.referencedInlineContentIDs,
-            messageFileSignature: warmed.messageFileSignature
+            messageFileSignature: warmed.messageFileSignature,
+            imageRepairContext: warmed.imageRepairContext
         )
     }
 
@@ -849,6 +855,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         entry.webView.stopLoading()
         entry.webView.navigationDelegate = nil
         entry.webView.onLayoutChange = nil
+        entry.cidHandler.beginLoad()
         entry.cidHandler.message = nil
     }
 

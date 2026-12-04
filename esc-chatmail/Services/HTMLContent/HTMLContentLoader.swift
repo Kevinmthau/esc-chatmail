@@ -26,6 +26,7 @@ struct HTMLLoadResult {
     let presentation: HTMLLoadPresentation
     let nativeText: String?
     let sourceSignature: String?
+    let imageRepairContext: ReaderImageRepairContext?
 
     enum HTMLLoadSource: Hashable {
         case messageId
@@ -42,40 +43,31 @@ struct HTMLLoadResult {
         source: HTMLLoadSource,
         presentation: HTMLLoadPresentation = .html,
         nativeText: String? = nil,
-        sourceSignature: String? = nil
+        sourceSignature: String? = nil,
+        imageRepairContext: ReaderImageRepairContext? = nil
     ) {
         self.html = html
         self.source = source
         self.presentation = presentation
         self.nativeText = nativeText
         self.sourceSignature = sourceSignature
+        self.imageRepairContext = imageRepairContext
     }
 }
 
 // Internal (not private): the +SourcePreparation extension produces these and
 // the loader's cache orchestration (this file) consumes them.
-struct WrappedHTMLResult {
-    let html: String
-    let shouldCache: Bool
-}
-
 struct PreparedOriginalHTML: Sendable {
     let html: String
     let shouldCache: Bool
+    var imageRepairContext: ReaderImageRepairContext? = nil
 }
 
 // Internal (not private): return type of wrappedHTMLIfMeaningful in
 // +SourcePreparation, consumed by the load paths in this file.
 enum PreparedLoadResult {
-    case html(WrappedHTMLResult)
+    case html(PreparedOriginalHTML)
     case nativePlainText(String)
-}
-
-// Internal (not private): used by warmRemoteImageAttachmentFallback in
-// +SourcePreparation.
-enum RemoteImageFallbackWarmupScope {
-    case attachmentStyle
-    case riskyModernFormat
 }
 
 /// Service for loading HTML content from various sources
@@ -83,6 +75,7 @@ final class HTMLContentLoader {
     static let shared = HTMLContentLoader()
     static let remoteImageAttachmentFallbackDidWarmNotification = Notification.Name("HTMLContentLoader.remoteImageAttachmentFallbackDidWarm")
     static let remoteImageAttachmentFallbackMessageIdUserInfoKey = "messageId"
+    static let readerImageRepairGenerationKey = "readerImageRepairGeneration"
     static let contentSourceDidChangeNotification = Notification.Name("HTMLContentLoader.contentSourceDidChange")
     static let contentSourceDidChangeMessageIdUserInfoKey = "messageId"
     static let contentSourceDidChangeSourceSignatureUserInfoKey = "sourceSignature"
@@ -122,6 +115,43 @@ final class HTMLContentLoader {
 
     func isAccountGenerationCurrent(_ generation: HTMLContentAccountGeneration) -> Bool {
         contentHandler.isAccountGenerationCurrent(generation)
+    }
+
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], in context: ReaderImageRepairContext, renderedCache: RenderedMessageCache
+    ) async -> ReaderImageRepairResult {
+        let account = context.account
+        guard !Task.isCancelled, !sources.isEmpty, isAccountGenerationCurrent(account),
+              let resultGeneration = resultCache.captureAccountGeneration(),
+              let rendered = await renderedCache.captureAccountGeneration(),
+              isAccountGenerationCurrent(account) else { return .empty }
+        let repair = await remoteImageAttachmentFallback.resolveBrokenReaderImages(sources, in: context)
+        guard await remoteImageAttachmentFallback.captureAccountGeneration() == context.remoteAccount,
+              isAccountGenerationCurrent(account) else { return .empty }
+        guard !repair.replacements.isEmpty else { return repair }
+
+        let variant = cacheVariantKey(
+            messageId: context.messageId, plainText: nil, senderEmail: context.senderEmail, subject: nil,
+            isDarkMode: false, cleanupMode: .none, displayPurpose: .original, originalHTMLPreference: .preferHTML
+        )
+        resultCache.invalidate(
+            messageId: context.messageId, variantKey: variant as String,
+            matching: { _ in true }, expectedGeneration: resultGeneration
+        )
+        await renderedCache.invalidateWrappedOriginalHTML(messageId: context.messageId, expectedAccountGeneration: rendered)
+        guard await renderedCache.isAccountGenerationCurrent(rendered),
+              await remoteImageAttachmentFallback.captureAccountGeneration() == context.remoteAccount,
+              isAccountGenerationCurrent(account) else { return .empty }
+        NotificationCenter.default.post(
+            name: Self.remoteImageAttachmentFallbackDidWarmNotification,
+            object: self,
+            userInfo: [
+                Self.remoteImageAttachmentFallbackMessageIdUserInfoKey: context.messageId,
+                Self.readerImageRepairGenerationKey: account
+            ]
+        )
+        return repair
     }
 
     /// Loads HTML content for a message, trying multiple sources
@@ -572,7 +602,7 @@ final class HTMLContentLoader {
             return nil
         }
 
-        return PreparedOriginalHTML(html: html, shouldCache: prepared.shouldCache)
+        return PreparedOriginalHTML(html: html, shouldCache: prepared.shouldCache, imageRepairContext: prepared.result.imageRepairContext)
     }
 
     /// Returns canonical stored HTML only when the original-reader heuristics would keep HTML.
@@ -844,6 +874,8 @@ final class HTMLContentLoader {
             return CacheableHTMLLoadResult(result: cachedResult, shouldCache: true)
         }
 
+        let readerRevision = displayPurpose == .original && originalHTMLPreference == .preferHTML
+            ? resultCache.captureReaderRepairRevision() : nil
         guard let prepared = await wrappedHTMLIfMeaningful(
             html,
             sourceSignature: sourceSignature,
@@ -871,6 +903,7 @@ final class HTMLContentLoader {
             return CacheableHTMLLoadResult(
                 result: cachedHTMLResult(
                     html: wrapped.html,
+                    imageRepairContext: wrapped.imageRepairContext,
                     source: source,
                     shouldCache: wrapped.shouldCache,
                     cacheKey: cacheKey,
@@ -878,6 +911,7 @@ final class HTMLContentLoader {
                     messageId: messageId,
                     sourceSignature: sourceSignature,
                     accountGeneration: accountGeneration,
+                    readerRevision: readerRevision,
                     resultCacheGeneration: resultCacheGeneration
                 ),
                 shouldCache: wrapped.shouldCache
@@ -889,6 +923,7 @@ final class HTMLContentLoader {
 
     private func cachedHTMLResult(
         html: String,
+        imageRepairContext: ReaderImageRepairContext?,
         source: HTMLLoadResult.HTMLLoadSource,
         shouldCache: Bool,
         cacheKey: NSString,
@@ -896,9 +931,10 @@ final class HTMLContentLoader {
         messageId: String,
         sourceSignature: String,
         accountGeneration: HTMLContentAccountGeneration,
+        readerRevision: UInt64?,
         resultCacheGeneration: HTMLContentResultCacheAccountGeneration
     ) -> HTMLLoadResult {
-        let result = HTMLLoadResult(html: html, source: source, sourceSignature: sourceSignature)
+        let result = HTMLLoadResult(html: html, source: source, sourceSignature: sourceSignature, imageRepairContext: imageRepairContext)
 
         guard shouldCache,
               contentHandler.isAccountGenerationCurrent(accountGeneration),
@@ -911,7 +947,8 @@ final class HTMLContentLoader {
             cacheKey: cacheKey,
             variantKey: variantKey,
             messageId: messageId,
-            cost: html.utf8.count,
+            cost: html.utf8.count + (imageRepairContext?.estimatedSizeBytes ?? 0),
+            readerRevision: readerRevision,
             expectedGeneration: resultCacheGeneration
         )
 

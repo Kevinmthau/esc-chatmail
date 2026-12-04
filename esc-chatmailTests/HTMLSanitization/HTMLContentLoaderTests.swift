@@ -847,29 +847,24 @@ final class HTMLContentLoaderTests: XCTestCase {
         XCTAssertTrue(snapshot.methods.isEmpty)
     }
 
-    func testPrepareOriginalHTMLForCachingWarmsRiskyModernImagesAfterFirstRender() async {
+    func testReaderRepairRejectsAnAlreadyInFlightWriteOfStalePreparedHTML() {
+        let cache = HTMLContentResultCache()
+        let revision = cache.captureReaderRepairRevision()
+        cache.invalidate(messageId: "reader", variantKey: "original", matching: { _ in true })
+        cache.store(
+            HTMLLoadResult(html: "<img src='https://cdn.example.com/image.webp'>", source: .messageId),
+            cacheKey: "original-source", variantKey: "original", messageId: "reader", cost: 100,
+            readerRevision: revision
+        )
+        XCTAssertNil(cache.result(forKey: "original-source"))
+    }
+
+    func testPrepareOriginalHTMLForCaching_riskyModernImage_requestsNothingAndIsCacheable() async {
         let messageId = "html-loader-original-prefer-webp-\(UUID().uuidString)"
         let recorder = RequestRecorder()
-        let imageData = onePixelPNG
         let remoteImageFallback = HTMLRemoteImageAttachmentFallback { request in
             await recorder.record(request)
-
-            let response = HTTPURLResponse(
-                url: request.url ?? URL(string: "https://cdn.example.com/banner.jpg")!,
-                statusCode: 200,
-                httpVersion: nil,
-                headerFields: [
-                    "Content-Type": "image/webp",
-                    "Content-Disposition": "inline; filename=\"hero.webp\"",
-                    "Content-Length": "\(imageData.count)"
-                ]
-            )!
-
-            if request.httpMethod == "HEAD" {
-                return (Data(), response)
-            }
-
-            return (imageData, response)
+            throw URLError(.resourceUnavailable)
         }
 
         loader = HTMLContentLoader(
@@ -879,6 +874,7 @@ final class HTMLContentLoaderTests: XCTestCase {
         )
 
         let warmNotification = expectation(description: "Original preferHTML remote image fallback warm notification")
+        warmNotification.isInverted = true
         let observer = NotificationCenter.default.addObserver(
             forName: HTMLContentLoader.remoteImageAttachmentFallbackDidWarmNotification,
             object: nil,
@@ -913,13 +909,13 @@ final class HTMLContentLoaderTests: XCTestCase {
         )
 
         XCTAssertNotNil(first?.html)
-        XCTAssertFalse(first?.shouldCache ?? true)
+        XCTAssertTrue(first?.shouldCache ?? false)
         XCTAssertTrue((first?.html ?? "").contains("Reader body text"))
         XCTAssertTrue((first?.html ?? "").contains("format=webp"))
         XCTAssertTrue((first?.html ?? "").contains("https://cdn.example.com/open?id=1"))
         XCTAssertFalse((first?.html ?? "").contains("src=\"data:image/"))
 
-        await fulfillment(of: [warmNotification], timeout: 1.0)
+        await fulfillment(of: [warmNotification], timeout: 0.15)
 
         let second = await loader.prepareOriginalHTMLForCaching(
             fromCanonicalHTML: originalHTML,
@@ -931,15 +927,10 @@ final class HTMLContentLoaderTests: XCTestCase {
             isDarkMode: false
         )
 
-        XCTAssertNotNil(second?.html)
+        XCTAssertEqual(second?.html, first?.html)
         XCTAssertTrue(second?.shouldCache ?? false)
-        XCTAssertTrue((second?.html ?? "").contains("Reader body text"))
-        XCTAssertTrue((second?.html ?? "").contains("src=\"data:image/"))
-        XCTAssertTrue((second?.html ?? "").contains("https://cdn.example.com/open?id=1"))
-        XCTAssertFalse((second?.html ?? "").contains("format=webp"))
-
         let snapshot = await recorder.snapshot()
-        XCTAssertEqual(snapshot.methods, ["HEAD", "GET"])
+        XCTAssertEqual(snapshot.methods, [])
     }
 
     func testLoadContent_cleanupModeQuotedOnlyPreservesSignatureBlock() async {

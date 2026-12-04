@@ -17,6 +17,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     var webViewAdoptionProvider: (any FullEmailWebViewAdopting)? = nil
     /// Invoked after the live WebView confirms a render pass, so the reader can drop its placeholder.
     var onLoadFinished: (() -> Void)?
+    var imageRepairCandidates: [String] = []
+    var repairBrokenImages: (([String]) async -> ReaderImageRepairResult)? = nil
     /// Invoked when a live navigation fails after starting, so a previously removed placeholder can
     /// be restored instead of leaving a blank WebView exposed.
     var onLoadFailed: (() -> Void)? = nil
@@ -124,6 +126,9 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         )
         private var isLoading = false
         private var shouldReloadAfterCurrentLoad = false
+        private let imageProber: any FullEmailReaderImageProbing
+        private var imageRepairTask: Task<Void, Never>?
+        private var imageRepairNeedsRetry = false
         private let paintConfirmer: FullEmailReaderPaintConfirming
         private var paintConfirmationGeneration = 0
         private var isPaintConfirmationInFlight = false
@@ -132,6 +137,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         private var attachmentAvailabilityObserver: NSObjectProtocol?
         private weak var observedContext: NSManagedObjectContext?
         private var observedMessageObjectID: NSManagedObjectID?
+        private var loadedCIDEntries: [String: String] = [:]
         private var cachedReferencedInlineCIDs: Set<String>?
         private var cachedReferencedInlineCIDsHTML: String?
         private var isInvalidated = false
@@ -153,9 +159,11 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         init(
             _ parent: FullEmailReaderWebView,
             paintConfirmer: FullEmailReaderPaintConfirming = FullEmailReaderSnapshotPaintConfirmer(),
+            imageProber: any FullEmailReaderImageProbing = FullEmailReaderImageProber(),
             networkRules: EmailWebContentNetworkRules? = nil
         ) {
             self.parent = parent
+            self.imageProber = imageProber
             self.paintConfirmer = paintConfirmer
             self.networkRules = networkRules ?? .shared
         }
@@ -301,6 +309,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             }
             isLoading = true
             shouldReloadAfterCurrentLoad = false
+            cidHandler?.beginLoad()
             recordLoadedSignature()
 
             let baseURL = FullInteractiveEmailWebView.baseURL(
@@ -405,9 +414,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
 
         func recordLoadedSignature() {
             guard !isInvalidated else { return }
+            loadedCIDEntries = currentCIDEntries()
             coordination.recordLoadedSignature(
                 content: parent.htmlContent,
-                reloadSignature: reloadSignature()
+                reloadSignature: reloadSignature(cidEntries: loadedCIDEntries)
             )
         }
 
@@ -415,9 +425,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         /// and no live paint confirmation occurs at display time. The instance is already painted off-screen.
         func adoptAlreadyLoadedContent(_ html: String, messageId: String?) {
             guard !isInvalidated else { return }
+            loadedCIDEntries = currentCIDEntries()
             coordination.adoptAlreadyLoadedContent(
                 content: html,
-                reloadSignature: reloadSignature()
+                reloadSignature: reloadSignature(cidEntries: loadedCIDEntries)
             )
             hasConfirmedPaintForCurrentLoad = true
             isLoading = false
@@ -449,6 +460,7 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !isInvalidated,
                   adoptedPrerenderedMessageId == nil,
                   hasConfirmedPaintForCurrentLoad,
+                  imageRepairTask == nil, !imageRepairNeedsRetry, // An adopted view never probes the document again.
                   !isLoading,
                   !needsReload,
                   let layoutAwareWebView = webView as? LayoutAwareWKWebView,
@@ -505,8 +517,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             isLoading = false
             shouldReloadAfterCurrentLoad = false
             adoptedPrerenderedMessageId = nil
+            loadedCIDEntries.removeAll()
             cachedReferencedInlineCIDs = nil
             cachedReferencedInlineCIDsHTML = nil
+            cidHandler?.beginLoad()
             cidHandler?.message = nil
             cidHandler = nil
             parent = FullEmailReaderWebView(
@@ -533,8 +547,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             coordination.resetLoadedSignatureAfterFailure(for: error)
         }
 
-        private func reloadSignature() -> String {
-            "fullReader:\(messageIdentitySignature()):\(sourceSignature()):\(inlineCIDAvailabilitySignature())"
+        private func reloadSignature(cidEntries: [String: String]? = nil) -> String {
+            "fullReader:\(messageIdentitySignature()):\(sourceSignature()):\(inlineCIDAvailabilitySignature(entries: cidEntries))"
         }
 
         private func messageIdentitySignature() -> String {
@@ -545,7 +559,15 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             "source:\(parent.sourceSignature ?? "none")"
         }
 
-        private func inlineCIDAvailabilitySignature() -> String {
+        private func inlineCIDAvailabilitySignature(entries captured: [String: String]?) -> String {
+            var entries = captured ?? currentCIDEntries()
+            for id in cidHandler?.servedContentIDs ?? [] {
+                if let loaded = loadedCIDEntries[id], entries[id] != nil { entries[id] = loaded }
+            }
+            return InlineCIDAttachmentAvailabilityFingerprint.signature(entries: entries, message: parent.message)
+        }
+
+        private func currentCIDEntries() -> [String: String] {
             // `InlineCIDAttachmentAvailabilityFingerprint` scans the whole HTML for `cid:`
             // references and stats attachment files on disk, and `needsReload` evaluates
             // this on every SwiftUI update. Cache only the HTML-derived reference scan
@@ -563,9 +585,8 @@ struct FullEmailReaderWebView: WebViewRepresentable {
                 cachedReferencedInlineCIDsHTML = parent.htmlContent
             }
 
-            return InlineCIDAttachmentAvailabilityFingerprint.fingerprint(
-                referencedContentIDs: referencedContentIDs,
-                message: parent.message
+            return InlineCIDAttachmentAvailabilityFingerprint.entries(
+                referencedContentIDs: referencedContentIDs, message: parent.message
             )
         }
 
@@ -601,10 +622,47 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             guard !isInvalidated else { return }
             isLoading = false
             recordFinishedLoad()
+            probeBrokenImages(in: webView)
             confirmPaintIfNeeded(in: webView)
             if hasConfirmedPaintForCurrentLoad {
                 reloadAfterCurrentLoadIfNeeded(in: webView)
             }
+        }
+
+        private func probeBrokenImages(in webView: WKWebView) {
+            guard !showsAdoptedPrerenderedWebView, webView.window != nil,
+                  let repair = parent.repairBrokenImages else { return }
+            let candidates = parent.imageRepairCandidates
+            guard !candidates.isEmpty, imageRepairTask == nil else { return }
+            let generation = paintConfirmationGeneration
+            let documentID = UUID().uuidString
+            imageRepairTask = Task { @MainActor [weak self, weak webView] in
+                guard let self else { return }
+                defer {
+                    if generation == self.paintConfirmationGeneration {
+                        self.imageRepairTask = nil
+                    }
+                }
+                guard let webView, self.canRepairImages(in: webView, generation: generation) else { return }
+                let sources = await self.imageProber.brokenSources(in: webView, candidates: candidates, documentID: documentID)
+                guard !sources.isEmpty, self.canRepairImages(in: webView, generation: generation) else { return }
+                let result = await repair(sources)
+                guard self.canRepairImages(in: webView, generation: generation) else { return }
+                self.imageRepairNeedsRetry = result.needsRetry
+                guard !result.replacements.isEmpty else { return }
+                await FullEmailReaderImageProber.apply(result.replacements, in: webView, documentID: documentID)
+            }
+        }
+
+        #if DEBUG
+        func waitForImageRepairForTesting() async {
+            await imageRepairTask?.value
+        }
+        #endif
+
+        private func canRepairImages(in webView: WKWebView, generation: Int) -> Bool {
+            !Task.isCancelled && !isInvalidated && generation == paintConfirmationGeneration &&
+                webView.window != nil && !needsReload
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -648,11 +706,10 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         /// (`discard`, so the pool never re-hosts or hands out a dead view), and reloads its own
         /// content, never the base URL or anything else from the email, as often as
         /// `admitsReloadAfterWebContentTermination` allows: at most three times for one content and
-        /// signature. The reload
-        /// is the HTML the reader already holds, so no body is read again; its `cid:` images are
-        /// asked of `CIDSchemeHandler` again, as at the first load and at an attachment's arrival,
-        /// and an attachment that must be downloaded goes through `AttachmentDownloader`'s account boundary. A
-        /// reader an account transition scrubbed is invalidated and does nothing here.
+        /// signature. It reloads the HTML it already holds. After a process termination WebKit
+        /// requests inline images again. A reload in the same process may use WebKit's memory
+        /// cache. Downloads still go through the account boundary in `AttachmentDownloader`.
+        /// A reader scrubbed during an account transition is invalidated and does nothing here.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             guard !isInvalidated else { return }
             Log.warning(
@@ -690,6 +747,9 @@ struct FullEmailReaderWebView: WebViewRepresentable {
         }
 
         private func resetPaintConfirmationState() {
+            imageRepairNeedsRetry = false
+            imageRepairTask?.cancel()
+            imageRepairTask = nil
             paintConfirmationGeneration &+= 1
             isPaintConfirmationInFlight = false
             hasConfirmedPaintForCurrentLoad = false
@@ -753,6 +813,46 @@ struct FullEmailReaderWebView: WebViewRepresentable {
     }
 }
 
+protocol FullEmailReaderImageProbing {
+    @MainActor func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String]
+}
+
+struct FullEmailReaderImageProber: FullEmailReaderImageProbing {
+    func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String] {
+        let result = try? await webView.callAsyncJavaScript("""
+            globalThis.escReaderImageDocument = documentID;
+            const images = Object.getOwnPropertyDescriptor(Document.prototype, 'images').get.call(document);
+            const eligible = new Set(candidates);
+            const sources = new Set();
+            for (const image of images) {
+                if (!image.complete || image.naturalWidth !== 0 || (image.currentSrc && image.currentSrc !== image.src)) continue;
+                const src = image.getAttribute('src');
+                if (eligible.has(src)) sources.add(src);
+                if (sources.size === eligible.size) break;
+            }
+            return [...sources];
+            """, arguments: ["documentID": documentID, "candidates": candidates],
+            in: nil, contentWorld: .defaultClient)
+        return result as? [String] ?? []
+    }
+
+    /// The nonce also identifies the document in WebKit if navigation overtakes a queued script.
+    /// The native caller supplies only decoded image data URLs; no sender string is executable.
+    @MainActor
+    static func apply(_ replacements: [String: String], in webView: WKWebView, documentID: String) async {
+        _ = try? await webView.callAsyncJavaScript("""
+            if (globalThis.escReaderImageDocument !== documentID) return;
+            const images = Object.getOwnPropertyDescriptor(Document.prototype, 'images').get.call(document);
+            for (const image of images) {
+                const src = image.getAttribute('src');
+                if (image.complete && image.naturalWidth === 0 && Object.hasOwn(replacements, src)) {
+                    image.src = replacements[src];
+                }
+            }
+            """, arguments: ["replacements": replacements, "documentID": documentID], in: nil, contentWorld: .defaultClient)
+    }
+}
+
 protocol FullEmailReaderPaintConfirming {
     func confirmPaint(in webView: WKWebView, completion: @escaping (Bool) -> Void)
 }
@@ -788,31 +888,36 @@ enum InlineCIDAttachmentAvailabilityFingerprint {
     /// reference extraction while still re-evaluating live attachment availability, which
     /// can change on disk (a CID image finishing download) without the HTML changing.
     static func fingerprint(referencedContentIDs: Set<String>, message: Message?) -> String {
-        guard !referencedContentIDs.isEmpty else {
-            return "cid:none"
-        }
+        signature(entries: entries(referencedContentIDs: referencedContentIDs, message: message), message: message)
+    }
 
-        guard let message else {
-            return "cid:message:none"
-        }
+    static func signature(entries: [String: String], message: Message?) -> String {
+        guard !entries.isEmpty else { return "cid:none" }
+        guard message != nil else { return "cid:message:none" }
+        return "cid:\(entries.keys.sorted().compactMap { entries[$0] }.joined(separator: "|"))"
+    }
+
+    static func entries(referencedContentIDs: Set<String>, message: Message?) -> [String: String] {
+        guard !referencedContentIDs.isEmpty else { return [:] }
+        guard let message else { return Dictionary(uniqueKeysWithValues: referencedContentIDs.map { ($0, "\($0)=missing") }) }
 
         let attachments = message.attachmentsArray.sorted {
             sortKey(for: $0) < sortKey(for: $1)
         }
 
-        let entries = referencedContentIDs.sorted().map { contentID in
+        let entries = referencedContentIDs.map { contentID -> (String, String) in
             let matches = matchingAttachments(for: contentID, in: attachments)
             guard !matches.isEmpty else {
-                return "\(contentID)=missing"
+                return (contentID, "\(contentID)=missing")
             }
 
             let matchSignatures = matches
                 .map(availabilitySignature(for:))
                 .joined(separator: ",")
-            return "\(contentID)=\(matchSignatures)"
+            return (contentID, "\(contentID)=\(matchSignatures)")
         }
 
-        return "cid:\(entries.joined(separator: "|"))"
+        return Dictionary(uniqueKeysWithValues: entries)
     }
 
     static func referencedInlineContentIDs(in html: String) -> Set<String> {

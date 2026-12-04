@@ -46,6 +46,8 @@ struct OriginalEmailSource: Equatable, Sendable {
     let sourceSignature: String
     let hasHTMLSource: Bool
 
+    var imageRepairContext: ReaderImageRepairContext? = nil
+
     var shouldPointBodyStorageURIAtMessageFile: Bool {
         switch sourceLocation {
         case .messageFile, .recoveredHTML:
@@ -65,6 +67,7 @@ struct WarmedOriginalEmailHTML: Sendable, Equatable {
     let sourceKind: CanonicalEmailSourceKind
     let sourceLocation: CanonicalEmailSourceLocation
     let hasHTMLSource: Bool
+    let imageRepairContext: ReaderImageRepairContext?
     /// `html`'s `ReaderContentFingerprint`, and the `cid:` Content-IDs it references, computed
     /// where this is made, off the main actor, so the prepared payload, its keys and the reader's
     /// render signature reuse them instead of hashing and scanning the whole HTML again on the main
@@ -86,9 +89,11 @@ struct WarmedOriginalEmailHTML: Sendable, Equatable {
         sourceKind: CanonicalEmailSourceKind,
         sourceLocation: CanonicalEmailSourceLocation,
         hasHTMLSource: Bool,
-        messageFileSignature: String? = nil
+        messageFileSignature: String? = nil,
+        imageRepairContext: ReaderImageRepairContext? = nil
     ) {
         self.html = html
+        self.imageRepairContext = imageRepairContext
         self.sourceSignature = sourceSignature
         self.sourceKind = sourceKind
         self.sourceLocation = sourceLocation
@@ -100,6 +105,11 @@ struct WarmedOriginalEmailHTML: Sendable, Equatable {
 }
 
 protocol OriginalEmailSourceLoading: Sendable {
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], in context: ReaderImageRepairContext
+    ) async -> ReaderImageRepairResult
+
     func loadOriginalEmailSource(
         messageId: String,
         bodyStorageURI: String?,
@@ -119,6 +129,11 @@ protocol OriginalEmailSourceLoading: Sendable {
 }
 
 extension OriginalEmailSourceLoading {
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], in context: ReaderImageRepairContext
+    ) async -> ReaderImageRepairResult { .empty }
+
     /// Default "run to completion" implementation for conformers that don't supply
     /// their own. `.greatestFiniteMagnitude` means "no deadline" — `withSoftTimeout`
     /// treats a non-representable deadline as no timeout and simply awaits the work.
@@ -416,7 +431,7 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
         }
 
         if let canonicalHTML = canonicalContent.html,
-           let html = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
+           let prepared = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
                 messageId: messageId,
                 sourceSignature: canonicalContent.sourceSignature,
                 variantKey: originalHTMLVariantKey(
@@ -442,12 +457,13 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
            ) {
             let source = OriginalEmailSource(
                 presentation: .html,
-                html: html,
+                html: prepared.html,
                 plainText: nil,
                 sourceKind: canonicalContent.sourceKind,
                 sourceLocation: canonicalContent.sourceLocation,
                 sourceSignature: canonicalContent.sourceSignature,
-                hasHTMLSource: true
+                hasHTMLSource: true,
+                imageRepairContext: prepared.imageRepairContext
             )
             log(source, messageId: messageId)
             return source
@@ -486,7 +502,7 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
            ),
            let recoveredHTML = recoveredContent.html,
            recoveredContent.sourceSignature != canonicalContent.sourceSignature,
-           let html = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
+           let prepared = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
                 messageId: messageId,
                 sourceSignature: recoveredContent.sourceSignature,
                 variantKey: originalHTMLVariantKey(
@@ -512,12 +528,13 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
            ) {
             let source = OriginalEmailSource(
                 presentation: .html,
-                html: html,
+                html: prepared.html,
                 plainText: nil,
                 sourceKind: recoveredContent.sourceKind,
                 sourceLocation: recoveredContent.sourceLocation,
                 sourceSignature: recoveredContent.sourceSignature,
-                hasHTMLSource: true
+                hasHTMLSource: true,
+                imageRepairContext: prepared.imageRepairContext
             )
             log(source, messageId: messageId)
             return source
@@ -614,7 +631,7 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
             return nil
         }
 
-        guard let html = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
+        guard let prepared = await renderedMessageCache.cacheAwareWrappedOriginalHTML(
             messageId: messageId,
             sourceSignature: canonicalContent.sourceSignature,
             variantKey: originalHTMLVariantKey(
@@ -641,12 +658,22 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
         }
 
         return WarmedOriginalEmailHTML(
-            html: html,
+            html: prepared.html,
             sourceSignature: canonicalContent.sourceSignature,
             sourceKind: canonicalContent.sourceKind,
             sourceLocation: canonicalContent.sourceLocation,
             hasHTMLSource: canonicalContent.hasHTMLSource,
-            messageFileSignature: messageFileSignature
+            messageFileSignature: messageFileSignature,
+            imageRepairContext: prepared.imageRepairContext
+        )
+    }
+
+    @MainActor
+    func repairBrokenReaderImages(
+        _ sources: [String], in context: ReaderImageRepairContext
+    ) async -> ReaderImageRepairResult {
+        await htmlContentLoader.repairBrokenReaderImages(
+            sources, in: context, renderedCache: renderedMessageCache
         )
     }
 
@@ -742,7 +769,8 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
             sourceKind: sourceKind,
             sourceLocation: sourceLocation,
             sourceSignature: fallback.sourceSignature ?? "\(sourceKind.rawValue):fallback",
-            hasHTMLSource: true
+            hasHTMLSource: true,
+            imageRepairContext: fallback.imageRepairContext
         )
     }
 

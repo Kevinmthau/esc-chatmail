@@ -18,6 +18,256 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         super.tearDown()
     }
 
+    func testReaderWebKitDecodesSyntheticModernImageVariants() async throws {
+        let configuration = FullInteractiveEmailWebView.makeConfiguration(cidHandler: CIDSchemeHandler(message: nil))
+        XCTAssertFalse(configuration.defaultWebpagePreferences.allowsContentJavaScript)
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600), configuration: configuration)
+        FullInteractiveEmailWebView.applySettings(to: webView)
+        var sources = [String]()
+        let webp: [(String, String)] = [
+            ("webp lossy", "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"),
+            ("webp lossless", "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="),
+            ("webp alpha", "UklGRkoAAABXRUJQVlA4WAoAAAAQAAAAAAAAAAAAQUxQSAwAAAARBxAR/Q9ERP8DAABWUDggGAAAABQBAJ0BKgEAAQAAAP4AAA3AAP7mtQAAAA=="),
+            ("webp animated", "UklGRlIAAABXRUJQVlA4WAoAAAASAAAAAAAAAAAAQU5JTQYAAAD/////AABBTk1GJgAAAAAAAAAAAAAAAAAAAGQAAABWUDhMDQAAAC8AAAAQBxAREYiI/gcA"),
+        ]
+        sources += webp.map { "data:image/webp;base64,\($0.1)" }
+        for file in ["photo1200", "alpha64"] {
+            let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: file, withExtension: "avif"))
+            sources.append("data:image/avif;base64,\(try Data(contentsOf: url).base64EncodedString())")
+        }
+        sources.append("data:image/webp;base64,AAAA")
+        let images = sources.map { "<img src='\($0)'>" }.joined()
+        let finished = expectation(description: "Reader finished loading synthetic images")
+        let delegate = ReaderImageNavigationObserver { finished.fulfill() }
+        webView.navigationDelegate = delegate
+        webView.loadHTMLString("<html><body>\(images)</body></html>", baseURL: nil)
+        await fulfillment(of: [finished], timeout: 10)
+        let widths = try await webView.evaluateJavaScript("Array.from(document.images, i => i.naturalWidth)") as? [Int]
+        XCTAssertEqual(widths, [1, 1, 1, 1, 1200, 64, 0])
+        withExtendedLifetime(delegate) {}
+    }
+
+    func testCoordinator_didFinishWithBrokenRiskyImage_forwardsCurrentDocumentOnly() async {
+        let url = "https://cdn.example.com/hero.webp"
+        let source = "<img src='\(url)'>"
+        let webView = RecordingReaderWebView()
+        var reader = makeReader(message: nil, htmlContent: source)
+        let repair = expectation(description: "Live reader relayed its broken image")
+        reader.imageRepairCandidates = [url]
+        reader.repairBrokenImages = { urls in
+            XCTAssertEqual(urls, [url])
+            repair.fulfill()
+            return .empty
+        }
+        let prober = TestReaderImageProber(sources: [url])
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: DeferredPaintConfirmer(), imageProber: prober)
+        coordinator.loadContent(in: webView)
+        coordinator.webView(webView, didFinish: nil)
+        await fulfillment(of: [repair], timeout: 2)
+        XCTAssertEqual(webView.loadedHTML.count, 1)
+    }
+
+    func testCoordinator_didFinishWithNoBrokenImage_revealsOnceWithoutRepair() async {
+        let probed = expectation(description: "Probed live image")
+        let prober = TestReaderImageProber(sources: [], onProbe: { probed.fulfill() })
+        let paint = DeferredPaintConfirmer()
+        var painted = 0
+        var reader = makeReader(message: nil, onLoadFinished: { painted += 1 })
+        reader.imageRepairCandidates = ["https://cdn.example.com/drawable.webp"]
+        reader.repairBrokenImages = { _ in XCTFail("Drawable images require no repair"); return .empty }
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: paint, imageProber: prober)
+        let webView = RecordingReaderWebView()
+        coordinator.loadContent(in: webView)
+        coordinator.webView(webView, didFinish: nil)
+        paint.completeNext()
+        await fulfillment(of: [probed], timeout: 2)
+        XCTAssertEqual(webView.loadedHTML.count, 1)
+        XCTAssertEqual(painted, 1)
+    }
+
+    func testStaleImageProbeCannotRepairANewerDocument() async {
+        let started = expectation(description: "Probe started")
+        let done = expectation(description: "Probe answered")
+        let gate = DeferredFullEmailBlankDocumentAwaiter()
+        let prober = TestReaderImageProber(sources: ["https://cdn.example.com/broken.webp"], onProbe: {
+            started.fulfill()
+            await gate.wait()
+            done.fulfill()
+        })
+        var reader = makeReader(message: nil, htmlContent: "<p>Old</p>")
+        reader.imageRepairCandidates = ["https://cdn.example.com/broken.webp"]
+        reader.repairBrokenImages = { _ in XCTFail("Stale probe initiated a repair"); return .empty }
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: DeferredPaintConfirmer(), imageProber: prober)
+        let webView = RecordingReaderWebView()
+        coordinator.loadContent(in: webView)
+        coordinator.webView(webView, didFinish: nil)
+        await fulfillment(of: [started], timeout: 2)
+        coordinator.updateParent(makeReader(message: nil, htmlContent: "<p>New</p>"))
+        coordinator.loadContent(in: webView)
+        gate.resume()
+        await fulfillment(of: [done], timeout: 2)
+        XCTAssertEqual(webView.loadedHTML.count, 2)
+    }
+
+    // The CSP supplies a deterministic broken HTTPS image, without a network request.
+    // The production probe sees it, then the repair waits until after paint and scroll.
+    func testReader_repairsBrokenImageWithoutLosingScrollOrCoverState() async throws {
+        let url = "https://cdn.example.com/broken.webp"
+        let unrelated = (0..<6).map { "<img src='https://cdn.example.com/ordinary-\($0).jpg'>" }.joined()
+        let html = """
+        <meta name="viewport" content="width=device-width">
+        <meta http-equiv="Content-Security-Policy" content="img-src data:">
+        <div style="height:4000px">\(unrelated)<img id="broken" width="24" height="24" src="\(url)"></div>
+        """
+        let handler = HTMLContentHandler()
+        let id = "reader-visible-repair-\(UUID().uuidString)"
+        _ = handler.saveHTML(html, for: id)
+        defer { handler.deleteHTML(for: id) }
+        let identified = expectation(description: "The reader requested a repair")
+        let gate = DeferredFullEmailBlankDocumentAwaiter()
+        let fallback = HTMLRemoteImageAttachmentFallback { request in
+            XCTAssertEqual(request.url?.absoluteString, url)
+            if request.httpMethod == "HEAD" {
+                identified.fulfill()
+                await gate.wait()
+            }
+            let data = Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")!
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/webp"])!
+            return (request.httpMethod == "HEAD" ? Data() : data, response)
+        }
+        let loader = OriginalEmailSourceLoader(
+            canonicalContentLoader: CanonicalEmailContentLoader(contentHandler: handler),
+            htmlContentLoader: HTMLContentLoader(contentHandler: handler, remoteImageAttachmentFallback: fallback),
+            renderedMessageCache: RenderedMessageCache()
+        )
+        let message = makeMessage(id: id)
+        let session = FullEmailOpenSession(
+            message: message, request: OriginalEmailWarmRequest(messageId: id, bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil),
+            initialArtifact: nil, immediatePlaceholder: FullEmailPlaceholder(message: message), originalEmailSourceLoader: loader,
+            onSourceLoaded: { _, _ in }
+        )
+        _ = await session.loadReaderContent()
+        let artifact = try XCTUnwrap(session.readerState.artifact)
+        let loadKey = session.loadKey
+        let notified = expectation(description: "The repaired reader caches became available")
+        let observer = NotificationCenter.default.addObserver(forName: HTMLContentLoader.remoteImageAttachmentFallbackDidWarmNotification,
+                                                              object: nil, queue: .main) { notification in
+            guard notification.userInfo?[HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey] as? String == id else { return }
+            MainActor.assumeIsolated { session.reloadIfRemoteImageFallbackWarmed(notification) }
+            notified.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let paint = expectation(description: "Reader painted")
+        var painted = 0
+        var reader = makeReader(message: message, htmlContent: html, sourceSignature: artifact.sourceSignature, onLoadFinished: {
+            painted += 1
+            paint.fulfill()
+        }, onLoadFailed: { XCTFail("The cover was restored") })
+        reader.imageRepairCandidates = try XCTUnwrap(artifact.imageRepairContext).candidateURLs
+        reader.repairBrokenImages = { sources in
+            await session.repairBrokenReaderImages(sources, renderSignature: artifact.renderSignature)
+        }
+        let coordinator = FullEmailReaderWebView.Coordinator(reader)
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600),
+                                configuration: FullInteractiveEmailWebView.makeConfiguration(cidHandler: CIDSchemeHandler(message: nil)))
+        let window = UIWindow(frame: webView.frame)
+        window.addSubview(webView)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        webView.navigationDelegate = coordinator
+        coordinator.loadContent(in: webView)
+        await fulfillment(of: [paint, identified], timeout: 10)
+        let before = try await webView.evaluateJavaScript("window.scrollTo(0, 900); window.scrollY") as? Double
+        XCTAssertGreaterThan(try XCTUnwrap(before), 500)
+        gate.resume()
+        await fulfillment(of: [notified], timeout: 3)
+        XCTAssertEqual(session.loadKey, loadKey)
+        var width = 0
+        for _ in 0..<100 {
+            width = try await webView.evaluateJavaScript("document.getElementById('broken').naturalWidth") as? Int ?? 0
+            if width > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(width, 1)
+        let after = try await webView.evaluateJavaScript("window.scrollY") as? Double
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(painted, 1)
+        XCTAssertFalse(coordinator.needsReload)
+    }
+
+    func testTransientImageFailure_isRetriedAfterClosingAndReopeningTheReader() async throws {
+        let url = "https://cdn.example.com/retry.webp"
+        let id = "reader-reopen-\(UUID().uuidString)"
+        let handler = HTMLContentHandler()
+        let html = """
+        <!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="img-src data:"></head>
+        <body><p>Image retry</p><img id="retry" src="\(url)"></body></html>
+        """
+        _ = handler.saveHTML(html, for: id)
+        defer { handler.deleteHTML(for: id) }
+        let server = RecoveringReaderImageServer()
+        let loader = OriginalEmailSourceLoader(
+            canonicalContentLoader: CanonicalEmailContentLoader(contentHandler: handler),
+            htmlContentLoader: HTMLContentLoader(contentHandler: handler, remoteImageAttachmentFallback: HTMLRemoteImageAttachmentFallback {
+                try await server.respond(to: $0)
+            }),
+            renderedMessageCache: RenderedMessageCache()
+        )
+        let manager = FullEmailWebViewManager(loader: loader)
+        defer { manager.clear() }
+        let message = makeMessage(id: id)
+        let request = OriginalEmailWarmRequest(
+            messageId: id, bodyStorageURI: message.bodyStorageURI, bodyText: message.bodyTextValue,
+            senderEmail: message.senderEmailValue, subject: message.subject
+        )
+        await manager.warm(request: request, message: message)
+        let window = try makeTestHostWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        for attempt in 1...2 {
+            let prepared = try XCTUnwrap(manager.preparedOpenArtifact(request: request, message: message, width: 390))
+            let artifact = prepared.artifact
+            XCTAssertNil(manager.checkout(messageId: id, sourceSignature: artifact.sourceSignature, wrappedHTML: artifact.body.content, message: message, width: 390))
+            let session = FullEmailOpenSession(
+                message: message, request: request, initialArtifact: artifact, immediatePlaceholder: FullEmailPlaceholder(message: message),
+                fullEmailOpener: manager, originalEmailSourceLoader: loader, onSourceLoaded: { _, _ in }
+            )
+            let paint = expectation(description: "Live paint on open \(attempt)")
+            var reader = makeReader(message: message, htmlContent: artifact.body.content, sourceSignature: artifact.sourceSignature,
+                                    webViewAdoptionProvider: manager, onLoadFinished: { paint.fulfill() })
+            reader.readerWidth = 390
+            reader.imageRepairCandidates = try XCTUnwrap(artifact.imageRepairContext).candidateURLs
+            XCTAssertEqual(reader.imageRepairCandidates, [url])
+            reader.repairBrokenImages = { sources in
+                await session.repairBrokenReaderImages(sources, renderSignature: artifact.renderSignature)
+            }
+            let coordinator = FullEmailReaderWebView.Coordinator(reader)
+            let cid = CIDSchemeHandler(message: message)
+            coordinator.cidHandler = cid
+            let webView = LayoutAwareWKWebView(frame: window.bounds, configuration: FullInteractiveEmailWebView.makeConfiguration(cidHandler: cid))
+            window.addSubview(webView)
+            webView.navigationDelegate = coordinator
+            coordinator.loadContent(in: webView)
+            await fulfillment(of: [paint], timeout: 10)
+            await coordinator.waitForImageRepairForTesting()
+            let width = try await webView.callAsyncJavaScript("""
+                const img = document.getElementById('retry');
+                try { await img.decode(); } catch {}
+                return img.naturalWidth;
+                """, arguments: [:], in: nil, contentWorld: .defaultClient)
+            XCTAssertEqual(width as? Int, attempt == 1 ? 0 : 1)
+            FullEmailReaderWebView.dismantleWebView(webView, coordinator: coordinator)
+            webView.removeFromSuperview()
+            if attempt == 1 {
+                XCTAssertFalse(manager.hasPrerenderedWebViewEntryForTesting(messageId: id))
+                await server.goOnline()
+            }
+        }
+        let methods = await server.methods
+        XCTAssertEqual(methods, ["HEAD", "HEAD", "GET"])
+    }
+
     func testHTMLWebViewBodyUsesFullEmailReaderWebView() {
         let body = HTMLWebView(
             htmlContent: "<html><body>Hello</body></html>"
@@ -950,6 +1200,37 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         }
         return builder.build(in: coreDataStack.viewContext)
     }
+}
+
+private actor RecoveringReaderImageServer {
+    private var isOnline = false
+    private(set) var methods: [String] = []
+
+    func goOnline() { isOnline = true }
+
+    func respond(to request: URLRequest) throws -> (Data, URLResponse) {
+        methods.append(request.httpMethod ?? "")
+        let response = HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: isOnline ? 200 : 503,
+                                       httpVersion: nil, headerFields: ["Content-Type": "image/webp"])!
+        let bytes = Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")!
+        return (request.httpMethod == "HEAD" ? Data() : bytes, response)
+    }
+}
+
+private struct TestReaderImageProber: FullEmailReaderImageProbing {
+    let sources: [String]
+    var onProbe: (() async -> Void)? = nil
+
+    func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String] {
+        await onProbe?()
+        return sources
+    }
+}
+
+private final class ReaderImageNavigationObserver: NSObject, WKNavigationDelegate {
+    let finished: () -> Void
+    init(_ finished: @escaping () -> Void) { self.finished = finished }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished() }
 }
 
 /// Records the reader's loads and supplies a window and a size, so `loadContentIfReady` is ready

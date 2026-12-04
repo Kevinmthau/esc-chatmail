@@ -83,6 +83,75 @@ final class CIDSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(apiClient.getAttachmentCallCount, 0)
     }
 
+    func testServedContentIDs_recordOnlyByteAnswers_andResetPerLoad() async throws {
+        let handler = CIDSchemeHandler(
+            message: nil,
+            localResources: [.init(contentID: "Logo@Example.COM", localURL: "fixture", mimeType: "image/png")],
+            loadData: { _ in Data([1, 2, 3]) }
+        )
+        let finished = expectation(description: "byte answer")
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:logo@example.com"))) { finished.fulfill() }
+        handler.webView(WKWebView(), start: task)
+        await fulfillment(of: [finished], timeout: Self.waitBound)
+        XCTAssertEqual(handler.servedContentIDs, ["logo@example.com"])
+        handler.beginLoad()
+        XCTAssertTrue(handler.servedContentIDs.isEmpty)
+
+        let missingFinished = expectation(description: "stand-in answer")
+        let missing = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:missing@example.com"))) { missingFinished.fulfill() }
+        handler.webView(WKWebView(), start: missing)
+        await fulfillment(of: [missingFinished], timeout: Self.waitBound)
+        XCTAssertTrue(handler.servedContentIDs.isEmpty)
+        XCTAssertEqual((missing.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+    }
+
+    func testByteAnswerFromPreviousDocument_doesNotMarkCurrentDocumentServed() async throws {
+        let readStarted = expectation(description: "old document starts its file read")
+        let oldFinished = expectation(description: "old document receives its outstanding answer")
+        let release = DispatchSemaphore(value: 0)
+        let handler = CIDSchemeHandler(
+            message: nil,
+            localResources: [.init(contentID: "logo", localURL: "fixture", mimeType: "image/png")],
+            loadData: { _ in
+                readStarted.fulfill()
+                release.wait()
+                return Data([1, 2, 3])
+            }
+        )
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:logo"))) { oldFinished.fulfill() }
+        handler.webView(WKWebView(), start: task)
+        await fulfillment(of: [readStarted], timeout: Self.waitBound)
+        handler.beginLoad()
+        release.signal()
+        await fulfillment(of: [oldFinished], timeout: Self.waitBound)
+        XCTAssertTrue(handler.servedContentIDs.isEmpty)
+    }
+
+    func testInlineImageServedDuringLiveLoad_doesNotRequireReload() async throws {
+        let message = MessageBuilder().withId("served-reader").withAttachments().build(in: context)
+        let attachment = AttachmentBuilder().withId("served-image").withFilename("image.png")
+            .withMimeType("image/png").withContentId("image@example.com").queued()
+            .forMessage(message).build(in: context)
+        try saveViewContext()
+        let handler = CIDSchemeHandler(
+            message: message,
+            localResources: [.init(contentID: "image@example.com", localURL: "fixture", mimeType: "image/png")],
+            loadData: { _ in Data([1, 2, 3]) }
+        )
+        let reader = FullEmailReaderWebView(htmlContent: "<img src='cid:image@example.com'>", sourceSignature: nil, message: message)
+        let coordinator = FullEmailReaderWebView.Coordinator(reader)
+        coordinator.cidHandler = handler
+        let webView = WKWebView()
+        coordinator.loadContent(in: webView)
+        attachment.state = .downloaded
+        try saveViewContext()
+        let finished = expectation(description: "served image")
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:image@example.com"))) { finished.fulfill() }
+        handler.webView(webView, start: task)
+        await fulfillment(of: [finished], timeout: Self.waitBound)
+        XCTAssertFalse(coordinator.needsReload)
+    }
+
     func testMissingCIDAttachmentRendersFallbackUntilAttachmentPersistsLocally() async throws {
         AttachmentPaths.setupDirectories()
         let message = MessageBuilder()

@@ -45,7 +45,7 @@ struct RenderedMessageArtifacts: Sendable {
     var previewSourceByVariant: [RenderedMessageVariantKey: EmailPreviewSource] = [:]
     var previewRenderModelByVariant: [RenderedMessageVariantKey: EmailPreviewRenderModel] = [:]
     var wrappedPreviewHTMLByVariant: [RenderedMessageVariantKey: HTMLPreviewPayload] = [:]
-    var wrappedOriginalHTMLByVariant: [RenderedMessageVariantKey: String] = [:]
+    var wrappedOriginalHTMLByVariant: [RenderedMessageVariantKey: PreparedOriginalHTML] = [:]
     var snapshotMetadataByVariant: [RenderedMessageVariantKey: RenderedMessageSnapshotMetadata] = [:]
 }
 
@@ -404,7 +404,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
                 }
                 return PreparedOriginalHTML(html: html, shouldCache: true)
             }
-        )
+        )?.html
     }
 
     func cacheAwareWrappedOriginalHTML(
@@ -413,7 +413,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
         variantKey: RenderedMessageVariantKey,
         expectedAccountGeneration: RenderedMessageCacheAccountGeneration? = nil,
         producer: @escaping @Sendable () async -> PreparedOriginalHTML?
-    ) async -> String? {
+    ) async -> PreparedOriginalHTML? {
         guard accepts(expectedAccountGeneration) else { return nil }
         let key = RenderedMessageKey(messageId: messageId, sourceSignature: sourceSignature)
 
@@ -442,11 +442,11 @@ actor RenderedMessageCache: MemoryWarningHandler {
         }
 
         guard result.mayStore, produced.shouldCache else {
-            return produced.html
+            return produced
         }
 
         storeValue(
-            produced.html,
+            produced,
             key: key,
             artifactType: .wrappedOriginalHTML,
             variantKey: variantKey,
@@ -455,7 +455,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
             artifacts.wrappedOriginalHTMLByVariant[variantKey] = value
         }
         statistics.producedArtifacts += 1
-        return produced.html
+        return produced
     }
 
     func recordSnapshotMetadata(
@@ -535,6 +535,19 @@ actor RenderedMessageCache: MemoryWarningHandler {
 
         touch(key)
         return entry.artifacts
+    }
+
+    func invalidateWrappedOriginalHTML(messageId: String, expectedAccountGeneration: RenderedMessageCacheAccountGeneration) {
+        guard accepts(expectedAccountGeneration) else { return }
+        for key in keysByMessageId[messageId] ?? [] {
+            guard var entry = entries[key], !entry.artifacts.wrappedOriginalHTMLByVariant.isEmpty else { continue }
+            totalEstimatedSizeBytes -= entry.estimatedSizeBytes
+            entry.artifacts.wrappedOriginalHTMLByVariant.removeAll()
+            entry.estimatedSizeBytes = Self.estimatedSizeBytes(for: entry.artifacts)
+            totalEstimatedSizeBytes += entry.estimatedSizeBytes
+            entries[key] = entry
+        }
+        cancelInFlight(messageId: messageId, sourceSignature: nil, artifactType: .wrappedOriginalHTML)
     }
 
     func invalidate(
@@ -848,9 +861,10 @@ actor RenderedMessageCache: MemoryWarningHandler {
         remove([key], reason: .capacity)
     }
 
-    private func cancelInFlight(messageId: String, sourceSignature: String?) {
+    private func cancelInFlight(messageId: String, sourceSignature: String?, artifactType: RenderedMessageArtifactType? = nil) {
         let keysToCancel = inFlight.keys.filter { key in
             key.messageKey.messageId == messageId &&
+                (artifactType == nil || key.artifactType == artifactType) &&
                 (sourceSignature.map { key.messageKey.sourceSignature == $0 } ?? true)
         }
 
@@ -1125,7 +1139,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
             total + stringSize(pair.key.rawValue) + stringSize(pair.value.html) + stringSize(pair.value.previewCacheKey)
         }
         size += artifacts.wrappedOriginalHTMLByVariant.reduce(0) { total, pair in
-            total + stringSize(pair.key.rawValue) + stringSize(pair.value)
+            total + stringSize(pair.key.rawValue) + stringSize(pair.value.html) + (pair.value.imageRepairContext?.estimatedSizeBytes ?? 0)
         }
         size += artifacts.snapshotMetadataByVariant.reduce(0) { total, pair in
             total + stringSize(pair.key.rawValue) + stringSize(pair.value.snapshotCacheKey) + 48

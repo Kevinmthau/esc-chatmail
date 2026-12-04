@@ -162,6 +162,23 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         XCTAssertNil(webView.navigationDelegate)
     }
 
+    func testReaderCanBeHandedOverOnlyAfterItsLiveImageProbeCompletes() async throws {
+        let adopter = RecordingHandOverAdopter(accepts: true)
+        let (coordinator, webView, _) = makeLoadedReader(adopter: adopter, imageProber: DrawableImageProber())
+        var reader = coordinator.parent
+        reader.imageRepairCandidates = ["https://cdn.example.com/drawable.webp"]
+        reader.repairBrokenImages = { _ in .empty }
+        // This unit test drives didFinish explicitly; an unrelated real navigation must
+        // not start a second probe while the test waits for the first.
+        webView.navigationDelegate = nil
+        coordinator.updateParent(reader)
+        coordinator.webView(webView, didFinish: nil)
+        XCTAssertFalse(coordinator.handOverLiveWebViewIfPossible(webView))
+        await coordinator.waitForImageRepairForTesting()
+        XCTAssertTrue(coordinator.handOverLiveWebViewIfPossible(webView))
+        XCTAssertEqual(adopter.handOvers.count, 1)
+    }
+
     // MARK: - Fixtures
 
     private func makeReader(
@@ -197,10 +214,11 @@ final class FullEmailReaderHandOverTests: XCTestCase {
     /// at once, so a `didFinish` confirms the paint.
     private func makeLoadedReader(
         adopter: RecordingHandOverAdopter,
-        paintConfirmer: FullEmailReaderPaintConfirming = ImmediatePaintConfirmer()
+        paintConfirmer: FullEmailReaderPaintConfirming = ImmediatePaintConfirmer(),
+        imageProber: any FullEmailReaderImageProbing = FullEmailReaderImageProber()
     ) -> (FullEmailReaderWebView.Coordinator, LayoutAwareWKWebView, CIDSchemeHandler) {
         let reader = makeReader(adopter: adopter)
-        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: paintConfirmer)
+        let coordinator = FullEmailReaderWebView.Coordinator(reader, paintConfirmer: paintConfirmer, imageProber: imageProber)
         let cidHandler = CIDSchemeHandler(message: reader.message)
         coordinator.cidHandler = cidHandler
         let webView = LayoutAwareWKWebView(
@@ -216,6 +234,10 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         XCTAssertEqual(coordinator.lastLoadedContent, reader.htmlContent, "Precondition: the reader loaded")
         return (coordinator, webView, cidHandler)
     }
+}
+
+private struct DrawableImageProber: FullEmailReaderImageProbing {
+    func brokenSources(in webView: WKWebView, candidates: [String], documentID: String) async -> [String] { [] }
 }
 
 /// Never answers, as a snapshot still in flight.
