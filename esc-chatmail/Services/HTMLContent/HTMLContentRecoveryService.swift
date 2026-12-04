@@ -73,6 +73,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     /// handle when the timed wrapper returns.
     private var deadlineWorkTasks: [UUID: Task<RecoveryAttemptResult, Never>] = [:]
     private var noHTMLMisses: [RecoveryKey: Date] = [:]
+    private var forwardSources = GmailAttachmentSource.Requests<RecoveryKey>()
     private var acceptsAccountWork = true
     private var accountGeneration: UInt64 = 0
     private let noHTMLMissCacheTTL: TimeInterval
@@ -133,6 +134,17 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
             generation.value == accountGeneration
     }
 
+    /// Join the same fetch as every HTML caller. A forward can use the MIME
+    /// tree even if fetching the separate HTML body part subsequently fails.
+    func recoverBodyForForwarding(messageId: String) async -> GmailAttachmentSource? {
+        guard acceptsAccountWork, let htmlGeneration = contentHandler.captureAccountGeneration() else { return nil }
+        let key = RecoveryKey(messageId: messageId, accountGeneration: accountGeneration)
+        let request = forwardSources.begin(for: key)
+        _ = await recoverHTMLContent(messageId: messageId)
+        let source = forwardSources.finish(request, for: key).source
+        return isCurrent(key, htmlGeneration: htmlGeneration) ? source : nil
+    }
+
     private func recoverHTMLContent(
         messageId: String,
         expectedAccountGeneration: HTMLContentRecoveryAccountGeneration?
@@ -179,6 +191,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
         acceptsAccountWork = false
         accountGeneration &+= 1
         noHTMLMisses.removeAll()
+        forwardSources = .init()
         let activeTasks = Array(recoveryTasks.values)
         let activeDeadlineTasks = Array(deadlineWorkTasks.values)
         activeTasks.forEach { $0.cancel() }
@@ -196,6 +209,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     func reopenAccountWork() {
         accountGeneration &+= 1
         noHTMLMisses.removeAll()
+        forwardSources = .init()
         acceptsAccountWork = true
     }
 
@@ -311,7 +325,7 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
             // 1. Fetch full message from Gmail API
             let apiClient = await gmailAPIClientProvider()
             let gmailMessage = try await apiClient.getMessage(id: messageId, format: "full")
-            guard isCurrent(key, htmlGeneration: htmlGeneration) else {
+            guard gmailMessage.id == messageId, isCurrent(key, htmlGeneration: htmlGeneration) else {
                 return .failed
             }
             OriginalEmailTelemetry.log(
@@ -341,6 +355,17 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
                 )
                 Log.debug("No HTML body found for message \(messageId)", category: .ui)
                 return .failed
+            }
+
+            if !Task.isCancelled {
+                forwardSources.record(GmailAttachmentSource(payload: payload), for: key)
+            }
+            defer {
+                // A forward can join after the full GET while the HTML body is
+                // still loading. Only an interested caller walks the tree.
+                if !Task.isCancelled, isCurrent(key, htmlGeneration: htmlGeneration) {
+                    forwardSources.record(GmailAttachmentSource(payload: payload), for: key)
+                }
             }
 
             // The body sync stores comes first (`MIMEBodyExtractor`, the walk

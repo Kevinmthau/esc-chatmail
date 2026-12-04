@@ -45,7 +45,7 @@ final class SyncDurabilityV3MigrationTests: XCTestCase {
         let momd = try modelDirectory()
         let versions = [
             "ESCChatmail", "ESCChatmail 2", "ESCChatmail 3", "ESCChatmail 4", "ESCChatmail 5", "ESCChatmail 6", "ESCChatmail 7",
-            "ESCChatmail 8", "ESCChatmail 9", "ESCChatmail 10"
+            "ESCChatmail 8", "ESCChatmail 9", "ESCChatmail 10", "ESCChatmail 11"
         ]
         for version in versions {
             let url = momd.appendingPathComponent(version).appendingPathExtension("mom")

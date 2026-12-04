@@ -38,7 +38,7 @@ final class GmailMessageBuilder {
     // Body
     private var bodyText: String? = "This is the plain text body."
     private var bodyHtml: String?
-    private var attachments: [(filename: String, mimeType: String, attachmentId: String)] = []
+    private var attachments: [(filename: String, mimeType: String, attachmentId: String, size: Int)] = []
 
     // MARK: - Fluent Setters
 
@@ -174,9 +174,9 @@ final class GmailMessageBuilder {
         return self
     }
 
-    func withAttachment(filename: String, mimeType: String = "application/octet-stream", attachmentId: String? = nil) -> Self {
+    func withAttachment(filename: String, mimeType: String = "application/octet-stream", attachmentId: String? = nil, size: Int = 0) -> Self {
         let attId = attachmentId ?? UUID().uuidString
-        attachments.append((filename: filename, mimeType: mimeType, attachmentId: attId))
+        attachments.append((filename: filename, mimeType: mimeType, attachmentId: attId, size: size))
         return self
     }
 
@@ -276,7 +276,7 @@ final class GmailMessageBuilder {
 
         // Attachment parts
         for (index, attachment) in attachments.enumerated() {
-            let attachmentBody = MessageBody(size: 0, data: nil, attachmentId: attachment.attachmentId)
+            let attachmentBody = MessageBody(size: attachment.size, data: nil, attachmentId: attachment.attachmentId)
             let attachmentPart = MessagePart(
                 partId: String(index + 1),
                 mimeType: attachment.mimeType,

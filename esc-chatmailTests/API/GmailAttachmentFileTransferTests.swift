@@ -146,6 +146,16 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
     }
 
+    func testDownloadAttachmentFile_invalidAttachmentTokenIsARejectedIdentity() async throws {
+        StubURLProtocol.script = [.data(400, Data(#"{"error": {"code": 400, "message": "Invalid attachment token"}}"#.utf8))]
+        do {
+            _ = try await makeClient().downloadAttachmentFile(messageId: "m", attachmentId: "old", into: directory)
+            XCTFail("Expected notFound")
+        } catch APIError.notFound {
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+    }
+
     func testDownloadAttachmentFile_anUndecodableBody_isInvalidData_andLeavesNothing() async throws {
         StubURLProtocol.script = [.data(200, Data(#"{"size": 3}"#.utf8))]
         let client = makeClient()

@@ -1101,6 +1101,19 @@ final class MessageProcessorTests: XCTestCase {
 
     // MARK: - Attachment Extraction
 
+    func testDuplicateMIMEPartIDsKeepAttachmentRowsWithoutInferringIdentityOrOrder() throws {
+        func file(token: String) -> MessagePart {
+            MessagePart(partId: "1", mimeType: "application/pdf", filename: "report.pdf", headers: nil,
+                        body: MessageBody(size: 5, data: nil, attachmentId: token), parts: nil)
+        }
+        let payload = MessagePart(partId: "", mimeType: "multipart/mixed", filename: nil, headers: nil, body: nil,
+                                  parts: [file(token: "z"), file(token: "a")])
+        let files = MessageProcessor.extractAttachments(from: payload)
+        XCTAssertEqual(files.map(\.id), ["z", "a"])
+        XCTAssertTrue(files.allSatisfy { $0.sourcePosition == nil })
+        XCTAssertNil(GmailAttachmentSource(payload: payload))
+    }
+
     func testProcessGmailMessage_extractsInlineDataAttachmentWithoutAttachmentId() async throws {
         let inlineImageData = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2foAAAAASUVORK5CYII="))
         let message = makeMultipartMessage(

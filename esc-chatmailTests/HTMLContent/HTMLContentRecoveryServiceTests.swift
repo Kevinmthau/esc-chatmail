@@ -2,6 +2,42 @@ import XCTest
 @testable import esc_chatmail
 
 final class HTMLContentRecoveryServiceTests: XCTestCase {
+    func testForwardRecoverySharesTheHTMLFetchAndReturnsOrderedSourceIdentities() async throws {
+        let id = UUID().uuidString
+        let api = MockGmailAPIClient()
+        api.artificialDelay = 0.03
+        api.getMessageResponses[id] = GmailMessageBuilder().withId(id).withBodyHtml("<p>Forward this original.</p>")
+            .withAttachment(filename: "same.pdf", mimeType: "application/pdf", attachmentId: "z", size: 4)
+            .withAttachment(filename: "same.pdf", mimeType: "application/pdf", attachmentId: "a", size: 4).build()
+        let handler = HTMLContentHandler()
+        defer { handler.deleteHTML(for: id) }
+        let service = HTMLContentRecoveryService(gmailAPIClientProvider: { api }, contentHandler: handler)
+        async let html = service.recoverHTMLContent(messageId: id)
+        async let source = service.recoverBodyForForwarding(messageId: id)
+        let recovered = await (html, source)
+        XCTAssertEqual(recovered.0, "<p>Forward this original.</p>")
+        XCTAssertEqual(recovered.1?.parts.map(\.partID), ["1", "2"])
+        XCTAssertEqual(recovered.1?.parts.map(\.attachmentID), ["z", "a"])
+        XCTAssertEqual(api.getMessageCalledFormats, ["full"])
+        XCTAssertEqual(api.getAttachmentCallCount, 0)
+    }
+
+    func testForwardRecoveryKeepsTheReadMIMETreeWhenTheBodyDownloadTimesOut() async throws {
+        let id = UUID().uuidString
+        let api = MockGmailAPIClient()
+        let file = MessagePart(partId: "1", mimeType: "application/pdf", filename: "file.pdf", headers: nil,
+                               body: MessageBody(size: 5, data: nil, attachmentId: "file"), parts: nil)
+        api.getMessageResponses[id] = makeHTMLAttachmentMessage(id: id, attachmentId: "html", extraParts: [file])
+        api.getAttachmentOperation = { _, _ in
+            try await Task.sleep(for: .seconds(5))
+            return Data()
+        }
+        let service = HTMLContentRecoveryService(gmailAPIClientProvider: { api }, recoveryNetworkTimeout: 0.2)
+        let source = await service.recoverBodyForForwarding(messageId: id)
+        XCTAssertEqual(source?.parts.map(\.attachmentID), ["file"])
+        XCTAssertEqual(api.getMessageCalledFormats, ["full"])
+    }
+
     func testRecoverHTMLContent_concurrentCallsShareSingleRecoveryAndReturnHTML() async {
         let messageId = "html-recovery-concurrent-\(UUID().uuidString)"
         let attachmentId = "html-body-\(UUID().uuidString)"
@@ -1005,7 +1041,8 @@ final class HTMLContentRecoveryServiceTests: XCTestCase {
     private func makeHTMLAttachmentMessage(
         id: String,
         attachmentId: String,
-        htmlPartHeaders: [MessageHeader]? = nil
+        htmlPartHeaders: [MessageHeader]? = nil,
+        extraParts: [MessagePart] = []
     ) -> GmailMessage {
         let plainText = "Fallback plain text body"
 
@@ -1051,7 +1088,7 @@ final class HTMLContentRecoveryServiceTests: XCTestCase {
                         ),
                         parts: nil
                     )
-                ]
+                ] + extraParts
             ),
             sizeEstimate: plainText.count
         )

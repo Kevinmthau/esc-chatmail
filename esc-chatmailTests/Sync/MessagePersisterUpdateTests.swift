@@ -2261,6 +2261,135 @@ final class MessagePersisterUpdateTests: XCTestCase {
         XCTAssertNil(conversation.latestInboxDate)
     }
 
+    private func refetchAttachments(storedIDs: [String], incomingIDs: [String]) async -> Message {
+        let conversation = ConversationBuilder.simple(in: context)
+        let message = MessageBuilder().withId(UUID().uuidString).inConversation(conversation).withAttachments().build(in: context)
+        for id in storedIDs {
+            _ = AttachmentBuilder().withId(id).withFilename("file.pdf").withMimeType("application/pdf")
+                .withByteSize(5).forMessage(message).build(in: context)
+        }
+        let processed = ProcessedMessage(
+            id: message.id, gmThreadId: message.gmThreadId, snippet: message.snippet,
+            cleanedSnippet: message.cleanedSnippet, internalDate: message.internalDate,
+            headers: ProcessedHeaders(), htmlBody: nil, plainTextBody: message.bodyText,
+            labelIds: [], isUnread: message.isUnread, isNewsletter: message.isNewsletter,
+            hasAttachments: true, attachmentInfo: incomingIDs.map {
+                AttachmentInfo(id: $0, filename: "file.pdf", mimeType: "application/pdf", size: 5, contentId: nil)
+            }
+        )
+        _ = await persister.updateExistingMessage(processed, labelIds: nil, in: context)
+        return message
+    }
+
+    func testUpdateExistingMessage_refetchedPartUnderNewAttachmentID_addsNoRow() async throws {
+        let message = await refetchAttachments(storedIDs: ["old"], incomingIDs: ["new"])
+        XCTAssertEqual(message.attachmentsArray.count, 1)
+        XCTAssertEqual(message.attachmentsArray.first?.id, "old")
+        try context.save()
+        let api = MockGmailAPIClient()
+        api.getMessageResponses[message.id] = GmailMessageBuilder().withId(message.id)
+            .withAttachment(filename: "file.pdf", mimeType: "application/pdf", attachmentId: "new", size: 5).build()
+        let bytes = Data("fresh".utf8)
+        api.attachmentResponses["\(message.id):new"] = bytes
+        let downloader = AttachmentDownloader(apiClient: api)
+        let row = try XCTUnwrap(message.attachmentsForForwarding.first)
+        let restored = await downloader.downloadAttachmentData(
+            attachmentObjectID: row.objectID, messageId: message.id, in: testStack.newBackgroundContext()
+        )
+        defer { AttachmentPaths.deleteFile(at: AttachmentPaths.originalPath(messageId: message.id, attachmentId: "old", ext: "pdf")) }
+        XCTAssertEqual(restored, bytes)
+        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), ["old", "new"])
+        XCTAssertEqual(api.getMessageCallCount, 1)
+    }
+
+    func testUpdateExistingMessage_refetchOfTwoEqualMetadataParts_keepsTwoRows() async {
+        let message = await refetchAttachments(storedIDs: ["old1", "old2"], incomingIDs: ["new1", "new2"])
+        XCTAssertEqual(message.attachmentsArray.count, 2)
+        XCTAssertEqual(Set(message.attachmentsArray.compactMap(\.id)), Set(["old1", "old2"]))
+    }
+
+    func testRefetchedAmbiguousTokens_neverDownloadTheWrongBytes() async throws {
+        let message = await refetchAttachments(storedIDs: ["old1", "old2"], incomingIDs: ["new1", "new2"])
+        try context.save()
+        let api = MockGmailAPIClient()
+        api.getMessageResponses[message.id] = GmailMessageBuilder().withId(message.id)
+            .withAttachment(filename: "file.pdf", mimeType: "application/pdf", attachmentId: "new1", size: 5)
+            .withAttachment(filename: "file.pdf", mimeType: "application/pdf", attachmentId: "new2", size: 5).build()
+        api.attachmentResponses["\(message.id):new1"] = Data("first".utf8)
+        api.attachmentResponses["\(message.id):new2"] = Data("other".utf8)
+        let row = try XCTUnwrap(message.attachmentsForForwarding.first)
+        let downloader = AttachmentDownloader(apiClient: api)
+        let bytes = await downloader.downloadAttachmentData(
+            attachmentObjectID: row.objectID, messageId: message.id, in: testStack.newBackgroundContext()
+        )
+        XCTAssertNil(bytes)
+        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), ["old1"])
+        XCTAssertEqual(message.attachmentsForForwarding.count, 2)
+    }
+
+    func testUpdateExistingMessage_moreEqualPartsThanStoredRows_addsTheSurplus() async {
+        let message = await refetchAttachments(storedIDs: ["old"], incomingIDs: ["new1", "new2"])
+        XCTAssertEqual(message.attachmentsArray.count, 2)
+    }
+
+    func testUpdateExistingMessage_reservesIDsAppearingLaterInSource() async {
+        let message = await refetchAttachments(storedIDs: ["retained"], incomingIDs: ["new", "retained"])
+        XCTAssertEqual(Set(message.attachmentsArray.compactMap(\.id)), Set(["new", "retained"]))
+    }
+
+    func testUpdateExistingMessage_refetchPreservesDownloadedFileIdentity() async throws {
+        let messageID = UUID().uuidString
+        let path = AttachmentPaths.originalPath(messageId: messageID, attachmentId: "old", ext: "pdf")
+        let bytes = Data("bytes".utf8)
+        AttachmentPaths.setupDirectories()
+        XCTAssertTrue(AttachmentPaths.saveData(bytes, to: path))
+        defer { AttachmentPaths.deleteFile(at: path) }
+        let conversation = ConversationBuilder.simple(in: context)
+        let message = MessageBuilder().withId(messageID).inConversation(conversation).withAttachments().build(in: context)
+        let row = AttachmentBuilder().withId("old").withFilename("file.pdf").withMimeType("application/pdf")
+            .withByteSize(5).withLocalURL(path).downloaded().forMessage(message).build(in: context)
+        let processed = ProcessedMessage(
+            id: message.id, gmThreadId: message.gmThreadId, snippet: message.snippet,
+            cleanedSnippet: message.cleanedSnippet, internalDate: message.internalDate,
+            headers: ProcessedHeaders(), htmlBody: nil, plainTextBody: message.bodyText,
+            labelIds: [], isUnread: message.isUnread, isNewsletter: message.isNewsletter,
+            hasAttachments: true, attachmentInfo: [
+                AttachmentInfo(id: "new", filename: "file.pdf", mimeType: "application/pdf", size: 5, contentId: nil)
+            ]
+        )
+        _ = await persister.updateExistingMessage(processed, labelIds: nil, in: context)
+        XCTAssertEqual(message.attachmentsArray.count, 1)
+        XCTAssertEqual(row.id, "old")
+        XCTAssertEqual(row.readableLocalURLValue, path)
+        XCTAssertEqual(AttachmentPaths.loadData(from: row.readableLocalURLValue), bytes)
+
+        // A later eviction leaves only the old storage key. Gmail rejects it,
+        // then serves the original bytes under the token in its current tree.
+        AttachmentPaths.deleteFile(at: path)
+        row.originalEvicted = true
+        try context.save()
+        let api = MockGmailAPIClient()
+        api.getMessageResponses[messageID] = GmailMessageBuilder().withId(messageID)
+            .withAttachment(filename: "file.pdf", mimeType: "application/pdf", attachmentId: "newest", size: 5).build()
+        api.attachmentResponses["\(messageID):newest"] = bytes
+        let downloader = AttachmentDownloader(
+            apiClient: api, coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        )
+        let result = await downloader.downloadAttachmentForForwarding(row)
+        XCTAssertEqual(result.attemptedTokens, ["old", "newest"])
+        let source = result.source
+        context.refresh(row, mergeChanges: true)
+        XCTAssertEqual(source?.parts.map(\.attachmentID), ["newest"])
+        XCTAssertEqual(row.gmailPartID, source?.parts.first?.partID)
+        XCTAssertEqual(row.gmailPartOrdinal?.intValue, 0)
+        XCTAssertEqual(AttachmentPaths.loadData(from: row.readableLocalURLValue), bytes)
+        XCTAssertEqual(row.readableLocalURLValue, path)
+        XCTAssertFalse(row.originalEvicted)
+        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), ["old", "newest"])
+        XCTAssertEqual(api.getMessageCalledFormats, ["full"])
+        XCTAssertEqual(message.attachmentsForForwarding.count, 1)
+    }
+
     func testUpdateExistingMessage_mergesMissingServerAttachmentsForOptimisticSentMessage() async {
         let conversation = ConversationBuilder.simple(in: context)
         let existingMessage = MessageBuilder()

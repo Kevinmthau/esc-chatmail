@@ -524,6 +524,67 @@ extension Message {
         }
     }
 
+    /// A full source read can prove that several old Gmail tokens refer to a
+    /// single MIME part. Keep unmappable rows (including local compose files)
+    /// as removable chips, after the parts whose source order is known.
+    func attachmentsForForwarding(using source: GmailAttachmentSource?) -> [Attachment] {
+        let candidates = attachmentsForForwarding
+        guard let source else {
+            guard candidates.contains(where: { $0.gmailPartID != nil }) else { return candidates }
+            let groups = Dictionary(grouping: candidates, by: \.verifiedGmailPartID)
+            var excluded = Set<NSManagedObjectID>()
+            var position: [NSManagedObjectID: Int] = [:]
+            for (id, rows) in groups where id != nil {
+                guard let preferred = ForwardAttachmentRecovery.preferredCopy(in: rows) else { continue }
+                position[preferred.objectID] = rows.compactMap { $0.gmailPartOrdinal?.intValue }.min()
+                for row in rows where row !== preferred { excluded.insert(row.objectID) }
+            }
+            // Unknown rows retain their deterministic storage-ID order after the known parts.
+            return candidates.filter { !excluded.contains($0.objectID) }.sorted {
+                position[$0.objectID, default: .max] < position[$1.objectID, default: .max]
+            }
+        }
+        guard !candidates.isEmpty else { return [] }
+        let partsByID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.attachmentID, $0) })
+        let partsByMIMEID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.partID, $0) })
+        let byMetadata = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
+        var rowsByPart: [String: [Attachment]] = [:]
+        var ambiguous: [Attachment] = []
+        for row in candidates {
+            if let proven = row.verifiedGmailPartID {
+                if let part = partsByMIMEID[proven], part.metadata == GmailAttachmentSource.Metadata(row) {
+                    rowsByPart[proven, default: []].append(row)
+                } else {
+                    ambiguous.append(row)
+                }
+            } else if let id = row.id, let part = partsByID[id] {
+                rowsByPart[part.partID, default: []].append(row)
+            } else {
+                ambiguous.append(row)
+            }
+        }
+        let ordered: [Attachment] = source.parts.compactMap { part in
+            guard let rows = rowsByPart[part.partID] else { return nil }
+            return ForwardAttachmentRecovery.preferredCopy(in: rows, currentToken: part.attachmentID)
+        }
+        guard !ambiguous.isEmpty else { return ordered }
+        // When every source part is present, an unproven preview contributes
+        // no original to the draft. Its row and thumbnail stay in the cache.
+        let complete = Set(byMetadata.compactMap { metadata, parts in
+            parts.allSatisfy { part in
+                rowsByPart[part.partID]?.contains { row in
+                    (row.gmailPartID == part.partID || row.id == part.attachmentID) && row.readableLocalURLValue != nil &&
+                        !ForwardAttachmentDownloadPolicy.needsDownload(row)
+                } == true
+            } ? metadata : nil
+        })
+        return ordered + ambiguous.filter { row in
+            if row.isLocalAttachment || !complete.contains(GmailAttachmentSource.Metadata(row)) { return true }
+            guard let original = AttachmentPaths.fullURL(for: row.localURL) else { return false }
+            return FileManager.default.fileExists(atPath: original.path)
+        }
+    }
+
     /// Type-safe accessor for bodyText (alias for consistency)
     var bodyTextValue: String? {
         bodyText
