@@ -1632,6 +1632,122 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(forwardContext.forwardedRegularAttachments.compactMap(\.localURL), [downloadedPath])
     }
 
+    func testSetMessageToForward_recoverySourceAndFetchFailureDetermineTheDraftChips() async throws {
+        for fetchSucceeds in [true, false] {
+            let stack = TestCoreDataStack()
+            let context = stack.makeMainQueueViewContext()
+            let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+            let message = MessageBuilder().withId(UUID().uuidString).withAttachments()
+                .inConversation(conversation).build(in: context)
+            message.bodyEvicted = true
+            AttachmentPaths.setupDirectories()
+            var paths: [String] = []
+            defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+            for (token, filename) in [("a", "first.pdf"), ("old", "first.pdf"), ("z", "last.pdf")] {
+                let path = AttachmentPaths.originalPath(messageId: message.id, attachmentId: token, ext: "pdf")
+                paths.append(path)
+                XCTAssertTrue(AttachmentPaths.saveData(Data(filename.utf8), to: path))
+                _ = AttachmentBuilder().withId(token).withFilename(filename).withMimeType("application/pdf")
+                    .withByteSize(Int64(filename.utf8.count)).withLocalURL(path).downloaded().forMessage(message).build(in: context)
+            }
+            try context.save()
+            let api = MockGmailAPIClient()
+            if fetchSucceeds {
+                api.getMessageResponses[message.id] = GmailMessageBuilder().withId(message.id)
+                    .withAttachment(filename: "last.pdf", mimeType: "application/pdf", attachmentId: "z", size: 8)
+                    .withAttachment(filename: "first.pdf", mimeType: "application/pdf", attachmentId: "a", size: 9).build()
+            } else {
+                api.getMessageError = URLError(.notConnectedToInternet)
+            }
+            let service = HTMLContentRecoveryService(gmailAPIClientProvider: { api })
+            let dependencies = makeChatDependencies(
+                viewContext: context, stack: stack,
+                downloadAttachmentForForwarding: { _ in XCTFail("All originals are present") },
+                recoverBodyForForwarding: { await service.recoverBodyForForwarding(messageId: $0) }
+            )
+            let viewModel = ChatViewModel(conversation: conversation, chatDependencies: dependencies)
+            viewModel.isModalShownOverApp = { false }
+            viewModel.setMessageToForward(message)
+            await viewModel.forwardPreparationTask?.value
+            guard case .forwardCompose(let draft) = viewModel.destination else { return XCTFail("Expected draft") }
+            let expected = fetchSucceeds ? ["last.pdf", "first.pdf"] : ["first.pdf", "first.pdf", "last.pdf"]
+            XCTAssertEqual(draft.forwardedRegularAttachments.map(\.filename), expected)
+            XCTAssertEqual(api.getMessageCalledFormats, ["full"])
+            XCTAssertEqual(api.getAttachmentCallCount, 0)
+        }
+    }
+
+    func testSetMessageToForward_threeSmallMissingFiles_useTwoTransferSlots() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let message = MessageBuilder().withId(UUID().uuidString).withAttachments().inConversation(conversation).build(in: context)
+        var paths: [String] = []
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        for token in ["first", "second", "third"] {
+            _ = AttachmentBuilder().withId(token).withFilename("\(token).txt").withMimeType("text/plain")
+                .withByteSize(5_120).queued().forMessage(message).build(in: context)
+            paths.append(AttachmentPaths.originalPath(messageId: message.id, attachmentId: token, ext: "txt"))
+        }
+        try context.save()
+        let api = MockGmailAPIClient()
+        let transfers = TimedForwardTransfers()
+        api.getAttachmentOperation = { _, _ in try await transfers.fetch() }
+        let downloader = AttachmentDownloader(
+            apiClient: api, coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
+        )
+        let dependencies = makeChatDependencies(
+            viewContext: context, stack: stack,
+            downloadAttachmentForForwarding: { await downloader.downloadAttachmentIfNeeded(for: $0) }
+        )
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: dependencies)
+        viewModel.isModalShownOverApp = { false }
+        let start = ContinuousClock.now
+        viewModel.setMessageToForward(message)
+        await viewModel.forwardPreparationTask?.value
+        guard case .forwardCompose(let draft) = viewModel.destination else { return XCTFail("Expected draft") }
+        let elapsed = start.duration(to: .now)
+        let peak = await transfers.peak
+        print("Synthetic forward to draft, 3 x 5 KiB, 107 ms per transfer: \(elapsed), peak \(peak)")
+        XCTAssertEqual(draft.forwardedRegularAttachments.compactMap(\.localURL).count, 3)
+        XCTAssertEqual(peak, 2)
+    }
+
+    func testSetMessageToForward_missingFiles_areAllAskedForAtOnce() async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let message = MessageBuilder().withId("parallel-forward").withAttachments()
+            .inConversation(conversation).build(in: context)
+        for id in ["first", "second", "third"] {
+            _ = AttachmentBuilder().withId(id).withFilename("\(id).pdf")
+                .withMimeType("application/pdf").queued().forMessage(message).build(in: context)
+        }
+        try context.save()
+        let started = expectation(description: "all downloads start while parked")
+        started.expectedFulfillmentCount = 3
+        let parked = ForwardParkedDownloads()
+        let dependencies = makeChatDependencies(
+            viewContext: context, stack: stack,
+            downloadAttachmentForForwarding: { attachment in
+                parked.ids.append(attachment.id ?? "")
+                started.fulfill()
+                if !parked.released {
+                    await withCheckedContinuation { parked.continuations.append($0) }
+                }
+            }
+        )
+        let viewModel = ChatViewModel(conversation: conversation, chatDependencies: dependencies)
+        viewModel.isModalShownOverApp = { true }
+        viewModel.setMessageToForward(message)
+        let preparation = try XCTUnwrap(viewModel.forwardPreparationTask)
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(Set(parked.ids), Set(["first", "second", "third"]))
+        parked.released = true
+        parked.continuations.forEach { $0.resume() }
+        await preparation.value
+    }
+
     /// A body the content eviction pass removed is fetched again before the forward's draft
     /// opens, so the forward quotes its HTML and not its plain text.
     ///
@@ -1660,7 +1776,10 @@ final class ChatViewModelTests: XCTestCase {
             viewContext: context,
             stack: stack,
             downloadAttachmentForForwarding: { _ in },
-            recoverBodyForForwarding: { recovered.ids.append($0) }
+            recoverBodyForForwarding: {
+                recovered.ids.append($0)
+                return nil
+            }
         )
         let viewModel = ChatViewModel(conversation: conversation, chatDependencies: chatDependencies)
 
@@ -1824,7 +1943,7 @@ final class ChatViewModelTests: XCTestCase {
         viewContext: NSManagedObjectContext,
         stack: TestCoreDataStack,
         downloadAttachmentForForwarding: @escaping @MainActor (Attachment) async -> Void,
-        recoverBodyForForwarding: (@MainActor (String) async -> Void)? = nil
+        recoverBodyForForwarding: (@MainActor (String) async -> GmailAttachmentSource?)? = nil
     ) -> ChatDependencies {
         let base = makeDependencies(
             authSession: makeTestAuthSession(userEmail: "me@example.com")
@@ -4795,4 +4914,24 @@ private enum MockChatSendError: Error {
 @MainActor
 private final class ForwardDownloadRequests {
     var ids: [String] = []
+}
+
+@MainActor
+private final class ForwardParkedDownloads {
+    var ids: [String] = []
+    var continuations: [CheckedContinuation<Void, Never>] = []
+    var released = false
+}
+
+private actor TimedForwardTransfers {
+    private var active = 0
+    private(set) var peak = 0
+
+    func fetch() async throws -> Data {
+        active += 1
+        peak = max(peak, active)
+        defer { active -= 1 }
+        try await Task.sleep(for: .milliseconds(107))
+        return Data(repeating: 0x61, count: 5_120)
+    }
 }

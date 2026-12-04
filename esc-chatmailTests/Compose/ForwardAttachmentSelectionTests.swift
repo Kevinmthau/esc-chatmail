@@ -4,6 +4,74 @@ import XCTest
 
 @MainActor
 final class ForwardAttachmentSelectionTests: XCTestCase {
+    func testOneSourcePartAndTwoLegacyRows_forwardOnePart() throws {
+        let (message, paths) = try makeStoredFiles([("old", "AAAA"), ("current", "AAAA")])
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        let source = try makeSource(["current"])
+        let rows = message.attachmentsForForwarding(using: source)
+        XCTAssertEqual(rows.compactMap(\.id), ["current"])
+        XCTAssertEqual(try exportedAttachmentBytes(rows), [Data("AAAA".utf8)])
+        XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 2)
+    }
+
+    func testTwoIntentionalPartsWithIdenticalBytes_forwardBothInMIMEOrder() throws {
+        let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "AAAA")])
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        let source = try makeSource(["z", "a"])
+        let rows = message.attachmentsForForwarding(using: source)
+        XCTAssertEqual(rows.compactMap(\.id), ["z", "a"])
+        XCTAssertEqual(try exportedAttachmentBytes(rows),
+                       [Data("AAAA".utf8), Data("AAAA".utf8)])
+    }
+
+    func testEqualMetadataDifferentBytesAndUnmappedCandidate_preserveAll() throws {
+        let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "BBBB"), ("unmapped", "CCCC")])
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        let source = try makeSource(["z", "a"])
+        let rows = message.attachmentsForForwarding(using: source)
+        XCTAssertEqual(rows.compactMap(\.id), ["z", "a", "unmapped"])
+        XCTAssertEqual(try exportedAttachmentBytes(rows),
+                       ["BBBB", "AAAA", "CCCC"].map { Data($0.utf8) })
+    }
+
+    private func exportedAttachmentBytes(_ rows: [Attachment]) throws -> [Data] {
+        let files = try rows.map { row in
+            AttachmentData(data: try XCTUnwrap(AttachmentPaths.loadData(from: row.readableLocalURLValue)),
+                           filename: row.filename, mimeType: row.mimeType)
+        }
+        let mime = MimeBuilder.buildMultipartMessage(to: ["to@example.test"], from: "from@example.test", fromName: nil,
+                                                     body: "Forward", subject: nil, inReplyTo: nil, references: [], attachments: files)
+        return try String(decoding: mime, as: UTF8.self).components(separatedBy: "Content-Disposition: attachment;")
+            .dropFirst().map { part in
+                let payload = try XCTUnwrap(part.components(separatedBy: "\r\n\r\n").dropFirst().first)
+                return try XCTUnwrap(Data(base64Encoded: payload.components(separatedBy: "\r\n")[0]))
+            }
+    }
+
+    private func makeSource(_ tokens: [String]) throws -> GmailAttachmentSource {
+        let builder = GmailMessageBuilder()
+        for token in tokens {
+            _ = builder.withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: token, size: 4)
+        }
+        return try XCTUnwrap(GmailAttachmentSource(payload: XCTUnwrap(builder.build().payload)))
+    }
+
+    private func makeStoredFiles(_ files: [(String, String)]) throws -> (Message, [String]) {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let message = MessageBuilder().withId(UUID().uuidString).build(in: context)
+        AttachmentPaths.setupDirectories()
+        let paths = files.map { id, contents in
+            let path = AttachmentPaths.originalPath(messageId: message.id, attachmentId: id, ext: "pdf")
+            XCTAssertTrue(AttachmentPaths.saveData(Data(contents.utf8), to: path))
+            _ = AttachmentBuilder().withId(id).withFilename("report.pdf").withMimeType("application/pdf")
+                .withByteSize(4).withLocalURL(path).downloaded().forMessage(message).build(in: context)
+            return path
+        }
+        try context.save()
+        return (message, paths)
+    }
+
     func testForwardPreservesDifferentPartsWithMatchingMetadataAndDifferentBytes() throws {
         let stack = TestCoreDataStack()
         let context = stack.makeMainQueueViewContext()

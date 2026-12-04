@@ -1,6 +1,5 @@
 import Foundation
 import CoreData
-import CryptoKit
 
 /// `@unchecked Sendable`: all stored state is immutable (`let`) and Sendable, so instances
 /// are safe to share across concurrency domains. Kept non-final so tests can subclass and
@@ -104,7 +103,7 @@ class MessageProcessor: @unchecked Sendable {
         // it is the bubble's cue to recover HTML for a row with no body.
         // `extractAttachments` leaves body parts out.
         processedMessage.hasAttachments = checkForAttachments(in: payload)
-        processedMessage.attachmentInfo = extractAttachments(from: payload)
+        processedMessage.attachmentInfo = Self.extractAttachments(from: payload)
         if !processedMessage.attachmentInfo.isEmpty {
             processedMessage.hasAttachments = true
         }
@@ -1014,119 +1013,55 @@ class MessageProcessor: @unchecked Sendable {
         return false
     }
     
-    private func extractAttachments(from part: MessagePart) -> [AttachmentInfo] {
+    private static func extractAttachments(from payload: MessagePart) -> [AttachmentInfo] {
         var attachments: [AttachmentInfo] = []
-        var seenIds: Set<String> = []
-        var seenInlineFingerprints: Set<String> = []
-
-        func traverse(_ part: MessagePart) {
-            let trimmedFilename = part.filename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let mimeType = part.mimeType ?? "application/octet-stream"
-
-            // Extract Content-ID header for inline attachments (cid: URLs)
-            // Content-ID format is typically: <unique-id@domain.com>
-            // We strip the angle brackets for matching against cid: URLs
-            let contentId = part.headers?.first(where: { $0.name.lowercased() == "content-id" })?.value
-                .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-
-            // Only process actual file parts, not multipart containers.
-            // Also skip duplicate attachment IDs.
-            //
-            // A body is not a file. Gmail serves a text part over about 25 KB
-            // by attachmentId, as it does a file, and the body walk follows
-            // that indirection (`fetchLargeBodyContent`); taken for a file it
-            // became an `attachment.html` or `.txt` card that the post-sync
-            // sweep downloaded a second time (architecture review
-            // gap-message-shape-extremes#3). So a text/html or text/plain part
-            // with no filename and no `attachment` disposition is never one,
-            // whether or not the walk took it for the body, as on web
-            // (`isServerAttachmentPart`, which reads `mimeType` alone where
-            // this also reads the Content-Type header). A nameless text/calendar part is
-            // still a file (it drives the invite and reservation cards), and
-            // `hasAttachments`, which counts any attachmentId, is left as it is.
-            if let attachmentId = part.body?.attachmentId,
-               !(part.mimeType?.hasPrefix("multipart/") ?? false),
-               MIMEBodyExtractor.bodyLeafKind(of: part) == nil,
-               !seenIds.contains(attachmentId) {
-                seenIds.insert(attachmentId)
-
-                let attachment = AttachmentInfo(
-                    id: attachmentId,
-                    filename: resolvedAttachmentFilename(from: trimmedFilename, mimeType: mimeType),
-                    mimeType: mimeType,
-                    size: part.body?.size ?? 0,
-                    contentId: contentId,
-                    inlineData: nil
-                )
-                attachments.append(attachment)
-            } else if !(part.mimeType?.hasPrefix("multipart/") ?? false),
-                      let encodedData = part.body?.data,
-                      shouldTreatInlineDataPartAsAttachment(part, trimmedFilename: trimmedFilename, contentId: contentId),
-                      let decodedData = TransferEncodingDecoder.gmailBodyBytes(encodedData) {
-                let size = part.body?.size ?? decodedData.count
-                let inlineFingerprint = "\(part.partId ?? "")|\(trimmedFilename)|\(mimeType)|\(contentId ?? "")|\(size)"
-                if !seenInlineFingerprints.contains(inlineFingerprint) {
-                    seenInlineFingerprints.insert(inlineFingerprint)
-
-                    // Deterministic ID so re-syncing won't create duplicates
-                    // (the update path deduplicates by attachment ID).
-                    let fingerprintData = Data(inlineFingerprint.utf8)
-                    let hash = SHA256.hash(data: fingerprintData)
-                    let hashHex = hash.prefix(16).map { String(format: "%02x", $0) }.joined()
-                    let attachment = AttachmentInfo(
-                        id: "local_inline_\(hashHex)",
-                        filename: resolvedAttachmentFilename(from: trimmedFilename, mimeType: mimeType),
-                        mimeType: mimeType,
-                        size: size,
-                        contentId: contentId,
-                        inlineData: decodedData
-                    )
-                    attachments.append(attachment)
-                }
-            }
-
-            if let parts = part.parts {
-                for subpart in parts {
-                    traverse(subpart)
-                }
+        var seenIDs = Set<String>()
+        visitAttachmentParts(in: payload, includeInlineBytes: true) { _, info in
+            if seenIDs.insert(info.id).inserted {
+                attachments.append(info)
             }
         }
-
-        traverse(part)
-
         return attachments
     }
 
-    private func shouldTreatInlineDataPartAsAttachment(
-        _ part: MessagePart,
-        trimmedFilename: String,
-        contentId: String?
-    ) -> Bool {
-        let contentDisposition = part.headers?
-            .first(where: { $0.name.lowercased() == "content-disposition" })?
-            .value
-            .lowercased() ?? ""
-
-        let hasAttachmentDisposition = contentDisposition.contains("attachment")
-        let hasInlineDisposition = contentDisposition.contains("inline")
-        let isInlineCIDImage = (part.mimeType?.lowercased().hasPrefix("image/") ?? false) && (contentId?.isEmpty == false)
-
-        if hasAttachmentDisposition {
-            return true
+    /// Sync and recovery must agree on which MIME leaves are files. Recovery
+    /// needs their identities and order, so it skips decoding embedded files
+    /// whenever Gmail already supplied their size.
+    static func visitAttachmentParts(
+        in part: MessagePart,
+        includeInlineBytes: Bool,
+        visit: (MessagePart, AttachmentInfo) -> Void
+    ) {
+        let filename = part.filename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mimeType = part.mimeType ?? "application/octet-stream"
+        let contentId = part.headers?.first { $0.name.lowercased() == "content-id" }?.value
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        if !mimeType.hasPrefix("multipart/") {
+            let resolvedFilename = resolvedAttachmentFilename(from: filename, mimeType: mimeType)
+            // Gmail also serves large text bodies by attachment ID. The body walk
+            // owns those leaves even when their bytes are fetched separately.
+            if let token = part.body?.attachmentId, MIMEBodyExtractor.bodyLeafKind(of: part) == nil {
+                visit(part, AttachmentInfo(id: token, filename: resolvedFilename, mimeType: mimeType,
+                                           size: part.body?.size ?? 0, contentId: contentId))
+            } else if let encoded = part.body?.data,
+                      AttachmentPaths.shouldTreatInlineDataPartAsAttachment(part, trimmedFilename: filename, contentId: contentId) {
+                let decode = includeInlineBytes || part.body?.size == nil
+                let bytes = decode ? TransferEncodingDecoder.gmailBodyBytes(encoded) : nil
+                if let size = part.body?.size ?? bytes?.count, !decode || bytes != nil {
+                    let id = AttachmentPaths.synthesizedInlineAttachmentID(
+                        partId: part.partId, trimmedFilename: filename, mimeType: mimeType, contentId: contentId, size: size
+                    )
+                    visit(part, AttachmentInfo(id: id, filename: resolvedFilename, mimeType: mimeType,
+                                               size: size, contentId: contentId, inlineData: includeInlineBytes ? bytes : nil))
+                }
+            }
         }
-
-        if !trimmedFilename.isEmpty {
-            return true
+        for child in part.parts ?? [] {
+            visitAttachmentParts(in: child, includeInlineBytes: includeInlineBytes, visit: visit)
         }
-
-        if hasInlineDisposition && contentId?.isEmpty == false {
-            return true
-        }
-
-        return isInlineCIDImage
     }
 
-    private func resolvedAttachmentFilename(from trimmedFilename: String, mimeType: String) -> String {
+    private static func resolvedAttachmentFilename(from trimmedFilename: String, mimeType: String) -> String {
         guard !trimmedFilename.isEmpty else {
             let ext = AttachmentPaths.fileExtension(for: mimeType)
             return "attachment.\(ext)"

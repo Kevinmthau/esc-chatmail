@@ -248,7 +248,7 @@ struct AttachmentPaths {
         return "local_inline_\(hashHex)"
     }
 
-    private static func shouldTreatInlineDataPartAsAttachment(
+    static func shouldTreatInlineDataPartAsAttachment(
         _ part: MessagePart,
         trimmedFilename: String,
         contentId: String?

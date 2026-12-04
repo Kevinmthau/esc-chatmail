@@ -61,6 +61,7 @@ enum SynthesizedInlineAttachmentRecovery {
         storeClone: @escaping @Sendable (String, String) -> AttachmentWriteResult = { source, destination in
             AttachmentPaths.storeClone(ofFileAt: source, at: destination)
         },
+        didReadPayload: @escaping @Sendable (MessagePart) async -> Void = { _ in },
         requestedFoundNoRoom: @escaping @Sendable () -> Void = {}
     ) async -> Data? {
         guard requestedAttachmentId.hasPrefix("local_inline_"), isActive() else {
@@ -74,6 +75,10 @@ enum SynthesizedInlineAttachmentRecovery {
             )
             guard isActive(), gmailMessage.id == messageId else {
                 return nil
+            }
+
+            if let payload = gmailMessage.payload {
+                await didReadPayload(payload)
             }
 
             let recoveredPayloads = AttachmentPaths.synthesizedInlinePayloads(
@@ -418,6 +423,8 @@ final class AttachmentDownloader: ObservableObject {
         var data: Data?
     }
 
+    private var forwardSources = GmailAttachmentSource.Requests<String>()
+
     private var activeDownloadOperations: [UUID: DownloadOperation] = [:]
     private var activeSynthesizedInlineRecoveries: [String: SynthesizedInlineRecoveryOperation] = [:]
     private var activeDownloadWaiters: [
@@ -535,6 +542,7 @@ final class AttachmentDownloader: ObservableObject {
         downloadProgressByKey.removeAll()
         activeDownloadKeys.removeAll()
         spaceRefusedKeys.removeAll()
+        forwardSources = .init()
         let waiters = activeDownloadWaiters.values.flatMap { $0.values }
         activeDownloadWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -618,6 +626,7 @@ final class AttachmentDownloader: ObservableObject {
     /// refused until `reopenAdmission()` lets the next account's downloads in.
     func cancelAndAwaitAllDownloads() async {
         acceptsNewDownloads = false
+        forwardSources = .init()
         let operations = Array(activeDownloadOperations.values)
         operations.forEach {
             $0.generation.cancel()
@@ -895,12 +904,13 @@ final class AttachmentDownloader: ObservableObject {
 
         let attachmentInfo = await context.perform {
             guard let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment else {
-                return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0), restoresEvictedOriginal: false)
+                return (mimeType: "application/octet-stream", filename: "", byteSize: Int64(0), contentID: nil as String?, restoresEvictedOriginal: false)
             }
             return (
                 mimeType: attachmentInContext.mimeType,
                 filename: attachmentInContext.filename,
                 byteSize: attachmentInContext.byteSize,
+                contentID: attachmentInContext.contentId,
                 restoresEvictedOriginal: attachmentInContext.isEvictedOriginalBesideItsPreview
             )
         }
@@ -963,11 +973,31 @@ final class AttachmentDownloader: ObservableObject {
                 transfer = .success(try await AttachmentTransferDeadline.run(
                     seconds: transferDeadline(attachmentInfo.byteSize)
                 ) {
-                    try await apiClient.downloadAttachmentFile(
-                        messageId: messageId,
-                        attachmentId: attachmentId,
-                        into: attachmentsDirectory
-                    )
+                    do {
+                        return try await apiClient.downloadAttachmentFile(
+                            messageId: messageId, attachmentId: attachmentId, into: attachmentsDirectory
+                        )
+                    } catch let error as APIError {
+                        guard case .notFound = error else { throw error }
+                        // Gmail rotates download IDs across reads. Keep the row and its files
+                        // under their original key. Only a unique current part can replace a
+                        // rejected token; never substitute an equal-size sibling's bytes.
+                        try Task.checkCancellation()
+                        let message = try await apiClient.getMessage(id: messageId, format: "full")
+                        let metadata = GmailAttachmentSource.Metadata(
+                            filename: attachmentInfo.filename, mimeType: attachmentInfo.mimeType,
+                            size: attachmentInfo.byteSize, contentID: attachmentInfo.contentID
+                        )
+                        guard message.id == messageId, let payload = message.payload,
+                              let source = GmailAttachmentSource(payload: payload) else { throw error }
+                        await self.recordForwardSource(source, messageID: messageId, generation: generation)
+                        guard let token = source.uniqueDownloadToken(for: metadata),
+                              token != attachmentId else { throw error }
+                        try Task.checkCancellation()
+                        return try await apiClient.downloadAttachmentFile(
+                            messageId: messageId, attachmentId: token, into: attachmentsDirectory
+                        )
+                    }
                 })
             } catch {
                 transfer = .failure(error)
@@ -1143,6 +1173,9 @@ final class AttachmentDownloader: ObservableObject {
                     return false
                 }
 
+                context.refresh(attachmentInContext, mergeChanges: true)
+                guard attachmentInContext.id == attachmentId else { return false }
+
                 if restoresEvictedOriginal {
                     // The original is back beside its preview: the row stays `downloaded` with its
                     // preview, and a write that failed leaves it as it was, drawn from that preview.
@@ -1246,7 +1279,7 @@ final class AttachmentDownloader: ObservableObject {
             // Rollback any partial download artifacts to prevent orphaned files
             await rollBack(exactOriginalPath: nil)
 
-            // One call of the client, whose retry engine is the single retry owner
+            // One call per download token; the client is the single retry owner
             // (`performRetryingRequest`: the 401 refresh, the 429 pacing, the transport
             // retries). Until 2026-11-27 a second loop here re-ran the whole download
             // twice more, 2 s and 4 s apart, so a large attachment on a slow link made
@@ -1260,6 +1293,8 @@ final class AttachmentDownloader: ObservableObject {
             await context.perform {
                 guard !generation.isCancelled else { return }
                 if let attachmentInContext = try? context.existingObject(with: attachmentObjectID) as? Attachment {
+                    context.refresh(attachmentInContext, mergeChanges: true)
+                    guard attachmentInContext.id == attachmentId else { return }
                     // An evicted original that could not be fetched is still drawn from its
                     // preview: the row stays `downloaded` and evicted, never `.failed`, which
                     // would show a failed card for a photo the chat had no need of the original
@@ -1316,6 +1351,9 @@ final class AttachmentDownloader: ObservableObject {
                     },
                     writeData: writeAttachmentData,
                     storeClone: storeAttachmentClone,
+                    didReadPayload: { [weak self] payload in
+                        await self?.recordInlineRecoveryPayload(payload, messageID: messageId, generation: recoveryGeneration)
+                    },
                     requestedFoundNoRoom: { foundNoRoom.set() }
                 )
                 // A recovery the floor admitted whose write then found no room shows the refusal
@@ -1433,6 +1471,23 @@ final class AttachmentDownloader: ObservableObject {
         )
     }
     
+    func downloadAttachmentForForwarding(_ attachment: Attachment) async -> GmailAttachmentSource? {
+        guard acceptsNewDownloads, let id = attachment.message?.id else { return nil }
+        let request = forwardSources.begin(for: id)
+        await downloadAttachmentIfNeeded(for: attachment)
+        return forwardSources.finish(request, for: id)
+    }
+
+    private func recordForwardSource(_ source: GmailAttachmentSource, messageID: String, generation: AttachmentDownloadGenerationToken) {
+        guard isActive(generation) else { return }
+        forwardSources.record(source, for: messageID)
+    }
+
+    private func recordInlineRecoveryPayload(_ payload: MessagePart, messageID: String, generation: AttachmentDownloadGenerationToken) {
+        guard isActive(generation) else { return }
+        forwardSources.record(GmailAttachmentSource(payload: payload), for: messageID)
+    }
+
     /// `priority` is `shown` for a view drawing the attachment as it appears, and `asked`, the
     /// default, for a person asking for it: Quick Look, a forward, the Mac's Open and Save
     /// (`AttachmentDownloadSlots`).

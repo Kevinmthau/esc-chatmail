@@ -69,6 +69,10 @@ extension GmailAPIClient {
                     throw self.classifyAndLog403(from: data)
                 case 404:
                     throw APIError.notFound(self.gmailErrorMessage(from: data) ?? "attachment")
+                case 400 where self.gmailErrorMessage(from: data)?.localizedCaseInsensitiveContains("invalid attachment") == true:
+                    // A rejected download token also means this attachment cannot be
+                    // found under the supplied message/token pair.
+                    throw APIError.notFound("attachment")
                 case 400...499:
                     self.logClientErrorStatus(statusCode)
                     let message = self.gmailErrorMessage(from: data)

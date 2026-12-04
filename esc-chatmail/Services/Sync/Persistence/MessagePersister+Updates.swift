@@ -489,6 +489,21 @@ extension MessagePersister {
                 in: existingMessage.attachmentsArray
             )
 
+            // Reserve rows whose IDs are still present in this read, even if the
+            // corresponding part appears later in the source's order.
+            let incomingIDs = Set(processedMessage.attachmentInfo.map(\.id))
+            let oldRemoteRows = existingMessage.attachmentsArray.filter { row in
+                guard let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), !incomingIDs.contains(id) else { return false }
+                return EmailDocument.normalizedContentID(row.contentId) == nil
+            }
+            let oldRowsByMetadata = Dictionary(grouping: oldRemoteRows, by: GmailAttachmentSource.Metadata.init)
+            var remainingRows = oldRowsByMetadata
+            let newRemoteParts = processedMessage.attachmentInfo.filter { info in
+                !existingAttachmentIds.contains(info.id) && info.inlineData == nil &&
+                    EmailDocument.normalizedContentID(info.contentId) == nil
+            }
+            let newPartsByMetadata = Dictionary(grouping: newRemoteParts, by: GmailAttachmentSource.Metadata.init)
+
             // Build fingerprint set for inline-data attachments to prevent
             // re-adding the same content under a new deterministic ID.
             var existingInlineFingerprints = Set<String>()
@@ -535,6 +550,19 @@ extension MessagePersister {
                 // filename + mimeType + size (covers old UUID-based IDs).
                 let incomingFP = self.inlineAttachmentFingerprint(for: attachmentInfo)
                 if let incomingFP, existingInlineFingerprints.contains(incomingFP) {
+                    continue
+                }
+
+                let metadata = GmailAttachmentSource.Metadata(attachmentInfo)
+                if attachmentInfo.inlineData == nil, metadata.contentID == nil,
+                   let match = remainingRows[metadata]?.popLast() {
+                    // A path proves its storage identity. Keep it (even after eviction) and
+                    // resolve an expired token from the current MIME tree on demand.
+                    if oldRowsByMetadata[metadata]?.count == 1, newPartsByMetadata[metadata]?.count == 1,
+                       match.localURL == nil, match.previewURL == nil {
+                        match.id = attachmentInfo.id
+                        existingAttachmentIds.insert(attachmentInfo.id)
+                    }
                     continue
                 }
 
@@ -1125,7 +1153,7 @@ extension MessagePersister {
     }
 
     nonisolated func normalizedAttachmentFilename(_ filename: String) -> String {
-        filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        GmailAttachmentSource.Metadata.normalizedFilename(filename)
     }
 
     nonisolated func refreshSynthesizedInlineStorageIfNeeded(

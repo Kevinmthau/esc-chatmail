@@ -241,8 +241,8 @@ final class ChatViewModel: ObservableObject {
     private let outboundAttachmentContextBuilder: OutboundAttachmentContextBuilder
     private let outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
-    private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> Void
-    private let recoverBodyForForwarding: @MainActor (String) async -> Void
+    private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource?
+    private let recoverBodyForForwarding: @MainActor (String) async -> GmailAttachmentSource?
     private struct ForwardPreparation {
         let id: UUID
         let messageObjectID: NSManagedObjectID
@@ -982,20 +982,24 @@ final class ChatViewModel: ObservableObject {
             return
         }
         let preparationID = UUID()
+        let recover = recoverBodyForForwarding
         let task = Task { [weak self] in
-            if let evictedBodyMessageID, let self {
-                let recover = self.recoverBodyForForwarding
-                await Task { await recover(evictedBodyMessageID) }.value
+            // Each operation outlives a replaced forward: another view may be
+            // waiting for the same download. The downloader bounds concurrency.
+            guard !Task.isCancelled else { return }
+            let recovery = evictedBodyMessageID.map { messageID in
+                Task { await recover(messageID) }
             }
-            for attachmentID in missingFileIDs {
-                guard !Task.isCancelled, let self else { return }
-                // Asked again after every wait: a sync may have deleted the row meanwhile,
-                // which leaves this context an object with no properties to read.
-                guard let attachment = self.liveAttachment(with: attachmentID) else { continue }
-                // In a task of its own: cancelling the forward (Forward on another message)
-                // must not cancel a download a bubble on screen also waits for.
-                let download = self.downloadAttachmentForForwarding
-                await Task { await download(attachment) }.value
+            let downloads = missingFileIDs.map { attachmentID in
+                Task { [weak self] () -> GmailAttachmentSource? in
+                    guard let self, let attachment = self.liveAttachment(with: attachmentID) else { return nil }
+                    return await self.downloadAttachmentForForwarding(attachment)
+                }
+            }
+            var source = await recovery?.value
+            for download in downloads {
+                let downloadedSource = await download.value
+                if source == nil { source = downloadedSource }
             }
             guard let self, self.forwardPreparation?.id == preparationID else { return }
             self.forwardPreparation = nil
@@ -1007,7 +1011,7 @@ final class ChatViewModel: ObservableObject {
             for attachment in message.attachmentsArray where !attachment.isDeleted {
                 self.viewContext.refresh(attachment, mergeChanges: true)
             }
-            self.openForwardCompose(for: message)
+            self.openForwardCompose(for: message, source: source)
         }
         forwardPreparation = ForwardPreparation(
             id: preparationID,
@@ -1045,10 +1049,10 @@ final class ChatViewModel: ObservableObject {
         return attachment
     }
 
-    private func openForwardCompose(for message: Message) {
+    private func openForwardCompose(for message: Message, source: GmailAttachmentSource? = nil) {
         do {
             let context = try composeForwardModeContextBuilder.build(
-                input: makeForwardModeInput(message)
+                input: makeForwardModeInput(message, source: source)
             )
             destination = .forwardCompose(context)
         } catch {
@@ -2421,8 +2425,8 @@ final class ChatViewModel: ObservableObject {
         return participantDisplayName
     }
 
-    private func makeForwardModeInput(_ message: Message) throws -> ComposeForwardModeContextBuilder.Input {
-        let attachments = try makeForwardAttachmentPayload(message)
+    private func makeForwardModeInput(_ message: Message, source: GmailAttachmentSource?) throws -> ComposeForwardModeContextBuilder.Input {
+        let attachments = try makeForwardAttachmentPayload(message, source: source)
 
         return ComposeForwardModeContextBuilder.Input(
             source: makeForwardSource(message),
@@ -2490,8 +2494,8 @@ final class ChatViewModel: ObservableObject {
         return htmlContentHandler.loadHTML(from: resolvedURL)
     }
 
-    private func makeForwardAttachmentPayload(_ message: Message) throws -> ForwardAttachmentPayload {
-        let attachments = message.attachmentsForForwarding
+    private func makeForwardAttachmentPayload(_ message: Message, source: GmailAttachmentSource?) throws -> ForwardAttachmentPayload {
+        let attachments = message.attachmentsForForwarding(using: source)
         let inlineAttachments = attachments.filter { attachment in
             guard let contentId = attachment.contentId else { return false }
             return !contentId.isEmpty

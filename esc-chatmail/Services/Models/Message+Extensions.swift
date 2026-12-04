@@ -524,6 +524,39 @@ extension Message {
         }
     }
 
+    /// A full source read can prove that several old Gmail tokens refer to a
+    /// single MIME part. Keep unmappable rows (including local compose files)
+    /// as removable chips, after the parts whose source order is known.
+    func attachmentsForForwarding(using source: GmailAttachmentSource?) -> [Attachment] {
+        let candidates = attachmentsForForwarding
+        guard let source, !candidates.isEmpty else { return candidates }
+        let partsByID = Dictionary(uniqueKeysWithValues: source.parts.map { ($0.attachmentID, $0) })
+        let byMetadata = Dictionary(grouping: source.parts.filter { !$0.attachmentID.hasPrefix("local_") }, by: \.metadata)
+        var rowsByPart: [String: [Attachment]] = [:]
+        var ambiguous: [Attachment] = []
+        for row in candidates {
+            let matches = byMetadata[GmailAttachmentSource.Metadata(row)]
+            if let id = row.id, let part = partsByID[id] {
+                rowsByPart[part.partID, default: []].append(row)
+            } else if let id = row.id, !id.isEmpty, !id.hasPrefix("local_"), let matches, matches.count == 1 {
+                rowsByPart[matches[0].partID, default: []].append(row)
+            } else {
+                ambiguous.append(row)
+            }
+        }
+        let ordered: [Attachment] = source.parts.compactMap { part in
+            guard let rows = rowsByPart[part.partID] else { return nil }
+            if rows.count == 1 { return rows[0] }
+            // A recovery may rotate the ID even for the same part. Prefer a
+            // readable original, then a row carrying the source's current ID.
+            return rows.first { $0.id == part.attachmentID && !ForwardAttachmentDownloadPolicy.needsDownload($0) }
+                ?? rows.first { !ForwardAttachmentDownloadPolicy.needsDownload($0) }
+                ?? rows.first { $0.id == part.attachmentID }
+                ?? rows.first
+        }
+        return ordered + ambiguous
+    }
+
     /// Type-safe accessor for bodyText (alias for consistency)
     var bodyTextValue: String? {
         bodyText

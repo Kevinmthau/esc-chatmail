@@ -315,11 +315,15 @@ final class Dependencies: ObservableObject {
                 outboundAttachmentContextBuilder: makeOutboundAttachmentContextBuilder(),
                 outboundReplyContextBuilder: makeOutboundReplyContextBuilder(),
                 composeForwardModeContextBuilder: makeComposeForwardModeContextBuilder(),
-                downloadAttachmentForForwarding: downloadAttachmentForForwarding ?? { attachment in
-                    await attachmentDownloader.downloadAttachmentIfNeeded(for: attachment)
+                downloadAttachmentForForwarding: { attachment in
+                    if let downloadAttachmentForForwarding {
+                        await downloadAttachmentForForwarding(attachment)
+                        return nil
+                    }
+                    return await attachmentDownloader.downloadAttachmentForForwarding(attachment)
                 },
                 recoverBodyForForwarding: { messageId in
-                    _ = await htmlContentRecoveryService.recoverHTMLContent(messageId: messageId)
+                    await htmlContentRecoveryService.recoverBodyForForwarding(messageId: messageId)
                 }
             ),
             contacts: ChatContactDependencies(
