@@ -246,6 +246,35 @@ final class MessageExtensionsTests: XCTestCase {
 
     // MARK: - isLikelyCalendarInvite memoization
 
+    func testIsLikelyCalendarInvite_signalCombinations() {
+        for mask in 0..<64 {
+            let prefix = mask & 1 != 0
+            let marker = mask & 2 != 0
+            let structure = mask & 4 != 0
+            let date = mask & 8 != 0
+            let attachment = mask & 16 != 0
+            let reservation = mask & 32 != 0
+            var lines = ["Hello"]
+            if marker { lines.append("Invitation from Google Calendar") }
+            if structure { lines += ["When", "Details", "Where", "Room"] }
+            if date { lines.append("Monday 9:00am") }
+            if reservation {
+                lines += ["Reservation on 11/01/2026 confirmed for 01:00 PM - 02:00 PM.", "Court: East"]
+            }
+            let message = MessageBuilder()
+                .withSubject(prefix ? "Invitation: Meeting" : "News")
+                .withBody(lines.joined(separator: "\n"))
+                .build(in: context)
+            if attachment {
+                AttachmentBuilder().withFilename("event.ics").withMimeType("text/calendar")
+                    .forMessage(message).build(in: context)
+            }
+            let expected = marker || (attachment && (prefix || structure || date || reservation)) ||
+                (prefix && structure && date)
+            XCTAssertEqual(message.isLikelyCalendarInvite, expected, "signal mask \(mask)")
+        }
+    }
+
     func testIsLikelyCalendarInvite_memoRecomputesWhenContentBecomesInvite() throws {
         let message = MessageBuilder()
             .withId("memo-invite-\(UUID().uuidString)")

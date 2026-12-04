@@ -367,7 +367,8 @@ extension VirtualScrollState {
         datasetGeneration: UInt? = nil,
         datasetRetryAttemptsRemaining: Int = 1,
         requiredFollowIntentRevision: UInt? = nil,
-        reusesCachedRows: Bool = false
+        reusesCachedRows: Bool = false,
+        warmRereadsRemaining: Int = 2
     ) async -> LoadedWindowBounds? {
         guard startIndex >= 0, endIndex >= startIndex else {
             return nil
@@ -463,7 +464,8 @@ extension VirtualScrollState {
                 generation: loadGeneration,
                 datasetGeneration: expectedDatasetGeneration,
                 datasetRetryAttemptsRemaining: datasetRetryAttemptsRemaining,
-                requiredFollowIntentRevision: requiredFollowIntentRevision
+                requiredFollowIntentRevision: requiredFollowIntentRevision,
+                warmRereadsRemaining: warmRereadsRemaining
             )
         }
 
@@ -493,7 +495,8 @@ extension VirtualScrollState {
                 generation: loadGeneration,
                 datasetGeneration: expectedDatasetGeneration,
                 datasetRetryAttemptsRemaining: datasetRetryAttemptsRemaining,
-                requiredFollowIntentRevision: requiredFollowIntentRevision
+                requiredFollowIntentRevision: requiredFollowIntentRevision,
+                warmRereadsRemaining: warmRereadsRemaining
             )
         }
 
@@ -516,6 +519,35 @@ extension VirtualScrollState {
             return nil
         }
 
+        if warmRereadsRemaining > 0 {
+            let ids = reusesCachedRows ? uncachedRowsForSlide(page.messageIDs) : page.messageIDs
+            await warmRows(for: ids)
+        }
+        guard !Task.isCancelled else {
+            finishCancelledWindowLoad(generation: loadGeneration)
+            return nil
+        }
+        guard loadGeneration == windowLoadGeneration else {
+            return nil
+        }
+        guard isCurrentFollowIntent(requiredFollowIntentRevision) else {
+            finishCancelledWindowLoad(generation: loadGeneration)
+            return nil
+        }
+        if expectedDatasetGeneration != messageDatasetGeneration {
+            // A changed dataset needs fresh IDs and a full re-map, even on a slide.
+            return await loadWindow(
+                startIndex: startIndex,
+                endIndex: endIndex,
+                preferPendingConversationMessages: preferPendingConversationMessages || hasPendingInsertedMessagesInConversation,
+                latestRebaseAttemptsRemaining: latestRebaseAttemptsRemaining,
+                rangeClampAttemptsRemaining: rangeClampAttemptsRemaining,
+                generation: loadGeneration,
+                datasetRetryAttemptsRemaining: datasetRetryAttemptsRemaining,
+                requiredFollowIntentRevision: requiredFollowIntentRevision,
+                warmRereadsRemaining: max(0, warmRereadsRemaining - 1)
+            )
+        }
         let messages: [ChatMessageRowModel]
         do {
             messages = reusesCachedRows
@@ -533,9 +565,7 @@ extension VirtualScrollState {
             finishCancelledWindowLoad(generation: loadGeneration)
             return nil
         }
-        guard loadGeneration == windowLoadGeneration else {
-            return nil
-        }
+        guard loadGeneration == windowLoadGeneration else { return nil }
         guard expectedDatasetGeneration == messageDatasetGeneration else {
             return await retryWindowAfterDatasetChange(
                 startIndex: startIndex,
@@ -663,205 +693,120 @@ extension VirtualScrollState {
         }
     }
 
-    func preloadNext() {
-        guard let window = messageWindow,
-              window.endIndex < totalMessageCount else { return }
+    func preloadNext() { preload(.next) }
 
-        let startIndex = window.endIndex
-        let endIndex = min(totalMessageCount, startIndex + configuration.pageSize)
-        let preferPendingConversationMessages = hasPendingInsertedMessagesInConversation
-        let expectedTotalCount = totalMessageCount
-        let expectedDatasetGeneration = messageDatasetGeneration
+    func preloadPrevious() { preload(.previous) }
 
-        taskManager.run("preloadNext") { [weak self] in
-            guard let self = self else { return }
+    private enum PreloadDirection: String {
+        case next, previous
 
-            let page = await self.loadPage(
-                startIndex..<endIndex,
-                preferPendingConversationMessages: preferPendingConversationMessages
+        var taskKey: String { self == .next ? "preloadNext" : "preloadPrevious" }
+    }
+
+    private func preload(_ direction: PreloadDirection) {
+        guard let window = messageWindow else { return }
+        let range: Range<Int>
+        switch direction {
+        case .next:
+            guard window.endIndex < totalMessageCount else { return }
+            range = window.endIndex..<min(totalMessageCount, window.endIndex + configuration.pageSize)
+        case .previous:
+            guard window.startIndex > 0 else { return }
+            range = max(0, window.startIndex - configuration.pageSize)..<window.startIndex
+        }
+        let loadGeneration = windowLoadGeneration
+        let datasetGeneration = messageDatasetGeneration
+        let count = totalMessageCount
+        taskManager.run(direction.taskKey) { [weak self] in
+            await self?.extendWindow(
+                window, with: range, direction: direction, loadGeneration: loadGeneration,
+                datasetGeneration: datasetGeneration, totalCount: count
             )
-
-            guard !Task.isCancelled else { return }
-            guard page.fetchErrorDescription == nil else {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: page.fetchErrorDescription ?? "Unknown fetch error"
-                )
-                return
-            }
-            guard self.messageDatasetGeneration == expectedDatasetGeneration,
-                  page.totalCount == expectedTotalCount else {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: "message dataset changed while loading"
-                )
-                return
-            }
-            guard Set(page.messageIDs).isDisjoint(with: window.messageIDs) else {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: "page overlapped the captured window"
-                )
-                return
-            }
-            let expectedIDCount = self.expectedMessageIDCount(
-                in: startIndex..<endIndex,
-                totalCount: page.totalCount
-            )
-            guard expectedIDCount > 0, page.messageIDs.count == expectedIDCount else {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: "received \(page.messageIDs.count) IDs, expected \(expectedIDCount), for range \(startIndex)..<\(endIndex) with total \(page.totalCount)"
-                )
-                return
-            }
-
-            let messages: [ChatMessageRowModel]
-            do {
-                messages = try self.resolveRowsOnViewContextThrowing(for: page.messageIDs)
-            } catch {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: error.localizedDescription
-                )
-                return
-            }
-
-            guard !Task.isCancelled else { return }
-            guard messages.count == page.messageIDs.count else {
-                self.logPreloadFailure(
-                    direction: "next",
-                    description: "resolved \(messages.count) of \(page.messageIDs.count) rows"
-                )
-                return
-            }
-
-            guard var currentWindow = self.messageWindow,
-                  currentWindow.startIndex == window.startIndex,
-                  currentWindow.endIndex == window.endIndex,
-                  currentWindow.messageIDs == window.messageIDs else {
-                return
-            }
-
-            currentWindow.messageIDs.append(contentsOf: page.messageIDs)
-            // The page's row below is the extended window's; the row above
-            // stays the window's, or a front trim drops a new one.
-            currentWindow = MessageWindow(
-                startIndex: currentWindow.startIndex,
-                endIndex: startIndex + page.messageIDs.count,
-                messageIDs: currentWindow.messageIDs,
-                isLoading: false,
-                previousNeighborID: currentWindow.previousNeighborID,
-                nextNeighborID: page.nextNeighborID
-            ).frontTrimmed(to: self.configuration.maxWindowSize)
-
-            self.totalMessageCount = page.totalCount
-            self.setMessageWindow(currentWindow)
-            self.visibleMessages = self.resolveCachedRows(for: currentWindow.messageIDs)
-            self.schedulePostSyncDatasetReconciliationIfNeeded()
         }
     }
 
-    func preloadPrevious() {
-        guard let window = messageWindow,
-              window.startIndex > 0 else { return }
-
-        let endIndex = window.startIndex
-        let startIndex = max(0, endIndex - configuration.pageSize)
-        let preferPendingConversationMessages = hasPendingInsertedMessagesInConversation
-        let expectedTotalCount = totalMessageCount
-        let expectedDatasetGeneration = messageDatasetGeneration
-
-        taskManager.run("preloadPrevious") { [weak self] in
-            guard let self = self else { return }
-
-            let page = await self.loadPage(
-                startIndex..<endIndex,
-                preferPendingConversationMessages: preferPendingConversationMessages
-            )
-
+    private func extendWindow(
+        _ window: MessageWindow, with range: Range<Int>, direction: PreloadDirection,
+        loadGeneration: UInt, datasetGeneration: UInt, totalCount: Int
+    ) async {
+        func stillOwnsPage() -> Bool {
+            !Task.isCancelled && windowLoadGeneration == loadGeneration && isCurrentWindow(window)
+        }
+        var expectedGeneration = datasetGeneration
+        var expectedCount = totalCount
+        var warmRereadsRemaining = 2
+        var page: VirtualScrollMessagePage
+        while true {
             guard !Task.isCancelled else { return }
-            guard page.fetchErrorDescription == nil else {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: page.fetchErrorDescription ?? "Unknown fetch error"
-                )
+            page = await loadPage(range, preferPendingConversationMessages: hasPendingInsertedMessagesInConversation)
+            guard stillOwnsPage() else { return }
+            if let error = page.fetchErrorDescription {
+                logPreloadFailure(direction: direction.rawValue, description: error)
                 return
             }
-            guard self.messageDatasetGeneration == expectedDatasetGeneration,
-                  page.totalCount == expectedTotalCount else {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: "message dataset changed while loading"
-                )
+            guard messageDatasetGeneration == expectedGeneration, page.totalCount == expectedCount else {
+                logPreloadFailure(direction: direction.rawValue, description: "message dataset changed while loading")
                 return
             }
-            guard Set(page.messageIDs).isDisjoint(with: window.messageIDs) else {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: "page overlapped the captured window"
-                )
+            let expected = expectedMessageIDCount(in: range, totalCount: page.totalCount)
+            guard expected > 0, page.messageIDs.count == expected,
+                  Set(page.messageIDs).isDisjoint(with: window.messageIDs) else {
+                logPreloadFailure(direction: direction.rawValue, description: "inconsistent history page")
                 return
             }
-            let expectedIDCount = self.expectedMessageIDCount(
-                in: startIndex..<endIndex,
-                totalCount: page.totalCount
-            )
-            guard expectedIDCount > 0, page.messageIDs.count == expectedIDCount else {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: "received \(page.messageIDs.count) IDs, expected \(expectedIDCount), for range \(startIndex)..<\(endIndex) with total \(page.totalCount)"
-                )
-                return
+            // After a merge the range must still immediately adjoin this window.
+            if expectedGeneration != datasetGeneration {
+                let adjoinsWindow = direction == .next
+                    ? page.previousNeighborID == window.messageIDs.last
+                    : page.nextNeighborID == window.messageIDs.first
+                guard adjoinsWindow else { return }
             }
+            guard warmRereadsRemaining > 0 else { break }
+            await warmRows(for: page.messageIDs)
+            guard stillOwnsPage() else { return }
+            if expectedGeneration == messageDatasetGeneration { break }
+            expectedGeneration = messageDatasetGeneration
+            expectedCount = self.totalMessageCount
+            warmRereadsRemaining -= 1
+        }
 
-            let messages: [ChatMessageRowModel]
-            do {
-                messages = try self.resolveRowsOnViewContextThrowing(for: page.messageIDs)
-            } catch {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: error.localizedDescription
-                )
-                return
-            }
-
-            guard !Task.isCancelled else { return }
+        do {
+            let messages = try resolveRowsOnViewContextThrowing(for: page.messageIDs)
             guard messages.count == page.messageIDs.count else {
-                self.logPreloadFailure(
-                    direction: "previous",
-                    description: "resolved \(messages.count) of \(page.messageIDs.count) rows"
-                )
+                logPreloadFailure(direction: direction.rawValue, description: "resolved \(messages.count) of \(page.messageIDs.count) rows")
                 return
             }
+        } catch {
+            logPreloadFailure(direction: direction.rawValue, description: error.localizedDescription)
+            return
+        }
 
-            guard var currentWindow = self.messageWindow,
-                  currentWindow.startIndex == window.startIndex,
-                  currentWindow.endIndex == window.endIndex,
-                  currentWindow.messageIDs == window.messageIDs else {
-                return
-            }
-
-            currentWindow.messageIDs = page.messageIDs + currentWindow.messageIDs
-
-            // Back-trim against the window cap: the user is scrolling UP, so
-            // the trimmed rows are far below the viewport and their removal
-            // cannot shift visible content.
-            // The page's row above is the extended window's; the row below
-            // stays the window's, or a back trim drops a new one.
-            currentWindow = MessageWindow(
-                startIndex: startIndex,
+        guard stillOwnsPage(), expectedGeneration == messageDatasetGeneration,
+              let currentWindow = messageWindow else { return }
+        let extended: MessageWindow
+        switch direction {
+        case .next:
+            extended = MessageWindow(
+                startIndex: currentWindow.startIndex,
+                endIndex: range.lowerBound + page.messageIDs.count,
+                messageIDs: currentWindow.messageIDs + page.messageIDs,
+                isLoading: false,
+                previousNeighborID: currentWindow.previousNeighborID,
+                nextNeighborID: page.nextNeighborID
+            ).frontTrimmed(to: configuration.maxWindowSize)
+        case .previous:
+            extended = MessageWindow(
+                startIndex: range.lowerBound,
                 endIndex: currentWindow.endIndex,
-                messageIDs: currentWindow.messageIDs,
+                messageIDs: page.messageIDs + currentWindow.messageIDs,
                 isLoading: false,
                 previousNeighborID: page.previousNeighborID,
                 nextNeighborID: currentWindow.nextNeighborID
-            ).backTrimmed(to: self.configuration.maxWindowSize)
-
-            self.totalMessageCount = page.totalCount
-            self.setMessageWindow(currentWindow)
-            self.visibleMessages = self.resolveCachedRows(for: currentWindow.messageIDs)
-            self.schedulePostSyncDatasetReconciliationIfNeeded()
+            ).backTrimmed(to: configuration.maxWindowSize)
         }
+        self.totalMessageCount = page.totalCount
+        setMessageWindow(extended)
+        visibleMessages = resolveCachedRows(for: extended.messageIDs)
+        schedulePostSyncDatasetReconciliationIfNeeded()
     }
 }

@@ -415,6 +415,91 @@ final class ChatMessageRowModelTests: XCTestCase {
         XCTAssertEqual(mappedLinkIDs(), [])
     }
 
+    func testTranscriptFingerprintsPreserveFieldBoundariesAndExactScalars() {
+        func fingerprint(_ strings: String?...) -> Int {
+            var hasher = Hasher()
+            for text in strings { hasher.combineTranscriptText(text) }
+            return hasher.finalize()
+        }
+
+        XCTAssertNotEqual(fingerprint("ab", "c"), fingerprint("a", "bc"))
+        XCTAssertNotEqual(fingerprint(nil, ""), fingerprint("", nil))
+        func signature(_ body: String?) -> MessageBubbleLoadSignatureComponents {
+            .init(bodyStorageURI: nil, bodyText: body, cleanedSnippet: nil, snippet: nil, hasHTMLSource: false)
+        }
+        let prefix = String(repeating: "a", count: 1023) + "📨\0"
+        let native = prefix + "é"
+        let bridged = NSString(string: native) as String
+        XCTAssertEqual(signature(native), signature(bridged))
+        XCTAssertNotEqual(signature(nil), signature(""))
+        XCTAssertNotEqual(signature(native), signature(prefix + "e\u{301}"))
+        XCTAssertNotEqual(signature(native), signature(prefix + "x"))
+    }
+
+    #if DEBUG
+    /// Revert-check: dropping the memo hit re-parses the body on the second
+    /// map. Omitting the body from its key leaves the replacement subject stale.
+    func testMap_reusesOwnForwardParseUntilBodyChanges() throws {
+        let body = """
+        ---------- Forwarded message ---------
+        From: Jamie <jamie@example.test>
+        Subject: First
+
+        Body.
+        """
+        let message = MessageBuilder().fromMe().withSubject("Fwd: Update")
+            .withBody(body).build(in: viewContext)
+        try viewContext.save()
+        let parses = expectation(description: "one parse per distinct body")
+        parses.expectedFulfillmentCount = 2
+        parses.assertForOverFulfill = true
+        let token = NotificationCenter.default.addObserver(
+            forName: Message.didParseOutgoingForward, object: message.objectID, queue: nil
+        ) { _ in parses.fulfill() }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let first = ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent
+        XCTAssertEqual(first?.subject, "First")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent, first)
+        message.bodyText = body.replacingOccurrences(of: "First", with: "Second")
+        XCTAssertEqual(ChatMessageRowModelMapper.map(message).outgoingForwardedDisplayContent?.subject, "Second")
+        wait(for: [parses], timeout: 1)
+    }
+    #endif
+
+    func testCachedForwardTimestampFollowsYearLocaleTimeZoneAndHourPreference() throws {
+        let message = MessageBuilder().fromMe().withSubject("Fwd: Schedule")
+            .withBody("""
+            ---------- Forwarded message ---------
+            From: Jamie <jamie@example.test>
+            Date: Tue, Jun 16, 2026 22:15:00 GMT
+            Subject: Meeting
+
+            Join us.
+            """).build(in: viewContext)
+        try viewContext.save()
+        let parsed = try XCTUnwrap(message.parsedOutgoingForward)
+        func timestamp(year: Int = 2026, offset: Int = 0, locale: String = "en_US_POSIX",
+                       hourFormat: String = "HH:mm") throws -> String {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: offset))
+            let now = try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: 1, day: 15)))
+            return try XCTUnwrap(parsed.displayContent(calendar: calendar, now: now) { includesYear in
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: locale)
+                formatter.calendar = calendar
+                formatter.timeZone = calendar.timeZone
+                formatter.dateFormat = (includesYear ? "yyyy " : "") + "MMMM d " + hourFormat
+                return formatter
+            }.timestampText)
+        }
+        XCTAssertEqual(try timestamp(), "June 16 22:15")
+        XCTAssertEqual(try timestamp(year: 2027), "2026 June 16 22:15")
+        XCTAssertEqual(try timestamp(offset: 3 * 3600), "June 17 01:15")
+        XCTAssertEqual(try timestamp(locale: "fr_FR"), "juin 16 22:15")
+        XCTAssertEqual(try timestamp(hourFormat: "h:mm a"), "June 16 10:15 PM")
+    }
+
     func testMap_preservesOutgoingForwardedAffordances() throws {
         let conversation = ConversationBuilder()
             .visible()

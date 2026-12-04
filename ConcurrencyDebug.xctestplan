@@ -123,6 +123,7 @@
         "SendAsReplyFromTests",
         "SyncReconciliationTests",
         "ViewContextMergingWriterTests",
+        "VirtualScrollStateRowMemoWarmTests",
         "VirtualScrollStateTests",
         "WebViewRepresentableTests"
       ],

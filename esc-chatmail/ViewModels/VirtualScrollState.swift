@@ -132,6 +132,8 @@ final class VirtualScrollState: ObservableObject {
         _ context: NSManagedObjectContext
     ) async -> VirtualScrollMessagePage
 
+    typealias RowMemoWarmer = ([NSManagedObjectID], NSManagedObjectContext) async -> Void
+
     struct InitialWindowLoad {
         let range: Range<Int>
         let page: VirtualScrollMessagePage
@@ -257,6 +259,7 @@ final class VirtualScrollState: ObservableObject {
     let conversationId: String
     let viewContext: NSManagedObjectContext
     let makeBackgroundContext: () -> NSManagedObjectContext
+    let rowMemoWarmer: RowMemoWarmer
     let pageLoader: MessagePageLoader
 
     // Cache only lightweight row snapshots for the current window. Background
@@ -372,6 +375,7 @@ final class VirtualScrollState: ObservableObject {
         self.initialWindowPosition = initialWindowPosition
         self.viewContext = CoreDataStack.shared.viewContext
         self.makeBackgroundContext = { CoreDataStack.shared.newBackgroundContext() }
+        self.rowMemoWarmer = VirtualScrollState.warmRowMemos
         self.pageLoader = VirtualScrollState.loadMessagePage
         startObservingViewContextChanges()
         loadInitialMessages()
@@ -384,6 +388,7 @@ final class VirtualScrollState: ObservableObject {
         viewContext: NSManagedObjectContext,
         makeBackgroundContext: @escaping () -> NSManagedObjectContext,
         pageLoader: @escaping MessagePageLoader = VirtualScrollState.loadMessagePage,
+        rowMemoWarmer: @escaping RowMemoWarmer = VirtualScrollState.warmRowMemos,
         autoLoad: Bool = true
     ) {
         self.conversationId = conversationId
@@ -391,6 +396,7 @@ final class VirtualScrollState: ObservableObject {
         self.initialWindowPosition = initialWindowPosition
         self.viewContext = viewContext
         self.makeBackgroundContext = makeBackgroundContext
+        self.rowMemoWarmer = rowMemoWarmer
         self.pageLoader = pageLoader
         startObservingViewContextChanges()
 
@@ -565,7 +571,7 @@ final class VirtualScrollState: ObservableObject {
         return followsLatestInsertions && followIntentRevision == requiredRevision
     }
 
-    private func isCurrentWindow(_ window: MessageWindow) -> Bool {
+    func isCurrentWindow(_ window: MessageWindow) -> Bool {
         guard let currentWindow = messageWindow else { return false }
         return currentWindow.startIndex == window.startIndex &&
             currentWindow.endIndex == window.endIndex &&

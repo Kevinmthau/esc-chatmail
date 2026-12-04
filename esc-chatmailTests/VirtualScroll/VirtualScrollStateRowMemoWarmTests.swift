@@ -1,0 +1,255 @@
+import CoreData
+import os
+import XCTest
+@testable import esc_chatmail
+
+#if DEBUG
+@MainActor
+final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
+    private var stack: TestCoreDataStack!
+    private var view: MainQueueFetchRecordingContext!
+    private var conversation: Conversation!
+
+    override func setUp() {
+        super.setUp()
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        view = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        conversation = ConversationBuilder().visible().recentlyActive().build(in: view)
+    }
+
+    override func tearDown() {
+        conversation = nil
+        view = nil
+        stack = nil
+        super.tearDown()
+    }
+
+    private func insert(_ index: Int) -> Message {
+        MessageBuilder()
+            .withId("warm-\(index)")
+            .withSubject("Reply \(index)")
+            .withBody("Sample synthetic reply \(index)")
+            .withDate(Date(timeIntervalSince1970: TimeInterval(index)))
+            .inConversation(conversation)
+            .build(in: view)
+    }
+
+    private func state(
+        position: VirtualScrollState.InitialWindowPosition = .end,
+        warmer: @escaping VirtualScrollState.RowMemoWarmer = VirtualScrollState.warmRowMemos
+    ) -> VirtualScrollState {
+        let stack = self.stack!
+        return VirtualScrollState(
+            conversationId: conversation.id.uuidString,
+            configuration: VirtualScrollConfiguration(visibleItemCount: 5, bufferSize: 1, pageSize: 5, preloadThreshold: 0),
+            initialWindowPosition: position,
+            viewContext: view,
+            makeBackgroundContext: { stack.newBackgroundContext() },
+            rowMemoWarmer: warmer,
+            autoLoad: false
+        )
+    }
+
+    // Revert-check: bypass the warm in the corresponding load. The cold computation
+    // notifications move from the context's private queue to the main thread.
+    func testInitialAndBothHistoryDirectionsDeriveOnlyOnThePrivateQueue() async throws {
+        let ids = (0..<25).map { insert($0) }
+        try view.save()
+        let targetIDs = Set(ids.map(\.objectID))
+        let computations = OSAllocatedUnfairLock(initialState: [NSManagedObjectID: Bool]())
+        let observer = NotificationCenter.default.addObserver(
+            forName: Message.didComputeCalendarInviteLikelihood, object: nil, queue: nil
+        ) { notification in
+            guard let id = notification.object as? NSManagedObjectID, targetIDs.contains(id) else { return }
+            computations.withLock { $0[id] = Thread.isMainThread }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let state = state()
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), ids.suffix(5).map(\.objectID))
+        state.preloadPrevious()
+        await state.taskManager.waitForCompletion(of: "preloadPrevious")
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), ids.suffix(10).map(\.objectID))
+
+        _ = await state.loadWindow(startIndex: 0, endIndex: 5)
+        state.preloadNext()
+        await state.taskManager.waitForCompletion(of: "preloadNext")
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), ids.prefix(10).map(\.objectID))
+        let observed = computations.withLock { $0 }
+        XCTAssertEqual(Set(observed.keys), Set(ids.prefix(10).map(\.objectID) + ids.suffix(10).map(\.objectID)))
+        XCTAssertFalse(observed.values.contains(true))
+    }
+
+    func testSlideWarmsOnlyTheRowsItsWindowDoesNotAlreadyHold() async throws {
+        let rows = (0..<25).map { insert($0) }
+        try view.save()
+        let warmed = OSAllocatedUnfairLock(initialState: [NSManagedObjectID]())
+        let state = state(position: .beginning) { ids, context in
+            warmed.withLock { $0 += ids }
+            await VirtualScrollState.warmRowMemos(ids, in: context)
+        }
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        let initial = Set(state.visibleMessages.map(\.objectID))
+        warmed.withLock { $0.removeAll() }
+        state.markIndexVisible(4)
+        await state.taskManager.waitForCompletion(of: "loadWindow")
+        let new = Set(state.visibleMessages.map(\.objectID)).subtracting(initial)
+        XCTAssertFalse(new.isEmpty)
+        XCTAssertTrue(new.contains(rows[5].objectID))
+        XCTAssertEqual(Set(warmed.withLock { $0 }), new)
+    }
+
+    func testUserInitiatedWarmKeepsInteractiveLoadPriorityOnItsPrivateQueue() async throws {
+        let message = insert(0)
+        try view.save()
+        let id = message.objectID
+        let qos = OSAllocatedUnfairLock(initialState: QOS_CLASS_UNSPECIFIED)
+        let observer = NotificationCenter.default.addObserver(
+            forName: Message.didComputeCalendarInviteLikelihood, object: id, queue: nil
+        ) { _ in
+            qos.withLock { $0 = qos_class_self() }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let context = stack.newBackgroundContext()
+        let work = Task(priority: .userInitiated) {
+            await VirtualScrollState.warmRowMemos([id], in: context)
+        }
+        await work.value
+        XCTAssertGreaterThanOrEqual(qos.withLock { $0.rawValue }, QOS_CLASS_USER_INITIATED.rawValue)
+    }
+
+    func testCancellingDuringFirstDerivationSkipsRestOfThePage() async throws {
+        let rows = (0..<12).map { insert($0) }
+        try view.save()
+        let ids = rows.map(\.objectID)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let entered = expectation(description: "first derivation")
+        let resume = DispatchSemaphore(value: 0)
+        let observer = NotificationCenter.default.addObserver(
+            forName: Message.didComputeCalendarInviteLikelihood, object: nil, queue: nil
+        ) { notification in
+            guard let id = notification.object as? NSManagedObjectID, ids.contains(id) else { return }
+            let first = count.withLock { count in
+                count += 1
+                return count == 1
+            }
+            if first {
+                entered.fulfill()
+                _ = resume.wait(timeout: .now() + 5)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let context = stack.newBackgroundContext()
+        let task = Task { await VirtualScrollState.warmRowMemos(ids, in: context) }
+        await fulfillment(of: [entered], timeout: 5)
+        task.cancel()
+        resume.signal()
+        await task.value
+        XCTAssertEqual(count.withLock { $0 }, 1)
+    }
+
+    func testTemporaryOptimisticIDIsMappedOnTheViewContext() async throws {
+        let saved = insert(0)
+        try view.save()
+        let unsaved = insert(1)
+        XCTAssertTrue(unsaved.objectID.isTemporaryID)
+        let warmed = OSAllocatedUnfairLock(initialState: [NSManagedObjectID]())
+        let state = state { ids, context in
+            warmed.withLock { $0 += ids }
+            await VirtualScrollState.warmRowMemos(ids, in: context)
+        }
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        XCTAssertEqual(warmed.withLock { $0 }, [saved.objectID])
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), [saved.objectID, unsaved.objectID])
+    }
+
+    func testTwoSavedInsertionsMergedDuringWarmRereadTheLatestPage() async throws {
+        let initial = (0..<5).map { insert($0) }
+        try view.save()
+        let conversationID = conversation.objectID
+        var mergedIDs = [NSManagedObjectID]()
+        let state = state { @MainActor [self] ids, context in
+            await VirtualScrollState.warmRowMemos(ids, in: context)
+            guard mergedIDs.count < 2 else { return }
+            let index = 5 + mergedIDs.count
+            let writer = stack.newBackgroundContext()
+            let id: NSManagedObjectID
+            do {
+                id = try await writer.perform {
+                    let conversation = try XCTUnwrap(writer.existingObject(with: conversationID) as? Conversation)
+                    let inserted = MessageBuilder()
+                        .withId("merged-\(index)")
+                        .withDate(Date(timeIntervalSince1970: TimeInterval(index)))
+                        .inConversation(conversation)
+                        .build(in: writer)
+                    try writer.save()
+                    return inserted.objectID
+                }
+            } catch {
+                XCTFail("Could not insert a synthetic row: \(error)")
+                return
+            }
+            NSManagedObjectContext.mergeChanges(fromRemoteContextSave: [NSInsertedObjectsKey: [id]], into: [view])
+            view.processPendingChanges()
+            mergedIDs.append(id)
+        }
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        XCTAssertEqual(mergedIDs.count, 2)
+        XCTAssertEqual(state.initialLoadPhase, .loaded)
+        XCTAssertEqual(state.totalMessageCount, 7)
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), initial.suffix(3).map(\.objectID) + mergedIDs)
+    }
+
+    func testSupersededPreloadDoesNotMapItsColdRows() async throws {
+        let all = (0..<25).map { insert($0) }
+        try view.save()
+        let stalePage = Set(all[15..<20].map(\.objectID))
+        var state: VirtualScrollState!
+        state = self.state { @MainActor [self] ids, context in
+            if Set(ids) == stalePage {
+                _ = await state.loadWindow(startIndex: 2, endIndex: 7)
+                view.resetRecordedFetches()
+            } else {
+                await VirtualScrollState.warmRowMemos(ids, in: context)
+            }
+        }
+        defer { state.cleanup(); state = nil }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        state.preloadPrevious()
+        await state.taskManager.waitForCompletion(of: "preloadPrevious")
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), all[2..<7].map(\.objectID))
+        XCTAssertTrue(view.messageFetches.isEmpty)
+    }
+
+    func testFailedWarmStillPublishesTheRowsFromTheViewContext() async throws {
+        let message = insert(0)
+        try view.save()
+        let failure = FailingWarmContext(concurrencyType: .privateQueueConcurrencyType)
+        failure.persistentStoreCoordinator = stack.persistentContainer.persistentStoreCoordinator
+        let state = state { ids, _ in
+            await VirtualScrollState.warmRowMemos(ids, in: failure)
+        }
+        defer { state.cleanup() }
+        state.loadInitialMessages()
+        await state.taskManager.waitForCompletion(of: "loadInitial")
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), [message.objectID])
+    }
+}
+
+private final class FailingWarmContext: NSManagedObjectContext, @unchecked Sendable {
+    override func __execute(_ request: NSFetchRequest<NSFetchRequestResult>) throws -> [Any] {
+        throw CocoaError(.fileReadUnknown)
+    }
+}
+
+#endif

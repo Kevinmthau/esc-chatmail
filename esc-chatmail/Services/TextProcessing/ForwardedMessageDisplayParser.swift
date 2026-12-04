@@ -5,7 +5,7 @@ struct ForwardedMessageDisplayContent: Equatable, Sendable {
     let senderDisplayName: String?
     let senderEmail: String?
     let subject: String?
-    let timestampText: String?
+    fileprivate(set) var timestampText: String?
     let recipientSummary: String?
     let previewSnippet: String?
 
@@ -57,7 +57,30 @@ enum ForwardedMessageDisplayParser {
         )
     }()
 
+    /// Only the timestamp depends on the current date and the user's formatting
+    /// settings. Keep its source (including relative dates) for each display.
+    struct ParsedForward {
+        fileprivate let fields: ForwardedMessageDisplayContent
+        fileprivate let timestampHeader: String?
+
+        func displayContent(
+            calendar: Calendar = .current,
+            now: Date = Date(),
+            makeFormatter: (Bool) -> DateFormatter = ForwardedMessageDisplayParser.makeTimestampFormatter
+        ) -> ForwardedMessageDisplayContent {
+            var content = fields
+            content.timestampText = formattedTimestamp(
+                timestampHeader, calendar: calendar, now: now, makeFormatter: makeFormatter
+            )
+            return content
+        }
+    }
+
     static func parseForward(from text: String?) -> ForwardedMessageDisplayContent? {
+        parseFields(from: text)?.displayContent()
+    }
+
+    static func parseFields(from text: String?) -> ParsedForward? {
         guard let text = normalized(text), !text.isEmpty else {
             return nil
         }
@@ -86,14 +109,14 @@ enum ForwardedMessageDisplayParser {
     private static func parseForwardContent(
         leadInRaw: String,
         forwardedBlock: String
-    ) -> ForwardedMessageDisplayContent? {
+    ) -> ParsedForward? {
         let trimmedForwardedBlock = trimLeadingBlankLines(forwardedBlock)
 
         let parsedForward = parseForwardedBlock(trimmedForwardedBlock)
         let leadInText = cleanedLeadInText(from: leadInRaw)
         let sender = resolvedParticipant(from: parsedForward.headers["from"])
         let subject = cleanedHeaderValue(parsedForward.headers["subject"])
-        let timestampText = cleanedTimestamp(from: parsedForward.headers["date"])
+        let timestampHeader = cleanedHeaderValue(parsedForward.headers["date"])
         let recipientSummary = resolvedRecipientSummary(from: parsedForward.headers["to"])
         let previewSnippet = resolvedPreviewSnippet(from: parsedForward.body)
 
@@ -102,12 +125,13 @@ enum ForwardedMessageDisplayParser {
             senderDisplayName: sender.displayName,
             senderEmail: sender.email,
             subject: subject,
-            timestampText: timestampText,
+            timestampText: nil,
             recipientSummary: recipientSummary,
             previewSnippet: previewSnippet
         )
 
-        return content.hasVisibleSummary ? content : nil
+        guard content.hasVisibleSummary || timestampHeader != nil else { return nil }
+        return ParsedForward(fields: content, timestampHeader: timestampHeader)
     }
 
     private static func markerRange(in text: String) -> Range<String.Index>? {
@@ -263,8 +287,13 @@ enum ForwardedMessageDisplayParser {
         return trimmed(RFC2047Decoder.decode(decoded))
     }
 
-    private static func cleanedTimestamp(from rawValue: String?) -> String? {
-        guard let rawValue = cleanedHeaderValue(rawValue) else {
+    private static func formattedTimestamp(
+        _ header: String?,
+        calendar: Calendar,
+        now: Date,
+        makeFormatter: (Bool) -> DateFormatter
+    ) -> String? {
+        guard let rawValue = header else {
             return nil
         }
 
@@ -278,15 +307,14 @@ enum ForwardedMessageDisplayParser {
             return rawValue
         }
 
-        let formatter = makeTimestampFormatter(
-            includesYear: Calendar.current.component(.year, from: detectedDate) !=
-                Calendar.current.component(.year, from: Date())
+        let formatter = makeFormatter(
+            calendar.component(.year, from: detectedDate) != calendar.component(.year, from: now)
         )
 
         return formatter.string(from: detectedDate)
     }
 
-    private static func makeTimestampFormatter(includesYear: Bool) -> DateFormatter {
+    fileprivate static func makeTimestampFormatter(includesYear: Bool) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.setLocalizedDateFormatFromTemplate(includesYear ? "MMM d yyyy h:mm a" : "MMM d h:mm a")
         return formatter
