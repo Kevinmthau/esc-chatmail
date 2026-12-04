@@ -83,6 +83,7 @@ struct VirtualScrollInsertedMessageRefresh: Equatable {
     let eventID: UUID
     let layoutID: UUID
     let messageIDsInLatestWindow: [NSManagedObjectID]
+    let publishedLatestWindowIDs: Set<NSManagedObjectID>
 }
 
 // MARK: - Virtual Scroll State

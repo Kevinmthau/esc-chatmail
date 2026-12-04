@@ -128,8 +128,12 @@ enum MessageSendStatusLinePolicy {
     /// Remaining wait before a send pending since `pendingSince` shows "Sending…", in
     /// `0...sendingRevealDelay`. Anchored on the optimistic row's `internalDate` (stamped when the
     /// send began) rather than on when the row's view appeared, so a row the lazy transcript
-    /// rebuilds mid-send — scrolled away and back — does not restart the grace period.
-    static func remainingSendingRevealDelay(pendingSince: Date, now: Date) -> TimeInterval {
+    /// rebuilds mid-send — scrolled away and back — does not restart the grace period. Measure
+    /// now in the stamp’s clock frame, using the same estimate and skew guard.
+    static func remainingSendingRevealDelay(
+        pendingSince: Date, deviceNow: Date, estimatedServerNow: Date?
+    ) -> TimeInterval {
+        let now = OptimisticSendStampPolicy.startingNow(device: deviceNow, estimatedServer: estimatedServerNow)
         let elapsed = now.timeIntervalSince(pendingSince)
         return min(sendingRevealDelay, max(0, sendingRevealDelay - elapsed))
     }

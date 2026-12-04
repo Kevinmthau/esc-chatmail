@@ -6,7 +6,8 @@ import Foundation
 /// response to a request that may be retransmitted. Never messages.send's response: nothing
 /// about that request may read, throw on or reclassify anything for this. Reading the estimate
 /// is another matter: an optimistic send reads it once at creation, before the transmission
-/// barrier, for its stamp (`OptimisticSendClock`), which changes nothing about the request. The estimate is that
+/// barrier, for its stamp (`OptimisticSendClock`), and the message bubble reads it for the
+/// sending grace period; neither changes the request. The estimate is that
 /// date plus the time since, measured on `ContinuousClock`, which a change of the wall
 /// clock does not move and which keeps counting while the device sleeps.
 ///

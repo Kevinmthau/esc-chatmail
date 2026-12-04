@@ -72,6 +72,7 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         XCTAssertTrue(state.pendingInsertedMessageEvents.isEmpty)
         XCTAssertEqual(refreshedEvents.last?.layoutID, state.latestWindowLayoutID)
         XCTAssertEqual(refreshedEvents.last?.messageIDsInLatestWindow, [arrivalID])
+        XCTAssertEqual(refreshedEvents.last?.publishedLatestWindowIDs, Set(state.visibleMessages.map(\.objectID)))
         XCTAssertEqual(state.localSendAppendedMessageIDs, [])
         XCTAssertNil(state.rowForGrouping(atAbsoluteIndex: 9))
 
@@ -91,6 +92,23 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             state.visibleMessages.map(\.objectID),
             Array(messages.suffix(4)).map(\.objectID) + [arrivalID]
         )
+    }
+
+    func testPendingInsertionDoesNotMakeAHistoricalPageAPublishedLatestWindow() async throws {
+        let (state, _, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let rowID = try XCTUnwrap(messages.last?.objectID)
+        // A count ahead of the published page, as when the merge precedes its reload.
+        state.totalMessageCount += 1
+        state.pendingInsertedMessageEvents = [.init(id: UUID(), messageIDs: [rowID])]
+        XCTAssertTrue(state.isShowingLatestWindow)
+        var refresh: VirtualScrollInsertedMessageRefresh?
+        let observation = state.refreshedInsertedMessageEvents.sink { refresh = $0 }
+        defer { observation.cancel() }
+        state.resolvePendingInsertedMessageEvents()
+        let report = try XCTUnwrap(refresh)
+        XCTAssertTrue(report.publishedLatestWindowIDs.isEmpty)
+        XCTAssertTrue(report.messageIDsInLatestWindow.isEmpty)
     }
 
     /// The send's echo is saved by sync with the delete of the optimistic row it replaces,

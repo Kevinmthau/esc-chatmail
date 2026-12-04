@@ -43,12 +43,17 @@ class EmailNormalizer {
         try? NSRegularExpression(pattern: #"<((?:"(?:[^"\\]|\\[\s\S])*"|[^<>"])+@[^<>]+)>"#)
     }()
 
-    private static let bareEmailRegex: NSRegularExpression? = {
-        let atom = #"[A-Z0-9!#$%&'*+/=?^_`{|}~-]+"#
+    /// Shared with compose validation so a bare To address can be read from its sent echo.
+    static let bareAddressPattern: String = {
+        let atom = #"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"#
         let localPart = #"\#(atom)(?:\.\#(atom))*"#
-        let domainLabel = #"[A-Z0-9](?:[A-Z0-9\-]{0,61}[A-Z0-9])?"#
-        let domain = #"\#(domainLabel)(?:\.\#(domainLabel))*\.[A-Z]{2,}"#
-        let pattern = #"(?:^|[\s<(\[,;])(\#(localPart)@\#(domain))(?=$|[\s>)\],;.!?])"#
+        let domainLabel = #"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"#
+        let domain = #"\#(domainLabel)(?:\.\#(domainLabel))*\.[A-Za-z]{2,}"#
+        return #"\#(localPart)@\#(domain)"#
+    }()
+
+    private static let bareEmailRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|[\s<(\[,;])(\#(bareAddressPattern))(?=$|[\s>)\],;.!?])"#
         return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 

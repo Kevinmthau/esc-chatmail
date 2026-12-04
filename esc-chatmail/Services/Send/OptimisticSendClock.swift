@@ -5,7 +5,7 @@ import Foundation
 /// Gmail's as this process last heard it. Read once per send, inside the cleanup-sensitive gate
 /// and the anchored turns, before the transmission barrier: the estimate is never fed from the
 /// messages.send response (`ServerClockEstimate`), and reading it there changes nothing about
-/// the request. Tests set both.
+/// the request. The message bubble also reads both for the sending grace period. Tests set both.
 struct OptimisticSendClock: Sendable {
     var deviceNow: @Sendable () -> Date = { Date() }
     var estimatedServerNow: @Sendable () -> Date? = { ServerClockEstimate.shared.estimatedServerNow }

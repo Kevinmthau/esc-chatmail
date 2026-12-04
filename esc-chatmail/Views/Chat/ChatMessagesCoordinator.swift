@@ -470,8 +470,24 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// waits it out rather than snapping over a slide still in flight.
     private var postSendAnimatedScrollSettlesAt: TimeInterval = 0
     private var pendingAutoReadMessageIDsByEventID: [UUID: [NSManagedObjectID]] = [:]
-    private var pendingAutoReadMessageIDsByLayoutID: [UUID: [NSManagedObjectID]] = [:]
-    private var pendingAutoReadLayoutOrder: [UUID] = []
+    /// Successive layouts can coalesce before SwiftUI reports their geometry. Only the
+    /// newest layout can confirm that these arrivals have reached the visible bottom.
+    private var pendingArrivalLayoutID: UUID?
+    private var pendingArrivalMessageIDs: [NSManagedObjectID] = []
+
+    /// A count can change before the asynchronous latest-window reload publishes its rows.
+    private struct CountChangeScroll {
+        let messageCount: Int
+        let stabilizeForComposer: Bool
+    }
+    private var countScrollAwaitingArrivalRefresh: CountChangeScroll?
+    private var countScrollRevision: UInt = 0
+    /// An arrival published during our slide shares its landing. Starting another
+    /// animation near the end can briefly scroll back toward history.
+    private var arrivalSlideSettlesAt: TimeInterval = 0
+    private var isProgrammaticScrollAnimating = false
+    private var arrivalLandingAfterAnimation: (revision: UInt, step: BottomAnchorStep, stabilizeForComposer: Bool)?
+
     /// Arrivals laid out at the bottom of the latest window while nobody could be looking at
     /// the chat (`ChatView.isChatActiveAndUncovered` false: the Mac's window behind another
     /// app, the iPhone's scene not active, a sheet over the chat), in the order they came, each
@@ -651,6 +667,7 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     func handleDisappear() {
         isVisible = false
+        isProgrammaticScrollAnimating = false
         postRevealBottomFollowState = .inactive
         compensatedShiftHold = nil
         if isUserScrollTakeoverActive {
@@ -661,9 +678,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         consecutivePastContentEndCorrections = 0
         smallestParkedContentHeight = nil
         didLogPastContentEndCorrectionBound = false
-        pendingAutoReadMessageIDsByEventID.removeAll()
-        pendingAutoReadMessageIDsByLayoutID.removeAll()
-        pendingAutoReadLayoutOrder.removeAll()
+        discardPendingArrivals()
         arrivalsShownWithNobodyLooking.removeAll()
         optimisticReplyPublicationAttempts.values.forEach { $0.task.cancel() }
         optimisticReplyPublicationAttempts.removeAll()
@@ -733,44 +748,47 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     func handleRefreshedInsertedMessageEvent(
         _ refresh: VirtualScrollInsertedMessageRefresh,
-        isShowingLatestWindow: Bool
+        currentLayoutID: UUID,
+        scrollAction: @escaping BottomAnchorAction
     ) {
-        guard let pendingMessageIDs = pendingAutoReadMessageIDsByEventID.removeValue(
-            forKey: refresh.eventID
-        ) else {
+        guard refresh.layoutID == currentLayoutID else { return }
+        let registeredIDs = pendingAutoReadMessageIDsByEventID.removeValue(forKey: refresh.eventID) ?? []
+        guard isReadyToShow, isVisible, !refresh.publishedLatestWindowIDs.isEmpty else {
+            discardPendingArrivals()
             return
         }
-
-        let latestWindowMessageIDs = Set(refresh.messageIDsInLatestWindow)
-        let verifiedMessageIDs = pendingMessageIDs.filter(latestWindowMessageIDs.contains)
-        guard !verifiedMessageIDs.isEmpty,
-              isReadyToShow,
-              isVisible,
-              isShowingLatestWindow else {
-            return
+        if pendingArrivalLayoutID != refresh.layoutID {
+            // A backdated insertion can publish a new layout without contributing a read.
+            // Carry forward only already-eligible IDs that the new latest window still shows.
+            pendingArrivalMessageIDs.removeAll { !refresh.publishedLatestWindowIDs.contains($0) }
         }
+        let eligibleIDs = Set(refresh.messageIDsInLatestWindow)
+        pendingArrivalMessageIDs.append(contentsOf: registeredIDs.filter(eligibleIDs.contains))
+        pendingArrivalLayoutID = pendingArrivalMessageIDs.isEmpty ? nil : refresh.layoutID
 
-        if pendingAutoReadMessageIDsByLayoutID[refresh.layoutID] == nil {
-            pendingAutoReadLayoutOrder.append(refresh.layoutID)
+        if pendingAutoReadMessageIDsByEventID.isEmpty, let request = countScrollAwaitingArrivalRefresh {
+            countScrollAwaitingArrivalRefresh = nil
+            scheduleCountChangeScroll(request, windowAlreadyPublished: true, scrollAction: scrollAction)
         }
-        pendingAutoReadMessageIDsByLayoutID[refresh.layoutID, default: []]
-            .append(contentsOf: verifiedMessageIDs)
     }
 
-    /// The third step: a geometry report of the bottom anchor for the layout that shows the
-    /// arrivals. It decides for them: marked if someone can be looking with the transcript at
-    /// the bottom of its latest window, held for the return if nobody can
-    /// (`arrivalsShownWithNobodyLooking`), dropped if the transcript is not at its bottom.
-    ///
-    /// A report with no anchor geometry decides nothing and leaves the arrivals pending. The
-    /// first report for a new layout was such a one in every run measured (a transcript
-    /// mounted on the iOS 27.0 simulator, `ChatTranscriptReturnMarksReadHostedTests`): the
-    /// view reports as the anchor's reader appears under the new layout's identity, and the
-    /// anchor's frame is null then, the lazy stack not having laid its trailing anchor out
-    /// again. Read as "the anchor is off screen", which is how it reached this function until
-    /// 2026-12-01, that report consumed the layout's arrivals and dropped them, and the report
-    /// with the anchor in view that followed found nothing pending: no arrival was marked read
-    /// there, with the chat active or not.
+    func hasPendingArrivals(for layoutID: UUID) -> Bool {
+        pendingArrivalLayoutID == layoutID
+    }
+
+    private func discardPendingArrivals() {
+        countScrollRevision &+= 1
+        countScrollAwaitingArrivalRefresh = nil
+        arrivalSlideSettlesAt = 0
+        arrivalLandingAfterAnimation = nil
+        pendingAutoReadMessageIDsByEventID.removeAll()
+        pendingArrivalLayoutID = nil
+        pendingArrivalMessageIDs.removeAll()
+    }
+
+    /// A lazy anchor may have no frame yet or be outside the viewport partway through
+    /// the count-change scroll. Only its visible landing confirms a read. A reader taking
+    /// over the scroll discards the pending arrivals before a later landing can mark them.
     func handleLatestWindowLayout(
         layoutID: UUID,
         hasBottomAnchorGeometry: Bool,
@@ -778,26 +796,17 @@ final class ChatMessagesCoordinator: ObservableObject {
         isShowingLatestWindow: Bool,
         isBottomAnchorVisible: Bool
     ) {
-        guard hasBottomAnchorGeometry,
-              let targetIndex = pendingAutoReadLayoutOrder.firstIndex(of: layoutID) else {
+        guard hasPendingArrivals(for: layoutID), hasBottomAnchorGeometry else { return }
+        guard isReadyToShow, isVisible, isShowingLatestWindow else {
+            discardPendingArrivals()
             return
         }
-
-        let layoutIDsToResolve = Array(pendingAutoReadLayoutOrder.prefix(targetIndex + 1))
-        pendingAutoReadLayoutOrder.removeFirst(targetIndex + 1)
-        let pendingMessageIDs = layoutIDsToResolve.flatMap {
-            pendingAutoReadMessageIDsByLayoutID.removeValue(forKey: $0) ?? []
-        }
-
-        guard isReadyToShow,
-              isVisible,
-              isShowingLatestWindow,
-              isBottomAnchorVisible else {
-            return
-        }
+        guard isBottomAnchorVisible else { return }
 
         var seenMessageIDs = Set<NSManagedObjectID>()
-        let verifiedMessageIDs = pendingMessageIDs.filter { seenMessageIDs.insert($0).inserted }
+        let verifiedMessageIDs = pendingArrivalMessageIDs.filter { seenMessageIDs.insert($0).inserted }
+        pendingArrivalLayoutID = nil
+        pendingArrivalMessageIDs.removeAll()
         guard isChatActiveAndUncovered else {
             // Shown at the chat's bottom with nobody looking: not marked now, and not dropped
             // either. The return to the chat marks them (`handleChatActiveAndUncoveredChange`).
@@ -984,6 +993,10 @@ final class ChatMessagesCoordinator: ObservableObject {
                 contentMinY > previousContentMinY + Self.geometryChangeTolerance
         } else {
             contentMovedTowardHistory = false
+        }
+
+        if contentMovedTowardHistory || isUserScrollInteractionActive {
+            discardPendingArrivals()
         }
 
         let viewportHeightDecreased: Bool
@@ -1563,6 +1576,7 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// dismissal's pan): a pending compensated-shift settle check must not
     /// pull them back to the bottom.
     func handleUserScrollPhaseBegan() {
+        discardPendingArrivals()
         compensatedShiftHold = nil
         taskManager.cancel(TaskKey.compensatedShiftSettle)
     }
@@ -1727,18 +1741,70 @@ final class ChatMessagesCoordinator: ObservableObject {
                     "ChatView count change during local send; deferring to post-send anchor messages=\(newCount)",
                     category: .ui
                 )
-            } else if isBottomAnchorVisible && !isUserScrollTakeoverActive {
-                scrollToBottom(
-                    messageCount: newCount,
-                    delay: UIConfig.contentChangeScrollDelay,
-                    includeStabilizationStep: stabilizeBottomAnchor,
-                    knownTotalCount: newCount,
-                    scrollAction: scrollAction
-                )
+            } else if !isUserScrollTakeoverActive && !isTrackedScrollPhaseUserDriven {
+                let request = CountChangeScroll(messageCount: newCount, stabilizeForComposer: stabilizeBottomAnchor)
+                if !pendingAutoReadMessageIDsByEventID.isEmpty {
+                    // A count-first merge owns a latest-window reload. Wait for its
+                    // publication so the slide targets its new end and does no second load.
+                    countScrollRevision &+= 1
+                    countScrollAwaitingArrivalRefresh = request
+                } else if isBottomAnchorVisible {
+                    scheduleCountChangeScroll(
+                        request, windowAlreadyPublished: pendingArrivalLayoutID != nil, scrollAction: scrollAction
+                    )
+                }
             }
         }
 
         loadResolvedDisplayName()
+    }
+
+    private func scheduleCountChangeScroll(
+        _ request: CountChangeScroll,
+        windowAlreadyPublished: Bool,
+        scrollAction: @escaping BottomAnchorAction
+    ) {
+        arrivalLandingAfterAnimation = nil
+        let revision = countScrollRevision
+        let sharesArrivalSlide = pendingArrivalLayoutID != nil && arrivalSlideSettlesAt > 0
+            && (isProgrammaticScrollAnimating || now() < arrivalSlideSettlesAt)
+        scrollToBottom(
+            messageCount: request.messageCount,
+            delay: UIConfig.contentChangeScrollDelay,
+            includeStabilizationStep: request.stabilizeForComposer || pendingArrivalLayoutID != nil,
+            knownTotalCount: request.messageCount,
+            reloadLatestWindow: !windowAlreadyPublished,
+            isCurrent: { [weak self] in self?.countScrollRevision == revision }
+        ) { [weak self] step in
+            // A short landing still owes the arrival its correction. The composer's
+            // existing stabilization also runs when the animated slide already marked it.
+            guard let self else { return }
+            if step.animated {
+                guard !sharesArrivalSlide else { return }
+                if self.pendingArrivalLayoutID != nil {
+                    self.arrivalSlideSettlesAt = self.now() + UIConfig.scrollAnimationDuration
+                }
+            } else if !request.stabilizeForComposer && self.pendingArrivalLayoutID == nil {
+                return
+            } else if self.pendingArrivalLayoutID != nil, self.isProgrammaticScrollAnimating {
+                // The native scroll can retarget the appended rows and outlast the
+                // scheduled correction. A scrollTo issued mid-animation is swallowed.
+                self.arrivalLandingAfterAnimation = (revision, step, request.stabilizeForComposer)
+                return
+            }
+            scrollAction(step)
+        }
+    }
+
+    func handleProgrammaticScrollPhaseChange(isAnimating: Bool, scrollAction: BottomAnchorAction) {
+        isProgrammaticScrollAnimating = isAnimating
+        guard !isAnimating else { return }
+        if pendingArrivalLayoutID == nil { arrivalSlideSettlesAt = 0 }
+        guard let landing = arrivalLandingAfterAnimation else { return }
+        arrivalLandingAfterAnimation = nil
+        guard landing.revision == countScrollRevision,
+              pendingArrivalLayoutID != nil || landing.stabilizeForComposer else { return }
+        scrollAction(landing.step)
     }
 
     /// Whether a count increase is the user's own just-sent reply, whose
@@ -1903,6 +1969,10 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// it before `sendReply` (whose optimistic save bumps the count) and must
     /// pair it with `endLocalReplySend` on every exit; disappearing clears it.
     func beginLocalReplySend() -> PostSendAnchorIntent {
+        countScrollRevision &+= 1
+        countScrollAwaitingArrivalRefresh = nil
+        arrivalSlideSettlesAt = 0
+        arrivalLandingAfterAnimation = nil
         let localReplySendID = UUID()
         localReplySendsInFlight.insert(localReplySendID)
         localReplySendsAwaitingPublication.insert(localReplySendID)
@@ -2932,6 +3002,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         includeStabilizationStep: Bool = false,
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         scrollAction: @escaping BottomAnchorAction
     ) {
         guard messageCount > 0 else { return }
@@ -2959,6 +3030,7 @@ final class ChatMessagesCoordinator: ObservableObject {
             knownTotalCount: knownTotalCount,
             reloadLatestWindow: reloadLatestWindow,
             steps: steps,
+            isCurrent: isCurrent,
             scrollAction: scrollAction
         )
     }
@@ -2968,25 +3040,27 @@ final class ChatMessagesCoordinator: ObservableObject {
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
         steps: [BottomAnchorStep],
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         scrollAction: @escaping BottomAnchorAction
     ) {
         taskManager.run(taskKey) { [loadLatestWindowIfNeeded, sleep] in
+            guard !Task.isCancelled, isCurrent() else { return }
             if reloadLatestWindow {
                 await loadLatestWindowIfNeeded(knownTotalCount)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent() else { return }
 
             for step in steps {
                 if step.delay > 0 {
                     await sleep(UInt64(step.delay * 1_000_000_000))
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isCurrent() else { return }
                 if reloadLatestWindow {
                     await loadLatestWindowIfNeeded(knownTotalCount)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, isCurrent() else { return }
                 }
                 await Task.yield()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isCurrent() else { return }
 
                 scrollAction(step)
             }

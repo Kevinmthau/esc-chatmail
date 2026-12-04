@@ -2321,19 +2321,8 @@ final class ChatViewModel: ObservableObject {
     /// `cachedParticipantInfo()` would never find the row's.
     private static let rollupMaxParticipants = 4
 
-    /// What the rollup cache already holds for this conversation, with photos: what its row in
-    /// the list loaded. The Mac chat header draws its avatar from this until
-    /// `loadResolvedDisplayName()` lands (`ChatHeaderPolicy.participantInfo`).
-    ///
-    /// A read of the cache and nothing else: it loads nothing and publishes nothing. Nil for a
-    /// mailing list, whose row loads no participants either.
-    ///
-    /// It names the conversation's display-name fingerprint, as the row's lookup names its
-    /// snapshot's, so an entry built from the participants' names before a rename the view
-    /// context has merged is not drawn as current (architecture review 2026-11,
-    /// gap-change-propagation-pipeline#4). Working it out walks the conversation's
-    /// participants, which the header's fallback name walks in the same body; it is asked only
-    /// until the load lands (`ChatHeaderPolicy.participantInfo` takes it as an autoclosure).
+    /// The row's names and any photos still held by the resolver, including after the TTL
+    /// while the chat loads. Match the current fingerprint so a merged rename misses.
     func cachedParticipantInfo() -> ParticipantLoader.ParticipantInfo? {
         guard Self.shouldLoadResolvedDisplayName(
             conversationType: conversation.conversationType
@@ -2341,13 +2330,12 @@ final class ChatViewModel: ObservableObject {
             return nil
         }
 
-        return participantLoader.cachedParticipantInfo(
+        return participantLoader.lastKnownParticipantInfo(
             conversationObjectID: conversationObjectID,
             participantHash: conversation.participantHash,
             currentUserEmail: myEmail,
             maxParticipants: Self.rollupMaxParticipants,
             fallbackDisplayName: conversationDisplayNameHint,
-            includePhotos: true,
             participantDisplayNameFingerprint: ConversationSnapshot.participantDisplayNameFingerprint(
                 of: conversation
             )
@@ -2422,10 +2410,13 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func makeForwardModeInput(_ message: Message) throws -> ComposeForwardModeContextBuilder.Input {
-        let attachments = try makeForwardAttachmentPayload(message)
+        let source = makeForwardSource(message)
+        let attachments = try AppSignposts.measure("ForwardAttachmentPayload") {
+            try makeForwardAttachmentPayload(message, originalHTML: source.originalHTML)
+        }
 
         return ComposeForwardModeContextBuilder.Input(
-            source: makeForwardSource(message),
+            source: source,
             forwardedInlineAttachmentInfos: attachments.inlineAttachmentInfos,
             forwardedRegularAttachments: attachments.regularAttachments
         )
@@ -2490,22 +2481,28 @@ final class ChatViewModel: ObservableObject {
         return htmlContentHandler.loadHTML(from: resolvedURL)
     }
 
-    private func makeForwardAttachmentPayload(_ message: Message) throws -> ForwardAttachmentPayload {
+    private func makeForwardAttachmentPayload(_ message: Message, originalHTML: String?) throws -> ForwardAttachmentPayload {
         let attachments = message.attachmentsForForwarding
-        let inlineAttachments = attachments.filter { attachment in
-            guard let contentId = attachment.contentId else { return false }
-            return !contentId.isEmpty
-        }
-        let regularAttachments = attachments.filter { attachment in
-            guard let contentId = attachment.contentId else { return true }
-            return contentId.isEmpty
+        let normalizedIDs = attachments.map { EmailDocument.normalizedContentID($0.contentId) }
+        let inlineIDs = ForwardInlineAttachmentPolicy.inlineContentIDs(
+            in: originalHTML,
+            candidates: Set(normalizedIDs.compactMap { $0 })
+        )
+        var inlineAttachments: [Attachment] = []
+        var regularAttachments: [ForwardAttachmentSnapshot] = []
+        for (attachment, contentID) in zip(attachments, normalizedIDs) {
+            if let contentID, inlineIDs.contains(contentID) {
+                inlineAttachments.append(attachment)
+            } else {
+                regularAttachments.append(makeForwardAttachmentSnapshot(attachment))
+            }
         }
 
         return ForwardAttachmentPayload(
             inlineAttachmentInfos: try outboundAttachmentContextBuilder.buildInlineAttachmentInfos(
                 from: inlineAttachments
             ),
-            regularAttachments: regularAttachments.map(makeForwardAttachmentSnapshot)
+            regularAttachments: regularAttachments
         )
     }
 

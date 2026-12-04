@@ -52,28 +52,69 @@ final class MessageSendStatusLinePolicyTests: XCTestCase {
 
         XCTAssertEqual(Policy.sendingRevealDelay, 0.7, accuracy: 0.0001)
         XCTAssertEqual(
-            Policy.remainingSendingRevealDelay(pendingSince: start, now: start),
+            Policy.remainingSendingRevealDelay(pendingSince: start, deviceNow: start, estimatedServerNow: nil),
             0.7,
             accuracy: 0.0001
         )
         // A row rebuilt mid-send (scrolled away and back) waits only for what is left.
         XCTAssertEqual(
-            Policy.remainingSendingRevealDelay(pendingSince: start, now: start.addingTimeInterval(0.5)),
+            Policy.remainingSendingRevealDelay(pendingSince: start, deviceNow: start.addingTimeInterval(0.5), estimatedServerNow: nil),
             0.2,
             accuracy: 0.0001
         )
         // Long pending: show "Sending…" at once.
         XCTAssertEqual(
-            Policy.remainingSendingRevealDelay(pendingSince: start, now: start.addingTimeInterval(5)),
+            Policy.remainingSendingRevealDelay(pendingSince: start, deviceNow: start.addingTimeInterval(5), estimatedServerNow: nil),
             0,
             accuracy: 0.0001
         )
         // A clock that moved backwards never stretches the wait past the grace period.
         XCTAssertEqual(
-            Policy.remainingSendingRevealDelay(pendingSince: start, now: start.addingTimeInterval(-30)),
+            Policy.remainingSendingRevealDelay(pendingSince: start, deviceNow: start.addingTimeInterval(-30), estimatedServerNow: nil),
             0.7,
             accuracy: 0.0001
         )
+    }
+
+    /// Revert-check: using deviceNow directly instead of the stamp policy loses 0.6 seconds.
+    func testRemainingSendingRevealDelay_stampFromLaggingServerEstimate_keepsTheWholeGracePeriod() {
+        let device = Date(timeIntervalSinceReferenceDate: 1_000)
+        let stamp = OptimisticSendStampPolicy.startingNow(
+            device: device, estimatedServer: device.addingTimeInterval(-0.6)
+        )
+        XCTAssertEqual(
+            Policy.remainingSendingRevealDelay(
+                pendingSince: stamp, deviceNow: device.addingTimeInterval(0.05),
+                estimatedServerNow: device.addingTimeInterval(-0.55)
+            ), 0.65, accuracy: 0.0001
+        )
+    }
+
+    /// Revert-check: using estimatedServerNow ?? deviceNow fails the three-day case.
+    func testRemainingSendingRevealDelay_estimateBeyondFifteenMinutesOrMissing_measuresOnTheDeviceClock() {
+        let device = Date(timeIntervalSinceReferenceDate: 1_000)
+        for estimate in [device.addingTimeInterval(-3 * 86_400), nil] as [Date?] {
+            let stamp = OptimisticSendStampPolicy.startingNow(device: device, estimatedServer: estimate)
+            XCTAssertEqual(
+                Policy.remainingSendingRevealDelay(
+                    pendingSince: stamp, deviceNow: device.addingTimeInterval(0.5),
+                    estimatedServerNow: estimate?.addingTimeInterval(0.5)
+                ), 0.2, accuracy: 0.0001
+            )
+        }
+    }
+
+    /// HONEST SCOPE: source pin; the task itself has no hosted test.
+    /// Revert-check: restoring now: Date() in the task fails this test.
+    func testRevealSendingAfterGracePeriod_source_readsOptimisticSendClockNotDate() throws {
+        let source = try repositorySource("esc-chatmail/Views/Chat/MessageBubble.swift")
+        let start = try XCTUnwrap(source.range(of: "private func revealSendingAfterGracePeriod"))
+        let end = try XCTUnwrap(source.range(of: "private func inlineImagePresentations", range: start.upperBound..<source.endIndex))
+        let body = String(source[start.lowerBound..<end.lowerBound])
+        XCTAssertTrue(body.contains("let clock = OptimisticSendClock()"))
+        XCTAssertTrue(body.contains("deviceNow: clock.deviceNow()"))
+        XCTAssertTrue(body.contains("estimatedServerNow: clock.estimatedServerNow()"))
+        XCTAssertFalse(body.contains("now: Date()"))
     }
 
     // MARK: - Sent receipt

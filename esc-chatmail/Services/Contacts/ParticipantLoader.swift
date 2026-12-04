@@ -20,6 +20,7 @@ final class ParticipantLoader {
 
     private let currentUserAliasesProvider: ((NSManagedObjectContext?, String) async -> Set<String>)?
     private let rollupCache: ParticipantRollupCache
+    private let photoResolver: ProfilePhotoResolver
     private let resolver: ParticipantInfoResolver
     /// Makes the context a saved conversation's snapshot is read on, from the passed
     /// context's coordinator (`snapshotReadContext`): by default a private-queue context on
@@ -61,6 +62,7 @@ final class ParticipantLoader {
         maxParticipantRollupCacheEntries: Int = 600,
         makeSnapshotContext: @escaping (NSPersistentStoreCoordinator) -> NSManagedObjectContext? = ParticipantLoader.makePrivateSnapshotContext(on:)
     ) {
+        self.photoResolver = photoResolver
         self.makeSnapshotContext = makeSnapshotContext
         self.currentUserAliasesProvider = currentUserAliasesProvider
         self.rollupCache = ParticipantRollupCache(
@@ -81,7 +83,7 @@ final class ParticipantLoader {
 
     // MARK: - Public Types
 
-    struct ParticipantInfo {
+    struct ParticipantInfo: Equatable {
         let emails: [String]
         let displayNames: [String]
         let photos: [ProfilePhoto]
@@ -133,10 +135,35 @@ final class ParticipantLoader {
             currentUserEmail: currentUserEmail,
             maxParticipants: maxParticipants,
             fallbackDisplayName: fallbackDisplayName,
-            includePhotos: includePhotos,
+            read: .current(includePhotos: includePhotos),
             headerDisplayNamesByEmail: headerDisplayNamesByEmail,
             participantDisplayNameFingerprint: participantDisplayNameFingerprint,
             evictOnTokenMismatch: evictOnTokenMismatch
+        )
+    }
+
+    /// A mounted row keeps its own display data only while the account that supplied it is open.
+    func captureAccountGeneration() -> ParticipantCacheAccountGenerationToken? {
+        photoResolver.captureAccountGeneration()
+    }
+
+    /// For drawing until a load finishes. A hit here never satisfies the load itself.
+    func lastKnownParticipantInfo(
+        conversationObjectID: NSManagedObjectID,
+        participantHash: String?,
+        currentUserEmail: String,
+        maxParticipants: Int = 4,
+        fallbackDisplayName: String?,
+        participantDisplayNameFingerprint: String
+    ) -> ParticipantInfo? {
+        rollupCache.cachedParticipantInfo(
+            conversationObjectID: conversationObjectID,
+            participantHash: participantHash,
+            currentUserEmail: currentUserEmail,
+            maxParticipants: maxParticipants,
+            fallbackDisplayName: fallbackDisplayName,
+            read: .lastKnown,
+            participantDisplayNameFingerprint: participantDisplayNameFingerprint
         )
     }
 

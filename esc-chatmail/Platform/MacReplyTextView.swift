@@ -17,6 +17,19 @@ final class MacReplyTextView: NSTextView {
     /// The view entered a window (`true`) or left one (`false`).
     var onWindowChange: ((Bool) -> Void)?
 
+    /// AppKit offers a window's key equivalents before a text view interprets its keys.
+    /// Only a New Message field takes this shortcut, including while To has focus.
+    var onCommandReturn: ((Bool) -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.type == .keyDown, modifiers == .command, event.charactersIgnoringModifiers == "\r",
+           window?.attachedSheet == nil, onCommandReturn?(event.isARepeat) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func becomeFirstResponder() -> Bool {
         let didBecome = super.becomeFirstResponder()
         if didBecome { onFocusChange?(true) }
@@ -35,6 +48,9 @@ final class MacReplyTextView: NSTextView {
     }
 
     // MARK: - Pasted files and images
+
+    /// The New Message sheet only pastes text. Its file picker and drop overlay take files.
+    var acceptsPastedAttachments = true
 
     /// The pasteboard Paste reads. The tests give one of their own, so no test reads or
     /// writes what the user has copied.
@@ -87,10 +103,12 @@ final class MacReplyTextView: NSTextView {
             insertText(ReplyFieldPastePolicy.removingPictureMarks(from: text), replacementRange: selectedRange())
             return true
         case .attachFiles:
-            let files = MacDraftFileDropView.fileURLs(on: pasteboard)
-            if chatDropView?.receivePastedFiles(files) != true {
+            guard acceptsPastedAttachments else {
                 refusePaste()
+                return true
             }
+            let files = MacDraftFileDropView.fileURLs(on: pasteboard)
+            if chatDropView?.receivePastedFiles(files) != true { refusePaste() }
             return true
         case .attachImage:
             if !attachPastedPictures({ Self.image(on: pasteboard).map { [$0] } ?? [] }) {
@@ -192,6 +210,7 @@ final class MacReplyTextView: NSTextView {
     /// validated, with no paste asked for. A picture copied with text of any kind is left to
     /// the text view here, which enables Paste for the text beside it.
     func enablesPasteItself(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        guard acceptsPastedAttachments else { return false }
         let isPaste = Self.isPasteCommand(item)
         return isPaste && isEditable && Self.fieldEnablesPaste(for: pasteboardForPaste())
     }
@@ -208,7 +227,7 @@ final class MacReplyTextView: NSTextView {
     ///   chat has said it can take them, so a refusal costs nothing: the read can be tens of
     ///   megabytes, and a TIFF is written again.
     private func attachPastedPictures(_ pictures: () -> [PastedImageEncoder.Attachable]) -> Bool {
-        guard let chatDropView, chatDropView.takesPaste else { return false }
+        guard acceptsPastedAttachments, let chatDropView, chatDropView.takesPaste else { return false }
         let pictures = pictures()
         guard !pictures.isEmpty else { return false }
         var files: [PastedImageFile] = []
