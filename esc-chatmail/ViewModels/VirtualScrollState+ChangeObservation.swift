@@ -101,23 +101,21 @@ extension VirtualScrollState {
                 knownTotalCount: knownTotalCount
             )
             : nil
-        if !insertedMessageIDs.isEmpty {
+        if shouldFollowLatestWindow, !insertedMessageIDs.isEmpty {
             let event = VirtualScrollInsertedMessageEvent(
                 id: UUID(),
                 messageIDs: insertedMessageIDs
             )
             insertedVisibleMessageEvents.send(event)
-            if shouldFollowLatestWindow {
-                let autoReadMessageIDs = newestVisibleInsertedMessageIDsForCurrentConversation(
-                    in: notification
+            let autoReadMessageIDs = newestVisibleInsertedMessageIDsForCurrentConversation(
+                in: notification
+            )
+            pendingInsertedMessageEvents.append(
+                VirtualScrollInsertedMessageEvent(
+                    id: event.id,
+                    messageIDs: autoReadMessageIDs
                 )
-                pendingInsertedMessageEvents.append(
-                    VirtualScrollInsertedMessageEvent(
-                        id: event.id,
-                        messageIDs: autoReadMessageIDs
-                    )
-                )
-            }
+            )
         }
 
         if knownTotalCount > totalMessageCount {
@@ -655,7 +653,9 @@ extension VirtualScrollState {
         guard !pendingInsertedMessageEvents.isEmpty else { return }
 
         let latestWindowMessageIDs: Set<NSManagedObjectID>
-        if isShowingLatestWindow, let messageWindow {
+        // isShowingLatestWindow also includes an insertion still awaiting a reload.
+        // Only rows of a window that actually reaches the end can confirm a read.
+        if let messageWindow, messageWindow.endIndex >= totalMessageCount {
             latestWindowMessageIDs = Set(messageWindow.messageIDs)
         } else {
             latestWindowMessageIDs = []
@@ -673,7 +673,8 @@ extension VirtualScrollState {
                     layoutID: layoutID,
                     messageIDsInLatestWindow: event.messageIDs.filter {
                         latestWindowMessageIDs.contains($0)
-                    }
+                    },
+                    publishedLatestWindowIDs: latestWindowMessageIDs
                 )
             )
         }
