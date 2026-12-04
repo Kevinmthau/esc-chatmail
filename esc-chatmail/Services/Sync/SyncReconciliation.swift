@@ -989,7 +989,7 @@ final class SyncReconciliation: Sendable {
                     allMetadata[metadata.messageId] = metadata
                 case .unavailable(let messageId):
                     deletedCount += 1
-                    log.debug("Message \(messageId) has no usable label response, skipping reconciliation")
+                    log.debug("Message \(Log.hashIdentifier(messageId)) has no usable label response, skipping reconciliation")
                 case .error(let messageId, let error):
                     try HistoryRecoveryRepair.rethrowIfRunAborting(error)
                     transientErrors.append((messageId, error))
