@@ -260,14 +260,14 @@ struct ChatMessagesView: View {
                 coordinator.handleInsertedVisibleMessageEvent(
                     event,
                     isShowingLatestWindow: scrollState.isShowingLatestWindow,
-                    isBottomAnchorVisible: isBottomAnchorVisible
+                    isBottomAnchorVisible: followsLatestInsertions(atVisibleBottom: isBottomAnchorVisible)
                 )
             }
             .onReceive(scrollState.refreshedInsertedMessageEvents) { refresh in
                 coordinator.handleRefreshedInsertedMessageEvent(
                     refresh,
-                    isShowingLatestWindow: scrollState.isShowingLatestWindow
-                )
+                    currentLayoutID: scrollState.latestWindowLayoutID
+                ) { performBottomAnchor($0, proxy: proxy) }
             }
             .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
                 // Someone can look at the chat again (the Mac's window came forward, the
@@ -290,7 +290,7 @@ struct ChatMessagesView: View {
                     stabilizeBottomAnchor: keyboard.currentHeight > 0 || isTextFieldFocused.wrappedValue,
                     isInitialWindowLoaded: scrollState.isInitialLoadComplete,
                     isShowingLatestWindow: scrollState.isShowingLatestWindow,
-                    isBottomAnchorVisible: isBottomAnchorVisible
+                    isBottomAnchorVisible: followsLatestInsertions(atVisibleBottom: isBottomAnchorVisible)
                 ) { performBottomAnchor($0, proxy: proxy) }
             }
             .onChange(of: bottomInsetComponents, initial: true) { oldComponents, newComponents in
@@ -523,6 +523,11 @@ struct ChatMessagesView: View {
                 },
                 onUserScrollInteractionEnded: {
                     handleUserScrollPhaseEnded(scrollProxy: scrollProxy)
+                },
+                onProgrammaticScrollPhaseChange: { isAnimating in
+                    coordinator.handleProgrammaticScrollPhaseChange(isAnimating: isAnimating) {
+                        performBottomAnchor($0, proxy: scrollProxy)
+                    }
                 }
             )
         )
@@ -551,40 +556,41 @@ struct ChatMessagesView: View {
                     isNewestRowRealized: scrollState.isNewestVisibleRowRealized,
                     dynamicTypeSize: dynamicTypeSize
                 )
+                let layoutID = scrollState.latestWindowLayoutID
                 Color.clear
-                    .id(scrollState.latestWindowLayoutID)
+                    .id(layoutID)
                     .onAppear {
                         handleBottomAnchorGeometryUpdate(
                             geometry: geometry,
-                            layoutID: scrollState.latestWindowLayoutID,
+                            layoutID: layoutID,
                             scrollProxy: scrollProxy
                         )
                     }
                     .onChange(of: geometry) { _, newGeometry in
                         handleBottomAnchorGeometryUpdate(
                             geometry: newGeometry,
-                            layoutID: scrollState.latestWindowLayoutID,
+                            layoutID: layoutID,
                             scrollProxy: scrollProxy
                         )
                     }
                     .onChange(of: coordinator.initialAnchorGeometryCheckID) { _, _ in
                         handleBottomAnchorGeometryUpdate(
                             geometry: geometry,
-                            layoutID: scrollState.latestWindowLayoutID,
+                            layoutID: layoutID,
                             scrollProxy: scrollProxy
                         )
                     }
                     .onChange(of: isScrollGestureActive) { _, _ in
                         handleBottomAnchorGeometryUpdate(
                             geometry: geometry,
-                            layoutID: scrollState.latestWindowLayoutID,
+                            layoutID: layoutID,
                             scrollProxy: scrollProxy
                         )
                     }
                     .onChange(of: coordinator.isUserScrollTakeoverActive) { _, _ in
                         handleBottomAnchorGeometryUpdate(
                             geometry: geometry,
-                            layoutID: scrollState.latestWindowLayoutID,
+                            layoutID: layoutID,
                             scrollProxy: scrollProxy
                         )
                     }
@@ -915,6 +921,7 @@ struct ChatMessagesView: View {
         coordinator.handleUserScrollPhaseChange(isUserDriven: true) {
             performBottomAnchor($0, proxy: scrollProxy)
         }
+        scrollState.setFollowsLatestInsertions(false)
         scrollState.handleUserScrollInteractionBegan()
     }
 
@@ -923,6 +930,7 @@ struct ChatMessagesView: View {
         coordinator.handleUserScrollPhaseChange(isUserDriven: false) {
             performBottomAnchor($0, proxy: scrollProxy)
         }
+        scrollState.setFollowsLatestInsertions(followsLatestInsertions(atVisibleBottom: isBottomAnchorVisible))
     }
 
     private func handleBottomAnchorGeometryUpdate(
@@ -930,6 +938,7 @@ struct ChatMessagesView: View {
         layoutID: UUID,
         scrollProxy: ScrollViewProxy
     ) {
+        guard layoutID == scrollState.latestWindowLayoutID else { return }
         let frame = geometry.bottomAnchorFrame
         let rawIsVisible = isBottomAnchorVisible(
             frame: frame,
@@ -970,7 +979,7 @@ struct ChatMessagesView: View {
         if isBottomAnchorVisible != isVisible {
             isBottomAnchorVisible = isVisible
         }
-        scrollState.setFollowsLatestInsertions(isVisible)
+        scrollState.setFollowsLatestInsertions(followsLatestInsertions(atVisibleBottom: isVisible))
         if becameVisible, scrollState.initialLoadPhase == .loaded {
             ChatViewPerformanceSignposts.bottomAnchorVisible(
                 conversationID: conversation.id.uuidString
@@ -983,7 +992,9 @@ struct ChatMessagesView: View {
             hasBottomAnchorGeometry: !frame.isNull && !frame.isEmpty,
             isChatActiveAndUncovered: isChatActiveAndUncovered,
             isShowingLatestWindow: scrollState.isShowingLatestWindow,
-            isBottomAnchorVisible: isVisible
+            isBottomAnchorVisible: isVisible && ChatTranscriptPresentationPolicy.isContentEndVisibleForArrival(
+                contentFrame: geometry.contentFrame, viewportHeight: geometry.viewportSize.height, anchorHeight: frame.height
+            )
         )
     }
 
@@ -1007,6 +1018,16 @@ struct ChatMessagesView: View {
             level: .info,
             "ChatView revealed rows=\(scrollState.visibleMessages.count) newestRowRealized=\(scrollState.isNewestVisibleRowRealized) scrollOffsetY=\(String(format: "%.1f", tracking.contentOffsetY)) offsetTracked=\(ChatTranscriptOffsetShifter.isSupported) anchorMaxY=\(anchorMaxY) viewportHeight=\(viewportHeight)",
             category: .ui
+        )
+    }
+
+    private func followsLatestInsertions(atVisibleBottom isVisible: Bool) -> Bool {
+        ChatTranscriptPresentationPolicy.followsLatestInsertions(
+            isBottomAnchorVisible: isVisible,
+            hasPendingArrivalInCurrentLayout: scrollState.isShowingLatestWindow
+                && coordinator.hasPendingArrivals(for: scrollState.latestWindowLayoutID),
+            isUserScrolling: isScrollGestureActive || coordinator.isUserScrollTakeoverActive
+                || transcriptShiftTracking.isUserScrollInteractionActive
         )
     }
 

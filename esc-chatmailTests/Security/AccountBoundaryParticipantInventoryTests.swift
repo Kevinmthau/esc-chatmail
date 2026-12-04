@@ -267,9 +267,9 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
             close: closedWithHTMLContent("await HTMLContentLoader.shared.closeAccountWorkAndClearCaches()"),
             reopen: reopenedWithHTMLContent("await HTMLContentLoader.shared.reopenAccountWork()")
         )),
-        Row(type: "ForwardedRowSummary", role: .participant(
-            close: closedWithHTMLContent("ForwardedRowSummary.closeAccountWorkAndClear()"),
-            reopen: reopenedWithHTMLContent("ForwardedRowSummary.reopenAccountWork()")
+        Row(type: "ForwardSummaryMemo", role: .participant(
+            close: closedWithHTMLContent("ForwardSummaryMemo.closeAccountWorkAndClear()"),
+            reopen: reopenedWithHTMLContent("ForwardSummaryMemo.reopenAccountWork()")
         )),
         Row(type: "MessageBubbleHTMLAnalysisCache", role: .participant(
             close: closedWithHTMLContent("MessageBubbleHTMLAnalysisCache.shared.closeAccountWorkAndClear()"),

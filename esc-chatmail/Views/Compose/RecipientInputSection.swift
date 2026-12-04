@@ -10,11 +10,11 @@ struct RecipientInputSection: View {
 
     @ObservedObject var viewModel: ComposeViewModel
     var focusedField: FocusState<ComposeView.FocusField?>.Binding
+    let bodyFocusBridge: ReplyFieldFocusBridge
     @Binding var recipientRowHeight: CGFloat
     let showSubjectField: Bool
     let style: Style
     let autocompleteTopInset: CGFloat
-    let onSelectContact: ((ContactsService.ContactMatch, String?) -> Void)?
     let onContactButtonTapped: (() -> Void)?
 
     private var isIMessageStyle: Bool {
@@ -23,6 +23,11 @@ struct RecipientInputSection: View {
 
     var body: some View {
         recipientInputRow
+            .onChange(of: focusedField.wrappedValue) { previous, current in
+                if previous == .recipient && current != .recipient {
+                    viewModel.addRecipientFromInput()
+                }
+            }
     }
 
     // MARK: - Recipient Input Row
@@ -114,6 +119,10 @@ struct RecipientInputSection: View {
                     .autocorrectionDisabled()
                     // The body size, as the To label beside it and the chips before it.
                     .font(.body)
+                    .foregroundStyle(
+                        focusedField.wrappedValue != .recipient && viewModel.recipientManager.pendingInput == .notAnAddress
+                            ? Color.red : .primary
+                    )
                     .tint(Color.systemBlue)
                     .frame(minWidth: isIMessageStyle ? 80 : 120)
                     .onSubmit {
@@ -121,6 +130,12 @@ struct RecipientInputSection: View {
                         if showSubjectField {
                             focusedField.wrappedValue = .subject
                         } else {
+                            #if os(macOS)
+                            if isIMessageStyle {
+                                bodyFocusBridge.requestFocus(true)
+                                return
+                            }
+                            #endif
                             focusedField.wrappedValue = .body
                         }
                     }
@@ -180,7 +195,7 @@ struct RecipientInputSection: View {
                 LazyVStack(spacing: 0) {
                     ForEach(viewModel.autocompleteContacts, id: \.primaryEmail) { contact in
                         Button {
-                            handleAutocompleteSelection(contact)
+                            viewModel.selectContact(contact)
                         } label: {
                             AutocompleteContactRow(contact: contact)
                         }
@@ -195,16 +210,5 @@ struct RecipientInputSection: View {
         }
         .background(Color.systemBackground)
         .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
-    }
-
-    private func handleAutocompleteSelection(_ contact: ContactsService.ContactMatch) {
-        if let onSelectContact {
-            onSelectContact(contact, nil)
-            return
-        }
-
-        viewModel.addRecipient(email: contact.primaryEmail, displayName: contact.displayName)
-        viewModel.recipientInput = ""
-        viewModel.clearAutocomplete()
     }
 }

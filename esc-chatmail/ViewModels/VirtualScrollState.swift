@@ -83,6 +83,7 @@ struct VirtualScrollInsertedMessageRefresh: Equatable {
     let eventID: UUID
     let layoutID: UUID
     let messageIDsInLatestWindow: [NSManagedObjectID]
+    let publishedLatestWindowIDs: Set<NSManagedObjectID>
 }
 
 // MARK: - Virtual Scroll State
@@ -132,7 +133,7 @@ final class VirtualScrollState: ObservableObject {
         _ context: NSManagedObjectContext
     ) async -> VirtualScrollMessagePage
 
-    typealias RowMemoWarmer = ([NSManagedObjectID], NSManagedObjectContext) async -> Void
+    typealias RowMemoWarmer = ([NSManagedObjectID], NSManagedObjectContext, ForwardSummaryMemo) async -> Void
 
     struct InitialWindowLoad {
         let range: Range<Int>
@@ -259,6 +260,7 @@ final class VirtualScrollState: ObservableObject {
     let conversationId: String
     let viewContext: NSManagedObjectContext
     let makeBackgroundContext: () -> NSManagedObjectContext
+    let forwardMemo = ForwardSummaryMemo.current
     let rowMemoWarmer: RowMemoWarmer
     let pageLoader: MessagePageLoader
 

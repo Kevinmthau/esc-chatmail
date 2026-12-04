@@ -629,9 +629,11 @@ struct MessageBubble: View, Equatable {
             }
             return
         }
+        let clock = OptimisticSendClock()
         let delay = MessageSendStatusLinePolicy.remainingSendingRevealDelay(
             pendingSince: message.internalDate,
-            now: Date()
+            deviceNow: clock.deviceNow(),
+            estimatedServerNow: clock.estimatedServerNow()
         )
         if delay > 0 {
             guard await Task.sleepUnlessCancelled(nanoseconds: UInt64(delay * 1_000_000_000)) else {

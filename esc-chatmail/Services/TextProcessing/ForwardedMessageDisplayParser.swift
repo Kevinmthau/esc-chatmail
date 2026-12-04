@@ -76,8 +76,23 @@ enum ForwardedMessageDisplayParser {
         }
     }
 
-    static func parseForward(from text: String?) -> ForwardedMessageDisplayContent? {
-        parseFields(from: text)?.displayContent()
+    static func parseForward(from text: String?, environment: ForwardDateDetectionEnvironment = .init()) -> ForwardedMessageDisplayContent? {
+        parseFields(from: text)?.displayContent(calendar: environment.calendar, now: environment.localDay) { includesYear in
+            let formatter = DateFormatter()
+            formatter.locale = environment.locale
+            formatter.calendar = environment.calendar
+            formatter.timeZone = environment.calendar.timeZone
+            let hourTemplate: String
+            switch environment.hourCycle {
+            case .zeroToEleven: hourTemplate = "K:mm a"
+            case .oneToTwelve: hourTemplate = "h:mm a"
+            case .zeroToTwentyThree: hourTemplate = "HH:mm"
+            case .oneToTwentyFour: hourTemplate = "k:mm"
+            @unknown default: hourTemplate = "j:mm"
+            }
+            formatter.setLocalizedDateFormatFromTemplate((includesYear ? "MMM d yyyy " : "MMM d ") + hourTemplate)
+            return formatter
+        }
     }
 
     static func parseFields(from text: String?) -> ParsedForward? {

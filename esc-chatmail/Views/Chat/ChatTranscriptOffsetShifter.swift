@@ -72,6 +72,7 @@ struct ChatTranscriptOffsetShifter: ViewModifier {
     /// Called when the scroll view leaves the user-driven phases (tracking,
     /// interacting, decelerating), i.e. comes to rest after the reader.
     let onUserScrollInteractionEnded: () -> Void
+    let onProgrammaticScrollPhaseChange: (Bool) -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -80,7 +81,8 @@ struct ChatTranscriptOffsetShifter: ViewModifier {
                     request: request,
                     tracking: tracking,
                     onUserScrollInteractionBegan: onUserScrollInteractionBegan,
-                    onUserScrollInteractionEnded: onUserScrollInteractionEnded
+                    onUserScrollInteractionEnded: onUserScrollInteractionEnded,
+                    onProgrammaticScrollPhaseChange: onProgrammaticScrollPhaseChange
                 )
             )
         } else {
@@ -96,6 +98,7 @@ extension ChatTranscriptOffsetShifter {
         let tracking: Tracking
         let onUserScrollInteractionBegan: () -> Void
         let onUserScrollInteractionEnded: () -> Void
+        let onProgrammaticScrollPhaseChange: (Bool) -> Void
 
         @State private var position = ScrollPosition()
 
@@ -135,6 +138,9 @@ extension ChatTranscriptOffsetShifter {
                         tracking.lastUserScrollInteractionEndedAt =
                             ProcessInfo.processInfo.systemUptime
                         onUserScrollInteractionEnded()
+                    }
+                    if (oldPhase == .animating) != (newPhase == .animating) {
+                        onProgrammaticScrollPhaseChange(newPhase == .animating)
                     }
                 }
                 .onChange(of: request) { _, request in

@@ -36,34 +36,6 @@ private final class CalendarInviteNoteEntry {
     }
 }
 
-/// The detector interprets an undated weekday, "tomorrow" or a time without a
-/// date against the local day. Calendar carries its time zone and week rules.
-struct ForwardDateDetectionEnvironment: Equatable {
-    let calendar: Calendar
-    let locale: Locale
-    let hourCycle: Locale.HourCycle
-    let localDay: Date
-
-    init(calendar: Calendar = .current, locale: Locale = .current, now: Date = Date()) {
-        self.calendar = calendar
-        self.locale = locale
-        self.hourCycle = locale.hourCycle
-        self.localDay = calendar.startOfDay(for: now)
-    }
-}
-
-private final class OutgoingForwardEntry {
-    let fingerprint: Int
-    let environment: ForwardDateDetectionEnvironment
-    let fields: ForwardedMessageDisplayParser.ParsedForward?
-
-    init(fingerprint: Int, environment: ForwardDateDetectionEnvironment, fields: ForwardedMessageDisplayParser.ParsedForward?) {
-        self.fingerprint = fingerprint
-        self.environment = environment
-        self.fields = fields
-    }
-}
-
 enum MessagePreviewText {
     static func nonEmpty(_ text: String?) -> String? {
         guard let text else { return nil }
@@ -322,7 +294,6 @@ extension Message {
 
     #if DEBUG
     static let didComputeCalendarInviteLikelihood = Notification.Name("Message.didComputeCalendarInviteLikelihood")
-    static let didParseOutgoingForward = Notification.Name("Message.didParseOutgoingForward")
     #endif
 
     private static let calendarInviteLikelihoodCache: NSCache<NSManagedObjectID, CalendarInviteLikelihoodEntry> = {
@@ -644,57 +615,12 @@ extension Message {
 
     /// A store-scoped memo of the exact summary the bubble loader recomputes. A received
     /// row only reads it; page warming and the loader fill it away from the main actor.
-    func forwardedRowSummary(computeOnMiss: Bool, expectedGeneration: UInt64? = nil) -> ForwardedMessageDisplayContent? {
-        ForwardedRowSummary.value(
-            objectID: objectID, isForwardedEmail: isForwardedEmail, isFromMe: isFromMe,
-            chatPreviewText: chatPreviewText, bodyText: bodyText,
-            cleanedSnippet: cleanedSnippet, snippet: snippet, computeOnMiss: computeOnMiss,
-            expectedGeneration: expectedGeneration
-        )
+    func forwardedRowSummary(computeOnMiss: Bool, memo: ForwardSummaryMemo = .current,
+                             environment: ForwardDateDetectionEnvironment? = nil) -> ForwardedMessageDisplayContent? {
+        memo.value(objectID: objectID, isForwardedEmail: isForwardedEmail, isFromMe: isFromMe,
+            chatPreviewText: chatPreviewText, bodyText: bodyText, cleanedSnippet: cleanedSnippet,
+            snippet: snippet, computeOnMiss: computeOnMiss, environment: environment)
     }
-
-    var outgoingForwardedDisplayContent: ForwardedMessageDisplayContent? {
-        guard isFromMe else { return nil }
-        return forwardedRowSummary(computeOnMiss: true)
-    }
-
-    /// The row model's forward card summary before its bubble load finishes. The
-    /// body and date scans belong to this object ID, exact body and detection
-    /// environment. Each display formats the detected Date with the current year
-    /// and hour preference; a detector miss displays the original cleaned header.
-    var parsedOutgoingForward: ForwardedMessageDisplayParser.ParsedForward? {
-        parsedOutgoingForward(in: ForwardDateDetectionEnvironment())
-    }
-
-    func parsedOutgoingForward(
-        in environment: @autoclosure () -> ForwardDateDetectionEnvironment
-    ) -> ForwardedMessageDisplayParser.ParsedForward? {
-        guard isFromMe, isForwardedEmail else { return nil }
-        let environment = environment()
-        let text = bodyText ?? snippet
-        var hasher = Hasher()
-        hasher.combineTranscriptText(text)
-        let fingerprint = hasher.finalize()
-        if let cached = Self.outgoingForwardCache.object(forKey: objectID),
-           cached.fingerprint == fingerprint, cached.environment == environment {
-            return cached.fields
-        }
-
-        let fields = ForwardedMessageDisplayParser.parseFields(from: text)
-        #if DEBUG
-        NotificationCenter.default.post(name: Self.didParseOutgoingForward, object: objectID)
-        #endif
-        Self.outgoingForwardCache.setObject(
-            OutgoingForwardEntry(fingerprint: fingerprint, environment: environment, fields: fields), forKey: objectID
-        )
-        return fields
-    }
-
-    private static let outgoingForwardCache: NSCache<NSManagedObjectID, OutgoingForwardEntry> = {
-        let cache = NSCache<NSManagedObjectID, OutgoingForwardEntry>()
-        cache.countLimit = 512
-        return cache
-    }()
 
     private func normalizedForwardSubject(from subject: String) -> String {
         MessagePreviewText.normalizedForwardSubject(from: subject)

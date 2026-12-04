@@ -16,7 +16,9 @@ struct ComposeInputBar: View {
 
     @ObservedObject var viewModel: ComposeViewModel
     var focusedField: FocusState<ComposeView.FocusField?>.Binding
+    let bodyFocusBridge: ReplyFieldFocusBridge
     let onSendSuccess: () -> Void
+    let onCancel: () -> Void
     let style: Style
 
     @Environment(\.managedObjectContext) private var viewContext
@@ -48,12 +50,16 @@ struct ComposeInputBar: View {
     init(
         viewModel: ComposeViewModel,
         focusedField: FocusState<ComposeView.FocusField?>.Binding,
+        bodyFocusBridge: ReplyFieldFocusBridge,
         onSendSuccess: @escaping () -> Void,
+        onCancel: @escaping () -> Void,
         style: Style = .standard
     ) {
         self.viewModel = viewModel
         self.focusedField = focusedField
+        self.bodyFocusBridge = bodyFocusBridge
         self.onSendSuccess = onSendSuccess
+        self.onCancel = onCancel
         self.style = style
     }
 
@@ -78,22 +84,15 @@ struct ComposeInputBar: View {
                     standardAttachmentButtons
                 }
 
-                PlaceholderTextField(
-                    text: $viewModel.body,
-                    placeholder: MessageFieldPolicy.placeholder,
-                    lineLimit: style == .iMessage ? 1...4 : 1...5,
-                    cornerRadius: style == .iMessage ? 24 : 18,
-                    backgroundColor: style == .iMessage ? iMessageFieldBackground : Color.systemGray6,
-                    // The system's body size in both styles, as iMessage's: 17 points on the
-                    // iPhone at the default text size, with Dynamic Type beyond it, and 13 on
-                    // the Mac, the chat's reply field's size (Kevin, 2026-12-01: New Message's
-                    // fixed 18 read too large).
-                    textFont: .body,
-                    horizontalPadding: style == .iMessage ? 16 : 12,
-                    verticalPadding: style == .iMessage ? 10 : 8,
-                    minHeight: style == .iMessage ? 46 : nil
-                )
-                    .focused(focusedField, equals: .body)
+                #if os(macOS)
+                if style == .iMessage {
+                    macMessageField
+                } else {
+                    placeholderTextField
+                }
+                #else
+                placeholderTextField
+                #endif
 
                 if style == .iMessage && !hasTypedContent && !viewModel.isSending {
                     Image(systemName: "mic")
@@ -101,13 +100,7 @@ struct ComposeInputBar: View {
                         .foregroundColor(.secondary)
                         .frame(width: 34, height: 38)
                 } else {
-                    SendButton(isEnabled: viewModel.canSend, isSending: viewModel.isSending) {
-                        Task {
-                            if await viewModel.send() {
-                                onSendSuccess()
-                            }
-                        }
-                    }
+                    SendButton(isEnabled: viewModel.canSend, isSending: viewModel.isSending, action: send)
                 }
             }
             .padding(.horizontal, 16)
@@ -179,6 +172,71 @@ struct ComposeInputBar: View {
                 showDocumentPicker = true
             }
             Button("Cancel", role: .cancel) { }
+        }
+    }
+
+    private var placeholderTextField: some View {
+        PlaceholderTextField(
+            text: $viewModel.body,
+            placeholder: MessageFieldPolicy.placeholder,
+            lineLimit: style == .iMessage ? 1...4 : 1...5,
+            cornerRadius: style == .iMessage ? 24 : 18,
+            backgroundColor: style == .iMessage ? iMessageFieldBackground : Color.systemGray6,
+            // The system's body size in both styles, as iMessage's: 17 points on the
+            // iPhone at the default text size, with Dynamic Type beyond it, and 13 on
+            // the Mac, the chat's reply field's size (Kevin, 2026-12-01: New Message's
+            // fixed 18 read too large).
+            textFont: .body,
+            horizontalPadding: style == .iMessage ? 16 : 12,
+            verticalPadding: style == .iMessage ? 10 : 8,
+            minHeight: style == .iMessage ? 46 : nil
+        )
+        .focused(focusedField, equals: .body)
+    }
+
+    #if os(macOS)
+    private var macMessageField: some View {
+        ZStack(alignment: .leading) {
+            if viewModel.body.isEmpty {
+                Text(MessageFieldPolicy.placeholder)
+                    .font(.body)
+                    .foregroundStyle(Color.placeholderText)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            MacReplyTextField(
+                text: $viewModel.body,
+                fontSize: ChatComposerMetrics.mac.fontSize,
+                maximumLineCount: 4,
+                accessibilityLabel: MessageFieldPolicy.placeholder,
+                focusBridge: bodyFocusBridge,
+                canSend: viewModel.canSend(body:),
+                onSend: send,
+                onCancel: onCancel,
+                use: .newMessage(
+                    focusRecipient: { focusedField.wrappedValue = .recipient },
+                    synchronizeRecipient: { text in
+                        if viewModel.recipientInput != text { viewModel.recipientInput = text }
+                    }
+                ),
+                isEditable: !viewModel.isSending
+            )
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 46)
+        .background(iMessageFieldBackground, in: RoundedRectangle(cornerRadius: 24))
+        .contentShape(Rectangle())
+        .onTapGesture { bodyFocusBridge.requestFocus(true) }
+    }
+    #endif
+
+    private func send() {
+        bodyFocusBridge.commitPendingInput()
+        Task {
+            if await viewModel.send() {
+                onSendSuccess()
+            }
         }
     }
 

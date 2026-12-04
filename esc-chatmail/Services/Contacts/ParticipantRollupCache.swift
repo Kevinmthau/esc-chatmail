@@ -148,13 +148,19 @@ final class ParticipantRollupCache {
         rollupDependencyTracker.mark()
     }
 
+    enum Read {
+        case current(includePhotos: Bool)
+        /// A drawing may use an expired rollup while its refresh reads the From headers.
+        case lastKnown
+    }
+
     func cachedParticipantInfo(
         conversationObjectID: NSManagedObjectID,
         participantHash: String?,
         currentUserEmail: String,
         maxParticipants: Int = 4,
         fallbackDisplayName: String? = nil,
-        includePhotos: Bool = true,
+        read: Read,
         headerDisplayNamesByEmail: [String: String]? = nil,
         participantDisplayNameFingerprint: String? = nil,
         evictOnTokenMismatch: Bool = false
@@ -175,12 +181,19 @@ final class ParticipantRollupCache {
             maxParticipants: maxParticipants
         )
 
-        return cachedParticipantInfo(
+        guard let entry = cachedParticipantRollup(
             for: cacheKey,
             token: token,
-            includePhotos: includePhotos,
+            read: read,
             evictOnTokenMismatch: evictOnTokenMismatch
-        )
+        ) else { return nil }
+
+        switch read {
+        case .current(let includePhotos):
+            return includePhotos ? photoInfo(of: entry) : entry.baseInfo
+        case .lastKnown:
+            return photoInfo(of: entry) ?? entry.baseInfo
+        }
     }
 
     func upgradeCachedBaseParticipantInfoWithPhotos(
@@ -298,23 +311,6 @@ final class ParticipantRollupCache {
         trimParticipantRollupCacheIfNeeded()
     }
 
-    private func cachedParticipantInfo(
-        for cacheKey: ParticipantRollupCacheKey,
-        token: ParticipantRollupCacheToken,
-        includePhotos: Bool,
-        evictOnTokenMismatch: Bool
-    ) -> ParticipantLoader.ParticipantInfo? {
-        guard let entry = cachedParticipantRollup(
-            for: cacheKey,
-            token: token,
-            evictOnTokenMismatch: evictOnTokenMismatch
-        ) else {
-            return nil
-        }
-
-        return includePhotos ? photoInfo(of: entry) : entry.baseInfo
-    }
-
     /// The entry's photo rollup, its photos read again where they carry bytes: nil where it has
     /// none, or one of them is gone (`PhotoSlots.refilled`). A miss here leaves the entry, whose
     /// base rollup still holds; the load that follows upgrades it.
@@ -332,6 +328,7 @@ final class ParticipantRollupCache {
     private func cachedParticipantRollup(
         for cacheKey: ParticipantRollupCacheKey,
         token: ParticipantRollupCacheToken,
+        read: Read = .current(includePhotos: true),
         evictOnTokenMismatch: Bool
     ) -> CachedParticipantRollup? {
         guard var entry = participantRollupCache[cacheKey] else {
@@ -339,8 +336,7 @@ final class ParticipantRollupCache {
         }
 
         let now = Date()
-        guard !entry.isExpired(now: now, ttl: participantRollupCacheTTL) else {
-            participantRollupCache.removeValue(forKey: cacheKey)
+        if case .current = read, entry.isExpired(now: now, ttl: participantRollupCacheTTL) {
             return nil
         }
 

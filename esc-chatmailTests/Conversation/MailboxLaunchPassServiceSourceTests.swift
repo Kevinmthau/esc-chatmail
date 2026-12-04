@@ -28,17 +28,13 @@ final class MailboxLaunchPassServiceSourceTests: XCTestCase {
     /// session's authentication ending or its credentials needing a new sign-in.
     ///
     /// Revert-check: dropping `dependencies.mailboxLaunchPasses.start()` from
-    /// `startForegroundSyncSession`, or `.cancel()` from `handleAuthStateChange` or
-    /// `handleReauthenticationRequirementChange`, fails this.
+    /// `startForegroundSyncSession`, or `.cancel()` from `handleMailboxAccessLost`, fails this.
     func testTheSession_startsAndCancelsThePasses() throws {
         let source = try repositorySource("esc-chatmail/App/esc_chatmailApp.swift")
         let start = try XCTUnwrap(section(of: source, from: "private func startForegroundSyncSession(", to: "\n    }\n"))
         XCTAssertTrue(start.contains("if startedSession {\n            // The mailbox-wide launch passes, once the session can reach the mailbox.\n            dependencies.mailboxLaunchPasses.start()"))
-        let authChange = try XCTUnwrap(section(of: source, from: "private func handleAuthStateChange(", to: "\n    }\n"))
-        XCTAssertTrue(authChange.contains("dependencies.mailboxLaunchPasses.cancel()"))
-        let reauthentication = try XCTUnwrap(section(of: source, from: "private func handleReauthenticationRequirementChange(", to: "\n    }\n"))
-        let required = try XCTUnwrap(section(of: reauthentication, from: "if isRequired {", to: "} else if"))
-        XCTAssertTrue(required.contains("dependencies.mailboxLaunchPasses.cancel()"))
+        let lost = try XCTUnwrap(section(of: source, from: "private func handleMailboxAccessLost(", to: "\n    }\n"))
+        XCTAssertTrue(lost.contains("dependencies.mailboxLaunchPasses.cancel()"))
     }
 
     /// The list's coordinator is made with the per-launch passes and nothing else.

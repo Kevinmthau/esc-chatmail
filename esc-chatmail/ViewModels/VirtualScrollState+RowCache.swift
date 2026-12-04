@@ -30,21 +30,17 @@ extension VirtualScrollState {
     /// context, an evicted memo or a failed warm takes the mapper's ordinary cold path.
     func warmRows(for messageIDs: [NSManagedObjectID]) async {
         let savedIDs = messageIDs.filter { !$0.isTemporaryID }
-        guard !savedIDs.isEmpty, !Task.isCancelled,
-              let generation = ForwardedRowSummary.captureAccountGeneration() else { return }
-        await ForwardedRowSummary.$accountWorkGeneration.withValue(generation) {
-            await rowMemoWarmer(savedIDs, makeBackgroundContext())
-        }
+        guard !savedIDs.isEmpty, !Task.isCancelled else { return }
+        await rowMemoWarmer(savedIDs, makeBackgroundContext(), forwardMemo)
     }
 
     /// Run in the requesting task at its priority. The Core Data queue does not carry the
     /// current Swift task, so relay cancellation into the row loop explicitly.
     nonisolated static func warmRowMemos(
         _ messageIDs: [NSManagedObjectID],
-        in context: NSManagedObjectContext
+        in context: NSManagedObjectContext,
+        forwardMemo: ForwardSummaryMemo = .current
     ) async {
-        guard let forwardGeneration = ForwardedRowSummary.accountWorkGeneration
-                ?? ForwardedRowSummary.captureAccountGeneration() else { return }
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         await withTaskCancellationHandler {
             await context.perform {
@@ -63,7 +59,7 @@ extension VirtualScrollState {
                         let isInvite = message.isLikelyCalendarInvite
                         message.warmCalendarInviteDetails(isLikelyCalendarInvite: isInvite)
                         _ = message.storedSharedDocumentLinks
-                        _ = message.forwardedRowSummary(computeOnMiss: true, expectedGeneration: forwardGeneration)
+                        _ = message.forwardedRowSummary(computeOnMiss: true, memo: forwardMemo)
                     }
                 }
             }
@@ -90,7 +86,7 @@ extension VirtualScrollState {
         request.relationshipKeyPathsForPrefetching = ["participants", "participants.person", "attachments"]
 
         let fetchedMessages = try viewContext.fetch(request)
-        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages)
+        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo)
         let resolvedRows: [NSManagedObjectID: ChatMessageRowModel] = Dictionary(
             uniqueKeysWithValues: zip(fetchedMessages, fetchedRows).compactMap { message, row in
                 guard !message.isDeleted else { return nil }
@@ -196,7 +192,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
         resolvedRowsByID[message.objectID] = row
         resolvedRowsByAbsoluteIndex[index] = row
         return row
@@ -264,7 +260,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
         resolvedRowsByID[message.objectID] = row
         return row
     }
@@ -302,7 +298,7 @@ extension VirtualScrollState {
 
         if let registered = viewContext.registeredObject(for: objectID) as? Message,
            !registered.isDeleted {
-            let row = ChatMessageRowModelMapper.map(registered)
+            let row = ChatMessageRowModelMapper.map(registered, forwardMemo: forwardMemo)
             resolvedRowsByID[objectID] = row
             return row
         }
@@ -314,7 +310,7 @@ extension VirtualScrollState {
                 return nil
             }
 
-            let row = ChatMessageRowModelMapper.map(resolved)
+            let row = ChatMessageRowModelMapper.map(resolved, forwardMemo: forwardMemo)
             resolvedRowsByID[objectID] = row
             return row
         } catch {

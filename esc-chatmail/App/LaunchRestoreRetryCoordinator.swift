@@ -9,9 +9,9 @@ import Foundation
 /// and the next wait that ends finds nothing to do. Started by `initializeApp()` once the
 /// app is initialized, so no retry can run ahead of the launch's own restore.
 ///
-/// The restore it runs publishes the session itself, with every boundary rule of the
-/// launch's (`AuthSession.restorePreviousSignIn()`), and the app's auth observers then
-/// start sync as they do for any sign-in.
+/// A successful retry publishes the session through `AuthSession.restorePreviousSignIn()`.
+/// `AuthSessionTransitionObservers` delivers that change to the same sync lifecycle
+/// handler as an interactive sign-in.
 @MainActor
 final class LaunchRestoreRetryCoordinator: ObservableObject {
     static let shared = LaunchRestoreRetryCoordinator(

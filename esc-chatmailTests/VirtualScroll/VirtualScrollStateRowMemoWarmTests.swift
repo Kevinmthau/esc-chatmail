@@ -89,20 +89,20 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         try view.save()
         let entered = expectation(description: "page warmer is parked")
         let gate = ForwardWarmTestGate()
-        let state = state { ids, context in
+        let state = state { ids, context, memo in
             entered.fulfill()
             await gate.wait()
-            await VirtualScrollState.warmRowMemos(ids, in: context)
+            await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
         }
-        defer { state.cleanup(); ForwardedRowSummary.reopenAccountWork() }
+        defer { state.cleanup(); ForwardSummaryMemo.reopenAccountWork() }
         let id = message.objectID
         let task = Task { await state.warmRows(for: [id]) }
         await fulfillment(of: [entered], timeout: 5)
-        ForwardedRowSummary.closeAccountWorkAndClear()
-        ForwardedRowSummary.reopenAccountWork()
+        ForwardSummaryMemo.closeAccountWorkAndClear()
+        ForwardSummaryMemo.reopenAccountWork()
         await gate.release()
         await task.value
-        XCTAssertFalse(ForwardedRowSummary.containsCachedEntry(for: id))
+        XCTAssertFalse(state.forwardMemo.containsCachedEntry(for: id))
         XCTAssertNil(ChatMessageRowModelMapper.map(message).forwardedRowSummary)
     }
 
@@ -136,6 +136,96 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         let result = MessageBubbleLoader().forwardedDisplayContent(from: row.makeContentRequest())
         XCTAssertEqual(result, row.forwardedRowSummary)
         XCTAssertEqual(count.withLock { $0.background + $0.main }, 1)
+    }
+
+    private func syntheticForward() throws -> Message {
+        let message = MessageBuilder().fromMe().withSubject("Fwd: Plan").withBody("""
+            ---------- Forwarded message ---------
+            From: Jamie <jamie@example.test>
+            Subject: Plan
+
+            Synthetic body.
+            """).inConversation(conversation).build(in: view)
+        try view.save()
+        return message
+    }
+
+    func testClosingAccountDropsWarmForwardAndRefusesFurtherWrites() throws {
+        let message = try syntheticForward()
+        let previous = ForwardSummaryMemo.current
+        let parses = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
+        ) { _ in parses.withLock { $0 += 1 } }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        func read(_ memo: ForwardSummaryMemo) {
+            XCTAssertEqual(message.forwardedRowSummary(computeOnMiss: true, memo: memo)?.subject, "Plan")
+        }
+        read(previous)
+        read(previous)
+        XCTAssertEqual(parses.withLock { $0 }, 1)
+        ForwardSummaryMemo.closeAccountWorkAndClear()
+        defer { ForwardSummaryMemo.reopenAccountWork() }
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true, memo: previous))
+        XCTAssertNil(message.forwardedRowSummary(computeOnMiss: true, memo: .current))
+        XCTAssertEqual(parses.withLock { $0 }, 1, "A retired memo refuses reads and writes")
+    }
+
+    func testForwardParseFinishingAfterReopenCannotRefillEitherAccountMemo() throws {
+        let message = try syntheticForward()
+        let previous = ForwardSummaryMemo.current
+        let parses = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(
+            forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
+        ) { _ in
+            let first = parses.withLock { count in
+                count += 1
+                return count == 1
+            }
+            if first {
+                // parseFields has returned, and its result has yet to enter the memo.
+                ForwardSummaryMemo.closeAccountWorkAndClear()
+                ForwardSummaryMemo.reopenAccountWork()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: previous)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: previous)
+        XCTAssertEqual(parses.withLock { $0 }, 1)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: .current)
+        _ = message.forwardedRowSummary(computeOnMiss: true, memo: .current)
+        XCTAssertEqual(parses.withLock { $0 }, 2)
+    }
+
+    func testOldTranscriptStartingItsWarmAndMapAfterReopenCannotFillNewMemo() async throws {
+        // A normal account switch closes first. A restore can reopen directly.
+        for closeFirst in [true, false] {
+            let message = try syntheticForward()
+            let old = state()
+            defer { old.cleanup() }
+            let parses = OSAllocatedUnfairLock(initialState: 0)
+            let observer = NotificationCenter.default.addObserver(
+                forName: ForwardedRowSummary.didParse, object: message.objectID, queue: nil
+            ) { _ in parses.withLock { $0 += 1 } }
+            defer { NotificationCenter.default.removeObserver(observer) }
+
+            if closeFirst {
+                ForwardSummaryMemo.closeAccountWorkAndClear()
+            }
+            ForwardSummaryMemo.reopenAccountWork()
+            // Model an old page request reaching either Core Data queue only after reopen.
+            let ids = [message.objectID]
+            await old.warmRows(for: ids)
+            _ = try old.resolveRowsOnViewContextThrowing(for: ids)
+            XCTAssertEqual(parses.withLock { $0 }, 0)
+            let fresh = state()
+            defer { fresh.cleanup() }
+            _ = try fresh.resolveRowsOnViewContextThrowing(for: ids)
+            _ = try fresh.resolveRowsOnViewContextThrowing(for: ids)
+            XCTAssertEqual(parses.withLock { $0 }, 1, "Only the new transcript can populate its memo")
+        }
     }
 
     /// A final Date in a flattened forward can contain all the following prose, and a
@@ -187,8 +277,8 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
             XCTAssertEqual(warmCounts.main, 0)
             let changed = try XCTUnwrap(rows.last)
             changed.bodyText = try XCTUnwrap(changed.bodyText) + " edited"
-            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
-            XCTAssertEqual(changed.outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(ChatMessageRowModelMapper.map(changed, forwardMemo: state.forwardMemo).outgoingForwardedDisplayContent?.timestampText, raw + " edited")
+            XCTAssertEqual(ChatMessageRowModelMapper.map(changed, forwardMemo: state.forwardMemo).outgoingForwardedDisplayContent?.timestampText, raw + " edited")
             XCTAssertEqual(counts.withLock { $0.main } - warmCounts.main, 1)
         }
     }
@@ -230,9 +320,9 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         let rows = (0..<25).map { insert($0) }
         try view.save()
         let warmed = OSAllocatedUnfairLock(initialState: [NSManagedObjectID]())
-        let state = state(position: .beginning) { ids, context in
+        let state = state(position: .beginning) { ids, context, memo in
             warmed.withLock { $0 += ids }
-            await VirtualScrollState.warmRowMemos(ids, in: context)
+            await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
         }
         defer { state.cleanup() }
         state.loadInitialMessages()
@@ -302,9 +392,9 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         let unsaved = insert(1)
         XCTAssertTrue(unsaved.objectID.isTemporaryID)
         let warmed = OSAllocatedUnfairLock(initialState: [NSManagedObjectID]())
-        let state = state { ids, context in
+        let state = state { ids, context, memo in
             warmed.withLock { $0 += ids }
-            await VirtualScrollState.warmRowMemos(ids, in: context)
+            await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
         }
         defer { state.cleanup() }
         state.loadInitialMessages()
@@ -318,8 +408,8 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         try view.save()
         let conversationID = conversation.objectID
         var mergedIDs = [NSManagedObjectID]()
-        let state = state { @MainActor [self] ids, context in
-            await VirtualScrollState.warmRowMemos(ids, in: context)
+        let state = state { @MainActor [self] ids, context, memo in
+            await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
             guard mergedIDs.count < 2 else { return }
             let index = 5 + mergedIDs.count
             let writer = stack.newBackgroundContext()
@@ -357,12 +447,12 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         try view.save()
         let stalePage = Set(all[15..<20].map(\.objectID))
         var state: VirtualScrollState!
-        state = self.state { @MainActor [self] ids, context in
+        state = self.state { @MainActor [self] ids, context, memo in
             if Set(ids) == stalePage {
                 _ = await state.loadWindow(startIndex: 2, endIndex: 7)
                 view.resetRecordedFetches()
             } else {
-                await VirtualScrollState.warmRowMemos(ids, in: context)
+                await VirtualScrollState.warmRowMemos(ids, in: context, forwardMemo: memo)
             }
         }
         defer { state.cleanup(); state = nil }
@@ -379,8 +469,8 @@ final class VirtualScrollStateRowMemoWarmTests: XCTestCase {
         try view.save()
         let failure = FailingWarmContext(concurrencyType: .privateQueueConcurrencyType)
         failure.persistentStoreCoordinator = stack.persistentContainer.persistentStoreCoordinator
-        let state = state { ids, _ in
-            await VirtualScrollState.warmRowMemos(ids, in: failure)
+        let state = state { ids, _, memo in
+            await VirtualScrollState.warmRowMemos(ids, in: failure, forwardMemo: memo)
         }
         defer { state.cleanup() }
         state.loadInitialMessages()

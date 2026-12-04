@@ -12,6 +12,7 @@ struct ComposeView: View {
 
     @StateObject private var viewModel: ComposeViewModel
     @FocusState private var focusedField: FocusField?
+    @StateObject private var bodyFocusBridge = ReplyFieldFocusBridge()
 
     @State private var recipientRowHeight: CGFloat = 44
     @State private var showingContactPicker = false
@@ -84,14 +85,11 @@ struct ComposeView: View {
         RecipientInputSection(
             viewModel: viewModel,
             focusedField: $focusedField,
+            bodyFocusBridge: bodyFocusBridge,
             recipientRowHeight: $recipientRowHeight,
             showSubjectField: viewModel.showSubjectField,
             style: usesIMessagePresentation ? .iMessage : .standard,
             autocompleteTopInset: usesIMessagePresentation ? iMessageHeaderHeight : 0,
-            onSelectContact: { contact, selectedEmail in
-                let email = selectedEmail ?? contact.primaryEmail
-                handleSelectedRecipient(email: email, displayName: contact.displayName)
-            },
             // The Mac has no contact picker (`ContactsSheet.supportsContactPicker`), so no button.
             onContactButtonTapped: usesIMessagePresentation && ContactsSheet.supportsContactPicker ? {
                 showingContactPicker = true
@@ -141,7 +139,9 @@ struct ComposeView: View {
                         ComposeInputBar(
                             viewModel: viewModel,
                             focusedField: $focusedField,
-                            onSendSuccess: { handleSendSuccess() },
+                            bodyFocusBridge: bodyFocusBridge,
+                            onSendSuccess: handleSendSuccess,
+                            onCancel: cancel,
                             style: usesIMessagePresentation ? .iMessage : .standard
                         )
                     }
@@ -308,6 +308,7 @@ struct ComposeView: View {
     /// Cancel, the close button and, on the Mac, Escape. iOS discards at once; the Mac asks
     /// first when the user's edits would be lost (`ComposeCancelPolicy`).
     private func cancel() {
+        guard !viewModel.isSending else { return }
         switch ComposeCancelPolicy.action(platform: .current, hasUserEdits: viewModel.hasUserEdits) {
         case .discard:
             discardAndDismiss()
@@ -324,7 +325,7 @@ struct ComposeView: View {
     private func handleContactPickerSelection(_ contact: CNContact) {
         guard let email = contact.emailAddresses.first?.value as String? else { return }
         let displayName = formattedName(for: contact)
-        handleSelectedRecipient(email: email, displayName: displayName)
+        viewModel.addPickedContact(email: email, displayName: displayName)
     }
 
     private func handleSendSuccess() {
@@ -337,12 +338,6 @@ struct ComposeView: View {
     private func formattedName(for contact: CNContact) -> String? {
         let displayName = "\(contact.givenName) \(contact.familyName)".trimmingCharacters(in: .whitespacesAndNewlines)
         return displayName.isEmpty ? nil : displayName
-    }
-
-    private func handleSelectedRecipient(email: String, displayName: String?) {
-        viewModel.addRecipient(email: email, displayName: displayName)
-        viewModel.recipientInput = ""
-        viewModel.clearAutocomplete()
     }
 
     // MARK: - Subject Section

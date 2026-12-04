@@ -75,7 +75,17 @@ struct ChatView: View {
     }
 
     private var content: some View {
-        ChatMessagesView(
+        let headerParticipants = ChatHeaderPolicy.participantInfo(
+            loaded: viewModel.participantInfo,
+            cached: viewModel.cachedParticipantInfo()
+        )
+        let navigationDisplayName = ChatHeaderPolicy.title(
+            displayNameForNavigation: viewModel.displayNameForNavigation,
+            cached: headerParticipants,
+            conversationType: conversation.conversationType,
+            fallback: fallbackDisplayName
+        )
+        return ChatMessagesView(
             conversation: conversation,
             viewModel: viewModel,
             chatDependencies: chatDependencies,
@@ -132,7 +142,7 @@ struct ChatView: View {
                         }
                 case .avatar(let diameter):
                     ChatHeaderAvatarButton(
-                        avatar: headerAvatar,
+                        avatar: headerAvatar(participants: headerParticipants),
                         diameter: diameter,
                         onOpenParticipants: presentParticipantsList
                     )
@@ -267,14 +277,6 @@ struct ChatView: View {
         ChatComposerFocus(fieldBinding: $isTextFieldFocused, bridge: replyFieldFocus)
     }
 
-    private var navigationDisplayName: String {
-        if let displayNameForNavigation = viewModel.displayNameForNavigation {
-            return displayNameForNavigation
-        }
-
-        return fallbackDisplayName
-    }
-
     /// The conversation's name from what is stored on it, before and without the participant
     /// load: the title until `displayNameForNavigation` has a name, and what the Mac header's
     /// avatar draws initials from while it has no participant to name, as the conversation's
@@ -302,13 +304,10 @@ struct ChatView: View {
 
     /// The Mac header's avatar: the row's, from what the view model loaded or, until then,
     /// what the row already cached. Read only where the header draws an avatar.
-    private var headerAvatar: ChatHeaderAvatar {
+    private func headerAvatar(participants: ParticipantLoader.ParticipantInfo?) -> ChatHeaderAvatar {
         ChatHeaderPolicy.avatar(
             conversationType: conversation.conversationType,
-            participantInfo: ChatHeaderPolicy.participantInfo(
-                loaded: viewModel.participantInfo,
-                cached: viewModel.cachedParticipantInfo()
-            ),
+            participantInfo: participants,
             fallbackDisplayText: fallbackDisplayName
         )
     }

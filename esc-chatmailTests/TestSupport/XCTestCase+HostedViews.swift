@@ -40,8 +40,8 @@ extension XCTestCase {
     /// views; the full reader's warm pool uses the same kind of window (`OffscreenWebViewHost`).
     /// Close it when done: it is not released on close, so the caller's reference stays valid.
     @MainActor
-    func makeTestHostWindow() throws -> NSWindow {
-        let window = NSWindow(
+    func makeTestHostWindow(_ windowType: NSWindow.Type = NSWindow.self) throws -> NSWindow {
+        let window = windowType.init(
             contentRect: NSRect(x: -30_000, y: -30_000, width: 390, height: 844),
             styleMask: [.borderless],
             backing: .buffered,

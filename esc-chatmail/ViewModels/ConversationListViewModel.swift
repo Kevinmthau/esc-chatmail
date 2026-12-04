@@ -574,6 +574,20 @@ final class ConversationListViewModel: ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Prime the account's aliases before any row takes its participant dependency mark.
+    /// The first alias read may invalidate every rollup. A pop back to an observed window
+    /// needs no warm-up. SwiftUI cancels this task if the mailbox leaves during the read.
+    func appearAfterPreparingAliases(
+        in context: NSManagedObjectContext,
+        loadAliases: (NSManagedObjectContext) async -> Set<String> = { await AliasManager.shared.getAliases(from: $0) }
+    ) async {
+        if observedConversationContext !== context {
+            _ = await loadAliases(context)
+        }
+        guard !Task.isCancelled else { return }
+        onAppear(in: context)
+    }
+
     /// Called when view appears - performs initial setup.
     ///
     /// The window is read from the store only when it is not current: a context this view

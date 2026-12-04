@@ -42,107 +42,20 @@ private extension ForwardedMessageDisplayContent {
 /// date-formatting inputs are checked before reuse. Account teardown clears the entries and
 /// fences in-flight producers so prior-account content cannot return after reopening.
 enum ForwardedRowSummary {
-    private final class Entry {
-        let fingerprint: Int
-        let environment: ForwardDateDetectionEnvironment
-        let content: ForwardedMessageDisplayContent?
-        init(fingerprint: Int, environment: ForwardDateDetectionEnvironment, content: ForwardedMessageDisplayContent?) {
-            self.fingerprint = fingerprint
-            self.environment = environment
-            self.content = content
-        }
-    }
-    private static let cache: NSCache<NSManagedObjectID, Entry> = {
-        let cache = NSCache<NSManagedObjectID, Entry>()
-        cache.countLimit = 512
-        return cache
-    }()
-    @TaskLocal static var accountWorkGeneration: UInt64?
-    private static let lock = NSLock()
-    private static var generation: UInt64 = 0
-    private static var acceptsAccountWork = true
-
-    static func captureAccountGeneration() -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        return acceptsAccountWork ? generation : nil
-    }
-
-    static func closeAccountWorkAndClear() {
-        lock.lock()
-        acceptsAccountWork = false
-        generation &+= 1
-        cache.removeAllObjects()
-        lock.unlock()
-    }
-
-    static func reopenAccountWork() {
-        lock.lock()
-        generation &+= 1
-        cache.removeAllObjects()
-        acceptsAccountWork = true
-        lock.unlock()
-    }
 #if DEBUG
     static let didParse = Notification.Name("ForwardedRowSummary.didParse")
-    static func containsCachedEntry(for objectID: NSManagedObjectID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cache.object(forKey: objectID) != nil
-    }
 #endif
-
-    static func value(
-        objectID: NSManagedObjectID?, isForwardedEmail: Bool, isFromMe: Bool,
-        chatPreviewText: String?, bodyText: String?, cleanedSnippet: String?, snippet: String?,
-        computeOnMiss: Bool, expectedGeneration: UInt64? = nil
-    ) -> ForwardedMessageDisplayContent? {
-        guard isForwardedEmail,
-              let token = expectedGeneration ?? captureAccountGeneration() else { return nil }
-        let environment = ForwardDateDetectionEnvironment()
-        var hasher = Hasher()
-        hasher.combine(isFromMe)
-        hasher.combineTranscriptText(chatPreviewText)
-        hasher.combineTranscriptText(bodyText)
-        hasher.combineTranscriptText(cleanedSnippet)
-        hasher.combineTranscriptText(snippet)
-        let fingerprint = hasher.finalize()
-        lock.lock()
-        guard acceptsAccountWork, generation == token else {
-            lock.unlock()
-            return nil
-        }
-        if let objectID, let entry = cache.object(forKey: objectID),
-           entry.fingerprint == fingerprint, entry.environment == environment {
-            lock.unlock()
-            return entry.content
-        }
-        lock.unlock()
-        guard computeOnMiss else { return nil }
-#if DEBUG
-        NotificationCenter.default.post(name: didParse, object: objectID)
-#endif
-        let content = parse(isFromMe: isFromMe, chatPreviewText: chatPreviewText,
-                            bodyText: bodyText, cleanedSnippet: cleanedSnippet, snippet: snippet)
-        lock.lock()
-        defer { lock.unlock() }
-        guard acceptsAccountWork, generation == token else { return nil }
-        if let objectID {
-            cache.setObject(Entry(fingerprint: fingerprint, environment: environment, content: content), forKey: objectID)
-        }
-        return content
-    }
 
     static func parse(
         isFromMe: Bool, chatPreviewText: String?, bodyText: String?,
-        cleanedSnippet: String?, snippet: String?
+        cleanedSnippet: String?, snippet: String?, environment: ForwardDateDetectionEnvironment = .init()
     ) -> ForwardedMessageDisplayContent? {
         if let chatPreviewText, !chatPreviewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let fallbackContent = firstForwardedDisplayContent(
-                from: [bodyText, cleanedSnippet, snippet]
+                from: [bodyText, cleanedSnippet, snippet], environment: environment
             )
 
-            guard let chatPreviewContent = ForwardedMessageDisplayParser.parseForward(from: chatPreviewText) else {
+            guard let chatPreviewContent = ForwardedMessageDisplayParser.parseForward(from: chatPreviewText, environment: environment) else {
                 return fallbackContent?.replacingLeadInText(
                     with: leadInTextForUnparsedChatPreview(chatPreviewText, isFromMe: isFromMe, candidates: [bodyText, cleanedSnippet, snippet])
                 )
@@ -157,7 +70,7 @@ enum ForwardedRowSummary {
         }
 
         return firstForwardedDisplayContent(
-            from: [bodyText, cleanedSnippet, snippet]
+            from: [bodyText, cleanedSnippet, snippet], environment: environment
         )
     }
 
@@ -232,10 +145,10 @@ enum ForwardedRowSummary {
     }()
 
     private static func firstForwardedDisplayContent(
-        from texts: [String?]
+        from texts: [String?], environment: ForwardDateDetectionEnvironment
     ) -> ForwardedMessageDisplayContent? {
         for text in texts {
-            if let content = ForwardedMessageDisplayParser.parseForward(from: text) {
+            if let content = ForwardedMessageDisplayParser.parseForward(from: text, environment: environment) {
                 return content
             }
         }
@@ -246,12 +159,12 @@ enum ForwardedRowSummary {
 
 
 extension MessageBubbleLoader {
-    func forwardedDisplayContent(from request: MessageBubbleContentRequest, expectedGeneration: UInt64? = nil) -> ForwardedMessageDisplayContent? {
-        ForwardedRowSummary.value(
+    func forwardedDisplayContent(from request: MessageBubbleContentRequest, memo: ForwardSummaryMemo? = nil) -> ForwardedMessageDisplayContent? {
+        (memo ?? forwardMemo).value(
             objectID: request.messageObjectID, isForwardedEmail: request.isForwardedEmail,
             isFromMe: request.isFromMe, chatPreviewText: request.chatPreviewText,
             bodyText: request.bodyText, cleanedSnippet: request.cleanedSnippet,
-            snippet: request.snippet, computeOnMiss: true, expectedGeneration: expectedGeneration
+            snippet: request.snippet, computeOnMiss: true
         )
     }
 }

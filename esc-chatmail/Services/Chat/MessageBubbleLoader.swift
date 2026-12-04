@@ -15,6 +15,7 @@ struct MessageBubbleAccountWorkContext: Sendable {
 /// @unchecked because dependency types predate Sendable annotations; safety
 /// holds as long as this class stays free of mutable stored state.
 final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
+    let forwardMemo: ForwardSummaryMemo
     private let contactsResolver: any ContactsResolving
     let htmlContentHandler: HTMLContentHandler
     let htmlContentLoader: HTMLContentLoader
@@ -25,6 +26,7 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
     let richContentVerdictRefresher: any RichContentVerdictRefreshing
 
     init(
+        forwardMemo: ForwardSummaryMemo = .current,
         contactsResolver: any ContactsResolving = ContactsResolver.shared,
         htmlContentHandler: HTMLContentHandler = .shared,
         htmlContentLoader: HTMLContentLoader = .shared,
@@ -34,6 +36,7 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
         renderedMessageCache: RenderedMessageCache = .shared,
         richContentVerdictRefresher: any RichContentVerdictRefreshing = RichContentVerdictRefresher.shared
     ) {
+        self.forwardMemo = forwardMemo
         self.contactsResolver = contactsResolver
         self.htmlContentHandler = htmlContentHandler
         self.htmlContentLoader = htmlContentLoader
@@ -64,8 +67,7 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
     }
 
     func loadContent(from request: MessageBubbleContentRequest) async -> MessageBubbleContentResult {
-        guard let forwardGeneration = ForwardedRowSummary.captureAccountGeneration(),
-              let accountContext = await captureAccountWorkContext() else {
+        guard let accountContext = await captureAccountWorkContext() else {
             return unavailableContentResult()
         }
         guard let htmlAnalysis = await loadHTMLAnalysis(for: request, accountContext: accountContext),
@@ -73,7 +75,7 @@ final class MessageBubbleLoader: MessageBubbleLoading, @unchecked Sendable {
               await isAccountWorkContextCurrent(accountContext) else {
             return unavailableContentResult()
         }
-        let forwardedDisplayContent = forwardedDisplayContent(from: request, expectedGeneration: forwardGeneration)
+        let forwardedDisplayContent = forwardedDisplayContent(from: request, memo: forwardMemo)
         let storedChatPreviewText = nonEmptyText(request.chatPreviewText)
         let loadedContent: (plainText: String?, hasRichContent: Bool)
         // The resolver's verdict when this load computed one: the stored-preview branch
