@@ -1561,7 +1561,7 @@ final class ChatViewModelTests: XCTestCase {
         let context = deps.viewContext
         let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
         let message = MessageBuilder().withId(UUID().uuidString).inConversation(conversation).build(in: context)
-        let source = "<img src='&#99;id:logo&#64;example.com'>"
+        let source = "<p>Reference cid:f_lrosxhxg0 in your notes.</p><img src='&#99;id:logo&#64;&#10;example.com#mark'>"
         XCTAssertNotNil(deps.htmlContentHandler.saveHTML(source, for: message.id))
         defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
 
@@ -1624,7 +1624,7 @@ final class ChatViewModelTests: XCTestCase {
         let context = deps.viewContext
         let conversation = ConversationBuilder().withDisplayName("Test").visible().recentlyActive().build(in: context)
         let message = MessageBuilder().withId(UUID().uuidString).withSubject("Forward").withAttachments().inConversation(conversation).build(in: context)
-        XCTAssertNotNil(deps.htmlContentHandler.saveHTML("<p>Attached</p>", for: message.id))
+        XCTAssertNotNil(deps.htmlContentHandler.saveHTML("<p>Original file was cid:f_lrosxhxg0 </p>", for: message.id))
         defer { deps.htmlContentHandler.deleteHTML(for: message.id) }
         _ = AttachmentBuilder().withId("missing").withFilename("file.pdf").withMimeType("application/pdf")
             .withContentId("f_lrosxhxg0").forMessage(message).build(in: context)
