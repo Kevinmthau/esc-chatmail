@@ -2284,9 +2284,11 @@ final class MessagePersisterUpdateTests: XCTestCase {
     func testUpdateExistingMessage_refetchedPartUnderNewAttachmentID_addsNoRow() async throws {
         let message = await refetchAttachments(storedIDs: ["old"], incomingIDs: ["new"])
         XCTAssertEqual(message.attachmentsArray.count, 1)
-        XCTAssertEqual(message.attachmentsArray.first?.id, "new")
+        XCTAssertEqual(message.attachmentsArray.first?.id, "old")
         try context.save()
         let api = MockGmailAPIClient()
+        api.getMessageResponses[message.id] = GmailMessageBuilder().withId(message.id)
+            .withAttachment(filename: "file.pdf", mimeType: "application/pdf", attachmentId: "new", size: 5).build()
         let bytes = Data("fresh".utf8)
         api.attachmentResponses["\(message.id):new"] = bytes
         let downloader = AttachmentDownloader(apiClient: api)
@@ -2294,10 +2296,10 @@ final class MessagePersisterUpdateTests: XCTestCase {
         let restored = await downloader.downloadAttachmentData(
             attachmentObjectID: row.objectID, messageId: message.id, in: testStack.newBackgroundContext()
         )
-        defer { AttachmentPaths.deleteFile(at: AttachmentPaths.originalPath(messageId: message.id, attachmentId: "new", ext: "pdf")) }
+        defer { AttachmentPaths.deleteFile(at: AttachmentPaths.originalPath(messageId: message.id, attachmentId: "old", ext: "pdf")) }
         XCTAssertEqual(restored, bytes)
-        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), ["new"])
-        XCTAssertEqual(api.getMessageCallCount, 0)
+        XCTAssertEqual(api.getAttachmentCalls.map(\.attachmentId), ["old", "new"])
+        XCTAssertEqual(api.getMessageCallCount, 1)
     }
 
     func testUpdateExistingMessage_refetchOfTwoEqualMetadataParts_keepsTwoRows() async {

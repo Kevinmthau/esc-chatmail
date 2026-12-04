@@ -554,7 +554,22 @@ extension Message {
                 ?? rows.first { $0.id == part.attachmentID }
                 ?? rows.first
         }
-        return ordered + ambiguous
+        guard !ambiguous.isEmpty else { return ordered }
+        // An empty obsolete slot contributes no file if every source part of
+        // its group has its own readable original. Preserve every cached or
+        // otherwise unresolved candidate.
+        let complete = Set(byMetadata.compactMap { metadata, parts in
+            parts.allSatisfy { part in
+                rowsByPart[part.partID]?.contains { row in
+                    row.id == part.attachmentID && row.readableLocalURLValue != nil &&
+                        !ForwardAttachmentDownloadPolicy.needsDownload(row)
+                } == true
+            } ? metadata : nil
+        })
+        return ordered + ambiguous.filter { row in
+            row.isLocalAttachment || row.localURL != nil || row.previewURL != nil || row.originalEvicted ||
+                !complete.contains(GmailAttachmentSource.Metadata(row))
+        }
     }
 
     /// Type-safe accessor for bodyText (alias for consistency)

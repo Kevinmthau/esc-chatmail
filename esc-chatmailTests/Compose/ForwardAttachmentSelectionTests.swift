@@ -14,6 +14,16 @@ final class ForwardAttachmentSelectionTests: XCTestCase {
         XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 2)
     }
 
+    func testCompleteSourceDoesNotCountAFilelessLegacySlotAsASkippedFile() throws {
+        let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "BBBB")])
+        defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }
+        _ = AttachmentBuilder().withId("obsolete").withFilename("report.pdf").withMimeType("application/pdf")
+            .withByteSize(4).queued().forMessage(message).build(in: try XCTUnwrap(message.managedObjectContext))
+        let source = try makeSource(["z", "a"])
+        XCTAssertEqual(message.attachmentsForForwarding(using: source).compactMap(\.id), ["z", "a"])
+        XCTAssertEqual(message.attachmentsForForwarding(using: nil).count, 3)
+    }
+
     func testTwoIntentionalPartsWithIdenticalBytes_forwardBothInMIMEOrder() throws {
         let (message, paths) = try makeStoredFiles([("a", "AAAA"), ("z", "AAAA")])
         defer { paths.forEach { AttachmentPaths.deleteFile(at: $0) } }

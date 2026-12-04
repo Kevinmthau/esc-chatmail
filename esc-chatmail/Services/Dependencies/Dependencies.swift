@@ -322,6 +322,7 @@ final class Dependencies: ObservableObject {
                     }
                     return await attachmentDownloader.downloadAttachmentForForwarding(attachment)
                 },
+                restoreMissingForwardParts: { await attachmentDownloader.restoreMissingForwardParts(of: $0, source: $1) },
                 recoverBodyForForwarding: { messageId in
                     await htmlContentRecoveryService.recoverBodyForForwarding(messageId: messageId)
                 }

@@ -242,6 +242,7 @@ final class ChatViewModel: ObservableObject {
     private let outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
     private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource?
+    private let restoreMissingForwardParts: @MainActor (Message, GmailAttachmentSource) async -> Bool
     private let recoverBodyForForwarding: @MainActor (String) async -> GmailAttachmentSource?
     private struct ForwardPreparation {
         let id: UUID
@@ -422,6 +423,7 @@ final class ChatViewModel: ObservableObject {
         self.outboundReplyContextBuilder = chatDependencies.messaging.outboundReplyContextBuilder
         self.composeForwardModeContextBuilder = chatDependencies.messaging.composeForwardModeContextBuilder
         self.downloadAttachmentForForwarding = chatDependencies.messaging.downloadAttachmentForForwarding
+        self.restoreMissingForwardParts = chatDependencies.messaging.restoreMissingForwardParts
         self.recoverBodyForForwarding = chatDependencies.messaging.recoverBodyForForwarding
         self.contactManager = chatDependencies.contacts.makeChatContactManager()
 
@@ -1002,12 +1004,25 @@ final class ChatViewModel: ObservableObject {
                 if source == nil { source = downloadedSource }
             }
             guard let self, self.forwardPreparation?.id == preparationID else { return }
+            guard let message = self.resolveMessage(with: messageObjectID) else {
+                self.forwardPreparation = nil
+                return
+            }
+            var complete = true
+            if let source, source.hasEqualMetadataRemoteParts {
+                let restore = self.restoreMissingForwardParts
+                complete = await Task { await restore(message, source) }.value
+            }
+            guard self.forwardPreparation?.id == preparationID else { return }
             self.forwardPreparation = nil
-            guard !Task.isCancelled,
-                  !self.hasOpenScreenOverChat,
+            guard !Task.isCancelled, !self.hasOpenScreenOverChat,
                   let message = self.resolveMessage(with: messageObjectID) else { return }
-            // The downloads saved on background contexts; read what they stored now
-            // rather than wait for the merge into this context.
+            guard complete else {
+                self.sendErrorAlert = ChatSendErrorAlert(title: "Couldn’t Forward Message",
+                                                        message: "Some original attachments couldn’t be downloaded. Please try again.")
+                return
+            }
+            self.viewContext.refresh(message, mergeChanges: true)
             for attachment in message.attachmentsArray where !attachment.isDeleted {
                 self.viewContext.refresh(attachment, mergeChanges: true)
             }

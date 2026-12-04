@@ -3,7 +3,7 @@ import Foundation
 /// Only the MIME identities from one full Gmail response, in document order.
 struct GmailAttachmentSource: Sendable {
     /// Owned by the recovery service or downloader on its own actor. A source
-    /// is retained only while forwards are waiting for that message. Replacing
+    /// is retained while the producing download or a forward is active. Replacing
     /// the collection at sign-out invalidates all its outstanding requests.
     struct Requests<Key: Hashable> {
         final class Request {
@@ -61,11 +61,17 @@ struct GmailAttachmentSource: Sendable {
 
     struct Part: Sendable {
         let partID: String
-        let attachmentID: String
+        let info: AttachmentInfo
+        var attachmentID: String { info.id }
         let metadata: Metadata
     }
 
     let parts: [Part]
+
+    var hasEqualMetadataRemoteParts: Bool {
+        var seen = Set<Metadata>()
+        return parts.contains { !$0.attachmentID.hasPrefix("local_") && !seen.insert($0.metadata).inserted }
+    }
 
     init?(payload: MessagePart) {
         var parts: [Part] = []
@@ -78,7 +84,7 @@ struct GmailAttachmentSource: Sendable {
                 complete = false
                 return
             }
-            parts.append(Part(partID: partID, attachmentID: info.id, metadata: Metadata(info)))
+            parts.append(Part(partID: partID, info: info, metadata: Metadata(info)))
         }
         guard complete else { return nil }
         self.parts = parts
