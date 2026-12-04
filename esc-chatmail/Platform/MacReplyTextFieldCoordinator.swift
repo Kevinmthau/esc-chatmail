@@ -51,12 +51,18 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
     func attach(_ textView: MacReplyTextView) {
         self.textView = textView
         textView.delegate = self
+        if case .newMessage = field.use {
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(recipientUndoDidChange(_:)), name: name, object: nil
+                )
+            }
+        }
         textView.onCommandReturn = { [weak self, weak textView] isRepeat in
             guard let self, let textView, self.field.use.keyField == .newMessage else { return false }
             // A key equivalent belongs to the sheet, even while To is composing a word.
             let responder = textView.window?.firstResponder as? NSTextView
             let hasMarkedText = textView.hasMarkedText() || responder?.hasMarkedText() == true
-            if !isRepeat, !hasMarkedText { self.synchronizeFocusedRecipient() }
             return self.handle(
                 .commandReturn, in: textView,
                 key: MacReplyKeyEvent(isShiftDown: false, isRepeat: isRepeat),
@@ -82,7 +88,7 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
                     applyFocus: { [weak self] wantsFocus in self?.applyFocus(wantsFocus) },
                     commitPendingInput: { [weak self] in
                         self?.commitMarkedText()
-                        self?.synchronizeFocusedRecipient()
+                        self?.commitMarkedRecipient()
                     }
                 )
             } else {
@@ -92,6 +98,7 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
     }
 
     func detach() {
+        NotificationCenter.default.removeObserver(self)
         isDismantled = true
         textView?.onFocusChange = nil
         textView?.onWindowChange = nil
@@ -198,16 +205,30 @@ final class MacReplyTextFieldCoordinator: NSObject, NSTextViewDelegate {
         giveComposerTheViewsText(textView)
     }
 
-    /// New Message has one NSTextField, To. After Undo its field editor can show a
-    /// restored address while the SwiftUI binding still holds the replacement. Send
-    /// must validate and capture the address the user sees.
-    private func synchronizeFocusedRecipient() {
-        guard case .newMessage(_, let synchronize) = field.use,
-              let editor = textView?.window?.firstResponder as? NSTextView,
-              editor.isFieldEditor else { return }
-        // A keyboard shortcut over marked text never gets here. A click on the arrow
-        // commits To as it does the body before either one is read.
-        if editor.hasMarkedText() { editor.unmarkText() }
+    /// New Message has one field editor, To. SwiftUI can leave its binding unchanged
+    /// after Undo or Redo. Read the restored text at that edit, while its editor owns it.
+    /// Reading it later, at Send, could restore a prefix autocomplete has already cleared.
+    @objc private nonisolated func recipientUndoDidChange(_ notification: Notification) {
+        guard Thread.isMainThread, let manager = notification.object as? UndoManager else { return }
+        let sender = ObjectIdentifier(manager)
+        MainActor.assumeIsolated {
+            guard let editor = focusedRecipientEditor, let undo = editor.undoManager,
+                  ObjectIdentifier(undo) == sender, !editor.hasMarkedText(),
+                  case .newMessage(_, let synchronize) = field.use else { return }
+            synchronize(editor.string)
+        }
+    }
+
+    private var focusedRecipientEditor: NSTextView? {
+        guard case .newMessage = field.use,
+              let editor = textView?.window?.firstResponder as? NSTextView, editor.isFieldEditor else { return nil }
+        return editor
+    }
+
+    private func commitMarkedRecipient() {
+        guard let editor = focusedRecipientEditor, editor.hasMarkedText(),
+              case .newMessage(_, let synchronize) = field.use else { return }
+        editor.unmarkText()
         synchronize(editor.string)
     }
 

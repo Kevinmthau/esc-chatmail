@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Contacts
 import SwiftUI
 import XCTest
 @testable import esc_chatmail
@@ -193,6 +194,11 @@ final class ComposeMessageFieldMacTests: XCTestCase {
         XCTAssertTrue(undo.canUndo)
         undo.undo()
         XCTAssertEqual(editor.string, "first@example.com")
+        XCTAssertEqual(h.model.recipientInput, "first@example.com")
+        undo.redo()
+        XCTAssertEqual(h.model.recipientInput, "second@example.com")
+        undo.undo()
+        XCTAssertEqual(h.model.recipientInput, "first@example.com")
         let sent = expectation(description: "Undo-restored recipient admitted")
         h.actions.onSendSuccess = { sent.fulfill() }
         try h.commandReturn()
@@ -202,6 +208,39 @@ final class ComposeMessageFieldMacTests: XCTestCase {
         }
         XCTAssertEqual(request.recipientEmails, ["first@example.com"])
         XCTAssertEqual(h.coordinator.sendCount, 1)
+    }
+
+    func testCommandReturn_leavesMarkedRecipientUnsent() throws {
+        let h = try mount()
+        let to = try h.recipientField()
+        XCTAssertTrue(h.host.window.makeFirstResponder(to))
+        let editor = try XCTUnwrap(to.currentEditor() as? NSTextView)
+        editor.setMarkedText("new", selectedRange: NSRange(location: 3, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(editor.hasMarkedText())
+        try h.commandReturn()
+        h.host.settle()
+        XCTAssertEqual(h.coordinator.sendCount, 0)
+    }
+
+    func testCommandReturn_immediatelyAfterAutocomplete_keepsOnlyTheChosenRecipient() throws {
+        let h = try mount(recipient: false)
+        let to = try h.recipientField()
+        XCTAssertTrue(h.host.window.makeFirstResponder(to))
+        let editor = try XCTUnwrap(to.currentEditor() as? NSTextView)
+        editor.insertText("friend@example.co", replacementRange: editor.selectedRange())
+        h.host.settle()
+
+        let contact = CNMutableContact()
+        contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "friend@example.com" as NSString)]
+        h.model.selectContact(.init(from: contact))
+        // A shortcut can arrive before the field redraws with the prefix cleared.
+        let sent = expectation(description: "Chosen recipient admitted")
+        h.actions.onSendSuccess = { sent.fulfill() }
+        try h.commandReturn()
+        wait(for: [sent], timeout: 5)
+        guard case .compose(let request) = h.coordinator.lastRequest else { return XCTFail("Expected a compose send") }
+        XCTAssertEqual(request.recipientEmails, ["friend@example.com"])
     }
 
     func testPaste_keepsTextAndRefusesFilesAndPictures() throws {
