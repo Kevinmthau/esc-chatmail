@@ -1617,6 +1617,7 @@ final class IncrementalSyncOrchestrator {
         }
         let ids = Array(destructiveIds)
         return await context.perform {
+            guard CoreDataStack.hasAttachedStore(context) else { return .unknown }
             let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Message")
             request.predicate = MessagePredicates.ids(ids)
             request.resultType = .dictionaryResultType

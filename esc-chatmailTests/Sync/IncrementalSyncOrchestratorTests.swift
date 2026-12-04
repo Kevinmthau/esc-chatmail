@@ -92,6 +92,17 @@ final class IncrementalSyncOrchestratorTests: XCTestCase {
         )
     }
 
+    func testSaveHoldClass_coordinatorWithoutStore_isUnknown() async {
+        let (container, _) = TestCoreDataStack.makeStorelessContainer()
+        let record = HistoryRecord(id: "h", messages: nil, messagesAdded: nil,
+            messagesDeleted: [HistoryMessageDeleted(message: MessageListItem(id: "gone", threadId: nil))],
+            labelsAdded: nil, labelsRemoved: nil)
+        let result = await IncrementalSyncOrchestrator.saveHoldClass(
+            for: [record], fetchedIds: [], in: container.newBackgroundContext()
+        )
+        XCTAssertEqual(result, .unknown)
+    }
+
     @MainActor
     func testSaveHoldClass_deletionOfAnUnstoredUnfetchedMessage_isReleased() async {
         let stack = TestCoreDataStack()
