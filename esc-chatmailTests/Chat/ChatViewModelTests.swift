@@ -24,6 +24,79 @@ final class ChatViewModelTests: XCTestCase {
         var value: Int { lock.lock(); defer { lock.unlock() }; return count }
     }
 
+    private final class HeldFirstQuoteApproval: @unchecked Sendable {
+        let counter = QuoteApprovalCounter()
+        private let lock = NSLock()
+        private var first = true
+        let release = DispatchSemaphore(value: 0)
+        func approve() {
+            lock.lock()
+            let shouldHold = first
+            first = false
+            lock.unlock()
+            counter.increment()
+            if shouldHold { _ = release.wait(timeout: .now() + 10) }
+        }
+    }
+
+    func testDelayedTargetInvalidationCannotDiscardAdmittedPreparation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let auth = makeTestAuthSession(userEmail: "me@example.com")
+        let deps = makeDependencies(authSession: auth)
+        let base = deps.makeChatDependencies()
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let firstID = "synthetic-a-\(UUID().uuidString)"
+        let secondID = "synthetic-b-\(UUID().uuidString)"
+        _ = handler.saveHTML("<p>First synthetic text</p>", for: firstID)
+        _ = handler.saveHTML("<p>Second synthetic text</p>", for: secondID)
+        let held = HeldFirstQuoteApproval()
+        defer { held.release.signal() }
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { held.approve() })
+        let builder = OutboundReplyContextBuilder(viewContext: deps.viewContext, replyMetadataBuilder: ReplyMetadataBuilder(authSession: auth), replyHTMLContentLoader: loader)
+        let coordinator = MockChatOutboundMessageCoordinator()
+        coordinator.suspendsSend = true
+        let messaging = ChatMessagingDependencies(messageActions: base.messaging.messageActions, outboundMessageCoordinator: coordinator, outboundAttachmentContextBuilder: base.messaging.outboundAttachmentContextBuilder, outboundReplyContextBuilder: builder, composeForwardModeContextBuilder: base.messaging.composeForwardModeContextBuilder)
+        let conversation = ConversationBuilder().withDisplayName("Synthetic").visible().recentlyActive().build(in: deps.viewContext)
+        let first = MessageBuilder().withId(firstID).inConversation(conversation).build(in: deps.viewContext)
+        let second = MessageBuilder().withId(secondID).inConversation(conversation).build(in: deps.viewContext)
+        try deps.viewContext.obtainPermanentIDs(for: [conversation, first, second])
+        try ChatReplyDraftStore(context: deps.viewContext).save(
+            StoredChatReplyDraft(text: "Restored reply", targetURI: first.objectID.uriRepresentation(), recoveredEnvelope: nil),
+            attachments: [], conversationID: conversation.id
+        )
+        let chat = ChatViewModel(conversation: conversation, chatDependencies: ChatDependencies(session: base.session, content: base.content, messaging: messaging, contacts: base.contacts, storage: base.storage, fullEmailOpener: base.fullEmailOpener))
+        let oldResolver = builder.replyQuotedHTMLResolver
+        XCTAssertEqual(chat.replyingTo, first)
+        chat.composerState.setReplyTextFromField("Reply A")
+        for _ in 0..<100 where held.counter.value < 1 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(held.counter.value, 1)
+        // The first resolver is held inside approval, so its real invalidation
+        // cannot run while the composer prepares and admits the second reply.
+        chat.replyingTo = second
+        chat.composerState.setReplyTextFromField("Reply B")
+        for _ in 0..<100 where held.counter.value < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(held.counter.value, 2, "The next target prepares while the previous invalidation waits")
+        let send = Task { await chat.sendReply() }
+        for _ in 0..<100 where coordinator.lastRequest == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        guard case .reply(let request)? = coordinator.lastRequest,
+              let admitted = request.context.quotedHTMLResolver else {
+            held.release.signal()
+            coordinator.resumeSend()
+            _ = await send.value
+            return XCTFail("Expected the admitted reply")
+        }
+        held.release.signal()
+        await oldResolver.discardPrepared()
+        let source = ReplyQuotedHTMLSource(messageId: second.id, bodyStorageURI: second.bodyStorageURI, bodyText: second.bodyTextValue, senderEmail: second.senderEmailValue, subject: second.subject)
+        let html = await admitted.resolve(source)
+        XCTAssertTrue(html?.contains("Second synthetic text") == true)
+        XCTAssertEqual(held.counter.value, 2, "An older invalidation must not discard the admitted preparation")
+        coordinator.resumeSend()
+        _ = await send.value
+        chat.composerDidDisappear()
+    }
+
     func testEditingQuotedDraftStartsPreparationButOpeningChatDoesNot() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -37,9 +110,10 @@ final class ChatViewModelTests: XCTestCase {
         let counter = QuoteApprovalCounter()
         let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment(); approval.fulfill() })
         let builder = OutboundReplyContextBuilder(viewContext: deps.viewContext, replyMetadataBuilder: ReplyMetadataBuilder(authSession: auth), replyHTMLContentLoader: loader)
+        let coordinator = MockChatOutboundMessageCoordinator()
         let messaging = ChatMessagingDependencies(
             messageActions: base.messaging.messageActions,
-            outboundMessageCoordinator: base.messaging.outboundMessageCoordinator,
+            outboundMessageCoordinator: coordinator,
             outboundAttachmentContextBuilder: base.messaging.outboundAttachmentContextBuilder,
             outboundReplyContextBuilder: builder,
             composeForwardModeContextBuilder: base.messaging.composeForwardModeContextBuilder
@@ -61,7 +135,12 @@ final class ChatViewModelTests: XCTestCase {
         await fulfillment(of: [approval], timeout: 5)
         XCTAssertEqual(counter.value, 1)
         let source = ReplyQuotedHTMLSource(messageId: target.id, bodyStorageURI: target.bodyStorageURI, bodyText: target.bodyTextValue, senderEmail: target.senderEmailValue, subject: target.subject)
-        let html = await builder.replyQuotedHTMLResolver.resolve(source)
+        _ = await chat.sendReply()
+        guard case .reply(let request)? = coordinator.lastRequest,
+              let admitted = request.context.quotedHTMLResolver else {
+            return XCTFail("Expected the admitted reply")
+        }
+        let html = await admitted.resolve(source)
         XCTAssertTrue(html?.contains("Original synthetic text") == true)
         XCTAssertEqual(counter.value, 1)
         chat.composerDidDisappear()

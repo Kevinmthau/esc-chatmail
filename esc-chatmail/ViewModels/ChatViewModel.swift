@@ -1722,6 +1722,9 @@ final class ChatViewModel: ObservableObject {
         quotePreparationTask = nil
         quotePreparationSource = nil
         let resolver = outboundReplyContextBuilder.replyQuotedHTMLResolver
+        // A delayed discard belongs only to this target generation. A later
+        // edit or admitted send must use a different resolver.
+        outboundReplyContextBuilder.rotateReplyQuotedHTMLResolver()
         Task { await resolver.discardPrepared() }
     }
 
