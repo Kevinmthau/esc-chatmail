@@ -37,7 +37,7 @@ import Contacts
 /// a miss until the next change in Contacts or authorization. The email index walked
 /// then would answer "no card" for every address until that change, so an index in which
 /// no card lists an address is not kept (`currentEmailIndex`): the next use walks again.
-/// The misses it answered are cached as any empty predicate search's are.
+/// An empty index is inconclusive and does not establish a miss.
 actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
     static let shared = ContactsResolver()
 
@@ -307,13 +307,18 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
         case .found(let match):
             return match
         case .notFound:
-            if authorizationStatus == .authorized {
-                missCache.setObject(NSNumber(value: readGeneration), forKey: normalizedEmail as NSString)
-            }
+            recordMiss(normalizedEmail, readGeneration: readGeneration)
             return nil
         case .failed:
             return nil
         }
+    }
+
+    /// Record only an answer read with full access that is still current.
+    func recordMiss(_ email: String, readGeneration: UInt64) {
+        guard authorizationStatus == .authorized, authorizationStatusProvider() == .authorized,
+              contactsGeneration.current == readGeneration else { return }
+        missCache.setObject(NSNumber(value: readGeneration), forKey: email as NSString)
     }
 
     /// The email index for the current Contacts generation, walking the address book
@@ -335,7 +340,8 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
             return emailIndex
         }
         let index = try ContactEmailIndex(generation: generation, reading: contactReader)
-        emailIndex = authorizationStatus == .authorized && !index.isEmpty ? index : nil
+        emailIndex = authorizationStatus == .authorized && authorizationStatusProvider() == .authorized
+            && contactsGeneration.current == generation && !index.isEmpty ? index : nil
         return index
     }
 

@@ -62,9 +62,10 @@ extension ContactsResolver {
     private func searchContactByIndex(for email: String, keysToFetch: [CNKeyDescriptor]) -> ContactSearchResult {
         let normalizedTarget = EmailNormalizer.normalize(email)
         do {
-            let identifiers = try currentEmailIndex().identifiers(listing: normalizedTarget)
+            let index = try currentEmailIndex()
+            let identifiers = index.identifiers(listing: normalizedTarget)
             guard !identifiers.isEmpty else {
-                return .notFound
+                return index.isEmpty ? .failed : .notFound
             }
             // One read for every card that lists it; the store answers in no set order,
             // so the index's order decides.
@@ -146,8 +147,8 @@ extension ContactsResolver {
     func performBatchLookup(for normalizedEmails: Set<String>) -> [String: Data] {
         // For large batches, find the cards in the email index and read only their
         // photos, by identifier. For small batches, use individual predicates, and the
-        // email index only for the Gmail addresses no predicate matched, which a dotted
-        // card lists as the predicate cannot match (as a lookup does).
+        // email index for Gmail addresses, whose normalized forms can hide other cards
+        // from a predicate search.
         guard normalizedEmails.count <= 10 else {
             return photosFromEmailIndex(for: normalizedEmails)
         }
@@ -155,14 +156,20 @@ extension ContactsResolver {
         var results: [String: Data] = [:]
         var unmatchedGmailAddresses = Set<String>()
         for email in normalizedEmails {
+            // A predicate can miss another Gmail card whose dots or tag differ.
+            if EmailNormalizer.isGmailAddress(email) {
+                unmatchedGmailAddresses.insert(email)
+                continue
+            }
             do {
+                let readGeneration = currentContactsGeneration
                 let contacts = try contactReader.contacts(matchingEmailAddress: email, keysToFetch: Self.batchPhotoKeys)
-                if let contact = contacts.first {
+                if contacts.count == 1, let contact = contacts.first {
                     if contact.imageDataAvailable, let imageData = contact.thumbnailImageData {
                         results[email] = imageData
                     }
-                } else if EmailNormalizer.isGmailAddress(email) {
-                    unmatchedGmailAddresses.insert(email)
+                } else if contacts.isEmpty {
+                    recordMiss(email, readGeneration: readGeneration)
                 }
             } catch {
                 // Individual lookup failed, continue with others
@@ -183,21 +190,22 @@ extension ContactsResolver {
     ]
 
     /// The photos of the cards the email index names for the addresses, read by
-    /// identifier: each address takes the last of its cards, in the store's order, that
-    /// has a photo, as the walk of the whole address book with thumbnails that this
-    /// replaced did. Empty when the index or the photos cannot be read.
+    /// identifier. Ambiguous addresses are left for the authoritative lookup, so its
+    /// chosen name and photo come from the same card.
     private func photosFromEmailIndex(for normalizedEmails: Set<String>) -> [String: Data] {
         var results: [String: Data] = [:]
         do {
             let index = try currentEmailIndex()
-            var cardsByEmail: [String: [String]] = [:]
+            var cardsByEmail: [String: String] = [:]
             for email in normalizedEmails {
                 let identifiers = index.identifiers(listing: email)
-                if !identifiers.isEmpty {
-                    cardsByEmail[email] = identifiers
+                if identifiers.count == 1 {
+                    cardsByEmail[email] = identifiers[0]
+                } else if identifiers.isEmpty && !index.isEmpty {
+                    recordMiss(email, readGeneration: index.generation)
                 }
             }
-            let identifiers = Array(Set(cardsByEmail.values.joined()))
+            let identifiers = Array(Set(cardsByEmail.values))
             guard !identifiers.isEmpty else { return results }
             var photosByIdentifier: [String: Data] = [:]
             for contact in try contactReader.contacts(withIdentifiers: identifiers, keysToFetch: Self.batchPhotoKeys) {
@@ -205,10 +213,8 @@ extension ContactsResolver {
                     photosByIdentifier[contact.identifier] = imageData
                 }
             }
-            for (email, cards) in cardsByEmail {
-                if let card = cards.last(where: { photosByIdentifier[$0] != nil }) {
-                    results[email] = photosByIdentifier[card]
-                }
+            for (email, card) in cardsByEmail {
+                results[email] = photosByIdentifier[card]
             }
         } catch {
             Log.error("Batch contact photo read failed", category: .general, error: error)

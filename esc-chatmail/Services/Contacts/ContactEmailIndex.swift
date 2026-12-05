@@ -12,8 +12,8 @@ import Contacts
 /// thumbnails and formatter keys: a Gmail miss walked it until it found a card, and a
 /// batch of more than ten photos walked it to the end (architecture review 2026-11,
 /// contacts-person#2, scalability step 13). Each answer keeps the card the walk took: a
-/// lookup the first card in the store's order that lists the address, a batch the last
-/// one with a photo.
+/// lookup the first card in the store's order that lists the address; a photo batch
+/// only uses an unambiguous card.
 ///
 /// It is the device's Contacts, not account data, but it is held by `ContactsResolver`,
 /// an account participant, which builds it inside an admitted operation and drops it

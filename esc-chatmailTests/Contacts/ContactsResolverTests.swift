@@ -309,7 +309,7 @@ final class ContactsResolverTests: XCTestCase {
     // Revert-check: the `isKnownMiss` filter in `resolveAvatarDataBatch` (the batch
     // asks the store for it again: two predicate searches).
     func testAvatarBatch_leavesOutAKnownMiss() async throws {
-        let store = CountingContactStore(contacts: [])
+        let store = CountingContactStore(contacts: [Self.card("Someone", "other@example.com")])
         let resolver = makeResolver(store: store)
 
         _ = await resolver.lookup(email: "nobody.here@gmail.com")
@@ -364,7 +364,7 @@ final class ContactsResolverTests: XCTestCase {
     // Revert-check: no generation move in `invalidateCache(for:)` (with
     // `contactsGeneration.bump()` there, the other address's miss is searched for again).
     func testInvalidateCacheForAnAddress_keepsTheOtherMisses() async throws {
-        let store = CountingContactStore(contacts: [])
+        let store = CountingContactStore(contacts: [Self.card("Someone", "other@example.com")])
         let resolver = makeResolver(store: store)
         _ = await resolver.lookup(email: "first.miss@gmail.com")
         _ = await resolver.lookup(email: "second.miss@gmail.com")
@@ -959,26 +959,109 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey, CNContactNamePrefixKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactPreviousFamilyNameKey, CNContactNameSuffixKey]])
     }
 
-    /// A batch of more than ten photos reads the cards the email index names, by
-    /// identifier, and walks no thumbnails. Each address takes the last of its cards with a
-    /// photo, as the walk with thumbnails it replaced did.
-    // Revert-check: `.last(where:)` in `performBatchLookup` (with `.first(where:)`, the
-    // first card's photo).
-    func testAvatarBatch_largeBatch_readsPhotosByIdentifier_andTheLastCardWithAPhotoWins() async throws {
+    func testAvatarBatch_ambiguousCardsDeferToNameLookup() async throws {
         let shared = "shared@example.com"
-        let firstCard = Self.photoCard("First", shared, photo: Data([0x01]))
-        let secondCard = Self.photoCard("Second", shared, photo: Data([0x02]))
-        let others = (0..<10).map { Self.card("Other \($0)", "other\($0)@example.com") }
-        let store = CountingContactStore(contacts: [firstCard, secondCard] + others)
+        let first = CNMutableContact()
+        first.givenName = "Chosen"
+        first.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: shared as NSString)]
+        let second = Self.photoCard("Other", shared, photo: Data([0x02]))
+        let store = CountingContactStore(contacts: [second, first])
         let resolver = makeResolver(store: store)
-
-        let photos = await resolver.resolveAvatarDataBatch(
-            for: [shared] + (0..<10).map { "other\($0)@example.com" }
-        )
-
-        XCTAssertEqual(photos, [shared: Data([0x02])])
+        for addresses in [[shared], [shared] + (0..<10).map({ "missing\($0)@example.com" })] {
+            let photos = await resolver.resolveAvatarDataBatch(for: addresses)
+            XCTAssertNil(photos[shared])
+        }
+        let match = await resolver.lookup(email: shared)
+        XCTAssertEqual(match?.displayName, "Chosen")
+        XCTAssertNil(match?.imageData)
         XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey, CNContactNamePrefixKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactPreviousFamilyNameKey, CNContactNameSuffixKey]])
-        XCTAssertEqual(store.identifierReadCount, 1)
+    }
+
+    func testAvatarBatch_gmailPredicateCannotHideAnotherCard() async throws {
+        let chosen = Self.photoCard("Chosen", "friend@gmail.com", photo: Data([0x02]))
+        let other = Self.card("Other", "fri.end@gmail.com")
+        let resolver = makeResolver(store: CountingContactStore(contacts: [chosen, other]))
+        let photos = await resolver.resolveAvatarDataBatch(for: ["friend@gmail.com"])
+        let match = await resolver.lookup(email: "friend@gmail.com")
+        XCTAssertNil(photos["friend@gmail.com"])
+        XCTAssertEqual(match?.displayName, "Chosen")
+        XCTAssertEqual(match?.imageData, Data([0x02]))
+    }
+
+    func testAvatarBatch_recordsProvenMissesForLaterLookups() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Present", "present@example.com")])
+        let resolver = makeResolver(store: store)
+        let missing = (0..<30).map { "missing\($0)@example.com" }
+        _ = await resolver.resolveAvatarDataBatch(for: missing)
+        for email in missing { _ = await resolver.lookup(email: email) }
+        XCTAssertEqual(store.enumerationCount, 1)
+        XCTAssertEqual(store.predicateSearchCount, 0)
+    }
+
+    func testLookup_emptyIndexDoesNotRecordGmailMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        let resolver = makeResolver(store: store)
+        _ = await resolver.lookup(email: "new.friend@gmail.com")
+        store.add(Self.card("New", "new.friend@gmail.com"))
+        let match = await resolver.lookup(email: "new.friend@gmail.com")
+        XCTAssertEqual(match?.displayName, "New")
+    }
+
+    func testAvatarBatch_emptyIndexDoesNotRecordMiss() async throws {
+        let store = CountingContactStore(contacts: [])
+        let resolver = makeResolver(store: store)
+        let missing = (0..<30).map { "missing\($0)@example.com" }
+        _ = await resolver.resolveAvatarDataBatch(for: missing)
+        store.add(Self.card("New", missing[0]))
+        let match = await resolver.lookup(email: missing[0])
+        XCTAssertEqual(match?.displayName, "New")
+    }
+
+    func testAvatarBatch_generationChangeDuringWalkDoesNotRecordMiss() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.card("Present", "present@example.com")])
+        store.onEnumerate = { center.post(name: .CNContactStoreDidChange, object: nil) }
+        let resolver = makeResolver(store: store, notificationCenter: center)
+        let missing = (0..<30).map { "missing\($0)@example.com" }
+        _ = await resolver.resolveAvatarDataBatch(for: missing)
+        store.onEnumerate = nil
+        store.add(Self.card("New", missing[0]))
+        let match = await resolver.lookup(email: missing[0])
+        XCTAssertEqual(match?.displayName, "New")
+    }
+
+    func testAvatarBatch_permissionChangeDuringWalkDoesNotRecordMiss() async throws {
+        let state = AuthorizationStateBox(.authorized)
+        let store = CountingContactStore(contacts: [Self.card("Present", "present@example.com")])
+        store.onEnumerate = { state.set(.denied) }
+        let resolver = makeResolver(store: store, status: { state.status })
+        let missing = (0..<30).map { "missing\($0)@example.com" }
+        _ = await resolver.resolveAvatarDataBatch(for: missing)
+        store.onEnumerate = nil
+        store.add(Self.card("New", missing[0]))
+        state.set(.authorized)
+        let match = await resolver.lookup(email: missing[0])
+        XCTAssertEqual(match?.displayName, "New")
+    }
+
+    func testAvatarBatch_failedWalkDoesNotRecordMiss() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Present", "present@example.com")])
+        store.failsEnumeration = true
+        let resolver = makeResolver(store: store)
+        let missing = (0..<30).map { "missing\($0)@example.com" }
+        _ = await resolver.resolveAvatarDataBatch(for: missing)
+        store.failsEnumeration = false
+        store.add(Self.card("New", missing[0]))
+        let match = await resolver.lookup(email: missing[0])
+        XCTAssertEqual(match?.displayName, "New")
+    }
+
+    func testAvatarBatch_smallMissIsReused() async throws {
+        let store = CountingContactStore(contacts: [])
+        let resolver = makeResolver(store: store)
+        _ = await resolver.resolveAvatarDataBatch(for: ["missing@example.com"])
+        _ = await resolver.lookup(email: "missing@example.com")
+        XCTAssertEqual(store.predicateSearchCount, 1)
     }
 
     /// The conversation list's search asks for the cards whose name contains the text,
@@ -1154,7 +1237,8 @@ final class ContactsResolverTests: XCTestCase {
         let photos = await resolver.resolveAvatarDataBatch(for: ["first@gmail.com", "plain@example.com"])
 
         XCTAssertEqual(photos, ["first@gmail.com": Data([0x07])])
-        XCTAssertEqual(store.predicateSearchCount, 2)
+        XCTAssertEqual(store.identifierReadCount, 1)
+        XCTAssertEqual(store.predicateSearchCount, 1)
         XCTAssertEqual(store.enumerationCount, 1)
     }
 
