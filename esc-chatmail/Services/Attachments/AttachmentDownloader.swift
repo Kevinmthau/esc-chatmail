@@ -849,6 +849,9 @@ final class AttachmentDownloader: ObservableObject {
                     let downloadSlots = self.downloadSlots
                     Task { await downloadSlots.promote(ticket) }
                 }
+            } else if let ticket = queuedSlotTickets[downloadKey] {
+                let downloadSlots = self.downloadSlots
+                Task { await downloadSlots.touch(ticket) }
             }
             await waitForActiveDownload(downloadKey)
             return

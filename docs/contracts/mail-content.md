@@ -1,6 +1,8 @@
 # Mail content
 
-This file covers MIME body extraction and transfer decoding, attachments on disk and their downloads, HTML parse admission, linear text derivation, untrusted URLs and web views, preview snapshots, chat-preview repair and the launch passes, and the rich-content verdict. Its text was moved verbatim from CLAUDE.md on 2026-11-30 (architecture review 2026-11, invariant-enforcement#3) and is as binding as CLAUDE.md itself; CLAUDE.md keeps a one-line summary of each rule, which never relaxes what is written here. Each `## From CLAUDE.md: …` heading names the CLAUDE.md section the rules under it came from, and a reference in them such as "above", "below", "the next bullet" or "under Conventions" is to CLAUDE.md's order and sections, where each moved bullet's summary still stands in its place.
+This file covers MIME body extraction and transfer decoding, attachments on disk and their downloads, HTML parse admission, linear text derivation, untrusted URLs and web views, preview snapshots, chat-preview repair and the launch passes, and the rich-content verdict. Its text was moved verbatim from CLAUDE.md on 2026-11-30 (architecture review 2026-11, invariant-enforcement#3) and is as binding as CLAUDE.md itself; CLAUDE.md keeps a one-line summary of each rule, which never relaxes what is written here. Each `Attachment download slots serve explicit requests oldest first, then shown waits newest first. A shown wait seen again moves to the newest position; it is not discarded. Inline download batches survive row disappearance and are registered as account work so transitions cancel and drain the whole batch.
+
+## From CLAUDE.md: …` heading names the CLAUDE.md section the rules under it came from, and a reference in them such as "above", "below", "the next bullet" or "under Conventions" is to CLAUDE.md's order and sections, where each moved bullet's summary still stands in its place.
 
 ## From CLAUDE.md: Sync cursor and staging invariants
 

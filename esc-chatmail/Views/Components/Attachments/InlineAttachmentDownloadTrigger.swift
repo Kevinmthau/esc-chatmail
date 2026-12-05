@@ -2,6 +2,11 @@ import SwiftUI
 import CoreData
 
 enum InlineAttachmentDownloadPolicy {
+    static func newlyPending(_ current: [NSManagedObjectID], after previous: [NSManagedObjectID]) -> [NSManagedObjectID] {
+        let previousIDs = Set(previous)
+        return current.filter { !previousIDs.contains($0) }
+    }
+
     static func pendingImages(
         in attachments: [ChatMessageAttachmentModel],
         isFromMe: Bool
@@ -25,13 +30,23 @@ struct InlineAttachmentDownloadTrigger: View {
     var body: some View {
         Color.clear
             .frame(width: 0, height: 0)
-            .task(id: attachments.map(\.objectID)) {
-                for model in attachments {
-                    guard !Task.isCancelled else { return }
-                    guard let attachment = try? viewContext.existingObject(with: model.objectID) as? Attachment,
-                          !attachment.isDeleted else { continue }
-                    await deps.attachmentDownloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
-                }
+            .onAppear { startDownloads(attachments.map(\.objectID)) }
+            .onChange(of: attachments.map(\.objectID)) { previous, current in
+                startDownloads(InlineAttachmentDownloadPolicy.newlyPending(current, after: previous))
             }
+    }
+
+    private func startDownloads(_ objectIDs: [NSManagedObjectID]) {
+        guard !objectIDs.isEmpty else { return }
+        let downloader = deps.attachmentDownloader
+        let context = viewContext
+        AttachmentAccountWorkRegistry.shared.startOperation { generation in
+            for objectID in objectIDs {
+                guard generation.isActive else { return }
+                guard let attachment = try? context.existingObject(with: objectID) as? Attachment,
+                      !attachment.isDeleted else { continue }
+                await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
+            }
+        }
     }
 }

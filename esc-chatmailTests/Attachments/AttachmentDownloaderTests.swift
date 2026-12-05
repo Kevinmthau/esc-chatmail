@@ -1423,11 +1423,39 @@ final class AttachmentDownloaderTests: XCTestCase {
         XCTAssertEqual(joined, true, "the join waited for a download that had ended")
     }
 
-    /// A person asking for an attachment a view queued moves that download ahead of one a view
-    /// queued earlier.
+    @MainActor
+    func testShownJoin_ofAQueuedDownload_isServedNext() async throws {
+        let attachments = try makeQueuedTextAttachments(count: 3)
+        defer { attachments.forEach { removeDownloadedFiles(of: $0) } }
+        let gate = TransferGate()
+        let order = TransferOrder()
+        let api = MockGmailAPIClient()
+        api.getAttachmentOperation = { messageID, _ in
+            await order.append(messageID)
+            await gate.pass()
+            return Data("bytes".utf8)
+        }
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        let downloader = AttachmentDownloader(apiClient: api,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: testStack.persistentContainer), downloadSlots: slots)
+        let holder = Task { await downloader.downloadAttachmentIfNeeded(for: attachments[0], priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 0) }
+        let first = Task { await downloader.downloadAttachmentIfNeeded(for: attachments[1], priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+        let second = Task { await downloader.downloadAttachmentIfNeeded(for: attachments[2], priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 2) }
+        let join = Task { await downloader.downloadAttachmentIfNeeded(for: attachments[1], priority: .shown) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await gate.open()
+        for task in [holder, first, second, join] { await task.value }
+        let served = await order.messageIDs
+        XCTAssertEqual(served, attachments.map { $0.message?.id ?? "" })
+    }
+
+    /// A person asking for an attachment a view queued moves it ahead of a newer shown wait.
     ///
     /// Revert-check: the promote in the join branch of
-    /// `AttachmentDownloader.performAttachmentDownload` (the earlier view's download goes first).
+    /// `AttachmentDownloader.performAttachmentDownload` (the newer view's download goes first).
     @MainActor
     func testAskedJoin_movesAQueuedDownloadAheadOfAnEarlierShownOne() async throws {
         let attachments = try makeQueuedTextAttachments(count: 3)
@@ -1451,9 +1479,9 @@ final class AttachmentDownloaderTests: XCTestCase {
         )
         let holder = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: holderAttachment, priority: .shown) }
         await waitUntilAsync { await slots.occupancy() == (1, 0) }
-        let earlier = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: earlierAttachment, priority: .shown) }
-        await waitUntilAsync { await slots.occupancy() == (1, 1) }
         let shown = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: askedAttachment, priority: .shown) }
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+        let earlier = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: earlierAttachment, priority: .shown) }
         await waitUntilAsync { await slots.occupancy() == (1, 2) }
 
         let asked = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: askedAttachment) }
@@ -1467,7 +1495,7 @@ final class AttachmentDownloaderTests: XCTestCase {
 
     /// A person asking for an attachment whose download a view started, before that download has
     /// a ticket to promote, still has it served as asked: the owner reads the request when it
-    /// takes its place in the queue, and goes ahead of an earlier view's download.
+    /// takes its place in the queue, and goes ahead of a newer view's download.
     ///
     /// Revert-check: the owner's `askedDownloadKeys.contains(downloadKey) ? .asked : priority` in
     /// `AttachmentDownloader.performAttachmentDownload` taking its own priority alone (the earlier
@@ -1497,8 +1525,6 @@ final class AttachmentDownloaderTests: XCTestCase {
         )
         let holder = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: holderAttachment, priority: .shown) }
         await waitUntilAsync { await slots.occupancy() == (1, 0) }
-        let earlier = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: earlierAttachment, priority: .shown) }
-        await waitUntilAsync { await slots.occupancy() == (1, 1) }
         // The view's download of the third passes its first free-space read, at its start, and is
         // held at its second, just before it reserves a ticket and queues.
         await space.hold(afterPassing: 1)
@@ -1508,6 +1534,8 @@ final class AttachmentDownloaderTests: XCTestCase {
         let asked = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: askedAttachment) }
         await waitUntilAsync { downloader.askedDownloadKeyCount == 1 }
         await space.release()
+        await waitUntilAsync { await slots.occupancy() == (1, 1) }
+        let earlier = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: earlierAttachment, priority: .shown) }
         await waitUntilAsync { await slots.occupancy() == (1, 2) }
         await gate.open()
         for download in [holder, earlier, shown, asked] { await download.value }
