@@ -501,6 +501,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             await HTMLContentLoader.shared.closeAccountWorkAndClearCaches()
             ForwardSummaryMemo.closeAccountWorkAndClear()
             MessageBubbleHTMLAnalysisCache.shared.closeAccountWorkAndClear()
+            EmailPreviewCardHeightMemo.shared.closeAccountWorkAndClear()
             await EmailPreviewSnapshotRenderer.shared.closeAccountWorkAndAwait()
             do {
                 try await EmailPreviewSnapshotCache.shared.closeAccountWorkAndClear()
@@ -522,6 +523,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             await HTMLContentLoader.shared.reopenAccountWork()
             ForwardSummaryMemo.reopenAccountWork()
             MessageBubbleHTMLAnalysisCache.shared.reopenAccountWork()
+            EmailPreviewCardHeightMemo.shared.reopenAccountWork()
             try EmailPreviewSnapshotCache.shared.reopenAccountWork()
             EmailPreviewSnapshotRenderer.shared.reopenAccountWork()
             FullEmailWebViewManager.shared.reopenAccountWork()

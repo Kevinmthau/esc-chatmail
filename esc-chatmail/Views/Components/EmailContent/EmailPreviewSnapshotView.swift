@@ -14,8 +14,11 @@ struct EmailPreviewSnapshotView: View {
     /// card's task identity, evaluated at every body evaluation, hashes nothing; without them it
     /// hashes the whole HTML on the main actor each time, as before.
     let derivedValues: HTMLPreviewDerivedValues?
+    private let onSettledHeight: (CGFloat) -> Void
 
     @StateObject private var viewModel: EmailPreviewSnapshotViewModel
+
+    typealias CacheLookup = @MainActor (String, EmailPreviewSnapshotCacheAccountGeneration) async -> EmailPreviewSnapshotCacheEntry?
 
     init(
         htmlContent: String,
@@ -25,6 +28,9 @@ struct EmailPreviewSnapshotView: View {
         message: Message?,
         messageId: String? = nil,
         derivedValues: HTMLPreviewDerivedValues? = nil,
+        seedHeight: CGFloat? = nil,
+        onSettledHeight: @escaping (CGFloat) -> Void = { _ in },
+        cacheLookup: CacheLookup? = nil,
         cache: EmailPreviewSnapshotCache = .shared,
         renderer: (any EmailPreviewSnapshotRendering)? = nil
     ) {
@@ -35,13 +41,17 @@ struct EmailPreviewSnapshotView: View {
         self.message = message
         self.messageId = messageId
         self.derivedValues = derivedValues
+        self.onSettledHeight = onSettledHeight
         self._viewModel = StateObject(
-            wrappedValue: EmailPreviewSnapshotViewModel(cache: cache, renderer: renderer)
+            wrappedValue: EmailPreviewSnapshotViewModel(cache: cache, renderer: renderer, seedHeight: seedHeight, cacheLookup: cacheLookup)
         )
     }
 
     var body: some View {
         contentView
+            .onChange(of: viewModel.completedCacheKey) { _, key in
+                if key != nil { onSettledHeight(viewModel.displayHeight) }
+            }
     }
 
     @ViewBuilder
@@ -52,7 +62,9 @@ struct EmailPreviewSnapshotView: View {
                 previewCacheKey: previewCacheKey,
                 isDarkMode: isDarkMode,
                 senderEmail: senderEmail,
-                message: message
+                message: message,
+                seedHeight: viewModel.displayHeight,
+                onSettledHeight: onSettledHeight
             )
             .background {
                 GeometryReader { geometry in
@@ -140,7 +152,9 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
     @Published private(set) var didFail = false
     @Published private(set) var retryGeneration = 0
 
+    private var seedHeight: CGFloat?
     private let cache: EmailPreviewSnapshotCache
+    private let cacheLookup: EmailPreviewSnapshotView.CacheLookup?
     private let renderer: (any EmailPreviewSnapshotRendering)?
     private let retryBackoff: TimeInterval
     private let maximumAutomaticRetryAttempts: Int
@@ -170,8 +184,13 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
         cache: EmailPreviewSnapshotCache = .shared,
         renderer: (any EmailPreviewSnapshotRendering)? = nil,
         retryBackoff: TimeInterval = 1.0,
-        maximumAutomaticRetryAttempts: Int = 1
+        maximumAutomaticRetryAttempts: Int = 1,
+        seedHeight: CGFloat? = nil,
+        cacheLookup: EmailPreviewSnapshotView.CacheLookup? = nil
     ) {
+        self.seedHeight = seedHeight
+        self.cacheLookup = cacheLookup
+        self.displayHeight = seedHeight ?? HTMLPreviewSizing.defaultPreviewHeight
         self.cache = cache
         self.renderer = renderer
         self.retryBackoff = retryBackoff
@@ -234,13 +253,16 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
         } else {
             snapshotImage = nil
             didFail = false
-            displayHeight = HTMLPreviewSizing.defaultPreviewHeight
+            displayHeight = seedHeight ?? displayHeight
         }
 
-        if let cached = await cache.load(
-            for: cacheKey,
-            expectedAccountGeneration: accountGenerations.snapshotCache
-        ) {
+        let cached: EmailPreviewSnapshotCacheEntry?
+        if let cacheLookup {
+            cached = await cacheLookup(cacheKey, accountGenerations.snapshotCache)
+        } else {
+            cached = await cache.load(for: cacheKey, expectedAccountGeneration: accountGenerations.snapshotCache)
+        }
+        if let cached {
             guard await isActive(
                 generation: generation,
                 cacheKey: cacheKey,
@@ -280,6 +302,7 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
                 }
                 snapshotImage = image
                 displayHeight = HTMLPreviewSizing.clampedHeight(cached.displayHeight)
+                seedHeight = displayHeight
                 completedCacheKey = cacheKey
                 clearFailedAttempt(for: cacheKey)
                 return
@@ -390,6 +413,7 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
             }
             snapshotImage = result.image
             displayHeight = HTMLPreviewSizing.clampedHeight(result.displayHeight)
+            seedHeight = displayHeight
             completedCacheKey = cacheKey
             clearFailedAttempt(for: cacheKey)
         } catch is CancellationError {
@@ -529,6 +553,7 @@ final class EmailPreviewSnapshotViewModel: ObservableObject {
         loadGeneration &+= 1
         activeRequest = nil
         snapshotImage = nil
+        seedHeight = nil
         displayHeight = HTMLPreviewSizing.defaultPreviewHeight
         completedCacheKey = nil
         lastContainerWidth = 0
