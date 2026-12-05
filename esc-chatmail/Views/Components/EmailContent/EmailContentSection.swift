@@ -23,7 +23,7 @@ struct EmailContentSectionLoadKey: Equatable {
     let isForwardedEmail: Bool
     let isDarkMode: Bool
     let cleanupMode: HTMLContentCleanupMode
-    /// Gates the reservation card in the pipeline request, so a row whose .ics metadata lands
+    /// Gates the invite and reservation cards in the pipeline request, so a row whose .ics metadata lands
     /// after mount must reload into it.
     let isLikelyCalendarInvite: Bool
     let sourceRevision: Int

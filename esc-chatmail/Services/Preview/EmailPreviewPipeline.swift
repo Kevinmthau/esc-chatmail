@@ -13,8 +13,8 @@ struct EmailPreviewPipelineRequest: Sendable {
     let isForwardedEmail: Bool
     let cleanupMode: HTMLContentCleanupMode
     let isDarkMode: Bool
-    /// The row's `Message.isLikelyCalendarInvite`. Gates the reservation summary card, so
-    /// only a reservation that carries a calendar attachment leaves the card it had.
+    /// The row's `Message.isLikelyCalendarInvite`. Gates the invite and reservation summary cards, so
+    /// a late calendar attachment reloads the card with the new flag.
     var isLikelyCalendarInvite: Bool = false
 }
 
@@ -189,6 +189,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         )
 
         if !request.isForwardedEmail,
+           request.isLikelyCalendarInvite,
            let model = calendarInvitePreviewBuilder.buildPreview(
             canonicalHTML: canonicalHTML,
             bodyText: previewSource.plainText,

@@ -1,9 +1,8 @@
 import Foundation
 
-/// Single source of truth for the textual signals that identify a Google
-/// Calendar invite email. `Message.isLikelyCalendarInvite` (the cheap
-/// row-model gate) and `CalendarInvitePreviewBuilder` (card construction)
-/// both match against these definitions so the two layers cannot drift.
+/// Textual calendar signals shared by the cheap `Message.isLikelyCalendarInvite`
+/// row gate and `CalendarInvitePreviewBuilder`. A Google marker alone opens the
+/// row gate; the builder also requires an event date in the invite's structure.
 enum CalendarInviteSignals {
     static let googleCalendarMarkers = [
         "google calendar",

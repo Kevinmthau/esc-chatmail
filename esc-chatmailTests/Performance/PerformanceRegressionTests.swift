@@ -21,6 +21,14 @@ import CoreData
 /// --performance`.
 @MainActor
 final class PerformanceRegressionTests: XCTestCase {
+    func testPerformance_calendarInviteBuilder_largeNewsletterNamingGoogleCalendar() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML() + "<p>Google Calendar</p>"
+        let builder = CalendarInvitePreviewBuilder()
+        measure(metrics: [XCTClockMetric()]) {
+            _ = builder.buildPreview(canonicalHTML: html, bodyText: nil, senderEmail: nil, subject: "Newsletter")
+        }
+    }
+
     func testPerformance_previewScalingWrapperOneMegabyte() {
         let html = "<html><head></head><body>" + String(repeating: "a", count: 1_000_000) + "</body></html>"
         measure { _ = HTMLPreviewScalingWrapper.wrap(html, scale: 0.5) }
