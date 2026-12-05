@@ -262,6 +262,7 @@ struct MessageBubble: View, Equatable {
                 fullEmailOpener: fullEmailOpener,
                 originalEmailSourceWarmer: originalEmailSourceWarmer,
                 sourceRevision: viewModel.sourceRevision,
+                transcriptWidth: transcriptWidth,
                 onOpenFullMessage: openFullMessage(source:),
                 sendRecoveryPrompt: recoveryPrompt,
                 onSendRecoveryTap: { isShowingSendRecovery = true },

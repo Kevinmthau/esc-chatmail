@@ -49,6 +49,10 @@ struct EmailContentSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.managedObjectContext) private var viewContext
     @State private var renderedPreview: EmailPreviewRenderModel?
+    @State private var renderedKey: EmailContentSectionLoadKey?
+    @State private var rememberedHeight: CGFloat?
+    private let heightKey: EmailPreviewCardHeightMemo.Key
+    @State private var heightGeneration: EmailPreviewCardHeightAccountGeneration?
     @State private var isLoading = true
     @State private var loadGeneration = 0
     @State private var remoteImageFallbackReloadTask: Task<Void, Never>?
@@ -60,7 +64,11 @@ struct EmailContentSection: View {
     /// The bubble's count of changes to the message's HTML source on disk
     /// (`MessageBubbleViewModel.sourceRevision`), which both task keys carry.
     private let sourceRevision: Int
-    private let previewPipeline = EmailPreviewPipeline.shared
+    private let loadPreview: @MainActor (EmailPreviewPipelineRequest) async -> EmailPreviewRenderModel?
+    private let heightMemo: EmailPreviewCardHeightMemo
+    private let snapshotCache: EmailPreviewSnapshotCache
+    private let snapshotCacheLookup: EmailPreviewSnapshotView.CacheLookup?
+    private let snapshotRenderer: (any EmailPreviewSnapshotRendering)?
 
     @MainActor
     init(
@@ -68,8 +76,26 @@ struct EmailContentSection: View {
         onOpenFullMessage: @escaping (EmailReaderOpenSource) -> Void,
         originalEmailSourceWarmer: any OriginalEmailSourceWarming,
         fullEmailOpener: any FullEmailOpening,
-        sourceRevision: Int
+        sourceRevision: Int,
+        transcriptWidth: CGFloat = 0,
+        heightMemo: EmailPreviewCardHeightMemo? = nil,
+        snapshotCache: EmailPreviewSnapshotCache = .shared,
+        snapshotCacheLookup: EmailPreviewSnapshotView.CacheLookup? = nil,
+        snapshotRenderer: (any EmailPreviewSnapshotRendering)? = nil,
+        loadPreview: @escaping @MainActor (EmailPreviewPipelineRequest) async -> EmailPreviewRenderModel? = {
+            await EmailPreviewPipeline.shared.loadPreview(request: $0)
+        }
     ) {
+        let heightMemo = heightMemo ?? .shared
+        let key = EmailPreviewCardHeightMemo.Key(messageID: message.id, transcriptWidth: transcriptWidth)
+        self.heightKey = key
+        self.heightMemo = heightMemo
+        self.snapshotCache = snapshotCache
+        self.snapshotCacheLookup = snapshotCacheLookup
+        self.snapshotRenderer = snapshotRenderer
+        self.loadPreview = loadPreview
+        self._heightGeneration = State(initialValue: heightMemo.captureAccountGeneration())
+        self._rememberedHeight = State(initialValue: heightMemo.height(for: key))
         self.message = message
         self.onOpenFullMessage = onOpenFullMessage
         self.originalEmailSourceWarmer = originalEmailSourceWarmer
@@ -114,13 +140,18 @@ struct EmailContentSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let renderedPreview {
+            if let renderedPreview, renderedKey == loadKey {
                 previewView(for: renderedPreview)
-            } else if isLoading {
+                    .background(GeometryReader { geometry in
+                        Color.clear.preference(key: EmailPreviewCardHeightPreference.self, value: geometry.size.height)
+                    })
+            } else if isLoading || renderedKey != loadKey {
                 Button {
                     onOpenFullMessage(.debugOrFallback)
                 } label: {
                     EmailContentPlaceholder()
+                        .frame(height: rememberedHeight ?? 160)
+                        .clipped()
                 }
                 .buttonStyle(.plain)
             } else {
@@ -129,11 +160,27 @@ struct EmailContentSection: View {
                 EmailContentFallback(subject: message.subject) {
                     onOpenFullMessage(.debugOrFallback)
                 }
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: EmailPreviewCardHeightPreference.self, value: geometry.size.height)
+                })
             }
         }
+        .onChange(of: heightKey) { _, key in
+            guard let heightGeneration, heightMemo.isAccountGenerationCurrent(heightGeneration) else { return }
+            if let height = heightMemo.height(for: key) {
+                rememberedHeight = height
+            } else if renderedKey == loadKey, let height = rememberedHeight {
+                heightMemo.record(height, for: key, generation: heightGeneration)
+            }
+        }
+        .onPreferenceChange(EmailPreviewCardHeightPreference.self) { height in
+            if case .html = renderedPreview { return }
+            recordSettledHeight(height)
+        }
         .task(id: loadKey) {
+            let key = loadKey
             let generation = await beginLoad()
-            await loadHTML(generation: generation)
+            await loadHTML(generation: generation, key: key)
         }
         // Warm the full original-email HTML while the bubble is visible, so tapping can present
         // prepared content immediately. The HTML only: no WebView is built for mail the user has
@@ -154,6 +201,12 @@ struct EmailContentSection: View {
             fullEmailOpenPreparationTask = nil
             isPreparingFullEmailOpen = false
         }
+    }
+
+    private func recordSettledHeight(_ height: CGFloat) {
+        guard height > 0, let heightGeneration, heightMemo.isAccountGenerationCurrent(heightGeneration) else { return }
+        rememberedHeight = height
+        heightMemo.record(height, for: heightKey, generation: heightGeneration)
     }
 
     /// Warms the wrapped full original-email HTML via `FullEmailWebViewManager` so a tap can skip cold
@@ -192,9 +245,9 @@ struct EmailContentSection: View {
         }
     }
 
-    private func loadHTML(generation: Int) async {
-        let renderedPreview = await previewPipeline.loadPreview(
-            request: EmailPreviewPipelineRequest(
+    private func loadHTML(generation: Int, key: EmailContentSectionLoadKey) async {
+        let renderedPreview = await loadPreview(
+            EmailPreviewPipelineRequest(
                 messageId: message.id,
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyText,
@@ -205,7 +258,7 @@ struct EmailContentSection: View {
                 isNewsletter: message.isNewsletter,
                 isForwardedEmail: message.isForwardedEmail,
                 cleanupMode: message.htmlDisplayCleanupMode,
-                isDarkMode: colorScheme == .dark,
+                isDarkMode: key.isDarkMode,
                 isLikelyCalendarInvite: message.isLikelyCalendarInvite
             )
         )
@@ -218,15 +271,17 @@ struct EmailContentSection: View {
             Log.diagnostic(.htmlPreview, "EmailContentSection: No HTML content for message \(message.id)", category: .ui)
         }
 
-        await finishLoad(with: renderedPreview, generation: generation)
+        await finishLoad(with: renderedPreview, generation: generation, key: key)
     }
 
-    private func finishLoad(with preview: EmailPreviewRenderModel?, generation: Int) async {
+    private func finishLoad(with preview: EmailPreviewRenderModel?, generation: Int, key: EmailContentSectionLoadKey) async {
         await MainActor.run {
-            guard generation == loadGeneration else {
+            guard generation == loadGeneration, let heightGeneration,
+                  heightMemo.isAccountGenerationCurrent(heightGeneration) else {
                 return
             }
 
+            renderedKey = key
             renderedPreview = preview
             isLoading = false
         }
@@ -243,7 +298,7 @@ struct EmailContentSection: View {
         remoteImageFallbackReloadTask?.cancel()
         remoteImageFallbackReloadTask = Task {
             let generation = await beginBackgroundReload()
-            await loadHTML(generation: generation)
+            await loadHTML(generation: generation, key: loadKey)
         }
 
         remoteImageFallbackOriginalWarmTask = Self.replacingRemoteImageFallbackOriginalWarmTask(
@@ -371,7 +426,7 @@ struct EmailContentSection: View {
 
     @ViewBuilder
     private func htmlFallbackPreview(_ payload: HTMLPreviewPayload) -> some View {
-        let isDarkMode = colorScheme == .dark
+        let isDarkMode = payload.isDarkMode
         let messageForInlineAttachments = resolvedMessageForInlineAttachments
 
         EmailPreviewSnapshotView(
@@ -381,7 +436,12 @@ struct EmailContentSection: View {
             senderEmail: message.senderEmail,
             message: messageForInlineAttachments,
             messageId: message.id,
-            derivedValues: payload.derivedValues
+            derivedValues: payload.derivedValues,
+            seedHeight: rememberedHeight,
+            onSettledHeight: recordSettledHeight,
+            cacheLookup: snapshotCacheLookup,
+            cache: snapshotCache,
+            renderer: snapshotRenderer
         )
         .allowsHitTesting(false)
         .emailPreviewCardChrome()
@@ -441,4 +501,9 @@ struct EmailContentSection: View {
             await warmer.warmOriginalEmailSource(request: request)
         }
     }
+}
+
+private struct EmailPreviewCardHeightPreference: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }

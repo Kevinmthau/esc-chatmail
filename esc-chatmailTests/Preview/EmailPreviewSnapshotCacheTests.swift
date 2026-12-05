@@ -254,6 +254,25 @@ final class EmailPreviewSnapshotCacheTests: XCTestCase {
     }
 
     @MainActor
+    func testLoadSnapshot_seededOverStoredSnapshotOfThatHeight_neverPublishes180() async {
+        let cache = EmailPreviewSnapshotCache(cacheDirectory: tempDirectory)
+        let html = "<html><body>Synthetic</body></html>"
+        let key = EmailPreviewSnapshotCacheKey.make(
+            previewCacheKey: "synthetic", renderedHTML: html, containerWidth: 280, isDarkMode: false
+        )
+        _ = await cache.store(image: makeImage(color: .systemGreen), displayHeight: 240,
+                              pixelScale: 2, isComplete: true, for: key)
+        let renderer = StubSnapshotRenderer { _ in throw StubSnapshotRenderer.Error.unexpectedRender }
+        let model = EmailPreviewSnapshotViewModel(cache: cache, renderer: renderer, seedHeight: 240)
+        var heights: [CGFloat] = []
+        let subscription = model.$displayHeight.sink { heights.append($0) }
+        await model.loadSnapshot(htmlContent: html, previewCacheKey: "synthetic", isDarkMode: false,
+                                 senderEmail: nil, message: nil, messageId: "synthetic", containerWidth: 280)
+        XCTAssertEqual(heights, [240, 240, 240])
+        withExtendedLifetime(subscription) {}
+    }
+
+    @MainActor
     func testViewModelLoadsCachedSnapshotWithoutRendering() async {
         EmailPreviewSnapshotDiagnostics.resetForTesting()
 
