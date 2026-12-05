@@ -54,14 +54,11 @@ extension HTMLContentLoader {
 
         let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let lowercased = trimmed.lowercased()
 
         // Older builds could persist the generated plain-text "See More" fallback as if it were
         // the original HTML. Treat those wrappers as stale cache artifacts so we can continue on
         // to raw-source extraction or Gmail recovery and show the real email instead.
-        if lowercased.contains("esc-plain-text-styles") ||
-            lowercased.contains("esc-plain-main") ||
-            lowercased.contains("esc-plain-details") {
+        if PlainTextWrapperMarkers.containsMarker(trimmed) {
             return nil
         }
 

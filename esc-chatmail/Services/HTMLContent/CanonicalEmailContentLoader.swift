@@ -427,11 +427,8 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
 
         let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let lowercased = trimmed.lowercased()
 
-        if lowercased.contains("esc-plain-text-styles") ||
-            lowercased.contains("esc-plain-main") ||
-            lowercased.contains("esc-plain-details") {
+        if PlainTextWrapperMarkers.containsMarker(trimmed) {
             return nil
         }
 
@@ -442,5 +439,25 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
     /// nothing but whitespace is left.
     static func normalizedMeaningfulPlainText(from text: String?) -> String? {
         PlainTextBodyNormalizer.normalizedMeaningfulPlainText(from: text)
+    }
+}
+
+/// Detects old generated plain-text wrappers without copying ordinary HTML to lowercase.
+enum PlainTextWrapperMarkers {
+    static func containsMarker(_ html: String, onLowercase: (() -> Void)? = nil) -> Bool {
+        let prefix: [UInt8] = Array("esc-plain-".utf8)
+        let candidate = html.utf8.withContiguousStorageIfAvailable { bytes in
+            bytes.count >= prefix.count && (0...(bytes.count - prefix.count)).contains { start in
+                prefix.indices.allSatisfy { offset in
+                    let byte = bytes[start + offset]
+                    return (byte >= 65 && byte <= 90 ? byte + 32 : byte) == prefix[offset]
+                }
+            }
+        }
+        guard candidate != false else { return false }
+        onLowercase?()
+        let lowercased = html.lowercased()
+        return lowercased.contains("esc-plain-text-styles") ||
+            lowercased.contains("esc-plain-main") || lowercased.contains("esc-plain-details")
     }
 }

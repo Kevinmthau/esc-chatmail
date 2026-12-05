@@ -947,11 +947,8 @@ final class HTMLContentHandler: @unchecked Sendable {
 
         let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let lowercased = trimmed.lowercased()
 
-        if lowercased.contains("esc-plain-text-styles") ||
-            lowercased.contains("esc-plain-main") ||
-            lowercased.contains("esc-plain-details") {
+        if PlainTextWrapperMarkers.containsMarker(trimmed) {
             return nil
         }
 

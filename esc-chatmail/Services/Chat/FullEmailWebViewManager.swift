@@ -89,6 +89,10 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     private let memoryPressureEventSource: MemoryPressureEventSource
     /// Held for the manager's lifetime, as `memoryPressureEventSource` is.
     private let backgroundEventSource: AppBackgroundEventSource
+    private let idleSleep: @Sendable () async -> Bool
+    private var idleReleaseTask: Task<Void, Never>?
+    /// Cancelled sleeps can still be running; account transitions must drain them too.
+    private var outstandingIdleReleaseTasks: [UUID: Task<Void, Never>] = [:]
     /// Set from the app's entry into the background until it is about to return (iOS only;
     /// `AppBackgroundEventSource`). While it is set the pool keeps no reader's view
     /// (`adoptClosedReaderWebView`): the release frees the pool as the app leaves, and a reader
@@ -130,8 +134,12 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         loader: OriginalEmailSourceLoader = .shared,
         memoryPressureEventSource: MemoryPressureEventSource = MemoryPressureEventSource(),
         backgroundEventSource: AppBackgroundEventSource = AppBackgroundEventSource(),
-        networkRules: EmailWebContentNetworkRules? = nil
+        networkRules: EmailWebContentNetworkRules? = nil,
+        idleSleep: @escaping @Sendable () async -> Bool = {
+            await Task.sleepUnlessCancelled(nanoseconds: 120_000_000_000)
+        }
     ) {
+        self.idleSleep = idleSleep
         self.capacity = max(1, capacity)
         self.loader = loader
         self.networkRules = networkRules ?? .shared
@@ -195,7 +203,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// and hands its view to the pool (`adoptClosedReaderWebView`). Until `web-content-rendering#6`'s
     /// step 3 a warm given a width pre-rendered one off screen, which no caller had asked for since
     /// step 4 of `web-content-rendering#2`. Cheap to call repeatedly: it no-ops when up-to-date state
-    /// is already warm.
+    /// has the same request and unchanged message-file signature.
     func warm(request: OriginalEmailWarmRequest, message: Message?) async {
         guard acceptsAccountWork else { return }
         let warmOperationID = UUID()
@@ -205,6 +213,14 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
 
         let remoteImageFallbackGeneration = remoteImageFallbackBookkeeping.generation(for: request.messageId)
         rememberRemoteImageFallbackWarmContext(request: request, message: message)
+        if let prepared = preparedPayloads.entry(for: request.messageId),
+           prepared.request == request,
+           prepared.payload.sourceLocation == .messageFile,
+           let signature = prepared.payload.messageFileSignature,
+           loader.currentMessageFileSignature(messageId: request.messageId) == signature {
+            applyEvictions(bookkeeping.touch(request.messageId))
+            return
+        }
 
         guard let warmed = await loader.warmOriginalEmailSource(
             messageId: request.messageId,
@@ -471,6 +487,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         entry.webView.resetScrollPosition()
         host.host(entry.webView, width: CGFloat(entry.key.widthBucket))
         applyEvictions(bookkeeping.touch(messageId))
+        if entries[messageId] === entry { scheduleIdleRelease() }
         return entries[messageId] === entry
     }
 
@@ -570,6 +587,7 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         host.host(webView, width: CGFloat(key.widthBucket))
         entries[messageId] = entry
         applyEvictions(bookkeeping.touch(messageId))
+        if entries[messageId] === entry { scheduleIdleRelease() }
         return entries[messageId] === entry
     }
 
@@ -581,6 +599,28 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         removeEntry(messageId: messageId)
     }
 
+    private func scheduleIdleRelease() {
+        guard acceptsAccountWork else { return }
+        idleReleaseTask?.cancel()
+        let sleep = idleSleep
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.outstandingIdleReleaseTasks.removeValue(forKey: taskID) }
+            guard await sleep(), !Task.isCancelled else { return }
+            self?.releaseIdleWebViews()
+        }
+        idleReleaseTask = task
+        outstandingIdleReleaseTasks[taskID] = task
+    }
+
+    func closeHostForTesting() {
+        host.closeForTesting()
+    }
+
+    func waitForIdleReleaseForTesting() async {
+        await idleReleaseTask?.value
+    }
+
     /// Tears down every pooled web view the reader does not hold (architecture review 2026-11,
     /// `web-content-rendering#2`): called when the app enters the background on iOS
     /// (`AppBackgroundEventSource`) and when a chat leaves the screen (`ChatView`). Unlike
@@ -589,6 +629,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// builds one, the remote-image fallback's re-warm included. A checked-out entry is the
     /// reader's and stays, and is re-hosted at its checkin as usual.
     func releaseIdleWebViews() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
         for entry in entries.values where !entry.isCheckedOut {
             teardown(entry)
         }
@@ -596,6 +638,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     }
 
     func clear() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
         for entry in entries.values where !entry.isCheckedOut {
             teardown(entry)
         }
@@ -614,6 +658,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// after durable local cleanup has completed.
     func clearForAccountTransition() async {
         acceptsAccountWork = false
+        let idleTasks = Array(outstandingIdleReleaseTasks.values)
+        idleTasks.forEach { $0.cancel() }
+        idleReleaseTask = nil
         accountGeneration &+= 1
         let tasks = Array(prewarmTasks.values)
         tasks.forEach { $0.cancel() }
@@ -635,6 +682,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             additionallyAwaiting: entryWebViews
         )
 
+        for task in idleTasks {
+            await task.value
+        }
         for task in tasks {
             await task.value
         }

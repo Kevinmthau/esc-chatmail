@@ -35,7 +35,8 @@ final class FullEmailWebViewPoolFixture {
         capacity: Int = 4,
         memoryPressureEventSource: MemoryPressureEventSource? = nil,
         backgroundEventSource: AppBackgroundEventSource? = nil,
-        networkRules: EmailWebContentNetworkRules? = nil
+        networkRules: EmailWebContentNetworkRules? = nil,
+        idleSleep: @escaping @Sendable () async -> Bool = { await Task.sleepUnlessCancelled(nanoseconds: 120_000_000_000) }
     ) {
         messagesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "FullEmailWebViewPoolFixture-\(UUID().uuidString)"
@@ -55,12 +56,14 @@ final class FullEmailWebViewPoolFixture {
             loader: Self.makeLoader(contentHandler: contentHandler),
             memoryPressureEventSource: memoryPressure,
             backgroundEventSource: background,
-            networkRules: networkRules
+            networkRules: networkRules,
+            idleSleep: idleSleep
         )
     }
 
     func remove() {
         manager.clear()
+        manager.closeHostForTesting()
         try? FileManager.default.removeItem(at: messagesDirectory)
     }
 

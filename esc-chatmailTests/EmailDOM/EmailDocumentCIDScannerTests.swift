@@ -7,6 +7,44 @@ import XCTest
 /// terminator sets and the value-start index used by the signature heuristic.
 final class EmailDocumentCIDScannerTests: XCTestCase {
 
+    func testScanReferencedContentIDs_largeNewsletterWithoutCID_runsNoFoundationSearch() {
+        var searches = 0
+        EmailDocument.scanReferencedContentIDs(in: PerformanceFixtureFactory.largeNewsletterHTML(), onFoundationSearch: { searches += 1 }) { _, _ in }
+        XCTAssertEqual(searches, 0)
+    }
+
+    func testReferencedContentIDs_generatedTextWithExtendingMarks_matchesTheFoundationLoop() {
+        let pieces = ["cid:", "CID:", "value", " ", "\u{0301}", "\u{200D}", "\u{200C}", "\u{FE0F}", "\u{0600}", "\u{0903}", "\u{0E33}", "\u{FB01}", "\u{FF43}", "İ", "ı", "K", "\r\n"]
+        var seed: UInt64 = 42
+        for _ in 0..<2000 {
+            var html = ""
+            for _ in 0..<12 {
+                seed = seed &* 6364136223846793005 &+ 1
+                html += pieces[Int((seed >> 32) % UInt64(pieces.count))]
+            }
+            var expected = Set<String>()
+            var range = html.startIndex..<html.endIndex
+            while let match = html.range(of: "cid:", options: .caseInsensitive, range: range) {
+                var end = match.upperBound
+                while end < html.endIndex, !EmailDocument.CIDScanTerminators.attribute.contains(html[end]) {
+                    end = html.index(after: end)
+                }
+                if match.upperBound < end, let id = EmailDocument.normalizedContentID(String(html[match.upperBound..<end])) {
+                    expected.insert(id)
+                }
+                range = end..<html.endIndex
+            }
+            XCTAssertEqual(EmailDocument.referencedContentIDs(in: html), expected)
+        }
+    }
+
+    func testCaseInsensitiveCIDSearch_inputWithoutByteCandidate_findsNothing() {
+        for value in ["İd:test", "cİd:test", "c\u{301}id:test", "hello"] {
+            XCTAssertNil(value.range(of: "cid:", options: .caseInsensitive))
+            XCTAssertTrue(EmailDocument.referencedContentIDs(in: value).isEmpty)
+        }
+    }
+
     // MARK: - referencedContentIDs (Set convenience)
 
     func testReferencedContentIDs_singleSrc_normalizedAndLowercased() {
@@ -85,5 +123,25 @@ final class EmailDocumentCIDScannerTests: XCTestCase {
         var count = 0
         EmailDocument.scanReferencedContentIDs(in: #"a cid:" b cid:"#) { _, _ in count += 1 }
         XCTAssertEqual(count, 0)
+    }
+}
+
+final class PlainTextWrapperMarkersTests: XCTestCase {
+    func testContainsMarker_bodyWithoutMarkerBytes_makesNoLowercasedCopy() {
+        var copies = 0
+        XCTAssertFalse(PlainTextWrapperMarkers.containsMarker(String(repeating: "<p>ordinary</p>", count: 1000), onLowercase: { copies += 1 }))
+        XCTAssertEqual(copies, 0)
+    }
+
+    func testContainsMarker_generatedText_matchesTheLowercasedCheck() {
+        let fragments = ["ESC-PLAIN-MAIN", "esc-plaİn-main", "esc-plain-main\u{301}", "K", "esc-<b>plain-main", "ordinary", "esc-plain-details"]
+        for first in fragments {
+            for second in fragments {
+                let html = first + second
+                let lower = html.lowercased()
+                let expected = ["esc-plain-main", "esc-plain-details", "esc-plain-text-styles"].contains { lower.contains($0) }
+                XCTAssertEqual(PlainTextWrapperMarkers.containsMarker(html), expected, html)
+            }
+        }
     }
 }

@@ -21,6 +21,36 @@ import CoreData
 /// --performance`.
 @MainActor
 final class PerformanceRegressionTests: XCTestCase {
+    func testPerformance_referencedContentIDs_largeNewsletter() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML()
+        measure { _ = EmailDocument.referencedContentIDs(in: html) }
+    }
+
+    func testPerformance_fullEmailWarm_secondWarmOfLargeNewsletter() async throws {
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: PerformanceFixtureFactory.largeNewsletterHTML())
+        // XCTest's synchronous measurement wait blocks the main actor when invoked from an
+        // async test. Measure completed warms directly while letting the actor make progress.
+        var elapsedMilliseconds: [Double] = []
+        for _ in 0..<3 {
+            let start = ProcessInfo.processInfo.systemUptime
+            await fixture.manager.warm(request: prepared.request, message: nil)
+            elapsedMilliseconds.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+            let artifact = try XCTUnwrap(fixture.manager.preparedOpenArtifact(
+                request: prepared.request, message: nil, width: 390
+            ))
+            XCTAssertEqual(artifact.artifact.sourceSignature, prepared.sourceSignature)
+        }
+        XCTAssertEqual(elapsedMilliseconds.count, 3)
+        let report = "Completed repeat warm times (ms): " + elapsedMilliseconds.map { String(format: "%.3f", $0) }.joined(separator: ", ")
+        print(report)
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Large newsletter repeat warm"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     func testPerformance_previewScalingWrapperOneMegabyte() {
         let html = "<html><head></head><body>" + String(repeating: "a", count: 1_000_000) + "</body></html>"
         measure { _ = HTMLPreviewScalingWrapper.wrap(html, scale: 0.5) }

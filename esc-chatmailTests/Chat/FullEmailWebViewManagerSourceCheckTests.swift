@@ -27,6 +27,39 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
         super.tearDown()
     }
 
+    func testWarm_currentPreparedPayload_readsNoBody() async {
+        let (manager, request) = await warmedManager(html: "<html><body>Warm</body></html>")
+        defer { manager.clear() }
+        let before = canonicalLoader.loadCount
+        XCTAssertGreaterThan(before, 0)
+        await manager.warm(request: request, message: nil)
+        XCTAssertEqual(canonicalLoader.loadCount, before)
+    }
+
+    func testWarm_rewrittenMessageFile_warmsAgain() async {
+        let (manager, request) = await warmedManager(html: "<html><body>Old</body></html>")
+        defer { manager.clear() }
+        let before = canonicalLoader.loadCount
+        _ = contentHandler.saveHTML("<html><body>New content</body></html>", for: request.messageId)
+        await manager.warm(request: request, message: nil)
+        XCTAssertEqual(canonicalLoader.loadCount, before + 1)
+    }
+
+    func testWarm_afterARemoteImageFallbackLands_buildsThePayloadAgain() async {
+        let (manager, request) = await warmedManager(html: "<html><body>Fallback</body></html>")
+        defer { manager.clear() }
+        let loaded = expectation(description: "fallback re-warms")
+        let before = canonicalLoader.loadCount
+        canonicalLoader.setAfterRead { loaded.fulfill() }
+        NotificationCenter.default.post(
+            name: HTMLContentLoader.remoteImageAttachmentFallbackDidWarmNotification,
+            object: nil,
+            userInfo: [HTMLContentLoader.remoteImageAttachmentFallbackMessageIdUserInfoKey: request.messageId]
+        )
+        await fulfillment(of: [loaded], timeout: 5)
+        XCTAssertEqual(canonicalLoader.loadCount, before + 1)
+    }
+
     /// Revert-check: making `currentSourceSignature(for:request:)` always run the content check
     /// (comparing against a different signature) fails this.
     func testOpen_unchangedMessageFile_skipsTheContentCheck() async throws {
@@ -181,6 +214,8 @@ final class FullEmailWebViewManagerSourceCheckTests: XCTestCase {
 private final class RecordingCanonicalLoader: CanonicalEmailContentLoading, @unchecked Sendable {
     private let base: CanonicalEmailContentLoader
     private let lock = NSLock()
+    private var loads = 0
+    var loadCount: Int { lock.withLock { loads } }
     private var contentChecks = 0
     private var afterRead: (@Sendable () -> Void)?
 
@@ -227,6 +262,7 @@ private final class RecordingCanonicalLoader: CanonicalEmailContentLoading, @unc
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
+        lock.withLock { loads += 1 }
         let content = await base.loadCanonicalEmailContent(
             messageId: messageId,
             bodyStorageURI: bodyStorageURI,
