@@ -83,7 +83,7 @@ extension VirtualScrollState {
         let request = NSFetchRequest<Message>(entityName: "Message")
         request.predicate = NSPredicate(format: "SELF IN %@", messageIDs)
         request.fetchBatchSize = messageIDs.count
-        request.relationshipKeyPathsForPrefetching = ["participants", "participants.person", "attachments"]
+        request.relationshipKeyPathsForPrefetching = ["attachments"]
 
         let fetchedMessages = try viewContext.fetch(request).filter { !$0.isDeleted }
         let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo)
