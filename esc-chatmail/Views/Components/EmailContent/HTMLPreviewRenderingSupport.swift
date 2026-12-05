@@ -188,8 +188,18 @@ enum HTMLPreviewSnapshotPendingImageScript {
                 if (upper <= lower) { return false; }
                 return start === end ? start >= lower && start < upper : end > lower && start < upper;
             }
+            function hasResponsiveSource(image) {
+                if ((image.getAttribute('srcset') || '').trim()) { return true; }
+                var picture = image.parentElement;
+                if (!picture || picture.localName !== 'picture') { return false; }
+                for (var source = picture.firstElementChild; source && source !== image; source = source.nextElementSibling) {
+                    if (source.localName === 'source' && (source.getAttribute('srcset') || '').trim()) { return true; }
+                }
+                return false;
+            }
             return Array.from(document.images).some(function(image) {
-                if ((!image.currentSrc && !image.getAttribute('src')) || image.complete || !image.getClientRects().length) { return false; }
+                if (image.complete || !image.getClientRects().length) { return false; }
+                if (!image.currentSrc && !image.getAttribute('src') && !hasResponsiveSource(image)) { return false; }
                 var rect = image.getBoundingClientRect();
                 if (!overlaps(rect.left, rect.right, 0, captureWidth) || !overlaps(rect.top, rect.bottom, 0, captureHeight)) { return false; }
                 var style = getComputedStyle(image);
@@ -206,9 +216,9 @@ enum HTMLPreviewSnapshotPendingImageScript {
 /// Reports the images a snapshot would capture (architecture review 2026-11,
 /// `web-content-rendering#3`): the ones that did not load, broken (`naturalWidth` 0 once complete)
 /// or not complete yet, and the `cid:` source of every one, loaded or not. Only images that show in
-/// the capture area are reported: with a `src` (lazy-loader markup with only `data-src` asks for
-/// nothing), with no ancestor of opacity 0, not hidden, and inside the first `captureHeight`
-/// points of the view at its `captureWidth`. An image that did not load is reported as
+/// the capture area are reported: with a source (`src`, `srcset`, or a `picture` source;
+/// lazy-loader markup with only `data-src` asks for nothing), with no ancestor of opacity 0, not
+/// hidden, and inside the first `captureHeight` points of the view at its `captureWidth`. An image that did not load is reported as
 /// `scheme://host/` for http(s), which is all `HTMLPreviewSnapshotImageOutcome` needs to know
 /// whether it was blocked on purpose, and as its scheme otherwise (a `data:` URL can be megabytes).
 /// A `cid:` image the app could not supply loads as the scheme handler's transparent stand-in, so

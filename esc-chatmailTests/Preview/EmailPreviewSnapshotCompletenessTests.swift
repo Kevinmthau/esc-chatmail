@@ -78,6 +78,72 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         webView.stopLoading()
     }
 
+    func testPendingProbe_unselectedResponsiveSources_areIncomplete() async throws {
+        let (webView, delegate) = try makeLoadedWebView()
+        let loaded = expectation(description: "loaded")
+        delegate.onFinish = { loaded.fulfill() }
+        webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 10)
+        let cases: [(String, Bool)] = [
+            ("<img srcset='cid:responsive@example.test 1x'>", true),
+            ("<picture><source srcset='cid:picture@example.test 1x'><img></picture>", true),
+            ("<picture><img><source srcset='cid:too-late@example.test 1x'></picture>", false),
+            ("<img srcset='  '>", false),
+            ("<img data-src='cid:not-requested@example.test'>", false)
+        ]
+        for (html, expected) in cases {
+            let encoded = String(data: try JSONEncoder().encode(html), encoding: .utf8)!
+            _ = try await webView.evaluateJavaScript("""
+            document.body.innerHTML = \(encoded);
+            var image = document.querySelector('img');
+            Object.defineProperty(image, 'currentSrc', { value: '', configurable: true });
+            Object.defineProperty(image, 'complete', { value: false, configurable: true });
+            true;
+            """)
+            let inFlight = try await webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript)
+            XCTAssertEqual(inFlight as? Bool, expected, html)
+            let result = try await webView.evaluateJavaScript(HTMLPreviewSnapshotImageOutcomeScript.script(captureWidth: 280, captureHeight: 320))
+            let outcome = try XCTUnwrap(HTMLPreviewSnapshotImageOutcome(scriptResult: result))
+            XCTAssertEqual(outcome.isComplete(unavailableContentIDs: []), !expected, html)
+        }
+    }
+
+    func testRender_slowSrcsetOnlyImageInCapture_isWaitedFor() async throws {
+        let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nConnection: close\r\n\r\n".utf8)
+        response.append(image)
+        let server = try LoopbackConnectionRecorder(response: response, responseDelay: 1.5)
+        try server.start()
+        defer { server.stop() }
+        let rules = EmailWebContentNetworkRules(compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore), encodedRuleList: "[]")
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+        let renderer = EmailPreviewSnapshotRenderer(networkRules: rules)
+        let start = Date()
+        let result = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body><img srcset='http://127.0.0.1:\(server.port)/slow.gif 1x' width='120' height='80'><div style='height:2000px'></div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 1.4)
+        XCTAssertTrue(result.isComplete)
+        XCTAssertTrue(server.recordedRequestLines.contains { $0.contains("/slow.gif") })
+    }
+
+    func testRender_slowPictureSourceImageInCapture_isWaitedFor() async throws {
+        let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nConnection: close\r\n\r\n".utf8)
+        response.append(image)
+        let server = try LoopbackConnectionRecorder(response: response, responseDelay: 1.5)
+        try server.start()
+        defer { server.stop() }
+        let rules = EmailWebContentNetworkRules(compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore), encodedRuleList: "[]")
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+        let renderer = EmailPreviewSnapshotRenderer(networkRules: rules)
+        let start = Date()
+        let result = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body><picture><source srcset='http://127.0.0.1:\(server.port)/slow.gif 1x'><img width='120' height='80'></picture><div style='height:2000px'></div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 1.4)
+        XCTAssertTrue(result.isComplete)
+        XCTAssertTrue(server.recordedRequestLines.contains { $0.contains("/slow.gif") })
+    }
+
     func testSettleProbeScript_dataImage_answersIdle() async throws {
         let (webView, delegate) = try makeLoadedWebView()
         let loaded = expectation(description: "loaded")
