@@ -51,15 +51,11 @@ struct AttachmentGridItem: View {
         .buttonStyle(PlainButtonStyle())
         .onAppear {
             loadThumbnail()
-            // Download if queued, failed, or file is missing from disk
-            let waitsForRetry = InlineImagePresentationPolicy.requiresExplicitRetry(
-                attachment: attachment, isFromMe: attachment.message?.isFromMe ?? false
-            )
-            if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
-                Task {
-                    await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
-                }
-            }
+            downloadIfNeeded()
+        }
+        .onChange(of: attachment.objectID) { _, _ in
+            loadThumbnail()
+            downloadIfNeeded()
         }
         .onChange(of: attachment.localURL) { _, _ in
             loadThumbnail()
@@ -80,6 +76,18 @@ struct AttachmentGridItem: View {
             return "video.fill"
         }
         return "doc.fill"
+    }
+
+    private func downloadIfNeeded() {
+        // Download if queued, failed, or file is missing from disk
+        let waitsForRetry = InlineImagePresentationPolicy.requiresExplicitRetry(
+            attachment: attachment, isFromMe: attachment.message?.isFromMe ?? false
+        )
+        if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
+            Task {
+                await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
+            }
+        }
     }
 
     private func loadThumbnail() {
@@ -103,7 +111,7 @@ struct AttachmentGridItem: View {
                 previewPath: attachment.readablePreviewURLValue,
                 localPath: attachment.isImage ? attachment.readableLocalURLValue : nil,
                 targetSize: CGSize(width: side, height: side),
-                decodeSize: decodeSize
+                decodeSize: decodeSize, keepImageWhileLoading: true
             )
         } else {
             thumbnailLoader.loadDownsampled(
@@ -113,7 +121,7 @@ struct AttachmentGridItem: View {
                 previewPath: attachment.readablePreviewURLValue,
                 targetSize: CGSize(width: side, height: side),
                 isImage: attachment.isImage,
-                previewDecodeSize: decodeSize
+                previewDecodeSize: decodeSize, keepImageWhileLoading: true
             )
         }
     }

@@ -269,6 +269,10 @@ final class VirtualScrollState: ObservableObject {
     var resolvedRowsByID: [NSManagedObjectID: ChatMessageRowModel] = [:]
     var resolvedRowsByAbsoluteIndex: [Int: ChatMessageRowModel] = [:]
     var viewContextChangesCancellable: AnyCancellable?
+    var viewContextMergeCancellable: AnyCancellable?
+    /// Saved deletions Core Data still reports among this context's pending deletions.
+    /// IDs only, bounded to the context's deleted objects and dropped when observation stops.
+    var committedMergedDeletionIDs: Set<NSManagedObjectID> = []
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []
@@ -608,6 +612,17 @@ final class VirtualScrollState: ObservableObject {
         }
     }
 
+    var hasUnsavedMessageChangesInConversation: Bool {
+        let pending = viewContext.insertedObjects.union(viewContext.updatedObjects).union(viewContext.deletedObjects)
+        return pending.contains { object in
+            guard let message = object as? Message else { return false }
+            // Core Data can leave a deletion from an already-committed merge in deletedObjects.
+            // Its store row is gone; it is not a local pending deletion that needs the view context.
+            if message.isDeleted && committedMergedDeletionIDs.contains(message.objectID) { return false }
+            return belongsToCurrentConversation(message)
+        }
+    }
+
     func absoluteIndex(forVisibleIndex index: Int) -> Int? {
         guard index >= 0, index < visibleMessages.count else {
             return nil
@@ -704,6 +719,9 @@ final class VirtualScrollState: ObservableObject {
         needsPostSyncDatasetReconciliation = false
         viewContextChangesCancellable?.cancel()
         viewContextChangesCancellable = nil
+        viewContextMergeCancellable?.cancel()
+        viewContextMergeCancellable = nil
+        committedMergedDeletionIDs.removeAll()
         syncCompletedCancellable?.cancel()
         syncCompletedCancellable = nil
         discardRowCacheNothingObserved()

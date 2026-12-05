@@ -38,7 +38,7 @@ enum ImageAttachmentLayout {
     /// The frame a photo bubble's preview is decoded to cover (`ThumbnailDecodeSize`), chosen
     /// once, when the bubble loads it: nothing reloads the preview when the frame or the scale
     /// changes afterwards, and a reload would flash the placeholder
-    /// (`AttachmentThumbnailLoader.prepare(for:)` clears the image when the request changes).
+    /// (a request change requires a new decode).
     ///
     /// So it is the largest frame the bubble can take, not the one it has. Where the style has a
     /// fixed width (`widestMaxWidth`, the Mac's 400 points), the frame at that width, never at a

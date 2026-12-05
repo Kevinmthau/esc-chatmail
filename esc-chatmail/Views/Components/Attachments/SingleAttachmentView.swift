@@ -3,6 +3,7 @@ import SwiftUI
 struct SingleAttachmentView: View {
     let attachment: Attachment
     @ObservedObject var downloader: AttachmentDownloader
+    var identity: ChatAttachmentDisplayIdentity
     var imagePresentation: InlineImagePresentationPolicy = .standard
     let onTap: () -> Void
 
@@ -22,7 +23,7 @@ struct SingleAttachmentView: View {
                 )
                 // The reserved geometry and loader belong to this attachment,
                 // even if the message replaces its only attachment in place.
-                .id(attachment.objectID)
+                .id(identity)
             } else if attachment.isVideo {
                 VideoAttachmentCard(
                     attachment: attachment,

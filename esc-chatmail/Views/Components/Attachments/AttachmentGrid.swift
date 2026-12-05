@@ -3,6 +3,7 @@ import CoreData
 
 struct AttachmentGrid: View {
     let attachments: [Attachment]
+    var attachmentIdentities: [NSManagedObjectID: ChatAttachmentDisplayIdentity] = [:]
     @ObservedObject var downloader: AttachmentDownloader
     var imagePresentations: [NSManagedObjectID: InlineImagePresentationPolicy] = [:]
     /// Said before the first cell's own label where the grid leads its transcript row
@@ -17,7 +18,10 @@ struct AttachmentGrid: View {
 
     var body: some View {
         LazyVGrid(columns: columns, spacing: 4) {
-            ForEach(attachments.prefix(Self.visibleCellCount)) { attachment in
+            ForEach(Array(attachments.prefix(Self.visibleCellCount)).map { attachment in
+                IdentifiedAttachment(attachment: attachment, id: attachmentIdentities[attachment.objectID] ?? .attachment(attachment.objectID))
+            }) { item in
+                let attachment = item.attachment
                 AttachmentGridItem(
                     attachment: attachment,
                     downloader: downloader,
@@ -61,6 +65,11 @@ struct AttachmentGrid: View {
                 await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
             }
         }
+    }
+
+    private struct IdentifiedAttachment: Identifiable {
+        let attachment: Attachment
+        let id: ChatAttachmentDisplayIdentity
     }
 
     static let visibleCellCount = 6

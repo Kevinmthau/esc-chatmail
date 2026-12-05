@@ -112,6 +112,42 @@ struct MessageBubbleLoadSignatureComponents: Equatable {
     }
 }
 
+/// View identity only; attachment caches continue to use their storage IDs.
+enum ChatAttachmentDisplayIdentity: Hashable {
+    struct Fingerprint: Hashable {
+        let filename: String
+        let mimeType: String
+        let byteSize: Int64
+
+        init(_ attachment: ChatMessageAttachmentModel) {
+            filename = GmailAttachmentSource.Metadata.normalizedFilename(
+                MimeBuilder.sanitizeAttachmentFilename(attachment.filename)
+            )
+            mimeType = MimeBuilder.sanitizeMimeType(attachment.mimeType)
+            byteSize = attachment.byteSize
+        }
+    }
+
+    case outbound(ChatMessageDisplayIdentity, Fingerprint)
+    case attachment(NSManagedObjectID)
+
+    static func identities(
+        for attachments: [ChatMessageAttachmentModel], message: ChatMessageDisplayIdentity
+    ) -> [NSManagedObjectID: Self] {
+        let counts = Dictionary(attachments.map { (Fingerprint($0), 1) }, uniquingKeysWith: +)
+        return Dictionary(uniqueKeysWithValues: attachments.map { attachment in
+            let fingerprint = Fingerprint(attachment)
+            let identity: Self
+            if case .outboundSend = message, counts[fingerprint] == 1 {
+                identity = .outbound(message, fingerprint)
+            } else {
+                identity = .attachment(attachment.objectID)
+            }
+            return (attachment.objectID, identity)
+        })
+    }
+}
+
 struct ChatMessageAttachmentModel: Equatable {
     let objectID: NSManagedObjectID
     let attachmentID: String?

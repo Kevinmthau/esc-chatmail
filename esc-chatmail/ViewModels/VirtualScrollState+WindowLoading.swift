@@ -78,7 +78,7 @@ extension VirtualScrollState {
             initialLoadPhase = .loading
         }
         let preferPendingConversationMessages =
-            forceViewContext || hasPendingInsertedMessagesInConversation
+            forceViewContext || hasUnsavedMessageChangesInConversation
         // Captured before the load: when the current window already abuts the
         // tail, a latest reload must extend it rather than collapse it to the
         // last `visibleItemCount` rows. Collapsing dropped every row above the
@@ -233,7 +233,7 @@ extension VirtualScrollState {
             startIndex: startIndex,
             endIndex: endIndex,
             preferPendingConversationMessages:
-                preferPendingConversationMessages || hasPendingInsertedMessagesInConversation,
+                preferPendingConversationMessages || hasUnsavedMessageChangesInConversation,
             latestRebaseAttemptsRemaining: latestRebaseAttemptsRemaining,
             rangeClampAttemptsRemaining: rangeClampAttemptsRemaining,
             generation: generation,
@@ -539,7 +539,7 @@ extension VirtualScrollState {
             return await loadWindow(
                 startIndex: startIndex,
                 endIndex: endIndex,
-                preferPendingConversationMessages: preferPendingConversationMessages || hasPendingInsertedMessagesInConversation,
+                preferPendingConversationMessages: preferPendingConversationMessages || hasUnsavedMessageChangesInConversation,
                 latestRebaseAttemptsRemaining: latestRebaseAttemptsRemaining,
                 rangeClampAttemptsRemaining: rangeClampAttemptsRemaining,
                 generation: loadGeneration,

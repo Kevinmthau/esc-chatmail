@@ -678,6 +678,7 @@ struct MessageBubble: View, Equatable {
             if style.showAttachmentGrid {
                 AttachmentGridView(
                     attachments: displayable,
+                    attachmentIdentities: ChatAttachmentDisplayIdentity.identities(for: message.attachments, message: message.displayIdentity),
                     inlineImagePresentations: inlineImagePresentations(displayable),
                     leadAccessibilityPrefix: leadAccessibilityPrefix
                 )

@@ -3,6 +3,7 @@ import CoreData
 
 struct AttachmentGridView: View {
     let attachments: [ChatMessageAttachmentModel]
+    var attachmentIdentities: [NSManagedObjectID: ChatAttachmentDisplayIdentity] = [:]
     var inlineImagePresentations: [NSManagedObjectID: InlineImagePresentationPolicy] = [:]
     /// Said before the first attachment's own label where the attachments lead their transcript
     /// row (`MessageRowAccessibilityPolicy`): on one element, never on the grid as a whole, whose
@@ -40,6 +41,7 @@ struct AttachmentGridView: View {
                 SingleAttachmentView(
                     attachment: attachment,
                     downloader: deps.attachmentDownloader,
+                    identity: attachmentIdentities[attachment.objectID] ?? .attachment(attachment.objectID),
                     imagePresentation: inlineImagePresentations[attachment.objectID] ?? .standard,
                     onTap: {
                         presentQuickLook(
@@ -71,6 +73,7 @@ struct AttachmentGridView: View {
             } else if resolvedAttachments.count > 1 {
                 AttachmentGrid(
                     attachments: resolvedAttachments,
+                    attachmentIdentities: attachmentIdentities,
                     downloader: deps.attachmentDownloader,
                     imagePresentations: inlineImagePresentations,
                     leadAccessibilityPrefix: leadAccessibilityPrefix,

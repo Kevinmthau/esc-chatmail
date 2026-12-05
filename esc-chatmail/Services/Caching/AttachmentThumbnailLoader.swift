@@ -43,6 +43,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
     /// Readable so a test can await a retired load's end instead of sleeping past it.
     private(set) var loadTask: Task<Void, Never>?
     private var currentRequest: LoadRequest?
+    private var requestNeedsLoad = false
     /// Seam for tests: production routes to AttachmentCacheActor's budgeted,
     /// deduplicated video-frame extraction.
     private let loadVideoThumbnailOperation: @Sendable (
@@ -123,7 +124,8 @@ final class AttachmentThumbnailLoader: ObservableObject {
         attachmentId: String?,
         messageId: String? = nil,
         previewPath: String?,
-        decodeSize: ThumbnailDecodeSize? = nil
+        decodeSize: ThumbnailDecodeSize? = nil,
+        keepImageWhileLoading: Bool = false
     ) {
         guard let attachmentId else {
             reset()
@@ -136,12 +138,12 @@ final class AttachmentThumbnailLoader: ObservableObject {
             previewPath: previewPath,
             decodeSize: decodeSize
         )
-        prepare(for: request)
+        prepare(for: request, keepImage: keepImageWhileLoading)
         guard AttachmentPaths.isReadableStoragePath(
             previewPath,
             messageId: messageId,
             attachmentId: attachmentId
-        ), image == nil, !isLoading else {
+        ), (image == nil || requestNeedsLoad), !isLoading else {
             return
         }
 
@@ -164,7 +166,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
     /// Prefer the stored preview, falling back asynchronously to the original if it cannot decode.
     func loadGridPreview(
         attachmentId: String?, messageId: String?, previewPath: String?, localPath: String?,
-        targetSize: CGSize, decodeSize: ThumbnailDecodeSize?
+        targetSize: CGSize, decodeSize: ThumbnailDecodeSize?, keepImageWhileLoading: Bool = false
     ) {
         guard let attachmentId else { reset(); return }
         isShown = true
@@ -172,8 +174,8 @@ final class AttachmentThumbnailLoader: ObservableObject {
             attachmentId: attachmentId, messageId: messageId, previewPath: previewPath,
             localPath: localPath, targetSize: targetSize, decodeSize: decodeSize
         )
-        prepare(for: request)
-        guard image == nil, !isLoading else { return }
+        prepare(for: request, keepImage: keepImageWhileLoading)
+        guard (image == nil || requestNeedsLoad), !isLoading else { return }
         loadTask?.cancel()
         isLoading = true
         loadTask = Task {
@@ -203,7 +205,8 @@ final class AttachmentThumbnailLoader: ObservableObject {
         previewPath: String?,
         targetSize: CGSize,
         isImage: Bool,
-        previewDecodeSize: ThumbnailDecodeSize? = nil
+        previewDecodeSize: ThumbnailDecodeSize? = nil,
+        keepImageWhileLoading: Bool = false
     ) {
         guard let attachmentId else {
             reset()
@@ -219,7 +222,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
             isImage: isImage,
             previewDecodeSize: previewDecodeSize
         )
-        prepare(for: request)
+        prepare(for: request, keepImage: keepImageWhileLoading)
 
         let readableLocalPath = localPath.flatMap { path in
             AttachmentPaths.isReadableStoragePath(
@@ -236,7 +239,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
             ) ? path : nil
         }
         guard (isImage && readableLocalPath != nil) || readablePreviewPath != nil,
-              image == nil,
+              (image == nil || requestNeedsLoad),
               !isLoading else {
             return
         }
@@ -329,6 +332,7 @@ final class AttachmentThumbnailLoader: ObservableObject {
         image = nil
         imageBackdrop = .none
         currentRequest = nil
+        requestNeedsLoad = false
     }
 
     /// A memory warning, for a loader no view shows: the image goes, and the request stays, so the
@@ -340,22 +344,30 @@ final class AttachmentThumbnailLoader: ObservableObject {
         imageBackdrop = .none
     }
 
-    private func prepare(for request: LoadRequest) {
+    private func prepare(for request: LoadRequest, keepImage: Bool = false) {
         guard currentRequest != request else { return }
         loadTask?.cancel()
         loadTask = nil
-        image = nil
-        imageBackdrop = .none
+        if !keepImage {
+            image = nil
+            imageBackdrop = .none
+        }
         isLoading = false
         currentRequest = request
+        requestNeedsLoad = true
     }
 
     /// Resolving the backdrop suspends, so the caller's cancellation check has to run again
     /// after it: `cancel()` or a newer request may have landed in between.
     private func publish(_ loadedImage: PlatformImage?) async {
+        guard let loadedImage else {
+            isLoading = false
+            return
+        }
         let backdrop = await resolveBackdropOperation(loadedImage)
         guard !Task.isCancelled else { return }
         image = loadedImage
+        requestNeedsLoad = false
         imageBackdrop = backdrop
         isLoading = false
     }
