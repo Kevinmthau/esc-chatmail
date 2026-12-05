@@ -295,8 +295,18 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(baselineResult.isComplete)
         XCTAssertTrue(result.isComplete)
         XCTAssertEqual(sleeps.filter { $0 == 100_000_000 }.count, 0)
+        XCTAssertEqual(result.displayHeight, 320)
         XCTAssertEqual(result.displayHeight, baselineResult.displayHeight)
         XCTAssertEqual(result.image.pngData(), baselineResult.image.pngData())
+        let cgImage = try XCTUnwrap(result.image.cgImage)
+        let width = cgImage.width, height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let center = ((height / 2) * width + width / 2) * 4
+        XCTAssertGreaterThan(pixels[center], 200)
+        XCTAssertLessThan(pixels[center + 1], 60)
+        XCTAssertLessThan(pixels[center + 2], 60)
     }
 
     func testRender_invisibleAndHorizontallyOffscreenSlowImages_doNotHoldRender() async throws {
