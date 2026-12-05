@@ -224,9 +224,8 @@ final class ChatReplyComposerDirectory {
     /// Without this, Cmd-Q, or closing the mailbox window (which quits), within
     /// 350 ms of the last keystroke lost what was typed since the last save.
     /// The debounce cannot be left to fire during the quit's wait: a quit
-    /// with nothing outstanding does not wait at all, and while one does,
-    /// AppKit runs the main run loop in `NSModalPanelRunLoopMode`, where the
-    /// debounce's `RunLoop.main` timer probably does not fire (not measured).
+    /// with nothing outstanding does not wait at all. The main-queue debounce
+    /// can fire during tracking and modal waits, but cannot cover that immediate quit.
     ///
     /// The saves are the composers' own and keep every guard a save has: each
     /// starts in `startReplyDraftSave`, is made only by a composer on screen,
