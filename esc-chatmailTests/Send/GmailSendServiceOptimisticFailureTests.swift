@@ -20,6 +20,43 @@ import CoreData
 /// and this shape runs clean.
 @MainActor
 final class GmailSendServiceOptimisticFailureTests: XCTestCase {
+    func testCommittedTextReply_successHopPostsNoSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("reply-thread").build(in: viewContext)
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(
+            optimisticMessageID: message.id,
+            result: .init(messageId: "remote-text", threadId: "reply-thread")
+        ))
+        sendService.markAttachmentsAsUploaded(references: [])
+
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    func testCommittedReplyWithAttachment_successHopPostsOneSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("reply-thread").build(in: viewContext)
+        let attachmentID = "local_\(UUID().uuidString)"
+        let attachment = AttachmentBuilder().withId(attachmentID).withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploading
+        try viewContext.save()
+        let reference = LocalAttachmentReference(objectID: attachment.objectID)
+        let saves = ContextSaveCounter(context: viewContext)
+
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(
+            optimisticMessageID: message.id,
+            result: .init(messageId: "remote-file", threadId: "reply-thread")
+        ))
+        XCTAssertEqual(saves.count, 1)
+        sendService.markAttachmentsAsUploaded(references: [reference])
+
+        XCTAssertEqual(saves.count, 1)
+        XCTAssertFalse(viewContext.hasChanges)
+        XCTAssertEqual(try durableAttachmentState(messageID: message.id, attachmentID: attachmentID)?.state, .uploaded)
+    }
+
     func testRetainedCommittedRoute_fallbackPersistsUploadedAttachmentWithOneSave() async throws {
         let fixture = try await makePreflightReplyFixture(attachmentID: "local_retained_committed")
         let result = GmailSendService.SendResult(messageId: "remote-retained", threadId: "plans-thread")
