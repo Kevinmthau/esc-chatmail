@@ -150,6 +150,26 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
         ]
     }
 
+    func testSingleSnapshotAppliesPendingChangesWithoutLoadingWholeConversation() throws {
+        let rows = (0..<250).map { Row(id: "bounded-\($0)", minutes: Double($0), labels: ["INBOX"]) }
+        let (conversationID, _) = try seed(rows)
+        let context = stack.newBackgroundContext()
+        try context.performAndWait {
+            let conversation = try XCTUnwrap(context.existingObject(with: conversationID) as? Conversation)
+            let deleted = try Self.message("bounded-249", in: context)
+            context.delete(deleted)
+            let pending = MessageBuilder().withId("pending").withDate(Self.date(300)).inConversation(conversation).build(in: context)
+            pending.cleanedSnippet = "Pending arrival"
+            let applied = try XCTUnwrap(ConversationRollupUpdater(boundedRollupThreshold: 0).applyRollupSnapshot(to: conversation))
+            XCTAssertEqual(applied.snippet, "Pending arrival")
+            XCTAssertEqual(conversation.snippet, applied.snippet)
+            let loaded = context.registeredObjects.compactMap { $0 as? Message }.filter { !$0.isFault && !$0.isDeleted }.count
+            XCTAssertLessThan(loaded, 100, "The bounded snapshot should not realize the whole chat")
+            let walked = ConversationRollupSnapshot.make(from: (conversation.messages ?? []).filter { !$0.isDeleted })
+            XCTAssertEqual(applied, walked)
+        }
+    }
+
     // MARK: - Stored only
 
     func testStoredConversation_matchesTheWalk() throws {

@@ -250,6 +250,11 @@ final class ScaleQueryPlanTests: XCTestCase {
             }
             XCTAssertEqual(count, manifest.largestConversationMessageCount, "\(statistics)")
             assertDrivenByTheConversation(countPlan, statistics)
+            XCTAssertTrue(countPlan.steps.contains { $0.uppercased().contains("COVERING INDEX") }, "\(countPlan)")
+            try context.performAndWait {
+                context.delete(try context.existingObject(with: chatMessageIDs[0]))
+                context.processPendingChanges()
+            }
 
             for excluded in [[], chatMessageIDs] {
                 let label = "\(statistics), \(excluded.count) excluded"
@@ -302,6 +307,8 @@ final class ScaleQueryPlanTests: XCTestCase {
                     }
                 }
                 XCTAssertTrue(probes.received, label)
+                XCTAssertTrue(sentPlan.sql.uppercased().contains("LIMIT 1"), "\(label): \(sentPlan)")
+                XCTAssertTrue(receivedPlan.sql.uppercased().contains("LIMIT 1"), "\(label): \(receivedPlan)")
 
                 var sender: (email: String, date: Date)?
                 let groupedPlan = try messagePlan("grouped senders", label) {

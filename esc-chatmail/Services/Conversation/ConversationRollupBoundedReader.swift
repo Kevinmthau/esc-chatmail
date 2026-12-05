@@ -89,7 +89,7 @@ enum ConversationRollupBoundedReader {
         guard !conversationIDs.isEmpty else { return [:] }
         let count = NSExpressionDescription()
         count.name = "messageCount"
-        count.expression = NSExpression(forFunction: "count:", arguments: [NSExpression(forKeyPath: "id")])
+        count.expression = NSExpression(forFunction: "count:", arguments: [NSExpression(forKeyPath: "conversation")])
         count.expressionResultType = .integer64AttributeType
         let request = NSFetchRequest<NSDictionary>(entityName: "Message")
         request.resultType = .dictionaryResultType
@@ -208,15 +208,14 @@ enum ConversationRollupBoundedReader {
         excluding excluded: [NSManagedObjectID],
         in context: NSManagedObjectContext
     ) throws -> Bool {
-        try storedCount(
+        try storedExists(
             matching: NSPredicate(
                 format: "conversation == %@ AND (isFromMe == YES OR hasSentLabel == YES)",
                 conversationID
             ),
             excluding: excluded,
-            limit: 1,
             in: context
-        ) > 0
+        )
     }
 
     static func hasReceivedMessage(
@@ -224,12 +223,11 @@ enum ConversationRollupBoundedReader {
         excluding excluded: [NSManagedObjectID],
         in context: NSManagedObjectContext
     ) throws -> Bool {
-        try storedCount(
+        try storedExists(
             matching: NSPredicate(format: "conversation == %@ AND isFromMe == NO", conversationID),
             excluding: excluded,
-            limit: 1,
             in: context
-        ) > 0
+        )
     }
 
     /// Stored messages matching every predicate, newest first (then by ID),
@@ -250,6 +248,19 @@ enum ConversationRollupBoundedReader {
         request.fetchLimit = limit
         request.includesPendingChanges = false
         return try context.fetch(request)
+    }
+
+    private static func storedExists(
+        matching predicate: NSPredicate,
+        excluding excluded: [NSManagedObjectID],
+        in context: NSManagedObjectContext
+    ) throws -> Bool {
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+        request.resultType = .managedObjectIDResultType
+        request.predicate = excludingPredicate([predicate], excluded)
+        request.includesPendingChanges = false
+        request.fetchLimit = 1
+        return try !context.fetch(request).isEmpty
     }
 
     private static func storedCount(
