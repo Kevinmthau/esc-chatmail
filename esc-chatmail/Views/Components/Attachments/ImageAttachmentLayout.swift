@@ -76,3 +76,12 @@ enum ImageAttachmentLayout {
         return ThumbnailDecodeSize(points: frame, displayScale: max(displayScale, largestDisplayScale))
     }
 }
+
+/// The widest square a two-column attachment grid can draw.
+@MainActor
+enum AttachmentGridLayout {
+    static func cellDecodeSize(style: MessageBubbleStyle, displayScale: CGFloat) -> ThumbnailDecodeSize? {
+        let side = (max(style.maxBubbleWidth, style.imageMaxWidth ?? 0) - 4) / 2
+        return ThumbnailDecodeSize(points: CGSize(width: side, height: side), displayScale: displayScale)
+    }
+}

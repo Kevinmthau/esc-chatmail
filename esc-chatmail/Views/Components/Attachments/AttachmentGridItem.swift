@@ -7,6 +7,7 @@ struct AttachmentGridItem: View {
     let overlayCount: Int
     var imagePresentation: InlineImagePresentationPolicy = .standard
     let onTap: () -> Void
+    @Environment(\.displayScale) private var displayScale
     @StateObject private var thumbnailLoader = AttachmentThumbnailLoader()
 
     var body: some View {
@@ -82,13 +83,38 @@ struct AttachmentGridItem: View {
     }
 
     private func loadThumbnail() {
-        thumbnailLoader.loadDownsampled(
-            attachmentId: attachment.id,
-            messageId: attachment.message?.id,
-            localPath: attachment.localURL,
-            previewPath: attachment.previewURL,
-            targetSize: CGSize(width: 200, height: 200),
-            isImage: attachment.isImage
-        )
+        #if os(macOS)
+        let style = MessageBubbleStyle.mac
+        let scale = PlatformScreen.scale
+        #else
+        let style = MessageBubbleStyle.standard
+        let scale = displayScale
+        #endif
+        let side = (max(style.maxBubbleWidth, style.imageMaxWidth ?? 0) - 4) / 2
+        let decodeSize = AttachmentGridLayout.cellDecodeSize(style: style, displayScale: scale)
+        if attachment.readablePreviewURLValue != nil && !ImageProcessor.thumbnailFlattensTransparency(
+            pixelWidth: CGFloat(attachment.width),
+            pixelHeight: CGFloat(attachment.height),
+            mimeType: attachment.mimeType
+        ) {
+            thumbnailLoader.loadGridPreview(
+                attachmentId: attachment.id,
+                messageId: attachment.message?.id,
+                previewPath: attachment.readablePreviewURLValue,
+                localPath: attachment.isImage ? attachment.readableLocalURLValue : nil,
+                targetSize: CGSize(width: side, height: side),
+                decodeSize: decodeSize
+            )
+        } else {
+            thumbnailLoader.loadDownsampled(
+                attachmentId: attachment.id,
+                messageId: attachment.message?.id,
+                localPath: attachment.readableLocalURLValue,
+                previewPath: attachment.readablePreviewURLValue,
+                targetSize: CGSize(width: side, height: side),
+                isImage: attachment.isImage,
+                previewDecodeSize: decodeSize
+            )
+        }
     }
 }

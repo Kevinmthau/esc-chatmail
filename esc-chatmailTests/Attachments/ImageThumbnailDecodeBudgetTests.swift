@@ -120,6 +120,21 @@ final class ImageThumbnailDecodeBudgetTests: XCTestCase {
         XCTAssertNil(pastBudget)
     }
 
+    @MainActor
+    func testLoadDownsampledImage_tallScreenshot_coversASquareTarget() async throws {
+        AttachmentPaths.setupDirectories()
+        let data = try TestImageData.zeroFilledGrayPNG(width: 1_179, height: 2_556)
+        let id = "local_\(UUID().uuidString)"
+        let path = AttachmentPaths.originalPath(idOrUUID: id, ext: "png")
+        XCTAssertTrue(AttachmentPaths.saveData(data, to: path))
+        defer { AttachmentPaths.deleteFile(at: path) }
+        let image = await AttachmentCacheActor().loadDownsampledImage(
+            for: id, from: path, targetSize: CGSize(width: 200, height: 200)
+        )
+        let pixels = try XCTUnwrap(image).pixelSize
+        XCTAssertGreaterThanOrEqual(min(pixels.width, pixels.height), 200 * PlatformScreen.scale)
+    }
+
     // MARK: - Helpers
 
     private func encodedPNG(_ image: CGImage) throws -> Data {

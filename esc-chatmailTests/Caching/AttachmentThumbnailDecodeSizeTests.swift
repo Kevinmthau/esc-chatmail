@@ -128,6 +128,23 @@ final class AttachmentThumbnailDecodeSizeTests: XCTestCase {
 }
 
 extension AttachmentThumbnailDecodeSizeTests {
+    @MainActor
+    func testGridCellDecodeSize_onTheMac_coversTheWidestCellAtTheLargestScale() async throws {
+        let size = try XCTUnwrap(AttachmentGridLayout.cellDecodeSize(style: .mac, displayScale: 2))
+        XCTAssertEqual(size.pixelWidth, 512)
+        let jpeg = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 1_600, height: 1_200)])
+        let cache = AttachmentCacheActor(loadAttachmentData: { _ in jpeg })
+        let image = await cache.loadThumbnail(for: "local_grid", from: "Previews/grid.jpg", decodeSize: size)
+        XCTAssertEqual(try XCTUnwrap(image).pixelSize, CGSize(width: 683, height: 512))
+    }
+
+    @MainActor
+    func testGridCellDecodeSize_oniPhone_isTheCellNotTheTwoHundredPointTarget() throws {
+        let size = try XCTUnwrap(AttachmentGridLayout.cellDecodeSize(style: .standard, displayScale: 3))
+        XCTAssertEqual(size.pixelWidth, 512)
+        XCTAssertEqual(size.pixelHeight, 512)
+    }
+
     // MARK: - The photo bubble's decode size
 
     // Revert-check: `max(maxWidth, widestMaxWidth ?? 0)` in
@@ -204,6 +221,39 @@ extension AttachmentThumbnailDecodeSizeTests {
         XCTAssertEqual(pixelSize.width, 672)
     }
 
+    @MainActor
+    func testGridPreview_invalidPreview_fallsBackToOrientedOriginal() async throws {
+        AttachmentPaths.setupDirectories()
+        let id = "local_\(UUID().uuidString)"
+        let originalPath = AttachmentPaths.originalPath(idOrUUID: id, ext: "jpg")
+        let previewPath = AttachmentPaths.previewPath(idOrUUID: id, ext: "jpg")
+        XCTAssertTrue(AttachmentPaths.saveData(try Self.jpeg(width: 2_000, height: 1_000, exifOrientation: 6), to: originalPath))
+        XCTAssertTrue(AttachmentPaths.saveData(Data("invalid".utf8), to: previewPath))
+        defer {
+            AttachmentPaths.deleteFile(at: originalPath)
+            AttachmentPaths.deleteFile(at: previewPath)
+        }
+        let target = CGSize(width: 138, height: 138)
+        let image = await AttachmentCacheActor().loadGridPreview(
+            for: id, messageId: nil, previewPath: previewPath, localPath: originalPath,
+            targetSize: target, decodeSize: ThumbnailDecodeSize(points: target, displayScale: PlatformScreen.scale)
+        )
+        let pixels = try XCTUnwrap(image).pixelSize
+        XCTAssertGreaterThan(pixels.height, pixels.width)
+        XCTAssertGreaterThanOrEqual(pixels.width, target.width * PlatformScreen.scale)
+    }
+
+    func testGridPreview_missingPreviewAndOriginal_returnsNil() async {
+        let id = "local_\(UUID().uuidString)"
+        let image = await AttachmentCacheActor().loadGridPreview(
+            for: id, messageId: nil,
+            previewPath: AttachmentPaths.previewPath(idOrUUID: id, ext: "jpg"),
+            localPath: AttachmentPaths.originalPath(idOrUUID: id, ext: "jpg"),
+            targetSize: CGSize(width: 138, height: 138), decodeSize: nil
+        )
+        XCTAssertNil(image)
+    }
+
     // Revert-check: the `bytesPerRow * height` branch of `PlatformImage.estimatedCacheCost`.
     // Without it a 16-bit-per-channel bitmap is charged half what it holds.
     func testEstimatedCacheCost_ofASixteenBitBitmap_isWhatItsRowsHold() throws {
@@ -235,6 +285,9 @@ extension AttachmentThumbnailDecodeSizeTests {
         XCTAssertTrue(bubble.contains("decodeSize: previewDecodeSize"))
         XCTAssertTrue(bubble.contains("let widestMaxWidth = MessageBubbleStyle.mac.imageMaxWidth"))
         XCTAssertTrue(bubble.contains("let largestDisplayScale = PlatformScreen.scale"))
+        let grid = try repositorySource("esc-chatmail/Views/Components/Attachments/AttachmentGridItem.swift")
+        XCTAssertTrue(grid.contains("decodeSize: decodeSize"))
+        XCTAssertTrue(grid.contains("previewDecodeSize: decodeSize"))
         let card = try repositorySource("esc-chatmail/Views/Components/Attachments/PDFAttachmentCard.swift")
         XCTAssertEqual(card.components(separatedBy: "decodeSize: thumbnailDecodeSize").count - 1, 2)
         let draft = try repositorySource("esc-chatmail/Views/Components/DraftAttachmentThumbnail.swift")
