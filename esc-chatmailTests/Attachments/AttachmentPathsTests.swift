@@ -25,6 +25,16 @@ final class AttachmentPathsTests: XCTestCase {
         XCTAssertTrue(AttachmentPaths.usesRemoteIdentity("Attachments/" + stem + "/.", messageId: "message-one", attachmentId: "shared-attachment"))
     }
 
+    func testRemotePathWithSpacesInExtensionRetainsFoundationReadability() {
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        for suffix in [".a b", ". "] {
+            let path = "Attachments/" + stem + suffix
+            XCTAssertEqual(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, stem)
+            XCTAssertTrue(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), suffix)
+            XCTAssertTrue(AttachmentPaths.isReadableStoragePath(path, messageId: "message-one", attachmentId: "shared-attachment"), suffix)
+        }
+    }
+
     func testRemotePathsScopeReusedAttachmentIDToMessage() {
         let first = AttachmentPaths.originalPath(
             messageId: "message-one",

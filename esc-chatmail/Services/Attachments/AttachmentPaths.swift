@@ -141,15 +141,9 @@ struct AttachmentPaths {
         attachmentId: String
     ) -> Bool {
         guard let relativePath else { return false }
-        let component = (relativePath as NSString).lastPathComponent
-        // URL treats a final dot component (and the empty path) specially. Preserve that
-        // legacy behavior for unusual stored paths while avoiding URL resolution normally.
-        let filename: String
-        if component.isEmpty || component == "." || component == ".." {
-            filename = URL(fileURLWithPath: relativePath).deletingPathExtension().lastPathComponent
-        } else {
-            filename = (component as NSString).deletingPathExtension
-        }
+        let filename = URL(fileURLWithPath: relativePath)
+            .deletingPathExtension()
+            .lastPathComponent
         return filename == remoteStorageIdentifier(
             messageId: messageId,
             attachmentId: attachmentId
