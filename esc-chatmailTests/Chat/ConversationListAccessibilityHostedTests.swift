@@ -168,10 +168,12 @@ final class ConversationListAccessibilityHostedTests: XCTestCase {
         let context = dependencies.viewContext
         let now = Date()
         for (index, name) in Fixture.names.enumerated() {
+            let date = now.addingTimeInterval(TimeInterval(-3_600 * (index + 1)))
+            let preview = "Preview text for \(name), long enough to wrap onto a second line of the row."
             var builder = ConversationBuilder()
                 .withDisplayName(name)
-                .withSnippet("Preview text for \(name), long enough to wrap onto a second line of the row.")
-                .withLastMessageDate(now.addingTimeInterval(TimeInterval(-3_600 * (index + 1))))
+                .withSnippet(preview)
+                .withLastMessageDate(date)
                 .visible()
                 .hasInboxMessages()
                 .asPersonal()
@@ -181,7 +183,11 @@ final class ConversationListAccessibilityHostedTests: XCTestCase {
             if name == "Pinned Unread" {
                 builder = builder.setPinned()
             }
-            _ = builder.build(in: context)
+            let conversation = builder.build(in: context)
+            let message = MessageBuilder().withDate(date).withSnippet(preview)
+                .inConversation(conversation).build(in: context)
+            message.setSystemLabel(.inbox, present: true)
+            message.isUnread = conversation.inboxUnreadCount > 0
         }
         try context.save()
         return Fixture(stack: stack, dependencies: dependencies)
