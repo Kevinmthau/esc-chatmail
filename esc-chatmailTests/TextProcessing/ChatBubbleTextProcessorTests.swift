@@ -833,6 +833,32 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
 
     // MARK: - HTMLEntityDecoder Tests
 
+    func testHTMLEntityDecoder_entityCandidateGuard() {
+        let ordinary = [
+            "Alice & Bob",
+            "https://example.test/?a=1&name=Alice&sort=recent",
+            "Trailing & and &unknown without semicolon",
+            "&&# invalid; &é;"
+        ]
+        for text in ordinary {
+            XCTAssertFalse(HTMLEntityDecoder.containsPossibleEntity(text), text)
+            XCTAssertEqual(HTMLEntityDecoder.decode(text), text)
+        }
+        let candidates = [
+            "&nbsp;", "&lt;", "&gt;", "&quot;", "&apos;", "&ldquo;", "&rdquo;",
+            "&lsquo;", "&rsquo;", "&ndash;", "&mdash;", "&hellip;", "&zwnj;", "&zwj;", "&amp;",
+            "&#34;", "&#39;", "&#8220;", "&#8221;", "&#8216;", "&#8217;", "&#8211;",
+            "&#8212;", "&#8230;", "&#8204;", "&#8205;", "&#160;",
+            "&#x200C;", "&#x200D;", "&#xA0;", "&#x00A0;",
+            "&amp;lt;", "&#x00a0;", "&&lt;", "&unknown;"
+        ]
+        for text in candidates {
+            XCTAssertTrue(HTMLEntityDecoder.containsPossibleEntity(text), text)
+        }
+        XCTAssertEqual(HTMLEntityDecoder.decode("Alice & Bob &amp;lt; &#xA0;"), "Alice & Bob &lt;  ")
+        XCTAssertEqual(HTMLEntityDecoder.decode("🤦‍♀️ & Bob"), "🤦‍♀️ & Bob")
+    }
+
     func testHTMLEntityDecoder_nestedNamedEntitiesDecodeOneLevel() {
         XCTAssertEqual(HTMLEntityDecoder.decode("&amp;lt; &amp;amp; &lt; &#160; &#x00a0;"), "&lt; &amp; <    ")
         XCTAssertEqual(HTMLEntityDecoder.decode("Hello 🤦‍♀️"), "Hello 🤦‍♀️")

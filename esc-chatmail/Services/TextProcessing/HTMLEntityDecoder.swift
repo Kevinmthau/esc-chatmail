@@ -72,13 +72,35 @@ enum HTMLEntityDecoder {
 
     // MARK: - Public API
 
+    /// A supported entity has an ASCII name or numeric prefix and a semicolon.
+    /// This deliberately admits unknown entities; replacement tables decide what to decode.
+    static func containsPossibleEntity(_ text: String) -> Bool {
+        var afterAmpersand = false
+        var inCandidate = false
+        for byte in text.utf8 {
+            if byte == 38 { // &
+                afterAmpersand = true
+                inCandidate = false
+            } else if afterAmpersand {
+                afterAmpersand = false
+                inCandidate = byte == 35 || (65...90).contains(byte) || (97...122).contains(byte)
+            } else if inCandidate {
+                if byte == 59 { return true } // ;
+                if !(48...57).contains(byte) && !(65...90).contains(byte) && !(97...122).contains(byte) {
+                    inCandidate = false
+                }
+            }
+        }
+        return false
+    }
+
     /// Decodes all HTML entities in the given text
     /// - Parameter text: The text containing HTML entities
     /// - Returns: Text with entities decoded to their character equivalents
     static func decode(_ text: String) -> String {
         var result = text
 
-        if text.contains("&") {
+        if containsPossibleEntity(text) {
             // Decode named entities
             for (entity, replacement) in namedEntities {
                 result = result.replacingOccurrences(of: entity, with: replacement)
