@@ -461,6 +461,14 @@ final class PerformanceRegressionTests: XCTestCase {
         }
     }
 
+    func testPerformance_calendarInviteBuilder_largeNewsletterNamingGoogleCalendar() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML() + "<p>Google Calendar</p>"
+        let builder = CalendarInvitePreviewBuilder()
+        measure(metrics: [XCTClockMetric()]) {
+            _ = builder.buildPreview(canonicalHTML: html, bodyText: nil, senderEmail: nil, subject: "Newsletter")
+        }
+    }
+
     /// Protects the plain-text fallback path used when HTML is missing or intentionally bypassed.
     func testPerformance_htmlContentLoader_plainTextFallback_largeBody() {
         let loader = makeHTMLLoader()

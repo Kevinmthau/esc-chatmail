@@ -149,6 +149,35 @@ final class CalendarInvitePreviewBuilderTests: XCTestCase {
         XCTAssertEqual(result?.organizerLine, "Hosted by Sam Organizer")
     }
 
+    func testBuildPreview_markerWithoutInviteStructure_isNil() {
+        for body in [
+            "Google Calendar product update. Tuesday at 11am.",
+            "Meet tomorrow at 3pm: https://meet.google.com/abc-defg-hij",
+            "Offer ends Friday. Please reply for details."
+        ] {
+            XCTAssertNil(sut.buildPreview(canonicalHTML: "<p>\(body)</p>", bodyText: body,
+                                          senderEmail: nil, subject: "Update"), body)
+        }
+    }
+
+    func testBuildPreview_inviteDatedBySubjectOnly_keepsCard() {
+        let result = sut.buildPreview(canonicalHTML: "<p>Google Calendar</p><p>Besprechung</p>",
+                                      bodyText: "Google Calendar\nBesprechung", senderEmail: nil,
+                                      subject: "Einladung: Besprechung @ Friday Apr 24, 2026 5:30pm")
+        XCTAssertEqual(result?.dayNumber, "24")
+    }
+
+    // Output identity only: the deduplication optimization does not change the card.
+    func testBuildPreview_longRepeatedBodyAboveInviteBlock_buildsSameCard() {
+        let event = "Google Calendar\nMeeting\nWhen\nFriday Apr 24, 2026 5:30pm\nGuests\nguest@example.com"
+        let repeated = (0..<2000).map { "Note \($0 % 1000) it’s synthetic" }.joined(separator: "\n")
+        let subject = "Invitation: Meeting @ Friday Apr 24, 2026 5:30pm"
+        let expected = sut.buildPreview(canonicalHTML: "", bodyText: event, senderEmail: nil, subject: subject)
+        let actual = sut.buildPreview(canonicalHTML: "", bodyText: repeated + "\n" + event, senderEmail: nil, subject: subject)
+        XCTAssertNotNil(actual)
+        XCTAssertEqual(actual, expected)
+    }
+
     func testCanBuildPreview_matchesBuildPreviewAvailability() {
         let inviteHTML = """
         <!DOCTYPE html>
@@ -170,7 +199,8 @@ final class CalendarInvitePreviewBuilderTests: XCTestCase {
 
         for (html, subject) in [
             (inviteHTML, "Invitation: SAB Class observation @ Fri Apr 24, 2026 5:30pm - 6:30pm (EDT)"),
-            (plainHTML, "Lunch")
+            (plainHTML, "Lunch"),
+            ("<p>Meet tomorrow at 3pm: https://meet.google.com/abc-defg-hij</p>", "Meeting")
         ] {
             let canBuild = sut.canBuildPreview(
                 canonicalHTML: html,

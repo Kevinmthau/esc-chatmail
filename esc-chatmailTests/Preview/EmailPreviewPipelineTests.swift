@@ -212,6 +212,48 @@ final class EmailPreviewPipelineTests: XCTestCase {
         }
     }
 
+    func testLoadPreview_unflaggedNewsletterWithCalendarLink_isNotAnInviteCard() async throws {
+        let preview = try await calendarNewsletter(flagged: false, markerInText: false)
+        guard case .newsletter = preview else { return XCTFail("Expected newsletter, got \(preview)") }
+    }
+
+    func testLoadPreview_flaggedNewsletterNamingGoogleCalendar_isNotAnInviteCard() async throws {
+        let preview = try await calendarNewsletter(flagged: true, markerInText: true)
+        guard case .newsletter = preview else { return XCTFail("Expected newsletter, got \(preview)") }
+    }
+
+    private func calendarNewsletter(flagged: Bool, markerInText: Bool) async throws -> EmailPreviewRenderModel {
+        let id = UUID().uuidString
+        defer { contentHandler.deleteHTML(for: id) }
+        let text = markerInText ? "Google Calendar product update. Tuesday at 11am." : "Friday Apr 24, 2026 5:30pm"
+        let html = """
+        <html><body><h1>Spring newsletter</h1><p>\(text)</p>
+        <a href="https://calendar.google.com/calendar">Add to calendar</a>
+        <p>News and updates from our team.</p><p>Unsubscribe</p></body></html>
+        """
+        _ = contentHandler.saveHTML(html, for: id)
+        let preview = await pipeline.loadPreview(request: EmailPreviewPipelineRequest(
+            messageId: id, bodyStorageURI: nil, bodyText: text, cleanedSnippet: nil,
+            senderName: "News", senderEmail: "news@example.com", subject: "Spring newsletter",
+            isNewsletter: true, isForwardedEmail: false, cleanupMode: .none, isDarkMode: false,
+            isLikelyCalendarInvite: flagged))
+        return try XCTUnwrap(preview)
+    }
+
+    // This pins that real invites retain their card, with or without the new gate.
+    func testLoadPreview_flaggedGoogleInvite_isAnInviteCard() async throws {
+        let id = UUID().uuidString
+        defer { contentHandler.deleteHTML(for: id) }
+        let body = "Invitation from Google Calendar\nMeeting\nWhen\nFriday Apr 24, 2026 5:30pm\nGuests\nguest@example.com"
+        _ = contentHandler.saveHTML("<html><body><p>Invitation from Google Calendar</p><p>Meeting</p><p>When</p><p>Friday Apr 24, 2026 5:30pm</p></body></html>", for: id)
+        let preview = await pipeline.loadPreview(request: EmailPreviewPipelineRequest(
+            messageId: id, bodyStorageURI: nil, bodyText: body, cleanedSnippet: nil,
+            senderName: "Calendar", senderEmail: "calendar@example.com", subject: "Invitation: Meeting",
+            isNewsletter: false, isForwardedEmail: false, cleanupMode: .none, isDarkMode: false,
+            isLikelyCalendarInvite: true))
+        guard case .calendarInvite = preview else { return XCTFail("Expected invite") }
+    }
+
     func testLoadPreview_buildsNewsletterCardFromCanonicalHTML() async throws {
         let messageId = "preview-pipeline-newsletter-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

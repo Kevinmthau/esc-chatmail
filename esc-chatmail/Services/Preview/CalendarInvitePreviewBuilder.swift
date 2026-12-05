@@ -107,6 +107,10 @@ struct CalendarInvitePreviewBuilder {
             CalendarInviteSignals.containsGoogleCalendarMarker(lowercasedHTML) ||
             CalendarInviteSignals.containsGoogleCalendarMarker(combinedText)
         let hasInvitePrefix = CalendarInviteSignals.hasInviteSubjectPrefix(normalizedSubject)
+        if hasGoogleCalendarMarker {
+            return structuralWhenLine(subject: subject, lines: lines) != nil
+        }
+        guard hasInvitePrefix else { return false }
         let hasCalendarStructure =
             lineFollowing(label: "when", in: lines) != nil &&
             (
@@ -115,9 +119,7 @@ struct CalendarInvitePreviewBuilder {
                 combinedText.contains("reply for ") ||
                 combinedText.contains("yes no maybe")
             )
-        let hasDateTime = resolvedWhenLine(subject: subject, lines: lines) != nil
-
-        return hasGoogleCalendarMarker || (hasInvitePrefix && hasDateTime && hasCalendarStructure)
+        return hasCalendarStructure && resolvedWhenLine(subject: subject, lines: lines) != nil
     }
 
     private func resolvedTitle(subject: String?, lines: [String]) -> String? {
@@ -140,6 +142,13 @@ struct CalendarInvitePreviewBuilder {
     }
 
     private func resolvedWhenLine(subject: String?, lines: [String]) -> String? {
+        if let structural = structuralWhenLine(subject: subject, lines: lines) {
+            return structural
+        }
+        return lines.first(where: looksLikeDateTime)
+    }
+
+    private func structuralWhenLine(subject: String?, lines: [String]) -> String? {
         if let whenLine = lineFollowing(label: "when", in: lines),
            looksLikeDateTime(whenLine) {
             return whenLine
@@ -156,10 +165,6 @@ struct CalendarInvitePreviewBuilder {
         // and the data detector reads "this afternoon" as a date: the card showed the note's
         // first line as the event's time, on a date tile of the day the card was built.
         for line in lines where CalendarInviteSignals.startsWithEventDate(line) {
-            return line
-        }
-
-        for line in lines where looksLikeDateTime(line) {
             return line
         }
 
@@ -261,6 +266,7 @@ struct CalendarInvitePreviewBuilder {
 
         let rawLines = rawText.components(separatedBy: .newlines)
         var lines: [String] = []
+        var seen = Set<String>()
 
         for line in rawLines {
             let normalized = normalizedText(line)
@@ -269,11 +275,9 @@ struct CalendarInvitePreviewBuilder {
             }
 
             let comparable = normalized.lowercased()
-            if lines.contains(where: { $0.lowercased() == comparable }) {
-                continue
+            if seen.insert(comparable).inserted {
+                lines.append(normalized)
             }
-
-            lines.append(normalized)
         }
 
         return lines
@@ -493,7 +497,7 @@ struct CalendarInvitePreviewBuilder {
     }
 
     private func detectedDate(in text: String) -> Date? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue),
+        guard let detector = Self.dateDetector,
               let match = detector.firstMatch(
                 in: text,
                 options: [],
@@ -534,6 +538,8 @@ struct CalendarInvitePreviewBuilder {
 
         return String(truncated[..<lastSpace]) + "…"
     }
+
+    private static let dateDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
 
     private static let noiseLineValues: Set<String> = [
         "when",
