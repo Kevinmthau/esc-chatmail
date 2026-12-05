@@ -396,6 +396,7 @@ struct NetworkConfig {
 // MARK: - UI Configuration
 struct UIConfig {
     /// Delay for initial scroll after view appears (in seconds)
+    static let initialRevealMinimumHiddenTime: TimeInterval = 0.15
     static let initialScrollDelay: TimeInterval = 0.15
 
     /// Delay for scroll after content changes (in seconds)

@@ -45,13 +45,18 @@ final class ChatTranscriptRevealHostedTests: XCTestCase {
     func testMountedTranscript_ofSixtyTextRows_revealsConfirmedAtItsNewestRow() async throws {
         let fixture = try makeFixture(messageCount: 60)
         var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        var outcomeAt: TimeInterval?
 
+        let mountedAt = ProcessInfo.processInfo.systemUptime
         let host = try mountInNavigationStack(
             RevealHarness(
                 conversation: fixture.conversation,
                 viewModel: fixture.viewModel,
                 chatDependencies: fixture.chatDependencies,
-                onInitialReveal: { outcomes.append($0) }
+                onInitialReveal: { outcome in
+                    outcomeAt = ProcessInfo.processInfo.systemUptime
+                    outcomes.append(outcome)
+                }
             )
             .environmentObject(fixture.dependencies)
         )
@@ -67,7 +72,8 @@ final class ChatTranscriptRevealHostedTests: XCTestCase {
         guard case .confirmed(let realizationNudges)? = outcomes.first else {
             return XCTFail("The reveal was not confirmed: \(outcomes)")
         }
-        print("ChatTranscriptRevealHostedTests: confirmed after \(realizationNudges) realization nudge(s)")
+        let revealedAt = try XCTUnwrap(outcomeAt)
+        print("ChatTranscriptRevealHostedTests: confirmed after \(realizationNudges) realization nudge(s), \((revealedAt - mountedAt) * 1_000) ms from mount")
         let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
         let visibleBottom = transcript.contentOffset.y + transcript.bounds.height
             - transcript.adjustedContentInset.bottom

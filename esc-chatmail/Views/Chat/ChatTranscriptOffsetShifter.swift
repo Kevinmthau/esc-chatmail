@@ -36,7 +36,7 @@ struct ChatTranscriptOffsetShifter: ViewModifier {
     /// A reference type held in `@State`: it is fed by per-frame geometry
     /// and scroll updates, and publishing those would invalidate the whole
     /// chat body on every scroll frame.
-    final class Tracking {
+    class Tracking {
         /// Offset in content coordinates (0 = content top). Starts at 0:
         /// `onScrollGeometryChange` reports changes only, and a transcript
         /// that never scrolled is at 0 under either initial anchor
@@ -114,7 +114,10 @@ extension ChatTranscriptOffsetShifter {
                     // top), but `contentOffset` is inset-relative (-116 at the
                     // top under the navigation bar on iPhone 17 Pro). The raw
                     // value made every probe shift 116pt wrong.
-                    geometry.contentOffset.y + geometry.contentInsets.top
+                    let contentOffsetY = geometry.contentOffset.y + geometry.contentInsets.top
+                    // The transform sees every value; SwiftUI can limit the action to two per update.
+                    tracking.contentOffsetY = contentOffsetY
+                    return contentOffsetY
                 } action: { _, contentOffsetY in
                     tracking.contentOffsetY = contentOffsetY
                 }
