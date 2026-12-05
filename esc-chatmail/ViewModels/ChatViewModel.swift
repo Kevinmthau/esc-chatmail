@@ -457,7 +457,7 @@ final class ChatViewModel: ObservableObject {
             .sink { [weak self] _ in self?.composerChangedSinceDraftRead = true }
             .store(in: &cancellables)
         composerState.objectWillChange
-            .debounce(for: .milliseconds(350), scheduler: RunLoop.main)
+            .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleReplyDraftSave() }
             .store(in: &cancellables)
         // Every later change of the reply target, whoever makes it (a pick, an

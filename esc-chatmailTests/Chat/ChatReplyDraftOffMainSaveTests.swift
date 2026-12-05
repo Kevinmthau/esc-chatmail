@@ -541,14 +541,27 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         XCTAssertFalse(fixture.viewContext.hasChanges, "Precondition: the next save is written off the main actor")
 
         viewModel.replyText = "With a file, and more"
-        await viewModel.saveReplyDraft()
+        // Let the one debounce for this edit fire and finish. Its failure is real:
+        // the writer cannot find the deleted attachment. No composer mutation follows,
+        // so there is no later debounced save that can race the termination flush.
+        await waitUntil { viewModel.sendErrorAlert?.title == "Couldn’t Save Draft" }
+        await waitUntil { !tracker.hasOutstandingWrites }
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["With a file"])
+        viewModel.sendErrorAlert = nil
 
+        // Read the unchanged composer again and fail again. This clears the dirty bit
+        // before the write and must restore it in the catch, even if the write is slow.
+        await viewModel.saveReplyDraft()
         XCTAssertEqual(viewModel.sendErrorAlert?.title, "Couldn’t Save Draft")
         XCTAssertEqual(fixture.seam.attemptCount, 0, "The write found the file and saved")
         XCTAssertFalse(fixture.directory.hasOffMainDraftWrite(for: fixture.conversation.objectID))
-        // Revert-check: dropping the `endRun` from the catch in
-        // `ChatViewModel.saveReplyDraftWithoutCleanupInterleaving` leaves the lease held, and
-        // account teardown's quiescence never finishes.
+        XCTAssertFalse(tracker.hasOutstandingWrites, "No debounced retry is pending")
+        viewModel.sendErrorAlert = nil
+        fixture.directory.flushPresentedDraftsForTermination()
+        XCTAssertTrue(tracker.hasOutstandingWrites, "The failed save is not owed again")
+        await waitUntil { !tracker.hasOutstandingWrites }
+
+        // The failed write released its account lease, so teardown can finish.
         let quiesced = Flag()
         let quiescence = Task {
             await fixture.accountWork.beginQuiescence()
@@ -558,18 +571,54 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         if quiesced.isSet { await quiescence.value }
         await fixture.accountWork.endQuiescence()
 
-        // Revert-check: dropping `composerChangedSinceDraftRead = true` from the catch in
-        // `ChatViewModel.readAndWriteComposerToReplyDraft` leaves the failed save owed by
-        // nothing, and the quit's flush starts no save.
-        viewModel.sendErrorAlert = nil
-        fixture.directory.flushPresentedDraftsForTermination()
-        XCTAssertTrue(tracker.hasOutstandingWrites, "The failed save is not owed again")
-        await waitUntil { !tracker.hasOutstandingWrites }
-
         // With the file gone from the composer, the text is saved.
         viewModel.composerState.attachments = []
         await viewModel.saveReplyDraft()
         XCTAssertEqual(try fixture.storedDraftTexts(), ["With a file, and more"])
+    }
+
+    func testReplyDraft_typedJustBeforeTracking_startsItsSaveDuringTracking() async throws {
+        let fixture = try makeFixture()
+        let first = fixture.openChat()
+        let tracker = fixture.directory.draftWriteTracker
+        fixture.seam.holdSave(attempt: 1)
+        first.replyText = "Saved during tracking"
+        #if os(iOS)
+        let mode = RunLoop.Mode("UITrackingRunLoopMode")
+        #else
+        let mode = RunLoop.Mode("NSEventTrackingRunLoopMode")
+        #endif
+        CFRunLoopAddCommonMode(CFRunLoopGetMain(), CFRunLoopMode(mode.rawValue as CFString))
+        let beganDuringTracking: Bool = await withCheckedContinuation { continuation in
+            RunLoop.main.perform(inModes: [.default]) {
+                let timer = Timer(timeInterval: 0.05, repeats: true) { _ in }
+                RunLoop.main.add(timer, forMode: mode)
+                let end = Date().addingTimeInterval(0.8)
+                while Date() < end { _ = RunLoop.main.run(mode: mode, before: end) }
+                timer.invalidate()
+                continuation.resume(returning: fixture.seam.isHoldingSave)
+            }
+        }
+        XCTAssertTrue(beganDuringTracking, "The draft save must start before tracking ends")
+        fixture.seam.releaseHeldSave()
+        await waitUntil { !tracker.hasOutstandingWrites }
+        first.composerDidDisappear()
+        await first.waitForScheduledReplyDraftSave()
+        let reopened = fixture.openChat()
+        XCTAssertEqual(reopened.replyText, "Saved during tracking")
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["Saved during tracking"])
+    }
+
+    func testReplyDraft_ordinaryDebouncePersistsBeforeTermination_flushOwesNothing() async throws {
+        let fixture = try makeFixture()
+        let viewModel = fixture.openChat()
+        let tracker = fixture.directory.draftWriteTracker
+        viewModel.replyText = "Saved before quit"
+        await waitUntil { fixture.seam.attemptCount > 0 }
+        await waitUntil { !tracker.hasOutstandingWrites }
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["Saved before quit"])
+        fixture.directory.flushPresentedDraftsForTermination()
+        XCTAssertFalse(tracker.hasOutstandingWrites)
     }
 
     // MARK: - A composer created during the write
