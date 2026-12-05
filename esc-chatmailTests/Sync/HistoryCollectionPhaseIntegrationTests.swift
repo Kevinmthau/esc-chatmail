@@ -79,6 +79,40 @@ final class HistoryCollectionPhaseIntegrationTests: XCTestCase {
         XCTAssertEqual(result.newMessageIds, pages.expectedIDs)
     }
 
+    func testExecute_excludesDeletionAcrossPages() async throws {
+        let result = try await executeWithDeletion(nextToken: nil)
+        XCTAssertEqual(result.newMessageIds, ["a", "b", "c"])
+        XCTAssertEqual(result.records.map(\.id), ["h1", "h2"])
+        XCTAssertEqual(result.latestHistoryId, "5001")
+        XCTAssertNil(result.nextPageToken)
+    }
+
+    func testExecute_excludesDeletionAtPageLimit() async throws {
+        let result = try await executeWithDeletion(nextToken: "p2")
+        XCTAssertEqual(result.newMessageIds, ["a", "b", "c"])
+        XCTAssertEqual(result.records.map(\.id), ["h1", "h2"])
+        XCTAssertEqual(result.latestHistoryId, "5001")
+        XCTAssertEqual(result.nextPageToken, "p2")
+    }
+
+    private func executeWithDeletion(nextToken: String?) async throws -> HistoryCollectionResult {
+        let pages = OrderedHistoryPages()
+        let first = pages.record(["a", "x", "b"], id: "h1")
+        let added = pages.record(["c"], id: "unused")
+        let second = HistoryRecord(
+            id: "h2", messages: nil, messagesAdded: added.messagesAdded,
+            messagesDeleted: [HistoryMessageDeleted(message: MessageListItem(id: "x", threadId: nil))],
+            labelsAdded: nil, labelsRemoved: nil
+        )
+        let api = MockGmailAPIClient()
+        api.setHistoryResponsesByPageToken([
+            (pageToken: nil, response: HistoryResponse(history: [first], nextPageToken: "p1", historyId: "5000")),
+            (pageToken: "p1", response: HistoryResponse(history: [second], nextPageToken: nextToken, historyId: "5001"))
+        ])
+        let phase = HistoryCollectionPhase(messageFetcher: MessageFetcher(apiClient: api), historyProcessor: HistoryProcessor(), maxHistoryPages: 2)
+        return try await phase.execute(input: HistoryCollectionRequest(startHistoryId: "1000", pageToken: nil), context: makePhaseContext())
+    }
+
     /// The phase runs off the main actor, and its progress writes `SyncUIState`, main-actor state:
     /// the handler and `reportProgress` are main-actor, so every report lands on the main thread
     /// (architecture review 2026-11, concurrency-model#6).

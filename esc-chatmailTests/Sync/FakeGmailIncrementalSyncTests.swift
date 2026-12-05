@@ -249,7 +249,7 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
     }
 
     /// A message that arrived and was deleted between two runs is in the history as both, and
-    /// Gmail answers its fetch with a 404: nothing is stored, and the cursor still advances.
+    /// It needs no full fetch: nothing is stored, and the cursor still advances.
     @MainActor
     func testMailAddedAndDeletedBetweenRuns_isNotStored_andTheCursorAdvances() async throws {
         mailbox.deliver(makeMessage(id: "gone", labels: ["INBOX"]))
@@ -258,7 +258,18 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         try await runSync()
 
         XCTAssertEqual(try fetchMessages().map(\.id), [])
-        XCTAssertEqual(fetchCount(of: "gone", format: "full"), 1, "Asked for once, and answered 404")
+        XCTAssertEqual(fetchCount(of: "gone", format: "full"), 0, "Deleted in the same slice")
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+    }
+
+    @MainActor
+    func testFetchedMessageReturning404_doesNotHoldCursor() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX"]))
+        mailbox.enqueue(.status(404), for: .getMessage(id: "m1"))
+
+        try await runSync()
+
+        XCTAssertGreaterThanOrEqual(fetchCount(of: "m1", format: "full"), 1)
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 

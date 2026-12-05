@@ -85,7 +85,7 @@ struct HistoryCollectionPhase: SyncPhase {
                 log.warning("History collection reached page limit (\(maxHistoryPages)); returning a resumable continuation")
                 await context.reportProgress(1.0, status: "History slice collected", phase: self)
                 return HistoryCollectionResult(
-                    newMessageIds: allNewMessageIds,
+                    newMessageIds: HistoryProcessor.newMessageIds(allNewMessageIds, excludingDeletedIn: allHistoryRecords),
                     records: allHistoryRecords,
                     latestHistoryId: latestHistoryId,
                     nextPageToken: pageToken
@@ -98,7 +98,7 @@ struct HistoryCollectionPhase: SyncPhase {
         await context.reportProgress(1.0, status: "History collected", phase: self)
 
         return HistoryCollectionResult(
-            newMessageIds: allNewMessageIds,
+            newMessageIds: HistoryProcessor.newMessageIds(allNewMessageIds, excludingDeletedIn: allHistoryRecords),
             records: allHistoryRecords,
             latestHistoryId: latestHistoryId,
             nextPageToken: nil
