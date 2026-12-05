@@ -723,6 +723,38 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(cArtifacts?.canonicalPlainText, payload)
     }
 
+    func testEstimatedSize_htmlRenderModelSharingItsWrappedPreview_countsThePayloadOnce() async {
+        let cache = RenderedMessageCache(countLimit: 100, memoryLimitBytes: 10_000)
+        let payload = HTMLPreviewPayload(html: String(repeating: "x", count: 4_000), previewCacheKey: "key")
+
+        for messageId in ["one", "two"] {
+            _ = await cache.wrappedPreviewHTML(messageId: messageId, sourceSignature: "source", variantKey: "wrapped") { payload }
+            _ = await cache.previewRenderModel(messageId: messageId, sourceSignature: "source", variantKey: "model") { .html(payload) }
+        }
+
+        let statistics = await cache.getStatistics()
+        XCTAssertEqual(statistics.currentEntryCount, 2)
+        XCTAssertEqual(statistics.invalidations, 0)
+    }
+
+    func testEstimatedSize_fallbackHTMLWithoutMatchingWrappedPreview_isCounted() async {
+        let cache = RenderedMessageCache(countLimit: 100, memoryLimitBytes: 7_000)
+        let wrapped = HTMLPreviewPayload(html: String(repeating: "x", count: 4_000), previewCacheKey: "key")
+        let fallback = HTMLPreviewPayload(html: String(repeating: "y", count: 4_000), previewCacheKey: "key")
+
+        _ = await cache.wrappedPreviewHTML(messageId: "one", sourceSignature: "source", variantKey: "wrapped") { wrapped }
+        _ = await cache.previewRenderModel(messageId: "one", sourceSignature: "source", variantKey: "model") { .html(fallback) }
+        let statistics = await cache.getStatistics()
+        XCTAssertEqual(statistics.currentEntryCount, 0)
+        XCTAssertEqual(statistics.invalidations, 1)
+
+        let fallbackOnly = RenderedMessageCache(countLimit: 100, memoryLimitBytes: 3_000)
+        _ = await fallbackOnly.previewRenderModel(messageId: "one", sourceSignature: "source", variantKey: "model") { .html(fallback) }
+        let fallbackStatistics = await fallbackOnly.getStatistics()
+        XCTAssertEqual(fallbackStatistics.currentEntryCount, 0)
+        XCTAssertEqual(fallbackStatistics.invalidations, 1)
+    }
+
     func testPreviewAndOriginalHTMLVariantsDoNotCollide() async throws {
         let cache = RenderedMessageCache()
         let variantKey = RenderedMessageVariantKey("shared-variant")

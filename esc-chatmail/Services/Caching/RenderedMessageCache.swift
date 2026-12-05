@@ -1133,7 +1133,9 @@ actor RenderedMessageCache: MemoryWarningHandler {
             total + stringSize(pair.key.rawValue) + previewSourceSize(pair.value)
         }
         size += artifacts.previewRenderModelByVariant.reduce(0) { total, pair in
-            total + stringSize(pair.key.rawValue) + previewRenderModelSize(pair.value)
+            total + stringSize(pair.key.rawValue) + previewRenderModelSize(
+                pair.value, wrappedPreviews: artifacts.wrappedPreviewHTMLByVariant.values
+            )
         }
         size += artifacts.wrappedPreviewHTMLByVariant.reduce(0) { total, pair in
             total + stringSize(pair.key.rawValue) + stringSize(pair.value.html) + stringSize(pair.value.previewCacheKey)
@@ -1164,7 +1166,10 @@ actor RenderedMessageCache: MemoryWarningHandler {
             256
     }
 
-    private static func previewRenderModelSize(_ model: EmailPreviewRenderModel) -> Int {
+    private static func previewRenderModelSize(
+        _ model: EmailPreviewRenderModel,
+        wrappedPreviews: Dictionary<RenderedMessageVariantKey, HTMLPreviewPayload>.Values
+    ) -> Int {
         switch model {
         case .calendarInvite, .reservationSummary:
             return 512
@@ -1190,7 +1195,8 @@ actor RenderedMessageCache: MemoryWarningHandler {
         case .netlifyDeploy, .buildingNotification:
             return 512
         case .html(let payload):
-            return stringSize(payload.html) + stringSize(payload.previewCacheKey) + 64
+            let htmlSize = wrappedPreviews.contains { $0.html == payload.html } ? 0 : stringSize(payload.html)
+            return htmlSize + stringSize(payload.previewCacheKey) + 64
         }
     }
 
