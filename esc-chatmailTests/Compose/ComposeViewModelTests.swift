@@ -63,13 +63,13 @@ final class ComposeViewModelTests: XCTestCase {
         card.familyName = "山田"
         card.givenName = "太郎"
         card.emailAddresses = [CNLabeledValue(label: nil, value: "Chosen@Example.com" as NSString)]
-        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [card]))
-        let suggestion = try XCTUnwrap(index.suggestions(matching: "太郎").first)
+        let coordinator = MockOutboundMessageCoordinator()
+        let model = makeSyntheticMessageViewModel(coordinator: coordinator, contacts: [card])
+        model.autocompleteService.searchContacts(query: "太郎")
+        await model.autocompleteService.pendingSearch?.value
+        let suggestion = try XCTUnwrap(model.autocompleteService.autocompleteContacts.first)
         XCTAssertEqual(suggestion.displayName, CNContactFormatter.string(from: card, style: .fullName))
         XCTAssertEqual(suggestion.email, "Chosen@Example.com")
-        let coordinator = MockOutboundMessageCoordinator()
-        let model = makeSyntheticMessageViewModel(coordinator: coordinator)
-        model.autocompleteService.autocompleteContacts = [suggestion]
         model.selectContact(suggestion)
         model.body = "Hello"
         let sent = await model.send()
@@ -82,13 +82,14 @@ final class ComposeViewModelTests: XCTestCase {
         card.givenName = "Mary-Jane"
         card.emailAddresses = [CNLabeledValue(label: nil, value: "first@example.com" as NSString),
                                CNLabeledValue(label: nil, value: "Second@Example.com" as NSString)]
-        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [card]))
-        let results = index.suggestions(matching: "Mary-Jane")
+        let coordinator = MockOutboundMessageCoordinator()
+        let model = makeSyntheticMessageViewModel(coordinator: coordinator, contacts: [card])
+        model.autocompleteService.searchContacts(query: "Mary-Jane")
+        await model.autocompleteService.pendingSearch?.value
+        let results = model.autocompleteService.autocompleteContacts
         XCTAssertEqual(results.map(\.email), ["first@example.com", "Second@Example.com"])
         let suggestion = try XCTUnwrap(results.last)
         XCTAssertEqual(suggestion.displayName, CNContactFormatter.string(from: card, style: .fullName))
-        let coordinator = MockOutboundMessageCoordinator()
-        let model = makeSyntheticMessageViewModel(coordinator: coordinator)
         model.selectContact(suggestion)
         model.body = "Hello"
         let sent = await model.send()
@@ -96,15 +97,18 @@ final class ComposeViewModelTests: XCTestCase {
         guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
         XCTAssertEqual(request.recipientEmails, ["Second@Example.com"])
     }
-    func testSelectSuggestion_addsTheDisplayedSecondAddress() async {
+    func testSelectSuggestion_addsTheDisplayedSecondAddress() async throws {
         let coordinator = MockOutboundMessageCoordinator()
-        let model = makeNewMessageViewModel(coordinator: coordinator)
+        let card = CNMutableContact()
+        card.givenName = "José"
+        card.familyName = "Smith"
+        card.emailAddresses = [CNLabeledValue(label: nil, value: "First@example.com" as NSString),
+                               CNLabeledValue(label: nil, value: "Second@Example.com" as NSString)]
+        let model = makeSyntheticMessageViewModel(coordinator: coordinator, contacts: [card])
         model.recipientInput = "second@"
-        let suggestion = ContactSuggestion(cardIdentifier: "card", displayName: "José Smith", email: "Second@Example.com", imageData: nil)
-        model.autocompleteService.autocompleteContacts = [
-            ContactSuggestion(cardIdentifier: "card", displayName: "José Smith", email: "First@example.com", imageData: nil),
-            suggestion
-        ]
+        model.autocompleteService.searchContacts(query: "second@")
+        await model.autocompleteService.pendingSearch?.value
+        let suggestion = try XCTUnwrap(model.autocompleteService.autocompleteContacts.first)
         model.selectContact(suggestion)
         XCTAssertEqual(model.recipients.map(\.email), ["Second@Example.com"])
         XCTAssertEqual(model.recipients.first?.displayName, "José Smith")
@@ -114,6 +118,26 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertTrue(sent)
         guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
         XCTAssertEqual(request.recipientEmails, ["Second@Example.com"])
+    }
+    func testSelectSuggestion_rejectsOldRowWithoutDiscardingCurrentResults() async throws {
+        let alice = CNMutableContact()
+        alice.givenName = "Alice"
+        alice.emailAddresses = [CNLabeledValue(label: nil, value: "alice@example.com" as NSString)]
+        let bob = CNMutableContact()
+        bob.givenName = "Bob"
+        bob.emailAddresses = [CNLabeledValue(label: nil, value: "bob@example.com" as NSString)]
+        let model = makeSyntheticMessageViewModel(coordinator: MockOutboundMessageCoordinator(), contacts: [alice, bob])
+        model.autocompleteService.searchContacts(query: "alice")
+        await model.autocompleteService.pendingSearch?.value
+        let old = try XCTUnwrap(model.autocompleteService.autocompleteContacts.first)
+        model.autocompleteService.searchContacts(query: "bob")
+        await model.autocompleteService.pendingSearch?.value
+        let current = try XCTUnwrap(model.autocompleteService.autocompleteContacts.first)
+        model.selectContact(old)
+        XCTAssertTrue(model.recipients.isEmpty)
+        XCTAssertEqual(model.autocompleteService.autocompleteContacts.map(\.email), ["bob@example.com"])
+        model.selectContact(current)
+        XCTAssertEqual(model.recipients.map(\.email), ["bob@example.com"])
     }
     private func makeTestAuthSession(userEmail: String? = nil) -> AuthSession {
         let authSession = AuthSession(
@@ -129,7 +153,7 @@ final class ComposeViewModelTests: XCTestCase {
         return authSession
     }
 
-    private func makeSyntheticMessageViewModel(coordinator: MockOutboundMessageCoordinator) -> ComposeViewModel {
+    private func makeSyntheticMessageViewModel(coordinator: MockOutboundMessageCoordinator, contacts: [CNContact] = []) -> ComposeViewModel {
         let stack = CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)
         let tokenManager = MockTokenManager()
         let dependencies = Dependencies(
@@ -140,7 +164,13 @@ final class ComposeViewModelTests: XCTestCase {
             gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),
             outboundMessageCoordinator: coordinator
         )
-        return ComposeViewModel(mode: .newMessage, dependencies: dependencies.makeComposeDependencies())
+        let base = dependencies.makeComposeDependencies()
+        let resolver = ContactsResolver(authorizationStatusProvider: { .authorized }, contactReader: CountingContactStore(contacts: contacts), notificationCenter: NotificationCenter())
+        return ComposeViewModel(mode: .newMessage, dependencies: ComposeDependencies(
+            storage: base.storage, messaging: base.messaging, makeRecipientManager: base.makeRecipientManager,
+            makeContactAutocompleteService: { ContactAutocompleteService(resolver: resolver) },
+            makeComposeAttachmentManager: base.makeComposeAttachmentManager, currentAccountEmail: { nil }
+        ))
     }
 
     private func makeDependencies(

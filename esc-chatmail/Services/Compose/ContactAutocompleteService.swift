@@ -130,6 +130,7 @@ final class ContactAutocompleteService: ObservableObject {
             clearAutocomplete()
             return nil
         }
+        guard currentQuery != nil, showAutocomplete, autocompleteContacts.contains(contact) else { return nil }
         clearAutocomplete()
         return (contact.email, contact.displayName)
     }

@@ -792,6 +792,27 @@ final class ContactsResolverTests: XCTestCase {
     }
 
     @MainActor
+    func testComposeAutocomplete_rejectsRetainedRowsAcrossQueriesAndClear() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com"), Self.card("Bob", "bob@example.com")])
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store))
+        service.searchContacts(query: "alice")
+        await service.pendingSearch?.value
+        let alice = try XCTUnwrap(service.autocompleteContacts.first)
+        service.searchContacts(query: "bob")
+        XCTAssertNil(service.selectContact(alice))
+        await service.pendingSearch?.value
+        let bob = try XCTUnwrap(service.autocompleteContacts.first)
+        XCTAssertNil(service.selectContact(alice))
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["bob@example.com"])
+        XCTAssertEqual(service.selectContact(bob)?.email, "bob@example.com")
+        service.searchContacts(query: "alice")
+        await service.pendingSearch?.value
+        let visible = try XCTUnwrap(service.autocompleteContacts.first)
+        service.clearAutocomplete()
+        XCTAssertNil(service.selectContact(visible))
+    }
+
+    @MainActor
     func testComposeAutocomplete_accountCloseRejectsPublishedSuggestion() async throws {
         let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
         let resolver = makeResolver(store: store)
