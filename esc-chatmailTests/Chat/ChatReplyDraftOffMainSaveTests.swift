@@ -541,12 +541,21 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         XCTAssertFalse(fixture.viewContext.hasChanges, "Precondition: the next save is written off the main actor")
 
         viewModel.replyText = "With a file, and more"
-        await viewModel.saveReplyDraft()
+        // Let the one debounce for this edit fire and finish. Its failure is real:
+        // the writer cannot find the deleted attachment. No composer mutation follows,
+        // so there is no later debounced save that can race the termination flush.
+        await waitUntil { viewModel.sendErrorAlert?.title == "Couldn’t Save Draft" }
+        await waitUntil { !tracker.hasOutstandingWrites }
+        XCTAssertEqual(try fixture.storedDraftTexts(), ["With a file"])
+        viewModel.sendErrorAlert = nil
 
+        // Read the unchanged composer again and fail again. This clears the dirty bit
+        // before the write and must restore it in the catch, even if the write is slow.
+        await viewModel.saveReplyDraft()
         XCTAssertEqual(viewModel.sendErrorAlert?.title, "Couldn’t Save Draft")
         XCTAssertEqual(fixture.seam.attemptCount, 0, "The write found the file and saved")
         XCTAssertFalse(fixture.directory.hasOffMainDraftWrite(for: fixture.conversation.objectID))
-        // Flush immediately, before the ordinary debounce can retry the failed write.
+        XCTAssertFalse(tracker.hasOutstandingWrites, "No debounced retry is pending")
         viewModel.sendErrorAlert = nil
         fixture.directory.flushPresentedDraftsForTermination()
         XCTAssertTrue(tracker.hasOutstandingWrites, "The failed save is not owed again")
