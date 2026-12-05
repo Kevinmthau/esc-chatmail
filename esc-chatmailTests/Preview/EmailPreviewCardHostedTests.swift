@@ -164,7 +164,10 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         XCTAssertEqual(waiting, settled, accuracy: 0.5)
         XCTAssertNotEqual(fallback, 180, accuracy: 0.5)
         XCTAssertFalse(observed.contains { abs($0 - 180) < 0.5 }, "Unexpected default height: \(observed)")
-        try await wait { fixture.memo.height(for: fixture.key) != settled }
+        try await wait(timeout: 30) {
+            guard let height = fixture.memo.height(for: fixture.key) else { return false }
+            return height > 0 && height != settled
+        }
         let measured = await sample(host)
         XCTAssertEqual(fixture.memo.height(for: fixture.key), measured)
         let throughMeasurement = Array(fixture.heights.dropFirst(beforeFailure))
