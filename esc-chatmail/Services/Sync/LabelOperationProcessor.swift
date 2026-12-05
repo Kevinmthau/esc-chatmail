@@ -129,21 +129,27 @@ struct LabelOperationProcessor {
                 // Apply label changes: a system label's flag, else every row
                 // of the pre-fetched user label.
                 var foundLabels = 0
+                var changed = false
+                let present = operation == .add
                 for labelId in labelIds {
                     if SystemLabel.isReserved(labelId) {
-                        if let systemLabel = SystemLabel(rawValue: labelId) {
-                            message.setSystemLabel(systemLabel, present: operation == .add)
+                        if let systemLabel = SystemLabel(rawValue: labelId),
+                           message.hasSystemLabel(systemLabel) != present {
+                            message.setSystemLabel(systemLabel, present: present)
+                            changed = true
                         }
                         foundLabels += 1
                     } else if let labels = labelsById[labelId], !labels.isEmpty {
                         switch operation {
                         case .add:
-                            for label in labels {
+                            for label in labels where !(message.labels ?? []).contains(label) {
                                 message.addToLabels(label)
+                                changed = true
                             }
                         case .remove:
-                            for label in labels {
+                            for label in labels where (message.labels ?? []).contains(label) {
                                 message.removeFromLabels(label)
+                                changed = true
                             }
                             Log.debug("Removed label '\(labelId)' from message \(messageId)", category: .sync)
                         }
@@ -157,10 +163,12 @@ struct LabelOperationProcessor {
 
                 // Handle UNREAD label specially
                 let hasUnreadLabel = labelIds.contains("UNREAD")
-                if hasUnreadLabel {
-                    message.isUnread = (operation == .add)
+                if hasUnreadLabel && message.isUnread != present {
+                    message.isUnread = present
+                    changed = true
                 }
 
+                guard changed else { continue }
                 if let conversation = message.conversation {
                     let currentHasInboxLabel = message.hasInboxLabel
                     applyFastInboxIndicators(
@@ -205,7 +213,9 @@ struct LabelOperationProcessor {
         }
 
         if currentHasInboxLabel {
-            conversation.hasInbox = true
+            if !conversation.hasInbox {
+                conversation.hasInbox = true
+            }
             if let latestInboxDate = conversation.latestInboxDate {
                 if message.internalDate > latestInboxDate {
                     conversation.latestInboxDate = message.internalDate

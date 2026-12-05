@@ -12,7 +12,7 @@ final class HistoryLabelAdditionTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        stack = TestCoreDataStack()
+        stack = TestCoreDataStack(storeKind: .sqlite)
     }
 
     override func tearDown() {
@@ -84,6 +84,78 @@ final class HistoryLabelAdditionTests: XCTestCase {
             XCTAssertTrue(message.hasInboxLabel)
             XCTAssertEqual((message.labels ?? []).map(\.id), ["Label_7"])
             XCTAssertEqual(message.storedLabelIDs, ["INBOX", "Label_7"])
+        }
+    }
+
+    func testEchoesLeaveRowsCleanAndDoNotTrackConversation() async throws {
+        let context = stack.newBackgroundContext()
+        let seeded = try await seedMessage(in: context, userLabelID: "Label_7")
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            let request = Label.fetchRequest()
+            let label = try XCTUnwrap(try context.fetch(request).first)
+            message.addToLabels(label)
+            try context.save()
+        }
+        let removed = HistoryLabelRemoved(message: MessageListItem(id: "m-1", threadId: "thread-1"), labelIds: ["UNREAD", "INBOX"])
+        let removals = try await LabelOperationProcessor.process(items: [removed], operation: .remove, in: context, syncStartTime: nil)
+        let additions = try await LabelOperationProcessor.process(items: [added(["Label_7"])], operation: .add, in: context, syncStartTime: nil)
+        XCTAssertTrue(removals.isEmpty)
+        XCTAssertTrue(additions.isEmpty)
+        await context.perform { XCTAssertTrue(context.updatedObjects.isEmpty) }
+    }
+
+    func testRealChangesTrackAndDoNotDirtyUnchangedInboxIndicator() async throws {
+        let context = stack.newBackgroundContext()
+        let seeded = try await seedMessage(in: context, userLabelID: "Label_7")
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            let conversation = try XCTUnwrap(message.conversation)
+            message.hasInboxLabel = true
+            conversation.hasInbox = true
+            conversation.latestInboxDate = message.internalDate
+            try context.save()
+        }
+        let result = try await LabelOperationProcessor.process(items: [added(["INBOX", "STARRED", "Label_7"])], operation: .add, in: context, syncStartTime: nil)
+        XCTAssertEqual(result, [seeded.conversationID])
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            let conversation = try XCTUnwrap(message.conversation)
+            XCTAssertTrue(message.hasStarredLabel)
+            XCTAssertEqual(message.labels?.count, 1)
+            XCTAssertFalse(context.updatedObjects.contains(conversation))
+        }
+    }
+
+    func testExcludedMailboxAdditionDeletesAndTracks() async throws {
+        let context = stack.newBackgroundContext()
+        let seeded = try await seedMessage(in: context)
+        let result = try await LabelOperationProcessor.process(items: [added(["TRASH"])], operation: .add, in: context, syncStartTime: nil)
+        XCTAssertEqual(result, [seeded.conversationID])
+        await context.perform { XCTAssertTrue(context.deletedObjects.contains { $0.objectID == seeded.messageID }) }
+    }
+
+    func testOppositeUnreadRespectsMarkerAge() async throws {
+        let context = stack.newBackgroundContext()
+        let seeded = try await seedMessage(in: context)
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            message.localModifiedAt = Date().addingTimeInterval(-20 * 60)
+            try context.save()
+        }
+        let fresh = try await LabelOperationProcessor.process(items: [added(["UNREAD"])], operation: .add, in: context, syncStartTime: nil)
+        XCTAssertTrue(fresh.isEmpty)
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            XCTAssertFalse(message.isUnread)
+            message.localModifiedAt = Date().addingTimeInterval(-31 * 60)
+            try context.save()
+        }
+        let stale = try await LabelOperationProcessor.process(items: [added(["UNREAD"])], operation: .add, in: context, syncStartTime: nil)
+        XCTAssertEqual(stale, [seeded.conversationID])
+        try await context.perform {
+            let message = try XCTUnwrap(try context.existingObject(with: seeded.messageID) as? Message)
+            XCTAssertTrue(message.isUnread)
         }
     }
 
