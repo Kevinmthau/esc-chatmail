@@ -10,6 +10,15 @@ import Combine
 @MainActor
 final class ChatComposerState: ObservableObject {
     @Published var replyText: String
+    /// Only the field calls this handler. Restores, send clears and handoffs
+    /// assign replyText directly and must not start speculative preparation.
+    var onReplyTextFieldEdit: (() -> Void)?
+
+    func setReplyTextFromField(_ text: String) {
+        guard !replyText.utf8.elementsEqual(text.utf8) else { return }
+        replyText = text
+        onReplyTextFieldEdit?()
+    }
     @Published var replyingTo: Message? {
         didSet {
             if let replyingTo {
@@ -239,7 +248,7 @@ final class ChatViewModel: ObservableObject {
     let messageActions: MessageActions
     private let outboundMessageCoordinator: any OutboundMessageCoordinating
     private let outboundAttachmentContextBuilder: OutboundAttachmentContextBuilder
-    private let outboundReplyContextBuilder: OutboundReplyContextBuilder
+    private var outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
     private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource.DownloadResult
     private let restoreMissingForwardParts: @MainActor (Message, GmailAttachmentSource, Set<String>) async -> Bool
@@ -281,6 +290,8 @@ final class ChatViewModel: ObservableObject {
     /// This view model's presentation in `composerDirectory`. Only the newest
     /// presentation for the conversation writes its durable draft.
     private var composerPresentationGeneration: UInt64 = 0
+    private var quotePreparationTask: Task<Void, Never>?
+    private var quotePreparationSource: ReplyQuotedHTMLSource?
     /// A draft save was requested and has not read this composer yet
     /// (`startReplyDraftSave`). It waits its turn on the cleanup gate, so
     /// until it runs this composer can hold text the stored draft lacks. A
@@ -452,11 +463,13 @@ final class ChatViewModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] newTarget in
                 guard let self else { return }
+                self.discardPreparedQuote()
                 self.refreshAnnouncedReplyRecipients(
                     replyAnchor: newTarget ?? self.composerState.replyAnchor
                 )
             }
             .store(in: &cancellables)
+        composerState.onReplyTextFieldEdit = { [weak self] in self?.prepareQuoteForDraftEdit() }
         // What a reply's recipients are read from also changes with no change
         // of target: the contact links a sync's cleanup adopts, the
         // conversation's rows it repairs, the user's aliases. Without this a
@@ -1197,12 +1210,14 @@ final class ChatViewModel: ObservableObject {
                         conversationObjectID: conversation.objectID,
                         replyingToMessageObjectID: composerState.replyAnchor?.objectID,
                         optimisticConversation: replyOptimisticConversation,
-                        includesQuotedMessage: replyingTo != nil
+                        includesQuotedMessage: replyingTo != nil,
+                        quotePreparation: quotePreparationTask
                     ),
                     body: trimmedReplyText,
                     attachments: attachmentContexts,
                     retryMetadata: composerState.recoveredReplyEnvelope?.metadata(
-                        resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver
+                        resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver,
+                        preparation: quotePreparationTask
                     ),
                     preTransmissionFailureDisposition: .retainAsNotSent,
                     // Also while a draft save of the chat is written off the
@@ -1221,6 +1236,12 @@ final class ChatViewModel: ObservableObject {
             sendErrorAlert = ChatSendErrorAlert(message: error.localizedDescription)
             return nil
         }
+
+        // The admitted request owns the old resolver and any preparation in
+        // flight. Later composer changes must only invalidate its new peer.
+        outboundReplyContextBuilder.rotateReplyQuotedHTMLResolver()
+        quotePreparationTask = nil
+        quotePreparationSource = nil
 
         // Still the tap's main-actor turn: no await has run, so the field
         // empties in the same frame the send button was tapped. The request
@@ -1696,6 +1717,40 @@ final class ChatViewModel: ObservableObject {
         composerDirectory.presentedComposer(for: conversationObjectID) === self
     }
 
+    private func discardPreparedQuote() {
+        quotePreparationTask?.cancel()
+        quotePreparationTask = nil
+        quotePreparationSource = nil
+        let resolver = outboundReplyContextBuilder.replyQuotedHTMLResolver
+        // A delayed discard belongs only to this target generation. A later
+        // edit or admitted send must use a different resolver.
+        outboundReplyContextBuilder.rotateReplyQuotedHTMLResolver()
+        Task { await resolver.discardPrepared() }
+    }
+
+    private func prepareQuoteForDraftEdit() {
+        guard isComposerPresented else { return }
+        let source: ReplyQuotedHTMLSource
+        if let envelope = composerState.recoveredReplyEnvelope {
+            guard let quote = envelope.quote, quote.originalHTML == nil, let captured = quote.source else { return }
+            source = captured
+        } else {
+            guard let target = composerState.replyingTo else { return }
+            source = ReplyQuotedHTMLSource(
+                messageId: target.id,
+                bodyStorageURI: target.bodyStorageURI,
+                bodyText: target.bodyTextValue,
+                senderEmail: target.senderEmailValue,
+                subject: target.subject
+            )
+        }
+        guard quotePreparationSource.map({ !source.hasSameBytes(as: $0) }) ?? true else { return }
+        quotePreparationTask?.cancel()
+        quotePreparationSource = source
+        let resolver = outboundReplyContextBuilder.replyQuotedHTMLResolver
+        quotePreparationTask = Task { await resolver.prepare(source) }
+    }
+
     /// `ChatView.onAppear`. The view model is presented at creation; this
     /// only matters if the same screen comes back after disappearing.
     func composerDidAppear() {
@@ -1710,6 +1765,7 @@ final class ChatViewModel: ObservableObject {
     /// (`handOverOwedReplyDraft`). A reply that fails later is handed off
     /// instead of restored here (`returnUnsentReply`).
     func composerDidDisappear() {
+        discardPreparedQuote()
         // The save below skips while this composer is sending.
         if composerState.isSending { savesComposerWhenSendReleases = true }
         scheduleReplyDraftSave()

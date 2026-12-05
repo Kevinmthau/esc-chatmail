@@ -42,9 +42,8 @@ import XCTest
 ///   it, and so is the send registry's `closeAdmission()`, which each entry path calls before its
 ///   first await: its route here checks the drain.
 /// - The table maps types, not instances. `Dependencies.makeOutboundReplyContextBuilder()` builds
-///   an `HTMLContentLoader` of its own, whose `resultCache` no route closes; it holds nothing
-///   today, because the reply path (`loadReplyQuotedOriginalHTML`) never reads or stores that
-///   cache. A property is checked by its declarations' text and its owner's `shared`
+///   an `HTMLContentLoader` of its own. The reply resolver registry drains its private result
+///   cache during account cleanup. A property is checked by its declarations' text and its owner's `shared`
 ///   initializer, not by what it holds at run time.
 /// - Swift is read by a small lexer that blanks comments, string text and `#/…/#` regex
 ///   literals. A shape it does not know (a bare `/…/` regex literal, which this Swift 5 target
@@ -266,6 +265,10 @@ final class AccountBoundaryParticipantInventoryTests: XCTestCase {
         Row(type: "HTMLContentLoader", role: .participant(
             close: closedWithHTMLContent("await HTMLContentLoader.shared.closeAccountWorkAndClearCaches()"),
             reopen: reopenedWithHTMLContent("await HTMLContentLoader.shared.reopenAccountWork()")
+        )),
+        Row(type: "ReplyQuotedHTMLResolverRegistry", role: .participant(
+            close: closedWithHTMLContent("await ReplyQuotedHTMLResolverRegistry.shared.closeAndDrain()"),
+            reopen: reopenedWithHTMLContent("ReplyQuotedHTMLResolverRegistry.shared.reopenAccountWork()")
         )),
         Row(type: "ForwardSummaryMemo", role: .participant(
             close: closedWithHTMLContent("ForwardSummaryMemo.closeAccountWorkAndClear()"),

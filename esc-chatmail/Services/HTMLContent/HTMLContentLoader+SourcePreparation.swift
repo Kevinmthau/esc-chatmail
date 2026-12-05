@@ -23,6 +23,7 @@ extension HTMLContentLoader {
         senderEmail: String?,
         subject: String?
     ) -> String? {
+        onReplyQuoteApproval()
         guard let canonicalHTML = canonicalHTMLSource(from: html) else {
             return nil
         }

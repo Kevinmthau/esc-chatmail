@@ -1216,7 +1216,10 @@ private struct ChatReplyComposerOverlay: View {
                 Divider()
             }
             ChatReplyBar(
-                replyText: $composerState.replyText,
+                replyText: Binding(
+                    get: { composerState.replyText },
+                    set: { composerState.setReplyTextFromField($0) }
+                ),
                 replyingTo: $composerState.replyingTo,
                 attachments: $composerState.attachments,
                 conversation: conversation,

@@ -492,6 +492,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             var firstError: Error?
             await CacheCoordinator.shared.closeAccountWorkAndAwait()
             HTMLContentHandler.shared.closeAccountWork()
+            await ReplyQuotedHTMLResolverRegistry.shared.closeAndDrain()
             do {
                 try await HTMLContentHandler.shared.deleteAllHTMLFromClosedAccount()
             } catch {
@@ -518,7 +519,9 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             // and drain any save notifications captured before this account was
             // established before advancing the component generations below.
             await CacheCoordinator.shared.closeAccountWorkAndAwait()
+            await ReplyQuotedHTMLResolverRegistry.shared.closeAndDrain()
             try HTMLContentHandler.shared.reopenAccountWork()
+            ReplyQuotedHTMLResolverRegistry.shared.reopenAccountWork()
             HTMLContentRecoveryService.shared.reopenAccountWork()
             await HTMLContentLoader.shared.reopenAccountWork()
             ForwardSummaryMemo.reopenAccountWork()
