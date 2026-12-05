@@ -205,7 +205,7 @@ struct EmailPreviewClassifier {
     }
 
     private func containsAny(_ patterns: [String], in text: String) -> Bool {
-        patterns.contains { text.contains($0) }
+        patterns.contains { ClassifierNeedleSearch.contains($0, in: text) }
     }
 
     private func isAppStoreConnectBuildNotification(
@@ -218,28 +218,29 @@ struct EmailPreviewClassifier {
             senderEmail: senderEmail,
             sourceDomain: nil
         )
+        guard isAppleSender else { return false }
         let mentionsAppStoreConnect =
-            subject.contains("app store connect") ||
-            text.contains("app store connect") ||
-            html.contains("app store connect") ||
-            subject.contains("testflight") ||
-            text.contains("testflight") ||
-            html.contains("testflight")
+            ClassifierNeedleSearch.contains("app store connect", in: subject) ||
+            ClassifierNeedleSearch.contains("app store connect", in: text) ||
+            ClassifierNeedleSearch.contains("app store connect", in: html) ||
+            ClassifierNeedleSearch.contains("testflight", in: subject) ||
+            ClassifierNeedleSearch.contains("testflight", in: text) ||
+            ClassifierNeedleSearch.contains("testflight", in: html)
         let hasBuildLifecycleSignal =
-            subject.contains("has completed processing") ||
-            text.contains("has completed processing") ||
-            html.contains("has completed processing") ||
-            subject.contains("build has completed processing") ||
-            text.contains("build has completed processing") ||
-            html.contains("build has completed processing") ||
-            subject.contains("approved for beta testing") ||
-            text.contains("approved for beta testing") ||
-            html.contains("approved for beta testing") ||
-            subject.contains("approved for testflight beta testing") ||
-            text.contains("approved for testflight beta testing") ||
-            html.contains("approved for testflight beta testing") ||
-            ((text.contains("version number") || html.contains("version number")) &&
-             (text.contains("build number") || html.contains("build number")))
+            ClassifierNeedleSearch.contains("has completed processing", in: subject) ||
+            ClassifierNeedleSearch.contains("has completed processing", in: text) ||
+            ClassifierNeedleSearch.contains("has completed processing", in: html) ||
+            ClassifierNeedleSearch.contains("build has completed processing", in: subject) ||
+            ClassifierNeedleSearch.contains("build has completed processing", in: text) ||
+            ClassifierNeedleSearch.contains("build has completed processing", in: html) ||
+            ClassifierNeedleSearch.contains("approved for beta testing", in: subject) ||
+            ClassifierNeedleSearch.contains("approved for beta testing", in: text) ||
+            ClassifierNeedleSearch.contains("approved for beta testing", in: html) ||
+            ClassifierNeedleSearch.contains("approved for testflight beta testing", in: subject) ||
+            ClassifierNeedleSearch.contains("approved for testflight beta testing", in: text) ||
+            ClassifierNeedleSearch.contains("approved for testflight beta testing", in: html) ||
+            ((ClassifierNeedleSearch.contains("version number", in: text) || ClassifierNeedleSearch.contains("version number", in: html)) &&
+             (ClassifierNeedleSearch.contains("build number", in: text) || ClassifierNeedleSearch.contains("build number", in: html)))
 
         return isAppleSender && mentionsAppStoreConnect && hasBuildLifecycleSignal
     }
@@ -254,20 +255,21 @@ struct EmailPreviewClassifier {
             senderEmail: senderEmail,
             sourceDomain: nil
         )
+        guard isAppleSender else { return false }
         let lowercasedSender = senderEmail?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
         let mentionsTestFlight =
-            lowercasedSender.contains("testflight") ||
-            subject.contains("testflight") ||
-            text.contains("testflight") ||
-            html.contains("testflight")
+            ClassifierNeedleSearch.contains("testflight", in: lowercasedSender) ||
+            ClassifierNeedleSearch.contains("testflight", in: subject) ||
+            ClassifierNeedleSearch.contains("testflight", in: text) ||
+            ClassifierNeedleSearch.contains("testflight", in: html)
         let hasAvailabilitySignal =
-            subject.contains("is now available to test") ||
-            text.contains("is now available to test") ||
-            html.contains("is now available to test") ||
-            text.contains("is ready to test") ||
-            html.contains("is ready to test")
+            ClassifierNeedleSearch.contains("is now available to test", in: subject) ||
+            ClassifierNeedleSearch.contains("is now available to test", in: text) ||
+            ClassifierNeedleSearch.contains("is now available to test", in: html) ||
+            ClassifierNeedleSearch.contains("is ready to test", in: text) ||
+            ClassifierNeedleSearch.contains("is ready to test", in: html)
 
         return isAppleSender && mentionsTestFlight && hasAvailabilitySignal
     }

@@ -501,6 +501,112 @@ final class PerformanceRegressionTests: XCTestCase {
         }
     }
 
+    func testClassifierSearchExhaustiveScalarSweep() {
+        func check(_ original: String, needle: String) {
+            let text = original.lowercased()
+            if ClassifierNeedleSearch.contains(needle, in: text) != text.contains(needle) {
+                XCTFail("Mismatch for \(needle): \(text.debugDescription)")
+            }
+        }
+        for needle in ClassifierNeedleSearch.verifiedContainsNeedles {
+            let chars = Array(needle.unicodeScalars)
+            for value in classifierSweepScalars {
+                guard let scalar = Unicode.Scalar(value) else { continue }
+                for i in chars.indices {
+                    var altered = chars
+                    altered[i] = scalar
+                    let input = String(String.UnicodeScalarView(altered))
+                    check(input, needle: needle)
+                    check(input.uppercased(), needle: needle)
+                }
+                for i in 0...chars.count {
+                    var altered = chars
+                    altered.insert(scalar, at: i)
+                    check(String(String.UnicodeScalarView(altered)), needle: needle)
+                }
+            }
+            // Case-folding expansions can replace more than one ASCII character.
+            for (scalar, folded) in [("ß", "ss"), ("ẞ", "ss"), ("ﬀ", "ff"), ("ﬁ", "fi"), ("ﬂ", "fl"), ("ﬃ", "ffi"), ("ﬄ", "ffl"), ("ﬅ", "st"), ("ﬆ", "st")] {
+                var start = needle.startIndex
+                while let range = needle.range(of: folded, options: .literal, range: start..<needle.endIndex) {
+                    check(needle.replacingCharacters(in: range, with: scalar), needle: needle)
+                    start = needle.index(after: range.lowerBound)
+                }
+            }
+        }
+        // Sweep every scalar for ignorables, including those without ASCII mappings.
+        for value in UInt32(0x80)...0x10FFFF {
+            guard let scalar = Unicode.Scalar(value) else { continue }
+            let input = "<i" + String(scalar) + "mg"
+            check(input, needle: "<img")
+            if let count = ClassifierNeedleSearch.asciiBoundedCaseInsensitiveCount(of: "<img", in: input),
+               count != (input.range(of: "<img", options: .caseInsensitive) == nil ? 0 : 1) {
+                XCTFail("Count mismatch: \(input.debugDescription)")
+            }
+        }
+        for needle in ClassifierNeedleSearch.verifiedCountNeedles {
+            for value in classifierSweepScalars {
+                guard let scalar = Unicode.Scalar(value) else { continue }
+                for variant in [needle, needle.uppercased()] {
+                    let chars = Array(variant.unicodeScalars)
+                    for i in 0...chars.count {
+                        var inserted = chars
+                        inserted.insert(scalar, at: i)
+                        var variants = [inserted]
+                        if i < chars.count {
+                            var replaced = chars
+                            replaced[i] = scalar
+                            variants.append(replaced)
+                        }
+                        for altered in variants {
+                            let input = " " + String(String.UnicodeScalarView(altered)) + " "
+                            if let count = ClassifierNeedleSearch.asciiBoundedCaseInsensitiveCount(of: needle, in: input),
+                               count != (input.range(of: needle, options: .caseInsensitive) == nil ? 0 : 1) {
+                                XCTFail("Count mismatch for \(needle): \(input.debugDescription)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let marker = "apple-rich-lin"
+        for value in classifierSweepScalars {
+            guard let scalar = Unicode.Scalar(value) else { continue }
+            for variant in [marker, marker.uppercased()] {
+                let chars = Array(variant.unicodeScalars)
+                for i in 0...chars.count {
+                    var inserted = chars
+                    inserted.insert(scalar, at: i)
+                    var variants = [inserted]
+                    if i < chars.count {
+                        var replaced = chars
+                        replaced[i] = scalar
+                        variants.append(replaced)
+                    }
+                    for altered in variants {
+                        let input = String(String.UnicodeScalarView(altered)) + "k"
+                        if ClassifierNeedleSearch.asciiFoldedBytesLackMarker(marker, in: input),
+                           input.range(of: "apple-rich-link", options: .caseInsensitive) != nil {
+                            XCTFail("Rich link marker missed: \(input.debugDescription)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testPerformancePreviewClassifier() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML()
+        measure {
+            _ = EmailPreviewClassifier().classify(canonicalHTML: html, bodyText: nil, senderEmail: "news@example.com")
+        }
+    }
+
+    func testPerformanceRichContentClassifier() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML()
+        measure { _ = RichContentClassifier.hasGenuineRichContent(html) }
+    }
+
     /// Guards against repeated large-message opens accumulating HTML cache variants or stale
     /// artifacts within the scope of a single test run.
     func testMemory_htmlContentLoader_repeatedLargeNewsletterOpen_keepsCacheBounded() {
