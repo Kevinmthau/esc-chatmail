@@ -9,6 +9,14 @@ final class PlainTextSignatureRemoverTests: XCTestCase {
 
     // MARK: - Degenerate inputs
 
+    func testFragmentMatchingPreservesCombiningMarksAndBridgedReplies() {
+        let reply = "Thanks. unsubscribe\u{301} from the discussion tomorrow."
+        let bridged = NSString(string: reply) as String
+        XCTAssertEqual(PlainTextSignatureRemover.removeSignature(from: bridged), reply)
+        let signed = "Sounds good.\n\nThanks!\nJane Doe\nCEO\njane@example.test\n415-555-1212"
+        XCTAssertEqual(PlainTextSignatureRemover.removeSignature(from: signed), "Sounds good.\n\nThanks!\nJane Doe")
+    }
+
     func testEmptyInput_returnsEmpty() {
         XCTAssertEqual(PlainTextSignatureRemover.removeSignature(from: ""), "")
     }

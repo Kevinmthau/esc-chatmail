@@ -541,9 +541,11 @@ enum PlainTextSignatureRemover {
             of: #"^update your preferences(?:\s*:?\s+(?:https?://|www\.)\S+)?[.!]?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
+        let lowercasedNSString = lowercased as NSString
         let hasHardFragment = hasLegalOpener || isPreferenceFooter || hardIndicatorFragments.contains { fragment in
             lowercased.hasPrefix(fragment) ||
-                lowercased.range(of: #"[.!?]\s+"# + NSRegularExpression.escapedPattern(for: fragment), options: .regularExpression) != nil
+                (lowercasedNSString.range(of: fragment, options: .literal).location != NSNotFound &&
+                 lowercased.range(of: #"[.!?]\s+"# + NSRegularExpression.escapedPattern(for: fragment), options: .regularExpression) != nil)
         }
         let hasContactPrefix = matchesRegex(contactPrefixPattern, in: trimmed) ||
             matchesRegex(SignaturePatterns.descriptivePhoneLine, in: trimmed)

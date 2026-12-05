@@ -2,6 +2,12 @@ import XCTest
 @testable import esc_chatmail
 
 final class RawEmailSourceSanitizerTests: XCTestCase {
+    func testBodyWithMimeMarkersButNoLeadingHeadersStaysIntact() {
+        let body = "Hello there.\nContent-Type: multipart/alternative; boundary=synthetic\n--synthetic\nWorld"
+        XCTAssertEqual(RawEmailSourceSanitizer.extractDisplayText(from: body), body)
+        XCTAssertEqual(RawEmailSourceSanitizer.extractHTMLResult(from: body), .notRawSource)
+    }
+
     func testExtractDisplayText_rawMultipartSource_extractsPlainTextBody() {
         let extracted = RawEmailSourceSanitizer.extractDisplayText(from: rawMultipartEmail)
 

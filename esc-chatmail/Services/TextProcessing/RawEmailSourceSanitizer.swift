@@ -76,8 +76,8 @@ enum RawEmailSourceSanitizer {
     }
 
     private static func looksLikeRawEmailSource(_ text: String) -> Bool {
-        let lines = text.components(separatedBy: .newlines)
-        let topHeaderCount = countLeadingHeaderLines(in: lines)
+        let topHeaderCount = countLeadingHeaderLines(in: text)
+        guard topHeaderCount > 0 else { return false }
         let lower = text.lowercased()
         let hasMultipartContentType = lower.contains("content-type: multipart/")
         if hasMultipartContentType,
@@ -91,10 +91,14 @@ enum RawEmailSourceSanitizer {
         return transportMarkers.contains { lower.contains($0) }
     }
 
-    private static func countLeadingHeaderLines(in lines: [String]) -> Int {
+    private static func countLeadingHeaderLines(in text: String) -> Int {
         var count = 0
 
-        for line in lines.prefix(80) {
+        var start = text.startIndex
+        for _ in 0..<80 {
+            let separator = text.rangeOfCharacter(from: .newlines, range: start..<text.endIndex)
+            let end = separator?.lowerBound ?? text.endIndex
+            let line = String(text[start..<end])
             if line.isEmpty {
                 break
             }
@@ -103,6 +107,8 @@ enum RawEmailSourceSanitizer {
                 if isHeaderLine(line) {
                     count += 1
                 }
+                guard let separator else { break }
+                start = separator.upperBound
                 continue
             }
 
