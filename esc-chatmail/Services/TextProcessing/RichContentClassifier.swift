@@ -22,15 +22,15 @@ enum RichContentClassifier {
         let lowercased = htmlForAnalysis.lowercased()
 
         // Always rich: video/iframe/embed/object (inline PDFs, videos, embedded content)
-        if lowercased.contains("<video") || lowercased.contains("<iframe") ||
-           lowercased.contains("<object") || lowercased.contains("<embed") {
+        if ClassifierNeedleSearch.contains(in: lowercased, "<video") || ClassifierNeedleSearch.contains(in: lowercased, "<iframe") ||
+           ClassifierNeedleSearch.contains(in: lowercased, "<object") || ClassifierNeedleSearch.contains(in: lowercased, "<embed") {
             return true
         }
 
         // Always rich: semantic HTML5 elements indicating structured content
-        if lowercased.contains("<article") || lowercased.contains("<section") ||
-           lowercased.contains("<header") || lowercased.contains("<footer") ||
-           lowercased.contains("<nav") {
+        if ClassifierNeedleSearch.contains(in: lowercased, "<article") || ClassifierNeedleSearch.contains(in: lowercased, "<section") ||
+           ClassifierNeedleSearch.contains(in: lowercased, "<header") || ClassifierNeedleSearch.contains(in: lowercased, "<footer") ||
+           ClassifierNeedleSearch.contains(in: lowercased, "<nav") {
             return true
         }
 
@@ -40,12 +40,12 @@ enum RichContentClassifier {
 
         // Newsletter indicators that imply rich content even when there are few images/tables.
         // Computed early so simple div-wrapped content can still detect transactional/newsletter patterns.
-        let hasNewsletterIndicators = lowercased.contains("unsubscribe") ||
-                                       lowercased.contains("view in browser") ||
-                                       lowercased.contains("email preferences") ||
-                                       lowercased.contains("privacy policy") ||
-                                       lowercased.contains("manage preferences") ||
-                                       lowercased.contains("update your preferences")
+        let hasNewsletterIndicators = ClassifierNeedleSearch.contains(in: lowercased, "unsubscribe") ||
+                                       ClassifierNeedleSearch.contains(in: lowercased, "view in browser") ||
+                                       ClassifierNeedleSearch.contains(in: lowercased, "email preferences") ||
+                                       ClassifierNeedleSearch.contains(in: lowercased, "privacy policy") ||
+                                       ClassifierNeedleSearch.contains(in: lowercased, "manage preferences") ||
+                                       ClassifierNeedleSearch.contains(in: lowercased, "update your preferences")
 
         // Early exit for simple div-wrapped text (common Gmail mobile format).
         // Most one-to-one personal emails should stay as chat bubbles even when long.
@@ -64,16 +64,16 @@ enum RichContentClassifier {
         let textContent = approximateTextContent(from: htmlForAnalysis)
 
         // Check for CSS background images (often used in marketing emails)
-        let hasBackgroundImages = lowercased.contains("background-image") ||
-                                   lowercased.contains("background:url") ||
-                                   lowercased.contains("background: url")
+        let hasBackgroundImages = ClassifierNeedleSearch.contains(in: lowercased, "background-image") ||
+                                   ClassifierNeedleSearch.contains(in: lowercased, "background:url") ||
+                                   ClassifierNeedleSearch.contains(in: lowercased, "background: url")
 
         // Check for button/CTA elements (common in marketing emails)
-        let hasButtonElements = lowercased.contains("class=\"button") ||
-                                 lowercased.contains("class='button") ||
-                                 lowercased.contains("role=\"button") ||
-                                 lowercased.contains("class=\"btn") ||
-                                 lowercased.contains("class=\"cta")
+        let hasButtonElements = ClassifierNeedleSearch.contains(in: lowercased, "class=\"button") ||
+                                 ClassifierNeedleSearch.contains(in: lowercased, "class='button") ||
+                                 ClassifierNeedleSearch.contains(in: lowercased, "role=\"button") ||
+                                 ClassifierNeedleSearch.contains(in: lowercased, "class=\"btn") ||
+                                 ClassifierNeedleSearch.contains(in: lowercased, "class=\"cta")
 
         let hasTransactionalSignals = isLikelyTransactionalOrMarketingContent(
             lowercasedHTML: lowercased,
@@ -221,16 +221,16 @@ enum RichContentClassifier {
         ]
 
         var transactionalHitCount = 0
-        for pattern in transactionalPatterns where lowercasedText.contains(pattern) || lowercasedHTML.contains(pattern) {
+        for pattern in transactionalPatterns where ClassifierNeedleSearch.contains(in: lowercasedText, pattern) || ClassifierNeedleSearch.contains(in: lowercasedHTML, pattern) {
             transactionalHitCount += 1
         }
 
-        let hasNoReplyLanguage = lowercasedText.contains("do not reply") ||
-                                 lowercasedText.contains("don't reply") ||
-                                 lowercasedText.contains("do not respond") ||
-                                 lowercasedText.contains("don't respond") ||
-                                 lowercasedText.contains("noreply") ||
-                                 lowercasedText.contains("no-reply")
+        let hasNoReplyLanguage = ClassifierNeedleSearch.contains(in: lowercasedText, "do not reply") ||
+                                 ClassifierNeedleSearch.contains(in: lowercasedText, "don't reply") ||
+                                 ClassifierNeedleSearch.contains(in: lowercasedText, "do not respond") ||
+                                 ClassifierNeedleSearch.contains(in: lowercasedText, "don't respond") ||
+                                 ClassifierNeedleSearch.contains(in: lowercasedText, "noreply") ||
+                                 ClassifierNeedleSearch.contains(in: lowercasedText, "no-reply")
         if hasNoReplyLanguage {
             transactionalHitCount += 1
         }
@@ -274,6 +274,9 @@ enum RichContentClassifier {
     /// with it, as is a marker after a removal with no `<div` of its own since. The verdict epoch
     /// was bumped for it (`CacheVersioning.richContentVerdictEpoch`, 5).
     static func stripAppleRichLinkPreviews(from html: String) -> String {
+        if ClassifierNeedleSearch.asciiFoldedBytesLackMarker("apple-rich-lin", in: html) {
+            return html
+        }
         var kept: [Substring] = []
         var keptStart = html.startIndex
         // No later marker's block can open before here: everything earlier was removed, or was
@@ -434,6 +437,9 @@ enum RichContentClassifier {
 
     /// Counts case-insensitive occurrences of a substring
     private static func countOccurrences(of substring: String, in string: String) -> Int {
+        if let byteCount = ClassifierNeedleSearch.asciiBoundedCaseInsensitiveCount(of: substring, in: string) {
+            return byteCount
+        }
         var count = 0
         var searchRange = string.startIndex..<string.endIndex
 
@@ -453,7 +459,7 @@ enum RichContentClassifier {
     private static func isSimpleDivWrappedText(_ html: String, lowercased: String) -> Bool {
 
         // Must have divs (the wrapper pattern we're detecting)
-        guard lowercased.contains("<div") else { return false }
+        guard ClassifierNeedleSearch.contains(in: lowercased, "<div") else { return false }
 
         // Rich content indicators that disqualify simple text
         let richIndicators = [
@@ -464,7 +470,7 @@ enum RichContentClassifier {
         ]
 
         for indicator in richIndicators {
-            if lowercased.contains(indicator) {
+            if ClassifierNeedleSearch.contains(in: lowercased, indicator) {
                 return false
             }
         }
@@ -476,5 +482,123 @@ enum RichContentClassifier {
         // Count remaining HTML tags (complex tags that weren't stripped)
         let remainingTagCount = afterSimpleStrip.components(separatedBy: "<").count - 1
         return remainingTagCount == 0
+    }
+}
+
+// Byte misses are only decisive for the verified ASCII needles. Foundation confirms hits.
+enum ClassifierNeedleSearch {
+    // Reviewed lowercased classifier needles. Other strings always use Foundation.
+    static let verifiedContainsNeedles: Set<String> = [
+
+    // EmailPreviewClassifier lists
+    "unsubscribe", "manage subscriptions", "manage your subscription", "email preferences", "update your preferences",
+    "manage preferences", "manage subscription", "subscription preferences",
+    "view in browser", "view online", "open in browser", "read this online",
+    "privacy policy", "all rights reserved", "why did i get this email", "mailing address", "follow us",
+    "newsletter@", "news@", "digest@", "brief@", "marketing@", "promotions@", "updates@",
+    "noreply@", "no-reply@", "no_reply@", "donotreply@", "do-not-reply@", "notifications@", "alerts@",
+    "newsletter", "digest", "brief", "edition", "daily", "weekly",
+    "read more", "learn more", "shop now", "view more", "see more", "continue reading",
+    "receipt", "invoice", "reservation number", "reservation has been canceled", "reservation has been cancelled",
+    "reservation confirmation", "reservation cancellation", "reservation canceled", "reservation cancelled",
+    "order confirmation", "order confirmed", "tracking number", "statement", "statement is ready", "password reset",
+    "security alert", "security notice", "verify your", "confirm your", "one-time passcode", "one time passcode",
+    "billing", "account activity", "account number ending", "account ending in", "service message", "you paid",
+    "paid you", "money credited", "credited to your", "payment received", "payment sent", "payment completed",
+    "transfer completed", "transfer confirmation", "deposit declined", "deposit confirmation", "deposit completed",
+    "daily deposit limit", "mobile check deposit", "has completed processing", "build has completed processing",
+    "transaction details", "transaction id", "payment method", "see transaction",
+    "do not reply", "don't reply", "do not respond", "don't respond", "please do not reply", "please do not respond",
+    "\non ", " wrote:", "from:", "sent from my iphone", "sent from my ipad",
+    "hi ", "hello ", "hey ", "good morning", "good afternoon",
+    "\nthanks", "\nthank you", "\nbest", "\ncheers", "\nregards",
+    "app store connect", "testflight", "approved for beta testing", "approved for testflight beta testing",
+    "version number", "build number", "is now available to test", "is ready to test",
+    // RichContentClassifier lists
+    "<video", "<iframe", "<object", "<embed", "<article", "<section", "<header", "<footer", "<nav",
+    "background-image", "background:url", "background: url", "class=\"button", "class='button", "role=\"button",
+    "class=\"btn", "class=\"cta", "security alert", "new sign-in", "new signin", "if this wasn't you",
+    "if this was not you", "review activity", "reset your password", "payment receipt", "noreply", "no-reply",
+    "<div", "<table", "<img", "<style",
+
+    ]
+    static let verifiedCountNeedles: Set<String> = ["<img", "<table", "cid:", "<a ", "<a>"]
+
+    static func contains(_ needle: String, in haystack: String, confirming: (String, String) -> Bool = { $0.contains($1) }) -> Bool {
+        guard verifiedContainsNeedles.contains(needle) else { return confirming(haystack, needle) }
+        let byteHit: Bool? = haystack.utf8.withContiguousStorageIfAvailable { hay -> Bool in
+            needle.utf8.withContiguousStorageIfAvailable { nd -> Bool in
+                guard nd.count > 0 else { return true }
+                guard hay.count >= nd.count, let h = hay.baseAddress, let n = nd.baseAddress else { return false }
+                return memmem(h, hay.count, n, nd.count) != nil
+            } ?? true
+        }
+        if byteHit == false { return false }
+        return confirming(haystack, needle)
+    }
+
+    static func contains(in haystack: String, _ needle: String) -> Bool {
+        contains(needle, in: haystack)
+    }
+
+    @inline(__always) static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? b | 0x20 : b
+    }
+
+    /// The number of non-overlapping ASCII-case-insensitive byte occurrences of an ASCII
+    /// needle, or nil when any occurrence has a non-ASCII byte right before or after it
+    /// (today's loop decides those), or when the haystack has no contiguous UTF-8.
+    static func asciiBoundedCaseInsensitiveCount(of needle: String, in haystack: String) -> Int? {
+        let folded = Array(needle.utf8).map(asciiLower)
+        guard verifiedCountNeedles.contains(needle) else { return nil }
+        let result: Int?? = haystack.utf8.withContiguousStorageIfAvailable { hay -> Int? in
+            let n = folded.count
+            guard hay.count >= n else { return 0 }
+            var count = 0
+            var i = 0
+            let last = hay.count - n
+            let first = folded[0]
+            while i <= last {
+                if asciiLower(hay[i]) != first { i += 1; continue }
+                var j = 1
+                while j < n && asciiLower(hay[i + j]) == folded[j] { j += 1 }
+                if j == n {
+                    if i > 0 && hay[i - 1] >= 0x80 { return nil }
+                    if i + n < hay.count && hay[i + n] >= 0x80 { return nil }
+                    count += 1
+                    i += n
+                } else {
+                    i += 1
+                }
+            }
+            return count
+        }
+        switch result {
+        case .some(.some(let c)): return c
+        default: return nil
+        }
+    }
+
+    /// True only when the haystack's contiguous UTF-8, ASCII-case-folded, has no occurrence
+    /// of the (ASCII) marker at all.
+    static func asciiFoldedBytesLackMarker(_ marker: String, in haystack: String) -> Bool {
+        let folded = Array(marker.utf8).map(asciiLower)
+        guard marker == "apple-rich-lin" else { return false }
+        let r: Bool? = haystack.utf8.withContiguousStorageIfAvailable { hay -> Bool in
+            let n = folded.count
+            guard hay.count >= n else { return true }
+            var i = 0
+            let last = hay.count - n
+            while i <= last {
+                if asciiLower(hay[i]) == folded[0] {
+                    var j = 1
+                    while j < n && asciiLower(hay[i + j]) == folded[j] { j += 1 }
+                    if j == n { return false }
+                }
+                i += 1
+            }
+            return true
+        }
+        return r ?? false
     }
 }
