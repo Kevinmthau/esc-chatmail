@@ -314,6 +314,9 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
         let row = ChatMessageRowModelMapper.map(message)
         XCTAssertTrue(row.storedTextBuildsInviteCard)
+        let heightKey = EmailPreviewCardHeightMemo.Key(messageID: row.id, transcriptWidth: 370)
+        let memo = EmailPreviewCardHeightMemo.shared
+        XCTAssertNil(memo.height(for: heightKey))
         let host = try mountProbe(row, loader: loader)
         let entered = await loader.waitForSenderGateEntry()
         XCTAssertTrue(entered)
@@ -323,8 +326,22 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let previewLabel = "Email preview: \(subject)"
         XCTAssertFalse(labels.contains { exposesInviteSubject($0, subject: subject, previewLabel: previewLabel) }, "\(labels)")
         XCTAssertTrue(labels.contains { $0.contains("Please join the synthetic planning session") }, "\(labels)")
-        // The preview loads independently of analysis; measure the same realized card on both sides.
-        _ = await hostedAccessibilityElements(in: host.view) { $0.contains { $0.label.hasSuffix(previewLabel) } }
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
+        // The missing HTML falls back to an HTML snapshot. Its button label can appear while
+        // rendering is pending. Metadata confirms a snapshot, then the height memo and frame
+        // confirm that its completed image has reached the mounted layout.
+        let snapshot = await waitForSnapshot(messageID: row.id)
+        let snapshotHeight = try XCTUnwrap(snapshot?.displayHeight)
+        let ready = await hostedAccessibilityElements(in: host.view) { elements in
+            guard let height = memo.height(for: heightKey),
+                  let preview = elements.first(where: { $0.label.hasSuffix(previewLabel) }) else { return false }
+            return abs(preview.object.accessibilityFrame.height - height) < 0.5 &&
+                abs(height - CGFloat(snapshotHeight)) < 0.5
+        }
+        let preview = try XCTUnwrap(ready.first { $0.label.hasSuffix(previewLabel) })
+        let previewHeight = try XCTUnwrap(memo.height(for: heightKey))
+        XCTAssertEqual(preview.object.accessibilityFrame.height, previewHeight, accuracy: 0.5)
         let contentLoaded = await waitForContentLoad(loader)
         XCTAssertTrue(contentLoaded)
         let firstHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
@@ -336,6 +353,9 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let settled = await hostedAccessibilityElements(in: host.view) {
             $0.contains { $0.label.contains("Alice Ready") } && $0.contains { $0.label.hasSuffix(previewLabel) }
         }
+        let settledPreview = try XCTUnwrap(settled.first { $0.label.hasSuffix(previewLabel) })
+        XCTAssertEqual(settledPreview.object.accessibilityFrame.height, previewHeight, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(memo.height(for: heightKey)), previewHeight, accuracy: 0.5)
         let settledHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
         print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
         print("Synthetic invite row heights: first=\(firstHeight), settled=\(settledHeight)")
@@ -380,6 +400,8 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         let previewLabel = "Email preview: \(subject)"
         XCTAssertFalse(labels.contains { exposesInviteSubject($0, subject: subject, previewLabel: previewLabel) }, "\(labels)")
         XCTAssertFalse(labels.isEmpty)
+        XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
         let contentLoaded = await waitForContentLoad(loader)
         XCTAssertTrue(contentLoaded)
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
@@ -398,6 +420,17 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
     private func exposesInviteSubject(_ label: String, subject: String, previewLabel: String) -> Bool {
         let rowLabel = label.hasSuffix(previewLabel) ? String(label.dropLast(previewLabel.count)) : label
         return rowLabel.contains(subject)
+    }
+
+    private func waitForSnapshot(messageID: String) async -> RenderedMessageSnapshotMetadata? {
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            if let snapshot = await RenderedMessageCache.shared.latestSnapshotMetadata(messageId: messageID) {
+                return snapshot
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        } while Date() < deadline
+        return nil
     }
 
     private func waitForContentLoad(_ loader: GatedMessageBubbleLoader) async -> Bool {
