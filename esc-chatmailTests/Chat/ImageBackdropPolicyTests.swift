@@ -628,6 +628,54 @@ final class ImageBackdropPolicyTests: XCTestCase {
         }
     }
 
+    func testMountedGridItem_photoWithPreview_drawsThePreview() async throws {
+        func photo(_ color: UIColor, width: Int, height: Int) throws -> Data {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }.jpegData(compressionQuality: 0.8))
+        }
+        let (attachment, downloader) = try makeDownloadedAttachment(
+            localData: photo(.red, width: 4_032, height: 3_024),
+            previewData: photo(.green, width: 1_600, height: 1_200),
+            pixelSide: 4_032, mimeType: "image/jpeg"
+        )
+        let host = try mountOnDarkTranscript(
+            AttachmentGridItem(attachment: attachment, downloader: downloader, showOverlay: false, overlayCount: 0, onTap: {})
+                .frame(width: 200, height: 200)
+        )
+        await waitUntilSnapshot(of: host) { bitmap in
+            let color = bitmap.color(x: 100, y: 100)
+            return color[1] > 200 && color[0] < 30 && color[2] < 30
+        }
+    }
+
+    func testMountedGridItem_missingOrInvalidPreview_drawsOriginal() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let original = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 2_000, height: 1_000), format: format).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2_000, height: 1_000))
+        }.jpegData(compressionQuality: 0.8))
+        for missing in [true, false] {
+            let (attachment, downloader) = try makeDownloadedAttachment(
+                localData: original, previewData: Data("invalid image".utf8),
+                pixelSide: 2_000, mimeType: "image/jpeg"
+            )
+            if missing { AttachmentPaths.deleteFile(at: attachment.previewURL) }
+            let host = try mountOnDarkTranscript(
+                AttachmentGridItem(attachment: attachment, downloader: downloader, showOverlay: false, overlayCount: 0, onTap: {})
+                    .frame(width: 200, height: 200)
+            )
+            await waitUntilSnapshot(of: host) { bitmap in
+                let color = bitmap.color(x: 100, y: 100)
+                return color[0] > 200 && color[1] < 30 && color[2] < 30
+            }
+        }
+    }
+
     /// The finding end to end: a white logo over the thumbnail limit, its preview already
     /// flattened to a white JPEG, in a single-attachment bubble.
     /// Revert-check: fails if `ImageAttachmentBubble.loadThumbnail` always reads the thumbnail:
@@ -794,14 +842,15 @@ final class ImageBackdropPolicyTests: XCTestCase {
     private func makeDownloadedAttachment(
         localData: Data,
         previewData: Data?,
-        pixelSide: Int16
+        pixelSide: Int16,
+        mimeType: String = "image/png"
     ) throws -> (Attachment, AttachmentDownloader) {
         let attachmentID = "local_backdrop-test-\(UUID().uuidString)"
         attachmentIDs.append(attachmentID)
         var builder = AttachmentBuilder()
             .withId(attachmentID)
             .asImage(width: pixelSide, height: pixelSide)
-            .withMimeType("image/png")
+            .withMimeType(mimeType)
             .withFilename("logo.png")
             .downloaded()
             .withLocalURL(try write(localData))

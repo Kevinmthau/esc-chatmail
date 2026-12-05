@@ -11,8 +11,8 @@ import SwiftUI
 /// does not change when the appearance does. The single-attachment bubble reads `ImageProcessor`'s
 /// thumbnail, which keeps an image within its size limit byte for byte, transparency included.
 /// It reads the original when that thumbnail flattened the image onto white, which would leave
-/// this policy nothing to find (`ImageProcessor.thumbnailFlattensTransparency`). The grid reads
-/// the original, at any size.
+/// this policy nothing to find (`ImageProcessor.thumbnailFlattensTransparency`). The grid uses
+/// the same preview and original selection.
 enum ImageBackdropPolicy: Equatable {
     /// Reads as an opaque picture, or holds mid-tone content that shows on either background;
     /// whatever is already behind it stays. A round headshot or a colorful logo floated fine on

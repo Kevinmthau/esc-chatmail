@@ -190,6 +190,25 @@ actor AttachmentCacheActor: MemoryWarningHandler {
         return result
     }
 
+    /// The grid prefers a preview, but a stale or invalid preview path must not hide an
+    /// available original. Keep both attempts in the same account generation.
+    func loadGridPreview(
+        for attachmentId: String, messageId: String?, previewPath: String?,
+        localPath: String?, targetSize: CGSize, decodeSize: ThumbnailDecodeSize?
+    ) async -> PlatformImage? {
+        guard let generation = captureAccountGeneration() else { return nil }
+        let preview = await loadThumbnail(
+            for: attachmentId, messageId: messageId, from: previewPath, decodeSize: decodeSize
+        )
+        guard !Task.isCancelled, isAccountGenerationCurrent(generation) else { return nil }
+        if let preview { return preview }
+        let original = await loadDownsampledImage(
+            for: attachmentId, messageId: messageId, from: localPath, targetSize: targetSize
+        )
+        guard !Task.isCancelled, isAccountGenerationCurrent(generation) else { return nil }
+        return original
+    }
+
     // MARK: - Video Thumbnail Loading
 
     /// Extracts and caches a poster frame for a video attachment. Routed
@@ -419,7 +438,13 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             return nil
         }
 
-        let maxDimensionInPixels = max(targetSize.width, targetSize.height) * scale
+        let shownSize = ImageProcessor.orientedPixelSize(of: imageSource) ?? sourcePixelSize
+        let sourceLongerSide = max(shownSize.width, shownSize.height)
+        let covering = max(
+            sourceLongerSide * targetSize.width * scale / shownSize.width,
+            sourceLongerSide * targetSize.height * scale / shownSize.height
+        )
+        let maxDimensionInPixels = min(covering.rounded(.up), sourceLongerSide)
         guard maxDimensionInPixels > 0, maxDimensionInPixels.isFinite else {
             return nil
         }

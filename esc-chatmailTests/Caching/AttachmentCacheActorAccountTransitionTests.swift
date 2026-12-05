@@ -160,6 +160,37 @@ final class AttachmentCacheActorAccountTransitionTests: XCTestCase {
         )
     }
 
+    func testGridPreview_doesNotFallBackAcrossAccountTransition() async throws {
+        let id = "local_\(UUID().uuidString)"
+        let path = AttachmentPaths.originalPath(idOrUUID: id, ext: "png")
+        AttachmentPaths.setupDirectories()
+        XCTAssertTrue(AttachmentPaths.saveData(try XCTUnwrap(Self.imageData(color: .red)), to: path))
+        defer { AttachmentPaths.deleteFile(at: path) }
+        let target = CGSize(width: 100, height: 100)
+        let fixture = await AttachmentCacheActor().loadDownsampledImage(for: id, from: path, targetSize: target)
+        XCTAssertNotNil(fixture, "The original must be readable and decodable")
+        let loader = SuspendedAttachmentCacheLoader(result: nil)
+        let cache = AttachmentCacheActor(loadAttachmentData: { path in await loader.load(path) })
+        let task = Task {
+            await cache.loadGridPreview(
+                for: id, messageId: nil, previewPath: "preview-path", localPath: path,
+                targetSize: target, decodeSize: nil
+            )
+        }
+        await loader.waitUntilStarted()
+        await cache.closeAdmission()
+        await cache.reopenAdmission()
+        await loader.release()
+        let image = await task.value
+        XCTAssertNil(image)
+
+        // A post-fallback generation check alone hides the returned image but can leave the
+        // old original cached in the new generation. Removing the file exposes that cache hit.
+        AttachmentPaths.deleteFile(at: path)
+        let cachedOriginal = await cache.loadDownsampledImage(for: id, from: path, targetSize: target)
+        XCTAssertNil(cachedOriginal, "The retired load must not cache the original in the new account")
+    }
+
     /// Revert-check: fails if `handleMemoryWarning()` goes back to retiring the account
     /// generation (i.e. if `clearCache(level:)` bumps `accountGeneration` again, or if
     /// `handleMemoryWarning()` is repointed at `clearForAccountTransition()`). Ordinary

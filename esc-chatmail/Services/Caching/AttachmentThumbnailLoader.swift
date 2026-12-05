@@ -61,6 +61,10 @@ final class AttachmentThumbnailLoader: ObservableObject {
             previewPath: String?,
             decodeSize: ThumbnailDecodeSize?
         )
+        case gridPreview(
+            attachmentId: String, messageId: String?, previewPath: String?, localPath: String?,
+            targetSize: CGSize, decodeSize: ThumbnailDecodeSize?
+        )
         case downsampled(
             attachmentId: String,
             messageId: String?,
@@ -151,6 +155,31 @@ final class AttachmentThumbnailLoader: ObservableObject {
                 messageId: messageId,
                 from: previewPath,
                 decodeSize: decodeSize
+            )
+            guard !Task.isCancelled else { return }
+            await publish(loadedImage)
+        }
+    }
+
+    /// Prefer the stored preview, falling back asynchronously to the original if it cannot decode.
+    func loadGridPreview(
+        attachmentId: String?, messageId: String?, previewPath: String?, localPath: String?,
+        targetSize: CGSize, decodeSize: ThumbnailDecodeSize?
+    ) {
+        guard let attachmentId else { reset(); return }
+        isShown = true
+        let request = LoadRequest.gridPreview(
+            attachmentId: attachmentId, messageId: messageId, previewPath: previewPath,
+            localPath: localPath, targetSize: targetSize, decodeSize: decodeSize
+        )
+        prepare(for: request)
+        guard image == nil, !isLoading else { return }
+        loadTask?.cancel()
+        isLoading = true
+        loadTask = Task {
+            let loadedImage = await cache.loadGridPreview(
+                for: attachmentId, messageId: messageId, previewPath: previewPath,
+                localPath: localPath, targetSize: targetSize, decodeSize: decodeSize
             )
             guard !Task.isCancelled else { return }
             await publish(loadedImage)
