@@ -95,7 +95,7 @@ final class MacComposeRecipientFieldTests: XCTestCase {
         contact.givenName = "Bob"
         contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "bob@example.com" as NSString)]
         model.autocompleteService.clearAutocomplete()
-        model.autocompleteService.autocompleteContacts = [.init(from: contact)]
+        model.autocompleteService.autocompleteContacts = [.init(cardIdentifier: contact.identifier, displayName: "Bob", email: "bob@example.com", imageData: nil)]
         model.autocompleteService.showAutocomplete = true
         host.settle()
 
@@ -148,15 +148,14 @@ func makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator) -> Co
         keychainService: MockKeychainService(),
         outboundMessageCoordinator: coordinator
     ).makeComposeDependencies()
-    let contacts = ContactsService()
+    let contacts = ContactsResolver(authorizationStatusProvider: { .denied }, notificationCenter: NotificationCenter())
     // Searching while typing can only return empty. The suggestion test supplies its
     // one in-memory match explicitly, regardless of Contacts permission on the host.
-    contacts.authorizationStatus = .denied
     return ComposeViewModel(dependencies: ComposeDependencies(
         storage: base.storage,
         messaging: base.messaging,
         makeRecipientManager: base.makeRecipientManager,
-        makeContactAutocompleteService: { ContactAutocompleteService(contactsService: contacts) },
+        makeContactAutocompleteService: { ContactAutocompleteService(resolver: contacts) },
         makeComposeAttachmentManager: base.makeComposeAttachmentManager,
         currentAccountEmail: { nil }
     ))

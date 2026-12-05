@@ -581,6 +581,16 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(Array(try XCTUnwrap(restored.viewModel.recipients.first).email.utf8), Array(address.utf8))
     }
 
+    func testReopenedDraft_preservesThePickedAddressSpelling() throws {
+        let sheet = makeSheet()
+        sheet.viewModel.addPickedContact(email: "Second@Example.com", displayName: "Contact")
+        sheet.viewModel.body = "Hello"
+        try store.save(sheet.viewModel.currentDraftSnapshot(), attachments: [], draftID: sheet.viewModel.draftID)
+        let restored = try makeSheet(restoring: XCTUnwrap(store.loadNewest()))
+        restored.viewModel.setupForMode()
+        XCTAssertEqual(restored.viewModel.recipients.map(\.email), ["Second@Example.com"])
+    }
+
     /// A re-opened draft fills its sheet, attachments included, and all of it counts as the
     /// user's, so it keeps being saved and Cancel asks on the Mac.
     func testReopenedDraft_fillsTheSheet_asTheUsersOwn() throws {

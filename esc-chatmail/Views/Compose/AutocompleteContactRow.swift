@@ -30,11 +30,11 @@ enum AutocompleteContactRowMetrics {
 /// also reached as a plain value (`ComposeView` reads `autocompleteOverlay` off it), where
 /// a `@ScaledMetric` would never be installed and would keep its default size.
 struct AutocompleteContactRow: View {
-    let contact: ContactsService.ContactMatch
+    let contact: ContactSuggestion
 
     @ScaledMetric(relativeTo: .body) private var scaledAvatarSize: CGFloat = AutocompleteContactRowMetrics.avatarSize
 
-    init(contact: ContactsService.ContactMatch) {
+    init(contact: ContactSuggestion) {
         self.contact = contact
     }
 
@@ -52,7 +52,7 @@ struct AutocompleteContactRow: View {
                     .foregroundColor(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(contact.primaryEmail)
+                Text(contact.email)
                     .font(AutocompleteContactRowMetrics.emailFont)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -68,14 +68,7 @@ struct AutocompleteContactRow: View {
 
     @ViewBuilder
     private var avatar: some View {
-        if let imageData = contact.imageData,
-           let image = PlatformImage(data: imageData) {
-            Image(platformImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: avatarSize, height: avatarSize)
-                .clipShape(Circle())
-        } else {
+        CachedAsyncImage(imageData: contact.imageData, size: avatarSize, showsProgressWhileLoading: false) {
             ZStack {
                 Circle()
                     .fill(Color.systemGray4)

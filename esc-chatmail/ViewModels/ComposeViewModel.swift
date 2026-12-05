@@ -114,7 +114,7 @@ final class ComposeViewModel: ObservableObject {
     }
     var attachments: [Attachment] { attachmentManager.attachments }
     var isImportingAttachments: Bool { attachmentManager.isImportingAttachments }
-    var autocompleteContacts: [ContactsService.ContactMatch] { autocompleteService.autocompleteContacts }
+    var autocompleteContacts: [ContactSuggestion] { autocompleteService.autocompleteContacts }
     var showAutocomplete: Bool { autocompleteService.showAutocomplete }
     var isForwardMode: Bool {
         if case .forward = mode { return true }
@@ -408,16 +408,18 @@ final class ComposeViewModel: ObservableObject {
         guard !isSending, !hasDiscarded else { return }
         addRecipientFromInput()
         if RecipientInputPolicy.classify(email, recipients: recipients) != .alreadyRecipient {
-            recipientManager.addRecipient(email: email, displayName: displayName)
+            recipientManager.addRecipient(email: email, displayName: displayName, preserveAddressCase: true)
         }
         recipientInput = ""
         clearAutocomplete()
     }
 
-    func selectContact(_ contact: ContactsService.ContactMatch, email: String? = nil) {
-        guard !isSending else { return }
-        let result = autocompleteService.selectContact(contact, email: email)
-        recipientManager.addRecipient(email: result.email, displayName: result.displayName)
+    func selectContact(_ contact: ContactSuggestion) {
+        guard !isSending, !hasDiscarded else { return }
+        guard let result = autocompleteService.selectContact(contact) else { return }
+        if RecipientInputPolicy.classify(result.email, recipients: recipients) != .alreadyRecipient {
+            recipientManager.addRecipient(email: result.email, displayName: result.displayName, preserveAddressCase: true)
+        }
         recipientManager.recipientInput = ""
     }
 
@@ -674,7 +676,7 @@ final class ComposeViewModel: ObservableObject {
         subject = snapshot.subject
         body = snapshot.body
         for recipient in snapshot.recipients {
-            recipientManager.addRecipient(email: recipient.email, displayName: recipient.displayName)
+            recipientManager.addRecipient(email: recipient.email, displayName: recipient.displayName, preserveAddressCase: true)
         }
         recipientManager.recipientInput = snapshot.recipientInput
         if let forward = snapshot.forward {

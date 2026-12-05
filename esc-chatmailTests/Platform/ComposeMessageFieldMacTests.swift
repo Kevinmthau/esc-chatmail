@@ -233,7 +233,9 @@ final class ComposeMessageFieldMacTests: XCTestCase {
 
         let contact = CNMutableContact()
         contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "friend@example.com" as NSString)]
-        h.model.selectContact(.init(from: contact))
+        let suggestion = ContactSuggestion(cardIdentifier: contact.identifier, displayName: "friend@example.com", email: "friend@example.com", imageData: nil)
+        h.model.autocompleteService.autocompleteContacts = [suggestion]
+        h.model.selectContact(suggestion)
         // A shortcut can arrive before the field redraws with the prefix cleared.
         let sent = expectation(description: "Chosen recipient admitted")
         h.actions.onSendSuccess = { sent.fulfill() }

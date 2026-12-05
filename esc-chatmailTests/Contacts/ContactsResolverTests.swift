@@ -80,6 +80,22 @@ final class ContactsResolverTests: XCTestCase {
         XCTAssertEqual(statuses, Array(repeating: .authorized, count: 5))
     }
 
+    @MainActor
+    func testComposeAutocomplete_sharesTheResolverPermissionRequest() async {
+        let auth = AuthorizationStateBox(.notDetermined)
+        let resolver = ContactsResolver(authorizationStatusProvider: { auth.status }, accessRequester: {
+            auth.recordRequest()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            auth.set(.authorized)
+            return true
+        }, contactReader: CountingContactStore(contacts: []), notificationCenter: NotificationCenter())
+        let service = ContactAutocompleteService(resolver: resolver)
+        await service.requestAccess()
+        XCTAssertEqual(auth.requestCount, 1)
+        _ = await resolver.requestAccessIfNeeded()
+        XCTAssertEqual(auth.requestCount, 1)
+    }
+
     func testRequestAccessIfNeededSkipsRequestWhenAlreadyDetermined() async {
         let authState = AuthorizationStateBox(.denied)
         let resolver = ContactsResolver(
@@ -402,6 +418,433 @@ final class ContactsResolverTests: XCTestCase {
 
     // MARK: - The email index (contacts-person#2, scalability step 13)
 
+    func testComposeSuggestions_eightQueriesUseOnePhotoFreeWalkAndBatchOnlyMissingCards() async throws {
+        let alice = Self.photoCard("Alice", "first@example.com", photo: Data([1]))
+        let store = CountingContactStore(contacts: [alice, Self.card("Bob", "bob@example.com")])
+        let resolver = makeResolver(store: store)
+        var previous: ContactsResolver.SuggestionResult?
+        var fetched = Set<String>()
+        var durations: [Double] = []
+        for _ in 0..<8 {
+            let start = Date()
+            let result = await resolver.composeSuggestions(matching: "ali", cachedGeneration: previous?.contactsGeneration,
+                cachedAccount: previous?.accountGeneration, cachedIdentifiers: fetched)
+            durations.append(Date().timeIntervalSince(start) * 1_000)
+            let value = try XCTUnwrap(result)
+            fetched.formUnion(value.fetchedIdentifiers)
+            previous = value
+            XCTAssertEqual(value.suggestions.map(\.email), ["first@example.com"])
+        }
+        XCTAssertEqual(store.enumerationCount, 1)
+        XCTAssertEqual(store.identifierReadCount, 1)
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey, CNContactNamePrefixKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactPreviousFamilyNameKey, CNContactNameSuffixKey]])
+        print("Synthetic two-card suggestion timings (ms): \(durations); thumbnail batch: 1 card; walks: \(store.enumerationCount)")
+    }
+
+    func testComposeSuggestions_syntheticTwoThousandCardTiming() async throws {
+        // Synthetic cards adapted from the review's in-memory autocomplete fixture.
+        let cards = (0..<2_000).map { index in
+            Self.card("Person \(index)", "person\(index)@example.com", familyName: "Example")
+        }
+        let store = CountingContactStore(contacts: cards)
+        let resolver = makeResolver(store: store)
+        var result: ContactsResolver.SuggestionResult?
+        var fetched = Set<String>()
+        var durations: [Double] = []
+        for query in ["person 1999", "person 1998", "person 1997", "person 1996", "person 1995", "person 1994", "person 1993", "person 1992"] {
+            let start = Date()
+            let value = await resolver.composeSuggestions(matching: query, cachedGeneration: result?.contactsGeneration,
+                cachedAccount: result?.accountGeneration, cachedIdentifiers: fetched)
+            durations.append(Date().timeIntervalSince(start) * 1_000)
+            result = try XCTUnwrap(value)
+            fetched.formUnion(result!.fetchedIdentifiers)
+            XCTAssertEqual(result?.suggestions.count, 1)
+        }
+        XCTAssertEqual(store.enumerationCount, 1)
+        XCTAssertEqual(store.identifierReadCount, 8)
+        print("Synthetic 2000-card cold and warm suggestion timings (ms): \(durations); thumbnail batch sizes: eight of 1; walks: \(store.enumerationCount)")
+    }
+
+    func testComposeSuggestions_nameWordsAndSecondAddressUseListedSpelling() async throws {
+        let contact = CNMutableContact()
+        contact.givenName = "José"
+        contact.familyName = "Smith"
+        contact.emailAddresses = [
+            CNLabeledValue(label: nil, value: "First@example.com" as NSString),
+            CNLabeledValue(label: nil, value: "Second@Example.com" as NSString)
+        ]
+        let organization = CNMutableContact()
+        organization.organizationName = "Acme Supply"
+        organization.emailAddresses = [CNLabeledValue(label: nil, value: "sales@example.com" as NSString)]
+        let nameless = Self.card("", "nobody@example.com")
+        let phoneOnly = CNMutableContact()
+        phoneOnly.givenName = "Jose Phone"
+        let store = CountingContactStore(contacts: [contact, organization, nameless, phoneOnly])
+        let resolver = makeResolver(store: store)
+        func search(_ query: String) async throws -> [ContactSuggestion] {
+            let result = await resolver.composeSuggestions(matching: query, cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+            return try XCTUnwrap(result).suggestions
+        }
+        let name = try await search("smi jos")
+        XCTAssertEqual(name.map(\.email), ["First@example.com", "Second@Example.com"])
+        XCTAssertEqual(name.map(\.displayName), ["José Smith", "José Smith"])
+        let partialName = try await search("smi nobody")
+        XCTAssertTrue(partialName.isEmpty)
+        let insideWord = try await search("mit")
+        XCTAssertTrue(insideWord.isEmpty)
+        let second = try await search("second@")
+        XCTAssertEqual(second.map(\.email), ["Second@Example.com"])
+        XCTAssertEqual(second.first?.cardIdentifier, contact.identifier)
+        let org = try await search("ac su")
+        XCTAssertEqual(org.map(\.email), ["sales@example.com"])
+        let noName = try await search("nobody@")
+        XCTAssertEqual(noName.first?.displayName, "nobody@example.com")
+        let phoneName = try await search("jose")
+        XCTAssertEqual(phoneName.map(\.email), ["First@example.com", "Second@Example.com"])
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    func testComposeSuggestions_nativeJoinedNamesMatchBothComponentsInEitherOrder() async throws {
+        for (family, given) in [("山田", "太郎"), ("张", "伟"), ("김", "민수")] {
+            let card = CNMutableContact()
+            card.familyName = family
+            card.givenName = given
+            card.phoneticGivenName = "SyntheticPhonetic"
+            card.organizationName = "Synthetic Organization"
+            card.emailAddresses = [CNLabeledValue(label: nil, value: "Chosen@Example.com" as NSString)]
+            let store = CountingContactStore(contacts: [card])
+            let index = try ContactEmailIndex(generation: 0, reading: store)
+            let displayName = try XCTUnwrap(CNContactFormatter.string(from: card, style: .fullName))
+            XCTAssertEqual(index.suggestions(matching: displayName).map(\.email), ["Chosen@Example.com"])
+            for query in [family, given, String(given.prefix(1)), "\(family) \(given)", "\(given) \(family)"] {
+                let result = index.suggestions(matching: query)
+                XCTAssertEqual(result.map(\.email), ["Chosen@Example.com"], query)
+                XCTAssertEqual(result.first?.displayName, displayName, query)
+            }
+            XCTAssertTrue(index.suggestions(matching: "SyntheticPhonetic").isEmpty)
+            XCTAssertEqual(index.suggestions(matching: "synt org").map(\.email), ["Chosen@Example.com"])
+            XCTAssertEqual(index.suggestions(matching: "chosen@").map(\.email), ["Chosen@Example.com"])
+            XCTAssertEqual(index.addresses(ofCardsNamedLike: given).contains("chosen@example.com"), displayName.contains(given))
+            let reversed = "\(given) \(family)"
+            XCTAssertEqual(index.addresses(ofCardsNamedLike: reversed).contains("chosen@example.com"), displayName.contains(reversed))
+        }
+    }
+
+    func testComposeSuggestions_joinedFormatterStillMatchesSeparateComponents() throws {
+        let card = CNMutableContact()
+        card.familyName = "山田"
+        card.givenName = "太郎"
+        card.emailAddresses = [CNLabeledValue(label: nil, value: "Chosen@Example.com" as NSString)]
+        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [card]), formatFullName: { _ in "山田太郎" })
+        for query in ["太郎", "山田 太郎", "太郎 山田"] {
+            XCTAssertEqual(index.suggestions(matching: query).map(\.email), ["Chosen@Example.com"])
+            XCTAssertEqual(index.suggestions(matching: query).first?.displayName, "山田太郎")
+        }
+        XCTAssertTrue(index.suggestions(matching: "郎").isEmpty)
+    }
+
+    func testComposeSuggestions_validateOnlyMatchingCandidatesAndKeepValidDuplicate() throws {
+        let malformed = CNMutableContact()
+        malformed.givenName = "Alice"
+        malformed.emailAddresses = [CNLabeledValue(label: nil, value: "a..b@gmail.com" as NSString),
+                                    CNLabeledValue(label: nil, value: "a.b@gmail.com" as NSString)]
+        let other = Self.card("Other", "other@example.com")
+        let store = CountingContactStore(contacts: [malformed, other])
+        var validated: [String] = []
+        let index = try ContactEmailIndex(generation: 0, reading: store, validateAddress: { address in
+            validated.append(address)
+            return EmailValidator.isValid(address)
+        })
+        _ = index.addresses(ofCardsNamedLike: "alice")
+        XCTAssertTrue(validated.isEmpty, "Inbox name lookup does not validate compose addresses")
+        XCTAssertFalse(index.hasComposeNameWords)
+        let result = index.suggestions(matching: "alice")
+        XCTAssertTrue(index.hasComposeNameWords)
+        XCTAssertEqual(validated, ["a..b@gmail.com", "a.b@gmail.com"])
+        XCTAssertEqual(result.map(\.email), ["a.b@gmail.com"])
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
+    func testComposeSuggestions_syntheticTwentyThousandCardTiming() throws {
+        // In-memory cards and query shapes adapted from the independent synthetic replay.
+        let cards = (0..<20_000).map { index in
+            Self.card("Fixture", "row\(index)@storea.invalid", familyName: "\(index)")
+        } + [Self.card("Alex", "Work-Needle@storea.invalid", familyName: "Quasar")]
+        let store = CountingContactStore(contacts: cards)
+        let start = DispatchTime.now().uptimeNanoseconds
+        var validations = 0
+        let index = try ContactEmailIndex(generation: 0, reading: store, validateAddress: { address in
+            validations += 1
+            return EmailValidator.isValid(address)
+        })
+        var durations: [Double] = []
+        var validationCounts: [Int] = []
+        let queries = ["alex", "work-needle", "fixture 100", "atelier", "orbital", "phoneonly", "rank", "quasar"]
+        for (offset, query) in queries.enumerated() {
+            let queryStart = offset == 0 ? start : DispatchTime.now().uptimeNanoseconds
+            let validationsBefore = validations
+            _ = index.suggestions(matching: query)
+            durations.append(Double(DispatchTime.now().uptimeNanoseconds - queryStart) / 1_000_000)
+            validationCounts.append(validations - validationsBefore)
+        }
+        XCTAssertEqual(store.enumerationCount, 1)
+        XCTAssertEqual(validationCounts.first, 1)
+        print("Synthetic 20001-card index-only cold and warm timings (ms): \(durations); validations: \(validationCounts)")
+    }
+
+    func testComposeSuggestions_nameMatchesPrecedeAddressMatches() async throws {
+        let addressMatch = Self.card("Other", "alice@example.com")
+        let nameMatch = Self.card("Alice", "other@example.com")
+        let resolver = makeResolver(store: CountingContactStore(contacts: [addressMatch, nameMatch]))
+        let result = await resolver.composeSuggestions(matching: "alice", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        XCTAssertEqual(result?.suggestions.map(\.email), ["other@example.com", "alice@example.com"])
+    }
+
+    func testComposeSuggestions_nameMatchWinsNormalizedCollisionAfterInvalidCandidate() throws {
+        let addressCard = Self.card("Other", "firstlast+alice@gmail.com")
+        let nameCard = CNMutableContact()
+        nameCard.givenName = "Alice"
+        nameCard.emailAddresses = [CNLabeledValue(label: nil, value: "first..last@gmail.com" as NSString),
+                                   CNLabeledValue(label: nil, value: "First.Last@gmail.com" as NSString)]
+        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [addressCard, nameCard]))
+        let result = index.suggestions(matching: "alice")
+        XCTAssertEqual(result.map(\.email), ["First.Last@gmail.com"])
+        XCTAssertEqual(result.first?.displayName, "Alice")
+        XCTAssertEqual(result.first?.cardIdentifier, nameCard.identifier)
+    }
+
+    func testComposeSuggestions_invalidationAuthorizationAndAccountClosureRejectOldResults() async throws {
+        let center = NotificationCenter()
+        let auth = AuthorizationStateBox(.authorized)
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        let resolver = makeResolver(store: store, status: { auth.status }, notificationCenter: center)
+        let oldValue = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let old = try XCTUnwrap(oldValue)
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        let currentAfterChange = await resolver.suggestionResultIsCurrent(old)
+        XCTAssertFalse(currentAfterChange)
+        let freshValue = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let fresh = try XCTUnwrap(freshValue)
+        XCTAssertEqual(store.enumerationCount, 2)
+        auth.set(.denied)
+        let currentAfterDenial = await resolver.suggestionResultIsCurrent(fresh)
+        let denied = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        XCTAssertFalse(currentAfterDenial)
+        XCTAssertNil(denied)
+        auth.set(.authorized)
+        let lastValue = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let last = try XCTUnwrap(lastValue)
+        await resolver.closeAccountWorkAndClear()
+        let currentAfterClose = await resolver.suggestionResultIsCurrent(last)
+        XCTAssertFalse(currentAfterClose)
+    }
+
+    func testComposeSuggestions_cancelledWalkDoesNotPublishOrCachePartialIndex() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com"), Self.card("Bob", "bob@example.com")])
+        let entered = expectation(description: "walk entered")
+        let release = DispatchSemaphore(value: 0)
+        store.onVisit = { index in
+            if index == 0 { entered.fulfill(); release.wait() }
+        }
+        let resolver = makeResolver(store: store)
+        let task = Task { await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: []) }
+        await fulfillment(of: [entered], timeout: 5)
+        task.cancel()
+        release.signal()
+        let result = await task.value
+        XCTAssertNil(result)
+        let held = await resolver.holdsEmailIndex
+        XCTAssertFalse(held)
+    }
+
+    func testComposeSuggestions_changeDuringWalkDropsTheAnswer() async {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        store.onEnumerate = { center.post(name: .CNContactStoreDidChange, object: nil) }
+        let resolver = makeResolver(store: store, notificationCenter: center)
+        let result = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        XCTAssertNil(result)
+    }
+
+    func testComposeSuggestions_deduplicatesAfterMatchingListedAddresses() async throws {
+        let card = CNMutableContact()
+        card.givenName = "Alias"
+        card.emailAddresses = [CNLabeledValue(label: nil, value: "first.last@gmail.com" as NSString),
+                               CNLabeledValue(label: nil, value: "firstlast+work@gmail.com" as NSString)]
+        let resolver = makeResolver(store: CountingContactStore(contacts: [card]))
+        let byName = await resolver.composeSuggestions(matching: "alias", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let byAddress = await resolver.composeSuggestions(matching: "+work", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        XCTAssertEqual(byName?.suggestions.map(\.email), ["first.last@gmail.com"])
+        XCTAssertEqual(byAddress?.suggestions.map(\.email), ["firstlast+work@gmail.com"])
+    }
+
+    func testComposeSuggestions_photoFailureKeepsSuggestionsAndRetries() async throws {
+        let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+        store.failsIdentifierRead = true
+        let resolver = makeResolver(store: store)
+        let firstValue = await resolver.composeSuggestions(matching: "alice", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let first = try XCTUnwrap(firstValue)
+        XCTAssertEqual(first.suggestions.map(\.email), ["alice@example.com"])
+        XCTAssertTrue(first.fetchedIdentifiers.isEmpty)
+        store.failsIdentifierRead = false
+        let second = await resolver.composeSuggestions(matching: "alice", cachedGeneration: first.contactsGeneration,
+            cachedAccount: first.accountGeneration, cachedIdentifiers: first.fetchedIdentifiers)
+        XCTAssertEqual(second?.photos.count, 1)
+        XCTAssertEqual(store.identifierReadCount, 2)
+    }
+
+    func testComposeSuggestions_limitedAccessRewalksAndRefetchesPhotos() async throws {
+        #if os(iOS)
+        guard #available(iOS 18.0, *) else { throw XCTSkip("Limited access needs iOS 18") }
+        let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+        let resolver = makeResolver(store: store, status: { .limited })
+        let firstValue = await resolver.composeSuggestions(matching: "ali", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        let first = try XCTUnwrap(firstValue)
+        let second = await resolver.composeSuggestions(matching: "ali", cachedGeneration: first.contactsGeneration,
+            cachedAccount: first.accountGeneration, cachedIdentifiers: first.fetchedIdentifiers)
+        XCTAssertEqual(second?.suggestions.count, 1)
+        XCTAssertEqual(store.enumerationCount, 2)
+        XCTAssertEqual(store.identifierReadCount, 2)
+        #endif
+    }
+
+    @MainActor
+    func testComposeAutocomplete_supersededWalkPublishesOnlyLatestQuery() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com"), Self.card("Bob", "bob@example.com")])
+        let entered = expectation(description: "first walk entered")
+        let release = DispatchSemaphore(value: 0)
+        store.onEnumerate = { entered.fulfill(); release.wait() }
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store))
+        service.searchContacts(query: "alice")
+        await fulfillment(of: [entered], timeout: 5)
+        service.searchContacts(query: "bob")
+        store.onEnumerate = nil
+        release.signal()
+        for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["bob@example.com"])
+        XCTAssertTrue(service.showAutocomplete)
+    }
+
+    @MainActor
+    func testComposeAutocomplete_accountCloseRejectsPublishedSuggestion() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        let resolver = makeResolver(store: store)
+        let service = ContactAutocompleteService(resolver: resolver)
+        service.searchContacts(query: "alice")
+        for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let suggestion = try XCTUnwrap(service.autocompleteContacts.first)
+        await resolver.closeAccountWorkAndClear()
+        XCTAssertFalse(service.showAutocomplete)
+        XCTAssertTrue(service.autocompleteContacts.isEmpty)
+        XCTAssertNil(service.selectContact(suggestion))
+        XCTAssertTrue(service.autocompleteContacts.isEmpty)
+        await resolver.reopenAccountWork()
+        service.searchContacts(query: "alice")
+        for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["alice@example.com"])
+    }
+
+    @MainActor
+    func testComposeAutocomplete_authorizationChangeHidesAndRejectsPublishedRow() async throws {
+        #if os(iOS)
+        var statuses: [CNAuthorizationStatus] = [.denied]
+        if #available(iOS 18.0, *) { statuses.append(.limited) }
+        #else
+        let statuses: [CNAuthorizationStatus] = [.denied]
+        #endif
+        for withdrawn in statuses {
+            let auth = AuthorizationStateBox(.authorized)
+            let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+            let resolver = makeResolver(store: store, status: { auth.status })
+            let service = ContactAutocompleteService(resolver: resolver)
+            service.searchContacts(query: "alice")
+            for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            let suggestion = try XCTUnwrap(service.autocompleteContacts.first)
+            XCTAssertTrue(service.showAutocomplete)
+            XCTAssertEqual(suggestion.imageData, Data([1]))
+            auth.set(withdrawn)
+            XCTAssertFalse(service.showAutocomplete)
+            XCTAssertTrue(service.autocompleteContacts.isEmpty)
+            XCTAssertNil(service.selectContact(suggestion))
+            service.searchContacts(query: "alice")
+            XCTAssertNil(service.selectContact(suggestion))
+        }
+    }
+
+    @MainActor
+    func testComposeAutocomplete_storeChangeHidesPublishedRowBeforeBroadcast() async throws {
+        let center = NotificationCenter()
+        let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+        let resolver = makeResolver(store: store, notificationCenter: center)
+        let service = ContactAutocompleteService(resolver: resolver)
+        service.searchContacts(query: "alice")
+        for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let suggestion = try XCTUnwrap(service.autocompleteContacts.first)
+        XCTAssertTrue(service.showAutocomplete)
+        center.post(name: .CNContactStoreDidChange, object: nil)
+        XCTAssertFalse(service.showAutocomplete)
+        XCTAssertTrue(service.autocompleteContacts.isEmpty)
+        XCTAssertNil(service.selectContact(suggestion))
+    }
+
+    @MainActor
+    func testComposeAutocomplete_authorizationChangeDuringWalkPublishesNothing() async throws {
+        let auth = AuthorizationStateBox(.authorized)
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        let entered = expectation(description: "walk entered")
+        let release = DispatchSemaphore(value: 0)
+        store.onEnumerate = { entered.fulfill(); release.wait() }
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store, status: { auth.status }))
+        let previous = ContactSuggestion(cardIdentifier: "previous", displayName: "Previous", email: "previous@example.com", imageData: Data([1]))
+        service.autocompleteContacts = [previous]
+        service.showAutocomplete = true
+        XCTAssertTrue(service.showAutocomplete)
+        XCTAssertEqual(service.autocompleteContacts.first?.imageData, Data([1]))
+        service.searchContacts(query: "alice")
+        await fulfillment(of: [entered], timeout: 5)
+        auth.set(.denied)
+        release.signal()
+        let pending = try XCTUnwrap(service.pendingSearch)
+        await pending.value
+        XCTAssertTrue(service.autocompleteContacts.isEmpty)
+        XCTAssertFalse(service.showAutocomplete)
+        XCTAssertNil(service.selectContact(previous))
+    }
+
+    func testComposeSuggestions_authorizationChangeDuringWalkReturnsNothing() async {
+        let auth = AuthorizationStateBox(.authorized)
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        store.onEnumerate = { auth.set(.denied) }
+        let resolver = makeResolver(store: store, status: { auth.status })
+        let result = await resolver.composeSuggestions(matching: "alice", cachedGeneration: nil, cachedAccount: nil, cachedIdentifiers: [])
+        XCTAssertNil(result)
+    }
+
+    @MainActor
+    func testComposeAutocomplete_reusesPhotoForTheSameCardInTheSheet() async throws {
+        let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store))
+        for query in ["alice", "ali"] {
+            service.searchContacts(query: query)
+            for _ in 0..<30 where service.autocompleteContacts.isEmpty {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            XCTAssertEqual(service.autocompleteContacts.first?.imageData, Data([1]))
+        }
+        XCTAssertEqual(store.identifierReadCount, 1)
+        XCTAssertEqual(store.enumerationCount, 1)
+    }
+
     /// Two Gmail addresses on no card: the predicate matches neither, and one walk of the
     /// address book answers both. Until 2026-11-28 each miss walked it again.
     // Revert-check: the `emailIndex.generation == generation` return in
@@ -428,7 +871,7 @@ final class ContactsResolverTests: XCTestCase {
 
         _ = await resolver.lookup(email: "first.miss@gmail.com")
 
-        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey, CNContactNamePrefixKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactPreviousFamilyNameKey, CNContactNameSuffixKey]])
     }
 
     /// A batch of more than ten photos reads the cards the email index names, by
@@ -449,7 +892,7 @@ final class ContactsResolverTests: XCTestCase {
         )
 
         XCTAssertEqual(photos, [shared: Data([0x02])])
-        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey]])
+        XCTAssertEqual(store.enumeratedKeys, [[CNContactIdentifierKey, CNContactEmailAddressesKey, CNContactOrganizationNameKey, CNContactNamePrefixKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactPreviousFamilyNameKey, CNContactNameSuffixKey]])
         XCTAssertEqual(store.identifierReadCount, 1)
     }
 
@@ -681,7 +1124,7 @@ final class ContactsResolverTests: XCTestCase {
 /// walk visits the cards in the order they were given.
 ///
 /// `@unchecked Sendable`: `lock` guards the cards, the counts and the switches.
-private final class CountingContactStore: ContactStoreReading, @unchecked Sendable {
+final class CountingContactStore: ContactStoreReading, @unchecked Sendable {
     private let lock = NSLock()
     private var contacts: [CNContact]
     private var _predicateSearchCount = 0
@@ -690,7 +1133,9 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
     private var _identifierReadCount = 0
     private var _failsEnumeration = false
     private var _failsPredicateSearch = false
+    private var _failsIdentifierRead = false
     private var _onEnumerate: (() -> Void)?
+    private var _onVisit: ((Int) -> Void)?
 
     init(contacts: [CNContact]) {
         self.contacts = contacts
@@ -709,10 +1154,18 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
         get { lock.withLock { _failsPredicateSearch } }
         set { lock.withLock { _failsPredicateSearch = newValue } }
     }
+    var failsIdentifierRead: Bool {
+        get { lock.withLock { _failsIdentifierRead } }
+        set { lock.withLock { _failsIdentifierRead = newValue } }
+    }
     /// Run inside each walk, before it visits any card.
     var onEnumerate: (() -> Void)? {
         get { lock.withLock { _onEnumerate } }
         set { lock.withLock { _onEnumerate = newValue } }
+    }
+    var onVisit: ((Int) -> Void)? {
+        get { lock.withLock { _onVisit } }
+        set { lock.withLock { _onVisit = newValue } }
     }
 
     func add(_ contact: CNContact) {
@@ -737,25 +1190,27 @@ private final class CountingContactStore: ContactStoreReading, @unchecked Sendab
     }
 
     func enumerateContacts(keysToFetch: [CNKeyDescriptor], _ body: (CNContact) -> Bool) throws {
-        let (all, fails, hook) = lock.withLock { () -> ([CNContact], Bool, (() -> Void)?) in
+        let (all, fails, hook, visit) = lock.withLock { () -> ([CNContact], Bool, (() -> Void)?, ((Int) -> Void)?) in
             _enumerationCount += 1
             _enumeratedKeys.append(keysToFetch.compactMap { $0 as? String })
-            return (contacts, _failsEnumeration, _onEnumerate)
+            return (contacts, _failsEnumeration, _onEnumerate, _onVisit)
         }
         hook?()
         if fails {
             throw NSError(domain: "CountingContactStore", code: 1)
         }
-        for contact in all where body(contact) {
-            return
+        for (index, contact) in all.enumerated() {
+            if body(contact) { return }
+            visit?(index)
         }
     }
 
     func contacts(withIdentifiers identifiers: [String], keysToFetch: [CNKeyDescriptor]) throws -> [CNContact] {
-        let all = lock.withLock { () -> [CNContact] in
+        let (all, fails) = lock.withLock { () -> ([CNContact], Bool) in
             _identifierReadCount += 1
-            return contacts
+            return (contacts, _failsIdentifierRead)
         }
+        if fails { throw NSError(domain: "CountingContactStore", code: 3) }
         let wanted = Set(identifiers)
         return all.filter { wanted.contains($0.identifier) }
     }
