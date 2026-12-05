@@ -94,6 +94,20 @@ final class ChatTimestampSeparatorPolicyTests: XCTestCase {
         XCTAssertEqual(label(date(2025, 12, 31, 9, 0)).day, "Dec 31, 2025")
     }
 
+    func testLabel_cachedFormatters_followLocaleAndTimeZone() {
+        let now = date(2026, 11, 12, 15, 0)
+        let message = date(2026, 11, 10, 9, 0)
+        var paris = calendar
+        paris.timeZone = TimeZone(identifier: "Europe/Paris")!
+        let english = Policy.label(for: message, now: now, calendar: calendar, locale: locale)
+        let french = Policy.label(for: message, now: now, calendar: calendar, locale: Locale(identifier: "fr_FR"))
+        let parisLabel = Policy.label(for: message, now: now, calendar: paris, locale: locale)
+        XCTAssertEqual(english.day, "Tuesday")
+        XCTAssertEqual(french.day, "mardi")
+        XCTAssertEqual(english.time.replacingOccurrences(of: "\u{202F}", with: " "), "9:00 AM")
+        XCTAssertEqual(parisLabel.time.replacingOccurrences(of: "\u{202F}", with: " "), "3:00 PM")
+    }
+
     /// "Today" and "Yesterday" are the days `now` says they are, whatever the system clock
     /// reads. A `now` years before the clock and one years after it, so neither can ever be
     /// the day the test runs on. The test above passed only on 2026-11-12, the day it was
