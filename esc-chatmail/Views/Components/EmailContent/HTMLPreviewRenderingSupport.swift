@@ -153,20 +153,69 @@ enum HTMLPreviewHeightMeasurementScript {
     }
 }
 
+/// Shared by the settle wait and final outcome. A dimensionless image can grow into the
+/// capture after loading, so its position is tested without a minimum-size floor.
+enum HTMLPreviewSnapshotPendingImageScript {
+    static func script(captureWidth: String, captureHeight: String) -> String {
+        """
+        (function(captureWidth, captureHeight) {
+            var states = new Map();
+            var root = { hidden: false, left: 0, top: 0, right: captureWidth, bottom: captureHeight };
+            function stateOf(element) {
+                var chain = [], node = element;
+                while (node && node.nodeType === 1 && !states.has(node)) {
+                    chain.push(node); node = node.parentElement;
+                }
+                var state = node && states.has(node) ? states.get(node) : root;
+                for (var i = chain.length - 1; i >= 0; i--) {
+                    var current = chain[i], style = getComputedStyle(current);
+                    var next = { hidden: state.hidden || parseFloat(style.opacity) === 0,
+                        left: state.left, top: state.top, right: state.right, bottom: state.bottom };
+                    if (!next.hidden && (style.overflowX !== 'visible' || style.overflowY !== 'visible')) {
+                        var clip = current.getBoundingClientRect();
+                        if (style.overflowX !== 'visible') {
+                            next.left = Math.max(next.left, clip.left); next.right = Math.min(next.right, clip.right);
+                        }
+                        if (style.overflowY !== 'visible') {
+                            next.top = Math.max(next.top, clip.top); next.bottom = Math.min(next.bottom, clip.bottom);
+                        }
+                    }
+                    states.set(current, next); state = next;
+                }
+                return state;
+            }
+            function overlaps(start, end, lower, upper) {
+                if (upper <= lower) { return false; }
+                return start === end ? start >= lower && start < upper : end > lower && start < upper;
+            }
+            return Array.from(document.images).some(function(image) {
+                if ((!image.currentSrc && !image.getAttribute('src')) || image.complete || !image.getClientRects().length) { return false; }
+                var rect = image.getBoundingClientRect();
+                if (!overlaps(rect.left, rect.right, 0, captureWidth) || !overlaps(rect.top, rect.bottom, 0, captureHeight)) { return false; }
+                var style = getComputedStyle(image);
+                if (style.visibility !== 'visible' || style.display === 'none' || parseFloat(style.opacity) === 0) { return false; }
+                var state = image.parentElement ? stateOf(image.parentElement) : root;
+                return !state.hidden && overlaps(rect.left, rect.right, state.left, state.right) &&
+                    overlaps(rect.top, rect.bottom, state.top, state.bottom);
+            });
+        })(\(captureWidth), \(captureHeight))
+        """
+    }
+}
+
 /// Reports the images a snapshot would capture (architecture review 2026-11,
 /// `web-content-rendering#3`): the ones that did not load, broken (`naturalWidth` 0 once complete)
 /// or not complete yet, and the `cid:` source of every one, loaded or not. Only images that show in
 /// the capture area are reported: with a `src` (lazy-loader markup with only `data-src` asks for
-/// nothing), larger than 2×2 points once clipped by any ancestor that clips (tracking pixels and
-/// spacers, which a dead tracker host leaves broken for good, would otherwise keep a card from ever
-/// being stored), with no ancestor of opacity 0, not hidden, and inside the first `captureHeight`
+/// nothing), with no ancestor of opacity 0, not hidden, and inside the first `captureHeight`
 /// points of the view at its `captureWidth`. An image that did not load is reported as
 /// `scheme://host/` for http(s), which is all `HTMLPreviewSnapshotImageOutcome` needs to know
 /// whether it was blocked on purpose, and as its scheme otherwise (a `data:` URL can be megabytes).
 /// A `cid:` image the app could not supply loads as the scheme handler's transparent stand-in, so
 /// it is not among those; its source is reported so that `CIDSchemeHandler`'s record of it counts
 /// only if it is in the capture. Each list holds at most 256 entries, past which the outcome is
-/// truncated and reads as incomplete.
+/// truncated and reads as incomplete. Broken images have a 2×2 point floor after clipping; pending
+/// images do not, because a dimensionless image may grow into the capture when it loads.
 enum HTMLPreviewSnapshotImageOutcomeScript {
     static func script(captureWidth: CGFloat, captureHeight: CGFloat) -> String {
         """
@@ -230,9 +279,6 @@ enum HTMLPreviewSnapshotImageOutcomeScript {
             for (var i = 0; i < images.length; i++) {
                 var image = images[i];
                 if (!image.getAttribute('src') && !image.currentSrc) { continue; }
-                // A pending zero-size or CID image is not covered by the broken-image size floor.
-                if (!image.complete && image.getClientRects().length > 0 &&
-                    image.getBoundingClientRect().top < captureHeight) { outcome.pending = true; }
                 // The image's own rect first: one outside the capture reads no ancestor.
                 var rect = image.getBoundingClientRect();
                 if (!isInCapture(rect.left, rect.top, rect.right, rect.bottom)) { continue; }
@@ -258,6 +304,7 @@ enum HTMLPreviewSnapshotImageOutcomeScript {
                     push(outcome.incomplete, scheme);
                 }
             }
+            outcome.pending = \(HTMLPreviewSnapshotPendingImageScript.script(captureWidth: "captureWidth", captureHeight: "captureHeight"));
             return outcome;
         })(\(Int(captureWidth.rounded())), \(Int(captureHeight.rounded())));
         """

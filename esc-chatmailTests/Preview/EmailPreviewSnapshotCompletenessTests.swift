@@ -50,6 +50,34 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         webView.stopLoading()
     }
 
+    func testPendingProbe_invisibleOrOffscreenImages_doNotBlockOrMarkIncomplete() async throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(PendingImageSchemeHandler(), forURLScheme: "cid")
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 280, height: 320), configuration: configuration)
+        let delegate = FinishReportingDelegate()
+        webView.navigationDelegate = delegate
+        let loaded = expectation(description: "loaded")
+        delegate.onFinish = { loaded.fulfill() }
+        webView.loadHTMLString("<html><head><meta name='viewport' content='width=device-width'></head><body></body></html>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 10)
+        let variants = [
+            "<img style='visibility:hidden' src='cid:hidden@example.test'>",
+            "<div style='opacity:0'><img src='cid:transparent@example.test'></div>",
+            "<div style='width:0;height:0;overflow:hidden'><img src='cid:clipped@example.test'></div>",
+            "<img style='position:absolute;left:1000px' src='cid:outside@example.test'>"
+        ]
+        for html in variants {
+            let encoded = String(data: try JSONEncoder().encode(html), encoding: .utf8)!
+            _ = try await webView.evaluateJavaScript("document.body.innerHTML = \(encoded)")
+            let pending = try await webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript)
+            XCTAssertEqual(pending as? Bool, false, html)
+            let raw = try await webView.evaluateJavaScript(HTMLPreviewSnapshotImageOutcomeScript.script(captureWidth: 280, captureHeight: 320))
+            let outcome = try XCTUnwrap(HTMLPreviewSnapshotImageOutcome(scriptResult: raw))
+            XCTAssertTrue(outcome.isComplete(unavailableContentIDs: []), html)
+        }
+        webView.stopLoading()
+    }
+
     func testSettleProbeScript_dataImage_answersIdle() async throws {
         let (webView, delegate) = try makeLoadedWebView()
         let loaded = expectation(description: "loaded")
@@ -144,6 +172,32 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         let start = Date()
         _ = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body><img style='display:none' src='http://127.0.0.1:\(server.port)/hidden.gif'><div style='height:2000px'></div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
         XCTAssertLessThan(Date().timeIntervalSince(start), 4.0)
+    }
+
+    func testRender_invisibleAndHorizontallyOffscreenSlowImages_doNotHoldRender() async throws {
+        let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nConnection: close\r\n\r\n".utf8)
+        response.append(image)
+        let server = try LoopbackConnectionRecorder(response: response, responseDelay: 6)
+        try server.start()
+        defer { server.stop() }
+        let rules = EmailWebContentNetworkRules(compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore), encodedRuleList: "[]")
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+        let variants = [
+            "<img style='visibility:hidden' src='URL'>",
+            "<div style='opacity:0'><img src='URL'></div>",
+            "<div style='width:0;height:0;overflow:hidden'><img src='URL'></div>",
+            "<img style='position:absolute;left:1000px' src='URL'>"
+        ]
+        let renderer = EmailPreviewSnapshotRenderer(networkRules: rules)
+        for (index, variant) in variants.enumerated() {
+            let imageHTML = variant.replacingOccurrences(of: "URL", with: "http://127.0.0.1:\(server.port)/slow-\(index).gif")
+            let start = Date()
+            let result = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body>\(imageHTML)<div style='height:2000px'>Card</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 4.0, variant)
+            XCTAssertTrue(result.isComplete, variant)
+        }
     }
 
     func testImageOutcome_pendingImage_isIncomplete() {

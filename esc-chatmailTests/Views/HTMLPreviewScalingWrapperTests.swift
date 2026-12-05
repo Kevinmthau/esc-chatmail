@@ -4,8 +4,10 @@ import XCTest
 @testable import esc_chatmail
 
 final class HTMLPreviewScalingWrapperTests: XCTestCase {
-    func testWrap_corpusAndMarkerSpellings_matchesFrozenCopyOfTodaysWrap() {
-        let corpus = ["plain fragment", "<html><head></head><body>Hi</body></html>", "<!DOCTYPE html><html><body>Hi</body></html>", "<html><head id=\"x\"></head></html>"] + ["id=\"esc-preview-scale\"", "ID=\"ESC-PREVIEW-SCALE\"", "id=\"eſc-preview-scale\"", "id=\"esc-preview-scale\"\u{301}"].map { "<html><head><style \($0)></style></head></html>" }
+    func testWrap_corpusAndMarkerSpellings_matchesFrozenCopyOfTodaysWrap() throws {
+        let fixtureURL = try XCTUnwrap(Bundle(for: type(of: self)).url(forResource: "garmentory_lower_prices.html", withExtension: nil))
+        let fixture = try String(contentsOf: fixtureURL, encoding: .utf8)
+        let corpus = [fixture] + ["plain fragment", "<html><head></head><body>Hi</body></html>", "<!DOCTYPE html><html><body>Hi</body></html>", "<html><head id=\"x\"></head></html>"] + ["id=\"esc-preview-scale\"", "ID=\"ESC-PREVIEW-SCALE\"", "id=\"eſc-preview-scale\"", "id=\"esc-preview-scale\"\u{301}"].map { "<html><head><style \($0)></style></head></html>" }
         for html in corpus {
             XCTAssertEqual(HTMLPreviewScalingWrapper.wrap(html, scale: 0.5), FrozenHTMLPreviewScalingWrapper.wrap(html, scale: 0.5))
         }

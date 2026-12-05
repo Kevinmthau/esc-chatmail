@@ -483,13 +483,15 @@ enum EmailPreviewSnapshotSettlePolicy {
         firstHeight < HTMLPreviewSizing.maximumPreviewHeight || hasWorkInFlight
     }
 
-    static let pendingVisibleImagesScript = """
-    Array.from(document.images).some(image => (image.currentSrc || image.getAttribute('src')) &&
-        !image.complete && image.getClientRects().length > 0 &&
-        image.getBoundingClientRect().top < window.innerHeight)
-    """
+    static let pendingVisibleImagesScript = HTMLPreviewSnapshotPendingImageScript.script(
+        captureWidth: "window.innerWidth", captureHeight: "window.innerHeight"
+    )
 
-    static let workInFlightScript = "(\(pendingVisibleImagesScript)) || document.getAnimations().some(animation => animation.playState === 'running')"
+    static let workInFlightScript = workInFlightScript(pendingImages: pendingVisibleImagesScript)
+
+    static func workInFlightScript(pendingImages: String) -> String {
+        "(\(pendingImages)) || document.getAnimations().some(animation => animation.playState === 'running')"
+    }
 }
 
 @MainActor
@@ -722,9 +724,16 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         }
     }
 
+    private var capturePendingImagesScript: String {
+        HTMLPreviewSnapshotPendingImageScript.script(
+            captureWidth: String(Int(request.containerWidth.rounded())),
+            captureHeight: String(Int(HTMLPreviewSizing.maximumPreviewHeight))
+        )
+    }
+
     private func hasPendingVisibleImages() async -> Bool {
         await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.pendingVisibleImagesScript) { result, error in
+            webView.evaluateJavaScript(capturePendingImagesScript) { result, error in
                 continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
             }
         }
@@ -732,7 +741,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
     private func hasSettleWorkInFlight() async -> Bool {
         await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript) { result, error in
+            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript(pendingImages: capturePendingImagesScript)) { result, error in
                 continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
             }
         }
