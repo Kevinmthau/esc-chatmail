@@ -64,6 +64,7 @@
         "DiskImageCacheTests",
         "EmailPreviewCardImageLoaderTests",
         "EmailPreviewCardMetricsTests",
+        "EmailPreviewSnapshotSettlePolicyTests",
         "EmailSenderDocumentBaseURLTests",
         "EmailWebContentNetworkRuleSourceTests",
         "EmailWebContentNetworkRulesTests",

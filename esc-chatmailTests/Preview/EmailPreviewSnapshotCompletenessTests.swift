@@ -30,6 +30,26 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
 
     // MARK: - Real renderer
 
+    func testRender_tallPageNothingInFlight_sleepsOnlyFirstSettle() async throws {
+        var sleeps: [UInt64] = []
+        let session = try EmailPreviewSnapshotRenderSession(
+            request: EmailPreviewSnapshotRequest(html: "<html><body><div style='height:2000px'>Tall</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil),
+            settleSleep: { duration in sleeps.append(duration); try await Task.sleep(nanoseconds: duration) }
+        )
+        _ = try await session.render()
+        XCTAssertEqual(sleeps, [250_000_000])
+    }
+
+    func testRender_shortPage_sleepsBothSettles() async throws {
+        var sleeps: [UInt64] = []
+        let session = try EmailPreviewSnapshotRenderSession(
+            request: EmailPreviewSnapshotRequest(html: "<html><body>Short</body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil),
+            settleSleep: { duration in sleeps.append(duration); try await Task.sleep(nanoseconds: duration) }
+        )
+        _ = try await session.render()
+        XCTAssertEqual(sleeps, [250_000_000, 750_000_000])
+    }
+
     /// A corrupt `data:` image in the capture does not make the card incomplete: it is its own
     /// bytes and does not decode at a later render either, so counted it kept the card off disk
     /// for good. (The session's use of the outcome is pinned by the `cid:` test below.)

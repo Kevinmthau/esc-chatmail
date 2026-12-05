@@ -454,6 +454,19 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
 }
 
 /// Internal, not private, only so a test can end a render with a WebContent termination.
+enum EmailPreviewSnapshotSettlePolicy {
+    /// The clamp makes another reading moot, but its wait is the only window for a sender's
+    /// lazy image; a pending zero-height image is invisible to the outcome probe.
+    static func needsSecondReading(firstHeight: CGFloat, hasWorkInFlight: Bool) -> Bool {
+        firstHeight < HTMLPreviewSizing.maximumPreviewHeight || hasWorkInFlight
+    }
+
+    static let workInFlightScript = """
+    Array.from(document.images).some(image => !image.complete) ||
+        document.getAnimations().some(animation => animation.playState === 'running')
+    """
+}
+
 @MainActor
 final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private let request: EmailPreviewSnapshotRequest
@@ -466,6 +479,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private var settleTask: Task<Void, Never>?
     private var didComplete = false
     private let scale: CGFloat
+    private let settleSleep: (UInt64) async throws -> Void
 
     var scaleForTesting: CGFloat {
         scale
@@ -473,13 +487,15 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
     init(
         request: EmailPreviewSnapshotRequest,
-        networkRules: EmailWebContentNetworkRules? = nil
+        networkRules: EmailWebContentNetworkRules? = nil,
+        settleSleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) throws {
         guard request.containerWidth > 1 else {
             throw EmailPreviewSnapshotRenderError.invalidWidth
         }
 
         self.request = request
+        self.settleSleep = settleSleep
         // The width estimate is three regex passes over the whole HTML; the pipeline made it off
         // the main actor where it built the payload.
         let estimatedLayoutWidth = request.derivedValues.map(\.estimatedLayoutWidth)
@@ -585,16 +601,26 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
     private func finishAfterLoadSettles() async {
         do {
-            try await Task.sleep(nanoseconds: 250_000_000)
+            try await settleSleep(250_000_000)
             try Task.checkCancellation()
             guard !didComplete else { return }
 
             let firstHeight = try await measureRenderedHeight()
-            try await Task.sleep(nanoseconds: 750_000_000)
-            try Task.checkCancellation()
-            guard !didComplete else { return }
-
-            let secondHeight = try await measureRenderedHeight()
+            let hasWorkInFlight = firstHeight >= HTMLPreviewSizing.maximumPreviewHeight
+                ? await hasSettleWorkInFlight() : true
+            let secondHeight: CGFloat
+            if EmailPreviewSnapshotSettlePolicy.needsSecondReading(
+                firstHeight: firstHeight, hasWorkInFlight: hasWorkInFlight
+            ) {
+                try await settleSleep(750_000_000)
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+                secondHeight = try await measureRenderedHeight()
+            } else {
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+                secondHeight = firstHeight
+            }
             guard !didComplete else { return }
 
             let measuredHeight = max(
@@ -640,6 +666,14 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             )
         } catch {
             finish(.failure(error))
+        }
+    }
+
+    private func hasSettleWorkInFlight() async -> Bool {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript) { result, error in
+                continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
+            }
         }
     }
 
