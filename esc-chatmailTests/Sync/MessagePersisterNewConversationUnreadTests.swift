@@ -199,7 +199,7 @@ final class MessagePersisterNewConversationUnreadTests: XCTestCase {
     private static let arrivalDate = Date(timeIntervalSince1970: 1_700_000_000)
 
     private func makePersister() -> MessagePersister {
-        MessagePersister(photoPrefetcher: { _ in })
+        MessagePersister()
     }
 
     private func makeUnreadInboxArrival(id: String = "msg-new-unread") -> ProcessedMessage {

@@ -496,7 +496,7 @@ final class MessagePersisterRecipientHeaderTests: XCTestCase {
     }
 
     private func makePersister() -> MessagePersister {
-        MessagePersister(photoPrefetcher: { _ in })
+        MessagePersister()
     }
 
     private func makeArrival(rawToHeader: String?, rawCcHeader: String?) -> ProcessedMessage {

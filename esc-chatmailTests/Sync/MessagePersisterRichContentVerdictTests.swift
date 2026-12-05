@@ -598,8 +598,7 @@ final class MessagePersisterRichContentVerdictTests: XCTestCase {
         MessagePersister(
             coreDataStack: coreDataStack,
             htmlContentHandler: handler,
-            saveHTML: saveHTML,
-            photoPrefetcher: { _ in }
+            saveHTML: saveHTML
         )
     }
 

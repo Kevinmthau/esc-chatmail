@@ -34,9 +34,9 @@ import CoreData
 /// KNOWN GAPS. Model 9 took the user's Person off as a hub (it dropped the
 /// inverse `Person.messageParticipations`) and model 10 the system labels
 /// (`SystemLabel`), so no write here reads the user's participations or a
-/// system label's members. One assertion is still wrapped in
-/// `XCTExpectFailure`, naming what was measured: the deletion of an optimistic
-/// row registers its chat's messages (inverse maintenance of
+/// system label's members. Assertions are still wrapped in
+/// `XCTExpectFailure`, naming what was measured: insertion into the largest
+/// chat and deletion of an optimistic row register the chat's messages (inverse maintenance of
 /// `Conversation.messages`). `XCTExpectFailure` is strict: once a fix lands
 /// the assertion passes, the test fails with "no failure was recorded", and
 /// the wrapper comes off in that fix's own change, which gives the assertion
@@ -395,8 +395,7 @@ final class ScaleHubFaultTests: XCTestCase {
         }
         let persister = MessagePersister(
             coreDataStack: coreDataStack,
-            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
-            photoPrefetcher: { _ in }
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) }
         )
         let context = makeContextUnderTest()
 
@@ -466,6 +465,60 @@ final class ScaleHubFaultTests: XCTestCase {
         let flags = try XCTUnwrap(try storedFlags(id: "scale-new-message"))
         XCTAssertTrue(flags.hasInboxLabel)
         XCTAssertTrue(flags.isUnread)
+    }
+
+    /// Inverse maintenance registers the largest chat's messages when a new
+    /// message is attached, even on a fresh sync context. This is a structural
+    /// observation, not a sync-duration measurement.
+    @MainActor
+    func testPersistingOneNewMessage_intoTheLargestChat_registersItsMessagesAsFaults() async throws {
+        let persister = MessagePersister(
+            coreDataStack: coreDataStack,
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
+            conversationManager: ConversationManager(currentUserEmail: { Self.selfEmail })
+        )
+        // The scale seeder uses synthetic hashes; route this list through its
+        // real identity so the insertion reaches the seeded largest chat.
+        let seedContext = stack.newBackgroundContext()
+        try seedContext.performAndWait {
+            let request = NSFetchRequest<Conversation>(entityName: "Conversation")
+            request.predicate = NSPredicate(format: "id == %@", manifest.largestConversationID as CVarArg)
+            let conversation = try XCTUnwrap(try seedContext.fetch(request).first)
+            conversation.participantHash = calculateListConversationHash(fromNormalizedListId: "announce.lists.example.com")
+            try seedContext.save()
+        }
+        let context = makeContextUnderTest()
+        let base = GmailMessageBuilder()
+            .withId("scale-list-insert")
+            .withThreadId("scale-list-insert-thread")
+            .withLabels(["INBOX"])
+            .withFrom(ScaleStoreSeeder.personEmail(at: 1), name: "List sender")
+            .withTo([Self.selfEmail])
+            .withSubject("List mail")
+            .build()
+        let payload = try XCTUnwrap(base.payload)
+        let message = GmailMessage(
+            id: base.id, threadId: base.threadId, labelIds: base.labelIds,
+            snippet: base.snippet, historyId: base.historyId, internalDate: base.internalDate,
+            payload: MessagePart(partId: payload.partId, mimeType: payload.mimeType,
+                filename: payload.filename, headers: (payload.headers ?? []) + [
+                    MessageHeader(name: "List-Id", value: "<announce.lists.example.com>")
+                ], body: payload.body, parts: payload.parts),
+            sizeEstimate: base.sizeEstimate
+        )
+        let report = try await persister.saveMessages([message], myAliases: [Self.selfEmail], in: context)
+        try await save(context)
+        let state = await state(of: context)
+        XCTAssertEqual(report.persistedIds, [message.id])
+        let storedConversationID = try stack.viewContext.performAndWait {
+            let request = NSFetchRequest<Message>(entityName: "Message")
+            request.predicate = MessagePredicates.id(message.id)
+            return try XCTUnwrap(try stack.viewContext.fetch(request).first?.conversation?.id)
+        }
+        XCTAssertEqual(storedConversationID, manifest.largestConversationID)
+        XCTExpectFailure("inverse-tomany-hub-fault-tax: inserting into the largest chat registers its messages; measured \(state.registeredObjectCount) objects") {
+            XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
+        }
     }
 
     // MARK: - A send

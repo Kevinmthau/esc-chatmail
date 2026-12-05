@@ -237,12 +237,6 @@ extension MessagePersister {
             for email in result.participantEmails {
                 await PersonCache.shared.invalidateEntry(for: email)
             }
-
-            let photoPrefetcher = self.photoPrefetcher
-            let participantEmails = result.participantEmails
-            Task.detached(priority: .background) {
-                await photoPrefetcher(participantEmails)
-            }
         }
 
         await ModificationTracker.shared.trackModifiedConversations(

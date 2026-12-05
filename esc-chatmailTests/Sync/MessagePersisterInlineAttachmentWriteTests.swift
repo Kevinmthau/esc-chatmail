@@ -16,7 +16,7 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
         super.setUp()
         testStack = TestCoreDataStack()
         context = testStack.makeMainQueueViewContext()
-        persister = MessagePersister(photoPrefetcher: { _ in })
+        persister = MessagePersister()
         AttachmentPaths.setupDirectories()
     }
 
@@ -104,8 +104,7 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
     func testCreateNewMessage_inlinePartThatFindsNoRoom_throwsOutOfSpace_andInsertsNothing() async throws {
         let messageID = "inline-no-room-\(UUID().uuidString)"
         let persister = MessagePersister(
-            writeInlinePartFile: { _, _ in .outOfSpace },
-            photoPrefetcher: { _ in }
+            writeInlinePartFile: { _, _ in .outOfSpace }
         )
         let inlineImageData = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2foAAAAASUVORK5CYII="))
 
@@ -142,8 +141,7 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
         let persister = MessagePersister(
             writeInlinePartFile: { data, path in
                 path == originalPath ? AttachmentPaths.writeData(data, to: path) : .outOfSpace
-            },
-            photoPrefetcher: { _ in }
+            }
         )
         // Wider than 1,600 px, so its preview is an encoded thumbnail, written by the writer.
         let photo = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])
@@ -181,8 +179,7 @@ final class MessagePersisterInlineAttachmentWriteTests: XCTestCase {
         let persister = MessagePersister(
             writeInlinePartFile: { data, path in
                 path == originalPath ? AttachmentPaths.writeData(data, to: path) : .outOfSpace
-            },
-            photoPrefetcher: { _ in }
+            }
         )
         // Wider than 1,600 px, so its preview is an encoded thumbnail, written by the writer.
         let photo = try TestImageData.encoded(as: .jpeg, pixelSizes: [CGSize(width: 2_000, height: 20)])

@@ -113,7 +113,6 @@ actor MessagePersister {
     let writeInlinePartFile: @Sendable (Data, String) -> AttachmentWriteResult
     let conversationManager: ConversationManager
     let conversationRouter: MessageConversationRouter
-    let photoPrefetcher: @Sendable ([String]) async -> Void
 
     // MARK: - Initialization
 
@@ -124,8 +123,7 @@ actor MessagePersister {
         saveHTML: ((String, String) -> HTMLSaveResult)? = nil,
         writeInlinePartFile: (@Sendable (Data, String) -> AttachmentWriteResult)? = nil,
         conversationManager: ConversationManager = ConversationManager(),
-        conversationRouter: MessageConversationRouter? = nil,
-        photoPrefetcher: (@Sendable ([String]) async -> Void)? = nil
+        conversationRouter: MessageConversationRouter? = nil
     ) {
         self.coreDataStack = coreDataStack
         self.messageProcessor = messageProcessor
@@ -140,9 +138,6 @@ actor MessagePersister {
         self.conversationRouter = conversationRouter ?? MessageConversationRouter(
             conversationManager: conversationManager
         )
-        self.photoPrefetcher = photoPrefetcher ?? { emails in
-            await ProfilePhotoResolver.shared.prefetchPhotos(for: emails)
-        }
     }
 
     /// Outcome of the side-effect-free preparation phase, ready for serialized persistence.

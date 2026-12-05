@@ -107,7 +107,7 @@ final class DuplicateLabelMergeTests: XCTestCase {
     /// rows (it used to trap in Dictionary(uniqueKeysWithValues:)) so syncs
     /// keep working between the duplicate appearing and maintenance running.
     func testFetchLabelsByIdsToleratesDuplicateRows() throws {
-        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let persister = MessagePersister()
         try seedLabels([("Label_9", "Label_9"), ("Label_9", "Label_9")])
         let byId = try context.performAndWait {
             try persister.fetchLabelsByIdsOrThrow(["Label_9"], in: context).mapValues(\.id)

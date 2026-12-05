@@ -390,7 +390,7 @@ final class SendAsReplyFromTests: XCTestCase {
                 MessageHeader(name: "Message-ID", value: "<persist@example.com>")
             ]
         )
-        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let persister = MessagePersister()
 
         try await persister.saveMessage(
             message,

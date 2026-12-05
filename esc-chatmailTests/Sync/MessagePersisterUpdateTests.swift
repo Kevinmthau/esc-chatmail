@@ -33,7 +33,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         super.setUp()
         testStack = TestCoreDataStack()
         context = testStack.makeMainQueueViewContext()
-        persister = MessagePersister(photoPrefetcher: { _ in })
+        persister = MessagePersister()
     }
 
     override func tearDown() {
@@ -41,6 +41,16 @@ final class MessagePersisterUpdateTests: XCTestCase {
         context = nil
         testStack = nil
         super.tearDown()
+    }
+
+    /// Persistence must not start photo work for participants whose avatars are not visible.
+    /// This source pin cannot detect a differently named lookup added later.
+    func testCreationDoesNotPrefetchParticipantPhotos() throws {
+        let source = try repositorySource("esc-chatmail/Services/Sync/Persistence/MessagePersister+Creation.swift")
+        XCTAssertFalse(source.contains("Task.detached"))
+        XCTAssertFalse(source.contains("photoPrefetcher"))
+        XCTAssertFalse(source.contains("prefetchPhotos"))
+        XCTAssertTrue(source.contains("await PersonCache.shared.invalidateEntry(for: email)"))
     }
 
     func testUpdateExistingMessage_updatesNewsletterClassification() async {
@@ -415,8 +425,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         )
 
         let htmlPersister = MessagePersister(
-            htmlContentHandler: contentHandler,
-            photoPrefetcher: { _ in }
+            htmlContentHandler: contentHandler
         )
         let didUpdate = await htmlPersister.updateExistingMessage(
             processedMessage,
@@ -531,8 +540,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         )
 
         let htmlPersister = MessagePersister(
-            htmlContentHandler: contentHandler,
-            photoPrefetcher: { _ in }
+            htmlContentHandler: contentHandler
         )
         let didUpdate = await htmlPersister.updateExistingMessage(
             processedMessage,
@@ -640,8 +648,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         )
 
         let htmlPersister = MessagePersister(
-            htmlContentHandler: contentHandler,
-            photoPrefetcher: { _ in }
+            htmlContentHandler: contentHandler
         )
         let didUpdate = await htmlPersister.updateExistingMessage(
             processedMessage,
@@ -687,8 +694,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
             messageProcessor: StubMessageProcessor(processedMessage: processedMessage),
             saveHTML: { html, messageId in
                 htmlSaveSpy.save(html, messageId: messageId)
-            },
-            photoPrefetcher: { _ in }
+            }
         )
 
         try await htmlPersister.saveMessage(
@@ -729,8 +735,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         let htmlPersister = MessagePersister(
             saveHTML: { html, messageId in
                 htmlSaveSpy.save(html, messageId: messageId)
-            },
-            photoPrefetcher: { _ in }
+            }
         )
 
         try await htmlPersister.saveMessage(
@@ -765,8 +770,7 @@ final class MessagePersisterUpdateTests: XCTestCase {
         let htmlPersister = MessagePersister(
             saveHTML: { html, messageId in
                 htmlSaveSpy.save(html, messageId: messageId)
-            },
-            photoPrefetcher: { _ in }
+            }
         )
 
         try await htmlPersister.saveMessage(

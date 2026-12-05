@@ -28,7 +28,7 @@ final class MessagePersisterAttachmentHandoffTests: XCTestCase {
     override func setUp() {
         super.setUp()
         testStack = TestCoreDataStack()
-        persister = MessagePersister(photoPrefetcher: { _ in })
+        persister = MessagePersister()
     }
 
     override func tearDown() {

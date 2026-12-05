@@ -104,8 +104,7 @@ final class SystemLabelTests: XCTestCase {
     func testSaveLabels_storesUserLabelsOnly() async throws {
         let persister = MessagePersister(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
-            photoPrefetcher: { _ in }
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) }
         )
         let context = stack.newBackgroundContext()
         let gmailLabels = ["INBOX", "SENT", "UNREAD", "CATEGORY_SOCIAL", "Label_7"].map {
@@ -129,8 +128,7 @@ final class SystemLabelTests: XCTestCase {
     func testSaveLabels_skipsALabelGmailMarksAsSystem_thoughNotReserved() async throws {
         let persister = MessagePersister(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
-            photoPrefetcher: { _ in }
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) }
         )
         let context = stack.newBackgroundContext()
         let gmailLabels = [

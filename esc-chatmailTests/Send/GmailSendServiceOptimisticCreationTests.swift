@@ -290,7 +290,7 @@ final class GmailSendServiceOptimisticCreationTests: XCTestCase {
             NotificationCenter.default.removeObserver(observer)
         }
 
-        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let persister = MessagePersister()
         let didUpdate = await persister.updateExistingMessage(
             processedMessage,
             labelIds: nil,

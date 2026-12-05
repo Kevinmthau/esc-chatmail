@@ -435,8 +435,7 @@ final class DeliveryUnknownProbeTests: XCTestCase {
             reconciliation: SyncReconciliation(messageFetcher: fetcher, defaults: defaults),
             messageFetcher: fetcher,
             messagePersister: MessagePersister(
-                coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-                photoPrefetcher: { _ in }
+                coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
             ),
             defaults: defaults
         )

@@ -109,8 +109,7 @@ final class IngestCleanupSharingTests: XCTestCase {
             processed.htmlBody = html
             processed.richContentPrerun = RichContentPrerun(html: prerunHTML, isRich: true)
             let persister = MessagePersister(
-                messageProcessor: FixedMessageProcessor(processedMessage: processed),
-                photoPrefetcher: { _ in }
+                messageProcessor: FixedMessageProcessor(processedMessage: processed)
             )
             let prepared = try await persister.prepareMessage(Self.message(id: "kept", html: html), myAliases: [])
             guard case .processed(let result) = prepared else {

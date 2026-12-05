@@ -410,8 +410,7 @@ final class RichContentVerdictIngestLoaderEquivalenceTests: XCTestCase {
             }),
             htmlContentHandler: handler,
             saveHTML: saveHTML,
-            conversationManager: ConversationManager(currentUserEmail: { myEmail }),
-            photoPrefetcher: { _ in }
+            conversationManager: ConversationManager(currentUserEmail: { myEmail })
         )
     }
 

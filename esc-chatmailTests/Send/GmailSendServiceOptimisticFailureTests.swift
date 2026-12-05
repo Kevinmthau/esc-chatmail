@@ -844,8 +844,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             coreDataStack: isolatedCoreDataStack,
             messageProcessor: StubRemoteSentMessageProcessor(
                 processedMessage: processedSentMessage
-            ),
-            photoPrefetcher: { _ in }
+            )
         )
         try await persister.saveMessage(
             GmailMessage(
@@ -922,8 +921,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             persistentContainerForTesting: coreDataStack.persistentContainer
         )
         let persister = MessagePersister(
-            coreDataStack: isolatedCoreDataStack,
-            photoPrefetcher: { _ in }
+            coreDataStack: isolatedCoreDataStack
         )
         let sentRFCMessageID = try XCTUnwrap(
             processedSentMessage.headers.messageId
@@ -1074,8 +1072,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             persistentContainerForTesting: coreDataStack.persistentContainer
         )
         let persister = MessagePersister(
-            coreDataStack: isolatedCoreDataStack,
-            photoPrefetcher: { _ in }
+            coreDataStack: isolatedCoreDataStack
         )
         let sentRFCMessageID = try XCTUnwrap(processedSentMessage.headers.messageId)
         let resolutions = try await persister.remoteCommittedSendMutationResolutions(
@@ -1196,8 +1193,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             coreDataStack: isolatedCoreDataStack,
             messageProcessor: StubRemoteSentMessageProcessor(
                 processedMessage: processedSentMessage
-            ),
-            photoPrefetcher: { _ in }
+            )
         )
         try await persister.saveMessage(
             GmailMessage(
@@ -1350,8 +1346,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
                         threadId: "found-thread",
                         messageId: MimeBuilder.messageId(forOptimisticMessageID: handle.optimisticMessageID)
                     )
-                ),
-                photoPrefetcher: { _ in }
+                )
             ),
             defaults: defaults
         )
@@ -1442,8 +1437,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             coreDataStack: isolatedCoreDataStack,
             messageProcessor: StubRemoteSentMessageProcessor(
                 processedMessage: processedSentMessage
-            ),
-            photoPrefetcher: { _ in }
+            )
         )
         try await persister.saveMessage(
             GmailMessage(

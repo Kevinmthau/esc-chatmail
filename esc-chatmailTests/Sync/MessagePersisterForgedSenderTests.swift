@@ -150,7 +150,7 @@ final class MessagePersisterForgedSenderTests: XCTestCase {
         let arrival = try XCTUnwrap(processed)
 
         let context = stack.newBackgroundContext()
-        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let persister = MessagePersister()
         try await persister.createNewMessage(
             arrival,
             labelIds: ["INBOX"],
