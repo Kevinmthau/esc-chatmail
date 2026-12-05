@@ -308,32 +308,43 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             nonDisplayableInlineContentIDs: [], supportsCalendarInvitePreviewCard: true)
         let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
             sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
-        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        let loader = GatedMessageBubbleLoader(
+            senderResults: [MessageBubbleSenderResult(name: "Alice Ready", avatarURL: nil, imageData: nil)],
+            contentResults: [result], gatedSenderCallIndex: 1, gatedContentCallIndex: nil)
         await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
         let row = ChatMessageRowModelMapper.map(message)
         XCTAssertTrue(row.storedTextBuildsInviteCard)
         let host = try mountProbe(row, loader: loader)
-        let entered = await loader.waitForGateEntry()
+        let entered = await loader.waitForSenderGateEntry()
         XCTAssertTrue(entered)
         let first = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
         let labels = first.map(\.label)
         XCTAssertFalse(labels.contains { $0.contains("invite.ics") }, "\(labels)")
-        XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
+        let previewLabel = "Email preview: \(subject)"
+        XCTAssertFalse(labels.contains { exposesInviteSubject($0, subject: subject, previewLabel: previewLabel) }, "\(labels)")
         XCTAssertTrue(labels.contains { $0.contains("Please join the synthetic planning session") }, "\(labels)")
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // The preview loads independently of analysis; measure the same realized card on both sides.
+        _ = await hostedAccessibilityElements(in: host.view) { $0.contains { $0.label.hasSuffix(previewLabel) } }
+        let contentLoaded = await waitForContentLoad(loader)
+        XCTAssertTrue(contentLoaded)
         let firstHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
         XCTAssertEqual(attachment.state, .queued)
         await loader.release()
-        try await Task.sleep(nanoseconds: 300_000_000)
-        let settled = HostedAccessibility.elements(in: host.view)
+        // Content has already returned, so the sender's publication and analysis commit occur
+        // in the same main-actor turn. Its changed name marks that commit in the mounted tree.
+        let settled = await hostedAccessibilityElements(in: host.view) {
+            $0.contains { $0.label.contains("Alice Ready") } && $0.contains { $0.label.hasSuffix(previewLabel) }
+        }
         let settledHeight = host.sizeThatFits(in: CGSize(width: 370, height: 1000)).height
         print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
         print("Synthetic invite row heights: first=\(firstHeight), settled=\(settledHeight)")
         XCTAssertEqual(firstHeight, settledHeight, accuracy: 0.5)
         XCTAssertTrue(settled.contains { $0.label.contains("Please join the synthetic planning session") })
         XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
+        XCTAssertFalse(settled.contains { exposesInviteSubject($0.label, subject: subject, previewLabel: previewLabel) })
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
         print("Synthetic invite ICS requests while held and settled: 0")
     }
 
@@ -354,29 +365,48 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             nonDisplayableInlineContentIDs: [], supportsCalendarInvitePreviewCard: true)
         let result = MessageBubbleContentResult(fullTextContent: nil, hasRichHTMLContent: false,
             sharedDocumentLinks: [], forwardedDisplayContent: nil, htmlAnalysis: analysis)
-        let loader = GatedMessageBubbleLoader(senderResults: [], contentResults: [result], gatedCallIndex: 1)
+        let loader = GatedMessageBubbleLoader(
+            senderResults: [MessageBubbleSenderResult(name: "Alice Ready", avatarURL: nil, imageData: nil)],
+            contentResults: [result], gatedSenderCallIndex: 1, gatedContentCallIndex: nil)
         await VirtualScrollState.warmRowMemos([message.objectID], in: fixture.stack.newBackgroundContext())
         let row = ChatMessageRowModelMapper.map(message)
         XCTAssertTrue(row.storedTextBuildsInviteCard)
         let host = try mountProbe(row, loader: loader)
-        let entered = await loader.waitForGateEntry()
+        let entered = await loader.waitForSenderGateEntry()
         XCTAssertTrue(entered)
         let first = await hostedAccessibilityElements(in: host.view) { !$0.isEmpty }
         let labels = first.map(\.label)
         XCTAssertFalse(labels.contains { $0.contains("invite.ics") }, "\(labels)")
-        XCTAssertFalse(labels.contains { $0.contains(subject) }, "\(labels)")
+        let previewLabel = "Email preview: \(subject)"
+        XCTAssertFalse(labels.contains { exposesInviteSubject($0, subject: subject, previewLabel: previewLabel) }, "\(labels)")
         XCTAssertFalse(labels.isEmpty)
-        try await Task.sleep(nanoseconds: 300_000_000)
+        let contentLoaded = await waitForContentLoad(loader)
+        XCTAssertTrue(contentLoaded)
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
         XCTAssertEqual(attachment.state, .queued)
         await loader.release()
-        try await Task.sleep(nanoseconds: 300_000_000)
-        let settled = HostedAccessibility.elements(in: host.view)
+        let settled = await hostedAccessibilityElements(in: host.view) { $0.contains { $0.label.contains("Alice Ready") } }
         print("Synthetic invite first labels: \(labels); settled labels: \(settled.map(\.label))")
         XCTAssertFalse(settled.isEmpty)
         XCTAssertFalse(settled.contains { $0.label.contains("invite.ics") })
+        XCTAssertFalse(settled.contains { exposesInviteSubject($0.label, subject: subject, previewLabel: previewLabel) })
         XCTAssertEqual(fixture.api.getAttachmentCallCountSnapshot(), 0)
+        XCTAssertEqual(attachment.state, .queued)
         print("Synthetic invite ICS requests while held and settled: 0")
+    }
+
+    private func exposesInviteSubject(_ label: String, subject: String, previewLabel: String) -> Bool {
+        let rowLabel = label.hasSuffix(previewLabel) ? String(label.dropLast(previewLabel.count)) : label
+        return rowLabel.contains(subject)
+    }
+
+    private func waitForContentLoad(_ loader: GatedMessageBubbleLoader) async -> Bool {
+        let deadline = Date().addingTimeInterval(3)
+        while await loader.contentCallCount() == 0 {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return true
     }
 
     private func mountProbe(
