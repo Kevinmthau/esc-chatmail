@@ -246,14 +246,23 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         window.isHidden = false
         defer { window.isHidden = true }
         webView.navigationDelegate = coordinator
+        coordinator.observeAttachmentAvailabilityChanges(reloading: webView)
         coordinator.loadContentIfReady(in: webView)
         let deadline = ContinuousClock.now + .seconds(15)
         while (held.completion == nil || !handler.servedContentIDs.contains(id)) && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         let confirm = try XCTUnwrap(held.completion)
-        let offset = try await webView.evaluateJavaScript("window.scrollTo(0, 200); window.scrollY") as? NSNumber
-        XCTAssertGreaterThan(try XCTUnwrap(offset).intValue, 0)
+        // JavaScript can report 200 while the native scroll view is still at
+        // the top. Wait for each presentation before changing the attachment.
+        _ = try await webView.takeSnapshot(configuration: nil)
+        _ = try await webView.evaluateJavaScript("window.scrollTo(0, 200); true")
+        _ = try await webView.takeSnapshot(configuration: nil)
+        let offset = try await webView.evaluateJavaScript("window.scrollY") as? NSNumber
+        XCTAssertEqual(try XCTUnwrap(offset).intValue, 200)
+        let scrollView = webView.scrollView
+        let nativeY = scrollView.contentOffset.y
+        XCTAssertGreaterThan(nativeY + scrollView.adjustedContentInset.top, 0)
         attachment.state = .downloaded
         try context.save()
         XCTAssertFalse(coordinator.needsReload)
@@ -261,6 +270,7 @@ final class FullEmailWebViewManagerReaderHandOverTests: XCTestCase {
         XCTAssertEqual(paints, 1)
         let after = try await webView.evaluateJavaScript("window.scrollY") as? NSNumber
         XCTAssertEqual(after, offset)
+        XCTAssertEqual(scrollView.contentOffset.y, nativeY, accuracy: 1)
         FullEmailReaderWebView.dismantleUIView(webView, coordinator: coordinator)
         let checkout = fixture.manager.checkout(
             messageId: fixture.messageId, sourceSignature: fixture.sourceSignature, wrappedHTML: fixture.html,
