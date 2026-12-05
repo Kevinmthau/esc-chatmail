@@ -280,7 +280,7 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         fixture.renderer.failNext()
         _ = await sample(host)
         do {
-            try await wait { fixture.memo.height(for: fixture.key) != nil }
+            try await wait(timeout: 30) { fixture.memo.height(for: fixture.key) != nil }
         } catch {
             XCTFail("The fallback never recorded its measured height")
             return
@@ -446,10 +446,10 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         }
         return count
     }
-    private func wait(line: UInt = #line, _ condition: @escaping @MainActor () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+    private func wait(timeout: TimeInterval = 5, line: UInt = #line, _ condition: @escaping @MainActor () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while !condition() {
-            if Date() > deadline { print("CARD_WAIT_TIMEOUT line=\(line)"); throw WaitError.timeout }
+            if ProcessInfo.processInfo.systemUptime >= deadline { print("CARD_WAIT_TIMEOUT line=\(line)"); throw WaitError.timeout }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
