@@ -15,6 +15,48 @@ final class MessageProcessorTests: XCTestCase {
         super.tearDown()
     }
 
+    func testHTMLOnlyClassificationReusesExtractedText() async throws {
+        let counter = ExtractionCounter()
+        let classifier = EmailPreviewClassifier(extractPlainText: { html in
+            counter.increment()
+            return TextProcessing.extractPlainText(from: html)
+        })
+        let processor = MessageProcessor(previewClassifier: classifier)
+        let html = "<html><body><p>Hello from a synthetic message.</p></body></html>"
+        let message = GmailMessage(
+            id: "html-only", threadId: "thread", labelIds: ["INBOX"], snippet: nil,
+            historyId: "1", internalDate: "1704067200000",
+            payload: MessagePart(
+                partId: "", mimeType: "text/html", filename: nil,
+                headers: [MessageHeader(name: "From", value: "sender@example.com")],
+                body: MessageBody(size: html.utf8.count, data: Data(html.utf8).base64EncodedString(), attachmentId: nil),
+                parts: nil
+            ), sizeEstimate: html.utf8.count
+        )
+        let result = try await processor.processGmailMessage(message, myAliases: [])
+        let processed = try XCTUnwrap(result)
+        XCTAssertEqual(processed.htmlBody, html)
+        XCTAssertEqual(processed.plainTextBody, "Hello from a synthetic message.")
+        XCTAssertFalse(processed.isNewsletter)
+        XCTAssertEqual(counter.count, 0)
+
+        let alternative = GmailMessageBuilder()
+            .withFrom("sender@example.com")
+            .withBodyText("The plain alternative.")
+            .withBodyHtml(html)
+            .build()
+        let alternativeResult = try await processor.processGmailMessage(alternative, myAliases: [])
+        XCTAssertEqual(try XCTUnwrap(alternativeResult).plainTextBody, "The plain alternative.")
+        XCTAssertEqual(counter.count, 0)
+    }
+
+    private final class ExtractionCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func increment() { lock.lock(); defer { lock.unlock() }; value += 1 }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
     // MARK: - Original Recipient Headers
 
     func testProcessGmailMessage_preservesOriginalRecipientHeadersWithoutChangingNormalizedRouting() async throws {

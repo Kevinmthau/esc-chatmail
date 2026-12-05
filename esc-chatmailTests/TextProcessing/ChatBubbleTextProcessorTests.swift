@@ -833,6 +833,13 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
 
     // MARK: - HTMLEntityDecoder Tests
 
+    func testHTMLEntityDecoder_nestedNamedEntitiesDecodeOneLevel() {
+        XCTAssertEqual(HTMLEntityDecoder.decode("&amp;lt; &amp;amp; &lt; &#160; &#x00a0;"), "&lt; &amp; <    ")
+        XCTAssertEqual(HTMLEntityDecoder.decode("Hello 🤦‍♀️"), "Hello 🤦‍♀️")
+        let bridged = NSString(string: "plain &amp;gt;") as String
+        XCTAssertEqual(HTMLEntityDecoder.decode(bridged), "plain &gt;")
+    }
+
     func testHTMLEntityDecoder_decodesNumericNbsp() {
         // Test the main entity we care about: &#160; (non-breaking space)
         let text = "Hello&#160;World&#160;Test"

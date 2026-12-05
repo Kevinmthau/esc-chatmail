@@ -24,12 +24,14 @@ class MessageProcessor: @unchecked Sendable {
 
     private let emailTextProcessor = EmailTextProcessor.self
     private let emailNormalizer = EmailNormalizer.self
-    private let previewClassifier = EmailPreviewClassifier()
+    private let previewClassifier: EmailPreviewClassifier
     private let fetchAttachmentData: @Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data
 
     init(
-        fetchAttachmentData: (@Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data)? = nil
+        fetchAttachmentData: (@Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data)? = nil,
+        previewClassifier: EmailPreviewClassifier = EmailPreviewClassifier()
     ) {
+        self.previewClassifier = previewClassifier
         self.fetchAttachmentData = fetchAttachmentData ?? { messageId, attachmentId in
             let apiClient = await SharedGmailAPIClient.client()
             return try await apiClient.getAttachment(messageId: messageId, attachmentId: attachmentId)
@@ -163,7 +165,8 @@ class MessageProcessor: @unchecked Sendable {
             labelIds: processedMessage.labelIds,
             headers: processedMessage.headers,
             html: content.html,
-            plainText: content.plainText
+            plainText: content.plainText,
+            extractedText: processedMessage.plainTextBody
         )
 
         return processedMessage
@@ -242,7 +245,8 @@ class MessageProcessor: @unchecked Sendable {
         labelIds: [String],
         headers: ProcessedHeaders,
         html: String?,
-        plainText: String?
+        plainText: String?,
+        extractedText: String?
     ) -> Bool {
         let headerResult = calculateNewsletterScore(labelIds: labelIds, headers: headers)
         if headerResult.isNewsletter {
@@ -257,6 +261,7 @@ class MessageProcessor: @unchecked Sendable {
         let contentClassification = previewClassifier.classify(
             canonicalHTML: html,
             bodyText: plainText,
+            extractedText: extractedText,
             senderEmail: senderEmail,
             subject: headers.subject
         )

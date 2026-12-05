@@ -1,6 +1,7 @@
 import Foundation
 
 struct EmailPreviewClassifier {
+    var extractPlainText: @Sendable (String) -> String = { TextProcessing.extractPlainText(from: $0) }
     func classify(
         canonicalHTML: String,
         bodyText: String?,
@@ -33,7 +34,7 @@ struct EmailPreviewClassifier {
         let previewText = normalizedBodyText(bodyText)
             ?? normalizedOptionalText(extractedText)
             ?? normalizedOptionalText(parsedEmail?.previewPlainText)
-            ?? normalizedText(TextProcessing.extractPlainText(from: canonicalHTML))
+            ?? normalizedText(extractPlainText(canonicalHTML))
         let lowercasedText = previewText.lowercased()
         let metrics = parsedEmail?.canonicalHTML == canonicalHTML
             ? HTMLMetrics(metrics: parsedEmail?.htmlMetrics)
