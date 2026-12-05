@@ -30,6 +30,13 @@ struct ReplyQuotedHTMLSource: Codable, Equatable, Sendable {
 actor ReplyQuotedHTMLResolver {
     typealias LoadHTML = @Sendable (ReplyQuotedHTMLSource) -> String?
 
+    /// Configuration is immutable; each peer gets its own loader and cache.
+    private final class PeerConfiguration: @unchecked Sendable {
+        let make: (Bool) -> ReplyQuotedHTMLResolver
+        init(_ make: @escaping (Bool) -> ReplyQuotedHTMLResolver) { self.make = make }
+    }
+    private nonisolated let peerConfiguration: PeerConfiguration
+
     private let contentLoader: HTMLContentLoader?
     private let customLoadHTML: LoadHTML?
     private struct Prepared {
@@ -46,11 +53,23 @@ actor ReplyQuotedHTMLResolver {
         self.contentLoader = contentLoader
         self.customLoadHTML = nil
         self.closed = closed
+        let template = contentLoader.makeReplyPeer()
+        self.peerConfiguration = PeerConfiguration { closed in
+            ReplyQuotedHTMLResolver(contentLoader: template.makeReplyPeer(), closed: closed)
+        }
     }
 
-    init(loadHTML: @escaping LoadHTML) {
+    init(loadHTML: @escaping LoadHTML, closed: Bool = false) {
         self.contentLoader = nil
         self.customLoadHTML = loadHTML
+        self.closed = closed
+        self.peerConfiguration = PeerConfiguration { closed in
+            ReplyQuotedHTMLResolver(loadHTML: loadHTML, closed: closed)
+        }
+    }
+
+    nonisolated func makePeer(closed: Bool) -> ReplyQuotedHTMLResolver {
+        peerConfiguration.make(closed)
     }
 
     func resolve(_ source: ReplyQuotedHTMLSource) -> String? {
@@ -134,8 +153,16 @@ final class ReplyQuotedHTMLResolverRegistry {
 struct DeferredReplyQuotedHTML: Sendable {
     let source: ReplyQuotedHTMLSource
     let resolver: ReplyQuotedHTMLResolver
+    let preparation: Task<Void, Never>?
+
+    init(source: ReplyQuotedHTMLSource, resolver: ReplyQuotedHTMLResolver, preparation: Task<Void, Never>? = nil) {
+        self.source = source
+        self.resolver = resolver
+        self.preparation = preparation
+    }
 
     func resolve() async -> String? {
-        await resolver.resolve(source)
+        await preparation?.value
+        return await resolver.resolve(source)
     }
 }

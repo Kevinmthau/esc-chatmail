@@ -17,10 +17,66 @@ import CoreData
 /// runs clean.
 @MainActor
 final class OutboundMessageCoordinatorTests: XCTestCase {
+    private final class QuoteApprovalCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() { lock.lock(); count += 1; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    }
     private var coreDataStack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
     private var htmlContentHandler: HTMLContentHandler!
     private var outboundTaskRegistry: OutboundTaskRegistry!
+
+    func testChatReplyKeepsPreparedQuoteAcrossOptimisticTargetChangeAndConnectivityWait() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let auth = makeTestAuthSession(userEmail: "me@example.com")
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = QuoteApprovalCounter()
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() })
+        let builder = OutboundReplyContextBuilder(viewContext: viewContext, replyMetadataBuilder: ReplyMetadataBuilder(authSession: auth), replyHTMLContentLoader: loader, loadUserAliases: { [] })
+        let service = MockOutboundMessageSendService(context: viewContext)
+        service.afterOptimisticCreation = { try! self.viewContext.save() }
+        let monitor = OutboundNetworkPathMonitor(manualPathSatisfied: false)
+        let coordinator = OutboundMessageCoordinator(sendService: service, syncPerformer: MockCoordinatorSyncPerformer(), messageFormatBuilder: MessageFormatBuilder(authSession: auth), outboundReplyContextBuilder: builder, mutationTracker: MockOutboundSendMutationTracker(), outboundTaskRegistry: outboundTaskRegistry, sendSequencer: OutboundConversationSendSequencer(), networkPathMonitor: monitor)
+        let tokenManager = MockTokenManager()
+        let dependencies = Dependencies(coreDataStack: CoreDataStack(persistentContainerForTesting: coreDataStack.persistentContainer), authSession: auth, tokenManager: tokenManager, gmailAPIClient: GmailAPIClient(tokenManager: tokenManager), outboundMessageCoordinator: coordinator)
+        let base = chatDependencies(dependencies, context: viewContext)
+        let messaging = ChatMessagingDependencies(messageActions: base.messaging.messageActions, outboundMessageCoordinator: coordinator, outboundAttachmentContextBuilder: base.messaging.outboundAttachmentContextBuilder, outboundReplyContextBuilder: builder, composeForwardModeContextBuilder: base.messaging.composeForwardModeContextBuilder)
+        let conversation = makeReplyConversation(in: viewContext, friendEmail: "friend@example.com")
+        let first = MessageBuilder().withId("synthetic-a-\(UUID().uuidString)").withThreadId("synthetic-thread").withSubject("Plans").withSender(email: "friend@example.com", name: "Friend").withBody("First original").inConversation(conversation).build(in: viewContext)
+        let second = MessageBuilder().withId("synthetic-b-\(UUID().uuidString)").withThreadId("synthetic-thread").withSubject("Plans").withSender(email: "friend@example.com", name: "Friend").withBody("Second original").inConversation(conversation).build(in: viewContext)
+        first.messageId = "<first@example.com>"
+        second.messageId = "<second@example.com>"
+        _ = handler.saveHTML("<p>First original</p>", for: first.id)
+        _ = handler.saveHTML("<p>Second original</p>", for: second.id)
+        try viewContext.obtainPermanentIDs(for: [conversation, first, second])
+        try viewContext.save()
+        let chat = ChatViewModel(conversation: conversation, chatDependencies: ChatDependencies(session: base.session, content: base.content, messaging: messaging, contacts: base.contacts, storage: base.storage, fullEmailOpener: base.fullEmailOpener))
+        chat.replyingTo = first
+        chat.composerState.setReplyTextFromField("Reply A")
+        for _ in 0..<100 where counter.value < 1 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(counter.value, 1)
+        var persisted = false
+        let send = Task { await chat.sendReply(onOptimisticMessagePersisted: { _ in persisted = true }) }
+        for _ in 0..<200 where !persisted || monitor.suspendedWaiterCount == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(persisted)
+        XCTAssertEqual(monitor.suspendedWaiterCount, 1)
+        XCTAssertTrue(service.snapshot.sendReplyCalls.isEmpty)
+        chat.replyingTo = second
+        chat.composerState.setReplyTextFromField("Reply B")
+        for _ in 0..<100 where counter.value < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(counter.value, 2)
+        monitor.pathDidChange(isSatisfied: true)
+        _ = await send.value
+        for _ in 0..<200 where service.snapshot.sendReplyCalls.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        let quote = service.snapshot.sendReplyCalls.first?.originalMessage?.originalHTML
+        XCTAssertTrue(quote?.contains("First original") == true)
+        XCTAssertFalse(quote?.contains("Second original") == true)
+        XCTAssertEqual(counter.value, 2, "Sending A must not approve it again after B is prepared")
+        chat.composerDidDisappear()
+    }
 
     override func setUp() {
         super.setUp()

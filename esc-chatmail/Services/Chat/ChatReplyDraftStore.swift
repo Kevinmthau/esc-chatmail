@@ -37,14 +37,14 @@ struct StoredReplyEnvelope: Codable, Equatable, Sendable {
         }
     }
 
-    func metadata(resolver: ReplyQuotedHTMLResolver) -> OutboundMessageRequest.ReplyMetadata {
+    func metadata(resolver: ReplyQuotedHTMLResolver, preparation: Task<Void, Never>? = nil) -> OutboundMessageRequest.ReplyMetadata {
         .init(recipientEmails: recipients, fromEmail: fromEmail, fromName: fromName,
               subject: subject, threadId: threadId, inReplyTo: inReplyTo,
               references: references, originalMessage: quote.map {
             QuotedMessage(senderName: $0.senderName, senderEmail: $0.senderEmail,
                           date: $0.date, body: $0.body, originalHTML: $0.originalHTML,
                           deferredOriginalHTML: $0.source.map {
-                DeferredReplyQuotedHTML(source: $0, resolver: resolver)
+                DeferredReplyQuotedHTML(source: $0, resolver: resolver, preparation: preparation)
             })
         })
     }

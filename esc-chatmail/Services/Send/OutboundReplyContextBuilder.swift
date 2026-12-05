@@ -5,7 +5,7 @@ import CoreData
 struct OutboundReplyContextBuilder {
     let viewContext: NSManagedObjectContext
     let replyMetadataBuilder: ReplyMetadataBuilder
-    let replyQuotedHTMLResolver: ReplyQuotedHTMLResolver
+    var replyQuotedHTMLResolver: ReplyQuotedHTMLResolver
     private let loadUserAliases: @MainActor () async -> Set<String>
 
     init(
@@ -17,28 +17,41 @@ struct OutboundReplyContextBuilder {
     ) {
         self.viewContext = viewContext
         self.replyMetadataBuilder = replyMetadataBuilder
-        self.replyQuotedHTMLResolver = replyQuotedHTMLResolver ?? ReplyQuotedHTMLResolver(
-            contentLoader: replyHTMLContentLoader,
-            closed: !ReplyQuotedHTMLResolverRegistry.shared.acceptsWork
-        )
+        let acceptsWork = ReplyQuotedHTMLResolverRegistry.shared.acceptsWork
+        if let replyQuotedHTMLResolver {
+            self.replyQuotedHTMLResolver = acceptsWork ? replyQuotedHTMLResolver : replyQuotedHTMLResolver.makePeer(closed: true)
+        } else {
+            self.replyQuotedHTMLResolver = ReplyQuotedHTMLResolver(
+                contentLoader: replyHTMLContentLoader,
+                closed: !acceptsWork
+            )
+        }
         self.loadUserAliases = loadUserAliases ?? {
             await AliasManager.shared.getAliases(from: viewContext)
         }
         ReplyQuotedHTMLResolverRegistry.shared.register(self.replyQuotedHTMLResolver)
     }
 
+    mutating func rotateReplyQuotedHTMLResolver() {
+        let registry = ReplyQuotedHTMLResolverRegistry.shared
+        replyQuotedHTMLResolver = replyQuotedHTMLResolver.makePeer(closed: !registry.acceptsWork)
+        registry.register(replyQuotedHTMLResolver)
+    }
+
     func build(
         conversationObjectID: NSManagedObjectID,
         replyingToMessageObjectID: NSManagedObjectID?,
         optimisticConversation: OptimisticConversationReference?,
-        includesQuotedMessage: Bool = true
+        includesQuotedMessage: Bool = true,
+        quotePreparation: Task<Void, Never>? = nil
     ) -> OutboundMessageRequest.ReplyContext {
         return OutboundMessageRequest.ReplyContext(
             conversationObjectID: conversationObjectID,
             replyingToMessageObjectID: replyingToMessageObjectID,
             optimisticConversation: optimisticConversation,
             includesQuotedMessage: includesQuotedMessage,
-            quotedHTMLResolver: replyQuotedHTMLResolver
+            quotedHTMLResolver: replyQuotedHTMLResolver,
+            quotePreparation: quotePreparation
         )
     }
 
@@ -165,7 +178,8 @@ struct OutboundReplyContextBuilder {
                 objectID: replyingToMessageObjectID,
                 anchoredTo: conversation,
                 sendAsAliases: sendAsAliases,
-                resolver: context.quotedHTMLResolver ?? replyQuotedHTMLResolver
+                resolver: context.quotedHTMLResolver ?? replyQuotedHTMLResolver,
+                preparation: context.quotePreparation
             ) else {
                 throw GmailSendService.SendError.replyTargetUnavailable
             }
@@ -218,7 +232,8 @@ struct OutboundReplyContextBuilder {
         objectID: NSManagedObjectID,
         anchoredTo conversation: Conversation,
         sendAsAliases: [SendAsAlias],
-        resolver: ReplyQuotedHTMLResolver
+        resolver: ReplyQuotedHTMLResolver,
+        preparation: Task<Void, Never>?
     ) -> ReplyTargetSnapshot? {
         let message: Message
         do {
@@ -271,7 +286,8 @@ struct OutboundReplyContextBuilder {
                 senderEmail: message.senderEmailValue,
                 subject: message.subject
             ),
-            resolver: resolver
+            resolver: resolver,
+            preparation: preparation
         )
 
         return ReplyTargetSnapshot(

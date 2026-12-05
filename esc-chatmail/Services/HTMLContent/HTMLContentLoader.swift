@@ -112,6 +112,14 @@ final class HTMLContentLoader {
         self.onReplyQuoteApproval = onReplyQuoteApproval
     }
 
+    /// A separate result cache for another reply owner, with identical inputs.
+    func makeReplyPeer() -> HTMLContentLoader {
+        HTMLContentLoader(contentHandler: contentHandler, sanitizer: sanitizer,
+                          remoteImageAttachmentFallback: remoteImageAttachmentFallback,
+                          qualityEvaluator: qualityEvaluator, parsedEmailProvider: parsedEmailProvider,
+                          recoveryService: recoveryService, onReplyQuoteApproval: onReplyQuoteApproval)
+    }
+
     func captureAccountGeneration() -> HTMLContentAccountGeneration? {
         contentHandler.captureAccountGeneration()
     }

@@ -248,7 +248,7 @@ final class ChatViewModel: ObservableObject {
     let messageActions: MessageActions
     private let outboundMessageCoordinator: any OutboundMessageCoordinating
     private let outboundAttachmentContextBuilder: OutboundAttachmentContextBuilder
-    private let outboundReplyContextBuilder: OutboundReplyContextBuilder
+    private var outboundReplyContextBuilder: OutboundReplyContextBuilder
     private let composeForwardModeContextBuilder: ComposeForwardModeContextBuilder
     private let downloadAttachmentForForwarding: @MainActor (Attachment) async -> GmailAttachmentSource.DownloadResult
     private let restoreMissingForwardParts: @MainActor (Message, GmailAttachmentSource, Set<String>) async -> Bool
@@ -1210,12 +1210,14 @@ final class ChatViewModel: ObservableObject {
                         conversationObjectID: conversation.objectID,
                         replyingToMessageObjectID: composerState.replyAnchor?.objectID,
                         optimisticConversation: replyOptimisticConversation,
-                        includesQuotedMessage: replyingTo != nil
+                        includesQuotedMessage: replyingTo != nil,
+                        quotePreparation: quotePreparationTask
                     ),
                     body: trimmedReplyText,
                     attachments: attachmentContexts,
                     retryMetadata: composerState.recoveredReplyEnvelope?.metadata(
-                        resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver
+                        resolver: outboundReplyContextBuilder.replyQuotedHTMLResolver,
+                        preparation: quotePreparationTask
                     ),
                     preTransmissionFailureDisposition: .retainAsNotSent,
                     // Also while a draft save of the chat is written off the
@@ -1234,6 +1236,12 @@ final class ChatViewModel: ObservableObject {
             sendErrorAlert = ChatSendErrorAlert(message: error.localizedDescription)
             return nil
         }
+
+        // The admitted request owns the old resolver and any preparation in
+        // flight. Later composer changes must only invalidate its new peer.
+        outboundReplyContextBuilder.rotateReplyQuotedHTMLResolver()
+        quotePreparationTask = nil
+        quotePreparationSource = nil
 
         // Still the tap's main-actor turn: no await has run, so the field
         // empties in the same frame the send button was tapped. The request
@@ -1718,12 +1726,13 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func prepareQuoteForDraftEdit() {
-        guard isComposerPresented, let target = composerState.replyingTo else { return }
+        guard isComposerPresented else { return }
         let source: ReplyQuotedHTMLSource
         if let envelope = composerState.recoveredReplyEnvelope {
             guard let quote = envelope.quote, quote.originalHTML == nil, let captured = quote.source else { return }
             source = captured
         } else {
+            guard let target = composerState.replyingTo else { return }
             source = ReplyQuotedHTMLSource(
                 messageId: target.id,
                 bodyStorageURI: target.bodyStorageURI,

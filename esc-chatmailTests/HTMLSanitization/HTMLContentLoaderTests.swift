@@ -9,6 +9,61 @@ final class HTMLContentLoaderTests: XCTestCase {
         var value: Int { lock.lock(); defer { lock.unlock() }; return count }
     }
 
+    func testResolverPeerPreservesInjectedLoaderAndClosedAdmission() async {
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        let resolver = ReplyQuotedHTMLResolver(loadHTML: { _ in "synthetic result" })
+        let peer = resolver.makePeer(closed: false)
+        let closedPeer = resolver.makePeer(closed: true)
+        let result = await peer.resolve(source)
+        let closedResult = await closedPeer.resolve(source)
+        XCTAssertEqual(result, "synthetic result")
+        XCTAssertNil(closedResult)
+    }
+
+    func testClosedResolverRejectsPreparationQueuedBeforeClose() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() }))
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: "Hello there", senderEmail: "a@example.com", subject: "Hello")
+        _ = handler.saveHTML("<p>Hello there</p>", for: source.messageId)
+        let gate = SlowRequestGate()
+        let preparation = Task {
+            await gate.waitIfNeeded()
+            await resolver.prepare(source)
+        }
+        let deferred = DeferredReplyQuotedHTML(source: source, resolver: resolver, preparation: preparation)
+        await resolver.closeAndDrain()
+        await gate.open()
+        let result = await deferred.resolve()
+        XCTAssertNil(result)
+        XCTAssertEqual(counter.value, 0)
+    }
+
+    func testDeferredReplyJoinsInFlightPreparation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() }))
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: "Hello there", senderEmail: "a@example.com", subject: "Hello")
+        _ = handler.saveHTML("<p>Hello there</p>", for: source.messageId)
+        let gate = SlowRequestGate()
+        let preparation = Task {
+            await gate.waitIfNeeded()
+            await resolver.prepare(source)
+        }
+        let deferred = DeferredReplyQuotedHTML(source: source, resolver: resolver, preparation: preparation)
+        let result = Task { await deferred.resolve() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(counter.value, 0, "Resolution waits for the admitted preparation")
+        await gate.open()
+        let html = await result.value
+        XCTAssertTrue(html?.contains("Hello there") == true)
+        XCTAssertEqual(counter.value, 1)
+    }
+
     func testPreparedReplyQuoteReusesApprovedPrimary() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
