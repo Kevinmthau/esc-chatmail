@@ -227,17 +227,36 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(result.isComplete)
     }
 
-    func testRender_hiddenImageInTheCapture_doesNotHoldTheRender() async throws {
-        let server = try LoopbackConnectionRecorder()
-        try server.start()
-        defer { server.stop() }
-        let rules = EmailWebContentNetworkRules(compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore), encodedRuleList: "[]")
-        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
-        XCTAssertTrue(permitted)
-        let renderer = EmailPreviewSnapshotRenderer(networkRules: rules)
-        let start = Date()
-        _ = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body><img style='display:none' src='http://127.0.0.1:\(server.port)/hidden.gif'><div style='height:2000px'></div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
-        XCTAssertLessThan(Date().timeIntervalSince(start), 4.0)
+    func testPendingImage_displayNoneDoesNotHoldCapture() async throws {
+        let configuration = WKWebViewConfiguration()
+        let handler = PendingImageSchemeHandler()
+        let requested = expectation(description: "image request remains unanswered")
+        handler.onStart = { requested.fulfill() }
+        configuration.setURLSchemeHandler(handler, forURLScheme: "cid")
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 280, height: 320), configuration: configuration)
+        let delegate = FinishReportingDelegate()
+        webView.navigationDelegate = delegate
+        let loaded = expectation(description: "loaded")
+        delegate.onFinish = { loaded.fulfill() }
+        webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 10)
+        _ = try await webView.evaluateJavaScript("document.body.innerHTML = '<img id=\"pending\" width=\"120\" height=\"80\" src=\"cid:pending@example.test\">';")
+        await fulfillment(of: [requested], timeout: 10)
+        defer { webView.stopLoading() }
+
+        let captureProbe = HTMLPreviewSnapshotPendingImageScript.script(captureWidth: "280", captureHeight: "320")
+        for (display, expectedPending) in [("block", true), ("none", false), ("block", true)] {
+            _ = try await webView.evaluateJavaScript("document.getElementById('pending').style.display = '\(display)'")
+            let complete = try await webView.evaluateJavaScript("document.getElementById('pending').complete")
+            XCTAssertEqual(complete as? Bool, false, display)
+            let pending = try await webView.evaluateJavaScript(captureProbe)
+            XCTAssertEqual(pending as? Bool, expectedPending, display)
+            let work = try await webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript(pendingImages: captureProbe))
+            XCTAssertEqual(work as? Bool, expectedPending, display)
+            let raw = try await webView.evaluateJavaScript(HTMLPreviewSnapshotImageOutcomeScript.script(captureWidth: 280, captureHeight: 320))
+            let outcome = try XCTUnwrap(HTMLPreviewSnapshotImageOutcome(scriptResult: raw))
+            XCTAssertEqual(outcome.isComplete(unavailableContentIDs: []), !expectedPending, display)
+        }
     }
 
     func testRender_invisibleAndHorizontallyOffscreenSlowImages_doNotHoldRender() async throws {
@@ -798,7 +817,9 @@ private final class FinishReportingDelegate: NSObject, WKNavigationDelegate {
 }
 
 private final class PendingImageSchemeHandler: NSObject, WKURLSchemeHandler {
-    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {}
+    var onStart: (() -> Void)?
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) { onStart?() }
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
 }
 
