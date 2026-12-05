@@ -46,6 +46,88 @@ final class GmailAPIClientRetryJitterTests: XCTestCase {
 
     // MARK: - The waits
 
+    func testDroppedRead_retriesImmediately() async throws {
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost)), .data(200, Self.messageBody)]
+        let client = makeClient(sample: 1)
+
+        _ = try await client.getMessage(id: "m1")
+
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+        XCTAssertEqual(sleptSeconds, [])
+    }
+
+    func testDroppedReadTwice_secondFailureWaitsInitialBackoff() async throws {
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost)), .error(URLError(.networkConnectionLost)), .data(200, Self.messageBody)]
+        let client = makeClient(sample: 1)
+
+        _ = try await client.getMessage(id: "m1")
+
+        XCTAssertEqual(StubURLProtocol.requestCount, 3)
+        XCTAssertEqual(sleptSeconds, [1.25])
+    }
+
+    func testDroppedLabelPost_keepsBackoff() async throws {
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost)), .data(200, Self.messageBody)]
+        let client = makeClient(sample: 1)
+
+        _ = try await client.modifyMessage(id: "m1", addLabelIds: ["INBOX"])
+
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+        XCTAssertEqual(sleptSeconds, [1.25])
+    }
+
+    func testDroppedRead_oneAttemptBudgetDoesNotRetry() async {
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost))]
+        let client = makeClient(sample: 1)
+
+        do {
+            _ = try await client.getMessage(id: "m1", format: "full", maxRetries: 1)
+            XCTFail("Expected a dropped connection")
+        } catch {}
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(sleptSeconds, [])
+    }
+
+    func testDroppedGetOnOtherSession_keepsBackoff() async throws {
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost)), .data(200, Self.messageBody)]
+        let client = makeClient(sample: 1)
+        let request = URLRequest(url: URL(string: "https://example.invalid/message")!)
+
+        let _: GmailMessage = try await client.performRequestWithRetry(
+            request, allowsRetransmission: true, session: StubURLProtocol.makeSession()
+        )
+
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+        XCTAssertEqual(sleptSeconds, [1.25])
+    }
+
+    func testDroppedReadWhenCancelled_doesNotResend() async throws {
+        StubURLProtocol.script = [.data(200, Self.messageBody)]
+        let client = makeClient(sample: 1)
+        let entered = expectation(description: "status handler entered")
+        let request = URLRequest(url: URL(string: "https://example.invalid/message")!)
+        let task = Task {
+            try await client.performRetryingRequest(
+                request, behavior: GmailAPIClient.GmailRetryPathBehavior(allowsRetransmission: true)
+            ) { _, _ -> GmailMessage in
+                entered.fulfill()
+                while !Task.isCancelled { await Task.yield() }
+                throw URLError(.networkConnectionLost)
+            }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(sleptSeconds, [])
+    }
+
     /// A Retry-After is a floor: jitter adds up to a quarter of it and never takes
     /// anything off.
     ///

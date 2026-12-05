@@ -118,6 +118,24 @@ final class GmailAttachmentFileTransferTests: XCTestCase {
 
     // MARK: - downloadAttachmentFile
 
+    func testDroppedDownload_keepsBackoff() async throws {
+        let clock = FakeSyncClock()
+        StubURLProtocol.script = [.error(URLError(.networkConnectionLost)), .data(200, Self.response(for: Data("test".utf8)))]
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            retryStrategy: NetworkRetryStrategy(maxRetries: 3, initialDelay: 1, maxDelay: 8),
+            session: StubURLProtocol.makeSession(),
+            retryClock: clock,
+            retryJitter: RetryJitter(unitSample: { 1 })
+        )
+
+        let file = try await client.downloadAttachmentFile(messageId: "m", attachmentId: "a", into: directory)
+
+        XCTAssertEqual(try Data(contentsOf: file), Data("test".utf8))
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+        XCTAssertEqual(clock.sleeps, [1_250_000_000])
+    }
+
     // Revert-check: the `downloadFile` branch of `GmailAPIClient.performRetryingRequest`. Without
     // it the body arrives through `data(for:)`, nothing is moved to the response file, and the
     // decoder finds no response to read.

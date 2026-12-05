@@ -709,8 +709,16 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 }
 
                 if attempt < allowedAttempts {
-                    // Every retried error, the 403 Gmail names a rate limit
-                    // included, waits its backoff plus jitter.
+                    if attempt == 1, behavior.allowsRetransmission,
+                       requestSession == nil, bodyFile == nil, downloadFile == nil,
+                       (currentRequest.httpMethod ?? "GET") == "GET",
+                       (error as? URLError)?.code == .networkConnectionLost {
+                        try Task.checkCancellation()
+                        Log.info("Retrying at once after a dropped connection", category: .api)
+                        continue
+                    }
+                    // Other retried errors, including Gmail's rate-limit 403,
+                    // wait their backoff plus jitter.
                     let sleptDelay = retryJitter.spread(retryDelay)
                     // Check time budget before sleeping
                     let remainingTime = NetworkConfig.maxTotalRetryTime - circuitBreakerClock.now().timeIntervalSince(startTime)
