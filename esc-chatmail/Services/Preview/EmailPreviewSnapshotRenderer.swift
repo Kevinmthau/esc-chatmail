@@ -378,6 +378,7 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
     static let shared = EmailPreviewSnapshotRenderer()
 
     private let scheduler: any EmailPreviewSnapshotRenderScheduling
+    private let pool: EmailPreviewSnapshotWebViewPool
     private let networkRules: EmailWebContentNetworkRules
     /// How long a render waits for the private-network rule list before it gives up with
     /// `networkRulesPending`. The list compiles in milliseconds at launch; this bounds a render's
@@ -386,10 +387,12 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
 
     init(
         scheduler: (any EmailPreviewSnapshotRenderScheduling)? = nil,
+        pool: EmailPreviewSnapshotWebViewPool? = nil,
         networkRules: EmailWebContentNetworkRules? = nil,
         networkRulesWaitNanoseconds: UInt64 = 5_000_000_000
     ) {
         self.scheduler = scheduler ?? EmailPreviewSnapshotRenderScheduler.shared
+        self.pool = pool ?? EmailPreviewSnapshotWebViewPool()
         self.networkRules = networkRules ?? .shared
         self.networkRulesWaitNanoseconds = networkRulesWaitNanoseconds
     }
@@ -407,6 +410,7 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
     ) async throws -> EmailPreviewSnapshotResult {
         try Task.checkCancellation()
         let networkRules = networkRules
+        let pool = pool
         let networkRulesWaitNanoseconds = networkRulesWaitNanoseconds
         return try await scheduler.render(
             request: request,
@@ -422,9 +426,22 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
                 throw EmailPreviewSnapshotRenderError.networkRulesPending
             }
             try Task.checkCancellation()
+            let source = request.html
+            let markedHTML = await Task.detached(priority: .userInitiated) {
+                EmailPreviewSnapshotLazyImageMarker.mark(source)
+            }.value
+            try Task.checkCancellation()
+            // The rule provider can begin a retry while the HTML copy is built off-actor.
+            guard await networkRules.waitUntilLoadingPermitted(timeoutNanoseconds: networkRulesWaitNanoseconds) else {
+                try Task.checkCancellation()
+                throw EmailPreviewSnapshotRenderError.networkRulesPending
+            }
+            try Task.checkCancellation()
             let session = try EmailPreviewSnapshotRenderSession(
                 request: request,
-                networkRules: networkRules
+                networkRules: networkRules,
+                snapshotHTML: markedHTML,
+                pool: pool
             )
             return try await withTaskCancellationHandler {
                 try await session.render()
@@ -446,6 +463,11 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
 
     func closeAccountWorkAndAwait() async {
         await scheduler.closeAccountWorkAndAwait()
+        pool.removeAll()
+    }
+
+    func releaseIdleWebViews() {
+        pool.removeAll()
     }
 
     func reopenAccountWork() {
@@ -454,6 +476,24 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
 }
 
 /// Internal, not private, only so a test can end a render with a WebContent termination.
+enum EmailPreviewSnapshotSettlePolicy {
+    /// The clamp makes another reading moot, but its wait is the only window for a sender's
+    /// lazy image; a pending zero-height image is invisible to the outcome probe.
+    static func needsSecondReading(firstHeight: CGFloat, hasWorkInFlight: Bool) -> Bool {
+        firstHeight < HTMLPreviewSizing.maximumPreviewHeight || hasWorkInFlight
+    }
+
+    static let pendingVisibleImagesScript = HTMLPreviewSnapshotPendingImageScript.script(
+        captureWidth: "window.innerWidth", captureHeight: "window.innerHeight"
+    )
+
+    static let workInFlightScript = workInFlightScript(pendingImages: pendingVisibleImagesScript)
+
+    static func workInFlightScript(pendingImages: String) -> String {
+        "(\(pendingImages)) || document.getAnimations().some(animation => animation.playState === 'running')"
+    }
+}
+
 @MainActor
 final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private let request: EmailPreviewSnapshotRequest
@@ -461,11 +501,18 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     /// anyway, as every non-interactive web view in the app is.
     private let webView: LayoutAwareWKWebView
     private let cidHandler: CIDSchemeHandler
+    private let pool: EmailPreviewSnapshotWebViewPool
+    private let poolEntry: EmailPreviewSnapshotWebViewPool.Entry
+    private var navigation: WKNavigation?
+    private var processTerminated = false
+    private var startInterval: AppSignposts.Interval?
     private var continuation: CheckedContinuation<EmailPreviewSnapshotResult, Error>?
     private var timeoutTask: Task<Void, Never>?
     private var settleTask: Task<Void, Never>?
     private var didComplete = false
     private let scale: CGFloat
+    private let settleSleep: (UInt64) async throws -> Void
+    private let snapshotHTML: String
 
     var scaleForTesting: CGFloat {
         scale
@@ -473,13 +520,20 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
     init(
         request: EmailPreviewSnapshotRequest,
-        networkRules: EmailWebContentNetworkRules? = nil
+        networkRules: EmailWebContentNetworkRules? = nil,
+        snapshotHTML: String? = nil,
+        pool: EmailPreviewSnapshotWebViewPool? = nil,
+        cidHandlerOverride: CIDSchemeHandler? = nil,
+        settleSleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) throws {
         guard request.containerWidth > 1 else {
             throw EmailPreviewSnapshotRenderError.invalidWidth
         }
 
+        let interval = AppSignposts.begin("EmailPreviewSnapshotRenderStart")
         self.request = request
+        self.settleSleep = settleSleep
+        self.snapshotHTML = snapshotHTML ?? request.html
         // The width estimate is three regex passes over the whole HTML; the pipeline made it off
         // the main actor where it built the payload.
         let estimatedLayoutWidth = request.derivedValues.map(\.estimatedLayoutWidth)
@@ -490,33 +544,34 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             estimatedLayoutWidth: estimatedLayoutWidth
         )
 
-        let configuration = WKWebViewConfiguration()
-        // A render never loads without the private-network rule list while it compiles; the
-        // renderer waits for it before building a session, so this refusal is the backstop.
-        guard (networkRules ?? .shared).attach(to: configuration.userContentController) else {
-            throw EmailPreviewSnapshotRenderError.networkRulesPending
+        let pool = pool ?? EmailPreviewSnapshotWebViewPool()
+        let entry: EmailPreviewSnapshotWebViewPool.Entry
+        do {
+            entry = try pool.checkout(
+                networkRules: networkRules ?? .shared,
+                frame: CGRect(x: 0, y: 0, width: request.containerWidth,
+                              height: HTMLPreviewSizing.maximumPreviewHeight)
+            )
+        } catch {
+            AppSignposts.end(interval)
+            throw error
         }
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-
-        let cidHandler = CIDSchemeHandler(message: request.message)
+        self.startInterval = interval
+        self.pool = pool
+        self.poolEntry = entry
+        self.webView = entry.webView
+        let cidHandler = cidHandlerOverride ?? CIDSchemeHandler(message: request.message)
         self.cidHandler = cidHandler
-        configuration.setURLSchemeHandler(cidHandler, forURLScheme: "cid")
-
-        self.webView = LayoutAwareWKWebView(
-            frame: CGRect(
-                x: 0,
-                y: 0,
-                width: request.containerWidth,
-                height: HTMLPreviewSizing.maximumPreviewHeight
-            ),
-            configuration: configuration
-        )
+        entry.forwarder.setHandler(cidHandler)
 
         super.init()
 
         webView.navigationDelegate = self
-        webView.makeNonInteractive()
         applyBackgroundAppearance()
+    }
+
+    deinit {
+        if let startInterval { AppSignposts.end(startInterval) }
     }
 
     func render() async throws -> EmailPreviewSnapshotResult {
@@ -530,13 +585,14 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             self.continuation = continuation
             startTimeout()
 
-            let htmlToLoad = HTMLPreviewScalingWrapper.wrap(request.html, scale: scale)
+            let htmlToLoad = HTMLPreviewScalingWrapper.wrap(snapshotHTML, scale: scale)
             let baseURL = EmailSenderBaseURLResolver.documentBaseURL(
                 from: request.message?.senderEmail ?? request.senderEmail,
                 html: htmlToLoad
             ) ?? URL(string: "about:blank")
 
-            webView.loadHTMLString(htmlToLoad, baseURL: baseURL)
+            navigation = webView.loadHTMLString(htmlToLoad, baseURL: baseURL)
+            endStartInterval()
         }
     }
 
@@ -572,29 +628,54 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         }
 
         didComplete = true
+        endStartInterval()
         timeoutTask?.cancel()
         settleTask?.cancel()
         settleTask = nil
         webView.stopLoading()
         webView.navigationDelegate = nil
         cidHandler.message = nil
+        poolEntry.forwarder.setHandler(nil)
         webView.loadHTMLString("", baseURL: URL(string: "about:blank"))
+        pool.checkin(poolEntry, discard: processTerminated)
         continuation?.resume(with: result)
         continuation = nil
     }
 
+    private func endStartInterval() {
+        if let startInterval {
+            AppSignposts.end(startInterval)
+            self.startInterval = nil
+        }
+    }
+
     private func finishAfterLoadSettles() async {
         do {
-            try await Task.sleep(nanoseconds: 250_000_000)
+            while await hasPendingVisibleImages() {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+            }
+            try await settleSleep(250_000_000)
             try Task.checkCancellation()
             guard !didComplete else { return }
 
             let firstHeight = try await measureRenderedHeight()
-            try await Task.sleep(nanoseconds: 750_000_000)
-            try Task.checkCancellation()
-            guard !didComplete else { return }
-
-            let secondHeight = try await measureRenderedHeight()
+            let hasWorkInFlight = firstHeight >= HTMLPreviewSizing.maximumPreviewHeight
+                ? await hasSettleWorkInFlight() : true
+            let secondHeight: CGFloat
+            if EmailPreviewSnapshotSettlePolicy.needsSecondReading(
+                firstHeight: firstHeight, hasWorkInFlight: hasWorkInFlight
+            ) {
+                try await settleSleep(750_000_000)
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+                secondHeight = try await measureRenderedHeight()
+            } else {
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+                secondHeight = firstHeight
+            }
             guard !didComplete else { return }
 
             let measuredHeight = max(
@@ -640,6 +721,29 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             )
         } catch {
             finish(.failure(error))
+        }
+    }
+
+    private var capturePendingImagesScript: String {
+        HTMLPreviewSnapshotPendingImageScript.script(
+            captureWidth: String(Int(request.containerWidth.rounded())),
+            captureHeight: String(Int(HTMLPreviewSizing.maximumPreviewHeight))
+        )
+    }
+
+    private func hasPendingVisibleImages() async -> Bool {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(capturePendingImagesScript) { result, error in
+                continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
+            }
+        }
+    }
+
+    private func hasSettleWorkInFlight() async -> Bool {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.workInFlightScript(pendingImages: capturePendingImagesScript)) { result, error in
+                continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
+            }
         }
     }
 
@@ -703,6 +807,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard navigation === self.navigation else { return }
         settleTask?.cancel()
         settleTask = Task { [weak self] in
             await self?.finishAfterLoadSettles()
@@ -710,6 +815,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard navigation === self.navigation else { return }
         finish(.failure(EmailPreviewSnapshotRenderError.navigationFailed(error)))
     }
 
@@ -719,6 +825,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     /// progress fetched its base URL, the sender's site, from the network (measured on the iOS 27.0
     /// simulator; see `FullEmailReaderWebView.Coordinator`).
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        processTerminated = true
         finish(.failure(EmailPreviewSnapshotRenderError.navigationFailed(WKError(.webContentProcessTerminated))))
     }
 
@@ -726,7 +833,10 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
         continuation != nil
     }
 
+    var navigationForTesting: WKNavigation? { navigation }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard navigation === self.navigation else { return }
         finish(.failure(EmailPreviewSnapshotRenderError.navigationFailed(error)))
     }
 

@@ -143,11 +143,10 @@ struct BaseEmailWebView: WebViewRepresentable {
             switch parent.mode {
             case .scaledPreview(let scale):
                 htmlToLoad = wrapWithScale(parent.htmlContent, scale: scale)
-                let estimatedWidth = Int((HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: parent.htmlContent) ?? 0).rounded())
                 let scaleMilli = Int((scale * 1000).rounded())
                 Log.diagnostic(
                     .htmlPreview,
-                    "HTML_PREVIEW scale_milli=\(scaleMilli) estimated_width=\(estimatedWidth)",
+                    "HTML_PREVIEW scale_milli=\(scaleMilli) estimated_width=\(Int((HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: parent.htmlContent) ?? 0).rounded()))",
                     category: .ui
                 )
             case .simplePreview:

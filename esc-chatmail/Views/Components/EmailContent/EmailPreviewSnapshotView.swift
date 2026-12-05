@@ -63,6 +63,7 @@ struct EmailPreviewSnapshotView: View {
                 isDarkMode: isDarkMode,
                 senderEmail: senderEmail,
                 message: message,
+                derivedValues: derivedValues,
                 seedHeight: viewModel.displayHeight,
                 onSettledHeight: onSettledHeight
             )

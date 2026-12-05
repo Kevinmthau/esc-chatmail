@@ -21,6 +21,11 @@ import CoreData
 /// --performance`.
 @MainActor
 final class PerformanceRegressionTests: XCTestCase {
+    func testPerformance_previewScalingWrapperOneMegabyte() {
+        let html = "<html><head></head><body>" + String(repeating: "a", count: 1_000_000) + "</body></html>"
+        measure { _ = HTMLPreviewScalingWrapper.wrap(html, scale: 0.5) }
+    }
+
     private var stack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
     private var contentHandler: HTMLContentHandler!

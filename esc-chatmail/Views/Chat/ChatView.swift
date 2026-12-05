@@ -270,6 +270,7 @@ struct ChatView: View {
             // The reader's pre-rendered web views are for this chat's emails; leaving it frees
             // them, keeping their prepared HTML (`FullEmailWebViewManager.releaseIdleWebViews`).
             chatDependencies.fullEmailOpener.releaseIdleWebViews()
+            EmailPreviewSnapshotRenderer.shared.releaseIdleWebViews()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { viewModel.scheduleReplyDraftSave() }

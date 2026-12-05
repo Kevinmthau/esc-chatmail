@@ -13,6 +13,7 @@ struct MiniEmailWebView: View {
     var senderEmail: String? = nil
     /// Optional message for resolving cid: URLs to inline attachments
     var message: Message?
+    private let derivedValues: HTMLPreviewDerivedValues?
     private let onSettledHeight: (CGFloat) -> Void
     @State private var measuredHeight: CGFloat
 
@@ -27,6 +28,7 @@ struct MiniEmailWebView: View {
         isDarkMode: Bool = false,
         senderEmail: String? = nil,
         message: Message? = nil,
+        derivedValues: HTMLPreviewDerivedValues? = nil,
         seedHeight: CGFloat? = nil,
         onSettledHeight: @escaping (CGFloat) -> Void = { _ in }
     ) {
@@ -36,6 +38,7 @@ struct MiniEmailWebView: View {
         self.isDarkMode = isDarkMode
         self.senderEmail = senderEmail
         self.message = message
+        self.derivedValues = derivedValues
         self.onSettledHeight = onSettledHeight
         self.previewHeightCacheKey = previewCacheKey ?? Self.previewHeightCacheKey(
             messageID: message?.id,
@@ -51,7 +54,8 @@ struct MiniEmailWebView: View {
             let adaptiveScale = HTMLPreviewScaleCalculator.previewScale(
                 defaultScale: scale,
                 containerWidth: geometry.size.width,
-                html: htmlContent
+                estimatedLayoutWidth: derivedValues.map(\.estimatedLayoutWidth)
+                    ?? HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: htmlContent)
             )
 
             BaseEmailWebView(

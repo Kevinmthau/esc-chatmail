@@ -21,6 +21,72 @@ final class EmailPreviewSnapshotCacheTests: XCTestCase {
         super.tearDown()
     }
 
+    @MainActor
+    func testRenderer_secondRender_reusesItsWebView() async throws {
+        let pool = EmailPreviewSnapshotWebViewPool()
+        let renderer = EmailPreviewSnapshotRenderer(pool: pool)
+        func request(_ dark: Bool) -> EmailPreviewSnapshotRequest {
+            EmailPreviewSnapshotRequest(html: "<html><body><div style='height:1000px'>Card</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: dark, senderEmail: nil, message: nil)
+        }
+        _ = try await renderer.render(request: request(false))
+        let first = try XCTUnwrap(pool.idleWebViewForTesting)
+        _ = try await renderer.render(request: request(true))
+        XCTAssertTrue(first === pool.idleWebViewForTesting)
+        XCTAssertEqual(pool.idleCountForTesting, 1)
+    }
+
+    @MainActor
+    func testRenderSchedulerClose_pooledViews_areDropped() async throws {
+        let pool = EmailPreviewSnapshotWebViewPool()
+        let renderer = EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2), pool: pool)
+        _ = try await renderer.render(request: EmailPreviewSnapshotRequest(html: "<html><body>Card</body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil))
+        XCTAssertEqual(pool.idleCountForTesting, 1)
+        await renderer.closeAccountWorkAndAwait()
+        XCTAssertEqual(pool.idleCountForTesting, 0)
+    }
+
+    @MainActor
+    func testRenderer_keptViewAfterDarkRender_matchesNewViewPixels() async throws {
+        func request(_ dark: Bool) -> EmailPreviewSnapshotRequest {
+            EmailPreviewSnapshotRequest(html: "<html><head><meta name='color-scheme' content='light dark'><style>html { color-scheme: light dark; } body { margin: 0; background: white; } @media (prefers-color-scheme: dark) { body { background: black; } }</style></head><body><div style='height:1000px'>Card</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: dark, senderEmail: nil, message: nil)
+        }
+        let pool = EmailPreviewSnapshotWebViewPool()
+        let renderer = EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2), pool: pool)
+        _ = try await renderer.render(request: request(true))
+        XCTAssertEqual(pool.idleWebViewForTesting?.overrideUserInterfaceStyle, .dark)
+        let reused = try await renderer.render(request: request(false))
+        XCTAssertEqual(pool.idleWebViewForTesting?.overrideUserInterfaceStyle, .light)
+        let fresh = try await EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2)).render(request: request(false))
+        XCTAssertEqual(reused.image.pngData(), fresh.image.pngData())
+    }
+
+    @MainActor
+    func testRenderer_reusedView_resolvesSameCIDForEachMessage() async throws {
+        let rules = EmailWebContentNetworkRules.shared
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+        let pool = EmailPreviewSnapshotWebViewPool()
+        func image(_ color: UIColor) -> Data {
+            UIGraphicsImageRenderer(size: CGSize(width: 5, height: 5)).pngData { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 5, height: 5))
+            }
+        }
+        func session(_ data: Data) throws -> EmailPreviewSnapshotRenderSession {
+            let handler = CIDSchemeHandler(message: nil, localResources: [.init(contentID: "logo@example.test", localURL: "synthetic", mimeType: "image/png")], loadData: { _ in data })
+            return try EmailPreviewSnapshotRenderSession(request: EmailPreviewSnapshotRequest(html: "<html><body><img style='width:100px;height:100px' src='cid:logo@example.test'></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil), networkRules: rules, pool: pool, cidHandlerOverride: handler)
+        }
+        let first = try session(image(.red))
+        let red = try await first.render()
+        let reused = try XCTUnwrap(pool.idleWebViewForTesting)
+        let second = try session(image(.blue))
+        let blue = try await second.render()
+        XCTAssertTrue(reused === pool.idleWebViewForTesting)
+        XCTAssertNotEqual(red.image.pngData(), blue.image.pngData())
+        XCTAssertTrue(red.isComplete)
+        XCTAssertTrue(blue.isComplete)
+    }
+
     func testSnapshotAppearanceUsesExplicitRequestColorSchemeAndPreviewTheme() {
         XCTAssertEqual(EmailPreviewSnapshotAppearance.userInterfaceStyle(isDarkMode: false), .light)
         XCTAssertEqual(EmailPreviewSnapshotAppearance.userInterfaceStyle(isDarkMode: true), .dark)

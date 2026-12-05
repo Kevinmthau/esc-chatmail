@@ -66,5 +66,5 @@ enum CacheVersioning {
     /// rendered at an http base (`EmailSenderBaseURLResolver.documentBaseURL`), where its http
     /// images load; one stored before could lack a CSS background image the completeness probe
     /// does not count.
-    static let previewSnapshotRendererVersion = "snapshot-v7"
+    static let previewSnapshotRendererVersion = "snapshot-v8"
 }
