@@ -43,7 +43,8 @@ enum HTMLPreviewScalingWrapper {
         </style>
         """
 
-        if html.range(of: "id=\"esc-preview-scale\"", options: .caseInsensitive) != nil {
+        if (html as NSString).range(of: "id=\"esc-preview-scale\"", options: [.caseInsensitive, .literal]).location != NSNotFound,
+           html.range(of: "id=\"esc-preview-scale\"", options: .caseInsensitive) != nil {
             return ensureDoctype(html)
         }
 

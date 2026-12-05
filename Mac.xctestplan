@@ -70,6 +70,7 @@
         "ExternalURLOpenerTests",
         "GoogleDriveSharedFileMetadataProviderTests",
         "HTMLContentAccountBoundaryTests",
+        "HTMLPreviewScalingWrapperTests",
         "IncrementalSyncCursorTests",
         "KeychainServiceTests",
         "LayoutAwareWKWebViewTests",
