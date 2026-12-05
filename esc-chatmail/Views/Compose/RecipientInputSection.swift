@@ -140,16 +140,11 @@ struct RecipientInputSection: View {
                         }
                     }
                     .onChange(of: viewModel.recipientInput) { _, newValue in
-                        if newValue.hasSuffix(",") || newValue.hasSuffix(" ") {
-                            let trimmed = String(newValue.dropLast())
-                            if !trimmed.isEmpty {
-                                viewModel.recipientInput = trimmed
-                                viewModel.addRecipientFromInput()
-                            } else {
-                                viewModel.recipientInput = ""
-                            }
+                        if let candidate = RecipientInputPolicy.separatorInput(newValue, recipients: viewModel.recipients) {
+                            viewModel.recipientInput = candidate
+                            viewModel.addRecipientFromInput()
                         } else {
-                            viewModel.searchContacts(query: newValue)
+                            viewModel.searchContacts(query: newValue.trimmingCharacters(in: .whitespacesAndNewlines))
                         }
                     }
             }
@@ -193,7 +188,7 @@ struct RecipientInputSection: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(viewModel.autocompleteContacts, id: \.primaryEmail) { contact in
+                    ForEach(viewModel.autocompleteContacts) { contact in
                         Button {
                             viewModel.selectContact(contact)
                         } label: {

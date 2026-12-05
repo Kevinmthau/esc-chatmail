@@ -17,4 +17,13 @@ final class AutocompleteContactRowMetricsTests: XCTestCase {
         XCTAssertEqual(AutocompleteContactRowMetrics.nameFont, Font.body)
         XCTAssertEqual(AutocompleteContactRowMetrics.emailFont, Font.subheadline)
     }
+
+    /// Source coverage: the row draws the chosen address and its button passes that row.
+    func testSuggestionRow_drawsAndSelectsItsOwnAddress() throws {
+        let row = try repositorySource("esc-chatmail/Views/Compose/AutocompleteContactRow.swift")
+        let section = try repositorySource("esc-chatmail/Views/Compose/RecipientInputSection.swift")
+        XCTAssertTrue(row.contains("Text(contact.email)"))
+        XCTAssertTrue(section.contains("viewModel.selectContact(contact)"))
+        XCTAssertTrue(section.contains("ForEach(viewModel.autocompleteContacts)"))
+    }
 }

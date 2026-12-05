@@ -12,12 +12,14 @@ final class RecipientManager: ObservableObject {
     }
 
     func addRecipient(_ recipient: Recipient) {
-        guard !recipients.contains(where: { $0.email == recipient.email }) else { return }
+        guard !recipients.contains(where: {
+            $0.email == recipient.email || ($0.isValid && recipient.isValid && $0.email.caseInsensitiveCompare(recipient.email) == .orderedSame)
+        }) else { return }
         recipients.append(recipient)
     }
 
-    func addRecipient(email: String, displayName: String? = nil) {
-        let recipient = Recipient(email: email, displayName: displayName)
+    func addRecipient(email: String, displayName: String? = nil, preserveAddressCase: Bool = false) {
+        let recipient = Recipient(email: email, displayName: displayName, preserveAddressCase: preserveAddressCase)
         addRecipient(recipient)
     }
 

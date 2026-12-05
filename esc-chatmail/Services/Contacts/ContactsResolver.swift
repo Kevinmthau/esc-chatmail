@@ -52,7 +52,7 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
     /// before its search (`ContactsReadGeneration`); an entry from an earlier
     /// generation is no answer.
     private let missCache = NSCache<NSString, NSNumber>()
-    private let contactsGeneration: ContactsReadGeneration
+    private nonisolated let contactsGeneration: ContactsReadGeneration
     /// The address book's addresses, walked once per Contacts generation
     /// (`ContactEmailIndex`); nil until a Gmail miss, a photo batch or a card name
     /// search needs it, and after the caches were cleared, a memory warning, or a settled
@@ -74,7 +74,9 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
         emailIndex != nil
     }
     private var authorizationStatus: CNAuthorizationStatus
-    private let authorizationStatusProvider: () -> CNAuthorizationStatus
+    // The system status read is thread-safe; tests supply a synchronized provider.
+    // Compose also reads it synchronously before exposing an already-published row.
+    private nonisolated(unsafe) let authorizationStatusProvider: () -> CNAuthorizationStatus
     private let accessRequester: () async throws -> Bool
     private let contactLookup: ((String) -> ContactMatch?)?
     /// Deduplicates concurrent permission requests: CNContactStore misbehaves
@@ -376,6 +378,69 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
             Log.error("Contact index read failed for a card name search", category: .general, error: error)
             return []
         }
+    }
+
+    struct SuggestionResult: Sendable {
+        let contactsGeneration: UInt64
+        let accountGeneration: ParticipantCacheAccountGenerationToken
+        let authorizationStatus: CNAuthorizationStatus
+        let suggestions: [ContactSuggestion]
+        let photos: [String: Data]
+        let fetchedIdentifiers: Set<String>
+    }
+
+    /// Reads only matching cards' thumbnails, in one identifier batch. The caller may
+    /// reuse its sheet-local photos only while both generations still match.
+    func composeSuggestions(matching query: String, cachedGeneration: UInt64?, cachedAccount: ParticipantCacheAccountGenerationToken?, cachedIdentifiers: Set<String>) async -> SuggestionResult? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Task.isCancelled, let account = beginAccountOperation() else { return nil }
+        defer { finishAccountOperation(account) }
+        do { try await ensureAuthorization() } catch { return nil }
+        guard isCurrentAccountGeneration(account), !Task.isCancelled else { return nil }
+        let generation = contactsGeneration.current
+        do {
+            let suggestions = try currentEmailIndex().suggestions(matching: trimmed)
+            guard !Task.isCancelled, contactsGeneration.current == generation else { return nil }
+            let identifiers = Set(suggestions.map(\.cardIdentifier))
+            let missing = identifiers.subtracting(authorizationStatus == .authorized && cachedGeneration == generation && cachedAccount === account ? cachedIdentifiers : [])
+            var photos: [String: Data] = [:]
+            var fetched = Set<String>()
+            if !missing.isEmpty {
+                let keys: [CNKeyDescriptor] = [CNContactIdentifierKey as CNKeyDescriptor, CNContactImageDataAvailableKey as CNKeyDescriptor, CNContactThumbnailImageDataKey as CNKeyDescriptor]
+                do {
+                    for card in try contactReader.contacts(withIdentifiers: Array(missing), keysToFetch: keys) {
+                        if card.imageDataAvailable, let data = card.thumbnailImageData { photos[card.identifier] = data }
+                    }
+                    fetched = missing
+                } catch {
+                    Log.error("Contact suggestion photo read failed", category: .general, error: error)
+                }
+            }
+            guard !Task.isCancelled, isCurrentAccountGeneration(account), contactsGeneration.current == generation,
+                  authorizationStatusProvider() == authorizationStatus else { return nil }
+            return SuggestionResult(contactsGeneration: generation, accountGeneration: account, authorizationStatus: authorizationStatus, suggestions: suggestions, photos: photos, fetchedIdentifiers: fetched)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            Log.error("Contact suggestion read failed", category: .general, error: error)
+            return nil
+        }
+    }
+
+    func suggestionResultIsCurrent(_ result: SuggestionResult) -> Bool {
+        !Task.isCancelled && isCurrentAccountGeneration(result.accountGeneration)
+            && contactsGeneration.current == result.contactsGeneration
+            && authorizationStatus == result.authorizationStatus
+            && authorizationStatusProvider() == result.authorizationStatus && isUsableAuthorizationStatus(authorizationStatus)
+    }
+
+    nonisolated func suggestionAuthorizationIsCurrent(_ expected: CNAuthorizationStatus) -> Bool {
+        let status = authorizationStatusProvider()
+        return status == expected && (status == .authorized || status.isLimitedAccess)
+    }
+
+    nonisolated func suggestionContactsGenerationIsCurrent(_ expected: UInt64) -> Bool {
+        contactsGeneration.current == expected
     }
 
     // MARK: - Cache Management

@@ -231,13 +231,11 @@ struct ComposeView: View {
             )
         }
         .appSheet(isPresented: $showingContactPicker, mac: .sizesItself) {
-            ContactsSheet(kind: .contactPicker(
-                onContactSelected: { contact in
-                    handleContactPickerSelection(contact)
-                },
-                onCancel: { },
-                displayedPropertyKeys: nil
-            ))
+            #if os(iOS)
+            ComposeContactPicker { email, name in
+                viewModel.addPickedContact(email: email, displayName: name)
+            }
+            #endif
         }
         .task {
             await viewModel.requestContactsAccess()
@@ -322,22 +320,11 @@ struct ComposeView: View {
         dismiss()
     }
 
-    private func handleContactPickerSelection(_ contact: CNContact) {
-        guard let email = contact.emailAddresses.first?.value as String? else { return }
-        let displayName = formattedName(for: contact)
-        viewModel.addPickedContact(email: email, displayName: displayName)
-    }
-
     private func handleSendSuccess() {
         if let conversationReference = viewModel.lastSentConversationReference {
             onSendConversation?(conversationReference)
         }
         dismiss()
-    }
-
-    private func formattedName(for contact: CNContact) -> String? {
-        let displayName = "\(contact.givenName) \(contact.familyName)".trimmingCharacters(in: .whitespacesAndNewlines)
-        return displayName.isEmpty ? nil : displayName
     }
 
     // MARK: - Subject Section

@@ -2,6 +2,13 @@ import XCTest
 @testable import esc_chatmail
 
 final class RecipientInputPolicyTests: XCTestCase {
+    func testSeparator_preservesNamesAndCommitsOnlyValidAddresses() {
+        XCTAssertNil(RecipientInputPolicy.separatorInput("Mary Jane ", recipients: []))
+        XCTAssertNil(RecipientInputPolicy.separatorInput("  ", recipients: []))
+        XCTAssertNil(RecipientInputPolicy.separatorInput("Mary,", recipients: []))
+        XCTAssertEqual(RecipientInputPolicy.separatorInput("mary@example.com ", recipients: []), "mary@example.com")
+        XCTAssertEqual(RecipientInputPolicy.separatorInput("mary@example.com,", recipients: []), "mary@example.com")
+    }
     /// Revert-check: validate the untrimmed text in RecipientInputPolicy.classify.
     func testClassify_addressWithSpaceOrMixedCase_isAddress() {
         XCTAssertEqual(RecipientInputPolicy.classify("  Amy@Example.Com ", recipients: []), .address("Amy@Example.Com"))
@@ -41,5 +48,13 @@ final class RecipientInputPolicyTests: XCTestCase {
         XCTAssertEqual(manager.recipientInput, "")
         XCTAssertEqual(manager.recipients.map(\.email), ["friend@example.com"])
         XCTAssertEqual(manager.recipients.first?.displayName, "First")
+    }
+
+    @MainActor
+    func testAddRecipient_preservesListedSpellingAndDeduplicatesCaseVariants() {
+        let manager = RecipientManager()
+        manager.addRecipient(email: "First.Last+work@Gmail.com", preserveAddressCase: true)
+        manager.addRecipient(email: "first.last+work@gmail.com", preserveAddressCase: true)
+        XCTAssertEqual(manager.recipients.map(\.email), ["First.Last+work@Gmail.com"])
     }
 }
