@@ -85,6 +85,12 @@ actor HistoryProcessor {
         return messageIds
     }
 
+    /// Excludes deletions in this slice while preserving the additions' order.
+    nonisolated static func newMessageIds(_ ids: [String], excludingDeletedIn records: [HistoryRecord]) -> [String] {
+        let deletedIDs = Set(records.flatMap { ($0.messagesDeleted ?? []).map { $0.message.id } })
+        return ids.filter { !deletedIDs.contains($0) }
+    }
+
     /// Selects excluded-mailbox arrivals that still need a full fetch to
     /// converge an optimistic send. Exact Gmail IDs are cheap to recognize.
     /// A retained local marker has no Gmail ID yet, so its deterministic RFC
