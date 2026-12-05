@@ -11,20 +11,14 @@ struct ConversationListView: View {
     @ObservedObject private var syncEngine: SyncEngine
     private let deps: Dependencies
     private let viewContext: NSManagedObjectContext
-    /// Built once at init instead of inside `navigationDestination`: the bundle
-    /// holds only stable service references, stateless service instances, and
-    /// factory closures — nothing per-conversation — so rebuilding it on every
-    /// destination body evaluation only churned fresh service instances.
-    /// `ContentView` recreates this view across sign-out/sign-in, so the bundle
-    /// never outlives the account it was built for.
-    private let chatDependencies: ChatDependencies
+    private let chatDestination: ConversationListChatDestination
 
     @MainActor
     init(deps: Dependencies? = nil) {
         let resolvedDeps = deps ?? Dependencies.shared
         self.deps = resolvedDeps
         self.viewContext = resolvedDeps.viewContext
-        self.chatDependencies = resolvedDeps.makeChatDependencies()
+        self.chatDestination = ConversationListChatDestination(deps: resolvedDeps)
         _authSession = ObservedObject(wrappedValue: resolvedDeps.authSession)
         _syncEngine = ObservedObject(wrappedValue: resolvedDeps.syncEngine)
         _viewModel = StateObject(
@@ -38,6 +32,21 @@ struct ConversationListView: View {
         _exhaustedMessages = StateObject(
             wrappedValue: ExhaustedSyncMessagesModel(deps: resolvedDeps)
         )
+    }
+
+    @MainActor
+    private static func chatScreen(for conversation: Conversation, using chatDestination: ConversationListChatDestination) -> some View {
+        ChatView(
+            conversation: conversation,
+            chatDependencies: chatDestination.chatDependencies,
+            headerStyle: .navigationTitle,
+            bubbleStyle: .standard,
+            composerStyle: .bar,
+            makeForwardComposeView: { [chatDestination] context in
+                ComposeView(mode: .forward(context), deps: chatDestination.deps)
+            }
+        )
+        .id(conversation.objectID)
     }
 
     var body: some View {
@@ -223,18 +232,9 @@ struct ConversationListView: View {
                 selectedCount: viewModel.selectedConversationIDs.count
             )
         )
-        .navigationDestination(item: $selectedConversation) { conversation in
-            ChatView(
-                conversation: conversation,
-                chatDependencies: chatDependencies,
-                headerStyle: .navigationTitle,
-                bubbleStyle: .standard,
-                composerStyle: .bar,
-                makeForwardComposeView: { context in
-                    ComposeView(mode: .forward(context), deps: deps)
-                }
-            )
-            .id(conversation.objectID)
+        // Capturing only the init-made destination keeps unrelated list passes out of the open chat.
+        .navigationDestination(item: $selectedConversation) { [chatDestination] conversation in
+            Self.chatScreen(for: conversation, using: chatDestination)
         }
         .toolbar { toolbarContent }
         .refreshable { await viewModel.performSync() }

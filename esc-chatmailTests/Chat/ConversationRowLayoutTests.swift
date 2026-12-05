@@ -54,6 +54,13 @@ final class ConversationRowLayoutTests: XCTestCase {
         XCTAssertEqual(oneLine, twoLines, accuracy: 0.01)
     }
 
+    // Height alone does not measure the cost of laying out a long string.
+    func testRowHeight_tenThousandCharacterSnippet_matchesTheTwoLineRow() throws {
+        let long = try rowHeight(snippet: String(repeating: "a", count: 10_000))
+        let twoLines = try rowHeight(snippet: String(repeating: "a", count: 300))
+        XCTAssertEqual(long, twoLines, accuracy: 0.01)
+    }
+
     func testRowHeight_emptySnippet_matchesOnePreviewLine() throws {
         let oneLine = try rowHeight()
         let empty = try rowHeight(snippet: "")
