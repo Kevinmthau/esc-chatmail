@@ -91,6 +91,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     private let backgroundEventSource: AppBackgroundEventSource
     private let idleSleep: @Sendable () async -> Bool
     private var idleReleaseTask: Task<Void, Never>?
+    /// Cancelled sleeps can still be running; account transitions must drain them too.
+    private var outstandingIdleReleaseTasks: [UUID: Task<Void, Never>] = [:]
     /// Set from the app's entry into the background until it is about to return (iOS only;
     /// `AppBackgroundEventSource`). While it is set the pool keeps no reader's view
     /// (`adoptClosedReaderWebView`): the release frees the pool as the app leaves, and a reader
@@ -601,10 +603,14 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
         guard acceptsAccountWork else { return }
         idleReleaseTask?.cancel()
         let sleep = idleSleep
-        idleReleaseTask = Task { @MainActor [weak self] in
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.outstandingIdleReleaseTasks.removeValue(forKey: taskID) }
             guard await sleep(), !Task.isCancelled else { return }
             self?.releaseIdleWebViews()
         }
+        idleReleaseTask = task
+        outstandingIdleReleaseTasks[taskID] = task
     }
 
     func closeHostForTesting() {
@@ -652,8 +658,8 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     /// after durable local cleanup has completed.
     func clearForAccountTransition() async {
         acceptsAccountWork = false
-        let idleTask = idleReleaseTask
-        idleTask?.cancel()
+        let idleTasks = Array(outstandingIdleReleaseTasks.values)
+        idleTasks.forEach { $0.cancel() }
         idleReleaseTask = nil
         accountGeneration &+= 1
         let tasks = Array(prewarmTasks.values)
@@ -676,7 +682,9 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
             additionallyAwaiting: entryWebViews
         )
 
-        await idleTask?.value
+        for task in idleTasks {
+            await task.value
+        }
         for task in tasks {
             await task.value
         }
