@@ -16,6 +16,19 @@ extension VirtualScrollState {
             }
         }
 
+        if viewContextMergeCancellable == nil {
+            viewContextMergeCancellable = NotificationCenter.default.publisher(
+                for: .NSManagedObjectContextDidMergeChangesObjectIDs, object: viewContext
+            )
+            .sink { [weak self] notification in
+                guard let self else { return }
+                let pending = Set(self.viewContext.deletedObjects.map(\.objectID))
+                self.committedMergedDeletionIDs.formIntersection(pending)
+                guard let deleted = notification.userInfo?[NSDeletedObjectIDsKey] as? Set<NSManagedObjectID> else { return }
+                self.committedMergedDeletionIDs.formUnion(deleted.intersection(pending))
+            }
+        }
+
         if syncCompletedCancellable == nil {
             syncCompletedCancellable = NotificationCenter.default.publisher(
                 for: .syncCompleted
@@ -29,6 +42,17 @@ extension VirtualScrollState {
     }
 
     private func handleViewContextChange(_ notification: Notification) {
+        if notification.userInfo?[NSInvalidatedAllObjectsKey] != nil {
+            committedMergedDeletionIDs.removeAll()
+        }
+        // A row restored in this context must not inherit a prior merge's exemption if it is
+        // later deleted locally. Never retain a managed object in the exemption set.
+        if !committedMergedDeletionIDs.isEmpty {
+            for object in contextObjects(forKeys: [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSRefreshedObjectsKey, NSInvalidatedObjectsKey], in: notification)
+                where !object.isDeleted {
+                committedMergedDeletionIDs.remove(object.objectID)
+            }
+        }
         // objectsDidChange fires for every merged sync save while a chat is
         // open. Bail out on type checks alone before any pass below faults
         // objects: only Message/Attachment changes, outbound delivery markers,

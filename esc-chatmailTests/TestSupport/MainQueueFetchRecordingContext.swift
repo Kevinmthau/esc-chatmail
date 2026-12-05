@@ -16,6 +16,7 @@ import CoreData
 final class MainQueueFetchRecordingContext: NSManagedObjectContext, @unchecked Sendable {
     struct MessageFetch: Equatable {
         let fetchOffset: Int
+        let predicate: String
         /// The number of IDs in the predicate's `SELF IN` term, nil where it
         /// has none.
         let selfInIDCount: Int?
@@ -53,6 +54,7 @@ final class MainQueueFetchRecordingContext: NSManagedObjectContext, @unchecked S
         if request.entityName == "Message" {
             messageFetches.append(MessageFetch(
                 fetchOffset: request.fetchOffset,
+                predicate: request.predicate?.predicateFormat ?? "nil",
                 selfInIDCount: request.predicate.flatMap(Self.selfInIDCount(in:))
             ))
         }

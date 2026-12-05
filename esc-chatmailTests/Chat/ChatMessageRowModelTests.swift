@@ -16,6 +16,34 @@ import os
 /// runs clean.
 @MainActor
 final class ChatMessageRowModelTests: XCTestCase {
+    func testAttachmentIdentity_echoKeepsUniquePhotosAndSeparatesDuplicates() {
+        func photo(_ name: String) -> ChatMessageAttachmentModel {
+            let attachment = viewContext.insertTestObject(Attachment.self)
+            return ChatMessageAttachmentModel(
+                objectID: attachment.objectID, attachmentID: nil, contentId: nil,
+                filename: name, mimeType: "image/jpeg", stateRaw: "uploaded",
+                localURL: nil, previewURL: nil, byteSize: 100, pageCount: 0, width: 0, height: 0
+            )
+        }
+        let first = photo("a.jpg"), second = photo("b.jpg")
+        let echoFirst = photo("a.jpg"), echoSecond = photo("b.jpg")
+        let message = ChatMessageDisplayIdentity.outboundSend(optimisticMessageID: "synthetic")
+        let before = ChatAttachmentDisplayIdentity.identities(for: [first, second], message: message)
+        let after = ChatAttachmentDisplayIdentity.identities(for: [echoSecond, echoFirst], message: message)
+        XCTAssertEqual(before[first.objectID], after[echoFirst.objectID])
+        XCTAssertEqual(before[second.objectID], after[echoSecond.objectID])
+        let duplicate = photo("a.jpg")
+        let collisions = ChatAttachmentDisplayIdentity.identities(for: [first, duplicate], message: message)
+        XCTAssertNotEqual(collisions[first.objectID], collisions[duplicate.objectID])
+        XCTAssertEqual(collisions[first.objectID], .attachment(first.objectID))
+        let incoming = ChatAttachmentDisplayIdentity.identities(for: [first], message: .message(first.objectID))
+        XCTAssertEqual(incoming[first.objectID], .attachment(first.objectID))
+        let otherSend = ChatAttachmentDisplayIdentity.identities(
+            for: [echoFirst], message: .outboundSend(optimisticMessageID: "other-synthetic-send")
+        )
+        XCTAssertNotEqual(before[first.objectID], otherSend[echoFirst.objectID])
+    }
+
     func testMap_incomingRow_seedsHeaderNameNotAddressShapedStoredName() {
         let message = MessageBuilder().build(in: viewContext)
         message.senderEmail = "person@example.com"

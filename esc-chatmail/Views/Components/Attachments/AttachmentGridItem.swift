@@ -61,6 +61,9 @@ struct AttachmentGridItem: View {
                 }
             }
         }
+        .onChange(of: attachment.objectID) { _, _ in
+            loadThumbnail()
+        }
         .onChange(of: attachment.localURL) { _, _ in
             loadThumbnail()
         }
@@ -103,7 +106,7 @@ struct AttachmentGridItem: View {
                 previewPath: attachment.readablePreviewURLValue,
                 localPath: attachment.isImage ? attachment.readableLocalURLValue : nil,
                 targetSize: CGSize(width: side, height: side),
-                decodeSize: decodeSize
+                decodeSize: decodeSize, keepImageWhileLoading: true
             )
         } else {
             thumbnailLoader.loadDownsampled(
@@ -113,7 +116,7 @@ struct AttachmentGridItem: View {
                 previewPath: attachment.readablePreviewURLValue,
                 targetSize: CGSize(width: side, height: side),
                 isImage: attachment.isImage,
-                previewDecodeSize: decodeSize
+                previewDecodeSize: decodeSize, keepImageWhileLoading: true
             )
         }
     }

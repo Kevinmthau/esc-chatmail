@@ -112,7 +112,11 @@ final class VirtualScrollStateTests: XCTestCase {
     }
 
     func testReconcileWindowAfterDatasetMutation_echoSwapMerged_readsCountAndPageThroughPageLoader() async throws {
-        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        let recordingContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        viewContext = recordingContext
+        recordingContext.automaticallyMergesChangesFromParent = true
+        let (conversation, messages) = try makeConversationWithMessages(count: 8)
         let recorder = RangeRecorder()
         let stack = self.stack!
         let loader: VirtualScrollState.MessagePageLoader = { id, range, objectID, context in
@@ -122,18 +126,127 @@ final class VirtualScrollStateTests: XCTestCase {
             )
         }
         let state = VirtualScrollState(
-            conversationId: conversation.id.uuidString, initialWindowPosition: .end,
+            conversationId: conversation.id.uuidString,
+            configuration: VirtualScrollConfiguration(visibleItemCount: 4, bufferSize: 1, pageSize: 3, preloadThreshold: 1),
+            initialWindowPosition: .end,
             viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() }, pageLoader: loader
         )
         defer { state.cleanup() }
-        await waitUntil { state.initialLoadPhase == .loaded && state.visibleMessages.count == 3 }
-        let window = try XCTUnwrap(state.messageWindow)
+        await waitUntil { state.visibleMessages.count == 4 && !state.isLoadingMore }
+        let optimisticID = UUID().uuidString
+        let optimistic = makeMessage(id: optimisticID, date: 8, conversation: conversation)
+        optimistic.isFromMe = true
+        optimistic.messageId = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        try viewContext.obtainPermanentIDs(for: [optimistic])
+        try viewContext.save()
+        await waitUntil { state.visibleMessages.last?.objectID == optimistic.objectID && !state.isLoadingMore }
+        await state.taskManager.waitForCompletion(of: state.appendedArrivalCountCheckTaskKey)
+        XCTAssertFalse(state.hasUnsavedMessageChangesInConversation, "Dirty before merge: \(viewContext.updatedObjects.compactMap { ($0 as? Message)?.changedValues().keys.sorted() })")
         let before = await recorder.snapshot().count
-        let reconciled = await state.reconcileWindowAfterDatasetMutation(window: window, shouldFollowLatestWindow: true)
-        XCTAssertTrue(reconciled)
+        let originalID = optimistic.objectID
+        let survivorID = messages[7].objectID
+        let conversationObjectID = conversation.objectID
+        let background = stack.newBackgroundContext()
+        // Capture the reload itself, after Core Data has applied the merge's own changes.
+        let resetToken = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidMergeChangesObjectIDs, object: recordingContext, queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { recordingContext.resetRecordedFetches() }
+        }
+        defer { NotificationCenter.default.removeObserver(resetToken) }
+        recordingContext.resetRecordedFetches()
+        let echoID = try await background.perform {
+            let remoteConversation = try background.existingObject(with: conversationObjectID) as! Conversation
+            let optimistic = try background.existingObject(with: originalID) as! Message
+            let survivor = try background.existingObject(with: survivorID) as! Message
+            survivor.subject = "Refreshed synthetic subject"
+            let rfcMessageID = optimistic.messageId
+            background.delete(optimistic)
+            let echo = MessageBuilder().withId("synthetic-echo")
+                .withSubject("Echo").withDate(Date(timeIntervalSince1970: 8))
+                .inConversation(remoteConversation).fromMe().build(in: background)
+            echo.messageId = rfcMessageID
+            try background.save()
+            return echo.objectID
+        }
+        await waitUntil { state.visibleMessages.contains { $0.objectID == echoID } &&
+            !state.visibleMessages.contains { $0.objectID == originalID } && !state.isLoadingMore }
+        await state.taskManager.waitForCompletion(of: state.datasetReconcileTaskKey)
         let after = await recorder.snapshot().count
-        XCTAssertGreaterThanOrEqual(after - before, 2)
-        XCTAssertEqual(state.visibleMessages.map(\.objectID), messages.map(\.objectID))
+        XCTAssertGreaterThanOrEqual(after - before, 2, "total=\(state.totalMessageCount) window=\(String(describing: state.messageWindow)) pending=\(state.pendingInsertedMessageEvents.count) contextChanged=\(viewContext.hasChanges) deleted=\(viewContext.deletedObjects.map { "changes=\($0.hasChanges) keys=\($0.changedValues().keys.sorted())" })")
+        XCTAssertEqual(recordingContext.messageFetches.map(\.selfInIDCount), [5, nil])
+        XCTAssertEqual(recordingContext.messageFetches.last?.predicate, "SELF IN $batch")
+        XCTAssertEqual(state.visibleMessages.first { $0.objectID == survivorID }?.subject, "Refreshed synthetic subject")
+        XCTAssertEqual(state.visibleMessages.count, 5)
+        XCTAssertTrue(state.committedMergedDeletionIDs.contains(originalID))
+        recordingContext.reset()
+        XCTAssertTrue(state.committedMergedDeletionIDs.isEmpty)
+    }
+
+    func testReconcileWindowAfterDatasetMutation_existingOptimisticEcho_readsPageLoader() async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        let recordingContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        viewContext = recordingContext
+        recordingContext.automaticallyMergesChangesFromParent = true
+        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        let optimisticID = UUID().uuidString
+        messages[2].id = optimisticID
+        messages[2].isFromMe = true
+        messages[2].messageId = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        try viewContext.save()
+        let recorder = RangeRecorder()
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, objectID, context in
+            await recorder.record(range)
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: objectID, in: context
+            )
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString,
+            initialWindowPosition: .end,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() }, pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == 3 && !state.isLoadingMore }
+        let optimistic = messages[2]
+        XCTAssertFalse(state.hasUnsavedMessageChangesInConversation, "Dirty before merge: \(viewContext.updatedObjects.compactMap { ($0 as? Message)?.changedValues().keys.sorted() })")
+        let before = await recorder.snapshot().count
+        let originalID = optimistic.objectID
+        let survivorID = messages[0].objectID
+        let conversationObjectID = conversation.objectID
+        let background = stack.newBackgroundContext()
+        // Capture the reload itself, after Core Data has applied the merge's own changes.
+        let resetToken = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidMergeChangesObjectIDs, object: recordingContext, queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { recordingContext.resetRecordedFetches() }
+        }
+        defer { NotificationCenter.default.removeObserver(resetToken) }
+        recordingContext.resetRecordedFetches()
+        let echoID = try await background.perform {
+            let remoteConversation = try background.existingObject(with: conversationObjectID) as! Conversation
+            let optimistic = try background.existingObject(with: originalID) as! Message
+            let survivor = try background.existingObject(with: survivorID) as! Message
+            survivor.subject = "Refreshed synthetic subject"
+            let rfcMessageID = optimistic.messageId
+            background.delete(optimistic)
+            let echo = MessageBuilder().withId("synthetic-echo")
+                .withSubject("Echo").withDate(Date(timeIntervalSince1970: 2))
+                .inConversation(remoteConversation).fromMe().build(in: background)
+            echo.messageId = rfcMessageID
+            try background.save()
+            return echo.objectID
+        }
+        await waitUntil { state.visibleMessages.contains { $0.objectID == echoID } &&
+            !state.visibleMessages.contains { $0.objectID == originalID } && !state.isLoadingMore }
+        await state.taskManager.waitForCompletion(of: state.datasetReconcileTaskKey)
+        let after = await recorder.snapshot().count
+        XCTAssertGreaterThanOrEqual(after - before, 2, "total=\(state.totalMessageCount) window=\(String(describing: state.messageWindow)) pending=\(state.pendingInsertedMessageEvents.count) contextChanged=\(viewContext.hasChanges) deleted=\(viewContext.deletedObjects.map { "changes=\($0.hasChanges) keys=\($0.changedValues().keys.sorted())" })")
+        XCTAssertEqual(recordingContext.messageFetches.map(\.selfInIDCount), [3, nil])
+        XCTAssertEqual(recordingContext.messageFetches.last?.predicate, "SELF IN $batch")
+        XCTAssertEqual(state.visibleMessages.first { $0.objectID == survivorID }?.subject, "Refreshed synthetic subject")
+        XCTAssertEqual(state.visibleMessages.count, 3)
     }
 
     func testReconcileWindowAfterDatasetMutation_unsavedTrashUpdate_readsViewContext() async throws {
@@ -152,6 +265,19 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertTrue(state.hasUnsavedMessageChangesInConversation)
         _ = await state.reconcileWindowAfterDatasetMutation(window: window, shouldFollowLatestWindow: true)
         XCTAssertFalse(state.visibleMessages.contains { $0.objectID == messages[1].objectID })
+    }
+
+    func testProcessPendingChanges_keepsUnsavedConversationDeletionVisibleToGuard() throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        let stack = self.stack!
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, viewContext: viewContext,
+            makeBackgroundContext: { stack.newBackgroundContext() }, autoLoad: false
+        )
+        defer { state.cleanup() }
+        viewContext.delete(messages[1])
+        viewContext.processPendingChanges()
+        XCTAssertTrue(state.hasUnsavedMessageChangesInConversation)
     }
 
     func testLoadMessagePage_returnsOrderedObjectIDsFromBackgroundContext() async throws {

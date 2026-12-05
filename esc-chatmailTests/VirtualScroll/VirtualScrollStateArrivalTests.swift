@@ -10,9 +10,9 @@ import CoreData
 /// sorts inside the window keep the full reload.
 ///
 /// The view context is a `MainQueueFetchRecordingContext`, which records each `Message`
-/// fetch `VirtualScrollState` runs on it; the reload of a followed chat counts and fetches
-/// there (`loadLatestWindow(forceViewContext: true)`), and a count cannot be recorded
-/// (Swift cannot override `countForFetchRequest:error:`), so the fetch is the witness.
+/// fetch `VirtualScrollState` runs on it. A saved dataset reload reads its count and ID page
+/// off the main queue and re-maps the published rows here; a count cannot be recorded
+/// (Swift cannot override `countForFetchRequest:error:`).
 /// Sync's saves are made on a
 /// background context and merged by hand (`mergeChanges(fromContextDidSave:)`), as the
 /// app's view context merges them automatically.

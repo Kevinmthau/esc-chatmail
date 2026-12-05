@@ -50,6 +50,24 @@ final class AttachmentThumbnailLoaderBackdropTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testLoad_replacementKeepsImageUntilNewDecodePublishes() async throws {
+        let gate = BackdropGate()
+        let loader = makeLoader(gate: gate)
+        loader.load(attachmentId: makeAttachmentID(), previewPath: try writeTransparentLogo())
+        await waitUntil { gate.startCount == 1 }
+        gate.release(with: .light)
+        await waitUntil { loader.image != nil }
+        let original = try XCTUnwrap(loader.image)
+
+        loader.load(attachmentId: makeAttachmentID(), previewPath: try writeTransparentLogo(), keepImageWhileLoading: true)
+        XCTAssertTrue(loader.image === original)
+        await waitUntil { gate.startCount == 2 }
+        XCTAssertTrue(loader.image === original)
+        gate.release(with: .light)
+        await waitUntil { !loader.isLoading }
+        XCTAssertNotNil(loader.image)
+    }
+
     /// Through the real policy, on the path the single-attachment bubble takes.
     /// Revert-check: fails if `AttachmentThumbnailLoader.publish` stops assigning `imageBackdrop`.
     func testLoad_transparentThumbnail_publishesItsBackdrop() async throws {

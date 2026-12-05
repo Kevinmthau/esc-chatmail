@@ -112,6 +112,9 @@ struct ImageAttachmentBubble: View {
             // must replace any image decoded from the previous path.
             loadThumbnail()
         }
+        .onChange(of: attachment.objectID) { _, _ in
+            loadThumbnail()
+        }
         .onChange(of: attachment.localURL) { _, _ in
             loadThumbnail()
         }
@@ -138,7 +141,7 @@ struct ImageAttachmentBubble: View {
                 isImage: true,
                 // Where the original is missing the preview is read, decoded to the widest
                 // frame, as the plain load below does: the current one is soft once it widens.
-                previewDecodeSize: previewDecodeSize
+                previewDecodeSize: previewDecodeSize, keepImageWhileLoading: true
             )
         } else {
             // Decoded to cover the largest frame this bubble can take, not at the preview's own
@@ -148,7 +151,7 @@ struct ImageAttachmentBubble: View {
                 attachmentId: attachment.id,
                 messageId: attachment.message?.id,
                 previewPath: attachment.readablePreviewURLValue,
-                decodeSize: previewDecodeSize
+                decodeSize: previewDecodeSize, keepImageWhileLoading: true
             )
         }
     }
