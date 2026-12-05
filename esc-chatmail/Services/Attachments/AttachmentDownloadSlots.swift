@@ -8,7 +8,8 @@ import Foundation
 ///
 /// A transfer waits for a slot by its priority: `asked`, a person asking for the attachment (a
 /// tap on Quick Look, Retry, a forward, the Mac's Open or Save, the reader's `cid:` loads),
-/// before `shown`, a view drawing it, and first come first served within each. A wait asked for
+/// before `shown`, a view drawing it. Asked waits are served oldest first and shown waits newest
+/// first. A shown wait seen again moves to the newest position. A wait asked for
 /// again with `asked` while it is queued as `shown` is moved forward (`promote`).
 ///
 /// A wait ends when its task is cancelled: `acquire` then throws `CancellationError` and holds
@@ -90,12 +91,18 @@ actor AttachmentDownloadSlots {
     /// Gives a slot back. A waiting transfer takes it at once, the first `asked` one before any
     /// `shown` one.
     func release() {
-        let next = waiters.firstIndex { $0.priority == .asked } ?? waiters.indices.first
+        let next = waiters.firstIndex { $0.priority == .asked } ?? waiters.indices.last
         guard let next else {
             inUse = max(0, inUse - 1)
             return
         }
         waiters.remove(at: next).continuation.resume()
+    }
+
+    /// Makes a queued shown wait the most recently seen; asked and ended waits stay put.
+    func touch(_ ticket: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.ticket == ticket && $0.priority == .shown }) else { return }
+        waiters.append(waiters.remove(at: index))
     }
 
     /// Moves a queued `shown` wait up to `asked`: a person asked for an attachment a view had

@@ -60,6 +60,45 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         XCTAssertEqual(served, ["promoted", "asked", "shown"])
     }
 
+    func testRelease_servesTheNewestShownWaitFirst_afterEveryAskedOne() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        try await slots.acquire(.shown)
+        let order = ServedOrder()
+        var tasks: [Task<Void, Error>] = []
+        for (index, name) in ["A", "B", "C", "D"].enumerated() {
+            tasks.append(Task { try await slots.acquire(name == "D" ? .asked : .shown); await order.append(name) })
+            try await waitUntil { await slots.occupancy().waiting == index + 1 }
+        }
+        for index in 0..<4 {
+            await slots.release()
+            try await waitUntil { await order.count == index + 1 }
+        }
+        for task in tasks { try await task.value }
+        let names = await order.names
+        XCTAssertEqual(names, ["D", "C", "B", "A"])
+    }
+
+    func testTouch_movesAQueuedShownWaitToTheNewest_andLeavesAnAskedWaitInPlace() async throws {
+        let slots = AttachmentDownloadSlots(capacity: 1)
+        try await slots.acquire(.shown)
+        let order = ServedOrder()
+        let tickets = (0..<4).map { _ in UUID() }
+        var tasks: [Task<Void, Error>] = []
+        for index in 0..<4 {
+            tasks.append(Task { try await slots.acquire(index < 2 ? .shown : .asked, ticket: tickets[index]); await order.append(String(index)) })
+            try await waitUntil { await slots.occupancy().waiting == index + 1 }
+        }
+        await slots.touch(tickets[0])
+        await slots.touch(tickets[2])
+        for index in 0..<4 {
+            await slots.release()
+            try await waitUntil { await order.count == index + 1 }
+        }
+        for task in tasks { try await task.value }
+        let names = await order.names
+        XCTAssertEqual(names, ["2", "3", "0", "1"])
+    }
+
     /// A wait whose task is cancelled ends at once with `CancellationError` and holds no slot.
     ///
     /// Revert-check: the cancellation handler's `withdraw` in `AttachmentDownloadSlots.acquire`
