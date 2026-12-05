@@ -52,6 +52,13 @@ final class DraftFileDropPolicyTests: XCTestCase {
 
     /// A drop that was taken is imported: at once, or when the import that is running ends.
     ///
+    func testAcceptsFiles_whileAPastedPictureIsPrepared_isFalse() {
+        XCTAssertFalse(DraftFileDropPolicy.acceptsFiles(
+            allowsDraftMutation: true, isProcessingAttachments: false,
+            hasPendingDrop: false, isPreparingPastedPictures: true
+        ))
+    }
+
     /// Revert-check: returning `hasPendingDrop` alone from `DraftFileDropPolicy.startsImport`
     /// makes the third assertion fail; returning `!isProcessingAttachments` alone makes the
     /// second fail.
@@ -269,6 +276,16 @@ final class DraftFileDropPolicyTests: XCTestCase {
         XCTAssertFalse(composer.acceptsDroppedFiles)
         XCTAssertFalse(composer.receiveDroppedFiles([pdf]))
         XCTAssertNil(composer.pendingFileDrop)
+    }
+
+    func testComposer_duringPastedPicturePreparation_refusesDropAndSend() {
+        let composer = ChatComposerState()
+        composer.isPreparingPastedPictures = true
+        XCTAssertFalse(composer.acceptsDroppedFiles)
+        XCTAssertFalse(composer.receiveDroppedFiles([pdf]))
+        XCTAssertFalse(composer.beginSending())
+        composer.isPreparingPastedPictures = false
+        XCTAssertTrue(composer.receiveDroppedFiles([pdf]))
     }
 
     /// Revert-check: passing `allowsDraftMutation: true` whatever the composer says, in

@@ -60,6 +60,8 @@ final class MacReplyTextView: NSTextView {
     var pastedImageDirectory: () -> URL = { PastedImageFile.directory() }
     /// Says that a paste was refused, so it does not look ignored. The tests record it.
     var refusePaste: () -> Void = { NSSound.beep() }
+    var reencodePastedPicture: @Sendable (Data) -> PastedImageEncoder.Attachable? = { PastedImageEncoder.reencoded(from: $0) }
+    private(set) var pastedPictureTask: Task<Void, Never>?
 
     /// A copied file is attached to the reply, and so is a copied picture where no words
     /// were copied with it (`ReplyFieldPastePolicy`). Left to the text view, a copied file is
@@ -90,6 +92,8 @@ final class MacReplyTextView: NSTextView {
     ///   same paste a moment later is taken, which is why nothing is typed in its place.
     /// - Words copied with pictures among them are pasted without the pictures' marks.
     func answerPaste() -> Bool {
+        let interval = AppSignposts.begin("ReplyFieldPaste")
+        defer { AppSignposts.end(interval) }
         guard ReplyFieldPastePolicy.fieldTakesPaste(windowHasSheet: window?.attachedSheet != nil) else {
             refusePaste()
             return true
@@ -116,7 +120,7 @@ final class MacReplyTextView: NSTextView {
             }
             return true
         case .attachPicturesInRichText:
-            if !attachPastedPictures({ MacPastedRichText.pictures(on: pasteboard) }) {
+            if !attachPastedPictures({ MacPastedRichText.picturePreparations(on: pasteboard) }) {
                 refusePaste()
             }
             return true
@@ -226,28 +230,61 @@ final class MacReplyTextView: NSTextView {
     /// - Parameter pictures: Reads the pictures off the pasteboard. Called only once the
     ///   chat has said it can take them, so a refusal costs nothing: the read can be tens of
     ///   megabytes, and a TIFF is written again.
-    private func attachPastedPictures(_ pictures: () -> [PastedImageEncoder.Attachable]) -> Bool {
+    private func attachPastedPictures(_ pictures: () -> [PastedImageEncoder.Preparation]) -> Bool {
         guard acceptsPastedAttachments, let chatDropView, chatDropView.takesPaste else { return false }
         let pictures = pictures()
         guard !pictures.isEmpty else { return false }
-        var files: [PastedImageFile] = []
-        for picture in pictures {
-            guard let file = try? PastedImageFile.write(
-                picture.data,
-                fileExtension: picture.fileExtension,
-                in: pastedImageDirectory()
-            ) else {
-                // All of what was copied, or none of it.
-                PastedImageFile.remove(files)
-                return false
+        let needsEncoding = pictures.contains { if case .reencode = $0 { return true }; return false }
+        let directory = pastedImageDirectory()
+        if needsEncoding {
+            let handler = chatDropView.onPasteImageFiles
+            let end = chatDropView.endPreparingPastedPictures
+            let refuse = refusePaste
+            let encode = reencodePastedPicture
+            chatDropView.beginPreparingPastedPictures()
+            let work = Task.detached(priority: .userInitiated) {
+                Self.writePastedPictures(pictures, in: directory, reencode: encode)
             }
-            files.append(file)
+            pastedPictureTask = Task { @MainActor [weak pasteWindow = window] in
+                let files = await work.value
+                end()
+                guard let files else { refuse(); return }
+                guard let pasteWindow, pasteWindow.attachedSheet == nil, handler(files) else {
+                    PastedImageFile.remove(files)
+                    refuse()
+                    return
+                }
+            }
+            return true
         }
+        guard let files = Self.writePastedPictures(pictures, in: directory, reencode: reencodePastedPicture) else { return false }
         guard chatDropView.receivePastedImageFiles(files) else {
             PastedImageFile.remove(files)
             return false
         }
         return true
+    }
+
+    private nonisolated static func writePastedPictures(
+        _ pictures: [PastedImageEncoder.Preparation], in directory: URL,
+        reencode: (Data) -> PastedImageEncoder.Attachable?
+    ) -> [PastedImageFile]? {
+        var files: [PastedImageFile] = []
+        for preparation in pictures {
+            let picture: PastedImageEncoder.Attachable?
+            switch preparation {
+            case .ready(let ready): picture = ready
+            case .reencode(let data): picture = reencode(data)
+            }
+            guard let picture, let file = try? PastedImageFile.write(
+                picture.data, fileExtension: picture.fileExtension, in: directory
+            ) else {
+                PastedImageFile.remove(files)
+                return nil
+            }
+            files.append(file)
+        }
+        return files
     }
 
     /// The chat's drop view behind this field, which takes pasted files as it takes dropped
@@ -291,18 +328,18 @@ final class MacReplyTextView: NSTextView {
     ///   thread (review of PR 422, 2026-11-14).
     /// - Otherwise the TIFF, written again as PNG or JPEG (`PastedImageEncoder.reencoded`):
     ///   the import does not take a `.tiff` as an image.
-    static func image(on pasteboard: NSPasteboard) -> PastedImageEncoder.Attachable? {
+    static func image(on pasteboard: NSPasteboard) -> PastedImageEncoder.Preparation? {
         for (type, fileExtension) in imageTypesWrittenAsTheyCame {
             if let data = pasteboard.data(forType: type), !data.isEmpty {
-                return PastedImageEncoder.Attachable(data: data, fileExtension: fileExtension)
+                return .ready(PastedImageEncoder.Attachable(data: data, fileExtension: fileExtension))
             }
         }
         if pasteboard.availableType(from: [.rtfd]) != nil,
-           let picture = MacPastedRichText.solePicture(on: pasteboard) {
+           let picture = MacPastedRichText.solePicturePreparation(on: pasteboard) {
             return picture
         }
         guard let tiff = pasteboard.data(forType: .tiff), !tiff.isEmpty else { return nil }
-        return PastedImageEncoder.reencoded(from: tiff)
+        return PastedImageEncoder.preparation(from: tiff)
     }
 
     // MARK: - Dragged files

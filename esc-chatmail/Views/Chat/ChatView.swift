@@ -129,6 +129,12 @@ struct ChatView: View {
             // app's own: they go the same way, and the files are removed once imported.
             onPasteImageFiles: { [composerState = viewModel.composerState] files in
                 composerState.receivePastedImageFiles(files)
+            },
+            beginPreparingPastedPictures: { [composerState = viewModel.composerState] in
+                composerState.isPreparingPastedPictures = true
+            },
+            endPreparingPastedPictures: { [composerState = viewModel.composerState] in
+                composerState.isPreparingPastedPictures = false
             }
         )
         .navigationTitle(navigationDisplayName)

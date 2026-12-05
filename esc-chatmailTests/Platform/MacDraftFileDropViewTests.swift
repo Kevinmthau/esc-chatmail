@@ -553,7 +553,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     ///
     /// Revert-check: passing `textIsOnlyTheCopiedAddress: false` in
     /// `MacReplyTextView.pasteAction` makes this fail: the paste is left to the text view.
-    func testPaste_ofAnImageCopiedWithItsAddress_attachesTheImage_andTypesNothing() throws {
+    func testPaste_ofAnImageCopiedWithItsAddress_attachesTheImage_andTypesNothing() async throws {
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
         let directory = try makePasteDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -565,6 +565,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
 
         XCTAssertTrue(textView.answerPaste())
+        await textView.pastedPictureTask?.value
 
         let file = try XCTUnwrap(harness.model.pastedImageFiles.first)
         XCTAssertEqual(file.lastPathComponent, "Pasted Image.png")
@@ -660,7 +661,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     /// `MacPastedRichText.solePicture` (dropping `!contents.hasWords`) makes the bytes
     /// assertion fail; answering `lossless` always from `PastedImageEncoder.reencoded`
     /// makes the name and the type fail.
-    func testPaste_ofAnImageWithRichTextThatIsNotItsFile_writesTheTIFFAgain() throws {
+    func testPaste_ofAnImageWithRichTextThatIsNotItsFile_writesTheTIFFAgain() async throws {
         let size = CGSize(width: 120, height: 80)
         let otherFile = try TestImageData.encoded(as: .png, pixelSizes: [CGSize(width: 8, height: 8)])
         let tiff = try TestImageData.encoded(as: .tiff, pixelSize: size, picture: .photograph, hasAlphaChannel: false)
@@ -677,6 +678,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
 
         XCTAssertTrue(textView.answerPaste())
+        await textView.pastedPictureTask?.value
 
         let file = try XCTUnwrap(harness.model.pastedImageFiles.first)
         XCTAssertEqual(file.lastPathComponent, "Pasted Image.jpg")
@@ -758,7 +760,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     /// Revert-check: handing the chat each file as it is written
     /// (`receivePastedImageFiles([file])` inside the loop of `attachPastedPictures`) makes
     /// the batch assertion fail.
-    func testPaste_ofTwoPicturesCopiedFromRichText_attachesBothInOneRequest() throws {
+    func testPaste_ofTwoPicturesCopiedFromRichText_attachesBothInOneRequest() async throws {
         let size = CGSize(width: 24, height: 16)
         let png = try TestImageData.encoded(as: .png, pixelSizes: [size])
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
@@ -775,6 +777,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
 
         XCTAssertTrue(textView.answerPaste())
+        await textView.pastedPictureTask?.value
 
         XCTAssertEqual(harness.model.pastedImageBatches, [2])
         XCTAssertEqual(harness.model.pastedImageFileExisted, [true, true])
@@ -1037,7 +1040,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     /// Revert-check: returning the TIFF as it came from `MacReplyTextView.image(on:)`
     /// (`Attachable(data: tiff, fileExtension: "tiff")`), without the
     /// `PastedImageEncoder.reencoded` step, makes the name and the type assertions fail.
-    func testPaste_ofAnImageCopiedAsTIFF_writesItAsAPNG() throws {
+    func testPaste_ofAnImageCopiedAsTIFF_writesItAsAPNG() async throws {
         let size = CGSize(width: 24, height: 16)
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
         let directory = try makePasteDirectory()
@@ -1050,6 +1053,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
 
         XCTAssertTrue(textView.answerPaste())
+        await textView.pastedPictureTask?.value
 
         let file = try XCTUnwrap(harness.model.pastedImageFiles.first)
         XCTAssertEqual(file.lastPathComponent, "Pasted Image.png")
@@ -1057,6 +1061,133 @@ final class MacDraftFileDropViewTests: XCTestCase {
         XCTAssertEqual(TestImageData.typeIdentifier(of: written), UTType.png.identifier)
         XCTAssertEqual(TestImageData.pixelSizes(of: written), [size])
         XCTAssertEqual(refusals.count, 0)
+    }
+
+    func testPaste_ofAnImageCopiedAsTIFF_answersBeforeTheEncode_andEncodesOffTheMainThread() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: PasteRefusals())
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { data in
+            gate.run(data)
+        }
+        XCTAssertTrue(textView.answerPaste())
+        XCTAssertTrue(harness.model.preparing)
+        XCTAssertTrue(harness.model.pastedImageFiles.isEmpty)
+        gate.release.signal()
+        await textView.pastedPictureTask?.value
+        XCTAssertEqual(gate.wasMainThread, false)
+        XCTAssertFalse(harness.model.preparing)
+        XCTAssertEqual(harness.model.pastedImageFiles.count, 1)
+    }
+
+    func testPaste_whileAPastedPictureIsPrepared_refusesAnotherPasteAndADrop() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let refusals = PasteRefusals()
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { gate.run($0) }
+        XCTAssertTrue(textView.answerPaste())
+        XCTAssertFalse(harness.dropView.takesPaste)
+        XCTAssertFalse(harness.dropView.receivePastedFiles([URL(fileURLWithPath: "/tmp/test.pdf")]))
+        XCTAssertTrue(textView.answerPaste())
+        XCTAssertEqual(refusals.count, 1)
+        gate.release.signal()
+        await textView.pastedPictureTask?.value
+        XCTAssertEqual(harness.model.pastedImageFiles.count, 1)
+    }
+
+    func testPaste_ofAPreparedPicture_reachesTheChatItWasPastedInto() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: PasteRefusals())
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { gate.run($0) }
+        XCTAssertTrue(textView.answerPaste())
+        var wrongChatCount = 0
+        harness.dropView.onPasteImageFiles = { _ in wrongChatCount += 1; return true }
+        gate.release.signal()
+        await textView.pastedPictureTask?.value
+        XCTAssertEqual(harness.model.pastedImageFiles.count, 1)
+        XCTAssertEqual(wrongChatCount, 0)
+    }
+
+    func testPaste_ofAPreparedPicture_refusedAtTheHandoff_removesItsFilesAndBeeps() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let refusals = PasteRefusals()
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { gate.run($0) }
+        XCTAssertTrue(textView.answerPaste())
+        harness.model.takesDrops = false
+        gate.release.signal()
+        await textView.pastedPictureTask?.value
+        XCTAssertEqual(refusals.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+        XCTAssertFalse(harness.model.preparing)
+    }
+
+    func testPaste_whenPictureEncodingFails_endsPreparationAndBeeps() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let refusals = PasteRefusals()
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
+        textView.reencodePastedPicture = { _ in nil }
+        XCTAssertTrue(textView.answerPaste())
+        await textView.pastedPictureTask?.value
+        XCTAssertFalse(harness.model.preparing)
+        XCTAssertEqual(refusals.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+    }
+
+    func testPaste_ofAPreparedPicture_whenSheetAppears_removesFilesAndBeeps() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let directory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let window = SheetStubWindow.make(identifier: nil, hasSheet: false)
+        let harness = try Harness(window: window)
+        defer { harness.close() }
+        let refusals = PasteRefusals()
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { gate.run($0) }
+        XCTAssertTrue(textView.answerPaste())
+        window.stubbedSheet = NSWindow()
+        gate.release.signal()
+        await textView.pastedPictureTask?.value
+        XCTAssertTrue(harness.model.pastedImageFiles.isEmpty)
+        XCTAssertEqual(refusals.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+        XCTAssertFalse(harness.model.preparing)
     }
 
     /// Bytes on the pasteboard under TIFF's name that are no picture: nothing is written and
@@ -1616,9 +1747,22 @@ private final class LazyPasteboardOwner: NSObject, NSPasteboardTypeOwner {
     }
 }
 
+private final class PasteEncodingGate: @unchecked Sendable {
+    let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var mainThread: Bool?
+    var wasMainThread: Bool? { lock.lock(); defer { lock.unlock() }; return mainThread }
+    func run(_ data: Data) -> PastedImageEncoder.Attachable? {
+        lock.lock(); mainThread = Thread.isMainThread; lock.unlock()
+        release.wait()
+        return PastedImageEncoder.reencoded(from: data)
+    }
+}
+
 private final class DropModel: ObservableObject {
     var text: String
     var accepts = true
+    var preparing = false
     var takesDrops = true
     var drops: [[URL]] = []
     /// The files of pasted images the chat was handed, and whether each was on disk then.
@@ -1672,7 +1816,7 @@ private struct ChatStandIn: View {
 
         if hasDropView {
             chat.macDraftFileDrop(
-                acceptsFiles: { model.accepts },
+                acceptsFiles: { model.accepts && !model.preparing },
                 onDropFiles: { urls in
                     model.drops.append(urls)
                     return model.takesDrops
@@ -1684,7 +1828,9 @@ private struct ChatStandIn: View {
                         model.pastedImageFileExisted.append(FileManager.default.fileExists(atPath: file.url.path))
                     }
                     return model.takesDrops
-                }
+                },
+                beginPreparingPastedPictures: { model.preparing = true },
+                endPreparingPastedPictures: { model.preparing = false }
             )
         } else {
             chat

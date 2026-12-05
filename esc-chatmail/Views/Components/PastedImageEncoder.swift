@@ -17,9 +17,28 @@ import UniformTypeIdentifiers
 /// and sent uncompressed (20.7 MB for 2880 by 1800 pixels).
 enum PastedImageEncoder {
     /// A picture's bytes as they are written to its file, and that file's extension.
-    struct Attachable: Equatable {
+    struct Attachable: Equatable, Sendable {
         let data: Data
         let fileExtension: String
+    }
+
+    enum Preparation: Sendable {
+        case ready(Attachable)
+        case reencode(Data)
+    }
+
+    /// Classifies from the image header without decoding or encoding pixels.
+    static func preparation(from data: Data) -> Preparation? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              largestImageIndex(in: source) != nil,
+              let identifier = CGImageSourceGetType(source) as String?,
+              let type = UTType(identifier), type.conforms(to: .image) else { return nil }
+        if let identifier = CGImageSourceGetType(source) as String?,
+           let ext = UTType(identifier)?.preferredFilenameExtension,
+           DocumentAttachmentImporter.mimeType(forPathExtension: ext).hasPrefix("image/") {
+            return .ready(Attachable(data: data, fileExtension: ext))
+        }
+        return .reencode(data)
     }
 
     /// `data` as the import takes it: as it came where the import knows its kind, written

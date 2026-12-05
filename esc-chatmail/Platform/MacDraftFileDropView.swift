@@ -33,6 +33,8 @@ final class MacDraftFileDropView: NSView {
     /// The files pasted pictures were written to (`PastedImageFile`), which whoever takes
     /// them removes once they are imported. Returns whether they were taken.
     var onPasteImageFiles: @MainActor ([PastedImageFile]) -> Bool = { _ in false }
+    var beginPreparingPastedPictures: @MainActor () -> Void = {}
+    var endPreparingPastedPictures: @MainActor () -> Void = {}
     /// Whether the drag in progress carries files, kept under the drag's sequence number.
     /// AppKit asks about a drag at every move of the pointer, and the answer is a question to
     /// the pasteboard server, which is another process; what a drag carries is fixed when it

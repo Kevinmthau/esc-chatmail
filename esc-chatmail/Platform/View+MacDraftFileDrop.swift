@@ -15,14 +15,18 @@ extension View {
     func macDraftFileDrop(
         acceptsFiles: @escaping @MainActor () -> Bool,
         onDropFiles: @escaping @MainActor ([URL]) -> Bool,
-        onPasteImageFiles: @escaping @MainActor ([PastedImageFile]) -> Bool = { _ in false }
+        onPasteImageFiles: @escaping @MainActor ([PastedImageFile]) -> Bool = { _ in false },
+        beginPreparingPastedPictures: @escaping @MainActor () -> Void = {},
+        endPreparingPastedPictures: @escaping @MainActor () -> Void = {}
     ) -> some View {
         #if os(macOS)
         background {
             MacDraftFileDropTarget(
                 acceptsFiles: acceptsFiles,
                 onDropFiles: onDropFiles,
-                onPasteImageFiles: onPasteImageFiles
+                onPasteImageFiles: onPasteImageFiles,
+                beginPreparingPastedPictures: beginPreparingPastedPictures,
+                endPreparingPastedPictures: endPreparingPastedPictures
             )
             .accessibilityHidden(true)
         }

@@ -10,6 +10,20 @@ final class PastedImageEncoderTests: XCTestCase {
 
     // MARK: - As it came, or written again
 
+    func testPreparation_classifiesKnownTIFFAndUnreadableHeaders() throws {
+        let jpeg = try TestImageData.encoded(as: .jpeg, pixelSize: size, picture: .photograph, hasAlphaChannel: false)
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
+        guard case .ready(let original) = PastedImageEncoder.preparation(from: jpeg) else {
+            return XCTFail("JPEG should remain unchanged")
+        }
+        XCTAssertEqual(original.data, jpeg)
+        guard case .reencode(let bytes) = PastedImageEncoder.preparation(from: tiff) else {
+            return XCTFail("TIFF requires encoding")
+        }
+        XCTAssertEqual(bytes, tiff)
+        XCTAssertNil(PastedImageEncoder.preparation(from: Data("not an image".utf8)))
+    }
+
     /// A picture of a kind the import knows is written as it came: these are the page's own
     /// bytes where they come out of what a web view copied.
     ///
@@ -89,6 +103,7 @@ final class PastedImageEncoderTests: XCTestCase {
         XCTAssertGreaterThan(data.length, 0)
 
         XCTAssertNil(PastedImageEncoder.attachable(from: data as Data))
+        XCTAssertNil(PastedImageEncoder.preparation(from: data as Data))
     }
 
     // MARK: - PNG or JPEG

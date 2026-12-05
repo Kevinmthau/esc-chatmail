@@ -32,6 +32,7 @@ final class ChatComposerState: ObservableObject {
     /// is deallocated (`DraftAttachmentRowWriter`).
     let attachmentRowWriter: DraftAttachmentRowWriter
     @Published var isProcessingAttachments = false
+    @Published var isPreparingPastedPictures = false
     /// Files dropped on the chat that the composer's attachment picker has yet to take
     /// (`receiveDroppedFiles`). The picker clears it as it starts the import, and until then
     /// no other drop is taken: this is the only place the first one's files are kept.
@@ -107,7 +108,8 @@ final class ChatComposerState: ObservableObject {
         DraftFileDropPolicy.acceptsFiles(
             allowsDraftMutation: ChatReplyBarControlPolicy.allowsDraftMutation(isSending: isSending),
             isProcessingAttachments: isProcessingAttachments,
-            hasPendingDrop: pendingFileDrop != nil
+            hasPendingDrop: pendingFileDrop != nil,
+            isPreparingPastedPictures: isPreparingPastedPictures
         )
     }
 
@@ -124,7 +126,8 @@ final class ChatComposerState: ObservableObject {
             droppedURLs: urls,
             allowsDraftMutation: ChatReplyBarControlPolicy.allowsDraftMutation(isSending: isSending),
             isProcessingAttachments: isProcessingAttachments,
-            hasPendingDrop: pendingFileDrop != nil
+            hasPendingDrop: pendingFileDrop != nil,
+            isPreparingPastedPictures: isPreparingPastedPictures
         ) {
         case .refuse:
             return false
@@ -147,7 +150,7 @@ final class ChatComposerState: ObservableObject {
     }
 
     func beginSending() -> Bool {
-        guard !isSending, !isProcessingAttachments else { return false }
+        guard !isSending, !isProcessingAttachments, !isPreparingPastedPictures else { return false }
         isSending = true
         return true
     }
@@ -1687,7 +1690,7 @@ final class ChatViewModel: ObservableObject {
     /// Off screen `scheduleReplyDraftSave` is the no-op it always is.
     func saveReplyDraftChangeForTermination() {
         guard !replyDraftSaveIsOwed,
-              composerChangedSinceDraftRead || composerState.isProcessingAttachments else { return }
+              composerChangedSinceDraftRead || composerState.isProcessingAttachments || composerState.isPreparingPastedPictures else { return }
         scheduleReplyDraftSave()
     }
 
@@ -2106,7 +2109,7 @@ final class ChatViewModel: ObservableObject {
 #endif
 
     func discardReplyDraft() {
-        guard !composerState.isSending, !composerState.isProcessingAttachments else { return }
+        guard !composerState.isSending, !composerState.isProcessingAttachments, !composerState.isPreparingPastedPictures else { return }
         // A reply sent from this chat has not made its optimistic message
         // durable yet, so the stored draft is that reply, saved before its
         // tap, and its only durable copy, and the attachments no message
@@ -2182,7 +2185,7 @@ final class ChatViewModel: ObservableObject {
     @discardableResult
     func editFailedReply(messageObjectID: NSManagedObjectID) -> Bool {
         guard authSession.userEmail == draftAccountEmail else { return false }
-        guard !composerState.isSending, !composerState.isProcessingAttachments else { return false }
+        guard !composerState.isSending, !composerState.isProcessingAttachments, !composerState.isPreparingPastedPictures else { return false }
         guard let message = resolveMessage(with: messageObjectID) else { return false }
         do {
             if let forwardContext = try draftStore.forwardRecoveryContext(message, conversation: conversation) {
