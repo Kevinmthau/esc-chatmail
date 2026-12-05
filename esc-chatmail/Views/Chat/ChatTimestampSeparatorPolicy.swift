@@ -32,27 +32,22 @@ enum ChatTimestampSeparatorPolicy {
         calendar: Calendar,
         locale: Locale
     ) -> Label {
-        let timeFormatter = DateFormatter()
-        timeFormatter.calendar = calendar
-        timeFormatter.timeZone = calendar.timeZone
-        timeFormatter.locale = locale
-        timeFormatter.dateStyle = .none
-        timeFormatter.timeStyle = .short
-
-        let dayFormatter = DateFormatter()
-        dayFormatter.calendar = calendar
-        dayFormatter.timeZone = calendar.timeZone
-        dayFormatter.locale = locale
+        let formatters = formatters(for: calendar, locale: locale)
+        let form = dayForm(for: date, now: now, calendar: calendar)
+        let dayFormatter: DateFormatter
+        switch form {
+        case .relative: dayFormatter = formatters.relative
+        case .weekday: dayFormatter = formatters.weekday
+        case .dateInThisYear: dayFormatter = formatters.dateInThisYear
+        case .dateWithYear: dayFormatter = formatters.dateWithYear
+        }
 
         // The date the day formatter is given: `date`, except for a relative day.
         var dayDate = date
 
-        switch dayForm(for: date, now: now, calendar: calendar) {
+        switch form {
         case .relative:
             // "Today" and "Yesterday", in the locale's own words.
-            dayFormatter.dateStyle = .medium
-            dayFormatter.timeStyle = .none
-            dayFormatter.doesRelativeDateFormatting = true
             // The formatter picks the word by the system clock, not by `now`, and there is
             // no way to hand it another one. So it is given the day that is as far behind
             // the clock as `date` is behind `now`: the clock's own today or yesterday. Given
@@ -62,14 +57,63 @@ enum ChatTimestampSeparatorPolicy {
             let daysAgo = daysBetween(date, and: now, calendar: calendar)
             dayDate = calendar.date(byAdding: .day, value: -daysAgo, to: Date()) ?? date
         case .weekday:
-            dayFormatter.setLocalizedDateFormatFromTemplate("EEEE")
+            break
         case .dateInThisYear:
-            dayFormatter.setLocalizedDateFormatFromTemplate("EEEMMMd")
+            break
         case .dateWithYear:
-            dayFormatter.setLocalizedDateFormatFromTemplate("MMMdy")
+            break
         }
 
-        return Label(day: dayFormatter.string(from: dayDate), time: timeFormatter.string(from: date))
+        return Label(day: dayFormatter.string(from: dayDate), time: formatters.time.string(from: date))
+    }
+
+    private struct FormatterKey: Hashable {
+        let calendar: Calendar
+        let locale: Locale
+    }
+
+    private struct Formatters {
+        let time: DateFormatter
+        let relative: DateFormatter
+        let weekday: DateFormatter
+        let dateInThisYear: DateFormatter
+        let dateWithYear: DateFormatter
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [FormatterKey: Formatters] = [:]
+    private static let cacheLimit = 8
+
+    private static func formatters(for calendar: Calendar, locale: Locale) -> Formatters {
+        let key = FormatterKey(calendar: calendar, locale: locale)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[key] { return cached }
+        if cache.count >= cacheLimit { cache.removeAll() }
+        func make() -> DateFormatter {
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.locale = locale
+            return formatter
+        }
+        let time = make()
+        time.dateStyle = .none
+        time.timeStyle = .short
+        let relative = make()
+        relative.dateStyle = .medium
+        relative.timeStyle = .none
+        relative.doesRelativeDateFormatting = true
+        let weekday = make()
+        weekday.setLocalizedDateFormatFromTemplate("EEEE")
+        let dateInThisYear = make()
+        dateInThisYear.setLocalizedDateFormatFromTemplate("EEEMMMd")
+        let dateWithYear = make()
+        dateWithYear.setLocalizedDateFormatFromTemplate("MMMdy")
+        let result = Formatters(time: time, relative: relative, weekday: weekday,
+                                dateInThisYear: dateInThisYear, dateWithYear: dateWithYear)
+        cache[key] = result
+        return result
     }
 
     /// How the day part of the line names its day.

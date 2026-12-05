@@ -2,6 +2,21 @@ import XCTest
 @testable import esc_chatmail
 
 final class AttachmentPathsTests: XCTestCase {
+    func testRemotePathsPreserveStoredBytesAndUnusualNames() {
+        let path = AttachmentPaths.originalPath(messageId: "message-one", attachmentId: "shared-attachment", ext: "dat")
+        XCTAssertEqual(path, "Attachments/remote_693936ee557763af8fc936d69b4008591918c73a.dat")
+        XCTAssertEqual(
+            AttachmentPaths.originalPath(messageId: "message-😀", attachmentId: String(repeating: "x", count: 400), ext: "jpg"),
+            "Attachments/remote_610b4ac33c8bef4607418237fdadf9ed91e5105e.jpg"
+        )
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        for name in [stem, stem + ".jpg", stem + ".", stem + ".多字", stem + ".a.b", stem + "/", stem + ".jpg/"] {
+            let path = "Attachments/" + name
+            let oldStem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            XCTAssertEqual(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), oldStem == stem, name)
+        }
+    }
+
     func testRemotePathsScopeReusedAttachmentIDToMessage() {
         let first = AttachmentPaths.originalPath(
             messageId: "message-one",

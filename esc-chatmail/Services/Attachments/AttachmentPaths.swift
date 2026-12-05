@@ -141,9 +141,7 @@ struct AttachmentPaths {
         attachmentId: String
     ) -> Bool {
         guard let relativePath else { return false }
-        let filename = URL(fileURLWithPath: relativePath)
-            .deletingPathExtension()
-            .lastPathComponent
+        let filename = ((relativePath as NSString).lastPathComponent as NSString).deletingPathExtension
         return filename == remoteStorageIdentifier(
             messageId: messageId,
             attachmentId: attachmentId
@@ -292,8 +290,14 @@ struct AttachmentPaths {
         // while keeping filenames comfortably below filesystem limits.
         let identity = "\(messageId.utf8.count):\(messageId)\(attachmentId.utf8.count):\(attachmentId)"
         let hashed = SHA256.hash(data: Data(identity.utf8))
-        let hashString = hashed.map { String(format: "%02x", $0) }.joined()
-        return "remote_\(hashString.prefix(40))"
+        let hex = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(40)
+        for byte in hashed.prefix(20) {
+            bytes.append(hex[Int(byte >> 4)])
+            bytes.append(hex[Int(byte & 0x0f)])
+        }
+        return "remote_" + String(decoding: bytes, as: UTF8.self)
     }
     
     /// The name, less its extension, of the files `originalPath(idOrUUID:ext:)` and
