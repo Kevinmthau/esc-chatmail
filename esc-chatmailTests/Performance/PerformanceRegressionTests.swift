@@ -30,9 +30,25 @@ final class PerformanceRegressionTests: XCTestCase {
         let fixture = FullEmailWebViewPoolFixture()
         defer { fixture.remove() }
         let prepared = try await fixture.prepare(html: PerformanceFixtureFactory.largeNewsletterHTML())
-        measureAsync(metrics: [XCTClockMetric()], options: makePerformanceOptions(iterationCount: 3), timeout: 30) {
+        // XCTest's synchronous measurement wait blocks the main actor when invoked from an
+        // async test. Measure completed warms directly while letting the actor make progress.
+        var elapsedMilliseconds: [Double] = []
+        for _ in 0..<3 {
+            let start = ProcessInfo.processInfo.systemUptime
             await fixture.manager.warm(request: prepared.request, message: nil)
+            elapsedMilliseconds.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+            let artifact = try XCTUnwrap(fixture.manager.preparedOpenArtifact(
+                request: prepared.request, message: nil, width: 390
+            ))
+            XCTAssertEqual(artifact.artifact.sourceSignature, prepared.sourceSignature)
         }
+        XCTAssertEqual(elapsedMilliseconds.count, 3)
+        let report = "Completed repeat warm times (ms): " + elapsedMilliseconds.map { String(format: "%.3f", $0) }.joined(separator: ", ")
+        print(report)
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Large newsletter repeat warm"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     func testPerformance_previewScalingWrapperOneMegabyte() {
