@@ -72,8 +72,10 @@ final class AbandonedPendingActionsModel: ObservableObject {
 
     private func publish(_ actions: [AbandonedActionInfo], readGeneration generation: UInt64) {
         guard generation == readGeneration else { return }
-        summary = AbandonedPendingActionsPolicy.summary(
+        let newSummary = AbandonedPendingActionsPolicy.summary(
             forActionDescriptions: actions.map(\.actionDescription)
         )
+        guard summary != newSummary else { return }
+        summary = newSummary
     }
 }

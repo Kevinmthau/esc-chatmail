@@ -330,6 +330,22 @@ final class ConversationListViewModelScanTests: XCTestCase {
         XCTAssertTrue(viewModel.windowReloadOwed)
     }
 
+    func testSearch_cardLookupAnsweringAtOnce_listsTheStoreOnce() async throws {
+        _ = makeConversation(name: "Other", date: 300)
+        try viewContext.save()
+        let gate = ListingCountingGateContext(coordinator: coordinator)
+        let search = ConversationSearchService(debounceInterval: 10_000_000,
+            cardAddressLookup: { _ in ["person@example.com"] })
+        let viewModel = makeViewModel(scanContext: gate, searchService: search)
+        viewModel.onAppear(in: viewContext)
+        viewModel.searchText = "person"
+        await gate.waitUntilFirstListing()
+        gate.release()
+        await viewModel.latestScanTask?.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(gate.listings, 1)
+    }
+
     // MARK: - Helpers
 
     private var coordinator: NSPersistentStoreCoordinator {
@@ -340,6 +356,7 @@ final class ConversationListViewModelScanTests: XCTestCase {
         scanContext: NSManagedObjectContext,
         notificationCenter: NotificationCenter = NotificationCenter(),
         filterService: ConversationFilterService? = nil,
+        searchService: ConversationSearchService? = nil,
         windowProvider: ConversationWindowProvider = ConversationWindowProvider()
     ) -> ConversationListViewModel {
         ConversationListViewModel(
@@ -349,7 +366,7 @@ final class ConversationListViewModelScanTests: XCTestCase {
                 migrationFlags: InMemoryMigrationFlagStore.withConversationListLaunchPassesDone(),
                 contactEmailLoader: { _ in [] },
                 notificationCenter: notificationCenter,
-                searchService: ConversationSearchService(debounceInterval: 10_000_000),
+                searchService: searchService ?? ConversationSearchService(debounceInterval: 10_000_000),
                 filterService: filterService
             ),
             windowProvider: windowProvider,

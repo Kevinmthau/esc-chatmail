@@ -102,8 +102,13 @@ enum ConversationRowPolicy {
     /// "No messages", since its conversation can still hold messages: the golden
     /// corpus's `empty_rollup_does_not_scan_messages` keeps it empty on
     /// `ConversationSnapshot`, and the web row shows it blank.
+    // Wide landscape and Mac rows need more than 400 narrow glyphs to retain the ellipsis.
+    private static let previewCharacterLimit = 1_000
+
     static func previewText(snippet: String?) -> String {
         guard let snippet else { return "No messages" }
-        return snippet.isEmpty ? " " : snippet
+        guard !snippet.isEmpty else { return " " }
+        guard snippet.utf16.count > previewCharacterLimit else { return snippet }
+        return String(snippet.prefix(previewCharacterLimit))
     }
 }

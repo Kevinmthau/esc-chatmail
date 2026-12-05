@@ -15,8 +15,18 @@ final class ConversationSearchService: ObservableObject {
         didSet {
             guard debouncedSearchText != oldValue else { return }
             cardAddresses = []
-            onDebouncedSearchTextChange?()
+            graceTask?.cancel()
+            heldChange = true
             lookUpCardAddresses()
+            guard !debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                publishHeldChange()
+                return
+            }
+            let clock = clock
+            graceTask = Task { [weak self] in
+                do { try await clock.sleep(nanoseconds: 50_000_000) } catch { return }
+                self?.publishHeldChange()
+            }
         }
     }
     /// The addresses, normalized, of the Contacts cards whose name contains the debounced
@@ -31,6 +41,8 @@ final class ConversationSearchService: ObservableObject {
 
     private var searchDebounceTask: Task<Void, Never>?
     private var cardAddressTask: Task<Void, Never>?
+    private var graceTask: Task<Void, Never>?
+    private var heldChange = false
     private let debounceInterval: UInt64
     private let clock: any SyncClock
     private let cardAddressLookup: @Sendable (String) async -> Set<String>
@@ -89,6 +101,9 @@ final class ConversationSearchService: ObservableObject {
         searchDebounceTask = nil
         cardAddressTask?.cancel()
         cardAddressTask = nil
+        graceTask?.cancel()
+        graceTask = nil
+        heldChange = false
     }
 
     // MARK: - Private Methods
@@ -120,6 +135,14 @@ final class ConversationSearchService: ObservableObject {
         }
     }
 
+    private func publishHeldChange() {
+        guard heldChange else { return }
+        heldChange = false
+        graceTask?.cancel()
+        graceTask = nil
+        onDebouncedSearchTextChange?()
+    }
+
     /// Asks Contacts, off the main thread, for the cards whose name contains the
     /// debounced text, and publishes their addresses only while that text is current: a
     /// later query's answer never lands under an earlier one. An answer that changed is
@@ -135,10 +158,14 @@ final class ConversationSearchService: ObservableObject {
         cardAddressTask = Task { [weak self] in
             let addresses = await lookup(query)
             guard !Task.isCancelled, let self,
-                  self.debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines) == query,
-                  addresses != self.cardAddresses else { return }
+                  self.debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+            let changed = addresses != self.cardAddresses
             self.cardAddresses = addresses
-            self.onCardAddressesChange?()
+            if self.heldChange {
+                self.publishHeldChange()
+            } else if changed {
+                self.onCardAddressesChange?()
+            }
         }
     }
 }

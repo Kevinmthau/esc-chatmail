@@ -108,6 +108,8 @@ final class ExhaustedSyncMessagesModel: ObservableObject {
         guard generation == readGeneration else { return }
         // An unreadable ledger keeps what is on screen rather than hiding it.
         guard let ids else { return }
-        summary = ExhaustedSyncMessagesPolicy.summary(forExhaustedMessageIds: ids)
+        let newSummary = ExhaustedSyncMessagesPolicy.summary(forExhaustedMessageIds: ids)
+        guard summary != newSummary else { return }
+        summary = newSummary
     }
 }

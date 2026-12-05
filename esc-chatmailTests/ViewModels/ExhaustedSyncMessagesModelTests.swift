@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import esc_chatmail
 
 /// The conversation list's banner for mail sync gave up on
@@ -182,6 +183,35 @@ final class ExhaustedSyncMessagesModelTests: XCTestCase {
             model.gmailURL,
             ExhaustedSyncMessagesPolicy.gmailWebURL(forMessageId: "first", accountEmail: "me@example.com")
         )
+    }
+
+    func testSyncCompleted_unchangedEmptyAnswer_sendsNoObjectWillChange() async throws {
+        let manager = StubExhaustedSyncMessagesManager()
+        let model = makeModel(manager: manager)
+        var sends = 0
+        let subscription = model.objectWillChange.sink { sends += 1 }
+        for expected in 1...3 {
+            notificationCenter.post(name: .syncCompleted, object: nil)
+            try await waitUntil { await manager.fetchCount() >= expected }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(sends, 0)
+        withExtendedLifetime(subscription) {}
+    }
+
+    func testSyncCompleted_unchangedNonEmptyAnswer_sendsObjectWillChangeOnce() async throws {
+        let manager = StubExhaustedSyncMessagesManager()
+        let model = makeModel(manager: manager)
+        await manager.setExhaustedIds(["abc"])
+        var sends = 0
+        let subscription = model.objectWillChange.sink { sends += 1 }
+        for expected in 1...3 {
+            notificationCenter.post(name: .syncCompleted, object: nil)
+            try await waitUntil { await manager.fetchCount() >= expected }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(sends, 1)
+        withExtendedLifetime(subscription) {}
     }
 
     // MARK: - Helpers

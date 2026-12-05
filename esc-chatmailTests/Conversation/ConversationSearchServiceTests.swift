@@ -1,11 +1,8 @@
 import XCTest
 @testable import esc_chatmail
 
-/// Direct coverage for `ConversationSearchService`'s debounce, driven by
-/// `FakeSyncClock` so no test burns real wall time on the debounce interval.
-/// `FakeSyncClock.sleep` returns immediately (recording the requested
-/// duration and honoring cancellation), so "the debounce interval elapsed"
-/// is observed by waiting for the publish rather than by advancing a gate.
+/// Direct coverage for the debounce and Contacts grace. SearchTestClock
+/// completes the debounce immediately and holds the grace until released or cancelled.
 @MainActor
 final class ConversationSearchServiceTests: XCTestCase {
     // Revert-check: ConversationSearchService.debounceSearch's
@@ -13,8 +10,16 @@ final class ConversationSearchServiceTests: XCTestCase {
     // task, its sleep is recorded on the fake clock and the sleeps
     // assertion below fails.
     func testConversationSearchService_rapidSuccessiveQueries_publishesOnlyLatestQuery() async {
-        let clock = FakeSyncClock()
-        let service = ConversationSearchService(debounceInterval: 5_000_000, clock: clock)
+        let clock = SearchTestClock()
+        let answer = AnswerGate()
+        let service = ConversationSearchService(
+            debounceInterval: 5_000_000,
+            clock: clock,
+            cardAddressLookup: { _ in
+                await answer.wait()
+                return []
+            }
+        )
         var published: [String] = []
         service.onDebouncedSearchTextChange = { [weak service] in
             published.append(service?.debouncedSearchText ?? "")
@@ -27,10 +32,12 @@ final class ConversationSearchServiceTests: XCTestCase {
         service.searchText = "a"
         service.searchText = "ab"
 
-        await waitUntil { service.debouncedSearchText == "ab" }
+        await waitUntil { clock.sleeps.contains(50_000_000) }
+        await answer.open()
+        await waitUntil { published == ["ab"] }
 
         XCTAssertEqual(published, ["ab"])
-        XCTAssertEqual(clock.sleeps, [5_000_000])
+        XCTAssertEqual(clock.sleeps, [5_000_000, 50_000_000])
     }
 
     /// The card lookup of a query the user has typed past is not taken for the new
@@ -43,7 +50,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         let firstAnswer = AnswerGate()
         let service = ConversationSearchService(
             debounceInterval: 0,
-            clock: FakeSyncClock(),
+            clock: SearchTestClock(),
             cardAddressLookup: { query in
                 if query == "smi" {
                     await firstAnswer.wait()
@@ -65,7 +72,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 100_000_000)
 
         XCTAssertEqual(service.cardAddresses, ["second@x.example"])
-        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(changes, 0)
     }
 
     /// A card renamed while the search is on screen changes its results without another
@@ -80,7 +87,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         let cards = CardAnswer(["bob@x.example"])
         let service = ConversationSearchService(
             debounceInterval: 0,
-            clock: FakeSyncClock(),
+            clock: SearchTestClock(),
             cardAddressLookup: { _ in cards.addresses },
             notificationCenter: center
         )
@@ -92,7 +99,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         cards.addresses = []
         center.post(name: .personDisplayInfoDidChange, object: nil)
         await waitUntil { service.cardAddresses.isEmpty }
-        XCTAssertEqual(changes, 2)
+        XCTAssertEqual(changes, 1)
 
         cards.addresses = ["carol@x.example"]
         center.post(
@@ -102,7 +109,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         )
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(service.cardAddresses, [])
-        XCTAssertEqual(changes, 2)
+        XCTAssertEqual(changes, 1)
     }
 
     // Revert-check: the `searchText.isEmpty` fast path in
@@ -110,7 +117,7 @@ final class ConversationSearchServiceTests: XCTestCase {
     // through the debounce task would leave `debouncedSearchText` at "abc"
     // at the synchronous assertion below and record an extra sleep.
     func testConversationSearchService_emptySearchText_publishesImmediatelyWithoutClockSleep() async {
-        let clock = FakeSyncClock()
+        let clock = SearchTestClock()
         let service = ConversationSearchService(debounceInterval: 5_000_000, clock: clock)
 
         service.searchText = "abc"
@@ -133,7 +140,7 @@ final class ConversationSearchServiceTests: XCTestCase {
     // FakeSyncClock an uncancelled task publishes within microseconds and
     // trips the inverted expectation.
     func testConversationSearchService_cleanup_cancelsPendingDebounceWithoutPublishing() async {
-        let clock = FakeSyncClock()
+        let clock = SearchTestClock()
         let service = ConversationSearchService(debounceInterval: 5_000_000, clock: clock)
         // Inverted expectation: a bounded window in which any publish fails
         // the test. The suite's waitUntil cannot wait on "nothing happens".
@@ -161,7 +168,7 @@ final class ConversationSearchServiceTests: XCTestCase {
         }
 
         service.searchText = "a"
-        await waitUntil { service.debouncedSearchText == "a" }
+        await waitUntil { published == ["a"] }
 
         // Both empty publishes run synchronously through the fast path; the
         // second assigns the value `debouncedSearchText` already holds, so
@@ -170,6 +177,54 @@ final class ConversationSearchServiceTests: XCTestCase {
         service.searchText = ""
 
         XCTAssertEqual(published, ["a", ""])
+    }
+
+    func testDebouncedChange_supersededDuringGrace_publishesOnlyNewQuery() async {
+        let gate = AnswerGate()
+        let service = ConversationSearchService(debounceInterval: 0, clock: SearchTestClock(),
+            cardAddressLookup: { query in
+                if query == "old" { await gate.wait() }
+                return [query + "@example.com"]
+            })
+        var events: [String] = []
+        service.onDebouncedSearchTextChange = { events.append(service.debouncedSearchText) }
+        service.onCardAddressesChange = { events.append("cards") }
+        service.searchText = "old"
+        await waitUntil { service.debouncedSearchText == "old" }
+        service.searchText = "new"
+        await waitUntil { events == ["new"] }
+        await gate.open()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(events, ["new"])
+        XCTAssertEqual(service.cardAddresses, ["new@example.com"])
+    }
+
+    func testDebouncedChange_lookupAnswersInsideTheGrace_firesOneChangeWithCardAddressesSet() async {
+        let service = ConversationSearchService(debounceInterval: 0, clock: SearchTestClock(),
+            cardAddressLookup: { _ in ["person@example.com"] })
+        var events: [String] = []
+        service.onDebouncedSearchTextChange = { events.append("text:\(service.cardAddresses.count)") }
+        service.onCardAddressesChange = { events.append("cards") }
+        service.searchText = "person"
+        await waitUntil { !events.isEmpty }
+        XCTAssertEqual(events, ["text:1"])
+    }
+
+    func testDebouncedChange_lookupAnswersAfterTheGrace_firesTheChangeThenTheCardChange() async {
+        let gate = AnswerGate()
+        let clock = SearchTestClock()
+        let service = ConversationSearchService(debounceInterval: 0, clock: clock,
+            cardAddressLookup: { _ in await gate.wait(); return ["person@example.com"] })
+        var events: [String] = []
+        service.onDebouncedSearchTextChange = { events.append("text") }
+        service.onCardAddressesChange = { events.append("cards") }
+        service.searchText = "person"
+        await waitUntil { clock.sleeps.contains(50_000_000) }
+        clock.expireGrace()
+        await waitUntil { events == ["text"] }
+        await gate.open()
+        await waitUntil { events.count == 2 }
+        XCTAssertEqual(events, ["text", "cards"])
     }
 
     /// Copied shape from ConversationLaunchRepairCoordinatorTests. Each
@@ -227,5 +282,43 @@ private final class CardAnswer: @unchecked Sendable {
     var addresses: Set<String> {
         get { lock.withLock { stored } }
         set { lock.withLock { stored = newValue } }
+    }
+}
+
+private final class SearchTestClock: SyncClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [UInt64] = []
+    private var parked: [UUID: CheckedContinuation<Void, Error>] = [:]
+    var sleeps: [UInt64] { lock.withLock { recorded } }
+    func now() -> Date { Date() }
+    func sleep(nanoseconds: UInt64) async throws {
+        try Task.checkCancellation()
+        if nanoseconds != 50_000_000 {
+            lock.withLock { recorded.append(nanoseconds) }
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let cancelled = lock.withLock {
+                    recorded.append(nanoseconds)
+                    if Task.isCancelled { return true }
+                    parked[id] = continuation
+                    return false
+                }
+                if cancelled { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            let continuation = lock.withLock { parked.removeValue(forKey: id) }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+    func expireGrace() {
+        let continuations = lock.withLock {
+            let values = Array(parked.values)
+            parked.removeAll()
+            return values
+        }
+        continuations.forEach { $0.resume() }
     }
 }
