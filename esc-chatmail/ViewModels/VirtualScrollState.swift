@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreData
 import Combine
+import os
 
 // `NSManagedObjectID` is the cross-context token Core Data intends us to pass
 // between queues, so this payload is safe to move across task boundaries.
@@ -270,6 +271,10 @@ final class VirtualScrollState: ObservableObject {
     var resolvedRowsByAbsoluteIndex: [Int: ChatMessageRowModel] = [:]
     var viewContextChangesCancellable: AnyCancellable?
     var viewContextMergeCancellable: AnyCancellable?
+    var storeSaveCancellable: AnyCancellable?
+    let storeSaveCount = OSAllocatedUnfairLock(initialState: UInt64(0))
+    var lastValidatedStoreSaveCount: UInt64?
+    var viewContextChangeGeneration: UInt64 = 0
     /// Saved deletions Core Data still reports among this context's pending deletions.
     /// IDs only, bounded to the context's deleted objects and dropped when observation stops.
     var committedMergedDeletionIDs: Set<NSManagedObjectID> = []
@@ -717,6 +722,9 @@ final class VirtualScrollState: ObservableObject {
         needsDatasetReconciliationAfterCurrentLoad = false
         needsUnclassifiedRefreshCountReconciliation = false
         needsPostSyncDatasetReconciliation = false
+        lastValidatedStoreSaveCount = nil
+        storeSaveCancellable?.cancel()
+        storeSaveCancellable = nil
         viewContextChangesCancellable?.cancel()
         viewContextChangesCancellable = nil
         viewContextMergeCancellable?.cancel()
@@ -748,6 +756,7 @@ final class VirtualScrollState: ObservableObject {
     func resume() {
         let wasInactive = viewContextChangesCancellable == nil
         if wasInactive {
+            lastValidatedStoreSaveCount = nil
             discardRowCacheNothingObserved()
         }
         startObservingViewContextChanges()

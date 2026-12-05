@@ -4625,6 +4625,110 @@ final class VirtualScrollStateTests: XCTestCase {
         }
     }
 
+    func testQuietSyncAfterValidationSkipsDuplicateRead() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 4)
+        let ranges = RangeRecorder()
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, conversationID, context in
+            await ranges.record(range)
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: conversationID, in: context
+            )
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .beginning,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() },
+            pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == messages.count }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await waitUntil { state.lastValidatedStoreSaveCount != nil }
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        let firstCount = await ranges.snapshot().count
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let secondCount = await ranges.snapshot().count
+        XCTAssertEqual(firstCount, 2)
+        XCTAssertEqual(secondCount, firstCount)
+    }
+
+    func testSaveDuringValidationRequiresNextSyncRead() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 4)
+        let ranges = RangeRecorder()
+        let pause = RequestNumberPause(targetRequest: 2)
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, conversationID, context in
+            await ranges.record(range)
+            let page = await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: conversationID, in: context
+            )
+            await pause.waitIfNeeded()
+            return page
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .beginning,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() },
+            pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == messages.count }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await pause.waitUntilPaused()
+        let messageID = messages[0].objectID
+        let background = stack.newBackgroundContext()
+        try await background.perform {
+            let message = try XCTUnwrap(background.existingObject(with: messageID) as? Message)
+            message.internalDate = Date(timeIntervalSince1970: 100)
+            try background.save()
+        }
+        await pause.release()
+        await waitUntil { state.lastValidatedStoreSaveCount != nil }
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await waitUntilRecordedRangeCount(3, in: ranges)
+        await waitUntil { state.visibleMessages.last?.objectID == messageID }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, messageID)
+    }
+
+    func testSyncDuringValidationDoesNotDropOwedRead() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 4)
+        let ranges = RangeRecorder()
+        let pause = RequestNumberPause(targetRequest: 3)
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, conversationID, context in
+            await ranges.record(range)
+            let page = await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: conversationID, in: context
+            )
+            await pause.waitIfNeeded()
+            return page
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .beginning,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() },
+            pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == messages.count }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        let background = stack.newBackgroundContext()
+        let messageID = messages[0].objectID
+        try await background.perform {
+            let message = try XCTUnwrap(background.existingObject(with: messageID) as? Message)
+            message.internalDate = Date(timeIntervalSince1970: 100)
+            try background.save()
+        }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await pause.waitUntilPaused()
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await pause.release()
+        await waitUntilRecordedRangeCount(4, in: ranges)
+        await waitUntil { state.visibleMessages.last?.objectID == messageID }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, messageID)
+    }
+
     func testPostSyncValidationRetriesOneTransientFetchFailure() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 5)
         let configuration = VirtualScrollConfiguration(

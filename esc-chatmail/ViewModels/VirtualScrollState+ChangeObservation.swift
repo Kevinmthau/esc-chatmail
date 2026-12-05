@@ -29,6 +29,20 @@ extension VirtualScrollState {
             }
         }
 
+        if storeSaveCancellable == nil {
+            let coordinator = viewContext.persistentStoreCoordinator
+            let counter = storeSaveCount
+            storeSaveCancellable = NotificationCenter.default.publisher(
+                for: .NSManagedObjectContextDidSave
+            )
+            .filter { notification in
+                guard let source = notification.object as? NSManagedObjectContext,
+                      let coordinator else { return false }
+                return source.persistentStoreCoordinator === coordinator
+            }
+            .sink { _ in counter.withLock { $0 &+= 1 } }
+        }
+
         if syncCompletedCancellable == nil {
             syncCompletedCancellable = NotificationCenter.default.publisher(
                 for: .syncCompleted
@@ -44,6 +58,8 @@ extension VirtualScrollState {
     private func handleViewContextChange(_ notification: Notification) {
         if notification.userInfo?[NSInvalidatedAllObjectsKey] != nil {
             committedMergedDeletionIDs.removeAll()
+            lastValidatedStoreSaveCount = nil
+            viewContextChangeGeneration &+= 1
         }
         // A row restored in this context must not inherit a prior merge's exemption if it is
         // later deleted locally. Never retain a managed object in the exemption set.
@@ -58,6 +74,8 @@ extension VirtualScrollState {
         // objects: only Message/Attachment changes, outbound delivery markers,
         // and changed or deleted Persons can affect this window.
         guard Self.isRelevantChatContextChange(notification.userInfo) else { return }
+        lastValidatedStoreSaveCount = nil
+        viewContextChangeGeneration &+= 1
 
         let insertedMessageIDs = visibleInsertedMessageIDsForCurrentConversation(
             in: notification

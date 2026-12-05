@@ -121,6 +121,11 @@ extension VirtualScrollState {
         syncDidComplete: Bool = false
     ) {
         if syncDidComplete {
+            if !needsPostSyncDatasetReconciliation,
+               !taskManager.hasTask(postSyncValidationTaskKey),
+               lastValidatedStoreSaveCount == storeSaveCount.withLock({ $0 }) {
+                return
+            }
             needsPostSyncDatasetReconciliation = true
             postSyncValidationRetryCount = 0
         }
@@ -151,6 +156,8 @@ extension VirtualScrollState {
         window: MessageWindow,
         shouldFollowLatestWindow: Bool
     ) async {
+        let saveCount = storeSaveCount.withLock { $0 }
+        let changeGeneration = viewContextChangeGeneration
         let page = await loadPage(
             window.startIndex..<window.endIndex,
             preferPendingConversationMessages: hasPendingInsertedMessagesInConversation
@@ -181,6 +188,9 @@ extension VirtualScrollState {
         }
         guard page.totalCount != totalMessageCount ||
                 page.messageIDs != window.messageIDs else {
+            if changeGeneration == viewContextChangeGeneration {
+                lastValidatedStoreSaveCount = saveCount
+            }
             postSyncValidationRetryCount = 0
             return
         }
@@ -198,6 +208,9 @@ extension VirtualScrollState {
         )
         guard !Task.isCancelled else { return }
         guard !didReconcile else {
+            if changeGeneration == viewContextChangeGeneration {
+                lastValidatedStoreSaveCount = saveCount
+            }
             postSyncValidationRetryCount = 0
             return
         }
