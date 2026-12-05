@@ -652,7 +652,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private func finishAfterLoadSettles() async {
         do {
             while await hasPendingVisibleImages() {
-                try await Task.sleep(nanoseconds: 100_000_000)
+                try await settleSleep(100_000_000)
                 try Task.checkCancellation()
                 guard !didComplete else { return }
             }

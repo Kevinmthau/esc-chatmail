@@ -259,6 +259,46 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         }
     }
 
+    func testRender_hiddenImageInTallCapture_completesWithoutImagePolling() async throws {
+        let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nConnection: close\r\n\r\n".utf8)
+        response.append(image)
+        let server = try LoopbackConnectionRecorder(response: response, responseDelay: 6)
+        try server.start()
+        defer { server.stop() }
+        let rules = EmailWebContentNetworkRules(compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore), encodedRuleList: "[]")
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+
+        let body = "<div style='height:2000px;background:#f00'>Card</div>"
+        func request(_ content: String) -> EmailPreviewSnapshotRequest {
+            EmailPreviewSnapshotRequest(html: "<html><body>\(content)\(body)</body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil)
+        }
+        func capture(_ request: EmailPreviewSnapshotRequest) async throws -> (EmailPreviewSnapshotResult, [UInt64]) {
+            let markedHTML = EmailPreviewSnapshotLazyImageMarker.mark(request.html)
+            let deadline = Date().addingTimeInterval(45)
+            while true {
+                var sleeps: [UInt64] = []
+                do {
+                    let session = try EmailPreviewSnapshotRenderSession(
+                        request: request, networkRules: rules, snapshotHTML: markedHTML,
+                        settleSleep: { duration in sleeps.append(duration); try await Task.sleep(nanoseconds: duration) }
+                    )
+                    return (try await session.render(), sleeps)
+                } catch where Date() < deadline && PreviewSnapshotRenderRetry.rendersAgain(after: error) {
+                    continue
+                }
+            }
+        }
+        let (baselineResult, _) = try await capture(request(""))
+        let (result, sleeps) = try await capture(request("<img style='display:none' width='120' height='80' src='http://127.0.0.1:\(server.port)/hidden.gif'>"))
+        XCTAssertTrue(baselineResult.isComplete)
+        XCTAssertTrue(result.isComplete)
+        XCTAssertEqual(sleeps.filter { $0 == 100_000_000 }.count, 0)
+        XCTAssertEqual(result.displayHeight, baselineResult.displayHeight)
+        XCTAssertEqual(result.image.pngData(), baselineResult.image.pngData())
+    }
+
     func testRender_invisibleAndHorizontallyOffscreenSlowImages_doNotHoldRender() async throws {
         let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
         var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nConnection: close\r\n\r\n".utf8)
