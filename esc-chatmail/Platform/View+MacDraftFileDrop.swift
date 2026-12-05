@@ -16,6 +16,7 @@ extension View {
         acceptsFiles: @escaping @MainActor () -> Bool,
         onDropFiles: @escaping @MainActor ([URL]) -> Bool,
         onPasteImageFiles: @escaping @MainActor ([PastedImageFile]) -> Bool = { _ in false },
+        onPreparedPasteImageFiles: (@MainActor ([PastedImageFile], AttachmentAccountWorkGeneration) async -> Bool)? = nil,
         beginPreparingPastedPictures: @escaping @MainActor () -> Void = {},
         endPreparingPastedPictures: @escaping @MainActor () -> Void = {}
     ) -> some View {
@@ -25,6 +26,7 @@ extension View {
                 acceptsFiles: acceptsFiles,
                 onDropFiles: onDropFiles,
                 onPasteImageFiles: onPasteImageFiles,
+                onPreparedPasteImageFiles: onPreparedPasteImageFiles,
                 beginPreparingPastedPictures: beginPreparingPastedPictures,
                 endPreparingPastedPictures: endPreparingPastedPictures
             )

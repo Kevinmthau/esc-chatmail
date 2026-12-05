@@ -62,6 +62,7 @@ final class MacReplyTextView: NSTextView {
     var refusePaste: () -> Void = { NSSound.beep() }
     var reencodePastedPicture: @Sendable (Data) -> PastedImageEncoder.Attachable? = { PastedImageEncoder.reencoded(from: $0) }
     private(set) var pastedPictureTask: Task<Void, Never>?
+    var pastedPictureRegistry: AttachmentAccountWorkRegistry = .shared
 
     /// A copied file is attached to the reply, and so is a copied picture where no words
     /// were copied with it (`ReplyFieldPastePolicy`). Left to the text view, a copied file is
@@ -238,23 +239,41 @@ final class MacReplyTextView: NSTextView {
         let directory = pastedImageDirectory()
         if needsEncoding {
             let handler = chatDropView.onPasteImageFiles
+            let preparedHandler = chatDropView.onPreparedPasteImageFiles
             let end = chatDropView.endPreparingPastedPictures
             let refuse = refusePaste
             let encode = reencodePastedPicture
+            let registry = pastedPictureRegistry
+            guard let admission = registry.captureAdmissionToken() else { return false }
             chatDropView.beginPreparingPastedPictures()
-            let work = Task.detached(priority: .userInitiated) {
-                Self.writePastedPictures(pictures, in: directory, reencode: encode)
-            }
-            pastedPictureTask = Task { @MainActor [weak pasteWindow = window] in
-                let files = await work.value
-                end()
-                guard let files else { refuse(); return }
-                guard let pasteWindow, pasteWindow.attachedSheet == nil, handler(files) else {
+            let deliver: @MainActor ([PastedImageFile]?, AttachmentAccountWorkGeneration) async -> Void = { [weak pasteWindow = window] files, generation in
+                guard let files else { end(); refuse(); return }
+                guard generation.isActive, let pasteWindow, pasteWindow.attachedSheet == nil else {
+                    PastedImageFile.remove(files)
+                    end(); refuse(); return
+                }
+                let accepted: Bool
+                if let preparedHandler {
+                    accepted = await preparedHandler(files, generation)
+                } else {
+                    end()
+                    accepted = generation.isActive && handler(files)
+                }
+                if preparedHandler != nil { end() }
+                if !accepted {
                     PastedImageFile.remove(files)
                     refuse()
-                    return
                 }
             }
+            guard let work = registry.startDetachedOperation(for: admission, { generation in
+                let files = generation.isActive
+                    ? Self.writePastedPictures(pictures, in: directory, reencode: encode) : nil
+                await deliver(files, generation)
+            }) else {
+                end()
+                return false
+            }
+            pastedPictureTask = work
             return true
         }
         guard let files = Self.writePastedPictures(pictures, in: directory, reencode: reencodePastedPicture) else { return false }

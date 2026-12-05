@@ -130,11 +130,14 @@ struct ChatView: View {
             onPasteImageFiles: { [composerState = viewModel.composerState] files in
                 composerState.receivePastedImageFiles(files)
             },
-            beginPreparingPastedPictures: { [composerState = viewModel.composerState] in
-                composerState.isPreparingPastedPictures = true
+            onPreparedPasteImageFiles: { [viewModel] files, generation in
+                await viewModel.importPreparedPastedImages(files, generation: generation)
             },
-            endPreparingPastedPictures: { [composerState = viewModel.composerState] in
-                composerState.isPreparingPastedPictures = false
+            beginPreparingPastedPictures: { [viewModel] in
+                viewModel.beginPastedPicturePreparation()
+            },
+            endPreparingPastedPictures: { [viewModel] in
+                viewModel.endPastedPicturePreparation()
             }
         )
         .navigationTitle(navigationDisplayName)

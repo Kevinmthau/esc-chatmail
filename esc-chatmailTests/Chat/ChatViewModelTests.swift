@@ -3092,6 +3092,50 @@ final class ChatViewModelTests: XCTestCase {
         return (coordinator, context, conversation, replyTarget, viewModel, reopenChat, composerDirectory)
     }
 
+    func testPastedImage_fromWithdrawnComposer_isRefusedAfterReopening() throws {
+        let fixture = makeComposerSendFixture()
+        let original = fixture.viewModel
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PastedImageFile.write(Data([1]), fileExtension: "png", in: directory)
+        original.composerDidDisappear()
+        XCTAssertFalse(original.composerState.receivePastedImageFiles([file]))
+        let reopened = fixture.reopenChat()
+        XCTAssertFalse(original.composerState.receivePastedImageFiles([file]))
+        XCTAssertNil(original.composerState.pendingFileDrop)
+        XCTAssertNil(reopened.composerState.pendingFileDrop)
+        PastedImageFile.remove([file])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+    }
+
+    func testPreparedPastedImage_deletedConversation_isRefusedAndRemoved() async throws {
+        let fixture = makeComposerSendFixture()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PastedImageFile.write(Data([1]), fileExtension: "png", in: directory)
+        fixture.context.delete(fixture.conversation)
+        let registry = AttachmentAccountWorkRegistry()
+        var accepted = true
+        let operation = try XCTUnwrap(registry.startOperation { generation in
+            accepted = await fixture.viewModel.importPreparedPastedImages([file], generation: generation)
+        })
+        await operation.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(registry.activeOperationCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        XCTAssertTrue(fixture.viewModel.composerState.attachments.isEmpty)
+    }
+
+    func testPastedImage_presentedComposer_acceptsTemporaryFile() throws {
+        let fixture = makeComposerSendFixture()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try PastedImageFile.write(Data([1]), fileExtension: "png", in: directory)
+        XCTAssertTrue(fixture.viewModel.composerState.receivePastedImageFiles([file]))
+        XCTAssertEqual(fixture.viewModel.composerState.pendingFileDrop?.temporaryFiles, [file])
+        PastedImageFile.remove([file])
+    }
+
     /// The chats a composer uses, which the content eviction pass leaves alone
     /// (`ContentEvictionExclusions.OnScreen.current`): one with a composer on screen (the open
     /// chat, on the Mac the one in the chat column), one whose composer left the screen and still

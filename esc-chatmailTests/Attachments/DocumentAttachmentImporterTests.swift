@@ -86,6 +86,20 @@ final class DocumentAttachmentImporterTests: XCTestCase {
         XCTAssertTrue(attachments.isEmpty)
     }
 
+    func testImportDocuments_stagedImportIncludesExistingDraftBytesInBudget() async throws {
+        let registry = AttachmentAccountWorkRegistry()
+        let url = try plainFile(named: "budget.pdf", bytes: Data([1]))
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var importer = makeImporter(registry: registry, securityScope: .ifOffered)
+        importer.additionalExistingByteCount = DraftAttachmentImport.maximumTotalBytes
+        importer.importDocuments(at: [url])
+        let operation = try XCTUnwrap(operationChanges.first ?? nil)
+        await operation.value
+        XCTAssertTrue(attachments.isEmpty)
+        XCTAssertEqual(reportedFailures.count, 1)
+        XCTAssertTrue(reportedFailures.first?.first?.contains("budget") == true)
+    }
+
     func testAllowedContentTypes_arePDFsAndImages() {
         XCTAssertEqual(
             DocumentAttachmentImporter.allowedContentTypes,

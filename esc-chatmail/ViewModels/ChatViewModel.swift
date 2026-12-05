@@ -1,6 +1,7 @@
 import Foundation
 import CoreData
 import Combine
+import SwiftUI
 
 /// Composer-only state kept separate from the thread's broader presentation state.
 ///
@@ -33,6 +34,9 @@ final class ChatComposerState: ObservableObject {
     let attachmentRowWriter: DraftAttachmentRowWriter
     @Published var isProcessingAttachments = false
     @Published var isPreparingPastedPictures = false
+    /// The screen owning this composer may be replaced while a paste is prepared.
+    /// A detached paste may only enqueue work while its original picker is present.
+    var mayAcceptPastedImageFiles: @MainActor () -> Bool = { true }
     /// Files dropped on the chat that the composer's attachment picker has yet to take
     /// (`receiveDroppedFiles`). The picker clears it as it starts the import, and until then
     /// no other drop is taken: this is the only place the first one's files are kept.
@@ -146,7 +150,8 @@ final class ChatComposerState: ObservableObject {
     /// them. Returns whether they were taken; where they were not they are the caller's to
     /// remove.
     func receivePastedImageFiles(_ files: [PastedImageFile]) -> Bool {
-        receiveDroppedFiles(files.map(\.url), temporaryFiles: files)
+        guard mayAcceptPastedImageFiles() else { return false }
+        return receiveDroppedFiles(files.map(\.url), temporaryFiles: files)
     }
 
     func beginSending() -> Bool {
@@ -490,6 +495,11 @@ final class ChatViewModel: ObservableObject {
         // composer owns the conversation's draft, superseding any view model
         // that a still-running send keeps alive for a screen that is gone.
         composerPresentationGeneration = self.composerDirectory.present(self, for: conversationObjectID)
+        composerState.mayAcceptPastedImageFiles = { [weak self] in
+            guard let self else { return false }
+            return self.isComposerPresented && self.authSession.userEmail == self.draftAccountEmail
+                && !self.draftRestoreFailed && !self.conversation.isDeleted
+        }
         // The save the last composer owed the store is this one's to make
         // now: that composer's own request is stale from `present` on.
         if tookOverOwedDraft { scheduleReplyDraftSave() }
@@ -1704,6 +1714,70 @@ final class ChatViewModel: ObservableObject {
     func composerDidAppear() {
         guard !isComposerPresented else { return }
         composerPresentationGeneration = composerDirectory.present(self, for: conversationObjectID)
+    }
+
+    func beginPastedPicturePreparation() {
+        composerDirectory.beginPastedPicturePreparation(for: conversationObjectID)
+        composerState.isPreparingPastedPictures = true
+    }
+
+    func endPastedPicturePreparation() {
+        composerState.isPreparingPastedPictures = false
+        composerDirectory.endPastedPicturePreparation(for: conversationObjectID)
+    }
+
+    /// Imports under the paste's account generation, independently of a picker's lifetime.
+    /// A temporary composer keeps placeholders out of draft handover until finalized.
+    func importPreparedPastedImages(
+        _ files: [PastedImageFile], generation: AttachmentAccountWorkGeneration
+    ) async -> Bool {
+        defer { PastedImageFile.remove(files) }
+        func currentOwner() -> ChatViewModel? {
+            let owner = composerDirectory.presentedComposer(for: conversationObjectID)
+                ?? composerDirectory.withdrawnDraftOwner(for: conversationObjectID)
+            guard let owner, owner.viewContext === viewContext,
+                  owner.authSession.userEmail == draftAccountEmail, !owner.draftRestoreFailed,
+                  !owner.composerState.isSending, !owner.conversation.isDeleted,
+                  !composerDirectory.hasUnpersistedSend(for: conversationObjectID),
+                  owner.conversation.managedObjectContext === viewContext else { return nil }
+            return owner
+        }
+        guard generation.isActive, !files.isEmpty, let initialOwner = currentOwner() else { return false }
+        let stage = ChatComposerState(attachmentRowWriter: initialOwner.composerState.attachmentRowWriter)
+        let existingBytes = DraftAttachmentImport.totalByteCount(initialOwner.composerState.attachments.map(\.byteSize))
+        let binding = Binding<[Attachment]>(get: { stage.attachments }, set: { stage.attachments = $0 })
+        var failures: [String] = []
+        let importer = DocumentAttachmentImporter(
+            attachments: binding, viewContext: viewContext,
+            onProcessingChanged: { _ in }, onOperationChanged: { _ in },
+            onImportFailures: { failures = $0 }, securityScope: .ifOffered,
+            rowWriter: stage.attachmentRowWriter, additionalExistingByteCount: existingBytes
+        )
+        await importer.processDocuments(files.map(\.url), generation: generation)
+        let imported = stage.attachments
+        guard generation.isActive, failures.isEmpty, imported.count == files.count,
+              let owner = currentOwner(),
+              DraftAttachmentImport.totalByteCount((owner.composerState.attachments + imported).map(\.byteSize))
+                  <= DraftAttachmentImport.maximumTotalBytes else {
+            ChatComposerState.discardUnsentAttachments(imported)
+            return false
+        }
+        owner.composerState.attachments.append(contentsOf: imported)
+        owner.replyDraftSaveIsOwed = true
+        await owner.saveReplyDraft()
+        let stored = (try? owner.draftStore.load(conversationID: owner.conversation.id))?.1 ?? []
+        guard generation.isActive, imported.allSatisfy({ item in
+            stored.contains { $0.objectID == item.objectID }
+        }) else {
+            let target = currentOwner() ?? owner
+            target.composerState.attachments.removeAll { item in imported.contains { $0 === item } }
+            if target !== owner {
+                owner.composerState.attachments.removeAll { item in imported.contains { $0 === item } }
+            }
+            ChatComposerState.discardUnsentAttachments(imported)
+            return false
+        }
+        return true
     }
 
     /// `ChatView.onDisappear`: saves what the user left, then stops treating

@@ -133,6 +133,7 @@ final class ChatReplyComposerDirectory {
     private typealias Presentation = (generation: UInt64, composer: () -> ChatViewModel?)
 
     private var nextGeneration: UInt64 = 0
+    private var preparingPastedPictures: Set<NSManagedObjectID> = []
     /// Held weakly, like the presented composers: an owner whose screen is
     /// gone lives only as long as its queued save or its send.
     private var draftOwners: [NSManagedObjectID: Presentation] = [:]
@@ -163,7 +164,19 @@ final class ChatReplyComposerDirectory {
         let presentation: Presentation = (nextGeneration, { [weak composer] in composer })
         draftOwners[conversationObjectID] = presentation
         presentedComposers[conversationObjectID] = presentation
+        if preparingPastedPictures.contains(conversationObjectID) {
+            composer.composerState.isPreparingPastedPictures = true
+        }
         return presentation.generation
+    }
+
+    func beginPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
+        preparingPastedPictures.insert(conversationObjectID)
+    }
+
+    func endPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
+        preparingPastedPictures.remove(conversationObjectID)
+        draftOwners[conversationObjectID]?.composer()?.composerState.isPreparingPastedPictures = false
     }
 
     /// The composer left the screen. It stays the draft owner until another
