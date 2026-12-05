@@ -236,6 +236,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
 
         XCTAssertEqual(analyzed, .succeeded)
         XCTAssertEqual(cleaned, .succeeded)
+        XCTAssertFalse(DataCleanupService.IncrementalCleanupSchedule.isDue(defaults: defaults))
         XCTAssertEqual(handedRecords.defaults.count, 1)
         XCTAssertTrue(
             handedRecords.defaults.allSatisfy { $0 === defaults },
@@ -275,6 +276,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         let cleaned = try await registry.run(DatabaseMaintenanceService.cleanupTaskIdentifier)
 
         XCTAssertEqual(cleaned, .failed)
+        XCTAssertTrue(DataCleanupService.IncrementalCleanupSchedule.isDue(defaults: defaults))
         XCTAssertEqual(sweep.count, 1)
         XCTAssertNil(record.lastSuccess(of: .orphanFileSweeps, by: .dailyTask))
         XCTAssertNotNil(record.lastSuccess(of: .historyPurge, by: .dailyTask))
@@ -319,6 +321,7 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
                     conversationMutationSerializer: ConversationRollupMutationSerializer(),
                     migrationFlags: flags,
                     identityAliasProvider: { _ in ["me@example.com"] },
+                    maintenanceScheduleDefaults: record.defaults,
                     announceCleanupFinished: {},
                     storeHygieneRecord: record
                 )

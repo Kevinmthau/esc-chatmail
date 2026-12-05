@@ -33,6 +33,28 @@ final class ScaleQueryPlanTests: XCTestCase {
 
     private static let bothStatistics: [ScaleStoreTemplate.Statistics] = [.none, .analyzed]
 
+    func testMaintenancePassesDoNotScanMessageTable() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, _) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let service = DataCleanupService(
+                coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
+                conversationMutationSerializer: ConversationRollupMutationSerializer(),
+                identityAliasProvider: { _ in ["me@example.com"] },
+                announceCleanupFinished: {},
+                contentEviction: nil
+            )
+            var outcome: DataCleanupService.MaintenanceRunOutcome?
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                outcome = await service.runMaintenanceCleanup(in: stack.newBackgroundContext())
+            }
+            XCTAssertEqual(outcome, .completed, "\(statistics)")
+            XCTAssertNotNil(plans.first { $0.reads("ZCONVERSATION") }, "\(statistics): no cleanup plan recorded")
+            for plan in plans where plan.reads("ZMESSAGE") {
+                XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            }
+        }
+    }
+
     // MARK: - Chat transcript
 
     /// Revert-check: removing SELF IN from the production warm reads messages outside

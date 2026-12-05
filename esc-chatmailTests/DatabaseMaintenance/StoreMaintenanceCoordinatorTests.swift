@@ -133,6 +133,113 @@ final class StoreMaintenanceCoordinatorTests: XCTestCase {
         XCTAssertFalse(didRunOperation)
     }
 
+    func testDailyJobsWaitAndOpportunisticJobSkips() async {
+        let boundary = SyncRunCoordinator()
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: boundary)
+        let gate = AsyncGate()
+        let started = expectation(description: "first daily job started")
+        let secondRan = AsyncFlag()
+        let first = Task {
+            await coordinator.runExclusivelyWhenStoreIsIdle(operationName: "cleanup") {
+                started.fulfill()
+                await gate.wait()
+                return true
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let second = Task {
+            await coordinator.runExclusivelyWhenStoreIsIdle(operationName: "analyze") {
+                await secondRan.set()
+                return true
+            }
+        }
+        let parked = AsyncFlag()
+        Task {
+            await boundary.waitUntilWorkIsWaiting()
+            await parked.set()
+        }
+        let didPark = await Self.waitUntil(timeout: 2) { await parked.value }
+        XCTAssertTrue(didPark, "The second daily job waits at the boundary")
+        let opportunisticAnswered = AsyncFlag()
+        let opportunistic = Task {
+            let result = await coordinator.resultOfExclusiveRun(operationName: "opportunistic") { true }
+            await opportunisticAnswered.set()
+            return result
+        }
+        let answeredWhileHeld = await Self.waitUntil(timeout: 2) { await opportunisticAnswered.value }
+        let ranEarly = await secondRan.value
+        // Always release the first job before awaiting the opportunistic one:
+        // a broken busy guard makes that request wait behind this gate.
+        await gate.open()
+        let skipped = await opportunistic.value
+        let firstResult = await first.value
+        let secondResult = await second.value
+        XCTAssertTrue(answeredWhileHeld, "Opportunistic maintenance must answer while the first job is held")
+        XCTAssertNil(skipped)
+        XCTAssertFalse(ranEarly)
+        XCTAssertTrue(firstResult)
+        XCTAssertTrue(secondResult)
+        let ran = await secondRan.value
+        XCTAssertTrue(ran)
+    }
+
+    func testMaintenanceOperationHasAtLeastUtilityPriority() async {
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
+        let sampled = expectation(description: "priority sampled")
+        let task = Task.detached(priority: .background) {
+            await coordinator.resultOfExclusiveRun(operationName: "priority") {
+                let priority = Task.currentPriority.rawValue
+                sampled.fulfill()
+                return priority
+            }
+        }
+        await fulfillment(of: [sampled], timeout: 2)
+        let priority = await task.value
+        XCTAssertNotNil(priority)
+        if let priority {
+            XCTAssertGreaterThanOrEqual(priority, TaskPriority.utility.rawValue)
+        }
+    }
+
+    func testQueuedDailyJobIsCancelledAtAccountTransition() async {
+        let boundary = SyncRunCoordinator()
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: boundary)
+        let gate = AsyncGate()
+        let started = expectation(description: "first daily job started")
+        let ran = AsyncFlag()
+        let first = Task {
+            await coordinator.runExclusivelyWhenStoreIsIdle(operationName: "cleanup") {
+                started.fulfill()
+                await gate.wait()
+                return true
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let second = Task {
+            await coordinator.runExclusivelyWhenStoreIsIdle(operationName: "analyze") {
+                await ran.set()
+                return true
+            }
+        }
+        let parked = AsyncFlag()
+        Task {
+            await boundary.waitUntilWorkIsWaiting()
+            await parked.set()
+        }
+        let didPark = await Self.waitUntil(timeout: 2) { await parked.value }
+        XCTAssertTrue(didPark, "The second daily job waits at the boundary")
+        let transition = Task { await boundary.beginQuiescence() }
+        while await boundary.makeAccountWorkRequest() != nil { await Task.yield() }
+        await gate.open()
+        await transition.value
+        await boundary.endQuiescence()
+        _ = await first.value
+        let result = await second.value
+        let didRun = await ran.value
+        XCTAssertFalse(result)
+        XCTAssertFalse(didRun)
+    }
+
     // MARK: - Cancelling a running operation
 
     // Revert-check: `acquireRunWithTask` in

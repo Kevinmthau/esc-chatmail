@@ -30,7 +30,7 @@ extension Notification.Name {
 /// - `DataCleanupService+Migration.swift` - The participant-hash repair and the flag-gated one-shot repairs (participant-set split, RFC 2047 headers, address-shaped and quote-wrapped names)
 /// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change, and the hashes of the user's own addresses when they change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
-/// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
+/// - `DataCleanupService+EntityCleanup.swift` - Empty entity and orphan cleanup
 /// - `DataCleanupService+StoreHygiene.swift` - The steps that end the 6-hour store maintenance
 struct DataCleanupService: Sendable {
 
@@ -382,7 +382,7 @@ struct DataCleanupService: Sendable {
         let outcome = await exclusiveRunner.resultOfExclusiveRun(operationName: "store maintenance") { [self] in
             // As the daily cleanup does: never the code that starts the
             // store's load, and nothing on a coordinator with no store, where
-            // a fetch answers [] and the draft pass's batch delete raises
+            // a fetch answers [] and batch deletes can raise
             // (`CoreDataStack.requireAttachedStore(in:)`). The cadence stays
             // due.
             guard coreDataStack.isStoreLoaded else {
@@ -464,7 +464,6 @@ struct DataCleanupService: Sendable {
             ("mergeActiveConversationDuplicates", { await mergeActiveConversationDuplicates(in: $0) }),
             ("fixAndMergeIncorrectParticipantHashes", { await fixAndMergeIncorrectParticipantHashes(in: $0) }),
             ("removeEmptyConversations", { await removeEmptyConversations(in: $0) }),
-            ("removeDraftMessages", { await removeDraftMessages(in: $0) }),
             ("cleanupOrphanedData", { await cleanupOrphanedData(in: $0) }),
             // Run last: the orphan sweeps above delete participation rows, and
             // merging is cheaper once those are gone.

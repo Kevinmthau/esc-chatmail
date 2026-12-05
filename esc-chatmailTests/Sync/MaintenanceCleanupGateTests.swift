@@ -325,9 +325,7 @@ final class MaintenanceCleanupGateTests: XCTestCase {
 
     // HONEST SCOPE: the attached-store check inside the exclusive run of
     // `DataCleanupService.runStoreMaintenanceIfDue(exclusiveRunner:)` is not revert-run.
-    // Without it the passes reach `removeDraftMessages`, whose batch delete on a coordinator
-    // with no store raises NSInternalInconsistencyException and crashes the test host
-    // (measured for `deleteOrphanedAttachments`' batch delete, 2026-11-24).
+    // Without it fetches can silently return no rows on a storeless coordinator.
     func testRunStoreMaintenanceIfDue_flagSaysLoadedButNoStoreIsAttached_runsNoPassAndStaysDue() async {
         let (container, storeURL) = TestCoreDataStack.makeStorelessContainer()
         defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
