@@ -239,6 +239,21 @@ final class ConversationRowViewTests: XCTestCase {
         )
     }
 
+    func testPreviewText_snippetPastTheCap_returnsAPrefixWithinTheCap() {
+        let snippet = String(repeating: "a", count: 10_000)
+        XCTAssertEqual(ConversationRowPolicy.previewText(snippet: snippet), String(repeating: "a", count: 1_000))
+    }
+
+    func testPreviewText_snippetUnderTheCap_isUnchanged() {
+        let snippet = String(repeating: "a", count: 300)
+        XCTAssertEqual(ConversationRowPolicy.previewText(snippet: snippet), snippet)
+    }
+
+    func testPreviewText_emojiStraddlingTheCap_isNotSplit() {
+        let snippet = String(repeating: "a", count: 999) + "👨‍👩‍👧‍👦" + String(repeating: "b", count: 100)
+        XCTAssertEqual(ConversationRowPolicy.previewText(snippet: snippet), String(repeating: "a", count: 999) + "👨‍👩‍👧‍👦")
+    }
+
     // Revert-check: ConversationRowPolicy.previewText(snippet:)'s blank
     // stand-in — returning `snippet ?? "No messages"` again hands the row the
     // empty string this test asserts never reaches it.
