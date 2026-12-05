@@ -16,6 +16,58 @@ import os
 /// runs clean.
 @MainActor
 final class ChatMessageRowModelTests: XCTestCase {
+    func testBatchSenderMapping_avoidsRegisteringRecipientsAndMatchesSingleRows() throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        viewContext = stack.makeMainQueueViewContext()
+        var ids: [NSManagedObjectID] = []
+        for index in 0..<40 {
+            let message = MessageBuilder().withId("synthetic-\(index)").build(in: viewContext)
+            let person = PersonBuilder().withEmail("sender\(index)@example.test").withDisplayName("Sender \(index)").build(in: viewContext)
+            for recipient in 0..<21 {
+                let edge = viewContext.insertTestObject(MessageParticipant.self)
+                edge.id = UUID()
+                edge.kind = recipient == 0 ? "from" : "cc"
+                edge.message = message
+                edge.person = person
+            }
+            try viewContext.obtainPermanentIDs(for: [message])
+            ids.append(message.objectID)
+        }
+        try viewContext.save()
+        viewContext.reset()
+        viewContext.retainsRegisteredObjects = true
+        let messages = try ids.map { try XCTUnwrap(viewContext.existingObject(with: $0) as? Message) }
+        let batch = ChatMessageRowModelMapper.map(messages)
+        let count = viewContext.registeredObjects.filter { $0 is MessageParticipant }.count
+        XCTAssertEqual(count, 40)
+        XCTAssertEqual(batch, messages.map { ChatMessageRowModelMapper.map($0) })
+    }
+
+    func testBatchSenderMapping_matchesSingleRowsForAmbiguousAndPendingEdges() throws {
+        let messages = (0..<5).map { MessageBuilder().withId("synthetic-control-\($0)").build(in: viewContext) }
+        func add(_ message: Message, _ kind: String, _ name: String?) -> MessageParticipant {
+            let edge = viewContext.insertTestObject(MessageParticipant.self)
+            edge.id = UUID()
+            edge.kind = kind
+            edge.message = message
+            if let name {
+                edge.person = PersonBuilder().withEmail("\(name)@example.test").withDisplayName(name).build(in: viewContext)
+            }
+            return edge
+        }
+        _ = add(messages[0], "legacy-kind", "legacy")
+        _ = add(messages[1], "from", "first")
+        _ = add(messages[1], "from", "second")
+        _ = add(messages[2], "from", nil)
+        let changed = add(messages[3], "cc", "changed")
+        try viewContext.save()
+        XCTAssertEqual(ChatMessageRowModelMapper.map(messages), messages.map { ChatMessageRowModelMapper.map($0) })
+        changed.kind = "from"
+        let inserted = add(messages[4], "from", "inserted")
+        try viewContext.obtainPermanentIDs(for: [inserted])
+        XCTAssertEqual(ChatMessageRowModelMapper.map(messages), messages.map { ChatMessageRowModelMapper.map($0) })
+    }
+
     func testAttachmentIdentity_echoKeepsUniquePhotosAndSeparatesDuplicates() {
         func photo(_ name: String) -> ChatMessageAttachmentModel {
             let attachment = viewContext.insertTestObject(Attachment.self)

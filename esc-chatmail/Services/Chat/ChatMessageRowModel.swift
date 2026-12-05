@@ -449,9 +449,10 @@ enum ChatMessageRowModelMapper {
         forwardMemo: ForwardSummaryMemo,
         outboundSendDecoding: OutboundSendDecoding,
         outboundSendDeliveryState: OutboundSendDeliveryState,
-        isConfirmedInGmail: Bool
+        isConfirmedInGmail: Bool,
+        batchedSender: MessageParticipant?
     ) -> ChatMessageRowModel {
-        let senderParticipant = message.participants?
+        let senderParticipant = batchedSender ?? message.participants?
             .first(where: { $0.participantKind == .from })
         let senderPerson = senderParticipant?.person
         let headerSenderEmail = normalizedSenderEmail(message.senderEmail)
@@ -704,6 +705,7 @@ enum ChatMessageRowModelMapper {
             }
         }
 
+        let batchedSenders = batchSenders(messages)
         return zip(messages, outboundSendDecodings).map { message, decoding in
             let isOptimistic = decoding.localOptimisticMessageID != nil
             return map(
@@ -714,9 +716,44 @@ enum ChatMessageRowModelMapper {
                     statesByMessageObjectID[message.objectID] ?? .none,
                 // A non-optimistic row came from Gmail through sync.
                 isConfirmedInGmail: !isOptimistic ||
-                    confirmedInGmailObjectIDs.contains(message.objectID)
+                    confirmedInGmailObjectIDs.contains(message.objectID),
+                batchedSender: batchedSenders[message.objectID]
             )
         }
+    }
+
+    /// Only a unique stored sender can bypass the relationship's own selection.
+    /// Pending participant edits and ambiguous or missing senders use that selection.
+    @MainActor
+    private static func batchSenders(_ messages: [Message]) -> [NSManagedObjectID: MessageParticipant] {
+        guard messages.count > 1 else { return [:] }
+        let groups = Dictionary(grouping: messages.compactMap { message -> (NSManagedObjectContext, Message)? in
+            guard let context = message.managedObjectContext, !message.isInserted, !message.isDeleted else { return nil }
+            return (context, message)
+        }, by: { ObjectIdentifier($0.0) })
+        var result: [NSManagedObjectID: MessageParticipant] = [:]
+        for group in groups.values {
+            guard let context = group.first?.0,
+                  !context.insertedObjects.contains(where: { $0 is MessageParticipant }),
+                  !context.updatedObjects.contains(where: { $0 is MessageParticipant }),
+                  !context.deletedObjects.contains(where: { $0 is MessageParticipant }) else { continue }
+            let request = MessageParticipant.fetchRequest()
+            request.predicate = NSPredicate(format: "message IN %@ AND NOT (kind IN %@)",
+                                            group.map(\.1), [ParticipantKind.to.rawValue, ParticipantKind.cc.rawValue, ParticipantKind.bcc.rawValue])
+            request.relationshipKeyPathsForPrefetching = ["person"]
+            guard let participants = try? context.fetch(request) else { continue }
+            var ambiguous = Set<NSManagedObjectID>()
+            for participant in participants {
+                guard let id = participant.message?.objectID else { continue }
+                if result[id] != nil {
+                    ambiguous.insert(id)
+                } else {
+                    result[id] = participant
+                }
+            }
+            for id in ambiguous { result.removeValue(forKey: id) }
+        }
+        return result
     }
 
     private static func map(_ attachment: Attachment) -> ChatMessageAttachmentModel {

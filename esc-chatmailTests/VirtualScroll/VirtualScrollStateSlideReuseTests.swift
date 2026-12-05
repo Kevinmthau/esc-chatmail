@@ -14,6 +14,42 @@ import CoreData
 /// background contexts and are not recorded.
 @MainActor
 final class VirtualScrollStateSlideReuseTests: XCTestCase {
+    func testWindowResolution_batchesSendersWithoutRegisteringRecipients() throws {
+        let sqlite = TestCoreDataStack(storeKind: .sqlite)
+        let writer = sqlite.makeMainQueueViewContext()
+        var messages: [Message] = []
+        for index in 0..<40 {
+            let message = MessageBuilder().withId("synthetic-window-\(index)").build(in: writer)
+            let person = PersonBuilder().withEmail("sender\(index)@example.test")
+                .withDisplayName("Sender \(index)").build(in: writer)
+            for offset in 0..<21 {
+                let participant = writer.insertTestObject(MessageParticipant.self)
+                participant.id = UUID()
+                participant.kind = offset == 0 ? "from" : "cc"
+                participant.message = message
+                participant.person = person
+            }
+            messages.append(message)
+        }
+        try writer.save()
+        let ids = messages.map(\.objectID)
+        let context = sqlite.makeMainQueueViewContext()
+        context.retainsRegisteredObjects = true
+        let state = VirtualScrollState(
+            conversationId: UUID().uuidString, viewContext: context,
+            makeBackgroundContext: { sqlite.newBackgroundContext() }, autoLoad: false
+        )
+        defer { state.cleanup() }
+        let requested = ids + [ids[0]]
+        let rows = try state.resolveRowsOnViewContextThrowing(for: requested)
+        XCTAssertEqual(rows.map(\.objectID), requested)
+        XCTAssertEqual(context.registeredObjects.filter { $0 is MessageParticipant }.count, 40)
+        for index in [0, 20, 39] {
+            let message = try XCTUnwrap(context.existingObject(with: ids[index]) as? Message)
+            XCTAssertEqual(rows[index], ChatMessageRowModelMapper.map(message))
+        }
+    }
+
     private var stack: TestCoreDataStack!
     private var viewContext: MainQueueFetchRecordingContext!
 
