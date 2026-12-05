@@ -52,6 +52,16 @@ final class GmailSendServiceAttachmentStateTests: XCTestCase {
         XCTAssertEqual(attachment.state, .uploaded)
     }
 
+    func testMarkAttachmentsAsUploaded_alreadyUploaded_postsNoSave() throws {
+        let attachment = AttachmentBuilder().withId("local_\(UUID().uuidString)").withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.state = .uploaded
+        try saveViewContext()
+        let saves = ContextSaveCounter(context: viewContext)
+        sendService.markAttachmentsAsUploaded(references: [LocalAttachmentReference(objectID: attachment.objectID)])
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
     func testHandleFailedOptimisticMessageByID_marksFallbackAttachmentsFailed() throws {
         let context: NSManagedObjectContext = viewContext
         let attachment = AttachmentBuilder()

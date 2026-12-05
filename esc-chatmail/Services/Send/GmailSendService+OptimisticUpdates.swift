@@ -1123,8 +1123,10 @@ extension GmailSendService {
         // message. The committed route suppresses retransmission and renders as
         // sent while sync atomically persists the echo, removes this row, and
         // consumes the route.
-        message.gmThreadId = result.threadId
-        for attachment in localAttachments {
+        if message.gmThreadId != result.threadId {
+            message.gmThreadId = result.threadId
+        }
+        for attachment in localAttachments where attachment.state != .uploaded {
             attachment.state = .uploaded
         }
 

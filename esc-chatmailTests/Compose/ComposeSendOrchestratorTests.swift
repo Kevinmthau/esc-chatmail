@@ -736,6 +736,17 @@ final class ComposeSendOrchestratorTests: XCTestCase {
         XCTAssertEqual(snapshot.failedAttachmentReferences, [attachmentReference])
     }
 
+    func testExecuteInBackground_retainedCommittedRoute_marksAttachmentsUploaded() async {
+        let sendService = MockComposeSendService()
+        sendService.reconcileReturnsRetained = true
+        let orchestrator = ComposeSendOrchestrator(sendService: sendService, syncPerformer: MockIncrementalSyncPerformer())
+        let reference = LocalAttachmentReference(persistentStoreURI: URL(string: "x-coredata://attachment/retained")!)
+        let task = orchestrator.executeInBackground(input: makeInput(), attachmentReferences: [reference], optimisticMessageID: "retained")
+        await task.task.value
+        XCTAssertEqual(sendService.snapshot.reconcileRemoteCommittedSendCalls, ["retained"])
+        XCTAssertEqual(sendService.snapshot.uploadedAttachmentReferences, [reference])
+    }
+
     func testExecuteInBackground_remoteCommittedRetrySkipsRemoteSendAndReconcilesLocally() async {
         let sendService = MockComposeSendService()
         sendService.reconcileRemoteCommittedSendError = GmailSendService.SendError.optimisticCreationFailed
@@ -1607,6 +1618,7 @@ private final class MockComposeSendService: ComposeSendServicing {
     var recordRemoteSendAdmissionError: Error?
     var recordAmbiguousRemoteSendError: Error?
     var reconcileRemoteCommittedSendError: Error?
+    var reconcileReturnsRetained = false
     /// What the rollback reports; `.retainedAsNotSent` stands in for a
     /// rollback whose `ChatReplyDraft` write failed.
     var rollbackOutcome: PreTransmissionRollbackOutcome = .rolledBack
@@ -1791,7 +1803,7 @@ private final class MockComposeSendService: ComposeSendServicing {
             }
 
             _remoteCommittedResults[optimisticMessageID] = nil
-            return true
+            return !reconcileReturnsRetained
         }
     }
 

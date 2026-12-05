@@ -20,6 +20,98 @@ import CoreData
 /// and this shape runs clean.
 @MainActor
 final class GmailSendServiceOptimisticFailureTests: XCTestCase {
+    func testCommittedTextReply_successHopPostsNoSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("reply-thread").build(in: viewContext)
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(
+            optimisticMessageID: message.id,
+            result: .init(messageId: "remote-text", threadId: "reply-thread")
+        ))
+        sendService.markAttachmentsAsUploaded(references: [])
+
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    func testCommittedReplyWithAttachment_successHopPostsOneSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("reply-thread").build(in: viewContext)
+        let attachmentID = "local_\(UUID().uuidString)"
+        let attachment = AttachmentBuilder().withId(attachmentID).withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploading
+        try viewContext.save()
+        let reference = LocalAttachmentReference(objectID: attachment.objectID)
+        let saves = ContextSaveCounter(context: viewContext)
+
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(
+            optimisticMessageID: message.id,
+            result: .init(messageId: "remote-file", threadId: "reply-thread")
+        ))
+        XCTAssertEqual(saves.count, 1)
+        sendService.markAttachmentsAsUploaded(references: [reference])
+
+        XCTAssertEqual(saves.count, 1)
+        XCTAssertFalse(viewContext.hasChanges)
+        XCTAssertEqual(try durableAttachmentState(messageID: message.id, attachmentID: attachmentID)?.state, .uploaded)
+    }
+
+    func testRetainedCommittedRoute_fallbackPersistsUploadedAttachmentWithOneSave() async throws {
+        let fixture = try await makePreflightReplyFixture(attachmentID: "local_retained_committed")
+        let result = GmailSendService.SendResult(messageId: "remote-retained", threadId: "plans-thread")
+        _ = MessageBuilder().withId(result.messageId).build(in: viewContext)
+        let record = try XCTUnwrap(optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+        XCTAssertFalse(record.newlyInsertedConversation)
+        // Model an existing route whose anchor can no longer be resolved.
+        record.conversationURI = nil
+        record.conversationId = nil
+        try saveViewContext()
+        try sendService.recordRemoteCommittedSend(optimisticMessageID: fixture.optimisticMessageID, result: result)
+        XCTAssertEqual(fixture.attachment.state, .uploading)
+        XCTAssertFalse(viewContext.hasChanges)
+        let saves = ContextSaveCounter(context: viewContext)
+
+        XCTAssertFalse(try sendService.reconcileRemoteCommittedSend(optimisticMessageID: fixture.optimisticMessageID, result: result))
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertEqual(fixture.attachment.state, .uploading)
+        sendService.markAttachmentsAsUploaded(references: [fixture.reference])
+        XCTAssertEqual(saves.count, 1)
+        viewContext.refresh(fixture.attachment, mergeChanges: false)
+        XCTAssertEqual(fixture.attachment.state, .uploaded)
+        XCTAssertEqual(try durableAttachmentState(messageID: fixture.optimisticMessageID, attachmentID: "local_retained_committed")?.state, .uploaded)
+        XCTAssertNotNil(try optimisticMutationRecord(in: viewContext, id: fixture.optimisticMessageID))
+
+        sendService.markAttachmentsAsUploaded(references: [fixture.reference])
+        XCTAssertEqual(saves.count, 1)
+    }
+
+    func testReconcileRemoteCommittedSend_unchangedThreadAndUpload_postsNoSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("same-thread").build(in: viewContext)
+        let attachment = AttachmentBuilder().withId("local_\(UUID().uuidString)").withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploaded
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(optimisticMessageID: message.id, result: .init(messageId: "remote-id", threadId: "same-thread")))
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    func testReconcileRemoteCommittedSend_changedThreadAndUpload_savesBoth() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("old-thread").build(in: viewContext)
+        let attachment = AttachmentBuilder().withId("local_\(UUID().uuidString)").withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploading
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(optimisticMessageID: message.id, result: .init(messageId: "remote-id", threadId: "new-thread")))
+        XCTAssertEqual(saves.count, 1)
+        viewContext.refresh(message, mergeChanges: false)
+        viewContext.refresh(attachment, mergeChanges: false)
+        XCTAssertEqual(message.gmThreadId, "new-thread")
+        XCTAssertEqual(attachment.state, .uploaded)
+    }
     private var coreDataStack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
     private var sendService: GmailSendService!

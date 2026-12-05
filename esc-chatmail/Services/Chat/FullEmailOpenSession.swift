@@ -356,7 +356,7 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
         self.loadTimeout = originalEmailLoadTimeout
         self.recoveringDelay = recoveringDelay
         self.onSourceLoaded = onSourceLoaded ?? { message, source in
-            Self.updateBodyStorageURIIfNeeded(for: message, source: source)
+            _ = Self.updateBodyStorageURIIfNeeded(for: message, source: source)
         }
 
         if let validInitialArtifact {
@@ -724,18 +724,19 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
     }
 
     /// Internal, not private, for `FullEmailOpenSessionBodyEvictedTests`.
-    static func updateBodyStorageURIIfNeeded(for message: Message, source: OriginalEmailSource) {
+    @discardableResult
+    static func updateBodyStorageURIIfNeeded(for message: Message, source: OriginalEmailSource) -> Task<Void, Never>? {
         // If we loaded HTML from the per-message file location (or recovered/saved it there),
         // ensure Core Data points at the canonical file URL so the rest of the UI can treat it as
         // having a stable HTML source.
         guard source.shouldPointBodyStorageURIAtMessageFile,
               let context = message.managedObjectContext else {
-            return
+            return nil
         }
 
         let messageId = message.id
         let messageObjectID = message.objectID
-        Task {
+        return Task {
             await context.perform {
                 guard let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
                     return
@@ -747,7 +748,9 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
                 }
                 let messagesDirectory = documentsPath.appendingPathComponent("Messages")
                 let fileURL = messagesDirectory.appendingPathComponent("\(messageId).html")
-                message.bodyStorageURI = fileURL.absoluteString
+                if message.bodyStorageURI != fileURL.absoluteString {
+                    message.bodyStorageURI = fileURL.absoluteString
+                }
                 // The reader loaded or recovered the body from this file, so an evicted
                 // body is on disk again (`Message.bodyEvicted`).
                 if message.bodyEvicted {
