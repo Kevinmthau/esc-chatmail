@@ -2,6 +2,64 @@ import XCTest
 @testable import esc_chatmail
 
 final class AttachmentPathsTests: XCTestCase {
+    func testRemotePathsPreserveStoredBytesAndUnusualNames() {
+        let path = AttachmentPaths.originalPath(messageId: "message-one", attachmentId: "shared-attachment", ext: "dat")
+        XCTAssertEqual(path, "Attachments/remote_693936ee557763af8fc936d69b4008591918c73a.dat")
+        XCTAssertEqual(
+            AttachmentPaths.originalPath(messageId: "message-😀", attachmentId: String(repeating: "x", count: 400), ext: "jpg"),
+            "Attachments/remote_610b4ac33c8bef4607418237fdadf9ed91e5105e.jpg"
+        )
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        let paths = [
+            "Attachments/" + stem, "Attachments/" + stem + ".jpg", "Attachments/" + stem + ".",
+            "Attachments/" + stem + ".多字", "Attachments/" + stem + ".a.b",
+            "Attachments/" + stem + "/", "Attachments/" + stem + ".jpg/",
+            "Attachments/" + stem + "/.", "Attachments/" + stem + ".jpg/.",
+            "Attachments/" + stem + "/..", "Attachments//" + stem + ".jpg",
+            "Attachments/./" + stem + ".jpg", "Attachments/.jpg", "", "/"
+        ]
+        for path in paths {
+            let oldStem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            XCTAssertEqual(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), oldStem == stem, path)
+        }
+        XCTAssertTrue(AttachmentPaths.usesRemoteIdentity("Attachments/" + stem + "/.", messageId: "message-one", attachmentId: "shared-attachment"))
+    }
+
+    func testCanonicalRemotePathRecognizesOnlySimpleStoredNames() {
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        XCTAssertTrue(AttachmentPaths.isCanonicalRemotePath("Attachments/" + stem + ".jpg", identity: stem))
+        XCTAssertTrue(AttachmentPaths.isCanonicalRemotePath("Previews/" + stem + ".HEIC", identity: stem))
+        for path in ["Attachments/" + stem + ".a b", "Previews/" + stem + ". ",
+                     "Attachments/" + stem + ".jpg/.", "Attachments/" + stem + ".jpg.png",
+                     "Attachments/" + stem + ".", "Attachments/" + stem + "x.jpg"] {
+            XCTAssertFalse(AttachmentPaths.isCanonicalRemotePath(path, identity: stem), path)
+        }
+    }
+
+    func testCanonicalAndHistoricalPathsMatchFoundation() {
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        for folder in ["Attachments", "Previews"] {
+            for suffix in [".jpg", ".HEIC", ".a1", ".a b", ". ", ".jpg/.", ".多字", ".jpg.png"] {
+                for candidate in [stem, stem + "x"] {
+                    let path = folder + "/" + candidate + suffix
+                    let expected = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent == stem
+                    XCTAssertEqual(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), expected, path)
+                    XCTAssertEqual(AttachmentPaths.isReadableStoragePath(path, messageId: "message-one", attachmentId: "shared-attachment"), expected, path)
+                }
+            }
+        }
+    }
+
+    func testRemotePathWithSpacesInExtensionRetainsFoundationReadability() {
+        let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
+        for suffix in [".a b", ". "] {
+            let path = "Attachments/" + stem + suffix
+            XCTAssertEqual(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, stem)
+            XCTAssertTrue(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), suffix)
+            XCTAssertTrue(AttachmentPaths.isReadableStoragePath(path, messageId: "message-one", attachmentId: "shared-attachment"), suffix)
+        }
+    }
+
     func testRemotePathsScopeReusedAttachmentIDToMessage() {
         let first = AttachmentPaths.originalPath(
             messageId: "message-one",
