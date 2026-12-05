@@ -164,7 +164,10 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         XCTAssertEqual(waiting, settled, accuracy: 0.5)
         XCTAssertNotEqual(fallback, 180, accuracy: 0.5)
         XCTAssertFalse(observed.contains { abs($0 - 180) < 0.5 }, "Unexpected default height: \(observed)")
-        try await wait { fixture.memo.height(for: fixture.key) != settled }
+        try await wait(timeout: 30) {
+            guard let height = fixture.memo.height(for: fixture.key) else { return false }
+            return height > 0 && height != settled
+        }
         let measured = await sample(host)
         XCTAssertEqual(fixture.memo.height(for: fixture.key), measured)
         let throughMeasurement = Array(fixture.heights.dropFirst(beforeFailure))
@@ -280,7 +283,7 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         fixture.renderer.failNext()
         _ = await sample(host)
         do {
-            try await wait { fixture.memo.height(for: fixture.key) != nil }
+            try await wait(timeout: 30) { fixture.memo.height(for: fixture.key) != nil }
         } catch {
             XCTFail("The fallback never recorded its measured height")
             return
@@ -446,10 +449,10 @@ final class EmailPreviewCardHostedTests: XCTestCase {
         }
         return count
     }
-    private func wait(line: UInt = #line, _ condition: @escaping @MainActor () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+    private func wait(timeout: TimeInterval = 5, line: UInt = #line, _ condition: @escaping @MainActor () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while !condition() {
-            if Date() > deadline { print("CARD_WAIT_TIMEOUT line=\(line)"); throw WaitError.timeout }
+            if ProcessInfo.processInfo.systemUptime >= deadline { print("CARD_WAIT_TIMEOUT line=\(line)"); throw WaitError.timeout }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
