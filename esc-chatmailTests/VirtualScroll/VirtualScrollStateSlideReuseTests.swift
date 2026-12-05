@@ -31,6 +31,48 @@ final class VirtualScrollStateSlideReuseTests: XCTestCase {
 
     // MARK: - Sliding replace
 
+    func testFaultedWindowRow_isFetchedBeforeMapping() async throws {
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let message = messages[1]
+        state.invalidateCachedRows(for: [message.objectID])
+        viewContext.refresh(message, mergeChanges: false)
+        XCTAssertTrue(message.isFault)
+        viewContext.resetRecordedFetches()
+
+        XCTAssertEqual(state.rowForGrouping(atAbsoluteIndex: 1)?.objectID, message.objectID)
+        XCTAssertEqual(viewContext.messageFetches.compactMap(\.selfInIDCount), [1])
+    }
+
+    func testCachedRowLookup_preservesPendingInsertAndUpdate() async throws {
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let conversation = try XCTUnwrap(messages[0].conversation)
+        let inserted = makeMessage(id: "pending", date: 4, conversation: conversation)
+        messages[0].subject = "pending update"
+        state.invalidateCachedRows(for: [messages[0].objectID])
+
+        XCTAssertEqual(state.resolveCachedRow(for: inserted.objectID)?.subject, "pending")
+        XCTAssertEqual(state.resolveCachedRow(for: messages[0].objectID)?.subject, "pending update")
+    }
+
+    func testRemovedWindowRow_doesNotGroupWithItsReplacement() async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        viewContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let removedID = messages[1].objectID
+        state.cleanup()
+        let service = GmailSendService(viewContext: viewContext)
+        _ = service.rollbackOptimisticMessageBeforeTransmission(
+            byID: "virtual-scroll-01", fallbackAttachmentReferences: []
+        )
+        state.invalidateCachedRows(for: [removedID])
+
+        XCTAssertNil(state.rowForGrouping(atAbsoluteIndex: 1))
+        XCTAssertFalse(state.resolveCachedRows(for: [removedID]).contains { $0.objectID == removedID })
+    }
+
     /// A slide from 0..<3 to 2..<7 holds row 2 already: only rows 3..<7 are
     /// fetched and mapped, in one `SELF IN` of their four IDs.
     ///

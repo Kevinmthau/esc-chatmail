@@ -85,12 +85,11 @@ extension VirtualScrollState {
         request.fetchBatchSize = messageIDs.count
         request.relationshipKeyPathsForPrefetching = ["participants", "participants.person", "attachments"]
 
-        let fetchedMessages = try viewContext.fetch(request)
+        let fetchedMessages = try viewContext.fetch(request).filter { !$0.isDeleted }
         let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo)
         let resolvedRows: [NSManagedObjectID: ChatMessageRowModel] = Dictionary(
-            uniqueKeysWithValues: zip(fetchedMessages, fetchedRows).compactMap { message, row in
-                guard !message.isDeleted else { return nil }
-                return (message.objectID, row)
+            uniqueKeysWithValues: zip(fetchedMessages, fetchedRows).map { message, row in
+                (message.objectID, row)
             }
         )
 
@@ -156,8 +155,8 @@ extension VirtualScrollState {
     /// ID. A latest window has no row after it, and `totalMessageCount`
     /// bounds the read, so it never looks ahead.
     func rowForGrouping(atAbsoluteIndex index: Int) -> ChatMessageRowModel? {
-        if let row = row(atAbsoluteIndex: index) {
-            return row
+        if messageWindow?.contains(index: index) == true {
+            return row(atAbsoluteIndex: index)
         }
 
         guard index >= 0, index < totalMessageCount else { return nil }
@@ -296,23 +295,17 @@ extension VirtualScrollState {
             return cached
         }
 
+        // An invalidated fault can still report !isDeleted until it is fired.
+        // Fetch faults by ID so a missing store row never reaches the mapper.
         if let registered = viewContext.registeredObject(for: objectID) as? Message,
-           !registered.isDeleted {
+           !registered.isDeleted, !registered.isFault {
             let row = ChatMessageRowModelMapper.map(registered, forwardMemo: forwardMemo)
             resolvedRowsByID[objectID] = row
             return row
         }
 
         do {
-            guard let resolved = try viewContext.existingObject(with: objectID) as? Message,
-                  !resolved.isDeleted else {
-                resolvedRowsByID.removeValue(forKey: objectID)
-                return nil
-            }
-
-            let row = ChatMessageRowModelMapper.map(resolved, forwardMemo: forwardMemo)
-            resolvedRowsByID[objectID] = row
-            return row
+            return try resolveRowsOnViewContextThrowing(for: [objectID]).first
         } catch {
             resolvedRowsByID.removeValue(forKey: objectID)
             return nil
