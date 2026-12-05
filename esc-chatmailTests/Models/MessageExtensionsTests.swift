@@ -33,6 +33,42 @@ final class MessageExtensionsTests: XCTestCase {
         try context.save()
     }
 
+    func testConversationPreviewSkipsCompactionWhenCleanedSnippetWins() {
+        var calls = 0
+        let result = MessagePreviewText.conversationPreview(
+            isForwarded: false, isNewsletter: false, subject: "Subject",
+            cleanedSnippet: "  Clean  ", chatPreviewText: "Line one\nLine two", snippet: "Raw",
+            compact: { text in calls += 1; return MessagePreviewText.compactListText(text) }
+        )
+        XCTAssertEqual(result, "Clean")
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testConversationPreviewPreservesPrecedenceAndBlankFallbacks() {
+        let values: [String?] = [nil, " \n ", " Value "]
+        for forwarded in [false, true] {
+            for newsletter in [false, true] {
+                for subject in values {
+                    for cleaned in values {
+                        for chat in values {
+                            for snippet in values {
+                                let expected: String?
+                                if forwarded, let subject = MessagePreviewText.nonEmpty(subject) {
+                                    expected = "Fwd: \"\(MessagePreviewText.normalizedForwardSubject(from: subject))\""
+                                } else if newsletter, let subject = MessagePreviewText.nonEmpty(subject) {
+                                    expected = subject
+                                } else {
+                                    expected = MessagePreviewText.firstNonEmpty(cleaned, MessagePreviewText.compactListText(chat), snippet, subject)
+                                }
+                                XCTAssertEqual(MessagePreviewText.conversationPreview(isForwarded: forwarded, isNewsletter: newsletter, subject: subject, cleanedSnippet: cleaned, chatPreviewText: chat, snippet: snippet), expected)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testConversationPreviewText_forwardedMessage_usesQuotedOriginalSubject() {
         let message = MessageBuilder()
             .withSubject("Fwd: An exceptional chalet in Val d'Isere")
