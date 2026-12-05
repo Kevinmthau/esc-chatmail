@@ -755,6 +755,52 @@ final class RenderedMessageCacheTests: XCTestCase {
         XCTAssertEqual(fallbackStatistics.invalidations, 1)
     }
 
+    func testEstimatedSize_equalButIndependentHTML_isCountedSeparately() async {
+        let bytes = Array(String(repeating: "synthetic", count: 500).utf8)
+        var first = String(decoding: bytes, as: UTF8.self)
+        var second = String(decoding: bytes, as: UTF8.self)
+        XCTAssertEqual(first, second)
+        first.withUTF8 { firstBytes in
+            second.withUTF8 { secondBytes in
+                XCTAssertNotEqual(firstBytes.baseAddress, secondBytes.baseAddress)
+            }
+        }
+        XCTAssertEqual(HTMLPreviewPayload(html: first, previewCacheKey: "key"),
+                       HTMLPreviewPayload(html: second, previewCacheKey: "key"))
+        await assertIndependentHTMLIsCounted(first, second)
+    }
+
+    func testEstimatedSize_canonicallyEquivalentHTML_isCountedSeparately() async {
+        let first = String(repeating: "é", count: 2_000)
+        let second = String(repeating: "e\u{301}", count: 2_000)
+        XCTAssertEqual(first, second)
+        XCTAssertNotEqual(Array(first.utf8), Array(second.utf8))
+        await assertIndependentHTMLIsCounted(first, second)
+    }
+
+    private func assertIndependentHTMLIsCounted(_ first: String, _ second: String) async {
+        let cache = RenderedMessageCache(countLimit: 100, memoryLimitBytes: 7_000)
+        let wrapped = HTMLPreviewPayload(html: first, previewCacheKey: "key")
+        let fallback = HTMLPreviewPayload(html: second, previewCacheKey: "key")
+        _ = await cache.wrappedPreviewHTML(messageId: "one", sourceSignature: "source", variantKey: "wrapped") { wrapped }
+        _ = await cache.previewRenderModel(messageId: "one", sourceSignature: "source", variantKey: "model") { .html(fallback) }
+        let statistics = await cache.getStatistics()
+        XCTAssertEqual(statistics.currentEntryCount, 0)
+        XCTAssertEqual(statistics.invalidations, 1)
+    }
+
+    func testEstimatedSize_twoRenderVariantsShareOneWrappedPayload() async {
+        let cache = RenderedMessageCache(countLimit: 100, memoryLimitBytes: 6_000)
+        let payload = HTMLPreviewPayload(html: String(repeating: "x", count: 4_000), previewCacheKey: "key")
+        _ = await cache.wrappedPreviewHTML(messageId: "one", sourceSignature: "source", variantKey: "wrapped") { payload }
+        for variant: RenderedMessageVariantKey in ["model-one", "model-two"] {
+            _ = await cache.previewRenderModel(messageId: "one", sourceSignature: "source", variantKey: variant) { .html(payload) }
+        }
+        let statistics = await cache.getStatistics()
+        XCTAssertEqual(statistics.currentEntryCount, 1)
+        XCTAssertEqual(statistics.invalidations, 0)
+    }
+
     func testPreviewAndOriginalHTMLVariantsDoNotCollide() async throws {
         let cache = RenderedMessageCache()
         let variantKey = RenderedMessageVariantKey("shared-variant")
