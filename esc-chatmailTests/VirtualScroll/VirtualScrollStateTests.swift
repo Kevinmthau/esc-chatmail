@@ -4653,6 +4653,69 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertEqual(secondCount, firstCount)
     }
 
+    func testRelevantUnsavedViewChangeRequiresNextSyncRead() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 4)
+        let ranges = RangeRecorder()
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, conversationID, context in
+            await ranges.record(range)
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: conversationID, in: context
+            )
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .beginning,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() },
+            pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == messages.count }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        XCTAssertNotNil(state.lastValidatedStoreSaveCount)
+        let countBefore = await ranges.snapshot().count
+
+        messages[0].subject = "Updated synthetic subject"
+        viewContext.processPendingChanges()
+        XCTAssertTrue(viewContext.hasChanges)
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        let countAfter = await ranges.snapshot().count
+        XCTAssertEqual(countAfter, countBefore + 1)
+    }
+
+    func testSaveOnAnotherStoreDoesNotRequireNextSyncRead() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 4)
+        let ranges = RangeRecorder()
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, conversationID, context in
+            await ranges.record(range)
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: conversationID, in: context
+            )
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .beginning,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() },
+            pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == messages.count }
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        XCTAssertNotNil(state.lastValidatedStoreSaveCount)
+        let countBefore = await ranges.snapshot().count
+
+        let otherStack = TestCoreDataStack()
+        let otherContext = otherStack.makeMainQueueViewContext()
+        _ = ConversationBuilder().visible().recentlyActive().build(in: otherContext)
+        try otherContext.save()
+        NotificationCenter.default.post(name: .syncCompleted, object: nil)
+        await state.taskManager.waitForCompletion(of: state.postSyncValidationTaskKey)
+        let countAfter = await ranges.snapshot().count
+        XCTAssertEqual(countAfter, countBefore)
+    }
+
     func testSaveDuringValidationRequiresNextSyncRead() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 4)
         let ranges = RangeRecorder()
