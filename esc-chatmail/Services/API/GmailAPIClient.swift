@@ -145,6 +145,8 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
         configuration.timeoutIntervalForResource = NetworkConfig.resourceTimeout
         configuration.waitsForConnectivity = true
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // Gmail responses can be private yet still stored despite ignoring cached reads.
+        configuration.urlCache = nil
         return URLSession(configuration: configuration)
     }
 
