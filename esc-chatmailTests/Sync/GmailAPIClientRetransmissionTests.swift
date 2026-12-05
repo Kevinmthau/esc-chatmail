@@ -474,6 +474,14 @@ final class GmailAPIClientRetransmissionTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
 
+    // Pins session configuration, not Gmail headers or CFNetwork's cache decisions.
+    func testProductionSessions_keepNoURLCache() {
+        let client = GmailAPIClient(tokenManager: MockTokenManager())
+        XCTAssertNil(client.session.configuration.urlCache)
+        XCTAssertNil(client.sendSession.configuration.urlCache)
+        XCTAssertNil(client.transferSession.configuration.urlCache)
+    }
+
     // MARK: - Offline sends fail fast and definitely
 
     // Revert-check: fails if `GmailAPIClient.createSendSession(basedOn:)` stops

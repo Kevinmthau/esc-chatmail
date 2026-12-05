@@ -139,6 +139,23 @@ final class SyncEngineStorageAdmissionTests: XCTestCase {
         XCTAssertEqual(apiClient.listHistoryCallCount, 0)
     }
 
+    func testRecordRunFinished_withNoStopOutstanding_readsNoFreeSpace() {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let engine = makeEngine(readingAvailableBytes: { reads.withLock { $0 += 1 }; return 0 })
+        engine.recordRunFinished()
+        XCTAssertEqual(reads.withLock { $0 }, 0)
+    }
+
+    func testStorageAdmission_readsFreeSpaceOffTheMainThread() async {
+        let mainThread = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let engine = makeEngine(readingAvailableBytes: {
+            mainThread.withLock { $0 = Thread.isMainThread }
+            return 0
+        })
+        _ = await engine.performIncrementalSyncForBackground(budget: .appRefresh)
+        XCTAssertEqual(mainThread.withLock { $0 }, false)
+    }
+
     /// A run with no new mail succeeds on a disk still too full for message bodies. Lifting the
     /// banner on it hid the full disk until the next real message raised it again.
     /// Revert-check: the `liftsInsufficientStorageBanner` guard in `SyncEngine.recordRunFinished`

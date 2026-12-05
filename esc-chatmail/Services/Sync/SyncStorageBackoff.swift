@@ -10,8 +10,8 @@ import Foundation
 ///
 /// Two gates, both on the same outcome (`SyncResourceAbort.insufficientStorage`):
 /// - **Admission.** Below `StoreVolumeFreeSpace.lowStorageThresholdBytes` (200 MB) a run is
-///   refused before it fetches anything. Reading free space costs nothing, so this gate needs
-///   no backoff of its own.
+///   refused before it fetches anything, so this gate needs no backoff of its own. Reading free
+///   space is a CacheDelete query that can take several milliseconds.
 /// - **Backoff.** A run that started anyway and then hit a full disk proves the reading cannot
 ///   be trusted, so later runs wait 1, 2, 4 … minutes, up to 30. Freeing space ends the wait
 ///   at once: a reading at least the threshold above the one taken at the failure admits the run.
@@ -89,11 +89,11 @@ struct SyncStorageBackoff: Equatable {
     /// With no stop outstanding, the banner came from an admission refusal alone, and this run
     /// passed that same admission gate on its way in, so it lifts.
     func liftsInsufficientStorageBanner(
-        availableBytes: Int64?,
+        availableBytes: @autoclosure () -> Int64?,
         threshold: Int64 = StoreVolumeFreeSpace.lowStorageThresholdBytes
     ) -> Bool {
         guard consecutiveFailures > 0 else { return true }
-        guard let availableBytes, let availableBytesAtFailure else { return false }
+        guard let availableBytes = availableBytes(), let availableBytesAtFailure else { return false }
         return availableBytes >= availableBytesAtFailure + threshold
     }
 }
