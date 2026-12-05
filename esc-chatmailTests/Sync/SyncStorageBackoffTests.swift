@@ -93,6 +93,13 @@ final class SyncStorageBackoffTests: XCTestCase {
         XCTAssertTrue(backoff.admitsRun(now: later.addingTimeInterval(240), availableBytes: plenty))
     }
 
+    func testLiftsInsufficientStorageBanner_withNoStopOutstanding_takesNoReading() {
+        var reads = 0
+        func read() -> Int64? { reads += 1; return plenty }
+        XCTAssertTrue(SyncStorageBackoff().liftsInsufficientStorageBanner(availableBytes: read()))
+        XCTAssertEqual(reads, 0)
+    }
+
     /// The banner follows the backoff's evidence. A run with no new mail succeeds on a disk still
     /// too full for message bodies, and lifting the banner on it hid a full disk until the next
     /// real message raised it again.

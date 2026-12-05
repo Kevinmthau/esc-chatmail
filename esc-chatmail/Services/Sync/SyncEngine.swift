@@ -602,7 +602,10 @@ final class SyncEngine: ObservableObject, Sendable {
     /// `beginRunWithTask` would have said. A caller that queues a request behind the run meets
     /// this gate again once the run ends.
     private func storageAdmission() async -> StorageAdmission {
-        if storageBackoff.admitsRun(now: clock.now(), availableBytes: availableStorageBytes()) {
+        let bytes = await Task.detached(priority: .utility) { [availableStorageBytes] in
+            availableStorageBytes()
+        }.value
+        if storageBackoff.admitsRun(now: clock.now(), availableBytes: bytes) {
             return .admitted
         }
         let generation = storageStateGeneration
