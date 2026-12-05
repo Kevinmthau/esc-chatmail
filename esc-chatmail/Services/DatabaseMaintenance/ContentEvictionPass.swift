@@ -1,7 +1,7 @@
 import CoreData
 import Foundation
 
-/// Removes the files of mail not opened for 90 days, the step of the 6-hour store maintenance
+/// Removes the files of mail not opened for 90 days, the step of post-sync store maintenance
 /// that runs after the history purge (`DataCleanupService.storeHygieneSteps`, job
 /// `.contentEviction`; scalability review step 12). What it may remove is
 /// `ContentEvictionPolicy`'s, and what it leaves alone whatever its age is

@@ -130,7 +130,9 @@ extension DatabaseMaintenanceService {
             Log.info("Database cleanup's orphaned attachment sweep did not complete (\(attachmentSweep))", category: .coreData)
             return false
         }
+        guard !Task.isCancelled else { return false }
         storeHygieneRecord.recordSuccess(.orphanFileSweeps, by: .dailyTask)
+        DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: cleanupService.maintenanceScheduleDefaults)
         return true
     }
 

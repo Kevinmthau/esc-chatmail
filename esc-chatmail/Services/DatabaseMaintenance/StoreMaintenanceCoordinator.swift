@@ -14,7 +14,7 @@ import os
 actor StoreMaintenanceCoordinator {
     static let shared = StoreMaintenanceCoordinator()
 
-    private var isRunning = false
+    private var admittedCount = 0
     private let syncRunCoordinator: SyncRunCoordinator
     private let remoteConfig: any RemoteConfigProvider
 
@@ -47,24 +47,25 @@ actor StoreMaintenanceCoordinator {
         operationName: String,
         operation: @escaping @Sendable () async -> Bool
     ) async -> Bool {
-        await resultOfExclusiveRun(operationName: operationName, operation: operation) ?? false
+        await resultOfExclusiveRun(operationName: operationName, waitForMaintenance: true, operation: operation) ?? false
     }
 
     /// Runs `operation` as the exclusive maintenance run and returns what it
     /// returned, or nil if it was not admitted and never ran: another
-    /// maintenance operation was running, the caller was cancelled while it
-    /// waited for the boundary, or an account transition began.
+    /// maintenance operation was running and waiting was not requested, the
+    /// caller was cancelled while waiting, or an account transition began.
     func resultOfExclusiveRun<Value: Sendable>(
         operationName: String,
+        waitForMaintenance: Bool = false,
         operation: @escaping @Sendable () async -> Value
     ) async -> Value? {
-        guard !isRunning else {
+        guard waitForMaintenance || admittedCount == 0 else {
             Log.info("Skipping \(operationName); database maintenance already running", category: .coreData)
             return nil
         }
 
-        isRunning = true
-        defer { isRunning = false }
+        admittedCount += 1
+        defer { admittedCount -= 1 }
 
         // The run's task is `Task<Void, Error>` for every kind of run, so
         // the operation's value leaves it here.
@@ -74,7 +75,7 @@ actor StoreMaintenanceCoordinator {
                   kind: .maintenance,
                   for: request,
                   taskBuilder: { _ in
-                      Task {
+                      Task(priority: .utility) {
                           let value = await operation()
                           result.withLock { $0 = value }
                       }

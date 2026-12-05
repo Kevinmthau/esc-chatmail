@@ -3,10 +3,10 @@ import Foundation
 
 // MARK: - Store hygiene
 
-/// The store-hygiene steps that end the 6-hour store maintenance (architecture review 2026-11,
+/// The independently scheduled store-hygiene steps of post-sync maintenance (architecture review 2026-11,
 /// coredata-stack#5). Hygiene had one owner, the daily background cleanup task, which a device
 /// that force-quits the app or never idles on power does not run, and nothing recorded whether
-/// it had. The 6-hour run is asked for after every foreground and processing-task sync, never
+/// it had. Post-sync maintenance is asked for after every foreground and processing-task sync, never
 /// after an app refresh or ahead of a queued continuation (`SyncEngine`), and it is already an
 /// exclusive `.maintenance` run of its own, so a step needs no admission of its own.
 ///
@@ -51,9 +51,22 @@ extension DataCleanupService {
         return steps
     }
 
+    /// A cheap preflight: each step owns its cadence independently of the
+    /// store-wide passes. Rechecked inside the exclusive maintenance run.
+    func hasDueStoreHygieneStep() -> Bool {
+        let now = storeHygieneNow().timeIntervalSince1970
+        return storeHygieneSteps().contains { step in
+            WallClockCadence.isDue(
+                lastRun: maintenanceScheduleDefaults.double(forKey: Self.storeHygieneCadenceKey(for: step.job)),
+                interval: step.interval,
+                now: now
+            )
+        }
+    }
+
     /// Runs each step whose cadence is due, in order, and stops once the task is cancelled.
     /// Call it inside the store maintenance's exclusive run, with the store loaded and
-    /// attached: `runStoreMaintenanceIfDue(in:)` calls it after its passes.
+    /// attached: `runStoreMaintenanceIfDue(in:)` calls it after any due passes.
     ///
     /// - Returns: what each step that ran answered.
     @discardableResult

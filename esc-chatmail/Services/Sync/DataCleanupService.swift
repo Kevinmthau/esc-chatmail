@@ -30,7 +30,7 @@ extension Notification.Name {
 /// - `DataCleanupService+Migration.swift` - The participant-hash repair and the flag-gated one-shot repairs (participant-set split, RFC 2047 headers, address-shaped and quote-wrapped names)
 /// - `DataCleanupService+ContactUnification.swift` - One chat per contact when their linked addresses change, and the hashes of the user's own addresses when they change
 /// - `DataCleanupService+DuplicateRemoval.swift` - Duplicate conversation removal
-/// - `DataCleanupService+EntityCleanup.swift` - Empty entity and draft cleanup
+/// - `DataCleanupService+EntityCleanup.swift` - Empty entity and orphan cleanup
 /// - `DataCleanupService+StoreHygiene.swift` - The steps that end the 6-hour store maintenance
 struct DataCleanupService: Sendable {
 
@@ -74,12 +74,14 @@ struct DataCleanupService: Sendable {
     /// What became of a request for the 6-hour store maintenance
     /// (`runStoreMaintenanceIfDue`).
     enum DueStoreMaintenanceOutcome: Equatable, Sendable {
-        /// The cadence was not due. Nothing ran.
+        /// Neither the passes nor an enabled hygiene step was due. Nothing ran.
         case notDue
-        /// The cadence was due and the passes did not start: another
+        /// The passes were not due, but at least one hygiene step ran.
+        case hygieneOnly
+        /// Work was due but did not start: another
         /// maintenance run was active, the task was cancelled while it
         /// waited, an account transition began, or the store is not loaded
-        /// and attached. The cadence stays due.
+        /// and attached. The work stays due.
         case notAdmitted
         /// The passes ran, and ended this way. Only `.completed` marked the
         /// cadence.
@@ -360,8 +362,9 @@ struct DataCleanupService: Sendable {
         await runIncrementalCleanup(in: context)
     }
 
-    /// Runs the store-wide maintenance passes if their 6-hour cadence is due,
-    /// as an exclusive maintenance run of its own.
+    /// Runs due store-wide passes and hygiene steps as an exclusive
+    /// maintenance run of their own. The passes have a six-hour cadence;
+    /// each hygiene step has its own.
     ///
     /// Call it after a sync's run has ended, never from inside one: it takes
     /// the exclusive run, and a holder of a run or a lease that waited for
@@ -376,13 +379,14 @@ struct DataCleanupService: Sendable {
     ) async -> DueStoreMaintenanceOutcome {
         // Asked here as well as inside the run, so that the sync that finds
         // nothing due, which is nearly every sync, takes no run at all.
-        guard IncrementalCleanupSchedule.isDue(defaults: maintenanceScheduleDefaults) else {
-            return .notDue
+        if !IncrementalCleanupSchedule.isDue(defaults: maintenanceScheduleDefaults) {
+            guard hasDueStoreHygieneStep() else { return .notDue }
+            guard await remoteConfig.isEnabled(.databaseMaintenanceEnabled) else { return .notDue }
         }
         let outcome = await exclusiveRunner.resultOfExclusiveRun(operationName: "store maintenance") { [self] in
             // As the daily cleanup does: never the code that starts the
             // store's load, and nothing on a coordinator with no store, where
-            // a fetch answers [] and the draft pass's batch delete raises
+            // a fetch answers [] and batch deletes can raise
             // (`CoreDataStack.requireAttachedStore(in:)`). The cadence stays
             // due.
             guard coreDataStack.isStoreLoaded else {
@@ -411,14 +415,15 @@ struct DataCleanupService: Sendable {
     /// pass, so a run interrupted between passes, or one in which a pass's
     /// save failed, is due again at the next sync.
     ///
-    /// The store-hygiene steps follow the passes, each on a cadence of its
-    /// own (`runStoreHygieneSteps(in:)`), unless the run was cancelled: they
-    /// are independent of the passes, so a pass whose save failed does not
-    /// hold them back.
+    /// The store-hygiene steps run on their own cadences, after the passes if
+    /// those are due, unless the run was cancelled. A pass whose save failed
+    /// does not hold them back.
     func runStoreMaintenanceIfDue(in context: NSManagedObjectContext) async -> DueStoreMaintenanceOutcome {
+        guard !Task.isCancelled else { return .notAdmitted }
         guard IncrementalCleanupSchedule.isDue(defaults: maintenanceScheduleDefaults) else {
-            Log.debug("Skipping store maintenance; cadence not due", category: .coreData)
-            return .notDue
+            guard hasDueStoreHygieneStep() else { return .notDue }
+            let results = await runStoreHygieneSteps(in: context)
+            return results.isEmpty ? .notDue : .hygieneOnly
         }
         // Announces when it ends, whatever came of it.
         let outcome = await runMaintenanceCleanup(in: context)
@@ -464,7 +469,6 @@ struct DataCleanupService: Sendable {
             ("mergeActiveConversationDuplicates", { await mergeActiveConversationDuplicates(in: $0) }),
             ("fixAndMergeIncorrectParticipantHashes", { await fixAndMergeIncorrectParticipantHashes(in: $0) }),
             ("removeEmptyConversations", { await removeEmptyConversations(in: $0) }),
-            ("removeDraftMessages", { await removeDraftMessages(in: $0) }),
             ("cleanupOrphanedData", { await cleanupOrphanedData(in: $0) }),
             // Run last: the orphan sweeps above delete participation rows, and
             // merging is cheaper once those are gone.
