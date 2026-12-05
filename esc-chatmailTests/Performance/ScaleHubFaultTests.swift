@@ -479,10 +479,11 @@ final class ScaleHubFaultTests: XCTestCase {
         )
         // The scale seeder uses synthetic hashes; route this list through its
         // real identity so the insertion reaches the seeded largest chat.
+        let largestConversationID = manifest.largestConversationID
         let seedContext = stack.newBackgroundContext()
         try seedContext.performAndWait {
             let request = NSFetchRequest<Conversation>(entityName: "Conversation")
-            request.predicate = NSPredicate(format: "id == %@", manifest.largestConversationID as CVarArg)
+            request.predicate = NSPredicate(format: "id == %@", largestConversationID as CVarArg)
             let conversation = try XCTUnwrap(try seedContext.fetch(request).first)
             conversation.participantHash = calculateListConversationHash(fromNormalizedListId: "announce.lists.example.com")
             try seedContext.save()
@@ -510,12 +511,14 @@ final class ScaleHubFaultTests: XCTestCase {
         try await save(context)
         let state = await state(of: context)
         XCTAssertEqual(report.persistedIds, [message.id])
-        let storedConversationID = try stack.viewContext.performAndWait {
+        let messageID = message.id
+        let viewContext = stack.viewContext
+        let storedConversationID = try viewContext.performAndWait {
             let request = NSFetchRequest<Message>(entityName: "Message")
-            request.predicate = MessagePredicates.id(message.id)
-            return try XCTUnwrap(try stack.viewContext.fetch(request).first?.conversation?.id)
+            request.predicate = MessagePredicates.id(messageID)
+            return try XCTUnwrap(try viewContext.fetch(request).first?.conversation?.id)
         }
-        XCTAssertEqual(storedConversationID, manifest.largestConversationID)
+        XCTAssertEqual(storedConversationID, largestConversationID)
         XCTExpectFailure("inverse-tomany-hub-fault-tax: inserting into the largest chat registers its messages; measured \(state.registeredObjectCount) objects") {
             XCTAssertLessThan(state.registeredObjectCount, Self.registeredObjectBound)
         }
