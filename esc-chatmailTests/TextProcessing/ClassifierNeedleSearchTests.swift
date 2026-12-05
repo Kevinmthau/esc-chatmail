@@ -93,6 +93,52 @@ final class ClassifierNeedleSearchTests: XCTestCase {
         }
     }
 
+    // Compare complete results with the previous implementation using the Foundation
+    // behavior of the OS under test, including both parsed and standalone callers.
+    func testGeneratedClassifiersMatchLegacyOnExecutingOS() throws {
+        let fragments = [
+            "bonjour café", "مرحبا بالعالم", "你好世界", "e\u{301}", "e\u{301} unsubscribe",
+            "\u{301}unsubscribe", "unsubscribe\u{301}", "\u{600}<img", "<table\u{301}",
+            "ſecurity alert", "apple-rich-linK", "teﬆflight", "straße", "İ ı", "ＡＢＣ", "😀\u{200D}😀"
+        ]
+        let wrappers = [
+            "<div>%@</div>",
+            "<html><body><table><tr><td>%@</td></tr></table><a href='https://example.com'>read</a></body></html>",
+            "<div class=\"apple-rich-link\"><table><tr><td><img src=\"cid:hero\"></td></tr></table>%@</div><p>tail</p>",
+            "<div class=\"APPLE-RICH-LINK\"><a href='https://example.com'>%@</a></div><video></video>"
+        ]
+        let old = LegacyEmailPreviewClassifier()
+        let current = EmailPreviewClassifier()
+        for (index, fragment) in fragments.enumerated() {
+            for wrapper in wrappers {
+                let text = String(repeating: fragment + " ", count: 25)
+                let html = wrapper.replacingOccurrences(of: "%@", with: text)
+                let parsed = try XCTUnwrap(try ParsedEmail.parse(messageId: "synthetic-\(index)", sourceSignature: "synthetic", canonicalHTML: html))
+                let staleParsed = try XCTUnwrap(try ParsedEmail.parse(messageId: "stale-\(index)", sourceSignature: "stale", canonicalHTML: "<div>different document</div>"))
+                for sender in ["person@example.com", "testflight@apple.com"] {
+                    for body: String? in [text, nil] {
+                        for includeAvailability in [false, true] {
+                            let subject = fragment + " TestFlight is now available to test"
+                            for extracted: String? in [text, nil] {
+                                let actual = current.classify(canonicalHTML: html, bodyText: body, extractedText: extracted, senderEmail: sender, subject: subject, includeTestFlightAvailabilitySignal: includeAvailability)
+                                let expected = old.classify(canonicalHTML: html, bodyText: body, extractedText: extracted, senderEmail: sender, subject: subject, includeTestFlightAvailabilitySignal: includeAvailability)
+                                XCTAssertEqual(actual, expected, "standalone: \(fragment.debugDescription)")
+                                for parsedInput in [parsed, staleParsed] {
+                                    let parsedActual = current.classify(parsedEmail: parsedInput, canonicalHTML: html, bodyText: body, extractedText: extracted, senderEmail: sender, subject: subject, includeTestFlightAvailabilitySignal: includeAvailability)
+                                    let parsedExpected = old.classify(parsedEmail: parsedInput, canonicalHTML: html, bodyText: body, extractedText: extracted, senderEmail: sender, subject: subject, includeTestFlightAvailabilitySignal: includeAvailability)
+                                    XCTAssertEqual(parsedActual, parsedExpected, "parsed: \(fragment.debugDescription)")
+                                }
+                            }
+                        }
+                    }
+                }
+                XCTAssertEqual(RichContentClassifier.stripAppleRichLinkPreviews(from: html), LegacyRichContentClassifier.stripAppleRichLinkPreviews(from: html), "strip: \(fragment.debugDescription)")
+                XCTAssertEqual(RichContentClassifier.hasGenuineRichContent(html), LegacyRichContentClassifier.hasGenuineRichContent(html), "rich: \(fragment.debugDescription)")
+                XCTAssertEqual(RichContentClassifier.hasGenuineRichContentAfterCleanup(html), LegacyRichContentClassifier.hasGenuineRichContentAfterCleanup(html), "cleanup: \(fragment.debugDescription)")
+            }
+        }
+    }
+
     // Recorded from the previous classifiers with synthetic fixtures. The controls above
     // compare Unicode matching with Foundation on the OS executing this test.
     func testClassifiersMatchRecordedLegacyOutputs() {
