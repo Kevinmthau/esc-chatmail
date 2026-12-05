@@ -108,7 +108,8 @@ enum MessagePreviewText {
         subject: String?,
         cleanedSnippet: String?,
         chatPreviewText: String?,
-        snippet: String?
+        snippet: String?,
+        compact: (String?) -> String? = compactListText
     ) -> String? {
         if isForwarded, let forwardedSubject = nonEmpty(subject) {
             return "Fwd: \"\(normalizedForwardSubject(from: forwardedSubject))\""
@@ -118,9 +119,12 @@ enum MessagePreviewText {
             return subject
         }
 
+        if let cleanedSnippet = nonEmpty(cleanedSnippet) {
+            return cleanedSnippet
+        }
+
         return firstNonEmpty(
-            cleanedSnippet,
-            compactListText(chatPreviewText),
+            compact(chatPreviewText),
             snippet,
             subject
         )

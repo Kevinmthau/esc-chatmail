@@ -3706,6 +3706,136 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    func testEditAndResendKeepsLargeConversationRowsBounded() async throws {
+        try await assertRecoveryKeepsRowsBounded(action: "edit")
+    }
+
+    func testRollbackKeepsLargeConversationRowsBounded() async throws {
+        try await assertRecoveryKeepsRowsBounded(action: "rollbackOlder")
+        try await assertRecoveryKeepsRowsBounded(action: "rollbackNewer")
+    }
+
+    private func assertRecoveryKeepsRowsBounded(action: String) async throws {
+        let window = 20
+        let count = 250
+        let stack = TestCoreDataStack(storeKind: .sqlite)
+        let seed = stack.makeMainQueueViewContext()
+        let archive = Date(timeIntervalSince1970: 1_500_000)
+        let base = Date(timeIntervalSince1970: 1_000_000)
+        let list = "studio.example.invalid"
+        let thread = "studio-thread"
+        let me = "me@example.com"
+        let friend = "list@example.invalid"
+        let chat = ConversationBuilder().asList().withListId(list).withDisplayName("Studio bulletin")
+            .withLastMessageDate(base.addingTimeInterval(Double(count-1))).withSnippet("Stored \(count - 1)").hasInboxMessages(false)
+            .archivedOn(archive).setHidden().build(in: seed)
+        let elsewhere = ConversationBuilder().withDisplayName("Elsewhere").build(in: seed)
+        let plain = String(repeating: "Notes from a studio workshop about paper and ink. ", count: 67)
+        let substantial = (1...9).map { "Local workshop update \($0) uses samples of paper, ink and paint in the afternoon." }.joined(separator:"\n\n")
+        for i in 0..<count {
+            let row = MessageBuilder().withId("s-\(i)").withThreadId(thread).withListId(list)
+                .withSender(email: i % 3 == 0 ? me : friend).withSubject("Workshop notes")
+                .withDate(base.addingTimeInterval(Double(i))).withBody(plain).withSnippet("Raw \(i)").inConversation(chat).build(in: seed)
+            row.cleanedSnippet = "Stored \(i)"
+            row.chatPreviewText = substantial
+            row.isFromMe = i % 3 == 0
+            row.hasSentLabel = row.isFromMe
+        }
+        try seed.save()
+        let chatID = chat.objectID, otherID = elsewhere.objectID
+        let api = MockGmailAPIClient()
+        let auth = makeTestAuthSession(userEmail: me)
+        let seedService = GmailSendService(viewContext: seed, apiClient: api, authSession: auth, optimisticWriteRoute: { _ in .viewContext })
+        let metadata = OutboundMessageRequest.ReplyMetadata(recipientEmails: [friend], fromEmail: me, fromName: nil,
+            subject: "Re: Workshop", threadId: thread, inReplyTo: "<studio@example.invalid>", references: [], originalMessage: nil)
+        let handle = try await seedService.createOptimisticMessage(to: [friend], body: "Recover the local studio reply",
+            subject: metadata.subject, threadId: thread,
+            optimisticConversation: .existingConversation(.init(objectID: chatID)), replyMetadata: metadata)
+        if action == "edit" {
+            seedService.retainDefinitelyUnsentOptimisticMessage(byID: handle.optimisticMessageID, fallbackAttachmentReferences: [])
+        }
+        let optimistic = try XCTUnwrap(seedService.fetchMessageSync(byID: handle.optimisticMessageID))
+        let stamp = optimistic.internalDate
+        let context = stack.makeMainQueueViewContext()
+        context.retainsRegisteredObjects = true
+        let target = try XCTUnwrap(try context.existingObject(with: chatID) as? Conversation)
+        let other = try XCTUnwrap(try context.existingObject(with: otherID) as? Conversation)
+        let service = GmailSendService(viewContext: context, apiClient: api, authSession: auth)
+        let vm: ChatViewModel? = action == "edit" ? ChatViewModel(conversation: target,
+            chatDependencies: makeChatDependencies(viewContext: context, stack: stack, downloadAttachmentForForwarding: { _ in })) : nil
+        let page = Message.fetchRequest()
+        page.predicate = NSPredicate(format: "conversation == %@ AND id != %@", target, handle.optimisticMessageID)
+        page.sortDescriptors = [NSSortDescriptor(key: "internalDate", ascending: false)]
+        page.fetchLimit = window
+        let rows = try context.fetch(page)
+        XCTAssertEqual(rows.count, window)
+        _ = rows.reduce(0) { $0 + ($1.cleanedSnippet?.count ?? 0) }
+        let movedID = rows[0].objectID, deletedID = rows[1].objectID
+        // Expose the non-inbox archive restoration decision. This archived-list
+        // fixture's existing-conversation optimistic creation can keep its old
+        // archive. Model a visible preflight before the incoming label overlay.
+        if action != "edit" { target.archivedAt = nil; target.hidden = false }
+        rows[0].conversation = other
+        context.delete(rows[1])
+        let newer = action != "rollbackOlder"
+        let arrivalDate = stamp.addingTimeInterval(newer ? 15 : -15)
+        let arrival = MessageBuilder().withId("arrival").withThreadId(thread).withListId(list).withDate(arrivalDate)
+            .withSubject("Arrival").withSender(email: friend).withBody("Local pending arrival")
+            .withSnippet("Incoming fallback").inConversation(target).build(in: context)
+        arrival.internalDate = arrivalDate
+        arrival.cleanedSnippet = "Pending arrival"
+        arrival.chatPreviewText = substantial
+        let inbox = action == "edit"
+        arrival.hasInboxLabel = inbox
+        arrival.isUnread = inbox
+        arrival.isFromMe = action == "rollbackNewer"
+        arrival.hasSentLabel = arrival.isFromMe
+        XCTAssertFalse(context.insertedObjects.isEmpty)
+        XCTAssertFalse(context.updatedObjects.isEmpty)
+        XCTAssertFalse(context.deletedObjects.isEmpty)
+        let result: Bool
+        if let vm {
+            result = vm.editFailedReply(messageObjectID: handle.optimisticMessageObjectID)
+        } else {
+            result = service.rollbackOptimisticMessageBeforeTransmission(byID: handle.optimisticMessageID, fallbackAttachmentReferences: []) == .rolledBack
+        }
+        let realized = context.registeredObjects.compactMap { $0 as? Message }
+            .filter { !$0.isFault && !$0.isDeleted }.count
+        XCTAssertLessThan(realized, 100, "Recovery must not realize the entire conversation")
+        XCTAssertTrue(Thread.isMainThread)
+        XCTAssertTrue(result)
+        if let vm { XCTAssertEqual(vm.replyText, "Recover the local studio reply") }
+        // Verify the saved database from a fresh context.
+        let verify = stack.makeMainQueueViewContext()
+        let saved = try XCTUnwrap(try verify.existingObject(with: chatID) as? Conversation)
+        let draft = try XCTUnwrap(try ChatReplyDraftStore(context: verify).load(conversationID: saved.id))
+        XCTAssertEqual(draft.0.text, "Recover the local studio reply")
+        XCTAssertEqual(draft.0.recoveredEnvelope?.threadId, thread)
+        XCTAssertEqual(saved.snippet, arrival.cleanedSnippet)
+        XCTAssertEqual(saved.lastMessageDate, arrivalDate)
+        XCTAssertEqual(saved.hasInbox, inbox)
+        XCTAssertEqual(saved.inboxUnreadCount, inbox ? 1 : 0)
+        XCTAssertEqual(saved.hidden, !newer)
+        XCTAssertEqual(saved.archivedAt, newer ? nil : archive)
+        if action != "edit" { XCTAssertEqual(saved.displayName, "Studio bulletin") }
+        let tally = Message.fetchRequest(); tally.predicate = NSPredicate(format: "conversation == %@", saved)
+        XCTAssertEqual(try verify.count(for: tally), count - 1)
+        let mutation = OutboundSendMutationRecord.fetchRequest();mutation.predicate = NSPredicate(format:"id == %@",handle.optimisticMessageID)
+        XCTAssertEqual(try verify.count(for: mutation),0)
+        let gone = Message.fetchRequest();gone.predicate=NSPredicate(format:"id == %@",handle.optimisticMessageID)
+        XCTAssertEqual(try verify.count(for: gone),0)
+        XCTAssertEqual((try verify.existingObject(with: movedID) as? Message)?.conversation?.objectID, otherID)
+        XCTAssertThrowsError(try verify.existingObject(with: deletedID))
+        XCTAssertEqual(api.sendMessageCallCount,0)
+        context.reset()
+        verify.reset()
+        seed.reset()
+        stack.retire(context)
+        stack.retire(verify)
+        stack.retire(seed)
+    }
+
+
     func testSendReply_rollbackAfterTypingDuringSend_mergesUnsentTextAndKeepsNewTarget() async {
         let fixture = makeComposerSendFixture()
         let viewModel = fixture.viewModel

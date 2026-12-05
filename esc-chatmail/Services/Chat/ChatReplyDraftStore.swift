@@ -351,7 +351,7 @@ struct ChatReplyDraftStore {
             }
             context.delete(message)
             context.delete(record)
-            ConversationRollupUpdater().updateRollups(for: conversation, myEmail: currentUserEmail)
+            ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
             try context.save()
         } catch {
             context.rollback()

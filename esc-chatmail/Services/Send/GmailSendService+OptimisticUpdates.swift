@@ -949,7 +949,7 @@ extension GmailSendService {
                 for cleanup in conversationCleanups.values {
                     guard let conversation = cleanup.conversation else { continue }
                     if conversation == currentMessage.conversation {
-                        ConversationRollupUpdater().updateRollups(for: conversation, myEmail: myEmail)
+                        ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
                     } else {
                         Self.finalizeOptimisticFailureCleanup(
                             cleanup, restoreRollupFields: true, in: context, myEmail: myEmail
@@ -1166,8 +1166,8 @@ extension GmailSendService {
             return
         }
 
-        let remainingMessages = conversation.messages?.filter { !$0.isDeleted } ?? []
-        if remainingMessages.isEmpty {
+        let hasRemainingMessages = Self.hasMessage(in: conversation, after: nil, excluding: nil)
+        if !hasRemainingMessages {
             do {
                 if try ChatReplyDraftStore(context: viewContext).fetch(conversationID: conversation.id) != nil {
                     return
@@ -1177,15 +1177,12 @@ extension GmailSendService {
                 return
             }
         }
-        if wasInsertedConversation && remainingMessages.isEmpty {
+        if wasInsertedConversation && !hasRemainingMessages {
             viewContext.delete(conversation)
             return
         }
 
-        ConversationRollupUpdater().updateRollups(
-            for: conversation,
-            myEmail: authSession.userEmail ?? ""
-        )
+        ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
     }
 
     /// Fetches a message by its ID (async to avoid blocking main thread).
@@ -1363,8 +1360,8 @@ extension GmailSendService {
 
         guard !conversation.isDeleted else { return }
 
-        let remainingMessages = conversation.messages?.filter { !$0.isDeleted } ?? []
-        if remainingMessages.isEmpty {
+        let hasRemainingMessages = Self.hasMessage(in: conversation, after: nil, excluding: nil)
+        if !hasRemainingMessages {
             let draftRequest = NSFetchRequest<ChatReplyDraft>(entityName: "ChatReplyDraft")
             draftRequest.predicate = NSPredicate(format: "conversationId == %@", conversation.id as CVarArg)
             draftRequest.fetchLimit = 1
@@ -1372,7 +1369,7 @@ extension GmailSendService {
                 if try context.count(for: draftRequest) > 0 {
                     // A separate reply draft still owns this conversation's
                     // list entry after the failed forward moves elsewhere.
-                    ConversationRollupUpdater().updateRollups(for: conversation, myEmail: myEmail)
+                    ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
                     return
                 }
             } catch {
@@ -1380,23 +1377,20 @@ extension GmailSendService {
                 return
             }
         }
-        if cleanup.wasInserted && remainingMessages.isEmpty {
+        if cleanup.wasInserted && !hasRemainingMessages {
             context.delete(conversation)
             return
         }
 
         // Before the recompute, which re-derives archive state.
         let archiveStateIsOptimisticOnly = cleanup.archiveStateIsOptimisticOnly()
-        ConversationRollupUpdater().updateRollups(
-            for: conversation,
-            myEmail: myEmail
-        )
+        let appliedSnapshot = ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
 
-        let hasSupersedingMessage = cleanup.hasRemainingMessageSupersedingOptimisticMessage(remainingMessages)
+        let hasSupersedingMessage = Self.hasMessage(in: conversation, after: cleanup.optimisticMessageDate, excluding: cleanup.optimisticMessageObjectID)
         cleanup.restorePreOptimisticConversationStateIfNeeded(
             restoreRollupFields: restoreRollupFields
                 && !hasSupersedingMessage
-                && !Self.remainingMessagesDetermineRollup(remainingMessages),
+                && appliedSnapshot?.lastMessageDate == nil,
             restoreArchiveState: !hasSupersedingMessage && archiveStateIsOptimisticOnly
         )
     }
@@ -1853,45 +1847,43 @@ extension GmailSendService {
 
         viewContext.processPendingChanges()
 
-        let remainingMessages = conversation.messages?.filter { !$0.isDeleted } ?? []
-        if snapshot.newlyInsertedConversation && remainingMessages.isEmpty {
+        let hasRemainingMessages = Self.hasMessage(in: conversation, after: nil, excluding: nil)
+        if snapshot.newlyInsertedConversation && !hasRemainingMessages {
             viewContext.delete(conversation)
             return
         }
 
         // Before the recompute, which re-derives archive state.
         let archiveStateIsOptimisticOnly = snapshot.archiveStateIsOptimisticOnly(of: conversation)
-        ConversationRollupUpdater().updateRollups(
-            for: conversation,
-            myEmail: authSession.userEmail ?? ""
-        )
-        let hasSupersedingMessage = remainingMessages.contains {
-            $0.internalDate > snapshot.createdAt
-        }
+        let appliedSnapshot = ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
+        let hasSupersedingMessage = Self.hasMessage(in: conversation, after: snapshot.createdAt, excluding: nil)
         snapshot.restoreConversationState(
             conversation,
             restoreRollupFields: !hasSupersedingMessage
-                && !Self.remainingMessagesDetermineRollup(remainingMessages),
+                && appliedSnapshot?.lastMessageDate == nil,
             restoreArchiveState: !hasSupersedingMessage && archiveStateIsOptimisticOnly
         )
     }
 
-    /// Whether the rollup recompute that just ran derived `lastMessageDate`
-    /// and `snippet` from a remaining visible message.
-    ///
-    /// The pre-send snapshot used to overwrite that recompute whenever no
-    /// remaining message was newer than the optimistic one. A message that
-    /// sync persisted during a slow preflight carries Gmail's earlier
-    /// `internalDate`, so it never counted as newer: the conversation list
-    /// went back to the pre-send snippet and time, hiding the message that
-    /// had just arrived. The snapshot now only fills in when the recompute
-    /// had nothing to derive from (it leaves the optimistic values in place
-    /// when a saved draft keeps an otherwise empty conversation listed).
-    /// Archive state keeps its own superseding-message rule.
-    private static func remainingMessagesDetermineRollup<Messages: Sequence>(
-        _ remainingMessages: Messages
-    ) -> Bool where Messages.Element == Message {
-        ConversationRollupSnapshot.make(from: Set(remainingMessages)).lastMessageDate != nil
+    /// Includes pending inserts, moves and deletions, as the relationship walk did.
+    private static func hasMessage(in conversation: Conversation, after date: Date?, excluding objectID: NSManagedObjectID?) -> Bool {
+        guard let context = conversation.managedObjectContext else { return false }
+        var predicates = [NSPredicate(format: "conversation == %@", conversation)]
+        if let date { predicates.append(NSPredicate(format: "internalDate > %@", date as NSDate)) }
+        if let objectID { predicates.append(NSPredicate(format: "SELF != %@", objectID)) }
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+        request.resultType = .managedObjectIDResultType
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+        request.fetchLimit = 1
+        do { return try !context.fetch(request).isEmpty }
+        catch {
+            Log.error("Message existence read failed; walking the conversation", category: .coreData, error: error)
+            return (conversation.messages ?? []).contains { message in
+                guard !message.isDeleted, objectID == nil || message.objectID != objectID else { return false }
+                guard let date else { return true }
+                return message.internalDate > date
+            }
+        }
     }
 
     @MainActor
@@ -2001,15 +1993,9 @@ extension GmailSendService {
                 conversation.pinned = conversation.pinned || source.pinned
                 conversation.muted = conversation.muted || source.muted
             }
-            rollupUpdater.updateRollups(
-                for: source,
-                myEmail: authSession.userEmail ?? ""
-            )
+            rollupUpdater.applyRollupSnapshot(to: source)
         }
-        rollupUpdater.updateRollups(
-            for: conversation,
-            myEmail: authSession.userEmail ?? ""
-        )
+        rollupUpdater.applyRollupSnapshot(to: conversation)
     }
 }
 
@@ -2182,8 +2168,8 @@ struct OptimisticSendMutationSnapshot {
 private struct OptimisticFailureConversationCleanup {
     let conversation: Conversation?
     let wasInserted: Bool
-    private let optimisticMessageDate: Date
-    private let optimisticMessageObjectID: NSManagedObjectID
+    let optimisticMessageDate: Date
+    let optimisticMessageObjectID: NSManagedObjectID
     private let rollbackSnapshot: OptimisticSendMutationSnapshot?
 
     init(
@@ -2209,13 +2195,6 @@ private struct OptimisticFailureConversationCleanup {
                 conversation: conversation,
                 createdAt: message.internalDate
             )
-    }
-
-    func hasRemainingMessageSupersedingOptimisticMessage(_ messages: [Message]) -> Bool {
-        messages.contains { message in
-            message.objectID != optimisticMessageObjectID
-                && message.internalDate > optimisticMessageDate
-        }
     }
 
     /// See `OptimisticSendMutationSnapshot.archiveStateIsOptimisticOnly`.

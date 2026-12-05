@@ -204,6 +204,28 @@ struct ConversationRollupUpdater: Sendable {
         applyRollupSnapshots(to: conversations, boundedCounts: boundedCounts, in: context)
     }
 
+    /// Applies and returns the same snapshot, including pending changes.
+    @discardableResult
+    func applyRollupSnapshot(to conversation: Conversation) -> ConversationRollupSnapshot? {
+        guard let context = conversation.managedObjectContext, !conversation.isDeleted else { return nil }
+        let (_, bounded) = partitionForRollup([conversation.objectID], in: context)
+        let snapshot: ConversationRollupSnapshot
+        if bounded[conversation.objectID] != nil {
+            do {
+                let overlay = ConversationRollupBoundedReader.overlays(in: context)[conversation.objectID]
+                snapshot = try ConversationRollupBoundedReader.snapshot(of: conversation, overlay: overlay, in: context)
+            } catch {
+                Log.error("Bounded inline rollup read failed; walking the conversation", category: .conversation, error: error)
+                Self.prefetchMessagesForWalk(of: conversation, in: context)
+                snapshot = ConversationRollupSnapshot.make(from: (conversation.messages ?? []).filter { !$0.isDeleted })
+            }
+        } else {
+            snapshot = ConversationRollupSnapshot.make(from: (conversation.messages ?? []).filter { !$0.isDeleted })
+        }
+        snapshot.apply(to: conversation)
+        return snapshot
+    }
+
     private func applyRollupSnapshots(
         to conversations: [Conversation],
         boundedCounts: [NSManagedObjectID: Int],
