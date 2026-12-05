@@ -31,6 +31,8 @@ struct DocumentAttachmentImporter {
     /// stored through it off the main actor (architecture review 2026-11, concurrency-model#3
     /// (D)). Nil for a compose sheet, whose rows stay unsaved in the view context as before.
     var rowWriter: DraftAttachmentRowWriter? = nil
+    /// Existing draft bytes when importing into a temporary, independently owned list.
+    var additionalExistingByteCount: Int64 = 0
 
     /// What the import asks of a file's security scope before it reads the file.
     enum SecurityScope: Equatable {
@@ -79,7 +81,7 @@ struct DocumentAttachmentImporter {
         }
     }
 
-    private func processDocuments(
+    func processDocuments(
         _ urls: [URL],
         generation: AttachmentAccountWorkGeneration
     ) async {
@@ -106,7 +108,7 @@ struct DocumentAttachmentImporter {
             let previewPath = AttachmentPaths.previewPath(idOrUUID: localId)
 
             let existingBytes = await MainActor.run {
-                DraftAttachmentImport.totalByteCount(attachments.wrappedValue.map(\.byteSize))
+                DraftAttachmentImport.totalByteCount([additionalExistingByteCount] + attachments.wrappedValue.map(\.byteSize))
             }
             do {
                 try DraftAttachmentImport.preflightDocument(at: url, existingByteCount: existingBytes)

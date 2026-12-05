@@ -8,33 +8,6 @@ import AppKit
 /// JPEG data. iOS keeps the UIKit renderers it has always used; the Mac draws into a Core Graphics
 /// bitmap and encodes it with ImageIO, because AppKit has no `UIGraphics` image context.
 enum PlatformImageRenderer {
-    /// `image` drawn to fill `pixelSize`. Where the image is transparent the JPEG shows white,
-    /// which is what both platforms' JPEG encoders put behind it.
-    static func jpegData(
-        drawing image: PlatformImage,
-        pixelSize: CGSize,
-        compressionQuality: CGFloat
-    ) -> Data? {
-        #if canImport(UIKit)
-        // These limits are pixels, not display points. The default renderer
-        // scale would multiply both dimensions on Retina devices.
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
-        return renderer.jpegData(withCompressionQuality: compressionQuality) { _ in
-            image.draw(in: CGRect(origin: .zero, size: pixelSize))
-        }
-        #else
-        guard let context = bitmapContext(pixelSize: pixelSize, isOpaque: false) else { return nil }
-        // Unflipped, so `draw(in:)` puts the image upright, as UIKit's renderer does.
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-        image.draw(in: CGRect(origin: .zero, size: pixelSize))
-        NSGraphicsContext.restoreGraphicsState()
-        return jpegData(of: context, compressionQuality: compressionQuality)
-        #endif
-    }
-
     /// An opaque bitmap of `pixelSize` painted by `draw`, which gets UIKit's image-context
     /// coordinates on both platforms: origin at the top left, y growing downward.
     static func opaqueJPEGData(

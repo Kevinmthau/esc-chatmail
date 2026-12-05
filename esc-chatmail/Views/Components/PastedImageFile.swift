@@ -21,7 +21,7 @@ import Foundation
 /// as plain URLs, only a comment kept a user's own file from being put among them, and then
 /// only the shape of its path kept `remove` from taking the user's folder (reviews of PR 421
 /// and PR 422, 2026-11-14). Now a user's file cannot be handed to `remove` at all.
-struct PastedImageFile: Equatable {
+struct PastedImageFile: Equatable, Sendable {
     /// The folder in the temporary directory the files are in.
     static let folderName = "PastedImages"
 

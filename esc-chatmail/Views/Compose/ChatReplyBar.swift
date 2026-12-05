@@ -14,6 +14,7 @@ struct ChatReplyBar: View {
     /// (`ChatComposerPolicy`). The draft, the send and the checks before it are the same.
     let style: ChatComposerStyle
     @Binding var isProcessingAttachments: Bool
+    var isPreparingPastedPictures: Bool = false
     @Binding var unavailableReplyTargetURI: URL?
     /// The reply's recipients where they are not the chat's own people
     /// (`ChatComposerState.announcedReplyRecipients`); the header names them.
@@ -41,7 +42,8 @@ struct ChatReplyBar: View {
             replyText: replyText,
             hasAttachments: !attachments.isEmpty,
             isSending: isSending,
-            isProcessingAttachments: isProcessingAttachments
+            isProcessingAttachments: isProcessingAttachments,
+            isPreparingPastedPictures: isPreparingPastedPictures
         )
     }
 
@@ -49,10 +51,11 @@ struct ChatReplyBar: View {
         replyText: String,
         hasAttachments: Bool,
         isSending: Bool,
-        isProcessingAttachments: Bool
+        isProcessingAttachments: Bool,
+        isPreparingPastedPictures: Bool = false
     ) -> Bool {
         let hasContent = !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments
-        return hasContent && !isSending && !isProcessingAttachments
+        return hasContent && !isSending && !isProcessingAttachments && !isPreparingPastedPictures
     }
     
     private var header: ReplyIndicatorPolicy.Header {
@@ -106,7 +109,7 @@ struct ChatReplyBar: View {
                     fileDrop: fileDrop,
                     rowWriter: attachmentRowWriter
                 )
-                .disabled(!allowsDraftMutation)
+                .disabled(!allowsDraftMutation || isPreparingPastedPictures)
                 
                 textField
                 
@@ -230,7 +233,7 @@ struct ChatReplyBar: View {
                     fileDrop: fileDrop,
                     rowWriter: attachmentRowWriter
                 )
-                .disabled(!allowsDraftMutation)
+                .disabled(!allowsDraftMutation || isPreparingPastedPictures)
             }
         )
         #else

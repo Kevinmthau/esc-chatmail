@@ -103,8 +103,14 @@ final class ReplyFieldPasteSourceTests: XCTestCase {
         ))
         XCTAssertTrue(composer.contains(
             "    func receivePastedImageFiles(_ files: [PastedImageFile]) -> Bool {\n"
-                + "        receiveDroppedFiles(files.map(\\.url), temporaryFiles: files)\n"
+                + "        guard mayAcceptPastedImageFiles() else { return false }\n"
+                + "        return receiveDroppedFiles(files.map(\\.url), temporaryFiles: files)\n"
         ))
+    }
+
+    func testPreparedPaste_usesTheOriginalConversationOwnedImporter() throws {
+        let chat = try source("esc-chatmail/Views/Chat/ChatView.swift")
+        XCTAssertTrue(chat.contains("await viewModel.importPreparedPastedImages(files, generation: generation)"))
     }
 
     /// The import has its own copy by the time it ends, or has failed; either way the file

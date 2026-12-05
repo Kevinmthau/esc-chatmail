@@ -10,6 +10,10 @@ struct MacDraftFileDropTarget: NSViewRepresentable {
     /// has no such field and takes none.
     var onPasteImageFiles: @MainActor ([PastedImageFile]) -> Bool = { _ in false }
 
+    var onPreparedPasteImageFiles: (@MainActor ([PastedImageFile], AttachmentAccountWorkGeneration) async -> Bool)? = nil
+    var beginPreparingPastedPictures: @MainActor () -> Void = {}
+    var endPreparingPastedPictures: @MainActor () -> Void = {}
+
     func makeNSView(context: Context) -> MacDraftFileDropView {
         let view = MacDraftFileDropView(frame: .zero)
         apply(to: view)
@@ -24,6 +28,9 @@ struct MacDraftFileDropTarget: NSViewRepresentable {
         view.acceptsFiles = acceptsFiles
         view.onDropFiles = onDropFiles
         view.onPasteImageFiles = onPasteImageFiles
+        view.onPreparedPasteImageFiles = onPreparedPasteImageFiles
+        view.beginPreparingPastedPictures = beginPreparingPastedPictures
+        view.endPreparingPastedPictures = endPreparingPastedPictures
     }
 }
 #endif

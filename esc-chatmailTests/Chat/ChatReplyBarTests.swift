@@ -33,6 +33,13 @@ final class ChatReplyBarTests: XCTestCase {
         )
     }
 
+    func testIsSendEnabled_whileAPastedPictureIsPrepared_isFalse() {
+        XCTAssertFalse(ChatReplyBar.isSendEnabled(
+            replyText: "Ready", hasAttachments: false, isSending: false,
+            isProcessingAttachments: false, isPreparingPastedPictures: true
+        ))
+    }
+
     func testSendIsDisabledWhileSelectedAttachmentIsStillProcessing() {
         XCTAssertFalse(
             ChatReplyBar.isSendEnabled(

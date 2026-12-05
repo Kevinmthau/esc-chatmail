@@ -1,5 +1,7 @@
 import XCTest
 import CoreData
+import ImageIO
+import UniformTypeIdentifiers
 @testable import esc_chatmail
 
 /// Every fixture and measured fetch goes through the suite's `viewContext`, a
@@ -630,6 +632,27 @@ final class PerformanceRegressionTests: XCTestCase {
             "attachments"
         ]
         return request
+    }
+
+    func testPrepareImage_24MegapixelP3HEIC_recordsTimeAndPeakMemory() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let context = try XCTUnwrap(CGContext(data: nil, width: 6000, height: 4000, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(CGColor(red: 0.4, green: 0.2, blue: 0.1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 6000, height: 4000))
+        let bytes = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(bytes, UTType.heic.identifier as CFString, 1, nil) else {
+            throw XCTSkip("HEIC encoding is unavailable")
+        }
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        guard CGImageDestinationFinalize(destination) else { throw XCTSkip("HEIC encoding is unavailable") }
+        let data = bytes as Data
+        measure(metrics: [XCTClockMetric(), XCTMemoryMetric()]) {
+            do {
+                _ = try DraftAttachmentImport.prepareImage(data: data, filename: "photo.heic", existingByteCount: 0)
+            } catch {
+                XCTFail("Image preparation failed: \(error)")
+            }
+        }
     }
 
     private static func makeBubbleContentRequest(from message: Message) -> MessageBubbleContentRequest {

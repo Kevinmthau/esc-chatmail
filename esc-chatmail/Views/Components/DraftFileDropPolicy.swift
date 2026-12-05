@@ -27,9 +27,10 @@ enum DraftFileDropPolicy {
     static func acceptsFiles(
         allowsDraftMutation: Bool,
         isProcessingAttachments: Bool,
-        hasPendingDrop: Bool
+        hasPendingDrop: Bool,
+        isPreparingPastedPictures: Bool = false
     ) -> Bool {
-        allowsDraftMutation && !isProcessingAttachments && !hasPendingDrop
+        allowsDraftMutation && !isProcessingAttachments && !hasPendingDrop && !isPreparingPastedPictures
     }
 
     /// Whether a compose sheet's draft can be given a dropped file at all, which is
@@ -94,14 +95,16 @@ enum DraftFileDropPolicy {
         droppedURLs: [URL],
         allowsDraftMutation: Bool,
         isProcessingAttachments: Bool,
-        hasPendingDrop: Bool
+        hasPendingDrop: Bool,
+        isPreparingPastedPictures: Bool = false
     ) -> Decision {
         let files = droppedURLs.filter(\.isFileURL)
         guard !files.isEmpty,
               acceptsFiles(
                   allowsDraftMutation: allowsDraftMutation,
                   isProcessingAttachments: isProcessingAttachments,
-                  hasPendingDrop: hasPendingDrop
+                  hasPendingDrop: hasPendingDrop,
+                  isPreparingPastedPictures: isPreparingPastedPictures
               ) else {
             return .refuse
         }

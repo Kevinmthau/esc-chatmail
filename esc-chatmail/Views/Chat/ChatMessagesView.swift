@@ -1228,6 +1228,7 @@ private struct ChatReplyComposerOverlay: View {
                 focus: focus,
                 style: style,
                 isProcessingAttachments: $composerState.isProcessingAttachments,
+                isPreparingPastedPictures: composerState.isPreparingPastedPictures,
                 unavailableReplyTargetURI: $composerState.unavailableReplyTargetURI,
                 announcedReplyRecipients: composerState.announcedReplyRecipients,
                 recoveredReplyEnvelope: composerState.recoveredReplyEnvelope,
