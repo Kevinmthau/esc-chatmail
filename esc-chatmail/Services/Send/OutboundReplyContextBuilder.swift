@@ -18,11 +18,13 @@ struct OutboundReplyContextBuilder {
         self.viewContext = viewContext
         self.replyMetadataBuilder = replyMetadataBuilder
         self.replyQuotedHTMLResolver = replyQuotedHTMLResolver ?? ReplyQuotedHTMLResolver(
-            contentLoader: replyHTMLContentLoader
+            contentLoader: replyHTMLContentLoader,
+            closed: !ReplyQuotedHTMLResolverRegistry.shared.acceptsWork
         )
         self.loadUserAliases = loadUserAliases ?? {
             await AliasManager.shared.getAliases(from: viewContext)
         }
+        ReplyQuotedHTMLResolverRegistry.shared.register(self.replyQuotedHTMLResolver)
     }
 
     func build(
@@ -35,7 +37,8 @@ struct OutboundReplyContextBuilder {
             conversationObjectID: conversationObjectID,
             replyingToMessageObjectID: replyingToMessageObjectID,
             optimisticConversation: optimisticConversation,
-            includesQuotedMessage: includesQuotedMessage
+            includesQuotedMessage: includesQuotedMessage,
+            quotedHTMLResolver: replyQuotedHTMLResolver
         )
     }
 
@@ -161,7 +164,8 @@ struct OutboundReplyContextBuilder {
             guard let snapshot = makeReplyTargetSnapshot(
                 objectID: replyingToMessageObjectID,
                 anchoredTo: conversation,
-                sendAsAliases: sendAsAliases
+                sendAsAliases: sendAsAliases,
+                resolver: context.quotedHTMLResolver ?? replyQuotedHTMLResolver
             ) else {
                 throw GmailSendService.SendError.replyTargetUnavailable
             }
@@ -213,7 +217,8 @@ struct OutboundReplyContextBuilder {
     private func makeReplyTargetSnapshot(
         objectID: NSManagedObjectID,
         anchoredTo conversation: Conversation,
-        sendAsAliases: [SendAsAlias]
+        sendAsAliases: [SendAsAlias],
+        resolver: ReplyQuotedHTMLResolver
     ) -> ReplyTargetSnapshot? {
         let message: Message
         do {
@@ -266,7 +271,7 @@ struct OutboundReplyContextBuilder {
                 senderEmail: message.senderEmailValue,
                 subject: message.subject
             ),
-            resolver: replyQuotedHTMLResolver
+            resolver: resolver
         )
 
         return ReplyTargetSnapshot(

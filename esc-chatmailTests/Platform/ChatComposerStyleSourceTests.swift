@@ -44,6 +44,16 @@ final class ChatComposerStyleSourceTests: XCTestCase {
         XCTAssertTrue(bar.contains("style: style,"), bar)
     }
 
+    /// Both platform fields write through the user-edit boundary; model
+    /// restores and clears never reach that setter.
+    func testReplyFieldsUseTheUserEditBinding() throws {
+        let bar = try call("ChatReplyBar(", in: "esc-chatmail/Views/Chat/ChatMessagesView.swift")
+        let source = try String(contentsOf: repoFile("esc-chatmail/Views/Compose/ChatReplyBar.swift"), encoding: .utf8)
+        XCTAssertTrue(bar.contains("set: { composerState.setReplyTextFromField($0) }"), bar)
+        XCTAssertTrue(source.contains("PlaceholderTextField(text: $replyText"))
+        XCTAssertTrue(source.contains("text: $replyText,"))
+    }
+
     /// The composer stays the overlay whose measured height is the transcript's bottom inset,
     /// in every style: the plan's "keep the structure, change the drawing". A `safeAreaBar`
     /// would take the composer out of that measurement, which the transcript's inset shifts

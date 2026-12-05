@@ -27,17 +27,20 @@ enum OutboundMessageRequest {
         let replyingToMessageObjectID: NSManagedObjectID?
         let optimisticConversation: OptimisticConversationReference?
         let includesQuotedMessage: Bool
+        let quotedHTMLResolver: ReplyQuotedHTMLResolver?
 
         init(
             conversationObjectID: NSManagedObjectID,
             replyingToMessageObjectID: NSManagedObjectID?,
             optimisticConversation: OptimisticConversationReference?,
-            includesQuotedMessage: Bool = true
+            includesQuotedMessage: Bool = true,
+            quotedHTMLResolver: ReplyQuotedHTMLResolver? = nil
         ) {
             self.conversationObjectID = conversationObjectID
             self.replyingToMessageObjectID = replyingToMessageObjectID
             self.optimisticConversation = optimisticConversation
             self.includesQuotedMessage = includesQuotedMessage
+            self.quotedHTMLResolver = quotedHTMLResolver
         }
     }
 

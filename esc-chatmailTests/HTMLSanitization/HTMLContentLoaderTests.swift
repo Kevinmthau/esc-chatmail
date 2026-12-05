@@ -2,6 +2,255 @@ import XCTest
 @testable import esc_chatmail
 
 final class HTMLContentLoaderTests: XCTestCase {
+    private final class ApprovalCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() { lock.lock(); count += 1; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    }
+
+    func testPreparedReplyQuoteReusesApprovedPrimary() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() })
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: "Hello there", senderEmail: "a@example.com", subject: "Hello")
+        _ = handler.saveHTML("<p>Hello there</p><script>alert(1)</script>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        XCTAssertEqual(counter.value, 1)
+        let result = await resolver.resolve(source)
+        XCTAssertEqual(counter.value, 1)
+        XCTAssertTrue(result?.contains("Hello there") == true)
+        XCTAssertFalse(result?.contains("<script") == true)
+        let expected = loader.loadReplyQuotedOriginalHTML(messageId: source.messageId, bodyStorageURI: nil, bodyText: source.bodyText, senderEmail: source.senderEmail, subject: source.subject)
+        XCTAssertEqual(result, expected)
+        let warmQuote = QuotedMessage(senderName: "Synthetic", senderEmail: "a@example.com", date: Date(timeIntervalSince1970: 0), body: source.bodyText, originalHTML: result)
+        let coldQuote = QuotedMessage(senderName: "Synthetic", senderEmail: "a@example.com", date: Date(timeIntervalSince1970: 0), body: source.bodyText, originalHTML: expected)
+        XCTAssertEqual(MimeBuilder.formatReplyHTMLBody(body: "Reply", originalMessage: warmQuote), MimeBuilder.formatReplyHTMLBody(body: "Reply", originalMessage: coldQuote))
+        func normalizedMIME(_ quote: QuotedMessage) throws -> String {
+            let data = MimeBuilder.buildReply(to: ["a@example.com"], from: "me@example.com", body: "Reply", subject: "Hello", inReplyTo: nil, references: [], originalMessage: quote, messageId: "<synthetic@example.com>")
+            return try XCTUnwrap(String(data: data, encoding: .utf8))
+                .replacingOccurrences(of: "----Boundary[0-9A-Fa-f]+", with: "BOUNDARY", options: .regularExpression)
+                .replacingOccurrences(of: "Date: [^\\r\\n]+", with: "Date: NORMALIZED", options: .regularExpression)
+        }
+        XCTAssertEqual(try normalizedMIME(warmQuote), try normalizedMIME(coldQuote))
+    }
+
+    func testPreparedReplyQuoteRejectsReplacedPrimary() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let loader = HTMLContentLoader(contentHandler: handler)
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        _ = handler.saveHTML("<p>First synthetic message</p>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        let file = directory.appendingPathComponent("synthetic.html")
+        try "<p>Replacement synthetic message</p>".write(to: file, atomically: true, encoding: .utf8)
+        let result = await resolver.resolve(source)
+        XCTAssertTrue(result?.contains("Replacement synthetic message") == true)
+        XCTAssertFalse(result?.contains("First synthetic message") == true)
+    }
+
+    func testRejectedReplacementDoesNotFallBackToCachedOldPrimary() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let file = try XCTUnwrap(handler.saveHTML("<p>Old synthetic text</p>", for: "synthetic"))
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: file.absoluteString, bodyText: nil, senderEmail: nil, subject: nil)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler))
+        await resolver.prepare(source)
+        try "<script>alert(1)</script>".write(to: file, atomically: true, encoding: .utf8)
+        let result = await resolver.resolve(source)
+        XCTAssertNil(result)
+    }
+
+    func testPreparedReplyQuoteDetectsByteOrderMarkReplacement() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() })
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        let html = "<p>Synthetic text</p>"
+        let file = try XCTUnwrap(handler.saveHTML(html, for: source.messageId))
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        try (Data([0xef, 0xbb, 0xbf]) + Data(html.utf8)).write(to: file, options: .atomic)
+        let result = await resolver.resolve(source)
+        XCTAssertNotNil(result)
+        XCTAssertGreaterThan(counter.value, 1)
+    }
+
+    func testClosedReplyResolverDoesNotReturnPreparedMail() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        _ = handler.saveHTML("<p>Private synthetic message</p>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler))
+        await resolver.prepare(source)
+        await resolver.closeAndDrain()
+        let result = await resolver.resolve(source)
+        XCTAssertNil(result)
+    }
+
+    func testPreparedReplyQuoteRechecksApprovalInputs() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() })
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: "Hello", senderEmail: "a@example.com", subject: "One")
+        _ = handler.saveHTML("<p>Hello</p>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        let changed = ReplyQuotedHTMLSource(messageId: source.messageId, bodyStorageURI: nil, bodyText: "Different fallback", senderEmail: "b@example.com", subject: "Two")
+        let result = await resolver.resolve(changed)
+        XCTAssertGreaterThan(counter.value, 1)
+        let expected = loader.loadReplyQuotedOriginalHTML(messageId: changed.messageId, bodyStorageURI: changed.bodyStorageURI, bodyText: changed.bodyText, senderEmail: changed.senderEmail, subject: changed.subject)
+        XCTAssertEqual(result, expected)
+    }
+
+    func testOversizedPrimarySkipsPreparationAndUsesColdFallback() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let counter = ApprovalCounter()
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: { counter.increment() })
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        _ = handler.saveHTML(String(repeating: " ", count: 512 * 1024 + 1), for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        XCTAssertEqual(counter.value, 0)
+        let result = await resolver.resolve(source)
+        XCTAssertNil(result)
+        XCTAssertGreaterThan(counter.value, 0)
+    }
+
+    func testPreparedReplyQuoteDoesNotCrossAccountGeneration() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        _ = handler.saveHTML("<p>Old account synthetic text</p>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler))
+        await resolver.prepare(source)
+        handler.closeAccountWork()
+        try handler.reopenAccountWork()
+        _ = handler.saveHTML("<p>New account synthetic text</p>", for: source.messageId)
+        let result = await resolver.resolve(source)
+        XCTAssertTrue(result?.contains("New account synthetic text") == true)
+        XCTAssertFalse(result?.contains("Old account synthetic text") == true)
+    }
+
+    func testAccountRetirementDuringQuotePreparationDiscardsOldResult() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: nil, senderEmail: nil, subject: nil)
+        _ = handler.saveHTML("<p>Old account synthetic text</p>", for: source.messageId)
+        let started = expectation(description: "approval started")
+        let release = DispatchSemaphore(value: 0)
+        let loader = HTMLContentLoader(contentHandler: handler, onReplyQuoteApproval: {
+            started.fulfill()
+            release.wait()
+        })
+        let oldResolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        let preparation = Task.detached { await oldResolver.prepare(source) }
+        await fulfillment(of: [started], timeout: 5)
+        handler.closeAccountWork()
+        release.signal()
+        await preparation.value
+        await oldResolver.closeAndDrain()
+        try handler.reopenAccountWork()
+        _ = handler.saveHTML("<p>New account synthetic text</p>", for: source.messageId)
+        let result = await oldResolver.resolve(source)
+        XCTAssertNil(result)
+        let newResolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler))
+        let newResult = await newResolver.resolve(source)
+        XCTAssertTrue(newResult?.contains("New account synthetic text") == true)
+        XCTAssertFalse(newResult?.contains("Old account synthetic text") == true)
+    }
+
+    func testReplyPreparationLeavesLegacyAndRawFallbacksUnchanged() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let loader = HTMLContentLoader(contentHandler: handler)
+        let legacy = directory.appendingPathComponent("legacy.html")
+        try "<p>Legacy synthetic content</p>".write(to: legacy, atomically: true, encoding: .utf8)
+        let oldDirectory = directory.appendingPathComponent("Documents/Messages")
+        try FileManager.default.createDirectory(at: oldDirectory, withIntermediateDirectories: true)
+        let migrated = oldDirectory.appendingPathComponent("migrated-message.html")
+        try "<p>Migrated synthetic content</p>".write(to: migrated, atomically: true, encoding: .utf8)
+        let raw = """
+        Delivered-To: recipient@example.com
+        Received: from synthetic.example.com
+        From: sender@example.com
+        Subject: Synthetic message
+        MIME-Version: 1.0
+        Content-Type: multipart/alternative; boundary="synthetic"
+
+        --synthetic
+        Content-Type: text/html; charset=utf-8
+
+        <p>Raw synthetic content</p>
+        --synthetic--
+        """
+        let sources = [
+            ReplyQuotedHTMLSource(messageId: "legacy-message", bodyStorageURI: legacy.path, bodyText: nil, senderEmail: nil, subject: nil),
+            ReplyQuotedHTMLSource(messageId: "migrated-message", bodyStorageURI: migrated.absoluteString, bodyText: nil, senderEmail: nil, subject: nil),
+            ReplyQuotedHTMLSource(messageId: "raw-message", bodyStorageURI: nil, bodyText: raw, senderEmail: nil, subject: nil)
+        ]
+        for source in sources {
+            let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+            await resolver.prepare(source)
+            let actual = await resolver.resolve(source)
+            let expected = loader.loadReplyQuotedOriginalHTML(messageId: source.messageId, bodyStorageURI: source.bodyStorageURI, bodyText: source.bodyText, senderEmail: source.senderEmail, subject: source.subject)
+            XCTAssertEqual(actual, expected)
+            XCTAssertNotNil(actual)
+        }
+    }
+
+    func testRestoredReplyUsesCapturedSourceForPreparedQuote() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: "Original synthetic text", senderEmail: "a@example.com", subject: "Original")
+        _ = handler.saveHTML("<p>Original synthetic text</p>", for: source.messageId)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: HTMLContentLoader(contentHandler: handler))
+        let quote = QuotedMessage(senderName: "Synthetic", senderEmail: "a@example.com", date: Date(timeIntervalSince1970: 0), body: source.bodyText, deferredOriginalHTML: DeferredReplyQuotedHTML(source: source, resolver: resolver))
+        let metadata = OutboundMessageRequest.ReplyMetadata(recipientEmails: ["a@example.com"], fromEmail: "me@example.com", fromName: nil, subject: "Reply", threadId: nil, inReplyTo: nil, references: [], originalMessage: quote)
+        let data = try JSONEncoder().encode(StoredReplyEnvelope(metadata))
+        let restored = try JSONDecoder().decode(StoredReplyEnvelope.self, from: data)
+        XCTAssertEqual(restored.quote?.source, source)
+        await resolver.prepare(source)
+        let restoredQuote = try XCTUnwrap(restored.metadata(resolver: resolver).originalMessage)
+        let result = await restoredQuote.resolvingOriginalHTML()
+        XCTAssertTrue(result.originalHTML?.contains("Original synthetic text") == true)
+    }
+
+    func testRejectedQualityKeepsPlainTextReplyFallback() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let html = degradedTransactionalHTML.replacingOccurrences(of: "City National Bank", with: "Example Bank")
+        let text = degradedTransactionalPlainText.replacingOccurrences(of: "City National Bank", with: "Example Bank").replacingOccurrences(of: "Andrew Archer", with: "Synthetic Sender")
+        let source = ReplyQuotedHTMLSource(messageId: "synthetic", bodyStorageURI: nil, bodyText: text, senderEmail: "alerts@example.com", subject: "Payment alert")
+        _ = handler.saveHTML(html, for: source.messageId)
+        let loader = HTMLContentLoader(contentHandler: handler)
+        let resolver = ReplyQuotedHTMLResolver(contentLoader: loader)
+        await resolver.prepare(source)
+        let actual = await resolver.resolve(source)
+        let expected = loader.loadReplyQuotedOriginalHTML(messageId: source.messageId, bodyStorageURI: nil, bodyText: text, senderEmail: source.senderEmail, subject: source.subject)
+        XCTAssertNil(expected)
+        XCTAssertEqual(actual, expected)
+        let quote = QuotedMessage(senderName: "Synthetic", senderEmail: "alerts@example.com", date: Date(timeIntervalSince1970: 0), body: text, originalHTML: actual)
+        XCTAssertTrue(MimeBuilder.formatReplyBody(body: "Reply", originalMessage: quote).contains("Synthetic Sender"))
+    }
     private var contentHandler: HTMLContentHandler!
     private var loader: HTMLContentLoader!
     private let onePixelPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2foAAAAASUVORK5CYII=")!

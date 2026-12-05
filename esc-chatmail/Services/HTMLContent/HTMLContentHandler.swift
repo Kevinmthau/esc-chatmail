@@ -361,6 +361,39 @@ final class HTMLContentHandler: @unchecked Sendable {
         loadHTML(for: messageId, expectedGeneration: nil)
     }
 
+    /// Reads the current primary file, bypassing the display cache. Quote preparation
+    /// must compare the bytes on disk even when a file is replaced under the same ID.
+    func readPrimaryHTML(for messageId: String, expectedGeneration: HTMLContentAccountGeneration) -> String? {
+        let fileURL = messagesDirectory.appendingPathComponent("\(messageId).html")
+        return accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: expectedGeneration) {
+            try? String(contentsOf: fileURL, encoding: .utf8)
+        } ?? nil
+    }
+
+    func readPrimaryHTMLBytes(for messageId: String, expectedGeneration: HTMLContentAccountGeneration, maximumBytes: Int) -> Data? {
+        let fileURL = messagesDirectory.appendingPathComponent("\(messageId).html")
+        return accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: expectedGeneration) {
+            guard let file = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+            defer { try? file.close() }
+            var bytes = Data()
+            while bytes.count <= maximumBytes {
+                do {
+                    guard let chunk = try file.read(upToCount: maximumBytes + 1 - bytes.count), !chunk.isEmpty else {
+                        return bytes
+                    }
+                    bytes.append(chunk)
+                } catch {
+                    return nil
+                }
+            }
+            return nil
+        } ?? nil
+    }
+
+    func isPrimaryHTMLURL(_ url: URL, for messageId: String) -> Bool {
+        url.standardizedFileURL == messagesDirectory.appendingPathComponent("\(messageId).html").standardizedFileURL
+    }
+
     /// The body file's URL when it already holds exactly `html`, so a refetch can skip
     /// rewriting identical bytes (`MessagePersister`'s update path). Nil when the file is
     /// missing, holds anything else, or the boundary is closed.

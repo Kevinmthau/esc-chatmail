@@ -92,6 +92,7 @@ final class HTMLContentLoader {
     /// Keyed by the display variant (plus automatic original-view evaluator
     /// inputs) and the source content signature.
     private let resultCache = HTMLContentResultCache()
+    let onReplyQuoteApproval: @Sendable () -> Void
 
     init(
         contentHandler: HTMLContentHandler = HTMLContentHandler(),
@@ -99,7 +100,8 @@ final class HTMLContentLoader {
         remoteImageAttachmentFallback: HTMLRemoteImageAttachmentFallback = .shared,
         qualityEvaluator: EmailRenderQualityEvaluator = EmailRenderQualityEvaluator(),
         parsedEmailProvider: any ParsedEmailProviding = ParsedEmailProvider.shared,
-        recoveryService: any HTMLContentRecovering = HTMLContentRecoveryService.shared
+        recoveryService: any HTMLContentRecovering = HTMLContentRecoveryService.shared,
+        onReplyQuoteApproval: @escaping @Sendable () -> Void = {}
     ) {
         self.contentHandler = contentHandler
         self.sanitizer = sanitizer
@@ -107,6 +109,7 @@ final class HTMLContentLoader {
         self.qualityEvaluator = qualityEvaluator
         self.parsedEmailProvider = parsedEmailProvider
         self.recoveryService = recoveryService
+        self.onReplyQuoteApproval = onReplyQuoteApproval
     }
 
     func captureAccountGeneration() -> HTMLContentAccountGeneration? {
@@ -608,6 +611,20 @@ final class HTMLContentLoader {
     /// Returns canonical stored HTML only when the original-reader heuristics would keep HTML.
     /// Reply quoting uses this to preserve document styling without bypassing the meaningful-content
     /// and quality-fallback checks that protect the full-message path.
+    func approveReplyQuotedPrimary(_ primary: String, source: ReplyQuotedHTMLSource) -> String? {
+        approvedReplyQuotedHTML(
+            from: primary,
+            plainText: normalizedMeaningfulPlainText(from: source.bodyText),
+            senderEmail: source.senderEmail,
+            subject: source.subject
+        )
+    }
+
+    /// The private reply loader does not participate in the shared display caches.
+    func closeReplyResultCache() {
+        resultCache.closeAccountWorkAndClear()
+    }
+
     func loadReplyQuotedOriginalHTML(
         messageId: String,
         bodyStorageURI: String?,
@@ -617,8 +634,11 @@ final class HTMLContentLoader {
     ) -> String? {
         let normalizedFallbackText = normalizedMeaningfulPlainText(from: bodyText)
 
+        let primary = contentHandler.captureAccountGeneration().flatMap {
+            contentHandler.readPrimaryHTML(for: messageId, expectedGeneration: $0)
+        }
         if let replyHTML = approvedReplyQuotedHTML(
-            from: contentHandler.loadHTML(for: messageId),
+            from: primary,
             plainText: normalizedFallbackText,
             senderEmail: senderEmail,
             subject: subject
@@ -629,7 +649,9 @@ final class HTMLContentLoader {
         if let bodyStorageURI,
            contentHandler.migrateIfNeeded(from: bodyStorageURI),
            let replyHTML = approvedReplyQuotedHTML(
-               from: contentHandler.loadHTML(for: messageId),
+               from: contentHandler.captureAccountGeneration().flatMap {
+                   contentHandler.readPrimaryHTML(for: messageId, expectedGeneration: $0)
+               },
                plainText: normalizedFallbackText,
                senderEmail: senderEmail,
                subject: subject
@@ -641,7 +663,11 @@ final class HTMLContentLoader {
            let resolvedURL = StorageURIResolver.resolve(bodyStorageURI),
            FileManager.default.fileExists(atPath: resolvedURL.path),
            let replyHTML = approvedReplyQuotedHTML(
-               from: contentHandler.loadHTML(from: resolvedURL),
+               from: contentHandler.isPrimaryHTMLURL(resolvedURL, for: messageId)
+                   ? contentHandler.captureAccountGeneration().flatMap {
+                       contentHandler.readPrimaryHTML(for: messageId, expectedGeneration: $0)
+                   }
+                   : contentHandler.loadHTML(from: resolvedURL),
                plainText: normalizedFallbackText,
                senderEmail: senderEmail,
                subject: subject
