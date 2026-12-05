@@ -24,6 +24,11 @@ enum NativePreviewCardRoute: Equatable, Sendable {
 }
 
 struct HTMLPreviewPayload: Equatable, Sendable {
+    // Copies retain this identity and the immutable HTML; independently built payloads do not.
+    // The cache can therefore recognize sharing without comparing the HTML contents.
+    private final class StorageIdentity: Sendable {}
+    private let storageIdentity = StorageIdentity()
+    var htmlStorageIdentity: ObjectIdentifier { ObjectIdentifier(storageIdentity) }
     let html: String
     let previewCacheKey: String
     let isDarkMode: Bool
@@ -37,6 +42,11 @@ struct HTMLPreviewPayload: Equatable, Sendable {
         self.html = html
         self.previewCacheKey = previewCacheKey
         self.derivedValues = HTMLPreviewDerivedValues(html: html)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.html == rhs.html && lhs.previewCacheKey == rhs.previewCacheKey &&
+            lhs.isDarkMode == rhs.isDarkMode && lhs.derivedValues == rhs.derivedValues
     }
 }
 
