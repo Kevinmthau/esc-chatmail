@@ -201,6 +201,26 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
     }
 
+    /// A synthetic server echo advances history without fetching the message again.
+    @MainActor
+    func testReadEchoAdvancesCursorWithoutFetchingMessage() async throws {
+        mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX", "UNREAD"]))
+        try await runSync()
+        let context = coreDataStack.newBackgroundContext()
+        try await context.perform {
+            let message = try XCTUnwrap(try context.fetch(Message.fetchRequest()).first)
+            message.isUnread = false
+            try context.save()
+        }
+        let before = fetchAccountHistoryId()
+        mailbox.changeLabels(ofMessage: "m1", removing: ["UNREAD"])
+        try await runSync()
+        XCTAssertNotEqual(before, mailbox.historyId)
+        XCTAssertEqual(fetchAccountHistoryId(), mailbox.historyId)
+        XCTAssertEqual(fetchCount(of: "m1", format: "full"), 1)
+        XCTAssertEqual(try fetchMessages().first?.isUnread, false)
+    }
+
     /// A message deleted for good in Gmail is removed from the store at the next run.
     @MainActor
     func testDeleteInGmail_removesTheStoredMessage() async throws {
