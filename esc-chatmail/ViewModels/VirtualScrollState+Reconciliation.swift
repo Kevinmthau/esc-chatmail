@@ -13,7 +13,7 @@ extension VirtualScrollState {
         if shouldFollowLatestWindow && self.shouldFollowLatestWindow(window) {
             let requiredFollowIntentRevision = followIntentRevision
             let didLoadLatest = await loadLatestWindow(
-                forceViewContext: true,
+                forceViewContext: hasUnsavedMessageChangesInConversation,
                 requiredFollowIntentRevision: requiredFollowIntentRevision
             )
             if didLoadLatest {
@@ -48,7 +48,7 @@ extension VirtualScrollState {
             switch loadIntent {
             case .latest(let requiredFollowIntentRevision):
                 let didLoadLatest = await self.loadLatestWindow(
-                    forceViewContext: true,
+                    forceViewContext: self.hasUnsavedMessageChangesInConversation,
                     requiredFollowIntentRevision: requiredFollowIntentRevision
                 )
                 if !didLoadLatest,

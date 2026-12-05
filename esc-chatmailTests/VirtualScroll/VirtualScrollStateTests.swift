@@ -111,6 +111,49 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertEqual(state.totalMessageCount, 3)
     }
 
+    func testReconcileWindowAfterDatasetMutation_echoSwapMerged_readsCountAndPageThroughPageLoader() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        let recorder = RangeRecorder()
+        let stack = self.stack!
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, objectID, context in
+            await recorder.record(range)
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: objectID, in: context
+            )
+        }
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .end,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() }, pageLoader: loader
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.initialLoadPhase == .loaded && state.visibleMessages.count == 3 }
+        let window = try XCTUnwrap(state.messageWindow)
+        let before = await recorder.snapshot().count
+        let reconciled = await state.reconcileWindowAfterDatasetMutation(window: window, shouldFollowLatestWindow: true)
+        XCTAssertTrue(reconciled)
+        let after = await recorder.snapshot().count
+        XCTAssertGreaterThanOrEqual(after - before, 2)
+        XCTAssertEqual(state.visibleMessages.map(\.objectID), messages.map(\.objectID))
+    }
+
+    func testReconcileWindowAfterDatasetMutation_unsavedTrashUpdate_readsViewContext() async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        let labels = makeExcludedLabels()
+        try viewContext.save()
+        let stack = self.stack!
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString, initialWindowPosition: .end,
+            viewContext: viewContext, makeBackgroundContext: { stack.newBackgroundContext() }
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.initialLoadPhase == .loaded && state.visibleMessages.count == 3 }
+        let window = try XCTUnwrap(state.messageWindow)
+        messages[1].addToLabels(labels.trash)
+        XCTAssertTrue(state.hasUnsavedMessageChangesInConversation)
+        _ = await state.reconcileWindowAfterDatasetMutation(window: window, shouldFollowLatestWindow: true)
+        XCTAssertFalse(state.visibleMessages.contains { $0.objectID == messages[1].objectID })
+    }
+
     func testLoadMessagePage_returnsOrderedObjectIDsFromBackgroundContext() async throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 6)
         let page = await VirtualScrollState.loadMessagePage(

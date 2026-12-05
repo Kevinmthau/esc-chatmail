@@ -608,6 +608,16 @@ final class VirtualScrollState: ObservableObject {
         }
     }
 
+    var hasUnsavedMessageChangesInConversation: Bool {
+        [viewContext.insertedObjects, viewContext.updatedObjects, viewContext.deletedObjects]
+            .contains { objects in
+                objects.contains { object in
+                    guard let message = object as? Message else { return false }
+                    return belongsToCurrentConversation(message)
+                }
+            }
+    }
+
     func absoluteIndex(forVisibleIndex index: Int) -> Int? {
         guard index >= 0, index < visibleMessages.count else {
             return nil
