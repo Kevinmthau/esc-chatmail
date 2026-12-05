@@ -20,6 +20,32 @@ import CoreData
 /// and this shape runs clean.
 @MainActor
 final class GmailSendServiceOptimisticFailureTests: XCTestCase {
+    func testReconcileRemoteCommittedSend_unchangedThreadAndUpload_postsNoSave() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("same-thread").build(in: viewContext)
+        let attachment = AttachmentBuilder().withId("local_\(UUID().uuidString)").withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploaded
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(optimisticMessageID: message.id, result: .init(messageId: "remote-id", threadId: "same-thread")))
+        XCTAssertEqual(saves.count, 0)
+        XCTAssertFalse(viewContext.hasChanges)
+    }
+
+    func testReconcileRemoteCommittedSend_changedThreadAndUpload_savesBoth() throws {
+        let message = MessageBuilder().withId(UUID().uuidString).withThreadId("old-thread").build(in: viewContext)
+        let attachment = AttachmentBuilder().withId("local_\(UUID().uuidString)").withLocalURL("Attachments/test").build(in: viewContext)
+        attachment.message = message
+        attachment.state = .uploading
+        try viewContext.save()
+        let saves = ContextSaveCounter(context: viewContext)
+        XCTAssertTrue(try sendService.reconcileRemoteCommittedSend(optimisticMessageID: message.id, result: .init(messageId: "remote-id", threadId: "new-thread")))
+        XCTAssertEqual(saves.count, 1)
+        viewContext.refresh(message, mergeChanges: false)
+        viewContext.refresh(attachment, mergeChanges: false)
+        XCTAssertEqual(message.gmThreadId, "new-thread")
+        XCTAssertEqual(attachment.state, .uploaded)
+    }
     private var coreDataStack: TestCoreDataStack!
     private var viewContext: NSManagedObjectContext!
     private var sendService: GmailSendService!

@@ -89,7 +89,7 @@ extension GmailSendService {
 
     @MainActor
     func markAttachmentsAsUploaded(_ attachments: [Attachment]) {
-        for attachment in attachments {
+        for attachment in attachments where attachment.state != .uploaded {
             attachment.state = .uploaded
         }
         do {
