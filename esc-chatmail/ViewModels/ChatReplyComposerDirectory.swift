@@ -136,6 +136,8 @@ final class ChatReplyComposerDirectory {
     /// Counts preparation through its draft save or refusal, so quit waits even
     /// before a save exists. One paste is admitted per conversation at a time.
     private var preparingPastedPictures: [NSManagedObjectID: ReplyDraftWriteTracker.Write] = [:]
+    /// Keep the latest owner alive until an accepted paste reaches its draft.
+    private var pastedPictureOwners: [NSManagedObjectID: ChatViewModel] = [:]
     /// Held weakly, like the presented composers: an owner whose screen is
     /// gone lives only as long as its queued save or its send.
     private var draftOwners: [NSManagedObjectID: Presentation] = [:]
@@ -167,6 +169,7 @@ final class ChatReplyComposerDirectory {
         draftOwners[conversationObjectID] = presentation
         presentedComposers[conversationObjectID] = presentation
         if preparingPastedPictures[conversationObjectID] != nil {
+            pastedPictureOwners[conversationObjectID] = composer
             composer.composerState.isPreparingPastedPictures = true
         }
         return presentation.generation
@@ -175,11 +178,13 @@ final class ChatReplyComposerDirectory {
     func beginPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
         guard preparingPastedPictures[conversationObjectID] == nil else { return }
         preparingPastedPictures[conversationObjectID] = draftWriteTracker.beginWrite()
+        pastedPictureOwners[conversationObjectID] = draftOwners[conversationObjectID]?.composer()
     }
 
     func endPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
         let preparation = preparingPastedPictures.removeValue(forKey: conversationObjectID)
         draftOwners[conversationObjectID]?.composer()?.composerState.isPreparingPastedPictures = false
+        pastedPictureOwners[conversationObjectID] = nil
         preparation?.end()
     }
 

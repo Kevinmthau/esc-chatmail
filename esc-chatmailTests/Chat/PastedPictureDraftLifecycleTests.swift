@@ -33,8 +33,12 @@ import CoreData
         try await exerciseLifecycle(switchChat: true, reopenBeforeDelivery: true, checkQuit: true)
     }
 
+    func testReopenedThenWithdrawnPaste_retainsLatestDraftOwnerUntilDelivery() async throws {
+        try await exerciseLifecycle(switchChat: true, reopenBeforeDelivery: true, withdrawReopened: true)
+    }
+
     private func exerciseLifecycle(
-        switchChat: Bool, reopenBeforeDelivery: Bool, checkQuit: Bool = false
+        switchChat: Bool, reopenBeforeDelivery: Bool, checkQuit: Bool = false, withdrawReopened: Bool = false
     ) async throws {
         let stack = TestCoreDataStack(automaticallyMergesChanges: true, storeKind: .sqlite)
         let core = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
@@ -81,15 +85,25 @@ import CoreData
             try await Task.sleep(for: .milliseconds(180))
         }
         var currentA: ChatViewModel?
+        weak var withdrawnA: ChatViewModel?
         if reopenBeforeDelivery {
             let reopened = ChatViewModel(conversation: aConversation, chatDependencies: deps.makeChatDependencies(), composerDirectory: directory)
             reopened.replyText = "Newer draft"
             currentA = reopened
-            host.rootView = view(reopened)
-            host.view.setNeedsLayout(); host.view.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(180))
+            if !withdrawReopened {
+                host.rootView = view(reopened)
+                host.view.setNeedsLayout(); host.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(180))
+            }
             XCTAssertTrue(reopened.composerState.isPreparingPastedPictures)
+            if withdrawReopened {
+                withdrawnA = reopened
+                currentA = nil
+                reopened.composerDidDisappear()
+                try await Task.sleep(for: .milliseconds(500))
+            }
         }
+        if withdrawReopened { XCTAssertNotNil(withdrawnA) }
         let registry = AttachmentAccountWorkRegistry()
         var accepted = false
         let operation = try XCTUnwrap(registry.startOperation { generation in
