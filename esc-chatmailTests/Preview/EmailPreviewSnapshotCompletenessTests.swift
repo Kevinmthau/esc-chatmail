@@ -30,6 +30,34 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
 
     // MARK: - Real renderer
 
+    /// Synthetic images on a loopback-only server exercise WebKit in the real off-window renderer.
+    func testRender_senderLazyImages_loadVisibleImagesOffWindow() async throws {
+        let image = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(image.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        response.append(image)
+        let server = try LoopbackConnectionRecorder(response: response)
+        try server.start()
+        defer { server.stop() }
+        let rules = EmailWebContentNetworkRules(
+            compile: EmailWebContentNetworkRules.storeCompiler(makeStore: EmailWebContentNetworkRules.temporaryStore),
+            encodedRuleList: "[]"
+        )
+        let permitted = await rules.waitUntilLoadingPermitted(timeoutNanoseconds: 10_000_000_000)
+        XCTAssertTrue(permitted)
+        let images = (0..<24).map { index in
+            "<div style='height:1000px'><img loading='lazy' src='http://127.0.0.1:\(server.port)/\(index).gif' width='400' height='600'></div>"
+        }.joined()
+        let renderer = EmailPreviewSnapshotRenderer(networkRules: rules)
+        let result = try await renderer.render(request: EmailPreviewSnapshotRequest(
+            html: "<html><body>\(images)</body></html>", cacheKey: UUID().uuidString,
+            containerWidth: 280, isDarkMode: false, senderEmail: nil, message: nil
+        ))
+        XCTAssertTrue(result.isComplete)
+        let requests = server.recordedRequestLines
+        XCTAssertTrue(requests.contains { $0.contains("/0.gif") })
+        XCTAssertLessThan(requests.count, 24)
+    }
+
     func testRender_tallPageNothingInFlight_sleepsOnlyFirstSettle() async throws {
         var sleeps: [UInt64] = []
         let session = try EmailPreviewSnapshotRenderSession(
