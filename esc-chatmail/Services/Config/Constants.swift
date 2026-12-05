@@ -91,6 +91,7 @@ struct SyncConfig {
 
     /// Maximum messages to fetch per API call
     static let maxMessagesPerRequest = 500
+    static let pagedListingPageSize = 100
 
     /// Maximum history records requested from Gmail per page.
     static let maxHistoryResultsPerRequest = 500

@@ -209,6 +209,7 @@ struct MessageListPaginator {
 
         let stream = MessageIDPageStream(
             query: query,
+            pageSize: SyncConfig.pagedListingPageSize,
             messageFetcher: messageFetcher,
             startPageToken: startPageToken
         )

@@ -265,6 +265,82 @@ final class InitialSyncScaleBoundTests: XCTestCase {
         XCTAssertNil(cleared, "The advancing save deletes the window and its progress")
     }
 
+    /// Cancellation after the first 50-ID batch must replay the unfinished page.
+    @MainActor
+    func testPerformSync_cancelWithinPage_resumesWithoutAdvancingCheckpoint() async throws {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 - 3600, forKey: "installTimestamp")
+        let middle = (0..<100).map { "middle-\($0)" }
+        configureMailbox(pages: [["first"], middle, ["last"]])
+        let task = Task { @MainActor in
+            try await makeOrchestrator().performSync { _, status in
+                if status.contains("51/101") {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do {
+            _ = try await task.value
+            XCTFail("The run must be cancelled within its second page")
+        } catch is CancellationError {
+            // Expected after the first batch of the second page.
+        }
+        let interrupted = try await frozenProgress()
+        XCTAssertEqual(interrupted?.nextPageToken, "page-2")
+        let before = try await durableMessageIDs()
+        XCTAssertTrue(before.contains("first"))
+        XCTAssertFalse(before.contains("last"))
+        let cursor = await fetchAccountHistoryId()
+        XCTAssertNil(cursor)
+        let calls = apiClient.listMessagesCallCount
+        _ = try await makeOrchestrator().performSync { _, _ in }
+        XCTAssertEqual(apiClient.listMessagesCallCount - calls, 2)
+        let after = try await durableMessageIDs()
+        XCTAssertEqual(Set(after), Set(["first", "last"] + middle))
+        let finalCursor = await fetchAccountHistoryId()
+        XCTAssertEqual(finalCursor, "history-500")
+    }
+
+    /// A failed page save cannot publish its staged next-page token.
+    @MainActor
+    func testPerformSync_pageSaveFails_replaysPageAndAdvancesCursor() async throws {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 - 3600, forKey: "installTimestamp")
+        let middle = (0..<100).map { "middle-\($0)" }
+        configureMailbox(pages: [["first"], middle, ["last"]])
+        let context = PageCheckpointFailingContext(
+            coordinator: testStack.persistentContainer.persistentStoreCoordinator
+        )
+        do {
+            _ = try await makeOrchestrator(makeSyncContext: { context }).performSync { _, _ in }
+            XCTFail("The second page save must fail")
+        } catch {
+            // Expected: the save carrying page 3's token was refused.
+        }
+        XCTAssertEqual(context.failedSaves, 1)
+        let interrupted = try await frozenProgress()
+        XCTAssertEqual(interrupted?.nextPageToken, "page-2")
+        let before = try await durableMessageIDs()
+        XCTAssertTrue(before.contains("first"))
+        XCTAssertFalse(before.contains("last"))
+        let cursor = await fetchAccountHistoryId()
+        XCTAssertNil(cursor)
+        let calls = apiClient.listMessagesCallCount
+        _ = try await makeOrchestrator().performSync { _, _ in }
+        XCTAssertEqual(apiClient.listMessagesCallCount - calls, 2)
+        let after = try await durableMessageIDs()
+        XCTAssertEqual(Set(after), Set(["first", "last"] + middle))
+        let finalCursor = await fetchAccountHistoryId()
+        XCTAssertEqual(finalCursor, "history-500")
+    }
+
+    private func durableMessageIDs() async throws -> [String] {
+        let context = coreDataStack.newBackgroundContext()
+        return try await context.perform {
+            let request = Message.fetchRequest()
+            request.includesPendingChanges = false
+            return try context.fetch(request).map(\.id)
+        }
+    }
+
     /// A fetch failure on page 1, a kill on page 2, and a resumed attempt
     /// whose own page is clean: the cursor must stay unset, because page 1's
     /// failure rode in the progress, and the completion retry fetches it.
@@ -537,5 +613,34 @@ final class InitialSyncScaleBoundTests: XCTestCase {
             request.fetchLimit = 1
             return (try? context.fetch(request).first)?.historyId
         }
+    }
+}
+
+/// Refuses only the save carrying the second page's staged progress.
+private final class PageCheckpointFailingContext: NSManagedObjectContext, @unchecked Sendable {
+    private(set) var failedSaves = 0
+
+    init(coordinator: NSPersistentStoreCoordinator) {
+        super.init(concurrencyType: .privateQueueConcurrencyType)
+        persistentStoreCoordinator = coordinator
+        mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+    }
+
+    required init?(coder: NSCoder) { fatalError("not supported in tests") }
+
+    override func save() throws {
+        let carriesToken = insertedObjects.union(updatedObjects).contains { object in
+            guard let checkpoint = object as? SyncCheckpoint,
+                  let json = checkpoint.pendingMessageIdsJSON,
+                  let data = json.data(using: .utf8),
+                  let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let progress = payload["progress"] as? [String: Any] else { return false }
+            return progress["nextPageToken"] as? String == "page-3"
+        }
+        if carriesToken {
+            failedSaves += 1
+            throw NSError(domain: NSCocoaErrorDomain, code: NSManagedObjectContextLockingError)
+        }
+        try super.save()
     }
 }

@@ -2,6 +2,70 @@ import XCTest
 @testable import esc_chatmail
 
 final class MessageListPaginatorTests: XCTestCase {
+    func testFetchAndProcess_250MessagesCompletesFirstPageAfter100() async throws {
+        let mailbox = FakeGmailMailbox(emailAddress: "me@example.com")
+        defer { FakeGmailURLProtocol.stopServing(mailbox) }
+        for index in 0..<250 {
+            mailbox.deliver(GmailMessageBuilder().withId("m-\(index)")
+                .withThreadId("t-\(index)").withLabels(["INBOX"])
+                .withInternalDate(Date()).build())
+        }
+        let client = GmailAPIClient(
+            tokenManager: MockTokenManager(),
+            session: FakeGmailURLProtocol.makeSession(serving: mailbox),
+            retryClock: FakeSyncClock(), serverClock: ServerClockEstimate()
+        )
+        let fetcher = await MainActor.run { MessageFetcher(apiClient: client, clock: FakeSyncClock()) }
+        var defaultPageCounts: [Int] = []
+        let defaultStream = MessageIDPageStream(query: "", messageFetcher: fetcher)
+        try await defaultStream.forEachPage { defaultPageCounts.append($0.messageIds.count) }
+        XCTAssertEqual(defaultPageCounts, [250])
+
+        let processed = Counter()
+        let pageCounts = IntCollector()
+        let result = try await MessageListPaginator.fetchAndProcess(
+            query: "", batchSize: 50, messageFetcher: fetcher
+        ) { _ in
+        } messageHandler: { messages in
+            var report = MessagePersistenceReport()
+            for message in messages {
+                await processed.increment()
+                report.record(message.id, .persisted)
+            }
+            return report
+        } pageCompletion: { _ in
+            await pageCounts.append(processed.value)
+        }
+        let counts = await pageCounts.values()
+        XCTAssertEqual(counts, [100, 200, 250])
+        XCTAssertEqual(result.totalProcessed, 250)
+        XCTAssertEqual(mailbox.requests.filter { $0.route == .listMessages }.count, 4)
+    }
+
+    func testFetchAndProcess_usesPagedListingSize() async throws {
+        let mockAPI = MockGmailAPIClient()
+        mockAPI.setMessageListWithPagination([["a"], ["b"], ["c"]], pageTokens: ["p2", "p3", nil])
+        for id in ["a", "b", "c"] {
+            mockAPI.getMessageResponses[id] = GmailMessageBuilder().withId(id).build()
+        }
+        let fetcher = await MainActor.run { MessageFetcher(apiClient: mockAPI, clock: FakeSyncClock()) }
+        let completions = Counter()
+        _ = try await MessageListPaginator.fetchAndProcess(
+            query: "after:1", batchSize: 50, messageFetcher: fetcher
+        ) { _ in
+        } messageHandler: { messages in
+            var report = MessagePersistenceReport()
+            for message in messages { report.record(message.id, .persisted) }
+            return report
+        } pageCompletion: { _ in
+            await completions.increment()
+        }
+        let count = await completions.value
+        XCTAssertEqual(mockAPI.listMessagesLastMaxResults, 100)
+        XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
+        XCTAssertEqual(count, 3)
+    }
+
     func testFetchAndProcess_streamsPagesWithoutCollectingAllIdsFirst() async throws {
         let mockAPI = MockGmailAPIClient()
         mockAPI.setMessageListWithPagination(
