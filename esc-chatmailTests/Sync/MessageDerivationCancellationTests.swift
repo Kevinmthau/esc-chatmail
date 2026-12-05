@@ -38,8 +38,7 @@ final class MessageDerivationCancellationTests: XCTestCase {
         processed.id = "cancelled-prerun"
         processed.htmlBody = "<div>Hello there</div>"
         let persister = MessagePersister(
-            messageProcessor: CancellingMessageProcessor(processedMessage: processed),
-            photoPrefetcher: { _ in }
+            messageProcessor: CancellingMessageProcessor(processedMessage: processed)
         )
         let message = GmailMessageBuilder().withId("cancelled-prerun").withBodyHtml("<div>Hello there</div>").build()
         do {
@@ -81,8 +80,7 @@ final class OversizedPreparationTests: XCTestCase {
     func testOversizedMessages_arePreparedOneAtATime_inOrder() async throws {
         let processor = OverlapRecordingProcessor()
         let persister = MessagePersister(
-            messageProcessor: processor,
-            photoPrefetcher: { _ in }
+            messageProcessor: processor
         )
         let oversized = SyncConfig.oversizedPreparationBodyBytes + 1
         let sizes = [10, oversized, oversized, 10, oversized, 10, 10, oversized, 10, 10]

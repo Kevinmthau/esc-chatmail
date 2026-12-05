@@ -215,7 +215,7 @@ final class AttachmentPreviewCloneTests: XCTestCase {
         let png = try TestImageData.encoded(as: .png, pixelSizes: [CGSize(width: 40, height: 30)])
         let messageID = "clone-inline-\(UUID().uuidString)"
 
-        try await MessagePersister(photoPrefetcher: { _ in }).createNewMessage(
+        try await MessagePersister().createNewMessage(
             makeInlineProcessedMessage(id: messageID, inlinePNG: png),
             labelIds: nil,
             myAliases: [normalizedEmail("recipient@example.com")],
@@ -238,7 +238,7 @@ final class AttachmentPreviewCloneTests: XCTestCase {
     func testInlinePartAddedToAStoredMessage_storesItsPreviewAsAClone() async throws {
         let png = try TestImageData.encoded(as: .png, pixelSizes: [CGSize(width: 40, height: 30)])
         let messageID = "clone-inline-update-\(UUID().uuidString)"
-        let persister = MessagePersister(photoPrefetcher: { _ in })
+        let persister = MessagePersister()
         let myAliases: Set<String> = [normalizedEmail("recipient@example.com")]
         try await persister.createNewMessage(
             makeInlineProcessedMessage(id: messageID, inlinePNG: nil),

@@ -217,7 +217,7 @@ final class MessageConversationRouterListTests: XCTestCase {
     // MARK: - Helpers
 
     private func makePersister() -> MessagePersister {
-        MessagePersister(photoPrefetcher: { _ in })
+        MessagePersister()
     }
 
     private func makeListArrival(

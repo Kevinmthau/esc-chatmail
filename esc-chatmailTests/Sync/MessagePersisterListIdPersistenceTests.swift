@@ -429,8 +429,7 @@ final class MessagePersisterListIdPersistenceTests: XCTestCase {
             )
         ]
         let batchPersister = MessagePersister(
-            messageProcessor: BatchStubMessageProcessor(messages: reroutedMessages),
-            photoPrefetcher: { _ in }
+            messageProcessor: BatchStubMessageProcessor(messages: reroutedMessages)
         )
         let gmailMessages = reroutedMessages.map {
             GmailMessage(
@@ -526,8 +525,7 @@ final class MessagePersisterListIdPersistenceTests: XCTestCase {
         newConversationMessage.headers.from = "Other Sender <other@example.com>"
         let batchMessages = [reroutedMessage, newConversationMessage]
         let batchPersister = MessagePersister(
-            messageProcessor: BatchStubMessageProcessor(messages: batchMessages),
-            photoPrefetcher: { _ in }
+            messageProcessor: BatchStubMessageProcessor(messages: batchMessages)
         )
 
         try await batchPersister.saveMessages(
@@ -755,8 +753,7 @@ final class MessagePersisterListIdPersistenceTests: XCTestCase {
             conversationManager: failingConversationManager,
             conversationRouter: MessageConversationRouter(
                 conversationManager: failingConversationManager
-            ),
-            photoPrefetcher: { _ in }
+            )
         )
 
         let didUpdate = await failingPersister.updateExistingMessage(
@@ -777,7 +774,7 @@ final class MessagePersisterListIdPersistenceTests: XCTestCase {
     // MARK: - Helpers
 
     private func makePersister() -> MessagePersister {
-        MessagePersister(photoPrefetcher: { _ in })
+        MessagePersister()
     }
 
     private struct DurableMessageState {

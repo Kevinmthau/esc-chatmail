@@ -2139,7 +2139,7 @@ final class ChatViewModelTests: XCTestCase {
                 .withAttachment(filename: "report.pdf", mimeType: "application/pdf", attachmentId: token, size: 5).build()
         }
         let processed = try await MessageProcessor().processGmailMessage(source("original"), myAliases: [])
-        let persister = MessagePersister(coreDataStack: deps.coreDataStack, photoPrefetcher: { _ in })
+        let persister = MessagePersister(coreDataStack: deps.coreDataStack)
         try await persister.createNewMessage(try XCTUnwrap(processed), labelIds: nil, myAliases: [], in: deps.viewContext)
         let request = Message.fetchRequest()
         request.predicate = NSPredicate(format: "id == %@", id)
@@ -2190,7 +2190,7 @@ final class ChatViewModelTests: XCTestCase {
                 id = UUID().uuidString
                 let source = equalMetadataSource(id)
                 let processed = try await MessageProcessor().processGmailMessage(source, myAliases: [])
-                let persister = MessagePersister(coreDataStack: deps.coreDataStack, photoPrefetcher: { _ in })
+                let persister = MessagePersister(coreDataStack: deps.coreDataStack)
                 try await persister.createNewMessage(try XCTUnwrap(processed), labelIds: nil, myAliases: [], in: deps.viewContext)
                 try deps.viewContext.save()
             } else {
@@ -2703,7 +2703,7 @@ final class ChatViewModelTests: XCTestCase {
 
     private func refetchForwardMessage(_ source: GmailMessage, dependencies: Dependencies) async throws {
         let processed = try await MessageProcessor().processGmailMessage(source, myAliases: [])
-        let persister = MessagePersister(coreDataStack: dependencies.coreDataStack, photoPrefetcher: { _ in })
+        let persister = MessagePersister(coreDataStack: dependencies.coreDataStack)
         let persisted = await persister.updateExistingMessage(try XCTUnwrap(processed), labelIds: nil, in: dependencies.viewContext)
         XCTAssertTrue(persisted)
         try dependencies.viewContext.save()

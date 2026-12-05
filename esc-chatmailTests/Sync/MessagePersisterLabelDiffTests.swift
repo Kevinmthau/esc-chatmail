@@ -51,8 +51,7 @@ final class MessagePersisterLabelDiffTests: XCTestCase {
             saveHTML: { _, messageId in
                 htmlWrites.record()
                 return .savedWithoutWriting(messageId: messageId)
-            },
-            photoPrefetcher: { _ in }
+            }
         )
     }
 

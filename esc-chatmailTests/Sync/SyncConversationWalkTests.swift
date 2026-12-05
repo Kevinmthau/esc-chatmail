@@ -31,8 +31,7 @@ final class SyncConversationWalkTests: XCTestCase {
         stack = TestCoreDataStack(storeKind: .sqlite)
         persister = MessagePersister(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) },
-            photoPrefetcher: { _ in }
+            saveHTML: { _, messageId in .savedWithoutWriting(messageId: messageId) }
         )
         await ModificationTracker.shared.reset()
     }
