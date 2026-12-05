@@ -10,11 +10,19 @@ final class AttachmentPathsTests: XCTestCase {
             "Attachments/remote_610b4ac33c8bef4607418237fdadf9ed91e5105e.jpg"
         )
         let stem = "remote_693936ee557763af8fc936d69b4008591918c73a"
-        for name in [stem, stem + ".jpg", stem + ".", stem + ".多字", stem + ".a.b", stem + "/", stem + ".jpg/"] {
-            let path = "Attachments/" + name
+        let paths = [
+            "Attachments/" + stem, "Attachments/" + stem + ".jpg", "Attachments/" + stem + ".",
+            "Attachments/" + stem + ".多字", "Attachments/" + stem + ".a.b",
+            "Attachments/" + stem + "/", "Attachments/" + stem + ".jpg/",
+            "Attachments/" + stem + "/.", "Attachments/" + stem + ".jpg/.",
+            "Attachments/" + stem + "/..", "Attachments//" + stem + ".jpg",
+            "Attachments/./" + stem + ".jpg", "Attachments/.jpg", "", "/"
+        ]
+        for path in paths {
             let oldStem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-            XCTAssertEqual(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), oldStem == stem, name)
+            XCTAssertEqual(AttachmentPaths.usesRemoteIdentity(path, messageId: "message-one", attachmentId: "shared-attachment"), oldStem == stem, path)
         }
+        XCTAssertTrue(AttachmentPaths.usesRemoteIdentity("Attachments/" + stem + "/.", messageId: "message-one", attachmentId: "shared-attachment"))
     }
 
     func testRemotePathsScopeReusedAttachmentIDToMessage() {

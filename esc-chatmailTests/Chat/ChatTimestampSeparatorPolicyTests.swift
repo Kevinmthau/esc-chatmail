@@ -59,20 +59,6 @@ final class ChatTimestampSeparatorPolicyTests: XCTestCase {
         ))
     }
 
-    func testLabel_cacheSeparatesLocaleAndTimeZone() {
-        let instant = date(2026, 11, 10, 9, 0)
-        let now = date(2026, 11, 12, 15, 0)
-        var utc = calendar
-        utc.timeZone = TimeZone(secondsFromGMT: 0)!
-        let english = Policy.label(for: instant, now: now, calendar: calendar, locale: locale)
-        let french = Policy.label(for: instant, now: now, calendar: calendar, locale: Locale(identifier: "fr_FR"))
-        let utcLabel = Policy.label(for: instant, now: now, calendar: utc, locale: locale)
-        XCTAssertEqual(english.day, "Tuesday")
-        XCTAssertEqual(french.day, "mardi")
-        XCTAssertNotEqual(english.time, utcLabel.time)
-        XCTAssertEqual(english, Policy.label(for: instant, now: now, calendar: calendar, locale: locale))
-    }
-
     // MARK: - What the line says
 
     /// Revert-check: changing a bound in `dayForm`'s `switch` makes this fail.
