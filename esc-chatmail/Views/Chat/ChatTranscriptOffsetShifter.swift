@@ -36,7 +36,7 @@ struct ChatTranscriptOffsetShifter: ViewModifier {
     /// A reference type held in `@State`: it is fed by per-frame geometry
     /// and scroll updates, and publishing those would invalidate the whole
     /// chat body on every scroll frame.
-    final class Tracking {
+    class Tracking {
         /// Offset in content coordinates (0 = content top). Starts at 0:
         /// `onScrollGeometryChange` reports changes only, and a transcript
         /// that never scrolled is at 0 under either initial anchor

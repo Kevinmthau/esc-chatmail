@@ -36,19 +36,32 @@ final class ChatTranscriptOffsetShifterHostedTests: XCTestCase {
         let scroll = try XCTUnwrap(findScroll(host.view))
         let actual = scroll.contentOffset.y + scroll.adjustedContentInset.top
         #endif
-        // The final platform offset must be the suppressed value. Otherwise a
-        // later delivered action could make the old implementation pass too.
-        let missedFinalOffset = model.transforms.contains { abs($0 - actual) < 1 }
-            && !model.actions.contains { abs($0 - actual) < 1 }
-        print("Offset opening: transforms=\(model.transforms), actions=\(model.actions), tracked=\(model.tracking.contentOffsetY), actual=\(actual)")
+        let suppressed = Set(model.transforms).subtracting(model.actions)
+        print("Offset opening: transforms=\(model.transforms), actions=\(model.actions), writes=\(model.tracking.writes), actual=\(actual)")
         #if os(iOS)
-        // The refusal was observed on macOS; characterize each iOS runtime without
-        // pretending that an unobserved refusal verifies the fix.
-        guard missedFinalOffset else { throw XCTSkip("This iOS runtime did not suppress an offset action") }
+        guard !suppressed.isEmpty else { throw XCTSkip("This iOS runtime did not suppress an offset action") }
         #else
-        XCTAssertTrue(missedFinalOffset, "The final offset must be a suppressed action")
+        XCTAssertFalse(suppressed.isEmpty, "The opening must reproduce a suppressed offset action")
         #endif
+
+        // A later action can correct the final offset. Look for each distinct
+        // geometry change in the shifter's writes, in order, including the
+        // intermediate values for which SwiftUI skipped the action.
+        var writes = model.tracking.writes[...]
+        for offset in model.transforms {
+            guard let index = writes.firstIndex(of: offset) else {
+                return XCTFail("Tracking missed offset \(offset). Suppressed offsets: \(suppressed.sorted())")
+            }
+            writes = writes.suffix(from: writes.index(after: index))
+        }
         XCTAssertEqual(model.tracking.contentOffsetY, actual, accuracy: 1)
+    }
+}
+
+private final class RecordingOffsetTracking: ChatTranscriptOffsetShifter.Tracking {
+    var writes: [CGFloat] = []
+    override var contentOffsetY: CGFloat {
+        didSet { writes.append(contentOffsetY) }
     }
 }
 
@@ -58,7 +71,7 @@ private final class OffsetOpeningModel: ObservableObject {
     @Published var rows: [Int] = []
     @Published var check = 0
     @Published var revealed = false
-    let tracking = ChatTranscriptOffsetShifter.Tracking()
+    let tracking = RecordingOffsetTracking()
     var transforms: [CGFloat] = []
     var actions: [CGFloat] = []
     var proxy: ScrollViewProxy?
@@ -69,6 +82,9 @@ private final class OffsetOpeningModel: ObservableObject {
     var lastNewest = false
 
     func publishRows() {
+        transforms.removeAll()
+        actions.removeAll()
+        tracking.writes.removeAll()
         phase = .awaiting
         rows = Array(0..<40)
         check += 1
@@ -175,7 +191,7 @@ private struct OffsetOpeningTranscript: View {
                     onProgrammaticScrollPhaseChange: { _ in }))
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
                     let value = geometry.contentOffset.y + geometry.contentInsets.top
-                    model.transforms.append(value)
+                    if model.transforms.last != value { model.transforms.append(value) }
                     return value
                 } action: { _, value in
                     model.actions.append(value)
