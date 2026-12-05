@@ -5,13 +5,14 @@ import Foundation
 ///
 /// Every wait the retry engine sleeps (`GmailAPIClient.performRetryingRequest`:
 /// a 429's Retry-After or doubling backoff, a 5xx's backoff, and the backoff
-/// of every retried error, the 403 Gmail names a rate limit included) is the
+/// of retried errors, the 403 Gmail names a rate limit included) is the
 /// engine's delay plus up to a quarter of it, never less: a Retry-After is the
 /// server's floor, so jitter only ever adds to it. Until 2026-11-29 the waits
 /// had no jitter at all, so callers rejected by the same burst of 429s or 5xx
 /// woke together and were rejected together again. `MessageFetcher`'s own
 /// ladder has carried 0-25% jitter since PR 451; this gives the client's engine
 /// the same.
+/// The first eligible dropped read-session GET retries without a wait.
 ///
 /// The base delay still doubles from the unjittered value, so jitter never
 /// compounds across attempts. The rate-limit tracker records the delay
