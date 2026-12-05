@@ -81,7 +81,7 @@ final class MacComposeRecipientFieldTests: XCTestCase {
     }
 
     /// Revert-check: committing the typed prefix in the suggestion button's action adds two recipients.
-    func testRecipientField_suggestionClickAfterTypedPrefix_addsOnlyTheSuggestion() throws {
+    func testRecipientField_suggestionClickAfterTypedPrefix_addsOnlyTheSuggestion() async throws {
         let (host, model) = try mount()
         defer { host.close() }
         // SwiftUI only tracks the button's mouse sequence in an ordered window. The host's
@@ -91,12 +91,10 @@ final class MacComposeRecipientFieldTests: XCTestCase {
         XCTAssertEqual(model.recipientInput, "bob@example.co")
         XCTAssertTrue(model.recipients.isEmpty)
 
-        let contact = CNMutableContact()
-        contact.givenName = "Bob"
-        contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "bob@example.com" as NSString)]
-        model.autocompleteService.clearAutocomplete()
-        model.autocompleteService.autocompleteContacts = [.init(cardIdentifier: contact.identifier, displayName: "Bob", email: "bob@example.com", imageData: nil)]
-        model.autocompleteService.showAutocomplete = true
+        model.autocompleteService.searchContacts(query: "bob@example.co")
+        await model.autocompleteService.pendingSearch?.value
+        XCTAssertEqual(model.autocompleteService.autocompleteContacts.map(\.email), ["bob@example.com"])
+        XCTAssertTrue(model.autocompleteService.showAutocomplete)
         host.settle()
 
         // The overlay anchors its first row directly below To. Use the center of the row's
@@ -138,7 +136,7 @@ final class MacComposeRecipientFieldTests: XCTestCase {
     }
 }
 
-/// A recording send coordinator, in-memory store and denied Contacts access for both
+/// A recording send coordinator and authorized synthetic Contacts store for both
 /// production compose field suites. No test requests or searches the user's contacts.
 @MainActor
 func makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator) -> ComposeViewModel {
@@ -148,9 +146,13 @@ func makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator) -> Co
         keychainService: MockKeychainService(),
         outboundMessageCoordinator: coordinator
     ).makeComposeDependencies()
-    let contacts = ContactsResolver(authorizationStatusProvider: { .denied }, notificationCenter: NotificationCenter())
-    // Searching while typing can only return empty. The suggestion test supplies its
-    // one in-memory match explicitly, regardless of Contacts permission on the host.
+    let cards = [("Bob", "bob@example.com"), ("Friend", "friend@example.com")].map { name, email in
+        let contact = CNMutableContact()
+        contact.givenName = name
+        contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: email as NSString)]
+        return contact
+    }
+    let contacts = ContactsResolver(authorizationStatusProvider: { .authorized }, contactReader: CountingContactStore(contacts: cards), notificationCenter: NotificationCenter())
     return ComposeViewModel(dependencies: ComposeDependencies(
         storage: base.storage,
         messaging: base.messaging,

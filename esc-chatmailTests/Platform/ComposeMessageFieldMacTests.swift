@@ -223,7 +223,7 @@ final class ComposeMessageFieldMacTests: XCTestCase {
         XCTAssertEqual(h.coordinator.sendCount, 0)
     }
 
-    func testCommandReturn_immediatelyAfterAutocomplete_keepsOnlyTheChosenRecipient() throws {
+    func testCommandReturn_immediatelyAfterAutocomplete_keepsOnlyTheChosenRecipient() async throws {
         let h = try mount(recipient: false)
         let to = try h.recipientField()
         XCTAssertTrue(h.host.window.makeFirstResponder(to))
@@ -231,16 +231,16 @@ final class ComposeMessageFieldMacTests: XCTestCase {
         editor.insertText("friend@example.co", replacementRange: editor.selectedRange())
         h.host.settle()
 
-        let contact = CNMutableContact()
-        contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: "friend@example.com" as NSString)]
-        let suggestion = ContactSuggestion(cardIdentifier: contact.identifier, displayName: "friend@example.com", email: "friend@example.com", imageData: nil)
-        h.model.autocompleteService.autocompleteContacts = [suggestion]
+        h.model.autocompleteService.searchContacts(query: "friend@example.co")
+        await h.model.autocompleteService.pendingSearch?.value
+        let suggestion = try XCTUnwrap(h.model.autocompleteService.autocompleteContacts.first)
+        XCTAssertEqual(suggestion.email, "friend@example.com")
         h.model.selectContact(suggestion)
         // A shortcut can arrive before the field redraws with the prefix cleared.
         let sent = expectation(description: "Chosen recipient admitted")
         h.actions.onSendSuccess = { sent.fulfill() }
         try h.commandReturn()
-        wait(for: [sent], timeout: 5)
+        await fulfillment(of: [sent], timeout: 5)
         guard case .compose(let request) = h.coordinator.lastRequest else { return XCTFail("Expected a compose send") }
         XCTAssertEqual(request.recipientEmails, ["friend@example.com"])
     }

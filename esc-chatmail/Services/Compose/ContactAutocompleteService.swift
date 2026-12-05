@@ -39,7 +39,8 @@ final class ContactAutocompleteService: ObservableObject {
         self.resolver = resolver
         contactsChangeObserver = NotificationCenter.default.publisher(for: .personDisplayInfoDidChange)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] notification in
+                guard PersonDisplayInfoChangeNotification.emails(from: notification).isEmpty else { return }
                 self?.clearAutocomplete()
                 self?.selectionInvalidated = true
                 self?.cachedPhotos = [:]

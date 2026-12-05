@@ -708,6 +708,70 @@ final class ContactsResolverTests: XCTestCase {
         #endif
     }
 
+    func testComposeSuggestions_punctuationNamesAndRawAddress() throws {
+        let mary = CNMutableContact()
+        mary.givenName = "Mary-Jane"
+        mary.emailAddresses = [CNLabeledValue(label: nil, value: "primary@example.com" as NSString), CNLabeledValue(label: nil, value: "mary-jane+work@example.com" as NSString)]
+        let oneil = CNMutableContact()
+        oneil.familyName = "O'Neil"
+        oneil.emailAddresses = [CNLabeledValue(label: nil, value: "oneil@example.com" as NSString)]
+        let curly = CNMutableContact()
+        curly.familyName = "O’Neil"
+        curly.emailAddresses = [CNLabeledValue(label: nil, value: "curly@example.com" as NSString)]
+        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [mary, oneil, curly]))
+        for query in ["Mary-Jane", "Mary-Ja", "Mary Jane"] {
+            let results = index.suggestions(matching: query)
+            XCTAssertEqual(results.map(\.email), ["primary@example.com", "mary-jane+work@example.com"], query)
+            XCTAssertEqual(results.first?.displayName, CNContactFormatter.string(from: mary, style: .fullName))
+        }
+        for query in ["O'Neil", "O’Neil", "O'Ne", "O’Ne"] {
+            XCTAssertEqual(index.suggestions(matching: query).map(\.email), ["oneil@example.com", "curly@example.com"], query)
+        }
+        XCTAssertEqual(index.suggestions(matching: "jane+work@").map(\.email), ["mary-jane+work@example.com"])
+    }
+
+    @MainActor
+    func testComposeAutocomplete_scopedDisplayUpdatesKeepVisibleAndInFlightSuggestions() async throws {
+        let store = CountingContactStore(contacts: [Self.photoCard("Alice", "alice@example.com", photo: Data([1]))])
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store))
+        service.searchContacts(query: "alice")
+        await service.pendingSearch?.value
+        let suggestion = try XCTUnwrap(service.autocompleteContacts.first)
+        PersonDisplayInfoChangeNotification.post(emails: ["other@example.com", "alice@example.com"])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(service.showAutocomplete)
+        XCTAssertEqual(service.autocompleteContacts.first?.imageData, Data([1]))
+        XCTAssertEqual(service.autocompleteContacts.first?.email, suggestion.email)
+        service.searchContacts(query: "ali")
+        PersonDisplayInfoChangeNotification.post(emails: ["other@example.com"])
+        await service.pendingSearch?.value
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["alice@example.com"])
+        PersonDisplayInfoChangeNotification.postAllChanged()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(service.showAutocomplete)
+        XCTAssertNil(service.selectContact(suggestion))
+        service.searchContacts(query: "alice")
+        await service.pendingSearch?.value
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["alice@example.com"])
+    }
+
+    @MainActor
+    func testComposeAutocomplete_scopedDisplayUpdateDoesNotCancelActiveWalk() async throws {
+        let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com")])
+        let entered = expectation(description: "walk entered")
+        let release = DispatchSemaphore(value: 0)
+        store.onEnumerate = { entered.fulfill(); release.wait() }
+        let service = ContactAutocompleteService(resolver: makeResolver(store: store))
+        service.searchContacts(query: "alice")
+        await fulfillment(of: [entered], timeout: 5)
+        PersonDisplayInfoChangeNotification.post(emails: ["alice@example.com"])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        release.signal()
+        await service.pendingSearch?.value
+        XCTAssertEqual(service.autocompleteContacts.map(\.email), ["alice@example.com"])
+        XCTAssertTrue(service.showAutocomplete)
+    }
+
     @MainActor
     func testComposeAutocomplete_supersededWalkPublishesOnlyLatestQuery() async throws {
         let store = CountingContactStore(contacts: [Self.card("Alice", "alice@example.com"), Self.card("Bob", "bob@example.com")])

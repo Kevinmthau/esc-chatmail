@@ -77,6 +77,25 @@ final class ComposeViewModelTests: XCTestCase {
         guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
         XCTAssertEqual(request.recipientEmails, ["Chosen@Example.com"])
     }
+    func testSelectPunctuatedNameSuggestion_sendsSecondListedMailbox() async throws {
+        let card = CNMutableContact()
+        card.givenName = "Mary-Jane"
+        card.emailAddresses = [CNLabeledValue(label: nil, value: "first@example.com" as NSString),
+                               CNLabeledValue(label: nil, value: "Second@Example.com" as NSString)]
+        let index = try ContactEmailIndex(generation: 0, reading: CountingContactStore(contacts: [card]))
+        let results = index.suggestions(matching: "Mary-Jane")
+        XCTAssertEqual(results.map(\.email), ["first@example.com", "Second@Example.com"])
+        let suggestion = try XCTUnwrap(results.last)
+        XCTAssertEqual(suggestion.displayName, CNContactFormatter.string(from: card, style: .fullName))
+        let coordinator = MockOutboundMessageCoordinator()
+        let model = makeSyntheticMessageViewModel(coordinator: coordinator)
+        model.selectContact(suggestion)
+        model.body = "Hello"
+        let sent = await model.send()
+        XCTAssertTrue(sent)
+        guard case .compose(let request)? = coordinator.lastRequest else { return XCTFail("Missing compose request") }
+        XCTAssertEqual(request.recipientEmails, ["Second@Example.com"])
+    }
     func testSelectSuggestion_addsTheDisplayedSecondAddress() async {
         let coordinator = MockOutboundMessageCoordinator()
         let model = makeNewMessageViewModel(coordinator: coordinator)

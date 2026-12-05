@@ -146,8 +146,9 @@ final class ContactEmailIndex {
     /// Compose keeps the spelling and order on the card, while deduplicating addresses.
     func suggestions(matching query: String) -> [ContactSuggestion] {
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        let words = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !words.isEmpty else { return [] }
+        let separators = CharacterSet.alphanumerics.union(.nonBaseCharacters).inverted
+        let words = query.components(separatedBy: separators).filter { !$0.isEmpty }
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         var nameMatches: [ContactSuggestion] = []
         var addressMatches: [ContactSuggestion] = []
         let cards = namedCardsFormattingIfNeeded()
@@ -155,7 +156,7 @@ final class ContactEmailIndex {
         guard cardWords.count == cards.count else { return [] }
         for (card, groups) in zip(cards, cardWords) {
             guard !Task.isCancelled else { return [] }
-            let matchesName = groups.contains { nameWords in
+            let matchesName = !words.isEmpty && groups.contains { nameWords in
                 return words.allSatisfy { word in
                     nameWords.contains { $0.range(of: word, options: options.union(.anchored)) != nil }
                 }
