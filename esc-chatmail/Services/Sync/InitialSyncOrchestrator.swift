@@ -473,7 +473,7 @@ final class InitialSyncOrchestrator {
     nonisolated private static func streamingProgressFraction(for checkpoint: PagedSyncCheckpoint) -> Double {
         let denominator = checkpoint.isComplete
             ? max(checkpoint.listedCount, 1)
-            : max(checkpoint.listedCount + SyncConfig.maxMessagesPerRequest, 1)
+            : max(checkpoint.listedCount + SyncConfig.pagedListingPageSize, 1)
         let progress = Double(checkpoint.processedCount) / Double(denominator)
         return min(checkpoint.isComplete ? 1.0 : 0.98, progress)
     }
