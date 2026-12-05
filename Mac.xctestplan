@@ -53,6 +53,7 @@
         "ChatTranscriptRunPolicyTests",
         "ChatTranscriptTextSizeFollowPolicyTests",
         "ChatViewExitTests",
+        "ClassifierNeedleSearchTests",
         "ComposeMessageFieldMacTests",
         "ContactsAppLinkTests",
         "ConversationRowAccessibilityPolicyTests",
