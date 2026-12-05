@@ -33,12 +33,21 @@ extension EmailDocument {
     static func scanReferencedContentIDs(
         in html: String,
         terminators: Set<Character> = CIDScanTerminators.attribute,
+        onFoundationSearch: (() -> Void)? = nil,
         handle: (_ contentID: String, _ valueStart: String.Index) -> Void
     ) {
+        guard html.utf8.withContiguousStorageIfAvailable({ bytes in
+            bytes.count >= 4 && (0...(bytes.count - 4)).contains { index in
+                (bytes[index] | 32) == 99 && (bytes[index + 1] | 32) == 105 &&
+                (bytes[index + 2] | 32) == 100 && bytes[index + 3] == 58
+            }
+        }) != false else { return }
         let cidScheme = "cid:"
         var searchRange = html.startIndex..<html.endIndex
 
-        while let cidRange = html.range(of: cidScheme, options: .caseInsensitive, range: searchRange) {
+        while true {
+            onFoundationSearch?()
+            guard let cidRange = html.range(of: cidScheme, options: .caseInsensitive, range: searchRange) else { break }
             let valueStart = cidRange.upperBound
             var valueEnd = valueStart
             while valueEnd < html.endIndex, !terminators.contains(html[valueEnd]) {

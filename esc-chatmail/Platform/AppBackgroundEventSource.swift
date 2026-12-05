@@ -7,7 +7,7 @@ import Foundation
 /// Delivers the app's entry into the background and its return on the main actor:
 /// `UIApplication.didEnterBackgroundNotification` and `willEnterForegroundNotification` on iOS. On
 /// the Mac it delivers nothing: a Mac app in the background is still on screen, and its pool is
-/// released when its chat closes and under memory pressure instead
+/// released after an idle delay, when its chat closes, and under memory pressure
 /// (`FullEmailWebViewManager.releaseIdleWebViews`).
 ///
 /// `@unchecked Sendable`: `start` runs on the main actor, and `stop` from `start` or the owner's

@@ -13,6 +13,48 @@ import XCTest
 /// them.
 @MainActor
 final class FullEmailWebViewManagerIdleReleaseTests: XCTestCase {
+    func testHandedOverView_idleDelayPasses_isReleasedAndPayloadKept() async throws {
+        let fixture = FullEmailWebViewPoolFixture(idleSleep: { true })
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: simpleHTML(title: "Idle"))
+        let view = try await fixture.handOver(prepared)
+        await fixture.manager.waitForIdleReleaseForTesting()
+        XCTAssertNil(view.superview)
+        XCTAssertTrue(fixture.manager.hasPreparedPayloadForTesting(messageId: prepared.messageId))
+    }
+
+    func testCheckin_afterAReopen_restartsTheIdleDelay() async throws {
+        let fixture = FullEmailWebViewPoolFixture(idleSleep: { true })
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: simpleHTML(title: "Reopen"))
+        let view = try await fixture.handOver(prepared)
+        XCTAssertNotNil(fixture.checkout(prepared))
+        await fixture.manager.waitForIdleReleaseForTesting()
+        XCTAssertTrue(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
+        XCTAssertTrue(fixture.manager.checkin(messageId: prepared.messageId, webView: view))
+        await fixture.manager.waitForIdleReleaseForTesting()
+        XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
+    }
+
+    func testClearForAccountTransition_pendingIdleRelease_isCancelledAndAwaited() async throws {
+        let entered = expectation(description: "idle sleep entered")
+        let state = IdleSleepState()
+        let fixture = FullEmailWebViewPoolFixture(idleSleep: {
+            entered.fulfill()
+            let result = await Task.sleepUnlessCancelled(nanoseconds: 120_000_000_000)
+            await state.finish()
+            return result
+        })
+        defer { fixture.remove(); fixture.manager.reopenAccountWork() }
+        let prepared = try await fixture.prepare(html: simpleHTML(title: "Account"))
+        try await fixture.handOver(prepared)
+        await fulfillment(of: [entered], timeout: 5)
+        await fixture.manager.clearForAccountTransition()
+        let finished = await state.finished
+        XCTAssertTrue(finished, "Account transition awaits the cancelled sleep")
+        XCTAssertFalse(fixture.manager.hasPreparedPayloadForTesting(messageId: prepared.messageId))
+    }
+
     /// Idle views go, payloads stay, and a remote-image fallback post afterwards prepares the
     /// payload again and builds no view. The pooled view is one a reader handed over as it closed,
     /// the only way the app makes one.
@@ -133,3 +175,8 @@ final class FullEmailWebViewManagerIdleReleaseTests: XCTestCase {
     }
 }
 
+
+private actor IdleSleepState {
+    private(set) var finished = false
+    func finish() { finished = true }
+}

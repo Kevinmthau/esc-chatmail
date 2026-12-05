@@ -21,6 +21,20 @@ import CoreData
 /// --performance`.
 @MainActor
 final class PerformanceRegressionTests: XCTestCase {
+    func testPerformance_referencedContentIDs_largeNewsletter() {
+        let html = PerformanceFixtureFactory.largeNewsletterHTML()
+        measure { _ = EmailDocument.referencedContentIDs(in: html) }
+    }
+
+    func testPerformance_fullEmailWarm_secondWarmOfLargeNewsletter() async throws {
+        let fixture = FullEmailWebViewPoolFixture()
+        defer { fixture.remove() }
+        let prepared = try await fixture.prepare(html: PerformanceFixtureFactory.largeNewsletterHTML())
+        measureAsync(metrics: [XCTClockMetric()], options: makePerformanceOptions(iterationCount: 3), timeout: 30) {
+            await fixture.manager.warm(request: prepared.request, message: nil)
+        }
+    }
+
     func testPerformance_previewScalingWrapperOneMegabyte() {
         let html = "<html><head></head><body>" + String(repeating: "a", count: 1_000_000) + "</body></html>"
         measure { _ = HTMLPreviewScalingWrapper.wrap(html, scale: 0.5) }
