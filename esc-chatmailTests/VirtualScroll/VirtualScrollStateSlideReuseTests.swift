@@ -31,6 +31,90 @@ final class VirtualScrollStateSlideReuseTests: XCTestCase {
 
     // MARK: - Sliding replace
 
+    func testFaultedWindowRow_isFetchedBeforeMapping() async throws {
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let message = messages[1]
+        state.invalidateCachedRows(for: [message.objectID])
+        viewContext.refresh(message, mergeChanges: false)
+        XCTAssertTrue(message.isFault)
+        viewContext.resetRecordedFetches()
+
+        XCTAssertEqual(state.rowForGrouping(atAbsoluteIndex: 1)?.objectID, message.objectID)
+        XCTAssertEqual(viewContext.messageFetches.compactMap(\.selfInIDCount), [1])
+    }
+
+    func testCachedRowLookup_preservesPendingInsertAndUpdate() async throws {
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let conversation = try XCTUnwrap(messages[0].conversation)
+        let inserted = makeMessage(id: "pending", date: 4, conversation: conversation)
+        messages[0].subject = "pending update"
+        state.invalidateCachedRows(for: [messages[0].objectID])
+
+        XCTAssertEqual(state.resolveCachedRow(for: inserted.objectID)?.subject, "pending")
+        XCTAssertEqual(state.resolveCachedRow(for: messages[0].objectID)?.subject, "pending update")
+    }
+
+    func testRemovedWindowRow_doesNotGroupWithItsReplacement() async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        viewContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let removedID = messages[1].objectID
+        state.cleanup()
+        let service = GmailSendService(viewContext: viewContext)
+        _ = service.rollbackOptimisticMessageBeforeTransmission(
+            byID: "virtual-scroll-01", fallbackAttachmentReferences: []
+        )
+        state.invalidateCachedRows(for: [removedID])
+
+        XCTAssertNil(state.rowForGrouping(atAbsoluteIndex: 1))
+        XCTAssertFalse(state.resolveCachedRows(for: [removedID]).contains { $0.objectID == removedID })
+    }
+
+    /// A stale window can still name the optimistic row after its rollback has
+    /// removed it from SQLite. Core Data can register a fault for that ID even
+    /// though there is no source row; firing it through the mapper traps while
+    /// bridging the required date. Exercise the cache lookup independently of
+    /// the grouping fallback, which must not hide a regression in the lookup.
+    func testRolledBackMessage_registeredFaultHasNoSource_rowLookupReturnsNil() async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        viewContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        let (state, messages) = try await makeLoadedState(messageCount: 3)
+        defer { state.cleanup() }
+        let removedID = messages[1].objectID
+        state.cleanup()
+        let service = GmailSendService(viewContext: viewContext)
+        _ = service.rollbackOptimisticMessageBeforeTransmission(
+            byID: "virtual-scroll-01", fallbackAttachmentReferences: []
+        )
+
+        let background = stack.newBackgroundContext()
+        let sourceCount = try await background.perform {
+            let request = NSFetchRequest<Message>(entityName: "Message")
+            request.predicate = NSPredicate(format: "SELF IN %@", [removedID])
+            return try background.count(for: request)
+        }
+        XCTAssertEqual(sourceCount, 0)
+        XCTAssertEqual(state.messageWindow?.messageIDs[1], removedID)
+
+        // Drop the deleted registered instance, then recreate the stale fault
+        // a view-context lookup can hold during reconciliation.
+        viewContext.reset()
+        let fault = try XCTUnwrap(viewContext.object(with: removedID) as? Message)
+        XCTAssertEqual(fault.objectID, removedID)
+        XCTAssertTrue(fault.isFault)
+        XCTAssertFalse(fault.isDeleted)
+        guard sourceCount == 0, fault.isFault, !fault.isDeleted else { return }
+        state.invalidateCachedRows(for: [removedID])
+        viewContext.resetRecordedFetches()
+
+        XCTAssertNil(state.resolveCachedRow(for: removedID))
+        XCTAssertEqual(viewContext.messageFetches.compactMap(\.selfInIDCount), [1])
+        XCTAssertNil(state.resolvedRowsByID[removedID])
+    }
+
     /// A slide from 0..<3 to 2..<7 holds row 2 already: only rows 3..<7 are
     /// fetched and mapped, in one `SELF IN` of their four IDs.
     ///
