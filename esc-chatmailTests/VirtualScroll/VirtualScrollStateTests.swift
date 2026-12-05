@@ -183,6 +183,108 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertTrue(state.committedMergedDeletionIDs.isEmpty)
     }
 
+    func testMergedEchoWithLocalDeletion_automaticReconciliationUsesViewContext() async throws {
+        try await exerciseMergedEchoWithLocalDeletion(localDeletion: true, deferred: false)
+    }
+
+    func testMergedEchoWithLocalDeletion_deferredLatestReplayUsesViewContext() async throws {
+        try await exerciseMergedEchoWithLocalDeletion(localDeletion: true, deferred: true)
+    }
+
+    func testMergedEchoWithoutLocalDeletion_deferredLatestReplayUsesPageLoader() async throws {
+        try await exerciseMergedEchoWithLocalDeletion(localDeletion: false, deferred: true)
+    }
+
+    private func exerciseMergedEchoWithLocalDeletion(localDeletion: Bool, deferred: Bool) async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        let recording = MainQueueFetchRecordingContext.make(retiredWith: stack)
+        viewContext = recording
+        recording.automaticallyMergesChangesFromParent = true
+        let (conversation, messages) = try makeConversationWithMessages(count: 5)
+        let optimistic = messages[4]
+        optimistic.isFromMe = true
+        optimistic.messageId = MimeBuilder.messageId(forOptimisticMessageID: UUID().uuidString)
+        try viewContext.save()
+        let optimisticID = optimistic.objectID
+        let locallyDeletedID = messages[3].objectID
+        let conversationID = conversation.objectID
+        let stack = self.stack!
+        let recorder = RangeRecorder()
+        let gates = PageLoadGates()
+        await gates.open(1) // Initial page; the second page is the in-flight latest load.
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, objectID, context in
+            await recorder.record(range)
+            if !range.isEmpty {
+                let call = await gates.arrive()
+                while call == 2, await !gates.isOpen(call), !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            }
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: objectID, in: context
+            )
+        }
+        let state = VirtualScrollState(conversationId: conversation.id.uuidString,
+            initialWindowPosition: .end, viewContext: recording,
+            makeBackgroundContext: { stack.newBackgroundContext() }, pageLoader: loader)
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == 5 && !state.isLoadingMore }
+        var inFlight: Task<Bool, Never>?
+        if deferred {
+            inFlight = Task { await state.loadLatestWindow(datasetRetryAttemptsRemaining: 0) }
+            await waitUntilArrivedPageLoads(2, in: gates)
+        }
+        if localDeletion {
+            recording.delete(messages[3])
+            recording.processPendingChanges()
+            if !deferred {
+                await waitUntil { !state.visibleMessages.contains { $0.objectID == locallyDeletedID } && !state.isLoadingMore }
+                await state.taskManager.waitForCompletion(of: state.datasetReconcileTaskKey)
+            }
+        }
+        let before = await recorder.snapshot().count
+        recording.resetRecordedFetches()
+        let background = stack.newBackgroundContext()
+        let echoID = try await background.perform {
+            let conversation = try background.existingObject(with: conversationID) as! Conversation
+            let old = try background.existingObject(with: optimisticID) as! Message
+            let header = old.messageId
+            background.delete(old)
+            let echo = MessageBuilder().withId("synthetic-deferred-echo")
+                .withDate(Date(timeIntervalSince1970: 4)).inConversation(conversation)
+                .fromMe().build(in: background)
+            echo.messageId = header
+            try background.save()
+            return echo.objectID
+        }
+        await waitUntil { state.committedMergedDeletionIDs.contains(optimisticID) }
+        XCTAssertTrue(recording.deletedObjects.contains { $0.objectID == optimisticID })
+        if localDeletion {
+            XCTAssertTrue(recording.deletedObjects.contains { $0.objectID == locallyDeletedID })
+            XCTAssertFalse(state.committedMergedDeletionIDs.contains(locallyDeletedID))
+            XCTAssertTrue(state.hasUnsavedMessageChangesInConversation)
+        }
+        if deferred {
+            await waitUntil { state.needsDatasetReconciliationAfterCurrentLoad }
+            await gates.open(2)
+            _ = await inFlight?.value
+        }
+        await waitUntil { state.visibleMessages.contains { $0.objectID == echoID } &&
+            !state.visibleMessages.contains { $0.objectID == optimisticID } && !state.isLoadingMore }
+        await state.taskManager.waitForCompletion(of: state.datasetReconcileTaskKey)
+        XCTAssertEqual(state.visibleMessages.count, localDeletion ? 4 : 5)
+        if localDeletion {
+            XCTAssertFalse(state.visibleMessages.contains { $0.objectID == locallyDeletedID })
+            XCTAssertTrue(recording.messageFetches.contains { !$0.predicate.contains("SELF IN") },
+                          "The mixed deletion must read the pending view-context page")
+        } else {
+            let after = await recorder.snapshot().count
+            XCTAssertGreaterThanOrEqual(after - before, 2, "The saved deferred replay must read count and page through the loader")
+            XCTAssertFalse(recording.messageFetches.contains { !$0.predicate.contains("SELF IN") },
+                           "A saved replay must not fetch a view-context page")
+        }
+    }
+
     func testReconcileWindowAfterDatasetMutation_existingOptimisticEcho_readsPageLoader() async throws {
         stack = TestCoreDataStack(storeKind: .sqlite)
         let recordingContext = MainQueueFetchRecordingContext.make(retiredWith: stack)
