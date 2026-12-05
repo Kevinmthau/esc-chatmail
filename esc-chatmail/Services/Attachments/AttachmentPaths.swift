@@ -141,13 +141,27 @@ struct AttachmentPaths {
         attachmentId: String
     ) -> Bool {
         guard let relativePath else { return false }
+        let identity = remoteStorageIdentifier(messageId: messageId, attachmentId: attachmentId)
+        if isCanonicalRemotePath(relativePath, identity: identity) { return true }
         let filename = URL(fileURLWithPath: relativePath)
             .deletingPathExtension()
             .lastPathComponent
-        return filename == remoteStorageIdentifier(
-            messageId: messageId,
-            attachmentId: attachmentId
-        )
+        return filename == identity
+    }
+
+    /// The exact generated folders and identity, followed by a nonempty ASCII extension.
+    /// Everything else must retain Foundation's historical path interpretation.
+    static func isCanonicalRemotePath(_ path: String, identity: String) -> Bool {
+        for folder in [attachmentsFolder, previewsFolder] {
+            let prefix = "\(folder)/\(identity)."
+            if path.hasPrefix(prefix) {
+                let ext = path.dropFirst(prefix.count)
+                return !ext.isEmpty && ext.utf8.allSatisfy {
+                    (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                }
+            }
+        }
+        return false
     }
 
     /// Whether a stored attachment path is safe to read for the supplied
