@@ -202,6 +202,58 @@ final class AppTerminationWaitTests: XCTestCase {
         XCTAssertEqual(recorder.outcome, .finished)
     }
 
+    /// Preparation starts before its eventual draft save, and remains counted until the
+    /// handoff ends. A save already in flight continues to hold the same termination wait.
+    /// Revert-check: stop registering a write in `beginPastedPicturePreparation`.
+    func testWaitForOutstandingWork_pastedPicturePreparationAndSave_finishesAfterBoth() async {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let directory = ChatReplyComposerDirectory()
+        let tracker = directory.draftWriteTracker
+        directory.beginPastedPicturePreparation(for: conversation.objectID)
+        directory.beginPastedPicturePreparation(for: conversation.objectID)
+        XCTAssertEqual(tracker.outstandingWriteCount, 1)
+        guard tracker.hasOutstandingWrites else { return }
+        let returned = expectation(description: "quit wait returned")
+        let recorder = OutcomeRecorder()
+        Task { @MainActor in
+            recorder.outcome = await AppTerminationWait.waitForOutstandingWork(
+                sends: OutboundTaskRegistry(admissionOpen: true), draftWrites: tracker,
+                storeUpdates: Self.idleStoreUpdates(), timeout: 10, clock: NeverFiringSyncClock()
+            )
+            returned.fulfill()
+        }
+        await waitUntil { tracker.idleWaiterCount == 1 }
+        let save = tracker.beginWrite()
+        directory.endPastedPicturePreparation(for: conversation.objectID)
+        XCTAssertEqual(tracker.outstandingWriteCount, 1)
+        XCTAssertNil(recorder.outcome)
+        save.end()
+        await fulfillment(of: [returned], timeout: 2)
+        XCTAssertEqual(recorder.outcome, .finished)
+        directory.endPastedPicturePreparation(for: conversation.objectID)
+        XCTAssertEqual(tracker.outstandingWriteCount, 0)
+    }
+
+    func testPastedPicturePreparations_onDifferentChats_remainIndependentlyCounted() async {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let first = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let second = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let directory = ChatReplyComposerDirectory()
+        let tracker = directory.draftWriteTracker
+        directory.beginPastedPicturePreparation(for: first.objectID)
+        directory.beginPastedPicturePreparation(for: second.objectID)
+        XCTAssertEqual(tracker.outstandingWriteCount, 2)
+        guard tracker.outstandingWriteCount == 2 else { return }
+        directory.endPastedPicturePreparation(for: first.objectID)
+        directory.endPastedPicturePreparation(for: first.objectID)
+        XCTAssertEqual(tracker.outstandingWriteCount, 1)
+        directory.endPastedPicturePreparation(for: second.objectID)
+        XCTAssertFalse(tracker.hasOutstandingWrites)
+    }
+
     /// A send's release schedules a draft save while the send is still
     /// outstanding (`ChatViewModel.sendReply`'s deferred save): the quit
     /// must wait for that save too, though no draft write was outstanding

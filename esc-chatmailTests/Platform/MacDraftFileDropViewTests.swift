@@ -1201,6 +1201,71 @@ final class MacDraftFileDropViewTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
     }
 
+    func testPaste_quitWaitsForHeldEncodingAndOwnedHandoff() async throws {
+        let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [CGSize(width: 24, height: 16)])
+        let imageDirectory = try makePasteDirectory()
+        defer { try? FileManager.default.removeItem(at: imageDirectory) }
+        let copied = pasteboard(image: (.tiff, tiff))
+        defer { copied.releaseGlobally() }
+        let harness = try Harness(window: try makeTestHostWindow())
+        defer { harness.close() }
+        let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: imageDirectory, refusals: PasteRefusals())
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let directory = ChatReplyComposerDirectory()
+        let tracker = directory.draftWriteTracker
+        let begin = harness.dropView.beginPreparingPastedPictures
+        let end = harness.dropView.endPreparingPastedPictures
+        harness.dropView.beginPreparingPastedPictures = {
+            directory.beginPastedPicturePreparation(for: conversation.objectID)
+            begin()
+        }
+        harness.dropView.endPreparingPastedPictures = {
+            end()
+            directory.endPastedPicturePreparation(for: conversation.objectID)
+        }
+        let gate = PasteEncodingGate()
+        textView.reencodePastedPicture = { gate.run($0) }
+        let handoffGate = SingleFireContinuationGate<Bool>()
+        var handoffStarted = false
+        defer { gate.release.signal(); handoffGate.resume(returning: true) }
+        harness.dropView.onPreparedPasteImageFiles = { files, _ in
+            handoffStarted = true
+            _ = await withCheckedContinuation { continuation in
+                if let value = handoffGate.install(continuation) {
+                    continuation.resume(returning: value)
+                }
+            }
+            PastedImageFile.remove(files)
+            return true
+        }
+        XCTAssertTrue(textView.answerPaste())
+        XCTAssertEqual(tracker.outstandingWriteCount, 1)
+        var quitFinished = false
+        let quit = Task { @MainActor in await tracker.waitUntilIdle(); quitFinished = true }
+        for _ in 0..<500 {
+            if tracker.idleWaiterCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(tracker.idleWaiterCount, 1)
+        XCTAssertFalse(quitFinished)
+        gate.release.signal()
+        for _ in 0..<500 {
+            if handoffStarted { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(handoffStarted)
+        XCTAssertEqual(tracker.outstandingWriteCount, 1)
+        XCTAssertFalse(quitFinished)
+        handoffGate.resume(returning: true)
+        await textView.pastedPictureTask?.value
+        await quit.value
+        XCTAssertTrue(quitFinished)
+        XCTAssertEqual(tracker.outstandingWriteCount, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: imageDirectory.path), [])
+    }
+
     func testPaste_accountClose_drainsPreparationAndRefusesFiles() async throws {
         try await checkAccountClose(reopen: false)
     }
@@ -1221,6 +1286,20 @@ final class MacDraftFileDropViewTests: XCTestCase {
         let textView = try harness.replyTextView(pastingFrom: copied, imageDirectory: directory, refusals: refusals)
         let gate = PasteEncodingGate()
         let registry = AttachmentAccountWorkRegistry()
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let conversation = ConversationBuilder().visible().recentlyActive().build(in: context)
+        let directory = ChatReplyComposerDirectory()
+        let begin = harness.dropView.beginPreparingPastedPictures
+        let end = harness.dropView.endPreparingPastedPictures
+        harness.dropView.beginPreparingPastedPictures = {
+            directory.beginPastedPicturePreparation(for: conversation.objectID)
+            begin()
+        }
+        harness.dropView.endPreparingPastedPictures = {
+            end()
+            directory.endPastedPicturePreparation(for: conversation.objectID)
+        }
         textView.pastedPictureRegistry = registry
         textView.reencodePastedPicture = { data in
             let encoded = gate.run(data)
@@ -1229,6 +1308,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         }
         XCTAssertTrue(textView.answerPaste())
         XCTAssertEqual(registry.activeOperationCount, 1)
+        XCTAssertEqual(directory.draftWriteTracker.outstandingWriteCount, 1)
         while gate.wasMainThread == nil { await Task.yield() }
         var drainReturned = false
         let drain = Task { await registry.cancelAndAwaitAll(); drainReturned = true }
@@ -1239,6 +1319,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
         await drain.value
         await textView.pastedPictureTask?.value
         XCTAssertEqual(registry.activeOperationCount, 0)
+        XCTAssertFalse(directory.draftWriteTracker.hasOutstandingWrites)
         if reopen { XCTAssertTrue(registry.reopenAdmission()) }
         XCTAssertFalse(harness.model.preparing)
         XCTAssertTrue(harness.model.pastedImageFiles.isEmpty)

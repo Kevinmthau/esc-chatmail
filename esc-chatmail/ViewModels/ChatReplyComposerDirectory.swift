@@ -133,7 +133,9 @@ final class ChatReplyComposerDirectory {
     private typealias Presentation = (generation: UInt64, composer: () -> ChatViewModel?)
 
     private var nextGeneration: UInt64 = 0
-    private var preparingPastedPictures: Set<NSManagedObjectID> = []
+    /// Counts preparation through its draft save or refusal, so quit waits even
+    /// before a save exists. One paste is admitted per conversation at a time.
+    private var preparingPastedPictures: [NSManagedObjectID: ReplyDraftWriteTracker.Write] = [:]
     /// Held weakly, like the presented composers: an owner whose screen is
     /// gone lives only as long as its queued save or its send.
     private var draftOwners: [NSManagedObjectID: Presentation] = [:]
@@ -164,19 +166,21 @@ final class ChatReplyComposerDirectory {
         let presentation: Presentation = (nextGeneration, { [weak composer] in composer })
         draftOwners[conversationObjectID] = presentation
         presentedComposers[conversationObjectID] = presentation
-        if preparingPastedPictures.contains(conversationObjectID) {
+        if preparingPastedPictures[conversationObjectID] != nil {
             composer.composerState.isPreparingPastedPictures = true
         }
         return presentation.generation
     }
 
     func beginPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
-        preparingPastedPictures.insert(conversationObjectID)
+        guard preparingPastedPictures[conversationObjectID] == nil else { return }
+        preparingPastedPictures[conversationObjectID] = draftWriteTracker.beginWrite()
     }
 
     func endPastedPicturePreparation(for conversationObjectID: NSManagedObjectID) {
-        preparingPastedPictures.remove(conversationObjectID)
+        let preparation = preparingPastedPictures.removeValue(forKey: conversationObjectID)
         draftOwners[conversationObjectID]?.composer()?.composerState.isPreparingPastedPictures = false
+        preparation?.end()
     }
 
     /// The composer left the screen. It stays the draft owner until another

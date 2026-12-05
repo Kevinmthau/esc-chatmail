@@ -247,10 +247,10 @@ final class MacReplyTextView: NSTextView {
             guard let admission = registry.captureAdmissionToken() else { return false }
             chatDropView.beginPreparingPastedPictures()
             let deliver: @MainActor ([PastedImageFile]?, AttachmentAccountWorkGeneration) async -> Void = { [weak pasteWindow = window] files, generation in
-                guard let files else { end(); refuse(); return }
+                guard let files else { refuse(); end(); return }
                 guard generation.isActive, let pasteWindow, pasteWindow.attachedSheet == nil else {
                     PastedImageFile.remove(files)
-                    end(); refuse(); return
+                    refuse(); end(); return
                 }
                 let accepted: Bool
                 if let preparedHandler {
@@ -259,11 +259,11 @@ final class MacReplyTextView: NSTextView {
                     end()
                     accepted = generation.isActive && handler(files)
                 }
-                if preparedHandler != nil { end() }
                 if !accepted {
                     PastedImageFile.remove(files)
                     refuse()
                 }
+                if preparedHandler != nil { end() }
             }
             guard let work = registry.startDetachedOperation(for: admission, { generation in
                 let files = generation.isActive

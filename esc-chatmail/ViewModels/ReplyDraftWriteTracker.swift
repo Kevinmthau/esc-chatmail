@@ -16,7 +16,8 @@ import Foundation
 /// (`ChatReplyComposerDirectory.flushPresentedDraftsForTermination`).
 ///
 /// It only counts and waits. Nothing here writes a draft, takes the gate or
-/// touches a send.
+/// touches a send. An accepted pasted-picture preparation is also counted from
+/// admission until its import, draft save, or refusal and cleanup have finished.
 @MainActor
 final class ReplyDraftWriteTracker {
     /// One counted write. `end()` is idempotent.

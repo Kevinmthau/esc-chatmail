@@ -29,7 +29,13 @@ import CoreData
         try await exerciseLifecycle(switchChat: true, reopenBeforeDelivery: true)
     }
 
-    private func exerciseLifecycle(switchChat: Bool, reopenBeforeDelivery: Bool) async throws {
+    func testQuitWaitsUntilPreparedPictureIsSaved() async throws {
+        try await exerciseLifecycle(switchChat: true, reopenBeforeDelivery: true, checkQuit: true)
+    }
+
+    private func exerciseLifecycle(
+        switchChat: Bool, reopenBeforeDelivery: Bool, checkQuit: Bool = false
+    ) async throws {
         let stack = TestCoreDataStack(automaticallyMergesChanges: true, storeKind: .sqlite)
         let core = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
         let token = MockTokenManager(), keychain = MockKeychainService()
@@ -64,6 +70,11 @@ import CoreData
         let file = try PastedImageFile.write(png, fileExtension: "png", in: folder)
         try await Task.sleep(for: .milliseconds(100))
         a.beginPastedPicturePreparation()
+        var quitFinished = false
+        let quit: Task<Void, Never>? = checkQuit ? Task { @MainActor in
+            await directory.draftWriteTracker.waitUntilIdle()
+            quitFinished = true
+        } : nil
         if switchChat {
             host.rootView = view(b)
             host.view.setNeedsLayout(); host.view.layoutIfNeeded()
@@ -85,7 +96,13 @@ import CoreData
             accepted = await a.importPreparedPastedImages([file], generation: generation)
         })
         await operation.value
+        if checkQuit {
+            XCTAssertTrue(directory.draftWriteTracker.hasOutstandingWrites)
+            XCTAssertFalse(quitFinished)
+        }
         a.endPastedPicturePreparation()
+        await quit?.value
+        if checkQuit { XCTAssertTrue(quitFinished) }
         XCTAssertTrue(accepted)
         XCTAssertFalse(currentA?.composerState.isPreparingPastedPictures ?? false)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
