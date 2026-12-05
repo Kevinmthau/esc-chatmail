@@ -172,7 +172,7 @@ enum HTMLPreviewSnapshotImageOutcomeScript {
         """
         (function(captureWidth, captureHeight) {
             var limit = 256;
-            var outcome = { incomplete: [], cids: [], truncated: false };
+            var outcome = { incomplete: [], cids: [], pending: false, truncated: false };
             function push(list, value) {
                 if (list.length >= limit) { outcome.truncated = true; return; }
                 list.push(value);
@@ -230,6 +230,9 @@ enum HTMLPreviewSnapshotImageOutcomeScript {
             for (var i = 0; i < images.length; i++) {
                 var image = images[i];
                 if (!image.getAttribute('src') && !image.currentSrc) { continue; }
+                // A pending zero-size or CID image is not covered by the broken-image size floor.
+                if (!image.complete && image.getClientRects().length > 0 &&
+                    image.getBoundingClientRect().top < captureHeight) { outcome.pending = true; }
                 // The image's own rect first: one outside the capture reads no ancestor.
                 var rect = image.getBoundingClientRect();
                 if (!isInCapture(rect.left, rect.top, rect.right, rect.bottom)) { continue; }
@@ -270,11 +273,13 @@ struct HTMLPreviewSnapshotImageOutcome: Equatable, Sendable {
     let capturedCIDSources: [String]
     /// A list reached the script's limit, so the outcome is not known whole.
     let isTruncated: Bool
+    let hasPendingImages: Bool
 
-    init(incompleteSources: [String], capturedCIDSources: [String], isTruncated: Bool) {
+    init(incompleteSources: [String], capturedCIDSources: [String], isTruncated: Bool, hasPendingImages: Bool = false) {
         self.incompleteSources = incompleteSources
         self.capturedCIDSources = capturedCIDSources
         self.isTruncated = isTruncated
+        self.hasPendingImages = hasPendingImages
     }
 
     /// Reads the script's result; nil for anything else, which the caller reads as incomplete.
@@ -287,7 +292,8 @@ struct HTMLPreviewSnapshotImageOutcome: Equatable, Sendable {
         self.init(
             incompleteSources: incomplete,
             capturedCIDSources: cids,
-            isTruncated: (dictionary["truncated"] as? Bool) ?? true
+            isTruncated: (dictionary["truncated"] as? Bool) ?? true,
+            hasPendingImages: (dictionary["pending"] as? Bool) ?? false
         )
     }
 
@@ -337,7 +343,7 @@ struct HTMLPreviewSnapshotImageOutcome: Equatable, Sendable {
     /// (`couldLoadAtALaterRender`) and no `cid:` image in the capture is one the scheme handler
     /// could not supply for now (`CIDSchemeHandler.unavailableContentIDs`).
     func isComplete(unavailableContentIDs: Set<String>) -> Bool {
-        guard !isTruncated else { return false }
+        guard !isTruncated, !hasPendingImages else { return false }
         if incompleteSources.contains(where: Self.couldLoadAtALaterRender) {
             return false
         }

@@ -422,9 +422,15 @@ final class EmailPreviewSnapshotRenderer: EmailPreviewSnapshotRendering {
                 throw EmailPreviewSnapshotRenderError.networkRulesPending
             }
             try Task.checkCancellation()
+            let source = request.html
+            let markedHTML = await Task.detached(priority: .userInitiated) {
+                EmailPreviewSnapshotLazyImageMarker.mark(source)
+            }.value
+            try Task.checkCancellation()
             let session = try EmailPreviewSnapshotRenderSession(
                 request: request,
-                networkRules: networkRules
+                networkRules: networkRules,
+                snapshotHTML: markedHTML
             )
             return try await withTaskCancellationHandler {
                 try await session.render()
@@ -461,10 +467,13 @@ enum EmailPreviewSnapshotSettlePolicy {
         firstHeight < HTMLPreviewSizing.maximumPreviewHeight || hasWorkInFlight
     }
 
-    static let workInFlightScript = """
-    Array.from(document.images).some(image => !image.complete) ||
-        document.getAnimations().some(animation => animation.playState === 'running')
+    static let pendingVisibleImagesScript = """
+    Array.from(document.images).some(image => (image.currentSrc || image.getAttribute('src')) &&
+        !image.complete && image.getClientRects().length > 0 &&
+        image.getBoundingClientRect().top < window.innerHeight)
     """
+
+    static let workInFlightScript = "(\(pendingVisibleImagesScript)) || document.getAnimations().some(animation => animation.playState === 'running')"
 }
 
 @MainActor
@@ -480,6 +489,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     private var didComplete = false
     private let scale: CGFloat
     private let settleSleep: (UInt64) async throws -> Void
+    private let snapshotHTML: String
 
     var scaleForTesting: CGFloat {
         scale
@@ -488,6 +498,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     init(
         request: EmailPreviewSnapshotRequest,
         networkRules: EmailWebContentNetworkRules? = nil,
+        snapshotHTML: String? = nil,
         settleSleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) throws {
         guard request.containerWidth > 1 else {
@@ -496,6 +507,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
         self.request = request
         self.settleSleep = settleSleep
+        self.snapshotHTML = snapshotHTML ?? request.html
         // The width estimate is three regex passes over the whole HTML; the pipeline made it off
         // the main actor where it built the payload.
         let estimatedLayoutWidth = request.derivedValues.map(\.estimatedLayoutWidth)
@@ -546,7 +558,7 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             self.continuation = continuation
             startTimeout()
 
-            let htmlToLoad = HTMLPreviewScalingWrapper.wrap(request.html, scale: scale)
+            let htmlToLoad = HTMLPreviewScalingWrapper.wrap(snapshotHTML, scale: scale)
             let baseURL = EmailSenderBaseURLResolver.documentBaseURL(
                 from: request.message?.senderEmail ?? request.senderEmail,
                 html: htmlToLoad
@@ -601,6 +613,11 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
 
     private func finishAfterLoadSettles() async {
         do {
+            while await hasPendingVisibleImages() {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                try Task.checkCancellation()
+                guard !didComplete else { return }
+            }
             try await settleSleep(250_000_000)
             try Task.checkCancellation()
             guard !didComplete else { return }
@@ -666,6 +683,14 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
             )
         } catch {
             finish(.failure(error))
+        }
+    }
+
+    private func hasPendingVisibleImages() async -> Bool {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(EmailPreviewSnapshotSettlePolicy.pendingVisibleImagesScript) { result, error in
+                continuation.resume(returning: error == nil ? (result as? Bool ?? true) : true)
+            }
         }
     }
 

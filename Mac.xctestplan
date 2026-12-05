@@ -65,6 +65,7 @@
         "EmailPreviewCardImageLoaderTests",
         "EmailPreviewCardMetricsTests",
         "EmailPreviewSnapshotSettlePolicyTests",
+        "EmailPreviewSnapshotLazyImageMarkerTests",
         "EmailSenderDocumentBaseURLTests",
         "EmailWebContentNetworkRuleSourceTests",
         "EmailWebContentNetworkRulesTests",

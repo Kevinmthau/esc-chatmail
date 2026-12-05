@@ -13,14 +13,16 @@ final class LoopbackConnectionRecorder: @unchecked Sendable {
     private var connections: Int = 0
     private var requestLines: [String] = []
     private let response: Data?
+    private let responseDelay: TimeInterval
     private let listener: NWListener
     private let queue = DispatchQueue(label: "LoopbackConnectionRecorder")
 
     /// The port the listener was given, valid once `start()` has returned.
     private(set) var port: UInt16 = 0
 
-    init(ipv6: Bool = false, response: Data? = nil) throws {
+    init(ipv6: Bool = false, response: Data? = nil, responseDelay: TimeInterval = 0) throws {
         self.response = response
+        self.responseDelay = responseDelay
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(
             host: ipv6 ? .ipv6(.loopback) : .ipv4(.loopback),
@@ -78,7 +80,9 @@ final class LoopbackConnectionRecorder: @unchecked Sendable {
             self.requestLines.append(firstLine)
             self.lock.unlock()
             if let response = self.response {
-                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                self.queue.asyncAfter(deadline: .now() + self.responseDelay) {
+                    connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                }
             } else {
                 connection.cancel()
             }
