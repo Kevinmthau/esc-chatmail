@@ -360,6 +360,10 @@ final class AttachmentThumbnailLoader: ObservableObject {
     /// Resolving the backdrop suspends, so the caller's cancellation check has to run again
     /// after it: `cancel()` or a newer request may have landed in between.
     private func publish(_ loadedImage: PlatformImage?) async {
+        guard let loadedImage else {
+            isLoading = false
+            return
+        }
         let backdrop = await resolveBackdropOperation(loadedImage)
         guard !Task.isCancelled else { return }
         image = loadedImage

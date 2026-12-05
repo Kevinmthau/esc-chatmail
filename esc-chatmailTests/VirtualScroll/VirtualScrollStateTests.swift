@@ -267,6 +267,49 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertFalse(state.visibleMessages.contains { $0.objectID == messages[1].objectID })
     }
 
+    func testLatestRetry_localTrashDuringBackgroundPage_usesViewContext() async throws {
+        try await assertLatestRetryWithLocalMutation(delete: false)
+    }
+
+    func testLatestRetry_localDeletionDuringBackgroundPage_usesViewContext() async throws {
+        try await assertLatestRetryWithLocalMutation(delete: true)
+    }
+
+    private func assertLatestRetryWithLocalMutation(delete: Bool) async throws {
+        let (conversation, messages) = try makeConversationWithMessages(count: 3)
+        let trash = makeExcludedLabels().trash
+        try viewContext.save()
+        let stack = self.stack!
+        let gates = PageLoadGates()
+        let loader: VirtualScrollState.MessagePageLoader = { id, range, objectID, context in
+            if !range.isEmpty {
+                let call = await gates.arrive()
+                while call == 1, await !gates.isOpen(call), !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            }
+            return await VirtualScrollState.loadMessagePage(
+                conversationId: id, range: range, conversationObjectID: objectID, in: context
+            )
+        }
+        let state = VirtualScrollState(conversationId: conversation.id.uuidString,
+            initialWindowPosition: .end, viewContext: viewContext,
+            makeBackgroundContext: { stack.newBackgroundContext() }, pageLoader: loader, autoLoad: false)
+        defer { state.cleanup() }
+        let load = Task { await state.loadLatestWindow() }
+        await waitUntilArrivedPageLoads(1, in: gates)
+        let removedID = messages[1].objectID
+        if delete { viewContext.delete(messages[1]) } else { messages[1].addToLabels(trash) }
+        // Model the dataset notification while the page request is suspended, without
+        // scheduling a competing reconciliation that would supersede this load.
+        state.messageDatasetGeneration &+= 1
+        await gates.open(1)
+        let loaded = await load.value
+        XCTAssertTrue(loaded)
+        XCTAssertFalse(state.visibleMessages.contains { $0.objectID == removedID })
+        XCTAssertEqual(state.visibleMessages.count, 2)
+    }
+
     func testProcessPendingChanges_keepsUnsavedConversationDeletionVisibleToGuard() throws {
         let (conversation, messages) = try makeConversationWithMessages(count: 3)
         let stack = self.stack!

@@ -68,6 +68,23 @@ final class AttachmentThumbnailLoaderBackdropTests: XCTestCase {
         XCTAssertNotNil(loader.image)
     }
 
+    func testLoad_failedReplacementKeepsImageAndRetriesSuccessfully() async throws {
+        let loader = AttachmentThumbnailLoader()
+        loader.load(attachmentId: makeAttachmentID(), previewPath: try writeTransparentLogo())
+        await waitUntil { loader.image != nil }
+        let original = try XCTUnwrap(loader.image)
+        let replacementID = makeAttachmentID()
+        let path = try write(Data("not an image".utf8))
+        loader.load(attachmentId: replacementID, previewPath: path, keepImageWhileLoading: true)
+        await waitUntil { !loader.isLoading }
+        XCTAssertTrue(loader.image === original)
+        XCTAssertTrue(AttachmentPaths.saveData(makeTransparentLogo(color: .white), to: path))
+        loader.load(attachmentId: replacementID, previewPath: path, keepImageWhileLoading: true)
+        await waitUntil { !loader.isLoading }
+        XCTAssertNotNil(loader.image)
+        XCTAssertFalse(loader.image === original)
+    }
+
     /// Through the real policy, on the path the single-attachment bubble takes.
     /// Revert-check: fails if `AttachmentThumbnailLoader.publish` stops assigning `imageBackdrop`.
     func testLoad_transparentThumbnail_publishesItsBackdrop() async throws {

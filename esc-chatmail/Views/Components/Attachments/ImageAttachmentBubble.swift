@@ -97,15 +97,7 @@ struct ImageAttachmentBubble: View {
         )
         .onAppear {
             loadThumbnail()
-            // Download if queued, failed, or file is missing from disk
-            let waitsForRetry = InlineImagePresentationPolicy.requiresExplicitRetry(
-                attachment: attachment, isFromMe: attachment.message?.isFromMe ?? false
-            )
-            if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
-                Task {
-                    await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
-                }
-            }
+            downloadIfNeeded()
         }
         .onChange(of: attachment.previewURL) { _, _ in
             // Path identity participates in the loader request, so migration
@@ -114,12 +106,25 @@ struct ImageAttachmentBubble: View {
         }
         .onChange(of: attachment.objectID) { _, _ in
             loadThumbnail()
+            downloadIfNeeded()
         }
         .onChange(of: attachment.localURL) { _, _ in
             loadThumbnail()
         }
         .onDisappear {
             thumbnailLoader.cancel()
+        }
+    }
+
+    private func downloadIfNeeded() {
+        // Download if queued, failed, or file is missing from disk
+        let waitsForRetry = InlineImagePresentationPolicy.requiresExplicitRetry(
+            attachment: attachment, isFromMe: attachment.message?.isFromMe ?? false
+        )
+        if attachment.state == .queued || (attachment.state == .failed && !waitsForRetry) || attachment.needsRedownloadToDraw {
+            Task {
+                await downloader.downloadAttachmentIfNeeded(for: attachment, priority: .shown)
+            }
         }
     }
 

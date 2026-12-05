@@ -1,7 +1,10 @@
-#if os(iOS)
 import CoreData
 import SwiftUI
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import XCTest
 @testable import esc_chatmail
 
@@ -32,7 +35,7 @@ final class AttachmentGridEchoHostedTests: XCTestCase {
         optimistic.messageId = header
         let echo = MessageBuilder().withId("synthetic-echo").fromMe().build(in: context)
         echo.messageId = header
-        func photo(_ name: String, _ color: UIColor, message: Message) throws -> Attachment {
+        func photo(_ name: String, _ color: PlatformColor, message: Message) throws -> Attachment {
             let item = try FileBackedAttachmentFixture.make(name, state: .uploaded, bytes: nil, in: context, directory: directory)
             let isEcho = message.objectID == echo.objectID
             if isEcho { item.id = "synthetic-gmail-\(UUID().uuidString)" }
@@ -41,11 +44,22 @@ final class AttachmentGridEchoHostedTests: XCTestCase {
             item.width = 300
             item.height = 300
             item.message = message
-            let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300)).image { renderer in
+            #if os(iOS)
+            let data = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300)).pngData { renderer in
                 color.setFill()
                 renderer.fill(CGRect(x: 0, y: 0, width: 300, height: 300))
             }
-            let data = try XCTUnwrap(image.pngData())
+            #else
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 300,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+            color.setFill()
+            NSRect(x: 0, y: 0, width: 300, height: 300).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            #endif
             let fixtureFile = directory.appendingPathComponent("\(UUID().uuidString).png")
             try data.write(to: fixtureFile)
             let path = isEcho
@@ -82,8 +96,14 @@ final class AttachmentGridEchoHostedTests: XCTestCase {
         XCTAssertEqual(identities[duplicateB.objectID], .attachment(duplicateB.objectID))
         XCTAssertNotEqual(identities[duplicateA.objectID], identities[duplicateB.objectID])
         let fixture = GridEchoFixture(row: before)
-        let host = try mountInTestWindow(GridEchoRoot(fixture: fixture)
-            .environmentObject(dependencies).environment(\.managedObjectContext, context))
+        let root = GridEchoRoot(fixture: fixture)
+            .environmentObject(dependencies).environment(\.managedObjectContext, context)
+        #if os(iOS)
+        let host = try mountInTestWindow(root)
+        #else
+        let host = MacOffscreenHost(window: try makeTestHostWindow(), size: CGSize(width: 300, height: 300), rootView: root)
+        defer { host.close() }
+        #endif
         try await wait {
             let counts = self.colorCounts(host)
             return counts.red > 1_000 && counts.green > counts.red * 3 / 2
@@ -114,11 +134,26 @@ final class AttachmentGridEchoHostedTests: XCTestCase {
     }
     private enum WaitError: Error { case timeout }
 
+    #if os(iOS)
     private func colorCounts<Content: View>(_ host: UIHostingController<Content>) -> (red: Int, green: Int, blue: Int) {
         let image = UIGraphicsImageRenderer(size: host.view.bounds.size).image { _ in
             host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
         }
         guard let cg = image.cgImage else { return (0, 0, 0) }
+        return colorCounts(cg)
+    }
+    #else
+    private func colorCounts(_ host: MacOffscreenHost) -> (red: Int, green: Int, blue: Int) {
+        let view = host.hostingView
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return (0, 0, 0) }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let cg = bitmap.cgImage else { return (0, 0, 0) }
+        return colorCounts(cg)
+    }
+    #endif
+
+    private func colorCounts(_ cg: CGImage) -> (red: Int, green: Int, blue: Int) {
         let width = cg.width, height = cg.height
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(data: &bytes, width: width, height: height, bitsPerComponent: 8,
@@ -151,5 +186,94 @@ private struct GridEchoRoot: View {
         .frame(width: 300, height: 300)
         .id(fixture.row.displayIdentity)
     }
+}
+
+#if os(iOS)
+/// Exercises the visible download through the real grid and downloader after a retained view
+/// receives a different attachment object. All addresses and payloads are synthetic.
+@MainActor
+final class AttachmentEchoDownloadHostedTests: XCTestCase {
+    func testSinglePhoto_echoQueued_startsVisibleDownload() async throws {
+        try await exerciseEcho(grid: false)
+    }
+
+    func testGridPhoto_echoQueued_startsVisibleDownload() async throws {
+        try await exerciseEcho(grid: true)
+    }
+
+    private func exerciseEcho(grid: Bool) async throws {
+        let stack = TestCoreDataStack()
+        let context = stack.makeMainQueueViewContext()
+        let optimisticID = UUID().uuidString
+        let header = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let optimistic = MessageBuilder().withId(optimisticID).fromMe().build(in: context)
+        optimistic.messageId = header
+        let echo = MessageBuilder().withId("echo-\(UUID().uuidString)").fromMe().build(in: context)
+        echo.messageId = header
+        let complete = MessageBuilder().withId("complete-\(UUID().uuidString)").fromMe().build(in: context)
+        complete.messageId = header
+        func photo(_ id: String, _ name: String, _ message: Message, queued: Bool) -> Attachment {
+            let item = AttachmentBuilder().withId(id).asImage().withFilename(name)
+                .withByteSize(100).forMessage(message).build(in: context)
+            item.state = queued ? .queued : .uploading
+            return item
+        }
+        _ = photo("local_\(UUID().uuidString)", "one.jpg", optimistic, queued: false)
+        let completeID = "remote-\(UUID().uuidString)"
+        let completePhoto = photo(completeID, "one.jpg", complete, queued: false)
+        AttachmentPaths.setupDirectories()
+        let completePath = AttachmentPaths.originalPath(messageId: complete.id, attachmentId: completeID, ext: "jpg")
+        XCTAssertTrue(AttachmentPaths.saveData(Data("synthetic".utf8), to: completePath))
+        defer { AttachmentPaths.deleteFile(at: completePath) }
+        completePhoto.localURL = completePath
+        completePhoto.state = .downloaded
+        let echoID = "remote-\(UUID().uuidString)"
+        _ = photo(echoID, "one.jpg", echo, queued: true)
+        if grid {
+            _ = photo("local_\(UUID().uuidString)", "two.jpg", optimistic, queued: false)
+            _ = photo("remote-\(UUID().uuidString)", "two.jpg", echo, queued: false)
+            _ = photo("remote-\(UUID().uuidString)", "two.jpg", complete, queued: false)
+        }
+        try context.save()
+        let api = MockGmailAPIClient()
+        let calls = EchoDownloadCalls()
+        api.getAttachmentOperation = { messageID, attachmentID in
+            await calls.record(messageID, attachmentID)
+            throw URLError(.notConnectedToInternet)
+        }
+        let downloader = AttachmentDownloader(apiClient: api,
+            coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer))
+        let dependencies = Dependencies(attachmentDownloader: downloader)
+        let before = ChatMessageRowModelMapper.map(optimistic)
+        let after = ChatMessageRowModelMapper.map(echo)
+        XCTAssertEqual(before.displayIdentity, after.displayIdentity)
+        let fixture = GridEchoFixture(row: before)
+        let host = try mountInTestWindow(GridEchoRoot(fixture: fixture)
+            .environmentObject(dependencies).environment(\.managedObjectContext, context))
+        host.view.window?.makeKeyAndVisible()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let initialCalls = await calls.snapshot()
+        XCTAssertTrue(initialCalls.isEmpty)
+        fixture.row = ChatMessageRowModelMapper.map(complete)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let completeCalls = await calls.snapshot()
+        XCTAssertTrue(completeCalls.isEmpty, "A self-contained replacement needs no download")
+        fixture.row = after
+        for _ in 0..<300 {
+            if await calls.snapshot().count > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let observed = await calls.snapshot()
+        XCTAssertEqual(observed, ["\(echo.id):\(echoID)"])
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let finalCalls = await calls.snapshot()
+        XCTAssertEqual(finalCalls, observed, "The replacement must not start a duplicate request")
+    }
+}
+
+private actor EchoDownloadCalls {
+    private var calls: [String] = []
+    func record(_ messageID: String, _ attachmentID: String) { calls.append("\(messageID):\(attachmentID)") }
+    func snapshot() -> [String] { calls }
 }
 #endif
