@@ -1691,11 +1691,13 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
     func testSend_rapidChatRepliesToOneConversationReachGmailInTapOrder() async throws {
         let sendService = MockOutboundMessageSendService(context: viewContext)
         let firstGate = OutboundSendTestGate()
-        sendService.sendReplyGatesByBody = ["First reply": firstGate]
+        let secondGate = OutboundSendTestGate()
+        sendService.sendReplyGatesByBody = ["First reply": firstGate, "Second reply": secondGate]
+        let sync = MockCoordinatorSyncPerformer()
         let sequencer = OutboundConversationSendSequencer()
         let coordinator = makeCoordinator(
             sendService: sendService,
-            syncPerformer: MockCoordinatorSyncPerformer(),
+            syncPerformer: sync,
             sendSequencer: sequencer
         )
         let request = try makeChatReplyRequest(friendEmail: "rapid@example.com")
@@ -1724,6 +1726,12 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
         await firstGate.release()
         let secondResult = try await secondTask.value
         let second = try XCTUnwrap(secondResult)
+        await secondGate.waitUntilStarted()
+        await waitUntil { sendService.fetchMessageSync(byID: first.optimisticMessageID) == nil }
+        await Task.yield()
+        XCTAssertEqual(sync.performIncrementalSyncCalls, 0)
+        await secondGate.release()
+        await waitUntil { sync.performIncrementalSyncCalls == 1 }
 
         XCTAssertEqual(
             sendService.snapshot.recordRemoteSendAdmissionCalls,

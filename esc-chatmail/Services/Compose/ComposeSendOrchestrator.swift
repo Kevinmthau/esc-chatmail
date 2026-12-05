@@ -289,6 +289,7 @@ struct ComposeSendOrchestrator {
         // Send in background - don't wait for completion
         let task = Task.detached(priority: .userInitiated) {
             let transmissionBarrierState = TransmissionBarrierState()
+            var sendFailed = false
             do {
                 let result: GmailSendService.SendResult
                 if let committedResult = await MainActor.run(body: {
@@ -470,6 +471,8 @@ struct ComposeSendOrchestrator {
                     return
                 }
 
+                if await sendOrderTurn?.defersPostSendSync() == true { return }
+
                 // Trigger sync to fetch the sent message from Gmail
                 // Sync failure is non-critical - message was sent successfully, user will
                 // see it on next sync. Log warning for debugging but don't surface to user.
@@ -479,6 +482,7 @@ struct ComposeSendOrchestrator {
                     Log.warning("Post-send sync failed - sent message will appear on next sync: \(error: error)", category: .sync)
                 }
             } catch {
+                sendFailed = true
                 // One catch, one decision (`OutboundSendFailurePolicy`): the
                 // barrier's state is read first, as each of the three arms
                 // that were here read it, then the relay's flags.
@@ -559,6 +563,14 @@ struct ComposeSendOrchestrator {
             // Covers failures before the send worker existed; idempotent.
             await sendOrderTurn?.finish()
             await backgroundLease.end()
+            if sendFailed, await sendOrderTurn?.takesOwedPostSendSync() == true,
+               !cancellationRelay.teardownRequested {
+                do {
+                    try await syncPerformer.performIncrementalSync()
+                } catch {
+                    Log.warning("Post-send sync failed - sent message will appear on next sync: \(error: error)", category: .sync)
+                }
+            }
         }
         return ComposeSendBackgroundOperation(
             task: task,

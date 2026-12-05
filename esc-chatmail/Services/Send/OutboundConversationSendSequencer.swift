@@ -44,8 +44,17 @@ final class OutboundConversationSendSequencer {
         func finish() async {
             await sequencer.finish(self)
         }
+
+        func defersPostSendSync() async -> Bool {
+            await sequencer.defersPostSendSync(for: conversation)
+        }
+
+        func takesOwedPostSendSync() async -> Bool {
+            await sequencer.takesOwedPostSendSync(for: conversation)
+        }
     }
 
+    private var owedPostSendSyncs: Set<ConversationReference> = []
     private var queues: [ConversationReference: [UUID]] = [:]
     private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
@@ -102,6 +111,20 @@ final class OutboundConversationSendSequencer {
         if index == 0 {
             waiters.removeValue(forKey: newFront)?.resume()
         }
+    }
+
+    func defersPostSendSync(for conversation: ConversationReference) -> Bool {
+        if queues[conversation]?.isEmpty == false {
+            owedPostSendSyncs.insert(conversation)
+            return true
+        }
+        owedPostSendSyncs.remove(conversation)
+        return false
+    }
+
+    func takesOwedPostSendSync(for conversation: ConversationReference) -> Bool {
+        guard queues[conversation]?.isEmpty != false else { return false }
+        return owedPostSendSyncs.remove(conversation) != nil
     }
 
     private func cancelWait(_ turn: Turn) {

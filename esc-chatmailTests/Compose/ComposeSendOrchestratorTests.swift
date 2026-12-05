@@ -773,6 +773,70 @@ final class ComposeSendOrchestratorTests: XCTestCase {
         XCTAssertEqual(syncPerformer.performIncrementalSyncCalls, 2)
     }
 
+    func testExecuteInBackground_overlappingRepliesToOneChat_askOnePostSendSyncAfterTheLast() async {
+        await assertDeferredSync(lastOutcome: .success)
+    }
+
+    func testExecuteInBackground_deferredPostSendSync_isAskedWhenTheLastReplyFailsBeforeGmail() async {
+        await assertDeferredSync(lastOutcome: .preflightFailure)
+    }
+
+    func testExecuteInBackground_deferredPostSendSync_isAskedWhenTheLastReplyIsAmbiguous() async {
+        await assertDeferredSync(lastOutcome: .ambiguous)
+    }
+
+    func testExecuteInBackground_laterReplyCancelledBeforeTransmission_asksNoPostSendSync() async {
+        await assertDeferredSync(lastOutcome: .cancelled)
+    }
+
+    private enum LastReplyOutcome { case success, preflightFailure, ambiguous, cancelled }
+
+    private func assertDeferredSync(lastOutcome: LastReplyOutcome) async {
+        let service = MockComposeSendService()
+        let firstGate = TransmissionTestGate()
+        let secondGate = TransmissionTestGate()
+        service.postAdmissionGatesByBody = ["first": firstGate]
+        service.preAdmissionGatesByBody = ["second": secondGate]
+        if lastOutcome == .preflightFailure {
+            service.preflightErrorsByBody = ["second": GmailSendService.SendError.apiError("preflight")]
+        } else if lastOutcome == .ambiguous {
+            service.sendNewErrorsByBody = ["second": GmailSendService.SendError.ambiguousDelivery("connection reset")]
+        }
+        let sync = MockIncrementalSyncPerformer()
+        let sequencer = OutboundConversationSendSequencer()
+        let conversation = ConversationReference(persistentStoreURI: URL(string: "x-coredata://conversation/sync-burst")!)
+        let orchestrator = ComposeSendOrchestrator(sendService: service, syncPerformer: sync)
+        let first = orchestrator.executeInBackground(input: makeInput(body: "first"), attachmentReferences: [], optimisticMessageID: "burst-first", sendOrderTurn: sequencer.enqueue(conversation: conversation))
+        let second = orchestrator.executeInBackground(input: makeInput(body: "second"), attachmentReferences: [], optimisticMessageID: "burst-second", sendOrderTurn: sequencer.enqueue(conversation: conversation))
+        await firstGate.waitUntilEntered()
+        await waitUntil { sequencer.suspendedTurnCount == 1 }
+        await firstGate.open()
+        await secondGate.waitUntilEntered()
+        await first.task.value
+        XCTAssertEqual(sync.performIncrementalSyncCalls, 0)
+        if lastOutcome == .cancelled { second.cancelBeforeTransmission() }
+        await secondGate.open()
+        await second.task.value
+        XCTAssertEqual(sync.performIncrementalSyncCalls, lastOutcome == .cancelled ? 0 : 1)
+        if lastOutcome == .cancelled {
+            let later = orchestrator.executeInBackground(input: makeInput(body: "later"), attachmentReferences: [], optimisticMessageID: "burst-later", sendOrderTurn: sequencer.enqueue(conversation: conversation))
+            await later.task.value
+            XCTAssertEqual(sync.performIncrementalSyncCalls, 1)
+        }
+    }
+
+    func testExecuteInBackground_repliesThatDoNotOverlap_eachAskTheirOwnSync() async {
+        let sync = MockIncrementalSyncPerformer()
+        let sequencer = OutboundConversationSendSequencer()
+        let conversation = ConversationReference(persistentStoreURI: URL(string: "x-coredata://conversation/separate")!)
+        let orchestrator = ComposeSendOrchestrator(sendService: MockComposeSendService(), syncPerformer: sync)
+        for body in ["first", "second"] {
+            let send = orchestrator.executeInBackground(input: makeInput(body: body), attachmentReferences: [], optimisticMessageID: body, sendOrderTurn: sequencer.enqueue(conversation: conversation))
+            await send.task.value
+        }
+        XCTAssertEqual(sync.performIncrementalSyncCalls, 2)
+    }
+
     func testExecuteInBackground_sameConversationSecondSendWaitsForFirstToFinish() async throws {
         let sendService = MockComposeSendService()
         let firstGate = TransmissionTestGate()
@@ -1530,6 +1594,8 @@ private final class MockComposeSendService: ComposeSendServicing {
     private let queue = DispatchQueue(label: "ComposeSendOrchestratorTests.MockComposeSendService")
 
     var sendDelayNanoseconds: UInt64 = 0
+    var preAdmissionGatesByBody: [String: TransmissionTestGate] = [:]
+    var preflightErrorsByBody: [String: Error] = [:]
     var sendNewPreflightError: Error?
     var sendNewError: Error?
     /// Holds `sendNew` / `sendReply` for these bodies after admission (an
@@ -1648,6 +1714,8 @@ private final class MockComposeSendService: ComposeSendServicing {
     ) async throws -> GmailSendService.SendResult {
         queue.sync { _sendNewCalls += 1 }
 
+        if let gate = preAdmissionGatesByBody[body] { await gate.enterAndWait() }
+        if let error = preflightErrorsByBody[body] { throw error }
         if let sendNewPreflightError {
             throw sendNewPreflightError
         }
