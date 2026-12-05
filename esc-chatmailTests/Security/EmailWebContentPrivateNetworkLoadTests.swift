@@ -411,6 +411,17 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
         XCTAssertEqual(recorder.connectionCount, 0)
     }
 
+    func testSnapshot_secondRenderInKeptView_refusesLoopbackListener() async throws {
+        let pool = EmailPreviewSnapshotWebViewPool()
+        let renderer = EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 1), pool: pool, networkRules: rules)
+        _ = try await renderer.render(request: makeSnapshotRequest())
+        let first = try XCTUnwrap(pool.idleWebViewForTesting)
+        _ = try await renderer.render(request: makeSnapshotRequest())
+        XCTAssertTrue(first === pool.idleWebViewForTesting)
+        try await Task.sleep(nanoseconds: settleNanoseconds)
+        XCTAssertEqual(recorder.connectionCount, 0)
+    }
+
     /// A render asked for while the list compiles waits for it, then renders with it. The render
     /// is made again after a failure of WebKit's own processes, which a loaded CI runner causes
     /// (`PreviewSnapshotRenderRetry`, first seen here on main's run for #574), but never after

@@ -75,7 +75,7 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(permitted)
         func html(_ label: String) -> String {
             let images = (0..<24).map { index in
-                let gap = index < 4 ? 40 : 1000
+                let gap = index < 4 ? 40 : 1500
                 return "<div style='height:\(gap)px'><img style='width:40px;height:40px' src='http://127.0.0.1:\(server.port)/\(label)-\(index).gif'></div>"
             }.joined()
             return "<html><body>\(images)</body></html>"
@@ -93,7 +93,9 @@ final class EmailPreviewSnapshotCompletenessTests: XCTestCase {
         XCTAssertTrue(stride(from: 0, to: pixels.count, by: 4).contains { pixels[$0] > 200 && pixels[$0 + 1] < 60 && pixels[$0 + 2] < 60 })
         let requests = server.recordedRequestLines
         XCTAssertEqual(requests.filter { $0.contains("/eager-") }.count, 24)
-        XCTAssertLessThan(requests.filter { $0.contains("/lazy-") }.count, 24)
+        let lazyCount = requests.filter { $0.contains("/lazy-") }.count
+        XCTAssertLessThanOrEqual(lazyCount, 8)
+        print("Synthetic snapshot images: eager=24 lazy=\(lazyCount); image bytes eager=\(24 * image.count) lazy=\(lazyCount * image.count)")
         for index in 0..<4 { XCTAssertTrue(requests.contains { $0.contains("/lazy-\(index).gif") }) }
     }
 

@@ -47,6 +47,42 @@ final class CIDSchemeHandlerTests: XCTestCase {
         try context.save()
     }
 
+    func testForwarder_stop_reachesStartingHandler() async throws {
+        let started = expectation(description: "read started")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.waitBound) { release.signal() }
+        let first = CIDSchemeHandler(message: nil, localResources: [.init(contentID: "slow@example.com", localURL: "slow", mimeType: "image/png")], apiClient: MockGmailAPIClient(), loadData: { _ in
+            started.fulfill()
+            release.wait()
+            return Data([1, 2, 3])
+        })
+        let forwarder = EmailPreviewSnapshotCIDForwarder()
+        forwarder.setHandler(first)
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:slow@example.com"))) {}
+        let webView = WKWebView()
+        forwarder.webView(webView, start: task)
+        await fulfillment(of: [started], timeout: Self.waitBound)
+        forwarder.setHandler(CIDSchemeHandler(message: nil))
+        forwarder.webView(webView, stop: task)
+        release.signal()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(task.callbackCount, 0)
+    }
+
+    func testForwarder_newRender_startsWithEmptyUnavailableSet() async throws {
+        let forwarder = EmailPreviewSnapshotCIDForwarder()
+        let first = CIDSchemeHandler(message: nil)
+        forwarder.setHandler(first)
+        let done = expectation(description: "first completed")
+        let task = MockURLSchemeTask(url: try XCTUnwrap(URL(string: "cid:missing@example.com"))) { done.fulfill() }
+        forwarder.webView(WKWebView(), start: task)
+        await fulfillment(of: [done], timeout: Self.waitBound)
+        XCTAssertFalse(first.unavailableContentIDs.isEmpty)
+        let second = CIDSchemeHandler(message: nil)
+        forwarder.setHandler(second)
+        XCTAssertTrue(second.unavailableContentIDs.isEmpty)
+    }
+
     func testNormalizedContentIDMatchesEmailDocumentBehavior() throws {
         let url = try XCTUnwrap(URL(string: "cid:///%3CLogo%40Example.COM%3E"))
 
