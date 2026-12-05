@@ -4,6 +4,7 @@ import UIKit
 import CoreGraphics
 import ImageIO
 import PDFKit
+import UniformTypeIdentifiers
 
 struct ImageProcessor {
     static let maxThumbnailDimension: CGFloat = 1600
@@ -36,21 +37,27 @@ struct ImageProcessor {
             return (data, size)
         }
 
-        let newSize = CGSize(width: size.width * scale, height: size.height * scale)
-        guard newSize.width > 0, newSize.height > 0,
-              newSize.width.isFinite, newSize.height.isFinite else {
-            Log.debug("ImageProcessor: Skipping image resize with invalid target size \(newSize)", category: .attachment)
-            return (nil, nil)
-        }
+        guard maxDimension.isFinite, maxDimension > 0,
+              let source = CGImageSourceCreateWithData(
+                  data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary
+              ),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: maxDimension
+              ] as CFDictionary) else { return (nil, nil) }
 
-        guard let jpegData = PlatformImageRenderer.jpegData(
-            drawing: image,
-            pixelSize: newSize,
-            compressionQuality: jpegCompressionQuality
-        ) else {
-            return (nil, nil)
-        }
-        return (jpegData, newSize)
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, UTType.jpeg.identifier as CFString, 1, nil
+        ) else { return (nil, nil) }
+        // ImageIO composites alpha onto white when writing JPEG.
+        CGImageDestinationAddImage(destination, thumbnail, [
+            kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return (nil, nil) }
+        return (output as Data, CGSize(width: thumbnail.width, height: thumbnail.height))
     }
     
     /// The most pixels a source image may have for the app to decode it into a preview: 8,192

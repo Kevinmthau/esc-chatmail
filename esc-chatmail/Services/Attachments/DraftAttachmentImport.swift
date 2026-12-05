@@ -71,6 +71,8 @@ enum DraftAttachmentImport {
         filename: String,
         existingByteCount: Int64
     ) throws -> PreparedImage {
+        let interval = AppSignposts.begin("DraftPhotoPrepare")
+        defer { AppSignposts.end(interval) }
         try validateSize(byteCount: Int64(data.count), existingByteCount: existingByteCount, filename: filename)
         let (processed, size) = ImageProcessor.processImage(data: data)
         guard let processed, let size,

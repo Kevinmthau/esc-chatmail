@@ -62,6 +62,51 @@ final class DraftAttachmentImportTests: XCTestCase {
         XCTAssertEqual(UTType(filenameExtension: prepared.fileExtension), .heic)
     }
 
+    func testProcessImage_overLimitBranch_drawsNothing() throws {
+        let source = try repositorySource("esc-chatmail/Services/Utilities/ImageProcessor.swift")
+        let branch = try XCTUnwrap(source.components(separatedBy: "static func processImage").dropFirst().first?.components(separatedBy: "static let maxThumbnailSourcePixelCount").first)
+        XCTAssertTrue(branch.contains("CGImageSourceCreateThumbnailAtIndex"))
+        XCTAssertFalse(branch.contains("PlatformImageRenderer.jpegData("))
+    }
+
+    func testProcessImage_overLimitPhotoWithOrientation6_comesOutUprightWithinTheLimit() throws {
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4400, height: 3300, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(UIColor.red.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 4400, height: 3300))
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let prepared = try DraftAttachmentImport.prepareImage(data: data as Data, filename: "photo.jpg", existingByteCount: 0)
+        let image = try XCTUnwrap(UIImage(data: prepared.data)?.cgImage)
+        XCTAssertEqual(image.width, 3072)
+        XCTAssertEqual(image.height, 4096)
+        XCTAssertEqual(prepared.size, CGSize(width: 3072, height: 4096))
+    }
+
+    func testProcessImage_smallTransparentPNG_keepsOriginalBytes() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).pngData { _ in }
+        XCTAssertEqual(ImageProcessor.processImage(data: data).processed, data)
+    }
+
+    func testProcessImage_overLimitTransparentPNG_isFlattenedOntoWhite() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size: CGSize(width: 4100, height: 20), format: format).pngData { _ in }
+        let output = try XCTUnwrap(ImageProcessor.processImage(data: data).processed)
+        let image = try XCTUnwrap(UIImage(data: output)?.cgImage)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertGreaterThanOrEqual(pixel[0], 250)
+        XCTAssertGreaterThanOrEqual(pixel[1], 250)
+        XCTAssertGreaterThanOrEqual(pixel[2], 250)
+        XCTAssertEqual(pixel[3], 255)
+    }
+
     func testCorruptPhotoProducesActionableFailure() {
         XCTAssertThrowsError(try DraftAttachmentImport.prepareImage(
             data: Data("not an image".utf8), filename: "Photo 2", existingByteCount: 0

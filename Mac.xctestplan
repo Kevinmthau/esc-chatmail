@@ -92,6 +92,7 @@
         "MacComposeRecipientFieldTests",
         "RecipientInputPolicyTests",
         "EmailValidatorTests",
+        "MacDraftAttachmentImportTests",
         "MacDraftFileDropViewTests",
         "MacReplyTextFieldTests",
         "MacMainWindowCloseObserverTests",
