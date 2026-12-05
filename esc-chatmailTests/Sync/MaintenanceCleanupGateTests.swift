@@ -171,6 +171,7 @@ final class MaintenanceCleanupGateTests: XCTestCase {
     func testRunStoreMaintenanceIfDue_cadenceNotDue_skipsMaintenancePasses() async throws {
         let shellID = try seedEmptyConversationShell()
         DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        scheduleDefaults.set(Date().timeIntervalSince1970, forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge))
         let service = makeService(serializer: ConversationRollupMutationSerializer()) { _ in [Self.me] }
 
         let outcome = await service.runStoreMaintenanceIfDue(in: stack.newBackgroundContext())
@@ -345,6 +346,18 @@ final class MaintenanceCleanupGateTests: XCTestCase {
         XCTAssertTrue(DataCleanupService.IncrementalCleanupSchedule.isDue(defaults: scheduleDefaults))
     }
 
+    func testHygieneOnlyRun_noAttachedStoreLeavesStepDue() async {
+        let (container, storeURL) = TestCoreDataStack.makeStorelessContainer()
+        defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
+        DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        let service = makeService(on: CoreDataStack(persistentContainerForTesting: container))
+
+        let outcome = await service.runStoreMaintenanceIfDue(exclusiveRunner: makeExclusiveRunner())
+
+        XCTAssertEqual(outcome, .notAdmitted)
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+    }
+
     // Revert-check: the `isDue` guard ahead of the exclusive run in
     // `DataCleanupService.runStoreMaintenanceIfDue(exclusiveRunner:)`.
     // Without it every sync's follow-up waits for the boundary to learn that
@@ -352,6 +365,7 @@ final class MaintenanceCleanupGateTests: XCTestCase {
     // test.
     func testRunStoreMaintenanceIfDue_cadenceNotDue_answersWithoutWaitingForTheBoundary() async throws {
         DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        scheduleDefaults.set(Date().timeIntervalSince1970, forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge))
         let syncRunCoordinator = SyncRunCoordinator()
         let exclusiveRunner = StoreMaintenanceCoordinator(syncRunCoordinator: syncRunCoordinator)
         let service = makeService(serializer: ConversationRollupMutationSerializer()) { _ in [Self.me] }
@@ -492,7 +506,8 @@ final class MaintenanceCleanupGateTests: XCTestCase {
             conversationMutationSerializer: ConversationRollupMutationSerializer(),
             migrationFlags: flags,
             identityAliasProvider: identityAliasProvider,
-            maintenanceScheduleDefaults: scheduleDefaults
+            maintenanceScheduleDefaults: scheduleDefaults,
+            remoteConfig: StaticRemoteConfigProvider(flags: [.databaseMaintenanceEnabled: true])
         )
     }
 

@@ -284,6 +284,110 @@ final class DatabaseMaintenanceStoreGateTests: XCTestCase {
         withExtendedLifetime(service) {}
     }
 
+    /// Daily cleanup advances only the passes' cadence. A shortly following sync
+    /// must still run independently due eviction, on each of two daily cycles.
+    func testDailyCleanupThenSync_keepsEvictionOnItsOwnCadenceWithoutRepeatingPasses() async throws {
+        let testStack = TestCoreDataStack(storeKind: .sqlite)
+        let stack = CoreDataStack(persistentContainerForTesting: testStack.persistentContainer)
+        let suite = "DailyCleanupEviction.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        directoriesToRemove.append(directory)
+        let handler = HTMLContentHandler(messagesDirectory: directory)
+        let probe = DailyHygieneProbe(now: Date())
+        defaults.set(probe.now.addingTimeInterval(-400 * 86_400).timeIntervalSince1970,
+                     forKey: ContentEvictionGraceAnchor.key)
+        let eviction = ContentEvictionPass(
+            htmlContentHandler: handler,
+            attachmentFiles: AttachmentCacheActor(),
+            knownNow: { let now = probe.now; return .init(conservative: now, latest: now) },
+            defaults: defaults,
+            onScreen: { .init() }
+        )
+        let flags = InMemoryMigrationFlagStore()
+        flags.set(true, forKey: DataCleanupService.participantSetSplitMigrationKey)
+        flags.set(true, forKey: DataCleanupService.rfc2047HeaderTextRepairKey)
+        let record = StoreHygieneRecord(defaults: defaults)
+        let cleanup = DataCleanupService(
+            coreDataStack: stack,
+            conversationManager: ConversationManager(currentUserEmail: { "me@example.com" }),
+            conversationMutationSerializer: ConversationRollupMutationSerializer(),
+            migrationFlags: flags,
+            identityAliasProvider: { _ in ["me@example.com"] },
+            maintenanceScheduleDefaults: defaults,
+            saveCleanupHold: { context in
+                probe.notePass()
+                try await context.perform { if context.hasChanges { try context.save() } }
+            },
+            announceCleanupFinished: {},
+            remoteConfig: StaticRemoteConfigProvider(flags: [.databaseMaintenanceEnabled: true]),
+            storeHygieneNow: { probe.now },
+            storeHygieneRecord: record,
+            purgeHistoryInSteps: { _, _ in probe.notePurge(); return .caughtUp(steps: 0) },
+            contentEviction: eviction
+        )
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
+        let daily = DatabaseMaintenanceService(
+            taskRegistry: CapturingTaskRegistry(), coreDataStack: stack,
+            persistenceReadiness: { .ready }, storeMaintenanceCoordinator: coordinator,
+            htmlContentHandler: { handler }, sweepOrphanedAttachmentFiles: { .completed },
+            makeDataCleanupService: { _, _ in cleanup }, storeHygieneRecord: record
+        )
+        func seed(_ id: String) throws -> URL {
+            let url = try XCTUnwrap(handler.saveHTML("<p>synthetic</p>", for: id))
+            let old = probe.now.addingTimeInterval(-200 * 86_400)
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+            let context = testStack.newBackgroundContext()
+            try context.performAndWait {
+                let conversation = ConversationBuilder().build(in: context)
+                let message = MessageBuilder().withId(id).withDate(old).inConversation(conversation).build(in: context)
+                message.bodyStorageURI = url.absoluteString
+                message.chatPreviewText = "synthetic"
+                message.storedRichContentVerdict = .notRich
+                try context.save()
+            }
+            return url
+        }
+        let firstBody = try seed("daily-cycle-one")
+        let firstDaily = await daily.performCleanup()
+        XCTAssertTrue(firstDaily)
+        let firstPasses = probe.passCount
+        XCTAssertEqual(firstPasses, 7, "Daily cleanup settles each of the seven remaining passes")
+        let firstSync = await cleanup.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(firstSync, .hygieneOnly)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstBody.path))
+        XCTAssertEqual(probe.passCount, firstPasses, "The sync must not repeat daily passes")
+        XCTAssertEqual(probe.purgeCount, 1)
+        XCTAssertNotNil(record.lastSuccess(of: .contentEviction, by: .storeMaintenance))
+
+        let secondBody = try seed("daily-cycle-two")
+        let ineligible = await cleanup.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(ineligible, .notDue)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondBody.path))
+        XCTAssertEqual(probe.passCount, firstPasses)
+
+        probe.advance(by: 25 * 3_600)
+        // The purge is not due, even though eviction is now due again.
+        defaults.set(probe.now.timeIntervalSince1970,
+                     forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge))
+        let secondDaily = await daily.performCleanup()
+        XCTAssertTrue(secondDaily)
+        let secondPasses = probe.passCount
+        XCTAssertEqual(secondPasses, firstPasses * 2)
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await cleanup.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        }.value
+        XCTAssertEqual(cancelled, .notAdmitted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondBody.path))
+        let secondSync = await cleanup.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(secondSync, .hygieneOnly)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondBody.path))
+        XCTAssertEqual(probe.passCount, secondPasses, "The second sync must not repeat daily passes")
+        XCTAssertEqual(probe.purgeCount, 1, "A step whose own cadence is not due stays idle")
+    }
+
     // MARK: - Helpers
 
     private func makeService(
@@ -423,4 +527,18 @@ private final class CapturingTaskRegistry: BackgroundTaskRegistering {
         let handler = try XCTUnwrap(handlers[identifier], "No handler registered for \(identifier)")
         return await handler()
     }
+}
+
+private final class DailyHygieneProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date: Date
+    private var passes = 0
+    private var purges = 0
+    init(now: Date) { date = now }
+    var now: Date { lock.withLock { date } }
+    var passCount: Int { lock.withLock { passes } }
+    var purgeCount: Int { lock.withLock { purges } }
+    func advance(by seconds: TimeInterval) { lock.withLock { date = date.addingTimeInterval(seconds) } }
+    func notePass() { lock.withLock { passes += 1 } }
+    func notePurge() { lock.withLock { purges += 1 } }
 }

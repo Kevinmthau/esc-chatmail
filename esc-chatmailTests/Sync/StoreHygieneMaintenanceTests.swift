@@ -214,6 +214,78 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
         XCTAssertEqual(try transactionTimestamps(in: context).count, before)
     }
 
+    func testHygieneOnlyRun_busyCoordinatorSkipsAndRemainsDue() async {
+        let service = makeService()
+        DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
+        let gate = HygieneTestGate()
+        let started = expectation(description: "maintenance is held")
+        let answered = expectation(description: "opportunistic request returns while busy")
+        let held = Task {
+            await coordinator.runExclusivelyWhenStoreIsIdle(operationName: "held") {
+                started.fulfill()
+                await gate.wait()
+                return true
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let request = Task {
+            let outcome = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+            answered.fulfill()
+            return outcome
+        }
+        await fulfillment(of: [answered], timeout: 2)
+        await gate.open()
+        let refused = await request.value
+        _ = await held.value
+
+        XCTAssertEqual(refused, .notAdmitted)
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+        let retried = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(retried, .hygieneOnly)
+        XCTAssertGreaterThan(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+    }
+
+    func testHygieneDisabledWithPassesNotDue_doesNotWaitForBoundary() async throws {
+        let service = makeService(maintenanceEnabled: false)
+        DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        let boundary = SyncRunCoordinator()
+        let started = await boundary.beginRun(kind: .foregroundIncremental)
+        let active = try XCTUnwrap(started)
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: boundary)
+        let answered = expectation(description: "disabled hygiene returns without the boundary")
+        let request = Task {
+            let result = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+            answered.fulfill()
+            return result
+        }
+        await fulfillment(of: [answered], timeout: 2)
+        await boundary.endRun(active)
+        let outcome = await request.value
+        XCTAssertEqual(outcome, .notDue)
+        XCTAssertEqual(scheduleDefaults.double(forKey: DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)), 0)
+    }
+
+    func testHygieneOnlyRun_stepWithMoreToDoRetriesWithoutRepeatingPasses() async {
+        let script = HygienePurgeScript()
+        let service = makeService(purgeHistoryInSteps: { _, _ in await script.run() })
+        DataCleanupService.IncrementalCleanupSchedule.markRun(defaults: scheduleDefaults)
+        let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
+        let key = DataCleanupService.storeHygieneCadenceKey(for: .historyPurge)
+
+        let first = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(first, .hygieneOnly)
+        XCTAssertEqual(scheduleDefaults.double(forKey: key), 0, "More work remains due")
+        let second = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(second, .hygieneOnly)
+        XCTAssertGreaterThan(scheduleDefaults.double(forKey: key), 0)
+        let third = await service.runStoreMaintenanceIfDue(exclusiveRunner: coordinator)
+        XCTAssertEqual(third, .notDue)
+        let count = await script.count
+        XCTAssertEqual(count, 2)
+        XCTAssertNil(service.storeHygieneRecord.lastSuccess(of: .maintenancePasses, by: .storeMaintenance))
+    }
+
     // MARK: - Helpers
 
     private func makeService(
@@ -271,6 +343,28 @@ final class StoreHygieneMaintenanceTests: XCTestCase {
             let result = try context.execute(request) as? NSPersistentHistoryResult
             return ((result?.result as? [NSPersistentHistoryTransaction]) ?? []).map(\.timestamp)
         }
+    }
+}
+
+private actor HygieneTestGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func open() {
+        isOpen = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private actor HygienePurgeScript {
+    private(set) var count = 0
+    func run() -> PersistentHistoryPurger.PassOutcome {
+        count += 1
+        return count == 1 ? .stepLimitReached(steps: 1) : .caughtUp(steps: 1)
     }
 }
 
