@@ -210,7 +210,8 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
         let expirationDate: Date
 
         var isExpiringSoon: Bool {
-            Date().addingTimeInterval(300) >= expirationDate
+            // GoogleSignIn returns its existing token until it is within 60 seconds of expiry.
+            Date().addingTimeInterval(60) >= expirationDate
         }
     }
 

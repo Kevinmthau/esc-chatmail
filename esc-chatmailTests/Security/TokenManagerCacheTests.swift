@@ -119,7 +119,7 @@ final class TokenManagerCacheTests: XCTestCase {
     // retired-generation rejection TokenRefreshCoordinator applies to callers
     // that joined the refresh.
     func testRefreshCompletingAfterSignOut_doesNotResurrectAccount() async throws {
-        // getCurrentToken must refresh (seeded token is inside the 5-min
+        // getCurrentToken must refresh (seeded token is inside the 60-second
         // window), and sign-out lands mid-refresh — after performTokenRefresh
         // snapshots the epoch, before it saves. The retired request must be
         // canceled so it cannot execute account work with any returned token.
@@ -175,9 +175,21 @@ final class TokenManagerCacheTests: XCTestCase {
         XCTAssertEqual(currentToken, "replacement")
     }
 
+    func testCachedToken_withTwoHundredSecondsLeft_isServedWithoutAskingTheRefresher() async throws {
+        let expiry = Date().addingTimeInterval(200)
+        manager.adoptTokens(access: "cached-token", expirationDate: expiry)
+        refresher.accessToken = "cached-token"
+        refresher.expirationDate = expiry
+        for _ in 0..<10 {
+            let token = try await manager.getCurrentToken()
+            XCTAssertEqual(token, "cached-token")
+        }
+        XCTAssertEqual(refresher.callCount, 0)
+    }
+
     func testExpiringSoonCachedToken_triggersRefreshInsteadOfServingStale() async throws {
-        // Inside the 5-minute expiring-soon window: the cache must not serve it.
-        manager.adoptTokens(access: "stale-token", expirationDate: Date().addingTimeInterval(60))
+        // Inside the 60-second expiring-soon window: the cache must not serve it.
+        manager.adoptTokens(access: "stale-token", expirationDate: Date().addingTimeInterval(30))
         refresher.accessToken = "fresh-token"
         refresher.expirationDate = Date().addingTimeInterval(3600)
 
