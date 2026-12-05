@@ -5,6 +5,35 @@ import UIKit
 
 final class AvatarStackViewTests: XCTestCase {
 
+    @MainActor
+    func testCachedImageLoader_initialSourceWithImageData_publishesImageWithoutLoading() {
+        let source = CachedAsyncImageSource(imageData: syntheticPNG(), imageURL: nil)
+        let loader = CachedAsyncImageLoader(initialSource: source)
+        XCTAssertNotNil(loader.image)
+        XCTAssertEqual(loader.loadedSource, source)
+    }
+
+    @MainActor
+    func testCachedImageLoader_seededSource_loadDoesNotDecodeAgain() async {
+        let source = CachedAsyncImageSource(imageData: syntheticPNG(), imageURL: nil)
+        let counter = DecodeCounter()
+        let loader = CachedAsyncImageLoader(initialSource: source, decodeImageData: { _ in
+            await counter.increment()
+            return nil
+        })
+        await loader.load(for: source)
+        let count = await counter.count
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(loader.loadedSource, source)
+    }
+
+    private func syntheticPNG() -> Data {
+        UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }.pngData()!
+    }
+
     func testCachedImageSourceIdentityChangesWithImageData() {
         let original = CachedAsyncImageSource(
             imageData: Data([0x01]),
@@ -200,6 +229,11 @@ final class AvatarStackViewTests: XCTestCase {
 
         XCTAssertNil(result)
     }
+}
+
+private actor DecodeCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
 }
 
 private actor ControlledImageLoader {

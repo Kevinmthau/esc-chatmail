@@ -24,6 +24,7 @@ final class CachedAsyncImageLoader: ObservableObject {
     private let loadImageURL: URLLoader
 
     init(
+        initialSource: CachedAsyncImageSource? = nil,
         decodeImageData: @escaping DataDecoder = { data in
             await ImageDecoder.decodeAsync(data)
         },
@@ -33,6 +34,11 @@ final class CachedAsyncImageLoader: ObservableObject {
     ) {
         self.decodeImageData = decodeImageData
         self.loadImageURL = loadImageURL
+        if let initialSource, let data = initialSource.imageData, let image = PlatformImage(data: data) {
+            self.image = image
+            self.loadedSource = initialSource
+            self.currentSource = initialSource
+        }
     }
 
     func load(for source: CachedAsyncImageSource) async {
@@ -81,7 +87,7 @@ struct CachedAsyncImage: View {
     let imageBorderWidth: CGFloat
     let placeholder: AnyView
 
-    @StateObject private var loader = CachedAsyncImageLoader()
+    @StateObject private var loader: CachedAsyncImageLoader
 
     private var source: CachedAsyncImageSource {
         CachedAsyncImageSource(imageData: imageData, imageURL: imageURL)
@@ -103,6 +109,10 @@ struct CachedAsyncImage: View {
         self.imageBorderColor = imageBorderColor
         self.imageBorderWidth = imageBorderWidth
         self.placeholder = AnyView(placeholder())
+        // StateObject creates this loader once per mount, so available photos draw immediately.
+        _loader = StateObject(wrappedValue: CachedAsyncImageLoader(
+            initialSource: CachedAsyncImageSource(imageData: imageData, imageURL: imageURL)
+        ))
     }
 
     var body: some View {
