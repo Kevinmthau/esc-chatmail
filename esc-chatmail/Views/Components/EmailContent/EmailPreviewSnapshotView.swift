@@ -52,7 +52,8 @@ struct EmailPreviewSnapshotView: View {
                 previewCacheKey: previewCacheKey,
                 isDarkMode: isDarkMode,
                 senderEmail: senderEmail,
-                message: message
+                message: message,
+                derivedValues: derivedValues
             )
             .background {
                 GeometryReader { geometry in

@@ -48,11 +48,14 @@ final class EmailPreviewSnapshotCacheTests: XCTestCase {
     @MainActor
     func testRenderer_keptViewAfterDarkRender_matchesNewViewPixels() async throws {
         func request(_ dark: Bool) -> EmailPreviewSnapshotRequest {
-            EmailPreviewSnapshotRequest(html: "<html><body><div style='height:1000px'>Card</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: dark, senderEmail: nil, message: nil)
+            EmailPreviewSnapshotRequest(html: "<html><head><meta name='color-scheme' content='light dark'><style>html { color-scheme: light dark; } body { margin: 0; background: white; } @media (prefers-color-scheme: dark) { body { background: black; } }</style></head><body><div style='height:1000px'>Card</div></body></html>", cacheKey: UUID().uuidString, containerWidth: 280, isDarkMode: dark, senderEmail: nil, message: nil)
         }
-        let renderer = EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2))
+        let pool = EmailPreviewSnapshotWebViewPool()
+        let renderer = EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2), pool: pool)
         _ = try await renderer.render(request: request(true))
+        XCTAssertEqual(pool.idleWebViewForTesting?.overrideUserInterfaceStyle, .dark)
         let reused = try await renderer.render(request: request(false))
+        XCTAssertEqual(pool.idleWebViewForTesting?.overrideUserInterfaceStyle, .light)
         let fresh = try await EmailPreviewSnapshotRenderer(scheduler: EmailPreviewSnapshotRenderScheduler(maxConcurrentRenders: 2)).render(request: request(false))
         XCTAssertEqual(reused.image.pngData(), fresh.image.pngData())
     }
