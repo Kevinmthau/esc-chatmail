@@ -218,6 +218,12 @@ final class ComposeViewModel: ObservableObject {
         let resolvedDependencies = dependencies ?? Dependencies.shared.makeComposeDependencies()
         self.mode = mode
         self.restoredDraft = restoredDraft
+        // The card reads this on the first frame, before `setupForMode`. A short note is
+        // text from the start, instead of the HTML placeholder and then the note.
+        if case .forward(let context) = mode {
+            forwardedPlainTextBody = context.forwardedPlainTextBody
+            forwardedHTMLBody = context.forwardedHTMLBody
+        }
         self.draftID = restoredDraft?.draftID ?? UUID()
         self.draftStore = ComposeDraftStore(context: resolvedDependencies.storage.viewContext)
         self.currentAccountEmail = resolvedDependencies.currentAccountEmail
@@ -226,9 +232,9 @@ final class ComposeViewModel: ObservableObject {
         self.draftWriteTracker = draftWriteTracker ?? ChatReplyComposerDirectory.shared.draftWriteTracker
         self.sheetDirectory = sheetDirectory ?? .shared
         self.forwardedPreviewBuilder = forwardedPreviewBuilder
-        // A forward with stored HTML starts on the placeholder the preview is built behind,
-        // never on the plain-text box, which is 80 points shorter and would show the
-        // forwarded text for a moment before the preview replaced it.
+        // A forward with stored HTML starts on the placeholder the preview is built behind.
+        // A short note is drawn as text anyway (`ComposeForwardQuote.showsOriginalHTML`);
+        // a long one must not show the plain box and then grow when the preview arrives.
         if case .forward(let context) = mode, context.forwardedHTMLBody != nil {
             self.forwardedPreview = .preparing
         } else {
@@ -305,7 +311,8 @@ final class ComposeViewModel: ObservableObject {
 
     /// Builds the forwarded email's preview for an appearance, off the main actor
     /// (architecture review 2026-11, content-pipeline-cpu#6). The build is a sanitize and a
-    /// display wrap of the whole stored HTML (two SwiftSoup parses and their serializations,
+    /// display wrap of the stored HTML with the sent banner removed
+    /// (`ComposeForwardQuote.previewHTML`; two SwiftSoup parses and their serializations,
     /// and the tracking and CSS regex passes), which ran here on the main actor as the
     /// sheet appeared and again at each change of appearance. Returns the build's task, for
     /// tests, or nil where nothing was started: a preview for that appearance is already
@@ -341,10 +348,13 @@ final class ComposeViewModel: ObservableObject {
         }
 
         let builder = forwardedPreviewBuilder
+        // The card draws the banner. The web view is the original message, and the HTML
+        // that is sent still has the banner (`forwardedHTMLBody`).
+        let previewHTML = ComposeForwardQuote.previewHTML(fromStored: forwardedHTMLBody)
         return Task { [weak self] in
             // Detached: a plain `Task` here inherits the main actor and builds on it.
             let wrappedHTML = await Task.detached(priority: .userInitiated) {
-                builder(forwardedHTMLBody, isDarkMode)
+                builder(previewHTML, isDarkMode)
             }.value
             self?.finishForwardedPreviewBuild(wrappedHTML, isDarkMode: isDarkMode)
         }

@@ -132,8 +132,19 @@ struct ComposeView: View {
                     }
 
                     bodySection
+                        #if os(macOS)
+                        // The quote and the editor share this height, so the quote ends above
+                        // the button row instead of running under it.
+                        .frame(maxHeight: viewModel.showSubjectField ? .infinity : nil, alignment: .top)
+                        #endif
 
+                    #if os(iOS)
                     Spacer(minLength: 0)
+                    #elseif os(macOS)
+                    if !viewModel.showSubjectField {
+                        Spacer(minLength: 0)
+                    }
+                    #endif
 
                     if !viewModel.showSubjectField {
                         ComposeInputBar(
@@ -145,6 +156,14 @@ struct ComposeView: View {
                             style: usesIMessagePresentation ? .iMessage : .standard
                         )
                     }
+
+                    #if os(macOS)
+                    if !usesIMessagePresentation {
+                        // Cancel and Send are the sheet's toolbar actions, drawn under this
+                        // view. The hairline is the row they sit on.
+                        Divider()
+                    }
+                    #endif
                 }
                 .background(
                     usesIMessagePresentation ? iMessageCanvasColor : Color.systemBackground
@@ -184,6 +203,11 @@ struct ComposeView: View {
                             }
                         }
                         .fontWeight(.semibold)
+                        #if os(macOS)
+                        // Command-Return replaces the sheet's default button, which left Send
+                        // the same gray as Cancel.
+                        .buttonStyle(.borderedProminent)
+                        #endif
                         .disabled(!viewModel.canSend)
                         // Without it the Mac presses Send on a bare Return.
                         .macSendKeyboardShortcut()
@@ -371,7 +395,7 @@ struct ComposeView: View {
                     TextEditor(text: $viewModel.body)
                         .focused($focusedField, equals: .body)
                         .padding(.horizontal, 8)
-                        .frame(minHeight: viewModel.isForwardMode ? 120 : nil)
+                        .frame(minHeight: viewModel.isForwardMode ? ComposeForwardQuote.editorMinimumHeight : nil)
                         .accessibilityLabel(bodyPlaceholder)
 
                     if viewModel.body.isEmpty {
@@ -386,6 +410,9 @@ struct ComposeView: View {
                             .accessibilityHidden(true)
                     }
                 }
+                #if os(macOS)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                #endif
 
                 if viewModel.isForwardMode {
                     if viewModel.skippedForwardAttachmentCount > 0 {
@@ -407,62 +434,14 @@ struct ComposeView: View {
 
     @ViewBuilder
     private var forwardPreviewSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Forwarded message")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 12)
-
-            switch viewModel.forwardedPreview {
-            case .html(let previewHTML, let previewIsDarkMode):
-                // The appearance the HTML was built for, not the environment's: at a change
-                // of appearance the old HTML stays until the new one is built off the main
-                // actor, and given the new appearance meanwhile WebKit would reload it on
-                // the wrong background, then again (`ForwardedPreviewState.html`).
-                BaseEmailWebView(
-                    htmlContent: previewHTML,
-                    mode: .simplePreview,
-                    isDarkMode: previewIsDarkMode,
-                    inlineResources: viewModel.forwardedPreviewInlineResources
-                )
-                    .frame(height: 240)
-                    .cornerRadius(10)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.gray.opacity(0.2), lineWidth: 1)
-                    )
-                    .padding(.horizontal, 12)
-            case .preparing:
-                // As tall as the preview, so nothing moves when it arrives.
-                ProgressView()
-                    .accessibilityLabel("Loading the forwarded message")
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 240)
-                    .background(Color.secondarySystemBackground)
-                    .cornerRadius(10)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.gray.opacity(0.2), lineWidth: 1)
-                    )
-                    .padding(.horizontal, 12)
-            case .plainText:
-                ScrollView {
-                    Text(viewModel.forwardedPreviewText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                }
-                .frame(height: 160)
-                .background(Color.secondarySystemBackground)
-                .cornerRadius(10)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.gray.opacity(0.2), lineWidth: 1)
-                )
-                .padding(.horizontal, 12)
-            }
-        }
+        ComposeForwardQuoteCard(
+            quote: ComposeForwardQuote.make(fromForwardedPlainText: viewModel.forwardedPreviewText),
+            preview: viewModel.forwardedPreview,
+            inlineResources: viewModel.forwardedPreviewInlineResources
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 12)
     }
 
 }

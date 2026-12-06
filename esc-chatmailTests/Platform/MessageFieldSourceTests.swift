@@ -78,7 +78,7 @@ final class MessageFieldSourceTests: XCTestCase {
             "                    TextEditor(text: $viewModel.body)\n"
                 + "                        .focused($focusedField, equals: .body)\n"
                 + "                        .padding(.horizontal, 8)\n"
-                + "                        .frame(minHeight: viewModel.isForwardMode ? 120 : nil)\n"
+                + "                        .frame(minHeight: viewModel.isForwardMode ? ComposeForwardQuote.editorMinimumHeight : nil)\n"
                 + "                        .accessibilityLabel(bodyPlaceholder)\n"
         ))
         XCTAssertTrue(compose.contains(
