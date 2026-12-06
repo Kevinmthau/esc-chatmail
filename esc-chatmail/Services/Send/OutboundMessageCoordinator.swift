@@ -86,6 +86,8 @@ enum OutboundMessageRequest {
         let recoveredMessageID: String?
         /// The sheet's stored draft, which the send takes over (`ComposeDraftHandOff`).
         let composeDraft: ComposeDraftHandOff?
+        /// See `ComposeForwardModeContext.forwardedPlainBodyIsComplete`.
+        let forwardedPlainBodyIsComplete: Bool?
 
         init(
             recipientEmails: [String],
@@ -98,7 +100,8 @@ enum OutboundMessageRequest {
             optimisticConversation: OptimisticConversationReference? = nil,
             inlineAttachments: [AttachmentContext] = [],
             recoveredMessageID: String? = nil,
-            composeDraft: ComposeDraftHandOff? = nil
+            composeDraft: ComposeDraftHandOff? = nil,
+            forwardedPlainBodyIsComplete: Bool? = nil
         ) {
             self.recipientEmails = recipientEmails
             self.subject = subject
@@ -111,6 +114,7 @@ enum OutboundMessageRequest {
             self.inlineAttachments = inlineAttachments
             self.recoveredMessageID = recoveredMessageID
             self.composeDraft = composeDraft
+            self.forwardedPlainBodyIsComplete = forwardedPlainBodyIsComplete
         }
     }
 
@@ -686,7 +690,8 @@ final class OutboundMessageCoordinator: OutboundMessageCoordinating {
                     authoredBody: userBody,
                     forwardedPlainTextBody: forward.forwardedPlainTextBody,
                     forwardedHTMLBody: forward.forwardedHTMLBody,
-                    replacingUnsentMessageID: forward.recoveredMessageID
+                    replacingUnsentMessageID: forward.recoveredMessageID,
+                    forwardedPlainBodyIsComplete: forward.forwardedPlainBodyIsComplete
                 ),
                 composeDraft: forward.composeDraft,
                 preTransmissionFailureDisposition: request.preTransmissionFailureDisposition,

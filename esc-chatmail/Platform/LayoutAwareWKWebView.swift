@@ -34,6 +34,10 @@ final class LayoutAwareWKWebView: WKWebView {
     /// WebKit can deliver link activation after the reader's cover has finished fading.
     /// A pointer that starts under the cover must not begin a gesture on the document.
     var suppressesPageTaps = false
+    /// Set by `makeScrollablePreview()`. The view still takes scroll gestures, and it
+    /// refuses to become first responder so a click in the Forward sheet's quote does
+    /// not take the keys: Command-Return still sends and Escape still cancels.
+    private var refusesFirstResponder = false
 
     #if !canImport(UIKit) && canImport(AppKit)
     /// False once `makeNonInteractive()` runs: `hitTest(_:)` then returns nil.
@@ -57,7 +61,25 @@ final class LayoutAwareWKWebView: WKWebView {
         #endif
     }
 
+    /// Lets the Forward sheet's quote scroll inside its frame. Chat previews stay
+    /// `makeNonInteractive()`. Link navigations stay cancelled by
+    /// `EmailPreviewNavigationPolicy`: scrolling does not make the quote open links.
+    func makeScrollablePreview() {
+        #if canImport(UIKit)
+        scrollView.isScrollEnabled = true
+        scrollView.bounces = true
+        isUserInteractionEnabled = true
+        #elseif canImport(AppKit)
+        acceptsUserInput = true
+        #endif
+        refusesFirstResponder = true
+    }
+
     #if canImport(UIKit)
+    override var canBecomeFirstResponder: Bool {
+        refusesFirstResponder ? false : super.canBecomeFirstResponder
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         guard suppressesPageTaps, hit != nil else { return hit }
@@ -83,6 +105,10 @@ final class LayoutAwareWKWebView: WKWebView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         onLayoutChange?(self)
+    }
+
+    override var acceptsFirstResponder: Bool {
+        refusesFirstResponder ? false : super.acceptsFirstResponder
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

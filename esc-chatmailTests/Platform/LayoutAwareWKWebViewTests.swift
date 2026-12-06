@@ -33,6 +33,20 @@ final class LayoutAwareWKWebViewTests: XCTestCase {
         XCTAssertFalse(webView.scrollView.bounces)
     }
 
+    /// Revert-check: removing the UIKit branch of `makeScrollablePreview()`, or
+    /// `canBecomeFirstResponder` returning false while `refusesFirstResponder` is set.
+    func testMakeScrollablePreview_onIOS_scrollsAndRefusesFirstResponder() {
+        let webView = LayoutAwareWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+
+        webView.makeNonInteractive()
+        webView.makeScrollablePreview()
+
+        XCTAssertTrue(webView.isUserInteractionEnabled)
+        XCTAssertTrue(webView.scrollView.isScrollEnabled)
+        XCTAssertTrue(webView.scrollView.bounces)
+        XCTAssertFalse(webView.canBecomeFirstResponder)
+    }
+
     /// Revert-check: removing `LayoutAwareWKWebView.layoutSubviews()` fails this.
     func testLayout_onIOS_reportsALayoutChange() {
         let webView = LayoutAwareWKWebView(
@@ -86,6 +100,18 @@ final class LayoutAwareWKWebViewTests: XCTestCase {
         webView.makeNonInteractive()
 
         XCTAssertNil(webView.hitTest(Self.pointInside))
+    }
+
+    /// Revert-check: `acceptsUserInput = true` in the AppKit branch of `makeScrollablePreview()`
+    /// (hitTest then returns nil), or `acceptsFirstResponder` while `refusesFirstResponder` is set.
+    func testMakeScrollablePreview_onMac_takesScrollEventsAndRefusesFirstResponder() {
+        let webView = LayoutAwareWKWebView(frame: Self.frame, configuration: WKWebViewConfiguration())
+
+        webView.makeNonInteractive()
+        webView.makeScrollablePreview()
+
+        XCTAssertNotNil(webView.hitTest(Self.pointInside))
+        XCTAssertFalse(webView.acceptsFirstResponder)
     }
 
     /// Revert-check: removing `LayoutAwareWKWebView.setFrameSize(_:)` fails this.

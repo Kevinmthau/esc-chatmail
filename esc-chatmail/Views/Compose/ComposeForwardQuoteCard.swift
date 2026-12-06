@@ -4,6 +4,8 @@ import SwiftUI
 /// A long or HTML-only original scrolls in the card (`ComposeForwardQuote.showsOriginalHTML`).
 struct ComposeForwardQuoteCard: View {
     let quote: ComposeForwardQuote
+    /// Whether `quote.bodyText` is the original's own text. See `showsOriginalHTML`.
+    let plainBodyIsComplete: Bool?
     let preview: ForwardedPreviewState
     let inlineResources: [CIDSchemeHandler.LocalResource]
 
@@ -78,7 +80,10 @@ struct ComposeForwardQuoteCard: View {
 
     private var showsWebPreview: Bool {
         if case .plainText = preview { return false }
-        return ComposeForwardQuote.showsOriginalHTML(bodyText: quote.bodyText)
+        return ComposeForwardQuote.showsOriginalHTML(
+            bodyText: quote.bodyText,
+            plainBodyIsComplete: plainBodyIsComplete
+        )
     }
 
     @ViewBuilder
@@ -92,7 +97,7 @@ struct ComposeForwardQuoteCard: View {
                 // the wrong background, then again (`ForwardedPreviewState.html`).
                 BaseEmailWebView(
                     htmlContent: previewHTML,
-                    mode: .simplePreview,
+                    mode: .scrollingSimplePreview,
                     isDarkMode: previewIsDarkMode,
                     inlineResources: inlineResources
                 )

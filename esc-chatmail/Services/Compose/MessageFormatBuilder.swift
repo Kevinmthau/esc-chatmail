@@ -33,6 +33,9 @@ struct MessageFormatBuilder {
         let body: String
         let htmlBody: String?
         let subject: String?
+        /// False when `body`'s note is `source.snippet` because the original had no plain
+        /// body. The sheet must not treat that snippet as the whole message.
+        let plainBodyIsComplete: Bool
     }
 
     func formatForwardedMessage(_ source: ForwardSource) -> ForwardResult {
@@ -76,10 +79,12 @@ struct MessageFormatBuilder {
         }
         quotedText += "\n"
 
-        // Use full body text if available, otherwise fall back to snippet
-        let messageContent = MessagePreviewText.nonEmpty(source.bodyText) == nil
-            ? source.snippet ?? ""
-            : source.bodyText ?? ""
+        // Use full body text if available, otherwise fall back to snippet. The flag
+        // tells the sheet the fallback apart from a short note that really is the body.
+        let plainBodyIsComplete = MessagePreviewText.nonEmpty(source.bodyText) != nil
+        let messageContent = plainBodyIsComplete
+            ? source.bodyText ?? ""
+            : source.snippet ?? ""
         quotedText += messageContent
 
         // Load HTML content if available
@@ -98,7 +103,8 @@ struct MessageFormatBuilder {
         return ForwardResult(
             body: quotedText,
             htmlBody: htmlBody,
-            subject: subject
+            subject: subject,
+            plainBodyIsComplete: plainBodyIsComplete
         )
     }
 

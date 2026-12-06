@@ -436,6 +436,7 @@ struct ComposeView: View {
     private var forwardPreviewSection: some View {
         ComposeForwardQuoteCard(
             quote: ComposeForwardQuote.make(fromForwardedPlainText: viewModel.forwardedPreviewText),
+            plainBodyIsComplete: viewModel.forwardedPlainBodyIsComplete,
             preview: viewModel.forwardedPreview,
             inlineResources: viewModel.forwardedPreviewInlineResources
         )

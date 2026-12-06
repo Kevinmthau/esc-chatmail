@@ -11,6 +11,9 @@ struct ComposeForwardModeContext: Identifiable {
     let initialBody: String
     let recoveredAttachmentReferences: [LocalAttachmentReference]
     let recoveredMessageID: String?
+    /// False when the plain note is a snippet standing in for a missing body. Nil for a
+    /// draft or recovery written before the flag: the sheet then keeps the HTML.
+    let forwardedPlainBodyIsComplete: Bool?
 
     init(
         id: String,
@@ -22,7 +25,8 @@ struct ComposeForwardModeContext: Identifiable {
         initialRecipientEmails: [String] = [],
         initialBody: String = "",
         recoveredAttachmentReferences: [LocalAttachmentReference] = [],
-        recoveredMessageID: String? = nil
+        recoveredMessageID: String? = nil,
+        forwardedPlainBodyIsComplete: Bool? = nil
     ) {
         self.id = id
         self.initialSubject = initialSubject
@@ -34,6 +38,7 @@ struct ComposeForwardModeContext: Identifiable {
         self.initialBody = initialBody
         self.recoveredAttachmentReferences = recoveredAttachmentReferences
         self.recoveredMessageID = recoveredMessageID
+        self.forwardedPlainBodyIsComplete = forwardedPlainBodyIsComplete
     }
 }
 
@@ -62,7 +67,8 @@ struct ComposeForwardModeContextBuilder {
             forwardedInlineAttachmentInfos: canPreserveRichInlineContent
                 ? input.forwardedInlineAttachmentInfos
                 : [],
-            forwardedRegularAttachments: input.forwardedRegularAttachments
+            forwardedRegularAttachments: input.forwardedRegularAttachments,
+            forwardedPlainBodyIsComplete: formattedMessage.plainBodyIsComplete
         )
     }
 }

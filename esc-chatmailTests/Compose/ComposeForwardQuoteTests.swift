@@ -41,10 +41,56 @@ final class ComposeForwardQuoteTests: XCTestCase {
         XCTAssertFalse(ComposeForwardQuote.showsOriginalHTML(bodyText: "Please attached.\nBest regards"))
         XCTAssertTrue(ComposeForwardQuote.showsOriginalHTML(bodyText: ""))
         XCTAssertTrue(ComposeForwardQuote.showsOriginalHTML(bodyText: String(repeating: "a", count: 501)))
+        // A short snippet is not the original. Revert-check: `plainBodyIsComplete == true`
+        // as the only gate in `showsOriginalHTML` (a short snippet is then drawn as text).
+        let snippet = "Available message snippet"
+        XCTAssertTrue(ComposeForwardQuote.showsOriginalHTML(bodyText: snippet, plainBodyIsComplete: false))
+        XCTAssertTrue(ComposeForwardQuote.showsOriginalHTML(bodyText: snippet, plainBodyIsComplete: nil))
+        XCTAssertFalse(ComposeForwardQuote.showsOriginalHTML(bodyText: snippet, plainBodyIsComplete: true))
         let longNote = (0..<9).map { "line \($0)" }.joined(separator: "\n")
         XCTAssertTrue(ComposeForwardQuote.scrollsPlainBody(longNote))
         XCTAssertFalse(ComposeForwardQuote.scrollsPlainBody(""))
         XCTAssertFalse(ComposeForwardQuote.scrollsPlainBody("Please attached."))
+    }
+
+    // Revert-check: `plainTextBodyIsComplete` on `StoredComposeDraft.Forward` and
+    // `forwardedPlainBodyIsComplete` on `StoredForwardEnvelope` (a required Bool there
+    // refuses a draft or envelope written before the flag, and the sheet never opens it).
+    func testStoredForward_missingCompletenessFlag_decodesAsUnknown_andANewOneRoundTrips() throws {
+        let legacyDraft = #"{"plainTextBody":"snippet","htmlBody":"<p>rich</p>"}"#
+        let draft = try JSONDecoder().decode(StoredComposeDraft.Forward.self, from: Data(legacyDraft.utf8))
+        XCTAssertNil(draft.plainTextBodyIsComplete)
+
+        let marked = StoredComposeDraft.Forward(
+            plainTextBody: "snippet",
+            htmlBody: "<p>rich</p>",
+            recoveredMessageID: nil,
+            plainTextBodyIsComplete: false
+        )
+        let decodedDraft = try JSONDecoder().decode(
+            StoredComposeDraft.Forward.self,
+            from: JSONEncoder().encode(marked)
+        )
+        XCTAssertEqual(decodedDraft.plainTextBodyIsComplete, false)
+
+        let envelope = StoredForwardEnvelope(
+            recipientEmails: ["a@example.com"],
+            subject: "Fwd",
+            authoredBody: "",
+            forwardedPlainTextBody: "snippet",
+            forwardedHTMLBody: "<p>rich</p>",
+            replacingUnsentMessageID: nil,
+            forwardedPlainBodyIsComplete: false
+        )
+        let decodedEnvelope = try XCTUnwrap(StoredForwardEnvelope.decode(from: try envelope.encoded()))
+        XCTAssertEqual(decodedEnvelope.forwardedPlainBodyIsComplete, false)
+        XCTAssertEqual(decodedEnvelope.withoutRecoverySource().forwardedPlainBodyIsComplete, false)
+
+        let legacyEnvelope = """
+        {"version":1,"kind":"forward","forward":{"recipientEmails":["a@example.com"],"subject":"Fwd","authoredBody":"","forwardedPlainTextBody":"snippet","forwardedHTMLBody":"<p>rich</p>"}}
+        """
+        let old = try XCTUnwrap(StoredForwardEnvelope.decode(from: Data(legacyEnvelope.utf8)))
+        XCTAssertNil(old.forwardedPlainBodyIsComplete)
     }
 
     // Revert-check: `builder(previewHTML, isDarkMode)` in `updateForwardedPreviewHTML`

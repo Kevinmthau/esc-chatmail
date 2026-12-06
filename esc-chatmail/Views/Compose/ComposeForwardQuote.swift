@@ -28,10 +28,13 @@ struct ComposeForwardQuote: Equatable {
     /// the card does not jump when the preview arrives.
     static let htmlBodyHeight: CGFloat = 100
 
-    /// A short note is drawn as text, which is the card. A longer one, or an original with no
-    /// plain text, is the web view of that original when the forward has stored HTML, scrolling
-    /// inside the card. The banner stays in the mail that is sent either way.
-    static func showsOriginalHTML(bodyText: String) -> Bool {
+    /// A short complete note is drawn as text, which is the card. A longer one, an empty note,
+    /// or a plain body that is only a snippet standing in for the original, is the web view of
+    /// that original when the forward has stored HTML, scrolling inside the card. `nil` is a
+    /// draft or recovery that does not say: the HTML stays, which is what the sheet showed
+    /// before the card. The banner stays in the mail that is sent either way.
+    static func showsOriginalHTML(bodyText: String, plainBodyIsComplete: Bool? = true) -> Bool {
+        guard plainBodyIsComplete == true else { return true }
         let body = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
         if body.isEmpty { return true }
         return scrollsPlainBody(body)

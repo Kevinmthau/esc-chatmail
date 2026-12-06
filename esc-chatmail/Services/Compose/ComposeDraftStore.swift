@@ -30,6 +30,10 @@ struct StoredComposeDraft: Codable, Equatable, Sendable {
         let htmlBody: String?
         /// The Not-sent forward this one replaces at admission (`ComposeForwardModeContext`).
         let recoveredMessageID: String?
+        /// False when `plainTextBody`'s note is a snippet standing in for a missing body.
+        /// Absent on a draft written before the flag. `var` so a missing key decodes as nil:
+        /// a `let` with a default is not decoded.
+        var plainTextBodyIsComplete: Bool? = nil
     }
 
     static let currentVersion = 1

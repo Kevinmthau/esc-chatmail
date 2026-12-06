@@ -178,7 +178,8 @@ final class ComposeForwardedPreviewTests: XCTestCase {
             try sourceBlock(after: "case .html(", open: "(", close: ")", in: section, path: path)
                 .contains("previewIsDarkMode")
         )
-        XCTAssertTrue(source.contains("ComposeForwardQuote.showsOriginalHTML(bodyText: quote.bodyText)"))
+        XCTAssertTrue(webView.contains("mode: .scrollingSimplePreview,"), webView)
+        XCTAssertTrue(source.contains("plainBodyIsComplete: plainBodyIsComplete"))
     }
 }
 

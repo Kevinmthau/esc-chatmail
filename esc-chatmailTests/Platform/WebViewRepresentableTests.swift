@@ -108,6 +108,26 @@ final class WebViewRepresentableTests: XCTestCase {
         XCTAssertFalse(webView.scrollView.bounces)
         XCTAssertEqual(webView.overrideUserInterfaceStyle, .unspecified)
     }
+
+    /// The Forward sheet's quote scrolls inside its frame. A chat preview stays the test above.
+    ///
+    /// Revert-check: `webView.makeScrollablePreview()` in `BaseEmailWebView.makePreviewWebView`
+    /// for `mode.scrollsInsideItsFrame` (that branch calling `makeNonInteractive()`).
+    func testScrollingSimplePreview_mounted_scrollsWithoutTakingFirstResponder() async throws {
+        let preview = BaseEmailWebView(
+            htmlContent: "<html><body>Preview</body></html>",
+            mode: .scrollingSimplePreview,
+            isDarkMode: false
+        )
+
+        let host = try mountInTestWindow(preview.frame(width: 320, height: 200))
+        await waitUntil { self.firstWebView(in: host.view) != nil }
+        let webView = try XCTUnwrap(self.firstWebView(in: host.view))
+
+        XCTAssertTrue(webView.isUserInteractionEnabled)
+        XCTAssertTrue(webView.scrollView.isScrollEnabled)
+        XCTAssertFalse(webView.canBecomeFirstResponder)
+    }
     #elseif os(macOS)
     /// A mounted preview must not take clicks or wheel events, or it swallows transcript
     /// scrolling: on the Mac that is `hitTest(_:)` returning nil. Its appearance is left to the
@@ -132,6 +152,29 @@ final class WebViewRepresentableTests: XCTestCase {
 
         XCTAssertNil(webView.hitTest(middle))
         XCTAssertNil(webView.appearance)
+    }
+
+    /// The Forward sheet's quote takes wheel events. A chat preview stays the test above.
+    ///
+    /// Revert-check: `webView.makeScrollablePreview()` in `BaseEmailWebView.makePreviewWebView`
+    /// for `mode.scrollsInsideItsFrame` (that branch calling `makeNonInteractive()`).
+    func testScrollingSimplePreview_mounted_scrollsWithoutTakingFirstResponder() async throws {
+        let preview = BaseEmailWebView(
+            htmlContent: "<html><body>Preview</body></html>",
+            mode: .scrollingSimplePreview,
+            isDarkMode: false
+        )
+
+        let host = try mountInTestWindow(preview.frame(width: 320, height: 200))
+        await waitUntil { self.firstWebView(in: host.view) != nil }
+        let webView = try XCTUnwrap(self.firstWebView(in: host.view))
+        let superview = try XCTUnwrap(webView.superview)
+        let middle = NSPoint(x: webView.frame.midX, y: webView.frame.midY)
+        XCTAssertGreaterThan(webView.frame.width, 0, "Precondition: the preview is laid out")
+        XCTAssertTrue(superview.bounds.contains(middle), "Precondition: the point is inside the preview")
+
+        XCTAssertNotNil(webView.hitTest(middle))
+        XCTAssertFalse(webView.acceptsFirstResponder)
     }
     #endif
 

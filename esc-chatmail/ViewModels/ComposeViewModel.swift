@@ -121,6 +121,14 @@ final class ComposeViewModel: ObservableObject {
         return false
     }
     var forwardedPreviewText: String { forwardedPlainTextBody }
+
+    /// Whether the plain note is the original's own text. False when it is a snippet
+    /// standing in for a missing body; nil for a draft or recovery from before the flag.
+    /// The card keeps the HTML in both of those (`ComposeForwardQuote.showsOriginalHTML`).
+    var forwardedPlainBodyIsComplete: Bool? {
+        guard case .forward(let context) = mode else { return true }
+        return context.forwardedPlainBodyIsComplete
+    }
     var forwardedPreviewInlineResources: [CIDSchemeHandler.LocalResource] {
         attachmentManager.inlineAttachments.compactMap { attachment in
             guard let contentID = attachment.contentId, let localURL = attachment.readableLocalURLValue else { return nil }
@@ -519,7 +527,8 @@ final class ComposeViewModel: ObservableObject {
                 initialRecipientEmails: [],
                 initialBody: "",
                 recoveredAttachmentReferences: [],
-                recoveredMessageID: forward?.recoveredMessageID
+                recoveredMessageID: forward?.recoveredMessageID,
+                forwardedPlainBodyIsComplete: forward?.plainTextBodyIsComplete
             ))
         }
     }
@@ -668,7 +677,8 @@ final class ComposeViewModel: ObservableObject {
             forward = .init(
                 plainTextBody: forwardedPlainTextBody,
                 htmlBody: forwardedHTMLBody,
-                recoveredMessageID: context.recoveredMessageID
+                recoveredMessageID: context.recoveredMessageID,
+                plainTextBodyIsComplete: context.forwardedPlainBodyIsComplete
             )
         }
         return StoredComposeDraft(
@@ -825,7 +835,8 @@ final class ComposeViewModel: ObservableObject {
                         from: attachmentManager.inlineAttachments
                     ),
                     recoveredMessageID: context.recoveredMessageID,
-                    composeDraft: draftHandOff
+                    composeDraft: draftHandOff,
+                    forwardedPlainBodyIsComplete: context.forwardedPlainBodyIsComplete
                 )
             )
 

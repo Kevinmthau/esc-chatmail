@@ -19,9 +19,20 @@ enum EmailWebViewMode {
     /// Preview modes leave the WebView trait style unspecified so CSS can resolve
     /// against the surrounding app appearance.
     case simplePreview
+    /// The Forward sheet's original, at full size, scrolling inside the card.
+    ///
+    /// Chat previews stay `.scaledPreview` and `.simplePreview`. Those call
+    /// `makeNonInteractive()` so a card does not take the transcript's scroll.
+    case scrollingSimplePreview
 }
 
 extension EmailWebViewMode {
+    /// Chat previews do not scroll: their gestures belong to the transcript.
+    var scrollsInsideItsFrame: Bool {
+        if case .scrollingSimplePreview = self { return true }
+        return false
+    }
+
     var displayPurpose: HTMLDisplayPurpose {
         .preview
     }
@@ -67,7 +78,13 @@ struct BaseEmailWebView: WebViewRepresentable {
             coordinator?.loadContentIfReady(in: webView)
         }
 
-        webView.makeNonInteractive()
+        // A scrolling preview is the Forward sheet's alone. Every other preview stays
+        // non-interactive, or a card in the transcript takes the chat's scroll.
+        if mode.scrollsInsideItsFrame {
+            webView.makeScrollablePreview()
+        } else {
+            webView.makeNonInteractive()
+        }
 
         context.coordinator.applyBackgroundAppearance(to: webView)
         return webView
@@ -149,7 +166,7 @@ struct BaseEmailWebView: WebViewRepresentable {
                     "HTML_PREVIEW scale_milli=\(scaleMilli) estimated_width=\(Int((HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: parent.htmlContent) ?? 0).rounded()))",
                     category: .ui
                 )
-            case .simplePreview:
+            case .simplePreview, .scrollingSimplePreview:
                 htmlToLoad = parent.htmlContent
             }
 
@@ -298,6 +315,8 @@ struct BaseEmailWebView: WebViewRepresentable {
             switch mode {
             case .simplePreview:
                 return "simplePreview:\(colorSchemeSignature)"
+            case .scrollingSimplePreview:
+                return "scrollingSimplePreview:\(colorSchemeSignature)"
             case .scaledPreview(let scale):
                 // Quantize to prevent unnecessary reloads from insignificant layout jitter.
                 let quantized = Int((scale * 1000.0).rounded())
@@ -309,15 +328,22 @@ struct BaseEmailWebView: WebViewRepresentable {
             switch parent.mode {
             case .simplePreview:
                 return "simplePreview"
+            case .scrollingSimplePreview:
+                return "scrollingSimplePreview"
             case .scaledPreview(let scale):
                 return "scaledPreview:\(String(format: "%.3f", scale))"
             }
         }
 
         private func nativeBackgroundColor(for mode: EmailWebViewMode) -> PlatformColor? {
-            if case .simplePreview = mode, parent.isDarkMode == nil {
-                // Preserve the old transparent simple-preview surface unless the caller opts into theming.
-                return .clear
+            if parent.isDarkMode == nil {
+                switch mode {
+                case .simplePreview, .scrollingSimplePreview:
+                    // Preserve the old transparent simple-preview surface unless the caller opts into theming.
+                    return .clear
+                case .scaledPreview:
+                    break
+                }
             }
 
             let theme = HTMLDisplayWrapper.theme(

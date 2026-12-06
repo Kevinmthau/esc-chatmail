@@ -94,6 +94,13 @@ final class MessageFormatBuilderTests: XCTestCase {
         )
 
         XCTAssertTrue(result.body.hasSuffix("Available message snippet"))
+        XCTAssertFalse(result.plainBodyIsComplete)
+    }
+
+    func testFormatForwardedMessage_realBodyMarksThePlainBodyComplete() {
+        let result = sut.formatForwardedMessage(makePlainSource(bodyText: "Hello"))
+        XCTAssertTrue(result.plainBodyIsComplete)
+        XCTAssertTrue(result.body.hasSuffix("Hello"))
     }
 
     func testFormatForwardedMessage_rawHeadersPreserveEmptyGroupsInPlainTextAndHTML() {

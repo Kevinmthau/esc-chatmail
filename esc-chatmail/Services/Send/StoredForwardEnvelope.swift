@@ -12,6 +12,9 @@ struct StoredForwardEnvelope: Codable, Equatable, Sendable {
     /// A live competing attempt must still refuse admission. If it is later
     /// recovered as definitely unsent, its preserved edits become independent.
     var recoverySourceWasConsumed: Bool? = nil
+    /// False when the plain note is a snippet standing in for a missing body.
+    /// Absent on an envelope written before the flag.
+    var forwardedPlainBodyIsComplete: Bool? = nil
 
     private struct Record: Codable {
         let version: Int
@@ -30,7 +33,8 @@ struct StoredForwardEnvelope: Codable, Equatable, Sendable {
     func withoutRecoverySource() -> Self {
         Self(recipientEmails: recipientEmails, subject: subject, authoredBody: authoredBody,
              forwardedPlainTextBody: forwardedPlainTextBody, forwardedHTMLBody: forwardedHTMLBody,
-             replacingUnsentMessageID: nil)
+             replacingUnsentMessageID: nil, recoverySourceWasConsumed: nil,
+             forwardedPlainBodyIsComplete: forwardedPlainBodyIsComplete)
     }
 
     func withConsumedRecoverySource() -> Self {
