@@ -320,7 +320,8 @@ struct ChatReplyDraftStore {
             recoveredAttachmentReferences: message.attachmentsArray.map {
                 LocalAttachmentReference(objectID: $0.objectID)
             },
-            recoveredMessageID: message.id
+            recoveredMessageID: message.id,
+            forwardedPlainBodyIsComplete: forward.forwardedPlainBodyIsComplete
         )
     }
 

@@ -127,6 +127,34 @@ enum ForwardedMessageDisplayParser {
         parseForward(from: text)
     }
 
+    /// The forwarded message's own text, the header lines left out. Nil when `text` is not a
+    /// forward. An empty string is a forward whose body is empty: the Forward sheet must not
+    /// fall back to the whole block, headers included.
+    static func forwardedBody(from text: String?) -> String? {
+        guard let block = forwardedBlock(in: text) else { return nil }
+        return trimmed(block.body) ?? ""
+    }
+
+    /// Display names on one forwarded header (`to` or `cc`), in the header's order. The chat
+    /// card collapses these to "Name +N" (`resolvedRecipientSummary`); the Forward sheet lists them.
+    static func forwardedNames(from text: String?, header: String) -> [String] {
+        guard let raw = forwardedBlock(in: text)?.headers[header] else { return [] }
+        return recipientNames(from: raw)
+    }
+
+    private static func forwardedBlock(in text: String?) -> (headers: [String: String], body: String)? {
+        guard let text = normalized(text), !text.isEmpty else { return nil }
+        let block: String
+        if let markerRange = markerRange(in: text) {
+            block = String(text[markerRange.upperBound...])
+        } else if let headerRange = inferredForwardedHeaderRange(in: text) {
+            block = String(text[headerRange.lowerBound...])
+        } else {
+            return nil
+        }
+        return parseForwardedBlock(trimLeadingBlankLines(block))
+    }
+
     private static func parseForwardContent(
         leadInRaw: String,
         forwardedBlock: String
@@ -355,14 +383,7 @@ enum ForwardedMessageDisplayParser {
     }
 
     private static func resolvedRecipientSummary(from rawValue: String?) -> String? {
-        guard let rawValue = trimmed(normalized(rawValue)) else {
-            return nil
-        }
-
-        let recipients = EmailAddressListParser.addressTokens(from: rawValue)
-            .map { resolvedParticipant(from: $0).displayName ?? cleanedHeaderValue($0) }
-            .compactMap(trimmed)
-
+        let recipients = recipientNames(from: rawValue)
         guard let firstRecipient = recipients.first else {
             return nil
         }
@@ -372,6 +393,14 @@ enum ForwardedMessageDisplayParser {
         }
 
         return "\(firstRecipient) +\(recipients.count - 1)"
+    }
+
+    private static func recipientNames(from rawValue: String?) -> [String] {
+        guard let rawValue = trimmed(normalized(rawValue)) else { return [] }
+        return EmailAddressListParser.addressTokens(from: rawValue).compactMap { token in
+            let participant = resolvedParticipant(from: token)
+            return participant.displayName ?? participant.email ?? cleanedHeaderValue(token)
+        }
     }
 
     private static func resolvedPreviewSnippet(from body: String) -> String? {

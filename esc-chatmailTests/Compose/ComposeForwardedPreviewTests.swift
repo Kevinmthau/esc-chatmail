@@ -148,14 +148,14 @@ final class ComposeForwardedPreviewTests: XCTestCase {
         XCTAssertTrue(gate.recordedCalls.isEmpty)
     }
 
-    // Revert-check: `isDarkMode: previewIsDarkMode` in `ComposeView.forwardPreviewSection`
+    // Revert-check: `isDarkMode: previewIsDarkMode` in `ComposeForwardQuoteCard.messageBody`
     // (the environment's `isDarkMode` there). HONEST SCOPE: read from source; no test mounts
     // the sheet, so the web view's single reload is not observed.
     func testComposeView_drawsThePreviewWithItsOwnAppearance_andAPlaceholderAsTallAsIt() throws {
-        let path = "esc-chatmail/Views/Compose/ComposeView.swift"
+        let path = "esc-chatmail/Views/Compose/ComposeForwardQuoteCard.swift"
         let source = try repositorySource(path)
         let section = try sourceBlock(
-            after: "private var forwardPreviewSection: some View {",
+            after: "private var messageBody: some View {",
             open: "{",
             close: "}",
             in: source,
@@ -170,11 +170,16 @@ final class ComposeForwardedPreviewTests: XCTestCase {
         let preparingStart = try XCTUnwrap(section.range(of: "case .preparing:"))
         let preparingEnd = try XCTUnwrap(section.range(of: "case .plainText:"))
         let placeholder = section[preparingStart.upperBound..<preparingEnd.lowerBound]
-        XCTAssertTrue(placeholder.contains(".frame(height: 240)"), String(placeholder))
+        XCTAssertTrue(
+            placeholder.contains(".frame(height: ComposeForwardQuote.htmlBodyHeight)"),
+            String(placeholder)
+        )
         XCTAssertTrue(
             try sourceBlock(after: "case .html(", open: "(", close: ")", in: section, path: path)
                 .contains("previewIsDarkMode")
         )
+        XCTAssertTrue(webView.contains("mode: .scrollingSimplePreview,"), webView)
+        XCTAssertTrue(source.contains("plainBodyIsComplete: plainBodyIsComplete"))
     }
 }
 

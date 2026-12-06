@@ -66,6 +66,7 @@ final class ComposeForwardModeContextBuilderTests: XCTestCase {
         XCTAssertTrue(result.forwardedPlainTextBody.contains("From: Friend <friend@example.com>\n"))
         XCTAssertTrue(result.forwardedPlainTextBody.contains("To: Me <me@example.com>\n"))
         XCTAssertTrue(result.forwardedHTMLBody?.contains("Forwarded HTML body") == true)
+        XCTAssertEqual(result.forwardedPlainBodyIsComplete, true)
         XCTAssertEqual(result.forwardedInlineAttachmentInfos.count, 1)
         XCTAssertEqual(result.forwardedInlineAttachmentInfos.first?.contentId, "cid-inline")
         XCTAssertEqual(
@@ -119,5 +120,35 @@ final class ComposeForwardModeContextBuilderTests: XCTestCase {
         XCTAssertTrue(result.forwardedPlainTextBody.contains("Original message body"))
         XCTAssertNil(result.forwardedHTMLBody)
         XCTAssertTrue(result.forwardedInlineAttachmentInfos.isEmpty)
+        XCTAssertEqual(result.forwardedPlainBodyIsComplete, true)
+    }
+
+    func testBuild_blankPlainBody_marksTheNoteIncomplete() {
+        let builder = ComposeForwardModeContextBuilder(
+            messageFormatBuilder: MessageFormatBuilder(
+                authSession: makeTestAuthSession(userEmail: "me@example.com")
+            )
+        )
+        let result = builder.build(
+            input: .init(
+                source: .init(
+                    id: "html-only",
+                    subject: "Original Subject",
+                    internalDate: Date(timeIntervalSince1970: 1_704_326_400),
+                    sender: nil,
+                    bodyText: " ",
+                    snippet: "Available message snippet",
+                    originalHTML: "<html><body><p>The real message</p></body></html>",
+                    to: [],
+                    cc: []
+                ),
+                forwardedInlineAttachmentInfos: [],
+                forwardedRegularAttachments: []
+            )
+        )
+
+        XCTAssertEqual(result.forwardedPlainBodyIsComplete, false)
+        XCTAssertTrue(result.forwardedPlainTextBody.hasSuffix("Available message snippet"))
+        XCTAssertTrue(result.forwardedHTMLBody?.contains("The real message") == true)
     }
 }

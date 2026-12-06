@@ -90,6 +90,7 @@
         "MacConversationSidebarRowIdentityTests",
         "MacConversationSidebarSelectionGuardTests",
         "ComposeFileDropSourceTests",
+        "ComposeForwardQuoteTests",
         "MacComposeFileDropOverlayTests",
         "MacComposeRecipientFieldTests",
         "RecipientInputPolicyTests",

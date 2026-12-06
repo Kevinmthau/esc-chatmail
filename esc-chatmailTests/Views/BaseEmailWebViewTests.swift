@@ -282,11 +282,15 @@ final class BaseEmailWebViewTests: XCTestCase {
     func testModeDisplayPurposeUsesPreviewPolicy() {
         XCTAssertEqual(EmailWebViewMode.scaledPreview(scale: 0.5).displayPurpose, .preview)
         XCTAssertEqual(EmailWebViewMode.simplePreview.displayPurpose, .preview)
+        XCTAssertEqual(EmailWebViewMode.scrollingSimplePreview.displayPurpose, .preview)
+        XCTAssertTrue(EmailWebViewMode.scrollingSimplePreview.scrollsInsideItsFrame)
+        XCTAssertFalse(EmailWebViewMode.simplePreview.scrollsInsideItsFrame)
     }
 
     func testModeUserInterfaceStyleLeavesPreviewsUnspecified() {
         XCTAssertEqual(EmailWebViewMode.scaledPreview(scale: 0.5).webViewUserInterfaceStyle, .unspecified)
         XCTAssertEqual(EmailWebViewMode.simplePreview.webViewUserInterfaceStyle, .unspecified)
+        XCTAssertEqual(EmailWebViewMode.scrollingSimplePreview.webViewUserInterfaceStyle, .unspecified)
     }
 
     private func makeWebView(
