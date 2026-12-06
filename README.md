@@ -1,39 +1,42 @@
 # MushMail
 
-MushMail is a Gmail client for iOS that makes email feel like chat while preserving original-message fidelity where it matters.
+MushMail is a native Gmail client for iPhone and Mac. It presents conversations as chats and lets you open the original email.
 
 ## Product Overview
 
-- Gmail client for iPhone.
-- Chat-style conversation experience for reading, replying, and composing email.
-- Full original email rendering is preserved for message views where source fidelity matters.
-- Chat previews use derived, layout-stable representations optimized for quick scanning in conversation threads.
+- On iPhone, open a chat from the conversation list. On Mac, the sidebar and selected chat sit side by side.
+- Read, reply, and compose on either platform.
+- Chat previews keep the thread easy to scan. Open a message to see the original formatting.
 
 ## Requirements
 
 - Xcode app toolchain installed at `/Applications/Xcode.app/Contents/Developer`.
-- An installed iPhone 17 Pro simulator (the wrappers select its newest available runtime by device ID).
-- App deployment target: iOS 17.6.
+- An installed iPhone 17 Pro simulator for the default iOS build and tests (the wrappers select its newest available runtime by device ID).
+- App deployment targets are iOS 17.6 and macOS 26.0.
 - Xcode project: `esc-chatmail.xcodeproj`.
 - Scheme: `esc-chatmail`.
 - SwiftPM dependencies are resolved through the Xcode project.
 
-For command-line builds, use the Xcode app toolchain rather than the standalone Command Line Tools. The wrapper scripts set `DEVELOPER_DIR` and the default simulator destination for reproducible local runs.
+The wrapper scripts set `DEVELOPER_DIR` to the Xcode app toolchain. They default to the iPhone simulator and accept a platform-specific `DESTINATION`.
 
 ## Build
 
+Build the Debug app for the iPhone simulator or for the Mac.
+
 ```bash
 ./Scripts/codex-build.sh
+DESTINATION='platform=macOS' ./Scripts/codex-build.sh
 ```
 
-The wrapper runs a Debug build of the `esc-chatmail` scheme in `esc-chatmail.xcodeproj` against the default iPhone 17 Pro simulator destination. Set `DESTINATION` to override that selection. You can pass additional `xcodebuild` arguments through the wrapper when needed.
+The Mac app runs in the App Sandbox and requires a signed build. See the [build and CI guide](docs/contracts/build-and-ci.md) for signing and compile-only checks.
 
 ## Test
 
-Run the default test suite:
+Run the default iOS suite or the Mac test plan. The Mac wrapper checks the test host's sandbox entitlement before launching it.
 
 ```bash
 ./Scripts/codex-test.sh
+DESTINATION='platform=macOS' ./Scripts/codex-test.sh
 ```
 
 Run a targeted test suite:
@@ -48,7 +51,7 @@ For example:
 ./Scripts/codex-test.sh -only-testing 'esc-chatmailTests/HTMLDisplayWrapperTests'
 ```
 
-`Scripts/run-tests.sh` uses the `esc-chatmail` scheme and Debug configuration. The default test plan excludes timing-sensitive performance tests. Run those separately when relevant:
+The timing-sensitive performance tests and the scale harness have their own iOS test plan.
 
 ```bash
 ./Scripts/codex-test.sh --performance
@@ -63,6 +66,7 @@ For example:
 
 ### Main Views
 
+- `esc-chatmail/Platform/MailboxRootView.swift` selects the iPhone navigation stack or the Mac split view.
 - `esc-chatmail/Views/Main/ConversationListView.swift`
 - `esc-chatmail/Views/Chat/ChatView.swift`
 - `esc-chatmail/Views/Compose/ComposeView.swift`

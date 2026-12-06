@@ -2,6 +2,19 @@
 
 Written 2026-10-22 against `main` at `750a2448`. Read-only review; no code was changed.
 
+## Status after the December 5 performance changes
+
+Four findings in the December 3 ranking have changed on `main` as of `33e433b17`.
+
+- **Store maintenance.** A successful daily cleanup now marks the shared six-hour schedule. A sync that follows it skips the store-wide passes until they are due again. See `DatabaseMaintenanceService+Cleanup.swift` and `DataCleanupService.runStoreMaintenanceIfDue`.
+- **Open chats.** A change that requires reloading the latest transcript window now forces a fetch on the view context only when the conversation has unsaved message changes. An insertion after the last visible row can still append in place. See `VirtualScrollState+Reconciliation.swift` and `VirtualScrollState+TailAppend.swift`.
+- **Compose suggestions.** Typing in the recipient field searches the cached Contacts index. The first lookup can still build the index, and changes in Contacts invalidate it. Thumbnails are fetched in a batch for matches the sheet still needs. See `ContactsResolver.composeSuggestions`.
+- **Participant photos.** Saving a new message used to launch a background task to prefetch participant photos. PR [#720](https://github.com/Kevinmthau/esc-chatmail/pull/720) removed that task from `MessagePersister`.
+
+**Still open in very long chats.** Inserting a message or removing a pending reply when Gmail confirms it can register the conversation's messages as Core Data faults. The scale harness keeps an expected failure for each operation on a 20,000-message conversation. See `ScaleHubFaultTests`.
+
+The December 3 ranking and the original October verdict below describe the revisions reviewed on those dates.
+
 ## Re-ranked for the Mac, 2026-12-03
 
 Phase 3 of `docs/mac-app-plan.md` asked for this: the iOS items below run on the Mac too, in an app that stays open all day. Each item's status was taken from "Suggested order" and the architecture review archive (`docs/archive/architecture-review-2026-11.md`), and every item called open here was checked by reading the code on `main` at `1a27d00a`. Nothing was run or measured, and no Mac app was launched. The web items are left out: they were retired with `web/` on 2026-12-03.

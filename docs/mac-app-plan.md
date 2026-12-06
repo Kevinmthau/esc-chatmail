@@ -1,6 +1,6 @@
 # Plan: replace the web app with a Mac app
 
-Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phases 3 and 4 followed the same day.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app on pushes to `main`, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3 is done, without its two weeks of daily use (decision 4). Phase 4 has started: `web/` is deleted in its repo PR, the Netlify site and its DNS record are deleted, and the OAuth client and the browsers' stored mail are left for Kevin. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
+Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI on AppKit.** macOS becomes a second destination of the existing `esc-chatmail` target, instead of a Mac Catalyst build (see "Considered: Mac Catalyst"). **Status (2026-12-03): Phase 0 is applied, every Phase 1 PR is merged, and Phase 2 is finished: built and merged except for what its entries mark "Left out", and what it had not built Kevin decided on 2026-12-03 not to build. Phases 3 and 4 followed the same day.** The Mac app was first launched on 2026-11-10, signed and sandboxed. Sign-in, initial sync and opening a chat worked; the rest of Phase 1's check is not recorded as walked (see "First launch"). Phase 2's newest PR is 420 (2026-11-13). Most of Phase 2 has not been seen in the app: each entry lists what to check there. Xcode Cloud archives the Mac app, and the copy in `/Applications` on this Mac is a native TestFlight build (decision 3). Phase 3 is done, without its two weeks of daily use (decision 4). The web app was retired in PR #674. The December 5 checks of its OAuth client and browser storage are recorded in Phase 4. The error counts in this plan were measured before Phase 1, by test-compiling throwaway copies of the app outside the repo (Appendix B). Those builds were never launched, and they have been deleted.
 
 ## Summary
 
@@ -745,21 +745,14 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
 
 ## Phase 4: retire the web app
 
-**Status (2026-12-03): started.** Steps 2, 3, 5 and 6 are done:
-
-- The repo PR "Retire the web app" deletes `web/`, `.github/workflows/web.yml` and `.claude/launch.json`. It was not merged when this was written.
-- The memories are rewritten.
-- The Netlify site and its DNS record are deleted (below), so the PR can merge without Netlify building it.
-
-Steps 1 and 4 are Kevin's and were not done here.
-
-Do these steps in order. Everything before the DNS and OAuth deletions can be undone.
+**Status as of 2026-12-05.** PR [#674](https://github.com/Kevinmthau/esc-chatmail/pull/674) merged on December 3, removing the web app and its build workflow. The Netlify site and DNS record were removed the same day. Google Cloud lists only the native OAuth client. The browser check below covers this Mac.
 
 1. **Erase the copies of your mail stored in browsers.** In every browser where you used mail.mushpot.net or `localhost:5173`:
    - Sign out first. Sign-out deletes every per-account IndexedDB database (`deleteAccountDB` in `web/src/db/schema.ts`).
    - Then clear the site's data, which removes the service-worker cache.
    - **Since 2026-12-03 the site is gone, so signing out is not possible.** Clearing the site's data in the browser's settings removes the IndexedDB databases and the service-worker cache together.
    - Uninstall the PWA if you installed it.
+   - **Checked on this Mac on 2026-12-05.** Both Chrome profiles showed zero stored data for the retired domain and localhost, and neither listed the MushMail web app. Safari showed only cookies and an HSTS policy for the parent domain `mushpot.net`, and no localhost entry. No MushMail browser database or installed web app was found. Other devices were outside this check.
 2. **Delete the Netlify site `mushpot-mail`,** before or together with the repo PR.
    - If you only delete `web/`, the next push to `main` starts a Netlify build that fails.
    - A failed build leaves the last deploy published, so the old app would stay live.
@@ -768,7 +761,7 @@ Do these steps in order. Everything before the DNS and OAuth deletions can be un
    - **Done 2026-12-03, by Netlify.** `mushpot.net` is a Netlify DNS zone, and the `mail` record was the automatic one Netlify keeps for a project's custom domain. It went with the project: afterwards the zone listed no `mail` record, and a lookup of `mail.mushpot.net` answered NXDOMAIN. The rest of the zone is unchanged: the `mushpot` project at the apex and `www`, `docs.mushpot.net`, and the mail-sending records.
 4. **Delete the `esc-chatmail-web` OAuth client** in Google Cloud, or at least remove its `https://mail.mushpot.net` origin.
    - While the origin stays registered, whoever controls that hostname next can request access through your app's consent screen.
-   - Keep the iOS client, because the Mac app uses it.
+   - **Verified 2026-12-05.** The project's active OAuth client list contained one iOS client, used by both native apps. The web client was already absent. [Google Cloud client list](https://console.cloud.google.com/auth/clients?project=esc-gmail-client)
 5. **Open a repo PR, "Retire the web app".**
    - Delete `web/`, `.github/workflows/web.yml` and `.claude/launch.json`, and remove the `paths-ignore` lines from `ci.yml`.
    - In `CLAUDE.md`:
