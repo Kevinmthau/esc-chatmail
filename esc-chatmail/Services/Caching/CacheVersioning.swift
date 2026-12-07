@@ -54,7 +54,8 @@ enum CacheVersioning {
     /// 6: `RawEmailSourceSanitizer.extractHTMLText` reads an inner part's bytes by its charset
     /// (gap-mime-decoding-i18n#1, its second step).
     /// 7: a person-to-person cover letter stays a bubble when the HTML around it is an
-    /// invoice or statement (`RichContentClassifier.isPersonalCoverLetter`).
+    /// invoice or statement (`RichContentClassifier.isPersonalCoverLetter`). The
+    /// greeting has to open a line; "say hello Kevin" in a sentence does not qualify.
     /// The 2026-12 joiner fix reaches the classifier only in preserved sign-offs;
     /// only exact threshold margins can change, and disagreeing loads repair verdicts.
     static let richContentVerdictEpoch: Int16 = 7

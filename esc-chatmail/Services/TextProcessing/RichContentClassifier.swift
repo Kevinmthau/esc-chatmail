@@ -47,9 +47,10 @@ enum RichContentClassifier {
         // is inlined as tables and images, and even when a confidentiality block is a
         // `<footer>`. A generic salutation, a do-not-reply notice, and a newsletter
         // footer do not take this exit. Checked before the semantic-tag rule so that
-        // footer does not force the card.
+        // footer does not force the card. The greeting has to open a line: "say hello
+        // Kevin" in a sentence is not one, and must not hide an `<article>`.
         let textContent = approximateTextContent(from: htmlForAnalysis)
-        if !hasNewsletterIndicators && isPersonalCoverLetter(textContent) {
+        if !hasNewsletterIndicators && isPersonalCoverLetter(html: htmlForAnalysis) {
             return false
         }
 
@@ -190,63 +191,481 @@ enum RichContentClassifier {
     /// attached. "Dear Kevin" plus an invitation to reply is that letter. "Dear
     /// Customer", "Hi team", and a do-not-reply notice are the document itself.
     ///
-    /// The greeting's addressee is the first word after it. Cleanup may already
-    /// have removed "Thank you" with the signature, so the sign-off is not required.
-    private static func isPersonalCoverLetter(_ text: String) -> Bool {
-        let lowercased = text.lowercased()
-        guard hasPersonalGreeting(in: lowercased),
-              invitesAPersonalReply(lowercased),
-              !isAutomatedNotice(lowercased) else {
+    /// The greeting opens a line. "Say hello Kevin" does not, and neither does
+    /// "Hello to your new account": "to" is not a person. Cleanup may already have
+    /// removed "Thank you" with the signature, so the sign-off is not required.
+    ///
+    /// `html` is the markup before it is lowercased, so a name can be told from the
+    /// first word of a sentence. Tag and greeting matches ignore case. The reply
+    /// phrase is read from the same visible text as the greeting: a `title`, a
+    /// style, or a hidden preview line is not an invitation the reader can see.
+    private static func isPersonalCoverLetter(html: String) -> Bool {
+        guard hasPersonalSalutation(in: html) else { return false }
+        let visibleText = approximateTextContent(from: removingHiddenRegions(from: html)).lowercased()
+        guard invitesAPersonalReply(visibleText), !isAutomatedNotice(visibleText) else {
             return false
         }
         return true
     }
 
-    private static let personalGreetingPrefixes = [
-        "dear ",
-        "hi ",
-        "hello ",
-        "hey ",
-        "good morning ",
-        "good afternoon "
+    /// Drops the regions the salutation walk ignores, so the reply phrase cannot
+    /// come from text the reader is not shown. One forward pass: each kept slice
+    /// starts where the previous hidden region ended.
+    ///
+    /// A tag that is not hidden is stepped past its `>`, not one character. A run
+    /// of `<` with the `>` at the end (or with none) used to search for that `>`
+    /// again from every `<`, which is the unclosed-tag cost the other markup scans
+    /// in this pipeline already refuse.
+    private static func removingHiddenRegions(from html: String) -> String {
+        var kept: [Substring] = []
+        var keptStart = html.startIndex
+        var index = html.startIndex
+        while index < html.endIndex {
+            guard let bracket = html[index...].firstIndex(of: "<") else { break }
+            let hiddenEnd = endOfHiddenElement(from: bracket, in: html) ?? endOfVisuallyHiddenElement(from: bracket, in: html)
+            if let hiddenEnd, hiddenEnd > bracket {
+                kept.append(html[keptStart..<bracket])
+                keptStart = hiddenEnd
+                index = hiddenEnd
+                continue
+            }
+            let tagEnd = endOfTag(from: bracket, in: html)
+            guard tagEnd > bracket else { break }
+            index = tagEnd
+        }
+        kept.append(html[keptStart...])
+        return kept.joined()
+    }
+
+    /// Longer stems first. "hi" is only tried at a line opening, so it does not
+    /// match the "hi" inside "this" or "say hello".
+    private static let salutationStems = [
+        "good afternoon", "good morning", "hello", "dear", "hey", "hi"
     ]
 
     /// The word after the greeting when it addresses nobody in particular.
+    /// "to", "from", and "your" are the words of "hello to your new account".
+    /// "thanks" is the first word of "Hi, Thanks for your payment", not a person.
     private static let genericAddressees: Set<String> = [
-        "all", "client", "clients", "colleague", "colleagues", "customer", "customers",
-        "everybody", "everyone", "folks", "friend", "friends", "guest", "guests", "guys",
-        "homeowner", "madam", "member", "members", "neighbor", "neighbour", "resident",
-        "sir", "subscriber", "team", "there", "user", "users", "valued"
+        "about", "all", "and", "client", "clients", "colleague", "colleagues", "customer", "customers",
+        "everybody", "everyone", "folks", "for", "friend", "friends", "from", "guest", "guests", "guys",
+        "homeowner", "into", "its", "madam", "member", "members", "my", "neighbor", "neighbour", "new",
+        "onto", "our", "please", "resident", "sir", "subscriber", "team", "thank", "thanks", "that", "the", "there", "this",
+        "to", "user", "users", "valued", "with", "your"
     ]
 
-    private static func hasPersonalGreeting(in lowercased: String) -> Bool {
-        for prefix in personalGreetingPrefixes {
-            var search = lowercased.startIndex..<lowercased.endIndex
-            while let found = lowercased.range(of: prefix, range: search) {
-                let startsWord = found.lowerBound == lowercased.startIndex
-                    || !lowercased[lowercased.index(before: found.lowerBound)].isLetter
-                if startsWord {
-                    let rest = lowercased[found.upperBound...]
-                    let nameEnd = rest.firstIndex { !($0.isLetter || $0 == "'" || $0 == "-") } ?? rest.endIndex
-                    let name = String(rest[..<nameEnd])
-                    if name.count >= 2 && !genericAddressees.contains(name) {
-                        return true
-                    }
+    /// Tags that start a line of visible text. A salutation is the first words of one
+    /// of these, not a greeting word anywhere in the document.
+    private static let salutationLineBoundaries: Set<String> = [
+        "address", "article", "blockquote", "br", "div", "figcaption", "footer",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "ol", "p",
+        "section", "table", "td", "th", "tr", "ul"
+    ]
+
+    private static let hiddenSalutationElements: Set<String> = [
+        "head", "noscript", "script", "style", "title"
+    ]
+
+    /// One forward pass. A search restarted from each line would reread the tail
+    /// of a message that has no further tags, which is the blank-line cost the
+    /// other line scans in this pipeline already refuse.
+    private static func hasPersonalSalutation(in html: String) -> Bool {
+        var index = html.startIndex
+        var atLineStart = true
+        while index < html.endIndex {
+            let character = html[index]
+            if character == "\n" || character == "\r" {
+                atLineStart = true
+                index = html.index(after: index)
+                continue
+            }
+            if character == " " || character == "\t" || character == "\u{00A0}" {
+                index = html.index(after: index)
+                continue
+            }
+            if let entityLength = nbspEntityLength(in: html, at: index) {
+                guard let next = html.index(index, offsetBy: entityLength, limitedBy: html.endIndex) else {
+                    return false
                 }
-                search = found.upperBound..<lowercased.endIndex
+                index = next
+                continue
+            }
+            if character == "<" {
+                if html[index...].hasPrefix("<!--") {
+                    guard let next = endOfComment(from: index, in: html), next > index else { return false }
+                    index = next
+                    continue
+                }
+                if let hiddenEnd = endOfHiddenElement(from: index, in: html) {
+                    guard hiddenEnd > index else { return false }
+                    index = hiddenEnd
+                    atLineStart = true
+                    continue
+                }
+                if let previewEnd = endOfVisuallyHiddenElement(from: index, in: html) {
+                    guard previewEnd > index else { return false }
+                    index = previewEnd
+                    atLineStart = true
+                    continue
+                }
+                let name = elementName(from: index, in: html)
+                let tagEnd = endOfTag(from: index, in: html)
+                guard tagEnd > index else { return false }
+                if salutationLineBoundaries.contains(name) {
+                    atLineStart = true
+                }
+                index = tagEnd
+                continue
+            }
+            if atLineStart, lineOpensWithPersonalSalutation(html, at: index) {
+                return true
+            }
+            atLineStart = false
+            index = html.index(after: index)
+        }
+        return false
+    }
+
+    private static func lineOpensWithPersonalSalutation(_ html: String, at start: String.Index) -> Bool {
+        for stem in salutationStems {
+            guard let afterStem = matchStem(stem, in: html, at: start) else { continue }
+            if afterStem < html.endIndex {
+                let next = html[afterStem]
+                if next.isLetter || next == "'" || next == "-" || next == "\u{2019}" { continue }
+            }
+            guard let nameEnd = personalAddresseeEnd(at: indexAfterSalutationSeparator(from: afterStem, in: html), in: html) else {
+                continue
+            }
+            if !addresseeRunsIntoASentence(from: nameEnd, in: html) {
+                return true
             }
         }
         return false
     }
 
+    /// ASCII greeting stems are lowercase. The message's own capitals stay put.
+    private static func matchStem(_ stem: String, in html: String, at start: String.Index) -> String.Index? {
+        var index = start
+        for expected in stem {
+            guard index < html.endIndex, asciiCaseInsensitiveMatch(html[index], expected) else { return nil }
+            index = html.index(after: index)
+        }
+        return index
+    }
+
+    private static func asciiCaseInsensitiveMatch(_ actual: Character, _ expected: Character) -> Bool {
+        if actual == expected { return true }
+        guard let ascii = actual.asciiValue, ascii >= 65, ascii <= 90 else { return false }
+        return Character(UnicodeScalar(ascii + 32)) == expected
+    }
+
+    /// Whitespace, a comma, `<br>`, and inline tags between the greeting and the
+    /// name. "Hi, Kevin" is the same salutation as "Hi Kevin". A further block tag
+    /// is a new line, so the name stays the greeting's own addressee.
+    private static func indexAfterSalutationSeparator(from start: String.Index, in html: String) -> String.Index {
+        var index = start
+        while index < html.endIndex {
+            let character = html[index]
+            if character == " " || character == "\t" || character == "\u{00A0}" || character == "\n" || character == "\r" || character == "," {
+                index = html.index(after: index)
+                continue
+            }
+            if let entityLength = nbspEntityLength(in: html, at: index) {
+                guard let next = html.index(index, offsetBy: entityLength, limitedBy: html.endIndex) else {
+                    return index
+                }
+                index = next
+                continue
+            }
+            if character == "<" {
+                let name = elementName(from: index, in: html)
+                if name == "br" || name == "wbr" {
+                    let next = endOfTag(from: index, in: html)
+                    guard next > index else { return index }
+                    index = next
+                    continue
+                }
+                if salutationLineBoundaries.contains(name) || hiddenSalutationElements.contains(name) {
+                    return index
+                }
+                let next = endOfTag(from: index, in: html)
+                guard next > index else { return index }
+                index = next
+                continue
+            }
+            return index
+        }
+        return index
+    }
+
+    private static func personalAddresseeEnd(at start: String.Index, in html: String) -> String.Index? {
+        guard start < html.endIndex, html[start].isUppercase else { return nil }
+        var index = start
+        var sawLetter = false
+        while index < html.endIndex {
+            let character = html[index]
+            if character.isLetter {
+                sawLetter = true
+                index = html.index(after: index)
+                continue
+            }
+            if character == "'" || character == "-" || character == "\u{2019}" {
+                index = html.index(after: index)
+                continue
+            }
+            break
+        }
+        guard sawLetter else { return nil }
+        let name = String(html[start..<index]).lowercased()
+        // "it's" and "i'm" keep the apostrophe, so they are not the word "it" or "i".
+        // A name like O'Brien keeps a suffix that is not a contraction.
+        if isContraction(name) { return nil }
+        guard name.count >= 2, !genericAddressees.contains(name) else { return nil }
+        return index
+    }
+
+    /// "Dear Kevin Thau," is still the greeting. "Hello, we wanted to share" is the
+    /// next sentence, and that word is not a person. A lowercase word after the
+    /// name is the sentence. Another capitalized word is the rest of the name.
+    private static func addresseeRunsIntoASentence(from start: String.Index, in html: String) -> Bool {
+        var index = start
+        while index < html.endIndex {
+            let character = html[index]
+            if character == " " || character == "\t" || character == "\u{00A0}" {
+                index = html.index(after: index)
+                continue
+            }
+            if let entityLength = nbspEntityLength(in: html, at: index) {
+                guard let next = html.index(index, offsetBy: entityLength, limitedBy: html.endIndex) else {
+                    return false
+                }
+                index = next
+                continue
+            }
+            if character == "<" {
+                let name = elementName(from: index, in: html)
+                if name == "br" || name == "wbr" || salutationLineBoundaries.contains(name) || hiddenSalutationElements.contains(name) {
+                    return false
+                }
+                let next = endOfTag(from: index, in: html)
+                guard next > index else { return false }
+                index = next
+                continue
+            }
+            if character.isLetter {
+                if character.isLowercase { return true }
+                index = endOfAddresseeToken(from: index, in: html)
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    private static func endOfAddresseeToken(from start: String.Index, in html: String) -> String.Index {
+        var index = start
+        while index < html.endIndex {
+            let character = html[index]
+            if character.isLetter || character == "'" || character == "-" || character == "\u{2019}" {
+                index = html.index(after: index)
+                continue
+            }
+            break
+        }
+        return index > start ? index : html.index(after: start)
+    }
+
+    private static let contractionSuffixes: Set<String> = ["s", "t", "re", "ve", "ll", "d", "m"]
+
+    private static func isContraction(_ name: String) -> Bool {
+        guard let apostrophe = name.firstIndex(where: { $0 == "'" || $0 == "\u{2019}" }) else {
+            return false
+        }
+        let suffix = name[name.index(after: apostrophe)...]
+        return contractionSuffixes.contains(String(suffix))
+    }
+
+    private static func nbspEntityLength(in html: String, at index: String.Index) -> Int? {
+        let rest = html[index...].prefix(6)
+        let folded = rest.lowercased()
+        if folded == "&nbsp;" || folded == "&#160;" || folded == "&#xa0;" {
+            return 6
+        }
+        return nil
+    }
+
+    private static func elementName(from index: String.Index, in html: String) -> String {
+        guard index < html.endIndex, html[index] == "<" else { return "" }
+        var cursor = html.index(after: index)
+        if cursor < html.endIndex, html[cursor] == "/" {
+            cursor = html.index(after: cursor)
+        }
+        let nameStart = cursor
+        while cursor < html.endIndex {
+            guard let ascii = html[cursor].asciiValue else { break }
+            let isName = (ascii >= 65 && ascii <= 90) || (ascii >= 97 && ascii <= 122) || (ascii >= 48 && ascii <= 57)
+            if !isName { break }
+            cursor = html.index(after: cursor)
+        }
+        return String(html[nameStart..<cursor]).lowercased()
+    }
+
+    private static func endOfTag(from index: String.Index, in html: String) -> String.Index {
+        guard let gt = html[index...].firstIndex(of: ">") else { return html.endIndex }
+        return html.index(after: gt)
+    }
+
+    private static func endOfComment(from index: String.Index, in html: String) -> String.Index? {
+        guard let end = html.range(of: "-->", range: index..<html.endIndex) else { return html.endIndex }
+        return end.upperBound
+    }
+
+    /// The end of a `<head>`, `<style>`, `<script>`, `<title>`, or `<noscript>`
+    /// element, so a rule or a title cannot be the salutation. An opener with no
+    /// close runs to the end: the hidden text is not a letter, and the walk does
+    /// not come back to reread it.
+    private static func endOfHiddenElement(from index: String.Index, in html: String) -> String.Index? {
+        let name = elementName(from: index, in: html)
+        guard hiddenSalutationElements.contains(name) else { return nil }
+        let afterBracket = html.index(after: index)
+        if afterBracket < html.endIndex, html[afterBracket] == "/" { return nil }
+        let close = "</" + name
+        guard let closeRange = html.range(of: close, options: .caseInsensitive, range: afterBracket..<html.endIndex),
+              let gt = html[closeRange.upperBound...].firstIndex(of: ">") else {
+            return html.endIndex
+        }
+        return html.index(after: gt)
+    }
+
+    /// An inbox preview line is a real salutation to this walk, and the reply
+    /// invitation is usually in the visible statement. `display:none`, `hidden`,
+    /// and a preheader class are not the letter. The matching close is counted
+    /// so an inner `<div>` does not end the skip early. One forward pass.
+    private static func endOfVisuallyHiddenElement(from index: String.Index, in html: String) -> String.Index? {
+        let name = elementName(from: index, in: html)
+        guard !name.isEmpty, !voidSalutationElements.contains(name) else { return nil }
+        let afterBracket = html.index(after: index)
+        guard afterBracket < html.endIndex, html[afterBracket] != "/" else { return nil }
+        guard let gt = html[index...].firstIndex(of: ">") else { return nil }
+        if html[html.index(before: gt)] == "/" { return nil }
+        let interior = html[afterBracket..<gt]
+        guard tagHidesContents(interior) else { return nil }
+        return endOfElement(named: name, from: html.index(after: gt), in: html)
+    }
+
+    private static let voidSalutationElements: Set<String> = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"
+    ]
+
+    private static func tagHidesContents(_ interior: Substring) -> Bool {
+        let folded = interior.lowercased()
+        guard folded.contains("hidden") || folded.contains("preheader") || folded.contains("display") || folded.contains("mso-hide") else {
+            return false
+        }
+        var index = folded.startIndex
+        while index < folded.endIndex, folded[index].isLetter || folded[index].isNumber {
+            index = folded.index(after: index)
+        }
+        while index < folded.endIndex {
+            while index < folded.endIndex, folded[index].isWhitespace {
+                index = folded.index(after: index)
+            }
+            guard index < folded.endIndex else { break }
+            let nameStart = index
+            while index < folded.endIndex {
+                let character = folded[index]
+                if character.isWhitespace || character == "=" { break }
+                index = folded.index(after: index)
+            }
+            let attribute = folded[nameStart..<index]
+            var value = ""
+            if index < folded.endIndex, folded[index] == "=" {
+                index = folded.index(after: index)
+                if index < folded.endIndex, folded[index] == "\"" || folded[index] == "'" {
+                    let quote = folded[index]
+                    index = folded.index(after: index)
+                    let valueStart = index
+                    while index < folded.endIndex, folded[index] != quote {
+                        index = folded.index(after: index)
+                    }
+                    value = String(folded[valueStart..<index])
+                    if index < folded.endIndex { index = folded.index(after: index) }
+                } else {
+                    let valueStart = index
+                    while index < folded.endIndex, !folded[index].isWhitespace {
+                        index = folded.index(after: index)
+                    }
+                    value = String(folded[valueStart..<index])
+                }
+            }
+            if attribute == "hidden" { return true }
+            if attribute == "class",
+               value.split(whereSeparator: \.isWhitespace).contains(where: { $0.contains("preheader") }) {
+                return true
+            }
+            if attribute == "style" {
+                let compact = value.filter { !$0.isWhitespace }
+                if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func endOfElement(named name: String, from tagEnd: String.Index, in html: String) -> String.Index {
+        var depth = 1
+        var cursor = tagEnd
+        while cursor < html.endIndex, depth > 0 {
+            guard let bracket = html[cursor...].firstIndex(of: "<") else { return html.endIndex }
+            if html[bracket...].hasPrefix("<!--") {
+                guard let next = endOfComment(from: bracket, in: html), next > bracket else { return html.endIndex }
+                cursor = next
+                continue
+            }
+            let tagName = elementName(from: bracket, in: html)
+            let next = endOfTag(from: bracket, in: html)
+            guard next > bracket else { return html.endIndex }
+            if tagName == name {
+                let after = html.index(after: bracket)
+                let closing = after < html.endIndex && html[after] == "/"
+                let selfClosing = next > html.startIndex
+                    && html.index(before: next) > html.startIndex
+                    && html[html.index(before: html.index(before: next))] == "/"
+                if closing {
+                    depth -= 1
+                } else if !selfClosing {
+                    depth += 1
+                }
+            }
+            cursor = next
+            if depth == 0 { return next }
+        }
+        return cursor
+    }
+
     /// The close a person writes. A mail-merged statement's "if you have any
     /// questions, please call" does not match, and stays a card.
+    ///
+    /// "you" has to end the word. "let us know if your statement is ready" is the
+    /// document talking about the reader, not an invitation to write back. "you'll"
+    /// still matches: the apostrophe is not a letter. One forward search per phrase.
     private static func invitesAPersonalReply(_ lowercased: String) -> Bool {
         let phrases = [
             "let me know if you",
             "let us know if you"
         ]
-        return phrases.contains { ClassifierNeedleSearch.contains(in: lowercased, $0) }
+        for phrase in phrases {
+            var search = lowercased.startIndex..<lowercased.endIndex
+            while let found = lowercased.range(of: phrase, range: search) {
+                let after = found.upperBound
+                if after == lowercased.endIndex || !lowercased[after].isLetter {
+                    return true
+                }
+                search = after..<lowercased.endIndex
+            }
+        }
+        return false
     }
 
     private static func isAutomatedNotice(_ lowercased: String) -> Bool {
