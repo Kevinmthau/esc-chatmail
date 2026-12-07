@@ -58,7 +58,10 @@ enum CacheVersioning {
     /// greeting has to open a line; "say hello Kevin" in a sentence does not qualify.
     /// The 2026-12 joiner fix reaches the classifier only in preserved sign-offs;
     /// only exact threshold margins can change, and disagreeing loads repair verdicts.
-    static let richContentVerdictEpoch: Int16 = 7
+    /// 8: a hidden element ends the cover letter's greeting line. A name inside one is not
+    /// its addressee, and the name's scan stops there, as the walk starts a new line there
+    /// (it read on to the end of the message once per greeting, quadratic in its text).
+    static let richContentVerdictEpoch: Int16 = 8
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

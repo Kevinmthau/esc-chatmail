@@ -385,7 +385,10 @@ enum RichContentClassifier {
                     index = next
                     continue
                 }
-                if salutationLineBoundaries.contains(name) || hiddenSalutationElements.contains(name) {
+                // A hidden element is not the line's text, so a name inside one is not the
+                // greeting's addressee: "Hi <span style=display:none>Kevin</span>" greets nobody.
+                if salutationLineBoundaries.contains(name) || hiddenSalutationElements.contains(name)
+                    || opensVisuallyHiddenElement(at: index, named: name, in: html) {
                     return index
                 }
                 let next = endOfTag(from: index, in: html)
@@ -445,6 +448,14 @@ enum RichContentClassifier {
             if character == "<" {
                 let name = elementName(from: index, in: html)
                 if name == "br" || name == "wbr" || salutationLineBoundaries.contains(name) || hiddenSalutationElements.contains(name) {
+                    return false
+                }
+                // `hasPersonalSalutation` starts a new line after a visually hidden element,
+                // so the name's line ends there too. Read on past it, this scan crossed every
+                // later line, and a greeting on each of those lines read the rest of the
+                // message again: "Hi Kevin <span hidden></span>" repeated, then a lowercase
+                // letter, was quadratic in the sender's text.
+                if opensVisuallyHiddenElement(at: index, named: name, in: html) {
                     return false
                 }
                 let next = endOfTag(from: index, in: html)
@@ -543,6 +554,19 @@ enum RichContentClassifier {
     /// so an inner `<div>` does not end the skip early. One forward pass.
     private static func endOfVisuallyHiddenElement(from index: String.Index, in html: String) -> String.Index? {
         let name = elementName(from: index, in: html)
+        guard let gt = visuallyHiddenOpenerEnd(at: index, named: name, in: html) else { return nil }
+        return endOfElement(named: name, from: html.index(after: gt), in: html)
+    }
+
+    /// Whether the tag at `index` opens an element `endOfVisuallyHiddenElement` skips,
+    /// read from the tag alone. The scans that only stop there ask this, not for the
+    /// element's end, which can be the rest of the message away.
+    private static func opensVisuallyHiddenElement(at index: String.Index, named name: String, in html: String) -> Bool {
+        visuallyHiddenOpenerEnd(at: index, named: name, in: html) != nil
+    }
+
+    /// The `>` of a visually hidden element's opening tag, or nil for any other tag.
+    private static func visuallyHiddenOpenerEnd(at index: String.Index, named name: String, in html: String) -> String.Index? {
         guard !name.isEmpty, !voidSalutationElements.contains(name) else { return nil }
         let afterBracket = html.index(after: index)
         guard afterBracket < html.endIndex, html[afterBracket] != "/" else { return nil }
@@ -550,7 +574,7 @@ enum RichContentClassifier {
         if html[html.index(before: gt)] == "/" { return nil }
         let interior = html[afterBracket..<gt]
         guard tagHidesContents(interior) else { return nil }
-        return endOfElement(named: name, from: html.index(after: gt), in: html)
+        return gt
     }
 
     private static let voidSalutationElements: Set<String> = [

@@ -229,6 +229,39 @@ final class RichContentClassifierPersonalLetterTests: XCTestCase {
         XCTAssertFalse(RichContentClassifier.hasGenuineRichContent(html))
     }
 
+    /// Revert-check: the `opensVisuallyHiddenElement` stop in
+    /// `RichContentClassifier.indexAfterSalutationSeparator`. Without it the separator
+    /// steps into the hidden span, takes "Kevin" as the addressee, and the cover-letter
+    /// exit hides the article.
+    func testHiddenAddressee_doesNotHideTheArticle() {
+        let html = """
+        <article>
+        <p>Hi <span style="display:none">Kevin</span></p>
+        <p>Please let us know if you have any questions.</p>
+        </article>
+        """
+
+        XCTAssertTrue(RichContentClassifier.hasGenuineRichContent(html))
+    }
+
+    /// The walk starts a new line after each hidden span, and each new line opens with a
+    /// greeting. The name's scan used to read on past the span to the lowercase letter at
+    /// the very end, once per greeting: quadratic in the sender's text.
+    ///
+    /// Revert-check: the `opensVisuallyHiddenElement` stop in
+    /// `RichContentClassifier.addresseeRunsIntoASentence` (the test then fails its bound).
+    ///
+    /// HONEST SCOPE: the bound is a time, 2 s, for a loaded runner. On the iOS 27.0
+    /// simulator this input takes about 20 ms with the stop and 15 s without it.
+    func testGreetingsBetweenHiddenSpans_isLinear() {
+        let html = String(repeating: "Hi Kevin <span hidden></span>", count: 4_000) + "x"
+        let clock = ContinuousClock()
+
+        let elapsed = clock.measure { _ = RichContentClassifier.hasGenuineRichContent(html) }
+
+        XCTAssertLessThan(elapsed, .seconds(2))
+    }
+
     func testDoNotReplyCoverLetter_staysRich() {
         let html = Self.statementHTML(letter: """
         <p>Dear Kevin,</p>
