@@ -53,9 +53,11 @@ enum CacheVersioning {
     /// Valid range 1...16383: the stored value is an Int16 holding `epoch * 2 + bit`.
     /// 6: `RawEmailSourceSanitizer.extractHTMLText` reads an inner part's bytes by its charset
     /// (gap-mime-decoding-i18n#1, its second step).
+    /// 7: a person-to-person cover letter stays a bubble when the HTML around it is an
+    /// invoice or statement (`RichContentClassifier.isPersonalCoverLetter`).
     /// The 2026-12 joiner fix reaches the classifier only in preserved sign-offs;
     /// only exact threshold margins can change, and disagreeing loads repair verdicts.
-    static let richContentVerdictEpoch: Int16 = 6
+    static let richContentVerdictEpoch: Int16 = 7
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

@@ -3,6 +3,9 @@ import Foundation
 /// Decides whether an email's HTML is genuine rich content (newsletters,
 /// receipts, transactional templates) that should render as an HTML preview,
 /// rather than a personal message whose signature cruft merely looks rich.
+/// A person writing "Dear Kevin, attached is your invoice — let us know if
+/// you have any questions" stays a bubble: the statement around that letter
+/// is the document, not the message.
 enum RichContentClassifier {
     /// Runs the chat-bubble HTML cleanup chain first so quoted history and
     /// signatures do not count toward the classification.
@@ -27,13 +30,6 @@ enum RichContentClassifier {
             return true
         }
 
-        // Always rich: semantic HTML5 elements indicating structured content
-        if ClassifierNeedleSearch.contains(in: lowercased, "<article") || ClassifierNeedleSearch.contains(in: lowercased, "<section") ||
-           ClassifierNeedleSearch.contains(in: lowercased, "<header") || ClassifierNeedleSearch.contains(in: lowercased, "<footer") ||
-           ClassifierNeedleSearch.contains(in: lowercased, "<nav") {
-            return true
-        }
-
         // Count elements to distinguish signature cruft from actual rich content
         // Single-pass counting for better performance
         let (imgCount, tableCount, cidCount, linkCount) = countHTMLElements(htmlForAnalysis)
@@ -47,11 +43,27 @@ enum RichContentClassifier {
                                        ClassifierNeedleSearch.contains(in: lowercased, "manage preferences") ||
                                        ClassifierNeedleSearch.contains(in: lowercased, "update your preferences")
 
+        // A named person's cover letter stays a bubble even when the firm's statement
+        // is inlined as tables and images, and even when a confidentiality block is a
+        // `<footer>`. A generic salutation, a do-not-reply notice, and a newsletter
+        // footer do not take this exit. Checked before the semantic-tag rule so that
+        // footer does not force the card.
+        let textContent = approximateTextContent(from: htmlForAnalysis)
+        if !hasNewsletterIndicators && isPersonalCoverLetter(textContent) {
+            return false
+        }
+
+        // Always rich: semantic HTML5 elements indicating structured content
+        if ClassifierNeedleSearch.contains(in: lowercased, "<article") || ClassifierNeedleSearch.contains(in: lowercased, "<section") ||
+           ClassifierNeedleSearch.contains(in: lowercased, "<header") || ClassifierNeedleSearch.contains(in: lowercased, "<footer") ||
+           ClassifierNeedleSearch.contains(in: lowercased, "<nav") {
+            return true
+        }
+
         // Early exit for simple div-wrapped text (common Gmail mobile format).
         // Most one-to-one personal emails should stay as chat bubbles even when long.
         // Only treat simple div content as rich when we detect explicit transactional/marketing signals.
         if imgCount == 0 && tableCount == 0 && cidCount == 0 && isSimpleDivWrappedText(htmlForAnalysis, lowercased: lowercased) {
-            let textContent = approximateTextContent(from: htmlForAnalysis)
             return isLikelyTransactionalOrMarketingContent(
                 lowercasedHTML: lowercased,
                 textContent: textContent,
@@ -59,9 +71,6 @@ enum RichContentClassifier {
                 hasNewsletterIndicators: hasNewsletterIndicators
             )
         }
-
-        // Extract approximate text content length (rough estimate without full parsing)
-        let textContent = approximateTextContent(from: htmlForAnalysis)
 
         // Check for CSS background images (often used in marketing emails)
         let hasBackgroundImages = ClassifierNeedleSearch.contains(in: lowercased, "background-image") ||
@@ -175,6 +184,86 @@ enum RichContentClassifier {
         if charsPerElement < 40 && textContent.count < 400 { score -= 10 }
 
         return score >= 40
+    }
+
+    /// A named person wrote a short letter and the rich layout is the document they
+    /// attached. "Dear Kevin" plus an invitation to reply is that letter. "Dear
+    /// Customer", "Hi team", and a do-not-reply notice are the document itself.
+    ///
+    /// The greeting's addressee is the first word after it. Cleanup may already
+    /// have removed "Thank you" with the signature, so the sign-off is not required.
+    private static func isPersonalCoverLetter(_ text: String) -> Bool {
+        let lowercased = text.lowercased()
+        guard hasPersonalGreeting(in: lowercased),
+              invitesAPersonalReply(lowercased),
+              !isAutomatedNotice(lowercased) else {
+            return false
+        }
+        return true
+    }
+
+    private static let personalGreetingPrefixes = [
+        "dear ",
+        "hi ",
+        "hello ",
+        "hey ",
+        "good morning ",
+        "good afternoon "
+    ]
+
+    /// The word after the greeting when it addresses nobody in particular.
+    private static let genericAddressees: Set<String> = [
+        "all", "client", "clients", "colleague", "colleagues", "customer", "customers",
+        "everybody", "everyone", "folks", "friend", "friends", "guest", "guests", "guys",
+        "homeowner", "madam", "member", "members", "neighbor", "neighbour", "resident",
+        "sir", "subscriber", "team", "there", "user", "users", "valued"
+    ]
+
+    private static func hasPersonalGreeting(in lowercased: String) -> Bool {
+        for prefix in personalGreetingPrefixes {
+            var search = lowercased.startIndex..<lowercased.endIndex
+            while let found = lowercased.range(of: prefix, range: search) {
+                let startsWord = found.lowerBound == lowercased.startIndex
+                    || !lowercased[lowercased.index(before: found.lowerBound)].isLetter
+                if startsWord {
+                    let rest = lowercased[found.upperBound...]
+                    let nameEnd = rest.firstIndex { !($0.isLetter || $0 == "'" || $0 == "-") } ?? rest.endIndex
+                    let name = String(rest[..<nameEnd])
+                    if name.count >= 2 && !genericAddressees.contains(name) {
+                        return true
+                    }
+                }
+                search = found.upperBound..<lowercased.endIndex
+            }
+        }
+        return false
+    }
+
+    /// The close a person writes. A mail-merged statement's "if you have any
+    /// questions, please call" does not match, and stays a card.
+    private static func invitesAPersonalReply(_ lowercased: String) -> Bool {
+        let phrases = [
+            "let me know if you",
+            "let us know if you"
+        ]
+        return phrases.contains { ClassifierNeedleSearch.contains(in: lowercased, $0) }
+    }
+
+    private static func isAutomatedNotice(_ lowercased: String) -> Bool {
+        let phrases = [
+            "do not reply",
+            "don't reply",
+            "do not respond",
+            "don't respond",
+            "please do not reply",
+            "please do not respond",
+            "noreply",
+            "no-reply",
+            "automated message",
+            "automatically generated",
+            "this message was sent automatically"
+        ]
+        return phrases.contains { ClassifierNeedleSearch.contains(in: lowercased, $0) }
     }
 
     /// Heuristic for transactional/marketing content that should stay in HTML preview mode.
