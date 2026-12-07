@@ -279,6 +279,21 @@ Measured on macOS 27.2 in two more throwaway programs, each an `.inset` `List(se
 - The sidebar's material behind the list.
 - A swipe and a right-click on a row that has the fill. Their code did not change.
 
+### The filter badge, replaced (2026-12-03)
+
+**Seen in the app.** The badge on the filter button read as one unread message. Kevin asked why a 1 was showing, over a sidebar that was empty because the Contacts filter was on. Nothing else on screen said a filter was hiding the mail: only the button's icon had changed, and the tooltip shows only when the pointer rests on the button.
+
+**What changed.**
+
+- **The filter button has no badge.** A toolbar button's `badge(_:)` draws only a count, so it cannot say what it counts. `MacConversationSidebarSourceTests` pins that the sidebar badges nothing.
+- **A line above the conversations names the filter** while one is on: "Showing only: Contacts", with a Show All button that does what choosing All from the menu does (`MacSidebarFilterNotice`, `MacSidebarFilterNoticePolicy`, which replaces `MacSidebarFilterBadgePolicy`). Mail on the Mac shows a "Filtered by:" line at the top of its message list for the same reason. It is a row of the list, after the banners and before the first conversation, and it is not a row the selection can take.
+- The button keeps its icon, its tooltip and its accessibility value, which name the filter.
+- The filter itself is unchanged: it starts at All at every launch, and the sidebar still shows nothing more when a filter matches nothing. The line now sits alone at the top of the list then.
+
+**Checked.** The line was drawn off screen in the ad-hoc-signed Mac test host (macOS 27.2) in an `.inset` `List(selection:)`, light and dark, 260 and 320 points wide, for each filter. With the filter's icon in front, "Showing only: Other" was cut to "Showing only:…" at 260 points, and with that fixed "Showing only: Contacts" wrapped after "Showing". So the line has no icon and wraps rather than truncates: every filter's words now fit on one line at 260 points. `Mac.xctestplan` passes under `--ci-mac-host` (1,050 tests), and so do the changed suites on iOS. Each of the 11 changes named in the new tests' `Revert-check:` comments was undone alone, and each time the test that names it failed.
+
+**Not seen: check in the app.** The line with a filter on and its going with All, Show All, and the list's arrow keys moving past the line as they move past the banners.
+
 ## PR 3: the chat header
 
 - **Avatar and name capsule,** as the spike measured: the avatar (`AvatarStackView`, 40 points) is the `.principal` toolbar item; the capsule is the content of `safeAreaBar(edge: .top)` on the transcript, shifted 2.5 points right to sit under it. Both open Participants.

@@ -108,6 +108,19 @@ struct MacConversationSidebar: View {
                 .listRowSeparator(.hidden, edges: .top)
                 .selectionDisabled()
             }
+            // While a filter is on, a line right above the conversations says which, with a
+            // button that shows them all again: the filter button carries no badge, whose bare
+            // 1 read as an unread message (`MacSidebarFilterNoticePolicy`).
+            if let filterNotice = MacSidebarFilterNoticePolicy.noticeText(for: viewModel.currentFilter) {
+                MacSidebarFilterNotice(
+                    text: filterNotice,
+                    onShowAll: { viewModel.currentFilter = .all }
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden, edges: .top)
+                // Not a conversation either: it must not join the selection.
+                .selectionDisabled()
+            }
             // The row's identity, and so its selection value, is the conversation's object ID
             // inside a `MacSidebarRowID`. Never `ConversationListItem.id` itself: identified by
             // object IDs, the list draws stale rows after a row moves.
@@ -237,12 +250,12 @@ struct MacConversationSidebar: View {
                 ConversationFilterMenu(currentFilter: viewModel.currentFilter) { filter in
                     viewModel.currentFilter = filter
                 }
-                // A count of zero draws no badge.
-                .badge(MacSidebarFilterBadgePolicy.badgeCount(for: viewModel.currentFilter))
-                // The badge is a bare number. These say what it counts: the filter that is on,
-                // to VoiceOver as the button's value and to the pointer as its tooltip.
-                .accessibilityValue(MacSidebarFilterBadgePolicy.spokenValue(for: viewModel.currentFilter))
-                .help(MacSidebarFilterBadgePolicy.helpText(for: viewModel.currentFilter))
+                // No `badge(_:)`: on a toolbar button it draws only a count, and a 1 there read
+                // as one unread message. The line above the list's rows says a filter is on
+                // (`MacSidebarFilterNotice`). These name the filter: to VoiceOver as the button's
+                // value and to the pointer as its tooltip.
+                .accessibilityValue(MacSidebarFilterNoticePolicy.spokenValue(for: viewModel.currentFilter))
+                .help(MacSidebarFilterNoticePolicy.helpText(for: viewModel.currentFilter))
             }
         }
         .focusedSceneValue(
