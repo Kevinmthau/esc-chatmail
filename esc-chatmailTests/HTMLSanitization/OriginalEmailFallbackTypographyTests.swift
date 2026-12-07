@@ -76,6 +76,40 @@ final class OriginalEmailFallbackTypographyTests: XCTestCase {
         XCTAssertFalse(result.contains(systemFontStack), result)
     }
 
+    // Revert-check: `fallbackTypographyWhenUnset` in `shouldApplyOriginalFallbackTypography`.
+    // The Forward card asks for it; a chat preview does not.
+    func testMacWrapper_previewAskedForUnsetFallback_setsTheBodySize() {
+        let wrapper = HTMLDisplayWrapper(originalFallbackTypography: .mac)
+
+        let result = wrapper.wrapHTMLForDisplay(
+            gmailReply,
+            isDarkMode: false,
+            displayPurpose: .preview,
+            fallbackTypographyWhenUnset: true
+        )
+
+        XCTAssertTrue(result.contains(systemFontStack), result)
+        XCTAssertEqual(result.components(separatedBy: "font-size: 13px;").count - 1, 1, result)
+    }
+
+    func testMacWrapper_previewAskedForUnsetFallback_leavesAuthoredTypography() {
+        let wrapper = HTMLDisplayWrapper(originalFallbackTypography: .mac)
+        let html = """
+        <html><head><style>body { font-family: Georgia, serif; font-size: 19px; }</style></head>\
+        <body><p>Styled</p></body></html>
+        """
+
+        let result = wrapper.wrapHTMLForDisplay(
+            html,
+            isDarkMode: false,
+            displayPurpose: .preview,
+            fallbackTypographyWhenUnset: true
+        )
+
+        XCTAssertFalse(result.contains("font-size: 13px;"), result)
+        XCTAssertFalse(result.contains(systemFontStack), result)
+    }
+
     // Revert-check: fails if `.iOS` gains a size: the iPhone reader's text would change with
     // the Mac's.
     func testIOSWrapper_originalWithNoRootTypography_setsNoSize() {
