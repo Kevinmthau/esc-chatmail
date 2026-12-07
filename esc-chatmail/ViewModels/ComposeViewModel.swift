@@ -376,15 +376,20 @@ final class ComposeViewModel: ObservableObject {
         forwardedPreview = .html(wrappedHTML, isDarkMode: isDarkMode)
     }
 
-    /// The default preview builder: today's call, unchanged, so the preview is the same
-    /// HTML it was when it was built on the main actor. `nonisolated` and handed only a
-    /// `String` and a `Bool`, so it runs in a detached task; it reads the shared sanitizer
-    /// inside, where a capture of that non-`Sendable` class would fail CI's Swift 6.3.
+    /// The default preview builder. `nonisolated` and handed only a `String` and a `Bool`,
+    /// so it runs in a detached task; it reads the shared sanitizer inside, where a capture
+    /// of that non-`Sendable` class would fail CI's Swift 6.3.
+    ///
+    /// `fallbackTypographyWhenUnset` is the reader's font for an email that sets none on
+    /// its root. The card's labels are the system font, and without this the web view draws
+    /// that email in its default serif. A font the email does set is left alone. Chat
+    /// previews do not pass it.
     nonisolated static func buildForwardedPreviewHTML(_ html: String, isDarkMode: Bool) -> String {
         HTMLSanitizerService.shared.wrapHTMLForDisplay(
             html,
             isDarkMode: isDarkMode,
-            displayPurpose: .preview
+            displayPurpose: .preview,
+            fallbackTypographyWhenUnset: true
         )
     }
 

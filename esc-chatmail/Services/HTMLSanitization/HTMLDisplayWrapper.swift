@@ -82,14 +82,16 @@ struct HTMLDisplayWrapper {
         _ html: String,
         isDarkMode: Bool,
         displayPurpose: HTMLDisplayPurpose = .preview,
-        headSerialization: HTMLHeadInjectionSerialization = .domPreferred
+        headSerialization: HTMLHeadInjectionSerialization = .domPreferred,
+        fallbackTypographyWhenUnset: Bool = false
     ) -> String {
         // Content is pre-sanitized by HTMLSanitizerService, so we just wrap it
         let sanitized = html
         let theme = Self.theme(isDarkMode: isDarkMode, displayPurpose: displayPurpose)
         let fallbackTypographyCSS = originalFallbackTypographyCSSIfNeeded(
             for: sanitized,
-            displayPurpose: displayPurpose
+            displayPurpose: displayPurpose,
+            fallbackTypographyWhenUnset: fallbackTypographyWhenUnset
         )
 
         // Check if HTML already has a complete document structure
@@ -470,9 +472,14 @@ struct HTMLDisplayWrapper {
 
     private func originalFallbackTypographyCSSIfNeeded(
         for html: String,
-        displayPurpose: HTMLDisplayPurpose
+        displayPurpose: HTMLDisplayPurpose,
+        fallbackTypographyWhenUnset: Bool
     ) -> String {
-        guard shouldApplyOriginalFallbackTypography(to: html, displayPurpose: displayPurpose) else {
+        guard shouldApplyOriginalFallbackTypography(
+            to: html,
+            displayPurpose: displayPurpose,
+            fallbackTypographyWhenUnset: fallbackTypographyWhenUnset
+        ) else {
             return ""
         }
 
@@ -485,9 +492,13 @@ struct HTMLDisplayWrapper {
 
     private func shouldApplyOriginalFallbackTypography(
         to html: String,
-        displayPurpose: HTMLDisplayPurpose
+        displayPurpose: HTMLDisplayPurpose,
+        fallbackTypographyWhenUnset: Bool
     ) -> Bool {
-        guard displayPurpose == .original else {
+        // Chat previews leave the flag off. The reader always asks, and the Forward card does
+        // too: its note is drawn under the sheet's system text, and WebKit's serif default
+        // does not match it.
+        guard displayPurpose == .original || fallbackTypographyWhenUnset else {
             return false
         }
 

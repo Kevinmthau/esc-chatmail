@@ -312,13 +312,20 @@ final class ComposeViewModelTests: XCTestCase {
         XCTAssertTrue(darkPreview.contains("Forwarded HTML body"))
         XCTAssertTrue(darkPreview.contains("background-color: #1c1c1e;"))
         XCTAssertNotEqual(darkPreview, lightPreview)
-        // The default builder is the call the view model made on the main actor before.
+        // The note sets no font of its own, so the card uses the reader's fallback instead
+        // of the web view's serif. Revert-check: `fallbackTypographyWhenUnset: true` in
+        // `ComposeViewModel.buildForwardedPreviewHTML`.
+        XCTAssertTrue(lightPreview.contains(OriginalEmailFallbackTypography.systemFontStack))
+        #if os(macOS)
+        XCTAssertTrue(lightPreview.contains("font-size: 13px;"))
+        #endif
         XCTAssertEqual(
             darkPreview,
             HTMLSanitizerService.shared.wrapHTMLForDisplay(
                 forwardModeContext.forwardedHTMLBody ?? "",
                 isDarkMode: true,
-                displayPurpose: .preview
+                displayPurpose: .preview,
+                fallbackTypographyWhenUnset: true
             )
         )
     }

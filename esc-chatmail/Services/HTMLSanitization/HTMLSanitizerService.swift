@@ -201,7 +201,8 @@ final class HTMLSanitizerService {
     func wrapHTMLForDisplay(
         _ html: String,
         isDarkMode: Bool,
-        displayPurpose: HTMLDisplayPurpose = .preview
+        displayPurpose: HTMLDisplayPurpose = .preview,
+        fallbackTypographyWhenUnset: Bool = false
     ) -> String {
         // Apply full sanitization first (URL sanitization, CSS sanitization, tracking pixel removal, etc.)
         let sanitized = sanitize(html)
@@ -209,7 +210,8 @@ final class HTMLSanitizerService {
         return displayWrapper.wrapHTMLForDisplay(
             sanitized,
             isDarkMode: isDarkMode,
-            displayPurpose: displayPurpose
+            displayPurpose: displayPurpose,
+            fallbackTypographyWhenUnset: fallbackTypographyWhenUnset
         )
     }
 
@@ -220,13 +222,15 @@ final class HTMLSanitizerService {
         _ html: String,
         isDarkMode: Bool,
         displayPurpose: HTMLDisplayPurpose = .preview,
-        headSerialization: HTMLHeadInjectionSerialization = .domPreferred
+        headSerialization: HTMLHeadInjectionSerialization = .domPreferred,
+        fallbackTypographyWhenUnset: Bool = false
     ) -> String {
         displayWrapper.wrapHTMLForDisplay(
             html,
             isDarkMode: isDarkMode,
             displayPurpose: displayPurpose,
-            headSerialization: headSerialization
+            headSerialization: headSerialization,
+            fallbackTypographyWhenUnset: fallbackTypographyWhenUnset
         )
     }
 }
