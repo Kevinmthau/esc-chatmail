@@ -1934,6 +1934,93 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         )
     }
 
+    // MARK: - Vendor signature table with pronouns and a middle initial
+
+    /// The shape of a law firm's generated signature (observed in a debug package,
+    /// 2026-12-08): the author's "Thank you" in Word's section div, then a table whose
+    /// rows are the firm, the name with a middle initial and pronouns, the title, a phone,
+    /// a mailto link, a street address, a city line and the site.
+    private static func firmSignatureTableHTML(signOff: String) -> String {
+        """
+        <html><body>
+        <div class="WordSection1">
+        <p class="MsoNormal"><span>Dear Kevin,<o:p></o:p></span></p>
+        <p class="MsoNormal"><span>Attached you will find your monthly statement.<o:p></o:p></span></p>
+        <p class="MsoNormal"><span>Please let us know if you have any questions.<o:p></o:p></span></p>
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+        \(signOff)
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+        </div>
+        <table class="ImprintUniqueIDTable"><tbody><tr><td>
+        <table class="ImprintUniqueIDTable"><tbody>
+        <tr><td><font color="#005f97" size="3" face="Arial"><br>Fenwick<span></span></font></td></tr>
+        <tr><td><span><strong><span><strong>Avery
+         R. Fenwick<span></span></strong> </span></strong><span><span>she/her/hers<span></span></span><br>
+        </span><span>Legal Assistant</span></span></td></tr>
+        <tr><td><span><strong><span>T
+        </span></strong><span>(415) 555-0148<br><strong></strong></span></span></td></tr>
+        <tr><td><a href="mailto:afenwick@example.test">afenwick@example.test</a></td></tr>
+        <tr><td>
+        500 Capitol Mall, Suite 1900<br>
+        Sacramento, CA 95814-4762<br>
+        </td></tr>
+        <tr><td valign="top"><a href="http://www.example.test">www.example.test</a>
+        <span></span></td></tr>
+        </tbody></table>
+        </td></tr>
+        <tr><td><p><font size="2" face="Verdana"></font>&nbsp;</p></td></tr>
+        </tbody></table>
+        <p>&nbsp;</p>
+        </body></html>
+        """
+    }
+
+    func testTrailingContactSignature_firmTableWithPronounsAndInitial_isRemovedBelowSignOff() {
+        // Revert-check: SignatureSignOffPolicy.nameWithoutTrailingPronouns and
+        // nameWithoutInitialPeriods. Without either, the name row stops the upward scan
+        // short of "Thank you"; with several cells and no strong signal the block reads
+        // as a contact table and the whole signature stayed in the bubble.
+        let html = Self.firmSignatureTableHTML(
+            signOff: #"<p class="MsoNormal"><span>Thank you<o:p></o:p></span></p>"#
+        )
+        let cleaned = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+        XCTAssertTrue(cleaned.contains("Please let us know if you have any questions."), cleaned)
+        XCTAssertTrue(cleaned.contains("Thank you"), cleaned)
+        for signatureText in ["Avery", "she/her/hers", "Legal Assistant", "555-0148", "afenwick@example.test",
+                              "Capitol Mall", "Sacramento", "www.example.test"] {
+            XCTAssertFalse(cleaned.contains(signatureText), "\(signatureText) left in: \(cleaned)")
+        }
+    }
+
+    func testTrailingContactSignature_firmTableWithoutSignOff_isRemovedOnItsTitle() {
+        // Revert-check: "assistant" as a title in SignaturePatterns.additionalSupportTitle.
+        // With no sign-off above the table, "Legal Assistant" is the block's only strong
+        // signal; read as a name it made three name-like rows and the table was kept.
+        let cleaned = plainText(EmailDOMQuoteRemover.removeQuotes(
+            from: Self.firmSignatureTableHTML(signOff: ""), mode: .quotedAndSignatures
+        ))
+        XCTAssertTrue(cleaned.contains("Please let us know if you have any questions."), cleaned)
+        for signatureText in ["Avery", "Legal Assistant", "555-0148", "afenwick@example.test", "Sacramento"] {
+            XCTAssertFalse(cleaned.contains(signatureText), "\(signatureText) left in: \(cleaned)")
+        }
+    }
+
+    func testIsSignatureSupportLine_nameWithPronounsAndInitials() {
+        // Revert-check: SignatureSignOffPolicy.nameWithoutTrailingPronouns / nameWithoutInitialPeriods.
+        for name in ["Avery R. Fenwick she/her/hers", "Avery Fenwick (they/them)", "J. Smith",
+                     "Avery R. Fenwick", "Jo Lee he/him/his"] {
+            XCTAssertTrue(EmailDOMQuoteRemover.isSignatureSupportLine(name), name)
+        }
+        // A pronoun pair that opens with an object pronoun is a sentence's, a period that
+        // ends the line is a sentence's, and a lowercase word still disqualifies a name.
+        for prose in ["Ask her/him", "Call Plan A.", "Avery fenwick she/her", "Thanks so much she/her"] {
+            XCTAssertFalse(EmailDOMQuoteRemover.isSignatureSupportLine(prose), prose)
+        }
+        XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("Legal Assistant"))
+        XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("Paralegal"))
+        XCTAssertFalse(SignatureSignOffPolicy.isStrongSupportLine("Please email my assistant"))
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

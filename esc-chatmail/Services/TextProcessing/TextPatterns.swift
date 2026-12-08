@@ -124,7 +124,7 @@ enum SignaturePatterns {
     /// Added roles require a complete title phrase, not a keyword anywhere in a sentence.
     static let additionalSupportTitle: NSRegularExpression? = {
         try? NSRegularExpression(
-            pattern: #"^(?:(?:(?:chief|executive|senior|junior|lead|staff|loan|financial|investment|legal|technical|software|systems|project|account|marketing|operations|general|assistant)\s+){0,2}(?:officer|chief|advisor|consultant|engineer|attorney|counsel|analyst|coordinator)|[a-z][a-z'’.-]+\s+(?:insurance|travel|real estate|staffing|marketing|advertising|creative)\s+agency)$"#,
+            pattern: #"^(?:(?:(?:chief|executive|senior|junior|lead|staff|loan|financial|investment|legal|technical|software|systems|project|account|marketing|operations|general|assistant|administrative)\s+){0,2}(?:officer|chief|advisor|consultant|engineer|attorney|counsel|analyst|coordinator|assistant|paralegal)|[a-z][a-z'’.-]+\s+(?:insurance|travel|real estate|staffing|marketing|advertising|creative)\s+agency)$"#,
             options: [.caseInsensitive]
         )
     }()
@@ -245,6 +245,43 @@ enum SignatureSignOffPolicy {
             return word.first(where: \.isLetter)?.isUppercase == true
         }
     }
+
+    /// The pronouns a sender prints after their name ("she/her/hers", "(they/them)") are
+    /// not part of the name and are lowercase, so a name test reads the line without them.
+    /// Only a whole trailing set of two or three pronouns that opens with a subject pronoun
+    /// is removed ("Ask her/him" is a sentence, not a name). A line longer than
+    /// `nameNormalizationMaxLength` is returned as it is: no name line is that long
+    /// (`looksLikeNameLine` takes 40 characters), and the cap keeps the anchored search
+    /// from going quadratic over a sender's long run of whitespace.
+    static func nameWithoutTrailingPronouns(_ line: String) -> String {
+        guard line.utf16.count <= nameNormalizationMaxLength, let pattern = trailingPronounsPattern else { return line }
+        let range = NSRange(location: 0, length: line.utf16.count)
+        let stripped = pattern.stringByReplacingMatches(in: line, range: range, withTemplate: "")
+        return stripped.isEmpty ? line : stripped
+    }
+
+    /// A middle or leading initial's period ("Avery R. Fenwick", "J. Smith") is not
+    /// sentence punctuation. Only a lone capital letter's period followed by another word
+    /// is removed, so a line that ends in "A." still reads as a sentence.
+    static func nameWithoutInitialPeriods(_ line: String) -> String {
+        guard line.utf16.count <= nameNormalizationMaxLength else { return line }
+        return line.replacingOccurrences(
+            of: #"(?<![\p{L}\p{N}.])(\p{Lu})\.(?=\s+\p{L})"#,
+            with: "$1",
+            options: .regularExpression
+        )
+    }
+
+    static let nameNormalizationMaxLength = 80
+
+    private static let trailingPronounsPattern: NSRegularExpression? = {
+        let subject = "(?:she|he|they|ze|xe)"
+        let pronoun = "(?:she|her|hers|he|him|his|they|them|theirs|ze|zir|zirs|xe|xem|xyrs)"
+        return try? NSRegularExpression(
+            pattern: #"\s+[(\[]?\s*"# + subject + #"(?:\s*/\s*"# + pronoun + #"){1,2}\s*[)\]]?$"#,
+            options: [.caseInsensitive]
+        )
+    }()
 
     static func shouldPreserveNameLine(_ line: String) -> Bool {
         looksLikeNameLine(line) && !isStrongSupportLine(line)

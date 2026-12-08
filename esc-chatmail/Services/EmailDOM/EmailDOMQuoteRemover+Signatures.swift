@@ -1166,7 +1166,12 @@ extension EmailDOMQuoteRemover {
     }
 
     private static func looksLikeSignatureNameSupportLine(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A name line may carry the author's pronouns ("Avery R. Fenwick she/her/hers") and a
+        // middle initial. Both stopped the upward scan at the name, short of the sign-off, so a
+        // signature table with one person and several cells was kept whole as a contact table.
+        let trimmed = SignatureSignOffPolicy.nameWithoutInitialPeriods(
+            SignatureSignOffPolicy.nameWithoutTrailingPronouns(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        )
         guard looksLikeNameLine(trimmed) else { return false }
 
         let sentencePunctuation = CharacterSet(charactersIn: ".,:;!?")
