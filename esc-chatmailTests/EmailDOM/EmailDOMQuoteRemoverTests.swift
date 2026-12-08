@@ -1934,6 +1934,192 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         )
     }
 
+    // MARK: - Vendor signature table with pronouns and a middle initial
+
+    /// The shape of a law firm's generated signature (observed in a debug package,
+    /// 2026-12-08): the author's "Thank you" in Word's section div, then a table whose
+    /// rows are the firm, the name with a middle initial and pronouns, the title, a phone,
+    /// a mailto link, a street address, a city line and the site.
+    private static func firmSignatureTableHTML(signOff: String) -> String {
+        """
+        <html><body>
+        <div class="WordSection1">
+        <p class="MsoNormal"><span>Dear Kevin,<o:p></o:p></span></p>
+        <p class="MsoNormal"><span>Attached you will find your monthly statement.<o:p></o:p></span></p>
+        <p class="MsoNormal"><span>Please let us know if you have any questions.<o:p></o:p></span></p>
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+        \(signOff)
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+        </div>
+        <table class="ImprintUniqueIDTable"><tbody><tr><td>
+        <table class="ImprintUniqueIDTable"><tbody>
+        <tr><td><font color="#005f97" size="3" face="Arial"><br>Fenwick<span></span></font></td></tr>
+        <tr><td><span><strong><span><strong>Avery
+         R. Fenwick<span></span></strong> </span></strong><span><span>she/her/hers<span></span></span><br>
+        </span><span>Legal Assistant</span></span></td></tr>
+        <tr><td><span><strong><span>T
+        </span></strong><span>(415) 555-0148<br><strong></strong></span></span></td></tr>
+        <tr><td><a href="mailto:afenwick@example.test">afenwick@example.test</a></td></tr>
+        <tr><td>
+        500 Capitol Mall, Suite 1900<br>
+        Sacramento, CA 95814-4762<br>
+        </td></tr>
+        <tr><td valign="top"><a href="http://www.example.test">www.example.test</a>
+        <span></span></td></tr>
+        </tbody></table>
+        </td></tr>
+        <tr><td><p><font size="2" face="Verdana"></font>&nbsp;</p></td></tr>
+        </tbody></table>
+        <p>&nbsp;</p>
+        </body></html>
+        """
+    }
+
+    func testTrailingContactSignature_firmTableWithPronounsAndInitial_isRemovedBelowSignOff() {
+        // Revert-check: SignatureSignOffPolicy.nameWithoutTrailingPronouns and
+        // nameWithoutInitialPeriods. Without either, the name row stops the upward scan
+        // short of "Thank you"; with several cells and no strong signal the block reads
+        // as a contact table and the whole signature stayed in the bubble.
+        let html = Self.firmSignatureTableHTML(
+            signOff: #"<p class="MsoNormal"><span>Thank you<o:p></o:p></span></p>"#
+        )
+        let cleaned = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+        XCTAssertTrue(cleaned.contains("Please let us know if you have any questions."), cleaned)
+        XCTAssertTrue(cleaned.contains("Thank you"), cleaned)
+        for signatureText in ["Avery", "she/her/hers", "Legal Assistant", "555-0148", "afenwick@example.test",
+                              "Capitol Mall", "Sacramento", "www.example.test"] {
+            XCTAssertFalse(cleaned.contains(signatureText), "\(signatureText) left in: \(cleaned)")
+        }
+    }
+
+    func testTrailingContactSignature_firmTableWithoutSignOff_isRemovedOnItsTitle() {
+        // Revert-check: "assistant" as a title in SignaturePatterns.additionalSupportTitle.
+        // With no sign-off above the table, "Legal Assistant" is the block's only strong
+        // signal; read as a name it made three name-like rows and the table was kept.
+        let cleaned = plainText(EmailDOMQuoteRemover.removeQuotes(
+            from: Self.firmSignatureTableHTML(signOff: ""), mode: .quotedAndSignatures
+        ))
+        XCTAssertTrue(cleaned.contains("Please let us know if you have any questions."), cleaned)
+        for signatureText in ["Avery", "Legal Assistant", "555-0148", "afenwick@example.test", "Sacramento"] {
+            XCTAssertFalse(cleaned.contains(signatureText), "\(signatureText) left in: \(cleaned)")
+        }
+    }
+
+    func testIsSignatureSupportLine_nameWithPronounsAndInitials_readsAsName() {
+        // Revert-check: SignatureSignOffPolicy.nameLineForNameTest (its pronoun and
+        // initial-period steps, nameWithoutTrailingPronouns / nameWithoutInitialPeriods).
+        for name in ["Avery R. Fenwick she/her/hers", "Avery Fenwick (they/them)", "J. Smith (he/him)",
+                     "Jo Lee he/him/his"] {
+            XCTAssertTrue(EmailDOMQuoteRemover.isSignatureSupportLine(name), name)
+        }
+        // A pronoun pair that opens with an object pronoun is a sentence's, a period that
+        // ends the line is a sentence's, and a lowercase word still disqualifies a name.
+        // An initial's period is a name's only on a line that also carries pronouns, so a
+        // short authored answer above a contact block keeps stopping the upward scan.
+        for prose in ["Ask her/him", "Call Plan A.", "Avery fenwick she/her", "Thanks so much she/her",
+                      "Option B. Approved", "See Exhibit A. Thanks"] {
+            XCTAssertFalse(EmailDOMQuoteRemover.isSignatureSupportLine(prose), prose)
+        }
+        XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("Legal Assistant"))
+        XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("Paralegal"))
+        XCTAssertFalse(SignatureSignOffPolicy.isStrongSupportLine("Please email my assistant"))
+    }
+
+    // MARK: - Outlook table signature with a wordmark and a phone row ending in the site
+
+    /// The shape of a contractor's Outlook signature (observed in a debug package,
+    /// 2026-12-08): no sign-off, then one-cell nested tables for the name and title, an
+    /// unlinked 240 × 50 `cid:` wordmark, the street address and a phone row that ends in
+    /// the company's site, then Outlook's quoted header.
+    private static func wordmarkSignatureHTML(logo: String) -> String {
+        """
+        <html><body><div class="WordSection1">
+        <p class="MsoNormal">Hi Ally,<o:p></o:p></p>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <p class="MsoNormal">I followed up with Walter and they have a good plan to push through this week.<o:p></o:p></p>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <div><table class="MsoNormalTable"><tbody>
+        <tr><td><p class="MsoNormal"><span><br></span><span>&nbsp;<o:p></o:p></span></p></td></tr>
+        <tr><td><table class="MsoNormalTable"><tbody><tr><td><p class="MsoNormal">\
+        <span>JORDAN EXAMPLE,&nbsp;</span><span>PROJECT MANAGER</span><span><o:p></o:p></span></p></td></tr></tbody></table></td></tr>
+        <tr><td><p class="MsoNormal"><span>&nbsp; &nbsp;<o:p></o:p></span></p></td></tr>
+        <tr><td><table class="MsoNormalTable"><tbody><tr><td><p class="MsoNormal"><span>\(logo)<o:p></o:p></span></p></td></tr></tbody></table></td></tr>
+        <tr><td><p class="MsoNormal"><span>&nbsp;<o:p></o:p></span></p></td></tr>
+        <tr><td><table class="MsoNormalTable"><tbody><tr><td><p class="MsoNormal">\
+        <span>12-34 56 ST, LONG ISLAND CITY NY 11101<o:p></o:p></span></p></td></tr></tbody></table></td></tr>
+        <tr><td><table class="MsoNormalTable"><tbody><tr><td><p class="MsoNormal">\
+        <span><a href="tel:+17185550100"><span>o: 718 555-0100</span></a></span><span>
+        </span><span>x692&nbsp;&nbsp;c: 551 555-0199&nbsp;&nbsp;&nbsp;</span><span><a href="https://example.com/"><span>EXAMPLE.COM</span></a></span>\
+        <span><o:p></o:p></span></p></td></tr></tbody></table></td></tr>
+        </tbody></table>
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p></div>
+        <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+        <div><div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+        <p class="MsoNormal"><b>From:</b> Ally Example &lt;ally@example.test&gt;<br><b>Sent:</b> Tuesday, December 8, 2026 2:45 PM<br>\
+        <b>To:</b> Jordan Example &lt;jordan@example.test&gt;<br><b>Subject:</b> Re: Punchlist</p></div></div>
+        <p class="MsoNormal">Earlier message.</p>
+        </div></body></html>
+        """
+    }
+
+    private static let signatureWordmark =
+        #"<img width="240" height="50" style="width:2.5in;height:.5208in" src="cid:image001.png@01DD8727.63FA1130" alt="example">"#
+
+    func testTrailingContactSignature_wordmarkBetweenRowsAndHostEndingPhoneRow_isRemoved() {
+        // Revert-check: the host-stripping branch of isSignaturePhoneLine (the last row stops
+        // being a contact row and nothing is removed) and the allowingWordmarks argument in
+        // removeSignatureLines (the logo between the rows vetoes the removal).
+        let cleaned = plainText(EmailDOMQuoteRemover.removeQuotes(
+            from: Self.wordmarkSignatureHTML(logo: Self.signatureWordmark), mode: .quotedAndSignatures
+        ))
+        XCTAssertTrue(cleaned.contains("I followed up with Walter and they have a good plan to push through this week."), cleaned)
+        for signatureText in ["JORDAN EXAMPLE", "PROJECT MANAGER", "LONG ISLAND CITY", "555-0100", "555-0199",
+                              "EXAMPLE.COM", "Earlier message."] {
+            XCTAssertFalse(cleaned.contains(signatureText), "\(signatureText) left in: \(cleaned)")
+        }
+    }
+
+    func testTrailingContactSignature_photoBetweenRows_keepsSignatureAndPhoto() throws {
+        // HONEST SCOPE: passes at HEAD for the photo itself; it pins that the wordmark
+        // allowance is a shape rule, not a pass for any image between a signature's rows.
+        let photo = #"<img width="600" height="400" src="cid:site-photo" alt="Window">"#
+        let cleaned = try XCTUnwrap(EmailDOMQuoteRemover.removeQuotes(
+            from: Self.wordmarkSignatureHTML(logo: photo), mode: .quotedAndSignatures
+        ))
+        XCTAssertTrue(cleaned.contains("cid:site-photo"), cleaned)
+        XCTAssertTrue(plainText(cleaned).contains("LONG ISLAND CITY"), cleaned)
+    }
+
+    func testIsSignatureWordmark_shapeRule_acceptsOnlyShortWideDeclaredImages() throws {
+        // Revert-check: the height, width and aspect thresholds in
+        // EmailDOMQuoteRemover.isSignatureWordmark.
+        let document = try SwiftSoup.parse("""
+        <img id="wordmark" width="240" height="50">
+        <img id="styled" style="width: 180px; height: 40px">
+        <img id="tooTall" width="320" height="80">
+        <img id="tooWide" width="400" height="50">
+        <img id="square" width="50" height="50">
+        <img id="widthOnly" width="240">
+        """)
+        func wordmark(_ id: String) throws -> Bool {
+            EmailDOMQuoteRemover.isSignatureWordmark(try XCTUnwrap(document.getElementById(id)))
+        }
+        XCTAssertTrue(try wordmark("wordmark"))
+        XCTAssertTrue(try wordmark("styled"))
+        for id in ["tooTall", "tooWide", "square", "widthOnly"] {
+            XCTAssertFalse(try wordmark(id), id)
+        }
+    }
+
+    func testIsContactSignatureLine_phoneRowEndingInSite_isContactRow() {
+        // Revert-check: the host-stripping branch of isSignaturePhoneLine.
+        XCTAssertTrue(EmailDOMQuoteRemover.isContactSignatureLine("o: 718 555-0100 x692 c: 551 555-0199 EXAMPLE.COM"))
+        XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine("o: 718 555-0100 x692 c: 551 555-0199 EXAMPLE.COM"))
+        // The rest must be a phone row by itself, and the site must be a whole allowlisted host.
+        XCTAssertFalse(EmailDOMQuoteRemover.isContactSignatureLine("Our new site is example.com"))
+        XCTAssertFalse(EmailDOMQuoteRemover.isContactSignatureLine("o: 718 555-0100 report.docx"))
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

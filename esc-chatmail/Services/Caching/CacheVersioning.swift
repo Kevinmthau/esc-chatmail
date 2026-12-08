@@ -26,7 +26,14 @@ enum CacheVersioning {
     /// preview as it is, so a row the pass has not reached keeps the old one.
     /// The 2026-12 joiner fix does not re-arm this mailbox-wide walk: stored
     /// previews retain the old text until refetched or a later bump.
-    static let chatPreviewDerivationVersion = "2026-11-17-trailing-legal-disclaimer-v1"
+    /// 2026-12-08: a name row with pronouns or a middle initial ("Avery R. Fenwick
+    /// she/her/hers") and the titles Assistant and Paralegal join a trailing signature
+    /// (`SignatureSignOffPolicy.nameWithoutTrailingPronouns`), so a firm's signature table
+    /// below the sign-off is removed instead of kept as a contact table. Same day: a phone
+    /// row that ends in the company's site is a contact row, and a wordmark logo on a row of
+    /// its own between a signature's rows no longer keeps the signature
+    /// (`EmailDOMQuoteRemover.isSignatureWordmark`).
+    static let chatPreviewDerivationVersion = "2026-12-08-signature-pronouns-wordmark-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -61,7 +68,11 @@ enum CacheVersioning {
     /// 8: a hidden element ends the cover letter's greeting line. A name inside one is not
     /// its addressee, and the name's scan stops there, as the walk starts a new line there
     /// (it read on to the end of the message once per greeting, quadratic in its text).
-    static let richContentVerdictEpoch: Int16 = 8
+    /// 9: signature removal reads a name row without its pronouns and a middle initial's
+    /// period, and takes Assistant and Paralegal as titles, so more signatures leave the
+    /// cleaned text the classifier measures; a phone row ending in the company's site and a
+    /// wordmark between a signature's rows no longer keep a signature either.
+    static let richContentVerdictEpoch: Int16 = 9
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

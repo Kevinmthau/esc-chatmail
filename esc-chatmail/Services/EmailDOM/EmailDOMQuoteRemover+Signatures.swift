@@ -473,7 +473,7 @@ extension EmailDOMQuoteRemover {
                     hasPendingName = false
                 }
             } else if isStrongSignatureSupportLine(line.text) ||
-                        (looksLikeSignatureNameSupportLine(line.text) && SignatureSignOffPolicy.shouldPreserveNameLine(line.text)) {
+                        isSignaturePersonNameLine(line.text) {
                 hasPendingName = true
             }
         }
@@ -526,7 +526,7 @@ extension EmailDOMQuoteRemover {
                 } + cellLines.joined().filter {
                     linkedContactEvidence(links: $0.links, nonLinkText: $0.nonLinkText) == nil
                 }.map(\.text)
-                if nameCandidates.contains(where: { looksLikeSignatureNameSupportLine($0) && SignatureSignOffPolicy.shouldPreserveNameLine($0) }),
+                if nameCandidates.contains(where: isSignaturePersonNameLine),
                    texts.contains(where: isContactSignatureLine) || cellLines.joined().contains(where: {
                        linkedContactEvidence(links: $0.links, nonLinkText: $0.nonLinkText) != nil
                    }) {
@@ -571,8 +571,15 @@ extension EmailDOMQuoteRemover {
             return
         }
         var checked = Set<ObjectIdentifier>([ObjectIdentifier(first.element)])
-        for line in lines[start...end] where checked.insert(ObjectIdentifier(line.element)).inserted {
-            if try containsSignatureTailMedia(line.element) { return }
+        for index in start...end where checked.insert(ObjectIdentifier(lines[index].element)).inserted {
+            // A wordmark on a row of its own between the signature's rows is the signature's
+            // logo (`isSignatureWordmark`); the same image above or below them is not judged here.
+            // The row's element must hold no text row of the signature, or the allowance would
+            // reach images beside text that share it (one cell split by <br>s).
+            let element = lines[index].element
+            let isBetweenSignatureRows = index > start && index < end && lines[index].text.isEmpty &&
+                !lines[start...end].contains { $0.element === element && !$0.text.isEmpty }
+            if try containsSignatureTailMedia(lines[index].element, allowingWordmarks: isBetweenSignatureRows) { return }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes.
         // Reassigning the unchanged tag invalidates that snapshot without changing markup or attributes.
@@ -841,9 +848,26 @@ extension EmailDOMQuoteRemover {
         return Int(style[match].filter(\.isNumber))
     }
 
-    private static func containsSignatureTailMedia(_ element: Element) throws -> Bool {
+    /// A company wordmark as signature generators size it: an `<img>` with both dimensions
+    /// declared, at most 64 px tall and 320 px wide, and at least three times as wide as it is
+    /// tall (a 240 × 50 logo). Only `removeSignatureLines` asks, and only for an image-only row
+    /// strictly between rows of a signature it has already found from its text, so it never
+    /// claims an image above or below a signature. A photo or screenshot is neither that small
+    /// nor that wide; a `<picture>`, CSS background or `cid:` href still vetoes (a `cid:`
+    /// `src` does not, as for the small icons `isSignatureOwnedMedia` already removes).
+    static func isSignatureWordmark(_ element: Element) -> Bool {
+        guard element.tagNameNormal() == "img",
+              let width = declaredPixelDimension(of: element, named: "width"),
+              let height = declaredPixelDimension(of: element, named: "height"),
+              height > 0 else { return false }
+        return height <= 64 && width <= 320 && width >= height * 3
+    }
+
+    private static func containsSignatureTailMedia(_ element: Element, allowingWordmarks: Bool = false) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
-        if try element.select(mediaSelector).array().contains(where: { !isSignatureOwnedMedia($0) }) { return true }
+        if try element.select(mediaSelector).array().contains(where: {
+            !isSignatureOwnedMedia($0) && !(allowingWordmarks && isSignatureWordmark($0))
+        }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
         // attributes rather than the serialized HTML so Outlook's VML conditional
         // comments (<v:imagedata src="cid:…"> inside <!--[if gte vml 1]-->) do not veto.
@@ -962,6 +986,20 @@ extension EmailDOMQuoteRemover {
     }
 
     private static func isSignaturePhoneLine(_ text: String) -> Bool {
+        if isSignaturePhoneLineAsWritten(text) { return true }
+        // A generator can end the phone row with the company's site, unlinked or linked by
+        // its text alone ("o: 718 555-0100 x692  c: 551 555-0199   EXAMPLE.COM"). Only a
+        // last token that is a whole allowlisted host comes off, and only once; the rest
+        // must still be a phone row by itself.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lastSpace = trimmed.lastIndex(where: \.isWhitespace) else { return false }
+        let host = String(trimmed[trimmed.index(after: lastSpace)...])
+        let rest = String(trimmed[..<lastSpace])
+        guard !rest.isEmpty, matchesEntireLine(URLPatterns.bareHostLine, text: host) else { return false }
+        return isSignaturePhoneLineAsWritten(rest)
+    }
+
+    private static func isSignaturePhoneLineAsWritten(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let slashNormalized = trimmed.replacingOccurrences(
             of: #"\s+/\s+"#,
@@ -1165,8 +1203,21 @@ extension EmailDOMQuoteRemover {
         SignatureSignOffPolicy.isStrongSupportLine(text)
     }
 
+    /// A person's name row for the directory checks: the name test and the preserve test read
+    /// the same normalized line, so a long name made short enough only by its pronouns is a
+    /// person record there too, never a name to the scan and a stranger to the directory guard.
+    private static func isSignaturePersonNameLine(_ text: String) -> Bool {
+        looksLikeSignatureNameSupportLine(text) &&
+            SignatureSignOffPolicy.shouldPreserveNameLine(SignatureSignOffPolicy.nameLineForNameTest(text))
+    }
+
     private static func looksLikeSignatureNameSupportLine(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A name line may carry the author's pronouns ("Avery R. Fenwick she/her/hers") and a
+        // middle initial. Both stopped the upward scan at the name, short of the sign-off, so a
+        // signature table with one person and several cells was kept whole as a contact table.
+        // The initial's period comes off only on a line that also carried pronouns
+        // (`SignatureSignOffPolicy.nameLineForNameTest`), so "Option B. Approved" stays prose.
+        let trimmed = SignatureSignOffPolicy.nameLineForNameTest(text)
         guard looksLikeNameLine(trimmed) else { return false }
 
         let sentencePunctuation = CharacterSet(charactersIn: ".,:;!?")
