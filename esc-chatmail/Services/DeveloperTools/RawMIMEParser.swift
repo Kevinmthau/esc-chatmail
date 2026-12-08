@@ -357,7 +357,7 @@ private struct RawMIMEParserCore {
         } else if contentType == "message/rfc822" {
             if transferEncoding == nil || ["7bit", "8bit", "binary"].contains(transferEncoding!) {
                 children.append(
-                    parsePart(range: bodyRange, path: "\(path).rfc822", depth: depth + 1, defaultContentType: "text/plain")
+                    parsePart(range: bodyRange, path: path.isEmpty ? "rfc822" : "\(path).rfc822", depth: depth + 1, defaultContentType: "text/plain")
                 )
             } else {
                 warnings.append("message/rfc822 with transfer encoding \(transferEncoding!) is not read as a message")

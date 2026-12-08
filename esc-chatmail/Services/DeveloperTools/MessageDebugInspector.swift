@@ -14,6 +14,9 @@ enum MessageDebugError: LocalizedError, Equatable {
     /// No body is on the device (evicted or lost): the reader would fetch it from Gmail and
     /// write it back, and Developer Tools changes nothing it inspects.
     case noStoredBody
+    /// The stored HTML is there, but the reader's preparation refused it (the meaningful-content
+    /// or quality checks): the reader would try a recovery from Gmail and otherwise show plain text.
+    case preparationRefused
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +24,7 @@ enum MessageDebugError: LocalizedError, Equatable {
         case .notYetOnServer: return "This message has not reached Gmail yet, so there is no original to retrieve."
         case .accountChanged: return "The account changed while the message was being inspected."
         case .noHTML: return "This message has no HTML body."
+        case .preparationRefused: return "The reader's preparation refused this message's stored HTML. The reader would try a recovery from Gmail and otherwise show the plain text."
         case .noStoredBody: return "This message's HTML body is not stored on the device as a file, and showing the rendered document would fetch or write it. Open the full message once, then try again."
         }
     }
@@ -193,7 +197,9 @@ final class MessageDebugInspector {
         let source = await dependencies.loadRenderedSource(request)
         try requireCurrent(generation)
         guard let source, source.presentation == .html, let html = source.html else {
-            throw MessageDebugError.noHTML
+            // An HTML body file is on the device (checked above), so nothing here means the
+            // preparation refused it, never that the message has no HTML.
+            throw MessageDebugError.preparationRefused
         }
         return html
     }

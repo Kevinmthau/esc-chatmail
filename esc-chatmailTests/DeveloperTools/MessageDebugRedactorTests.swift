@@ -139,4 +139,18 @@ final class MessageDebugRedactorTests: XCTestCase {
         XCTAssertTrue(output.hasPrefix("<o:p></o:p>"), output)
         XCTAssertFalse(output.contains("Invoice") || output.contains("Re:"), output)
     }
+
+    /// Revert-check: `redactContentID` on the other parameters in
+    /// `MessageDebugRedactor.redactFilenameParameters`, and `redactAddresses` on `#` in `redactURL`.
+    func testRedaction_addressInAStartParameterOrAnAnchor_isReplaced() {
+        let redactor = MessageDebugRedactor()
+        let header = redactor.redactHeaderValue(
+            name: "Content-Type",
+            value: "multipart/related; boundary=\"B\"; start=\"<part1.x@johns-macbook.local>\""
+        )
+        XCTAssertFalse(header.contains("johns-macbook"), header)
+        XCTAssertTrue(header.contains("boundary=\"B\""), header)
+        XCTAssertEqual(redactor.redactURL("#jane.doe@corp.example"), "#redacted-2@example.invalid")
+        XCTAssertEqual(redactor.redactURL("#section-2"), "#section-2")
+    }
 }

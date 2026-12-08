@@ -185,7 +185,9 @@ final class MessageDebugRedactor {
     func redactURL(_ url: String) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()
-        if trimmed.isEmpty || trimmed.hasPrefix("#") { return url }
+        if trimmed.isEmpty { return url }
+        // An in-document anchor is kept so links still resolve, but not an address in it.
+        if trimmed.hasPrefix("#") { return redactAddresses(in: url) }
         if lowered.hasPrefix("cid:") {
             // Kept so inline images still resolve in the report, but an address-shaped
             // Content-ID (`part1.x@sender.example`) gets the placeholder it has everywhere.
@@ -526,7 +528,9 @@ final class MessageDebugRedactor {
         var rebuilt = primary
         for key in parameters.keys.sorted() {
             let parameterValue = parameters[key] ?? ""
-            let shown = (key == "name" || key == "filename") ? redactFilename(parameterValue) : parameterValue
+            // Other parameters (`start=<id@host>`, a boundary) keep their value, but never an
+            // address or an address-shaped Content-ID in it.
+            let shown = (key == "name" || key == "filename") ? redactFilename(parameterValue) : redactContentID(parameterValue)
             rebuilt += "; \(key)=\"\(shown)\""
         }
         return rebuilt

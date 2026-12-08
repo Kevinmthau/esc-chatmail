@@ -148,6 +148,27 @@ final class MessageDebugInspectorTests: XCTestCase {
         XCTAssertTrue(snapshot.gatheringErrors.contains { $0.hasPrefix("rendered document: not loaded") })
     }
 
+    /// Revert-check: `.preparationRefused` (not `.noHTML`) at the end of
+    /// `MessageDebugInspector.renderedHTML`.
+    func testRenderedHTML_bodyFileButPreparationRefused_saysSo() async throws {
+        let inspector = MessageDebugInspector(
+            context: context,
+            dependencies: dependencies(
+                loadStored: { _, _ in
+                    CanonicalEmailContent(html: "<p>x</p>", plainText: nil, sourceKind: .html, sourceLocation: .messageFile)
+                },
+                loadRendered: { _ in nil }
+            )
+        )
+
+        do {
+            _ = try await inspector.renderedHTML(for: Self.request())
+            XCTFail("Expected preparationRefused")
+        } catch let error as MessageDebugError {
+            XCTAssertEqual(error, .preparationRefused)
+        }
+    }
+
     func testReadsWithoutWriting_onlyAnHTMLBodyFile() {
         func content(_ location: CanonicalEmailSourceLocation, html: String? = "<p>x</p>") -> CanonicalEmailContent {
             CanonicalEmailContent(html: html, plainText: "x", sourceKind: html == nil ? .plainText : .html, sourceLocation: location)
