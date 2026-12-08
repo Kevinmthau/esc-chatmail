@@ -193,7 +193,15 @@ final class MessageDebugInspector {
         let generation = try captureGeneration()
         let stored = await dependencies.loadStoredContent(request, generation)
         try requireCurrent(generation)
-        guard Self.readsWithoutWriting(stored) else { throw MessageDebugError.noStoredBody }
+        guard Self.readsWithoutWriting(stored) else {
+            // Plain text alone, on a row that never had a body file and was not evicted: the
+            // message has no HTML, and opening it would not change that.
+            if let stored, stored.html == nil, stored.sourceLocation == .plainText,
+               !request.storeFacts.hasBodyStorageURI, !request.storeFacts.bodyEvicted {
+                throw MessageDebugError.noHTML
+            }
+            throw MessageDebugError.noStoredBody
+        }
         let source = await dependencies.loadRenderedSource(request)
         try requireCurrent(generation)
         guard let source, source.presentation == .html, let html = source.html else {

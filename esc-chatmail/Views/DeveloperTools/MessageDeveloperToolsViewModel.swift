@@ -94,12 +94,17 @@ final class MessageDeveloperToolsViewModel: ObservableObject {
                 )
                 guard !Task.isCancelled else { return }
                 self.phase = outcome
-            } catch is CancellationError {
-                return
             } catch {
-                guard !Task.isCancelled else { return }
+                // Quiet only when the sheet closed (its task cancelled). A `CancellationError`
+                // from inside the work while the sheet is open (a token refresh retired by a
+                // newer one) is a failure to show, or the spinner would stay for good.
+                guard !Task.isCancelled, !self.isClosed else { return }
                 Log.error("Developer Tools action failed", category: .ui, error: error)
-                self.phase = .failed(MessageDebugInspector.describe(error))
+                self.phase = .failed(
+                    error is CancellationError
+                        ? "The request was interrupted. Close this and try again."
+                        : MessageDebugInspector.describe(error)
+                )
             }
         }
     }

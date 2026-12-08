@@ -136,12 +136,19 @@ final class MessageDebugInspectorTests: XCTestCase {
         )
 
         do {
-            _ = try await inspector.renderedHTML(for: Self.request())
+            _ = try await inspector.renderedHTML(for: Self.request(bodyEvicted: true))
             XCTFail("Expected noStoredBody")
         } catch let error as MessageDebugError {
             XCTAssertEqual(error, .noStoredBody)
         }
-        let snapshot = try await inspector.snapshot(for: Self.request(), environment: [:], screenshotPNG: nil)
+        // A row that never had a body file and was not evicted has no HTML at all.
+        do {
+            _ = try await inspector.renderedHTML(for: Self.request())
+            XCTFail("Expected noHTML")
+        } catch let error as MessageDebugError {
+            XCTAssertEqual(error, .noHTML)
+        }
+        let snapshot = try await inspector.snapshot(for: Self.request(bodyEvicted: true), environment: [:], screenshotPNG: nil)
 
         XCTAssertEqual(rendered.value, 0)
         XCTAssertNil(snapshot.renderedHTML)
@@ -199,7 +206,7 @@ final class MessageDebugInspectorTests: XCTestCase {
         )
     }
 
-    private static func request() -> MessageDebugRequest {
+    private static func request(bodyEvicted: Bool = false) -> MessageDebugRequest {
         MessageDebugRequest(
             gmailMessageID: "18abc",
             bodyStorageURI: nil,
@@ -212,7 +219,7 @@ final class MessageDebugInspectorTests: XCTestCase {
                 isFromMe: false,
                 isNewsletter: false,
                 hasAttachments: false,
-                bodyEvicted: false,
+                bodyEvicted: bodyEvicted,
                 hasBodyStorageURI: false,
                 richContentVerdict: 0,
                 systemLabels: [],
