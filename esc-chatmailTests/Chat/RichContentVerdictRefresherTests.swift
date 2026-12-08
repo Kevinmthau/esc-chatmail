@@ -751,6 +751,33 @@ final class RichContentVerdictRefresherTests: XCTestCase {
         XCTAssertEqual(recorder.messageIDs, [messageID], "A load that saves nothing must not schedule a refresh")
     }
 
+    /// Developer Tools' read of the stored stage writes nothing: HTML found in a raw-source
+    /// body is returned, not saved, and nothing is scheduled.
+    /// Revert-check: the `guard persistsRawSourceHTML` in
+    /// `CanonicalEmailContentLoader.loadCanonicalEmailContent`.
+    func testCanonicalEmailContentLoader_readStoredRawSource_savesAndSchedulesNothing() async {
+        let messageID = makeMessageID("canonical-read-only")
+        let contentHandler = HTMLContentHandler()
+        defer { contentHandler.deleteHTML(for: messageID) }
+        let recorder = VerdictRefresherSaveSiteRecorder()
+        let loader = CanonicalEmailContentLoader(
+            contentHandler: contentHandler,
+            recoveryService: VerdictRefresherNoopRecoverer(),
+            richContentVerdictRefresher: recorder
+        )
+
+        let read = await loader.readStoredCanonicalEmailContent(
+            messageId: messageID,
+            bodyStorageURI: nil,
+            bodyText: Self.rawSourceWithEmbeddedHTML,
+            expectedAccountGeneration: nil
+        )
+
+        XCTAssertEqual(read?.sourceLocation, .rawSourceHTML, "Positive control: the raw-source path ran")
+        XCTAssertFalse(contentHandler.htmlFileExists(for: messageID))
+        XCTAssertEqual(recorder.messageIDs, [])
+    }
+
     // MARK: - Fixture preconditions
 
     /// HONEST SCOPE: not a regression test, and no production change makes it the only

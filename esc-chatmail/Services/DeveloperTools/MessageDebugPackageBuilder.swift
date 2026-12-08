@@ -288,7 +288,10 @@ enum MessageDebugPackageBuilder {
         if snapshot.renderedPresentation == "nativePlainText", originalHTML != nil {
             findings.append("The reader shows plain text although the message has an HTML part (the meaningful-content or quality checks refused the HTML).")
         }
-        if snapshot.renderedHTML == nil, snapshot.renderedPresentation == nil {
+        let renderedStageSkipped = snapshot.gatheringErrors.contains { $0.hasPrefix("rendered document: not loaded") }
+        if renderedStageSkipped {
+            findings.append("The rendered stage was not gathered: no HTML body file is on the device, and the reader would have fetched or written one.")
+        } else if snapshot.renderedHTML == nil, snapshot.renderedPresentation == nil {
             findings.append("The reader produced no document for this message.")
         }
         if snapshot.storedHTML == nil, originalHTML != nil {

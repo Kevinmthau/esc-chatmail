@@ -101,6 +101,44 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
+        await loadCanonicalEmailContent(
+            messageId: messageId,
+            bodyStorageURI: bodyStorageURI,
+            bodyText: bodyText,
+            allowRecovery: allowRecovery,
+            persistsRawSourceHTML: true,
+            expectedAccountGeneration: expectedAccountGeneration
+        )
+    }
+
+    /// What is stored on the device for the message, read and nothing else: no recovery from
+    /// Gmail, and HTML found in a raw-source `bodyText` is returned without being saved as the
+    /// message file (no cache invalidation, verdict refresh or source-change post). Developer
+    /// Tools reads the stored stage this way so that inspecting a message never changes it.
+    func readStoredCanonicalEmailContent(
+        messageId: String,
+        bodyStorageURI: String?,
+        bodyText: String?,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) async -> CanonicalEmailContent? {
+        await loadCanonicalEmailContent(
+            messageId: messageId,
+            bodyStorageURI: bodyStorageURI,
+            bodyText: bodyText,
+            allowRecovery: false,
+            persistsRawSourceHTML: false,
+            expectedAccountGeneration: expectedAccountGeneration
+        )
+    }
+
+    private func loadCanonicalEmailContent(
+        messageId: String,
+        bodyStorageURI: String?,
+        bodyText: String?,
+        allowRecovery: Bool,
+        persistsRawSourceHTML: Bool,
+        expectedAccountGeneration: HTMLContentAccountGeneration?
+    ) async -> CanonicalEmailContent? {
         guard let accountGeneration = expectedAccountGeneration ?? contentHandler.captureAccountGeneration(),
               contentHandler.isAccountGenerationCurrent(accountGeneration) else {
             return nil
@@ -169,6 +207,10 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
                     sourceKind: .html,
                     sourceLocation: .rawSourceHTML
                 )
+
+                guard persistsRawSourceHTML else {
+                    return logAndReturn(content, messageId: messageId, accountGeneration: accountGeneration)
+                }
 
                 // Capture every dependent cache epoch before the write. If an
                 // account transition happens after this point, the save or

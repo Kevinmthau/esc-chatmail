@@ -117,15 +117,22 @@ final class MessageDebugInspectorTests: XCTestCase {
         XCTAssertEqual(snapshot.storedPlainText, "plain body", "The row's own text stands in for a missing stored body")
     }
 
-    /// With no body on the device the reader's loader would recover one from Gmail and write
-    /// it, so neither the rendered view nor the report's rendered stage asks it.
-    /// Revert-check: the `stored != nil` guards in `MessageDebugInspector.renderedHTML` and
-    /// `MessageDebugInspector.snapshot`.
-    func testRenderedStage_noStoredBody_neverAsksTheRecoveringLoader() async throws {
+    /// With no HTML body file on the device the reader's loader would recover one from Gmail
+    /// (or save HTML out of a raw-source body), so neither the rendered view nor the report's
+    /// rendered stage asks it. The stub gives what the real read-only loader gives an evicted
+    /// row: its plain text alone.
+    /// Revert-check: the `readsWithoutWriting` guards in `MessageDebugInspector.renderedHTML`
+    /// and `MessageDebugInspector.snapshot`.
+    func testRenderedStage_plainTextOnlyOnTheDevice_neverAsksTheRecoveringLoader() async throws {
         let rendered = Counter()
         let inspector = MessageDebugInspector(
             context: context,
-            dependencies: dependencies(loadRendered: { _ in rendered.increment(); return nil })
+            dependencies: dependencies(
+                loadStored: { _, _ in
+                    CanonicalEmailContent(html: nil, plainText: "plain body", sourceKind: .plainText, sourceLocation: .plainText)
+                },
+                loadRendered: { _ in rendered.increment(); return nil }
+            )
         )
 
         do {
@@ -141,18 +148,30 @@ final class MessageDebugInspectorTests: XCTestCase {
         XCTAssertTrue(snapshot.gatheringErrors.contains { $0.hasPrefix("rendered document: not loaded") })
     }
 
+    func testReadsWithoutWriting_onlyAnHTMLBodyFile() {
+        func content(_ location: CanonicalEmailSourceLocation, html: String? = "<p>x</p>") -> CanonicalEmailContent {
+            CanonicalEmailContent(html: html, plainText: "x", sourceKind: html == nil ? .plainText : .html, sourceLocation: location)
+        }
+        XCTAssertTrue(MessageDebugInspector.readsWithoutWriting(content(.messageFile)))
+        XCTAssertTrue(MessageDebugInspector.readsWithoutWriting(content(.storageURI)))
+        XCTAssertFalse(MessageDebugInspector.readsWithoutWriting(content(.rawSourceHTML)))
+        XCTAssertFalse(MessageDebugInspector.readsWithoutWriting(content(.plainText, html: nil)))
+        XCTAssertFalse(MessageDebugInspector.readsWithoutWriting(nil))
+    }
+
     // MARK: - Helpers
 
     private func dependencies(
         fetch: @escaping @Sendable (String) async throws -> RawEmailMessage = { _ in throw URLError(.badURL) },
         capture: (@Sendable () -> HTMLContentAccountGeneration?)? = nil,
         isCurrent: @escaping @Sendable (HTMLContentAccountGeneration) -> Bool = { _ in true },
+        loadStored: @escaping @Sendable (MessageDebugRequest, HTMLContentAccountGeneration) async -> CanonicalEmailContent? = { _, _ in nil },
         loadRendered: @escaping @Sendable (MessageDebugRequest) async -> OriginalEmailSource? = { _ in nil }
     ) -> MessageDebugInspector.Dependencies {
         let handler = handler!
         return MessageDebugInspector.Dependencies(
             fetchRawMessage: fetch,
-            loadStoredContent: { _, _ in nil },
+            loadStoredContent: loadStored,
             loadRenderedSource: loadRendered,
             captureAccountGeneration: capture ?? { handler.captureAccountGeneration() },
             isAccountGenerationCurrent: isCurrent

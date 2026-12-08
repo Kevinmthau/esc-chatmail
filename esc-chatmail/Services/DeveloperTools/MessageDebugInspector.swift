@@ -21,7 +21,7 @@ enum MessageDebugError: LocalizedError, Equatable {
         case .notYetOnServer: return "This message has not reached Gmail yet, so there is no original to retrieve."
         case .accountChanged: return "The account changed while the message was being inspected."
         case .noHTML: return "This message has no HTML body."
-        case .noStoredBody: return "This message's body is not on the device. Open the message once to download it, then try again."
+        case .noStoredBody: return "This message's HTML body is not stored on the device as a file, and showing the rendered document would fetch or write it. Open the full message once, then try again."
         }
     }
 }
@@ -41,12 +41,13 @@ struct MessageDebugRequest: Sendable {
 /// none of them and nothing they store:
 /// - the original: `GmailAPIClient.getRawMessage` (`format=raw`), fetched only when an action
 ///   asks for it;
-/// - the stored body: `CanonicalEmailContentLoader` with recovery off, so it reports what is on
-///   the device rather than fetching a replacement;
+/// - the stored body: `CanonicalEmailContentLoader.readStoredCanonicalEmailContent`, which
+///   reads what is on the device and writes nothing (no recovery, no raw-source save);
 /// - the rendered document: `OriginalEmailSourceLoader.loadOriginalEmailSource`, the full-email
 ///   reader's own loader and caches, and its base URL (`FullInteractiveEmailWebView.baseURL`),
-///   asked only when the stored stage found a body on the device: that loader recovers a
-///   missing body from Gmail and writes it.
+///   asked only when the stored stage found an HTML body file on the device
+///   (`readsWithoutWriting`): that loader recovers a missing body from Gmail and saves HTML
+///   it finds in a raw-source body, and either would change what is inspected.
 ///
 /// Account work: the HTML boundary's generation is captured once before the first await and
 /// re-checked after every one; a change throws `MessageDebugError.accountChanged`, and nothing
@@ -70,11 +71,10 @@ final class MessageDebugInspector {
             return Dependencies(
                 fetchRawMessage: { id in try await client.getRawMessage(id: id) },
                 loadStoredContent: { request, generation in
-                    await canonicalLoader.loadCanonicalEmailContent(
+                    await canonicalLoader.readStoredCanonicalEmailContent(
                         messageId: request.gmailMessageID,
                         bodyStorageURI: request.bodyStorageURI,
                         bodyText: request.bodyText,
-                        allowRecovery: false,
                         expectedAccountGeneration: generation
                     )
                 },
@@ -174,7 +174,7 @@ final class MessageDebugInspector {
         let generation = try captureGeneration()
         let stored = await dependencies.loadStoredContent(request, generation)
         try requireCurrent(generation)
-        guard stored != nil else { throw MessageDebugError.noStoredBody }
+        guard Self.readsWithoutWriting(stored) else { throw MessageDebugError.noStoredBody }
         let source = await dependencies.loadRenderedSource(request)
         try requireCurrent(generation)
         guard let source, source.presentation == .html, let html = source.html else {
@@ -213,12 +213,12 @@ final class MessageDebugInspector {
         // The reader's loader recovers a missing body from Gmail and writes it; with no body on
         // the device the rendered stage is left out rather than change what is inspected.
         var rendered: OriginalEmailSource?
-        if stored != nil {
+        if Self.readsWithoutWriting(stored) {
             rendered = await dependencies.loadRenderedSource(request)
             try requireCurrent(generation)
             if rendered == nil { errors.append("rendered document: the reader's loader returned nothing (timeout or no content)") }
         } else {
-            errors.append("rendered document: not loaded, because no body is on the device and the reader would fetch it from Gmail")
+            errors.append("rendered document: not loaded, because no HTML body file is on the device and the reader would fetch or write one")
         }
 
         let baseURL = rendered?.html.map {
@@ -244,6 +244,14 @@ final class MessageDebugInspector {
             screenshotPNG: screenshotPNG,
             gatheringErrors: errors
         )
+    }
+
+    /// Whether the reader's loader can serve this message from what is stored without writing:
+    /// only over an HTML body file (the message file or its storage URI). Over plain text alone
+    /// it recovers from Gmail and writes the body; over a raw-source body it saves the HTML.
+    static func readsWithoutWriting(_ stored: CanonicalEmailContent?) -> Bool {
+        guard let stored, stored.html != nil else { return false }
+        return stored.sourceLocation == .messageFile || stored.sourceLocation == .storageURI
     }
 
     private func captureGeneration() throws -> HTMLContentAccountGeneration {
