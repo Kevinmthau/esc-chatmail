@@ -116,18 +116,21 @@ final class MessageDeveloperToolsViewModel: ObservableObject {
         case .viewOriginalHTML:
             let html = try await inspector.originalHTML(for: messageRequest)
             let url = try await Self.write(Data(html.utf8), named: "original.html", in: folder)
-            return .source(Self.document(title: "Original HTML", text: html, language: .html, shareURL: url))
+            let document = await Self.document(title: "Original HTML", text: html, language: .html, shareURL: url)
+            return .source(document)
 
         case .viewRenderedHTML:
             let html = try await inspector.renderedHTML(for: messageRequest)
             let url = try await Self.write(Data(html.utf8), named: "rendered.html", in: folder)
-            return .source(Self.document(title: "Rendered HTML", text: html, language: .html, shareURL: url))
+            let document = await Self.document(title: "Rendered HTML", text: html, language: .html, shareURL: url)
+            return .source(document)
 
         case .viewRawMessage:
             let raw = try await inspector.rawMessage(for: messageRequest)
             let url = try await Self.write(raw.data, named: "original.eml", in: folder)
             let text = await Task.detached(priority: .userInitiated) { Self.displayText(for: raw.data) }.value
-            return .source(Self.document(title: "Raw Message", text: text, language: .mime, shareURL: url))
+            let document = await Self.document(title: "Raw Message", text: text, language: .mime, shareURL: url)
+            return .source(document)
 
         case .exportOriginal:
             let raw = try await inspector.rawMessage(for: messageRequest)
@@ -170,18 +173,27 @@ final class MessageDeveloperToolsViewModel: ObservableObject {
         }.value
     }
 
-    private static func document(title: String, text: String, language: SourceLanguage, shareURL: URL) -> SourceDocument {
+    /// The source as the viewer shows it. Counting and cutting a source of tens of megabytes
+    /// walks it whole, so both run off the main actor.
+    private static func document(title: String, text: String, language: SourceLanguage, shareURL: URL) async -> SourceDocument {
         let limit = SourceCodeViewer.maximumDisplayedCharacters
-        guard text.count > limit else {
+        let (shown, total) = await Task.detached(priority: .userInitiated) { () -> (String, Int?) in
+            // UTF-8 bytes bound the characters from above: at or under the limit nothing is cut.
+            guard text.utf8.count > limit else { return (text, nil) }
+            let count = text.count
+            guard count > limit else { return (text, nil) }
+            return (String(text.prefix(limit)), count)
+        }.value
+        guard let total else {
             return SourceDocument(title: title, text: text, fullText: text, language: language, shareURL: shareURL, note: nil)
         }
         return SourceDocument(
             title: title,
-            text: String(text.prefix(limit)),
+            text: shown,
             fullText: text,
             language: language,
             shareURL: shareURL,
-            note: "Showing the first \(limit.formatted()) characters of \(text.count.formatted()). Copy All and Share take the whole source."
+            note: "Showing the first \(limit.formatted()) characters of \(total.formatted()). Copy All and Share take the whole source."
         )
     }
 
