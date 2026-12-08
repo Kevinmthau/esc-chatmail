@@ -74,15 +74,20 @@ enum EmailLayoutDetector {
         var widthDeclarationsByMediaQuery: [String: ResponsiveMediaWidthDeclarations] = [:]
         var widthDeclarationOrder = 0
         var searchStart = html.startIndex
+        var braces = CSSBraceScan(html)
 
         while let mediaRange = html.range(
             of: "@media",
             options: .caseInsensitive,
             range: searchStart..<html.endIndex
         ) {
-            guard let blockStart = html[mediaRange.upperBound...].firstIndex(of: "{"),
-                  let blockEnd = CSSParser.matchingClosingBrace(in: html, openingBrace: blockStart) else {
-                searchStart = mediaRange.upperBound
+            // No `{` after this `@media` means none after any later one; a block that never
+            // closes is shared by every `@media` before its `{` (`CSSBraceScan`).
+            guard let blockStart = braces.openingBrace(atOrAfter: mediaRange.upperBound) else {
+                break
+            }
+            guard let blockEnd = braces.closingBrace(matching: blockStart) else {
+                searchStart = html.index(after: blockStart)
                 continue
             }
 

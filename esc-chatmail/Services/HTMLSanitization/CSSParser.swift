@@ -523,46 +523,6 @@ enum CSSParser {
         return nil
     }
 
-    static func matchingClosingBrace(in text: String, openingBrace: String.Index) -> String.Index? {
-        var index = openingBrace
-        var depth = 0
-        var quoteCharacter: Character?
-
-        while index < text.endIndex {
-            let character = text[index]
-
-            if let activeQuote = quoteCharacter {
-                if character == "\\" {
-                    let escapedIndex = text.index(after: index)
-                    guard escapedIndex < text.endIndex else {
-                        return nil
-                    }
-                    index = escapedIndex
-                } else if character == activeQuote {
-                    quoteCharacter = nil
-                }
-            } else {
-                switch character {
-                case "\"", "'":
-                    quoteCharacter = character
-                case "{":
-                    depth += 1
-                case "}":
-                    depth -= 1
-                    if depth == 0 {
-                        return index
-                    }
-                default:
-                    break
-                }
-            }
-
-            index = text.index(after: index)
-        }
-
-        return nil
-    }
-
     static func cssSelectorText(from capturedSelector: String) -> String {
         let selector = capturedSelector.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let styleRange = selector.range(of: "<style", options: [.caseInsensitive, .backwards]),
@@ -644,39 +604,32 @@ enum CSSParser {
         return regex.stringByReplacingMatches(in: selector, range: range, withTemplate: "")
     }
 
+    /// The HTML with each conditional `@media` block (and, unless the email is answered as
+    /// responsive, each unconditional screen one) taken out, in one pass: the kept text is
+    /// appended, never a block removed from the middle of what is left (each removal moved the
+    /// whole tail), and the braces are read through one `CSSBraceScan`. A block whose brace never
+    /// closes stays in place, as it always did; so does, conservatively, one whose `{` an earlier
+    /// unclosed block's scan read inside quotes (`CSSBraceScan`).
     static func removingConditionalCSSMediaBlocks(
         from html: String,
         preservingUnconditionalScreenMedia: Bool = true
     ) -> String {
-        var result = html
-        var searchStart = result.startIndex
-
-        while let mediaRange = result.range(
-            of: "@media",
-            options: .caseInsensitive,
-            range: searchStart..<result.endIndex
-        ) {
-            guard let blockStart = result[mediaRange.upperBound...].firstIndex(of: "{"),
-                  let blockEnd = matchingClosingBrace(in: result, openingBrace: blockStart) else {
-                searchStart = mediaRange.upperBound
-                continue
-            }
-
-            let mediaPrelude = result[mediaRange.upperBound..<blockStart]
-            guard !preservingUnconditionalScreenMedia || shouldIgnoreCSSMediaBlock(with: mediaPrelude) else {
-                searchStart = result.index(after: blockStart)
-                continue
-            }
-
-            let removalEnd = result.index(after: blockEnd)
-            result.removeSubrange(mediaRange.lowerBound..<removalEnd)
-            searchStart = mediaRange.lowerBound
-        }
-
-        return result
+        var braces = CSSBraceScan(html)
+        return removingConditionalCSSMediaBlocks(
+            from: html,
+            preservingUnconditionalScreenMedia: preservingUnconditionalScreenMedia,
+            braces: &braces
+        )
     }
 
-    static func containsResponsiveScreenWidthMediaQuery(in html: String) -> Bool {
+    /// With the caller's `CSSBraceScan`, whose `charactersRead` the linearity tests read.
+    static func removingConditionalCSSMediaBlocks(
+        from html: String,
+        preservingUnconditionalScreenMedia: Bool,
+        braces: inout CSSBraceScan
+    ) -> String {
+        var result = ""
+        var keptStart = html.startIndex
         var searchStart = html.startIndex
 
         while let mediaRange = html.range(
@@ -684,9 +637,55 @@ enum CSSParser {
             options: .caseInsensitive,
             range: searchStart..<html.endIndex
         ) {
-            guard let blockStart = html[mediaRange.upperBound...].firstIndex(of: "{"),
-                  let blockEnd = matchingClosingBrace(in: html, openingBrace: blockStart) else {
-                searchStart = mediaRange.upperBound
+            // No `{` after this `@media` means none after any later one either.
+            guard let blockStart = braces.openingBrace(atOrAfter: mediaRange.upperBound) else {
+                break
+            }
+
+            // A kept block is not scanned: the walk goes on inside it, so a conditional block
+            // nested in it still goes. Any other `@media` before this `{` shares its block.
+            let mediaPrelude = html[mediaRange.upperBound..<blockStart]
+            guard !preservingUnconditionalScreenMedia || shouldIgnoreCSSMediaBlock(with: mediaPrelude) else {
+                searchStart = html.index(after: blockStart)
+                continue
+            }
+
+            // A block that never closes stays; every `@media` before its `{` shares it.
+            guard let blockEnd = braces.closingBrace(matching: blockStart) else {
+                searchStart = html.index(after: blockStart)
+                continue
+            }
+
+            result += html[keptStart..<mediaRange.lowerBound]
+            keptStart = html.index(after: blockEnd)
+            searchStart = keptStart
+        }
+
+        result += html[keptStart...]
+        return result
+    }
+
+    static func containsResponsiveScreenWidthMediaQuery(in html: String) -> Bool {
+        var braces = CSSBraceScan(html)
+        return containsResponsiveScreenWidthMediaQuery(in: html, braces: &braces)
+    }
+
+    /// With the caller's `CSSBraceScan`, whose `charactersRead` the linearity tests read. A query
+    /// counts only on a block that closes, as it always did; `CSSBraceScan` says which do.
+    static func containsResponsiveScreenWidthMediaQuery(in html: String, braces: inout CSSBraceScan) -> Bool {
+        var searchStart = html.startIndex
+
+        while let mediaRange = html.range(
+            of: "@media",
+            options: .caseInsensitive,
+            range: searchStart..<html.endIndex
+        ) {
+            guard let blockStart = braces.openingBrace(atOrAfter: mediaRange.upperBound) else {
+                return false
+            }
+            // Every `@media` before this `{` shares its block, closed or not.
+            guard let blockEnd = braces.closingBrace(matching: blockStart) else {
+                searchStart = html.index(after: blockStart)
                 continue
             }
 
