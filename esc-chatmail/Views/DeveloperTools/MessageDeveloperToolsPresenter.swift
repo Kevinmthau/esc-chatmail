@@ -11,6 +11,9 @@ import UIKit
 /// so `screenshot.png` shows the message as the chat draws it, not the menu over it.
 struct MessageDeveloperToolsPresenter: ViewModifier {
     @Binding var request: MessageDeveloperToolsRequest?
+    /// True while the sheet covers the chat, from the request until the sheet is gone, so the
+    /// chat holds arrivals as under its own sheets (`ChatMessagesView.isChatActiveAndUncovered`).
+    @Binding var isPresented: Bool
     let context: NSManagedObjectContext
 
     #if os(iOS)
@@ -26,6 +29,7 @@ struct MessageDeveloperToolsPresenter: ViewModifier {
             .onChange(of: request?.id) { _, newID in
                 guard newID != nil, let pending = request else { return }
                 request = nil
+                isPresented = true
                 Task { @MainActor in
                     var item = pending
                     if item.action == .exportDebugReport {
@@ -37,6 +41,9 @@ struct MessageDeveloperToolsPresenter: ViewModifier {
             }
             .sheet(item: $presented) { item in
                 MessageDeveloperToolsSheet(request: item, context: context)
+            }
+            .onChange(of: presented?.id) { _, newID in
+                isPresented = newID != nil
             }
         #else
         content

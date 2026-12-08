@@ -98,4 +98,14 @@ final class MessageDebugRedactorTests: XCTestCase {
         }
         XCTAssertTrue(output.hasPrefix("<![CDATA[Xxx Xxxxx 000]]><p class=a"), output)
     }
+
+    /// Revert-check: `MessageDebugRedactor.maskedCharacterReference` in `redactHTML` (copying
+    /// every reference as written let text spelt as references through).
+    func testRedactHTML_textWrittenAsCharacterReferences_isMasked() {
+        let html = "<p>&#1055;&#1088;&#x438; &#106;&#111;&#104;&#110;&#64;x &eacute;&Eacute; 5&nbsp;&amp;&mdash;</p>"
+
+        let output = MessageDebugRedactor().redactHTML(html)
+
+        XCTAssertEqual(output, "<p>Xxx xxxx&#64;x xX 0&nbsp;&amp;&mdash;</p>")
+    }
 }

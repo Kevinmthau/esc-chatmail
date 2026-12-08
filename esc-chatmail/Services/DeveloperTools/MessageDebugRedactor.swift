@@ -312,7 +312,9 @@ final class MessageDebugRedactor {
                 }
             }
             if scalar == "&", let entityEnd = Self.characterReferenceEnd(scalars, from: index) {
-                output.append(contentsOf: scalars[index..<entityEnd])
+                var reference = String.UnicodeScalarView()
+                reference.append(contentsOf: scalars[index..<entityEnd])
+                output.append(contentsOf: Self.maskedCharacterReference(String(reference)).unicodeScalars)
                 index = entityEnd
                 continue
             }
@@ -506,6 +508,37 @@ final class MessageDebugRedactor {
         var cursor = index - 1
         while cursor >= 0, scalars[cursor] == " " { cursor -= 1 }
         return cursor >= 0 ? scalars[cursor] : nil
+    }
+
+    /// Named references kept as written: spacing, markup escapes and punctuation, which say
+    /// nothing of the content. Any other named reference stands for a letter and is masked.
+    private static let keptNamedReferences: Set<String> = [
+        "nbsp", "amp", "lt", "gt", "quot", "apos", "shy", "zwnj", "zwj", "lrm", "rlm", "ensp",
+        "emsp", "thinsp", "hairsp", "ndash", "mdash", "hellip", "laquo", "raquo", "lsquo",
+        "rsquo", "sbquo", "ldquo", "rdquo", "bdquo", "bull", "middot", "copy", "reg", "trade",
+        "deg", "para", "sect", "dagger", "Dagger", "iexcl", "iquest", "brvbar", "times", "divide"
+    ]
+
+    /// A character reference as the redacted report shows it. Text written as references
+    /// (`&#1055;&#1088;…`, an address spelt `&#106;&#111;…`) is masked like any other text: a
+    /// numeric reference to a letter or digit becomes `x`/`X`/`0`, and a named one not in
+    /// `keptNamedReferences` becomes `x`/`X`; spacing and punctuation are kept as written.
+    static func maskedCharacterReference(_ reference: String) -> String {
+        let body = reference.dropFirst().dropLast()
+        if body.hasPrefix("#") {
+            let digits = body.dropFirst()
+            let value: UInt32?
+            if digits.first == "x" || digits.first == "X" {
+                value = UInt32(digits.dropFirst(), radix: 16)
+            } else {
+                value = UInt32(digits, radix: 10)
+            }
+            guard let value, let decoded = Unicode.Scalar(value) else { return "x" }
+            let masked = Self.masked(decoded)
+            return masked == decoded ? reference : String(masked)
+        }
+        if keptNamedReferences.contains(String(body)) { return reference }
+        return body.first?.isUppercase == true ? "X" : "x"
     }
 
     /// `&name;`, `&#123;` or `&#x1F;` starting at `start`: the index after its `;`.

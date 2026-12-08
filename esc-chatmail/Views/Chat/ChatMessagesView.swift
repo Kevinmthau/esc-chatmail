@@ -59,7 +59,22 @@ struct ChatMessagesView: View {
     let viewModel: ChatViewModel
     let chatDependencies: ChatDependencies
     let isEffectivelyOneToOneConversation: Bool
-    let isChatActiveAndUncovered: Bool
+    /// `ChatView.isChatActiveAndUncovered`: what ChatView knows covers the chat.
+    private let isChatActiveAndUncoveredByChatView: Bool
+    /// Whether someone can be looking at this chat. ChatView's answer, and the Developer Tools
+    /// sheet this view presents itself (`MessageDeveloperToolsPresenter`), which ChatView does
+    /// not know of: while it is up, arrivals are held and nothing is announced, as under any
+    /// other sheet.
+    var isChatActiveAndUncovered: Bool {
+        Self.isChatActiveAndUncovered(
+            byChatView: isChatActiveAndUncoveredByChatView,
+            isDeveloperToolsSheetPresented: isDeveloperToolsSheetPresented
+        )
+    }
+
+    static func isChatActiveAndUncovered(byChatView: Bool, isDeveloperToolsSheetPresented: Bool) -> Bool {
+        byChatView && !isDeveloperToolsSheetPresented
+    }
     /// How the transcript draws its rows (`ChatView.bubbleStyle`). Fixed for the chat's life.
     let bubbleStyle: MessageBubbleStyle
     /// How the chat draws its reply composer (`ChatView.composerStyle`). Fixed for the chat's
@@ -92,6 +107,8 @@ struct ChatMessagesView: View {
     @AppStorage(DeveloperModePreferences.enabledKey) private var isDeveloperModeEnabled = false
     /// The Developer Tools action the context menu asked for (`MessageDeveloperToolsPresenter`).
     @State private var developerToolsRequest: MessageDeveloperToolsRequest?
+    /// Whether the Developer Tools sheet covers the chat (`isChatActiveAndUncovered`).
+    @State private var isDeveloperToolsSheetPresented = false
     @GestureState private var isScrollGestureActive = false
     @ObservedObject private var keyboard = KeyboardResponder.shared
     /// Carried in every geometry report (`ChatScrollGeometry`), so the
@@ -119,7 +136,7 @@ struct ChatMessagesView: View {
         self.viewModel = viewModel
         self.chatDependencies = chatDependencies
         self.isEffectivelyOneToOneConversation = isEffectivelyOneToOneConversation
-        self.isChatActiveAndUncovered = isChatActiveAndUncovered
+        self.isChatActiveAndUncoveredByChatView = isChatActiveAndUncovered
         self.bubbleStyle = bubbleStyle
         self.composerStyle = composerStyle
         self.isTextFieldFocused = isTextFieldFocused
@@ -348,6 +365,7 @@ struct ChatMessagesView: View {
             .modifier(
                 MessageDeveloperToolsPresenter(
                     request: $developerToolsRequest,
+                    isPresented: $isDeveloperToolsSheetPresented,
                     context: chatDependencies.storage.viewContext
                 )
             )
