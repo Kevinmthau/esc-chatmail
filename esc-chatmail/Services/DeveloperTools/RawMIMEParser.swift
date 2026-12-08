@@ -137,9 +137,10 @@ struct RawMIMEMessage: Sendable {
 
     private func firstBodyLeaf(ofType type: String) -> RawMIMEPart? {
         func search(_ part: RawMIMEPart) -> RawMIMEPart? {
+            // A file, and anything inside one, is never a body. A `message/rfc822` part that is
+            // not a file is walked into, as sync's walk (`MIMEBodyExtractor.walk`) does: a
+            // bounce's returned message or a digest's entries give the body sync stores.
             if part.isAttachment { return nil }
-            // A forwarded message's own body is not this message's body.
-            if part.contentType == "message/rfc822" { return nil }
             if part.children.isEmpty {
                 // The first non-blank leaf of the kind, as sync keeps it (`MIMEBodyExtractor`).
                 guard part.contentType == type,

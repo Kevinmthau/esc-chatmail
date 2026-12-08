@@ -13,13 +13,16 @@ final class MessageDeveloperToolsCoverTests: XCTestCase {
         XCTAssertFalse(ChatMessagesView.isChatActiveAndUncovered(byChatView: false, isDeveloperToolsSheetPresented: false))
     }
 
-    /// The presenter reports the sheet from the request until it is gone. HONEST SCOPE: a
-    /// source pin; the presenter's state is not observable without mounting a sheet.
-    /// Revert-check: either `isPresented` write in `MessageDeveloperToolsPresenter`.
+    /// The presenter reports the sheet while it is on screen, never from the request alone (a
+    /// sheet that never appears must not leave the chat covered). HONEST SCOPE: a source pin;
+    /// the presenter's state is not observable without mounting a sheet.
+    /// Revert-check: the `isPresented` writes in `MessageDeveloperToolsPresenter`'s sheet.
     func testPresenter_reportsTheSheetToTheChat() throws {
         let source = try repositorySource("esc-chatmail/Views/DeveloperTools/MessageDeveloperToolsPresenter.swift")
-        XCTAssertTrue(source.contains("isPresented = true"))
-        XCTAssertTrue(source.contains("isPresented = newID != nil"))
+        XCTAssertTrue(source.contains(".onAppear { isPresented = true }"))
+        XCTAssertTrue(source.contains(".onDisappear { isPresented = false }"))
+        XCTAssertTrue(source.contains("onDismiss: { isPresented = false }"))
+        XCTAssertEqual(source.components(separatedBy: "isPresented = true").count, 2, "Set only by the sheet's appearance")
         let chat = try repositorySource("esc-chatmail/Views/Chat/ChatMessagesView.swift")
         XCTAssertTrue(chat.contains("isPresented: $isDeveloperToolsSheetPresented"))
     }

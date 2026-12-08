@@ -178,7 +178,12 @@ final class MessageDebugRedactor {
     func redactURL(_ url: String) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()
-        if trimmed.isEmpty || lowered.hasPrefix("cid:") || trimmed.hasPrefix("#") { return url }
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { return url }
+        if lowered.hasPrefix("cid:") {
+            // Kept so inline images still resolve in the report, but an address-shaped
+            // Content-ID (`part1.x@sender.example`) gets the placeholder it has everywhere.
+            return String(trimmed.prefix(4)) + redactContentID(String(trimmed.dropFirst(4)))
+        }
         if lowered.hasPrefix("data:") {
             let header = trimmed.prefix { $0 != "," }
             return String(header) + ",REDACTED"
@@ -201,6 +206,13 @@ final class MessageDebugRedactor {
         let ext = lastComponent[lastComponent.index(after: dot)...]
         guard !ext.isEmpty, ext.count <= 5, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return "" }
         return "." + ext.lowercased()
+    }
+
+    /// A Content-ID as the redacted report shows it, in headers, the MIME tree, diagnostics and
+    /// `cid:` URLs alike: an address-shaped one (`abc@johns-macbook.local`) becomes the same
+    /// placeholder its address gets everywhere, so references still match across the report.
+    func redactContentID(_ contentID: String) -> String {
+        redactAddresses(in: contentID)
     }
 
     /// `srcset`: each candidate's URL redacted, its descriptor kept.
@@ -454,6 +466,7 @@ final class MessageDebugRedactor {
             return redactFilenameParameters(in: value)
         }
         if lowered == "content-location" || lowered == "content-base" { return redactURL(value) }
+        if lowered == "content-id" { return redactContentID(value) }
         return redactAddresses(in: value)
     }
 

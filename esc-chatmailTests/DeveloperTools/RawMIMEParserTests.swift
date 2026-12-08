@@ -152,8 +152,11 @@ final class RawMIMEParserTests: XCTestCase {
     }
 
     /// A body part inside a file is never the message's body (`MIMEBodyExtractor`'s rule).
-    func testParse_htmlInsideAnAttachedForward_isNotTheBody() {
-        let message = RawMIMEMessage(data: Self.crlf("""
+    /// Sync's walk goes into a `message/rfc822` part that is not a file, so its HTML is the
+    /// body sync stores; an attached one (disposition or filename) is a file and is not.
+    /// Revert-check: returning nil at every `message/rfc822` part in `RawMIMEMessage.firstBodyLeaf`.
+    func testParse_htmlInsideAForwardedPart_isTheBodyAsSyncReadsIt_unlessAttached() {
+        let inline = RawMIMEMessage(data: Self.crlf("""
             Content-Type: multipart/mixed; boundary=F
 
             --F
@@ -169,12 +172,31 @@ final class RawMIMEParserTests: XCTestCase {
             <p>Inner</p>
             --F--
             """))
-
-        XCTAssertNil(message.htmlBodyPart)
-        XCTAssertEqual(message.plainTextBodyPart?.path, "1")
-        let inner = message.allParts.first { $0.path == "2.rfc822" }
+        XCTAssertEqual(inline.htmlBodyPart?.path, "2.rfc822")
+        XCTAssertEqual(inline.plainTextBodyPart?.path, "1")
+        let inner = inline.allParts.first { $0.path == "2.rfc822" }
         XCTAssertEqual(inner?.contentType, "text/html")
         XCTAssertEqual(inner?.header(named: "subject")?.value, "Inner")
+
+        let attached = RawMIMEMessage(data: Self.crlf("""
+            Content-Type: multipart/mixed; boundary=F
+
+            --F
+            Content-Type: text/plain
+
+            See below.
+            --F
+            Content-Type: message/rfc822
+            Content-Disposition: attachment
+
+            Subject: Inner
+            Content-Type: text/html
+
+            <p>Inner</p>
+            --F--
+            """))
+        XCTAssertNil(attached.htmlBodyPart)
+        XCTAssertEqual(attached.plainTextBodyPart?.path, "1")
     }
 
     func testParse_multipartDigest_childrenDefaultToMessageRFC822() {

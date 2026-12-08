@@ -148,7 +148,7 @@ enum MessageDebugPackageBuilder {
             object["filename"] = redactor?.redactFilename(filename) ?? filename
         }
         if let contentID = part.contentID {
-            object["contentID"] = contentID
+            object["contentID"] = redactor?.redactContentID(contentID) ?? contentID
             object["referencedByHTML"] = referencedContentIDs.contains(contentID.lowercased())
         }
         if part.children.isEmpty {
@@ -228,9 +228,17 @@ enum MessageDebugPackageBuilder {
         }
 
         var stages: [String: Any] = [:]
-        if let originalHTML { stages["original"] = HTMLDebugMetrics(originalHTML).jsonObject }
-        if let storedHTML = snapshot.storedHTML { stages["stored"] = HTMLDebugMetrics(storedHTML).jsonObject }
-        if let renderedHTML = snapshot.renderedHTML { stages["rendered"] = HTMLDebugMetrics(renderedHTML).jsonObject }
+        func stageMetrics(_ html: String) -> [String: Any] {
+            let metrics = HTMLDebugMetrics(html)
+            var shown = metrics.jsonObject
+            if let redactor {
+                shown["cidReferences"] = metrics.contentIDReferences.map { redactor.redactContentID($0) }.sorted()
+            }
+            return shown
+        }
+        if let originalHTML { stages["original"] = stageMetrics(originalHTML) }
+        if let storedHTML = snapshot.storedHTML { stages["stored"] = stageMetrics(storedHTML) }
+        if let renderedHTML = snapshot.renderedHTML { stages["rendered"] = stageMetrics(renderedHTML) }
         object["htmlStages"] = stages
 
         var comparisons: [String: Any] = [:]
@@ -250,11 +258,16 @@ enum MessageDebugPackageBuilder {
         if let message, let originalHTML {
             let referenced = HTMLDebugMetrics.contentIDReferences(in: Array(originalHTML.lowercased().utf8))
             let available = message.contentIDs
+            // Matched on the real values; only what the report shows is redacted.
+            func shownContentIDs(_ ids: Set<String>) -> [String] {
+                guard let redactor else { return ids.sorted() }
+                return ids.map { redactor.redactContentID($0) }.sorted()
+            }
             let missing = referenced.subtracting(available).sorted()
             object["inlineImages"] = [
-                "referencedContentIDs": referenced.sorted(),
-                "contentIDsInMessage": available.sorted(),
-                "referencedButMissing": missing
+                "referencedContentIDs": shownContentIDs(referenced),
+                "contentIDsInMessage": shownContentIDs(available),
+                "referencedButMissing": shownContentIDs(Set(missing))
             ]
             if !missing.isEmpty {
                 findings.append("\(missing.count) cid: reference(s) in the HTML name no part of the message.")
@@ -346,7 +359,7 @@ enum MessageDebugPackageBuilder {
                     "hasLocalFile": attachment.hasLocalFile,
                     "originalEvicted": attachment.originalEvicted
                 ]
-                object["contentID"] = attachment.contentID
+                object["contentID"] = attachment.contentID.map { redactor?.redactContentID($0) ?? $0 }
                 object["gmailPartID"] = attachment.gmailPartID
                 return object
             }

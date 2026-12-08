@@ -89,12 +89,14 @@ final class MessageDebugEMLFixtureTests: XCTestCase {
         XCTAssertEqual(message.root.header(named: "From")?.value, "José <jose@example.es>")
     }
 
-    func testForwarded_outerHTMLIsTheBody_innerMessageIsParsed() throws {
+    func testForwarded_outerHTMLIsTheBody_innerTextIsThePlainBody() throws {
         let message = RawMIMEMessage(data: try EMLFixtures.data(named: "debugfixture-forwarded"))
 
         XCTAssertEqual(message.htmlBodyPart?.path, "1")
         XCTAssertTrue(message.htmlBodyPart.map(message.decodedText(of:))?.contains("<blockquote type=\"cite\">") == true)
-        XCTAssertNil(message.plainTextBodyPart, "The forwarded message's own text is not this message's body")
+        // The outer message has no text/plain part; sync's walk goes into the forwarded
+        // message (no disposition) and stores its text, so the report reads the same part.
+        XCTAssertEqual(message.plainTextBodyPart?.path, "2.rfc822.1")
         XCTAssertEqual(
             message.allParts.map(\.path),
             ["", "1", "2", "2.rfc822", "2.rfc822.1", "2.rfc822.2"]

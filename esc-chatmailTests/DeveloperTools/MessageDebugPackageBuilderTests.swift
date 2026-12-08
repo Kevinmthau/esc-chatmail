@@ -120,6 +120,22 @@ final class MessageDebugPackageBuilderTests: XCTestCase {
         }
     }
 
+    /// An address-shaped Content-ID is redacted everywhere the redacted report shows it, and
+    /// `cid:` references still match it. Revert-check: `redactContentID` in
+    /// `MessageDebugPackageBuilder.partObject`, `diagnosticsObject` and `MessageDebugRedactor.redactURL`.
+    func testEntries_redactedReport_contentIDsAreRedactedEverywhere() throws {
+        let data = try EMLFixtures.data(named: "debugfixture-nested-related-cid")
+        let entries = MessageDebugPackageBuilder.entries(for: Self.snapshot(raw: data), redacted: true)
+        let text = entries.map { String(decoding: $0.data, as: UTF8.self) }.joined(separator: "\n")
+
+        XCTAssertFalse(text.lowercased().contains("logo@example.org"), text)
+        XCTAssertFalse(text.lowercased().contains("missing@example.org"), text)
+        let html = try XCTUnwrap(entries.first { $0.name == "original.html" }.map { String(decoding: $0.data, as: UTF8.self) })
+        let structure = try XCTUnwrap(entries.first { $0.name == "mime-structure.json" }.map { String(decoding: $0.data, as: UTF8.self) })
+        let placeholders = ["redacted-1@example.invalid", "redacted-2@example.invalid", "redacted-3@example.invalid"]
+        XCTAssertTrue(placeholders.contains { html.contains("cid:\($0)") && structure.contains($0) }, html)
+    }
+
     func testDiagnostics_rawUnavailable_saysSoAndStillBuilds() throws {
         let snapshot = Self.snapshot(raw: nil, stored: "<p>x</p>", rendered: "<p>x</p>", rawError: "Network down")
         let entries = MessageDebugPackageBuilder.entries(for: snapshot, redacted: false)
