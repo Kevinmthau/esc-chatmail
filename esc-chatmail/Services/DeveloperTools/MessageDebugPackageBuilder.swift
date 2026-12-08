@@ -143,7 +143,7 @@ enum MessageDebugPackageBuilder {
         object["charset"] = part.charset
         object["transferEncoding"] = part.transferEncoding
         object["disposition"] = part.disposition
-        if let boundary = part.boundary { object["boundary"] = boundary }
+        if let boundary = part.boundary { object["boundary"] = redactor?.redactContentID(boundary) ?? boundary }
         if let filename = part.filename {
             object["filename"] = redactor?.redactFilename(filename) ?? filename
         }

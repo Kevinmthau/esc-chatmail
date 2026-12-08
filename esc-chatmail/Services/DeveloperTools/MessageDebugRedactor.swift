@@ -362,10 +362,15 @@ final class MessageDebugRedactor {
                     output.append(contentsOf: rewritten.unicodeScalars)
                     index = tagEnd
                     if !isClosing, name == "style" || name == "script" {
-                        let close = Self.findIgnoringCase(scalars, "</\(name)", from: index) ?? scalars.count
+                        let foundClose = Self.findIgnoringCase(scalars, "</\(name)", from: index)
+                        let close = foundClose ?? scalars.count
                         var content = String.UnicodeScalarView()
                         content.append(contentsOf: scalars[index..<close])
-                        let redacted = name == "style" ? redactCSS(String(content)) : maskText(String(content))
+                        // An unclosed `<style>` runs to the end, over the body text after it:
+                        // that is masked as text, never kept as CSS.
+                        let redacted = name == "style" && foundClose != nil
+                            ? redactCSS(String(content))
+                            : maskText(String(content))
                         output.append(contentsOf: redacted.unicodeScalars)
                         index = close
                     }
@@ -465,7 +470,12 @@ final class MessageDebugRedactor {
         if attribute == "style" { return redactCSS(value) }
         if Self.textAttributes.contains(attribute) { return maskText(value) }
         if Self.looksLikeURL(value) { return redactURL(value) }
-        if Self.structuralAttributes.contains(attribute) { return redactAddresses(in: value) }
+        // A structural value that holds markup or a line break swallowed text after a missing
+        // closing quote (`class="cell>Dear John…`): mask it as the text it is.
+        if Self.structuralAttributes.contains(attribute),
+           !value.contains(where: { $0 == "<" || $0 == ">" || $0.isNewline }) {
+            return redactAddresses(in: value)
+        }
         // Anything else (`data-*`, `ping`, `on*` handlers, a sender's own attribute) is text.
         return maskText(value)
     }

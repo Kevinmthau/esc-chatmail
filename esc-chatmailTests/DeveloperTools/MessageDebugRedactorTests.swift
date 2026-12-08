@@ -153,4 +153,17 @@ final class MessageDebugRedactorTests: XCTestCase {
         XCTAssertEqual(redactor.redactURL("#jane.doe@corp.example"), "#redacted-2@example.invalid")
         XCTAssertEqual(redactor.redactURL("#section-2"), "#section-2")
     }
+
+    /// Text swallowed by a missing closing quote, or after an unclosed `<style>`, is masked.
+    /// Revert-check: the markup test on structural values in `redactAttributeValue`, and the
+    /// `foundClose != nil` condition in `redactHTML`.
+    func testRedactHTML_malformedQuoteOrUnclosedStyle_masksTheText() {
+        let redactor = MessageDebugRedactor()
+        let quote = redactor.redactHTML("<td class=\"cell>Dear John Smith 4411</td><td class=\"x\">")
+        XCTAssertFalse(quote.contains("John") || quote.contains("4411"), quote)
+
+        let style = redactor.redactHTML("<style>p{color:red}<p>Dear John, SSN 1234</p>")
+        XCTAssertFalse(style.contains("John") || style.contains("1234"), style)
+        XCTAssertTrue(style.hasPrefix("<style>"), style)
+    }
 }
