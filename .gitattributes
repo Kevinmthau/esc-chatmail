@@ -1,0 +1,3 @@
+# Raw RFC 822 fixtures are compared byte for byte (MessageDebugEMLFixtureTests): never
+# convert their CRLF line endings or treat their 8-bit bytes as text.
+*.eml -text

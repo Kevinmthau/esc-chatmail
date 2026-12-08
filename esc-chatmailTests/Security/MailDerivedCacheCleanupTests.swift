@@ -54,7 +54,8 @@ final class MailDerivedCacheCleanupTests: XCTestCase {
     #endif
 
     /// Revert-check: deleting `URLCache.shared.removeAllCachedResponses()` or
-    /// `await clearWebViewData()` from `AuthSession.clearMailDerivedCaches` makes this fail.
+    /// `await clearWebViewData()` or `MessageDebugExportDirectory.removeAll()` from
+    /// `AuthSession.clearMailDerivedCaches` makes this fail.
     /// HONEST SCOPE: source text. The two that the test above runs are listed too, so that
     /// the Mac, where it is not compiled, is not left with nothing.
     func testClearMailDerivedCaches_removesEachOfTheFourCaches() throws {
@@ -67,7 +68,9 @@ final class MailDerivedCacheCleanupTests: XCTestCase {
             "await AvatarStorage.shared.deleteAllAvatars()",
             "await EnhancedImageCache.shared.clearAll()",
             "URLCache.shared.removeAllCachedResponses()",
-            "await clearWebViewData()"
+            "await clearWebViewData()",
+            // Developer Tools' exports (a raw message, its HTML, a debug package) are mail too.
+            "MessageDebugExportDirectory.removeAll()"
         ] {
             XCTAssertTrue(body.contains(removal), "clearMailDerivedCaches no longer runs `\(removal)`")
         }

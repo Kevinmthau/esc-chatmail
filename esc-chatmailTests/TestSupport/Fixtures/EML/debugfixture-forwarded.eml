@@ -1,0 +1,32 @@
+From: Bob <bob@example.net>
+To: me@example.com
+Subject: Fwd: Plans
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Message-ID: <fwd-1@example.net>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="FWD"
+
+--FWD
+Content-Type: text/html; charset=utf-8
+
+<div>See below.</div><blockquote type="cite">On Monday, Carol wrote:<br>&gt; Let's meet.</blockquote>
+--FWD
+Content-Type: message/rfc822
+
+From: Carol <carol@example.com>
+To: Bob <bob@example.net>
+Subject: Plans
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="INNER"
+
+--INNER
+Content-Type: text/plain; charset=utf-8
+
+Let's meet.
+--INNER
+Content-Type: text/html; charset=utf-8
+
+<p>Let's meet <b>inner</b>.</p>
+--INNER--
+
+--FWD--

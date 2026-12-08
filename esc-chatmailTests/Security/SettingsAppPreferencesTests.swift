@@ -122,7 +122,8 @@ final class SettingsAppPreferencesTests: XCTestCase {
         XCTAssertEqual(keys, [
             SettingsAppPreferences.accountEmailKey,
             SettingsAppPreferences.signOutRequestedKey,
-            SettingsAppPreferences.versionKey
+            SettingsAppPreferences.versionKey,
+            DeveloperModePreferences.enabledKey
         ])
     }
 
@@ -134,6 +135,12 @@ final class SettingsAppPreferencesTests: XCTestCase {
         let toggle = try XCTUnwrap(specifiers.first { $0["Key"] as? String == SettingsAppPreferences.signOutRequestedKey })
         XCTAssertEqual(toggle["Type"] as? String, "PSToggleSwitchSpecifier")
         XCTAssertEqual(toggle["DefaultValue"] as? Bool, false)
+
+        // Developer Mode is off until the user turns it on: with it off the message menu is
+        // exactly as before.
+        let developerMode = try XCTUnwrap(specifiers.first { $0["Key"] as? String == DeveloperModePreferences.enabledKey })
+        XCTAssertEqual(developerMode["Type"] as? String, "PSToggleSwitchSpecifier")
+        XCTAssertEqual(developerMode["DefaultValue"] as? Bool, false)
 
         let titleValueRows = specifiers.filter { $0["Type"] as? String == "PSTitleValueSpecifier" }
         XCTAssertEqual(titleValueRows.count, 2)

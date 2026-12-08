@@ -1,0 +1,19 @@
+From: José <jose@example.es>
+To: me@example.com
+Subject: =?iso-8859-1?Q?Ma=F1ana?=
+Date: Wed, 9 Dec 2026 08:00:00 +0000
+Message-ID: <latin-1@example.es>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=latin
+
+--latin
+Content-Type: text/plain; charset=windows-1252
+Content-Transfer-Encoding: 8bit
+
+Mañana € 5
+--latin
+Content-Type: text/html; charset=ISO-8859-1
+Content-Transfer-Encoding: quoted-printable
+
+<p>Ma=F1ana a las 9 =E9t=E9</p>
+--latin--

@@ -70,11 +70,13 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
 
     let session: URLSession
     /// Carries only messages.send (`sendMessage`); every other read, sync, and
-    /// label request stays on `session`, except a received attachment's download to a file,
-    /// on `transferSession`. See `createSendSession(basedOn:)`.
+    /// label request stays on `session`, except a received attachment's download to a file and
+    /// Developer Tools' raw fetch (`getRawMessage`), on `transferSession`. See
+    /// `createSendSession(basedOn:)`.
     let sendSession: URLSession
-    /// Carries only a received attachment's download to a file
-    /// (`downloadAttachmentFile`), for the downloader. See `createTransferSession(basedOn:)`.
+    /// Carries only a received attachment's download to a file (`downloadAttachmentFile`), for
+    /// the downloader, and Developer Tools' `format=raw` fetch (`getRawMessage`), whose answer
+    /// can be tens of megabytes. See `createTransferSession(basedOn:)`.
     let transferSession: URLSession
     let tokenManager: TokenManagerProtocol
     let retryStrategy: RetryStrategy
@@ -326,7 +328,8 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// invariant-enforcement#4).
     ///
     /// `session` overrides the transport for every attempt; nil means the
-    /// client's `session`. Only `sendMessage` passes one (`sendSession`).
+    /// client's `session`. `sendMessage` passes `sendSession`, and the raw
+    /// fetch (`getRawMessage`) `transferSession` for its large answer.
     /// `bodyFile`, when given, is the request's body, streamed from disk on every
     /// attempt; only `sendMessage` passes one.
     nonisolated func performRequestWithRetry<T: Decodable>(

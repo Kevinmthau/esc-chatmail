@@ -1142,6 +1142,9 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         await GoogleDriveSharedFileMetadataProvider.shared.clearCache()
         URLCache.shared.removeAllCachedResponses()
         await clearWebViewData()
+        // Developer Tools' exports (raw messages, debug packages) left by a sheet still open
+        // or a share the app was killed under (`MessageDebugExportDirectory`).
+        MessageDebugExportDirectory.removeAll()
         #if os(macOS)
         // The vCard last handed to Contacts holds one correspondent's name
         // and address (`ContactsAppLink.writeNewContactCard`).

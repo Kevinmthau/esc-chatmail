@@ -156,6 +156,17 @@ extension FakeGmailMailbox {
                     historyId: full.historyId, internalDate: full.internalDate, payload: nil, sizeEstimate: full.sizeEstimate
                 )
             )
+        case "raw":
+            guard let source = lock.withLock({ rawSources[id] }) else {
+                return unhandledAnswer("messages.get format=raw for a message with no raw source")
+            }
+            return json(
+                GmailRawMessageResponse(
+                    id: full.id, threadId: full.threadId, labelIds: full.labelIds, snippet: full.snippet,
+                    historyId: full.historyId, internalDate: full.internalDate, sizeEstimate: source.count,
+                    raw: RawEmailMessage.encodeBase64URL(source)
+                )
+            )
         default:
             return unhandledAnswer("messages.get format=\(format)")
         }

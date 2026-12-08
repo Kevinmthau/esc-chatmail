@@ -1,0 +1,17 @@
+From: Newsletter <news@news.example>
+To: me@example.com
+Subject: Weekly digest
+Date: Fri, 11 Dec 2026 07:00:00 +0000
+Message-ID: <news-1@news.example>
+List-Id: News <news.news.example>
+List-Unsubscribe: <https://news.example/unsub?u=abc>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html><html><head><meta name=3D"viewport" content=3D"width=3Ddevice-width">
+<style>@media only screen and (max-width:600px){.col{width:100%!important}} .hero{background:url('https://cdn.news.example/hero.jpg')}</style>
+<!--[if mso]><table><tr><td><![endif]--></head><body style=3D"margin:0">
+<table role=3D"presentation" width=3D"600" align=3D"center"><tr><td class=3D"hero"><img src=3D"https://cdn.news.example/logo.png" srcset=3D"https://cdn.news.example/logo@2x.png 2x" width=3D"200" alt=3D"News"></td></tr>
+<tr><td class=3D"col"><h2>Weekly digest</h2><p>Hello reader, here are this week&rsquo;s stories.</p><a href=3D"https://news.example/track?u=3Dabc&amp;e=3Dme%40example.com">Read more</a></td></tr>
+<tr><td><img src=3D"http://tracker.example/open.gif" width=3D"1" height=3D"1"></td></tr></table><script>alert(1)</script></body></html>
