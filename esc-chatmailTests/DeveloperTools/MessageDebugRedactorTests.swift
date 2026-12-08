@@ -122,4 +122,21 @@ final class MessageDebugRedactorTests: XCTestCase {
         XCTAssertEqual(redactor.redactURL("javascript:alert('John')"), "javascript:redacted")
         XCTAssertEqual(redactor.redactURL("data:text/plain;name=John;base64,AAAA"), "data:text/plain;base64,REDACTED")
     }
+
+    /// A `)` inside a quoted `url()` value is the value's, and a CSS comment is the sender's
+    /// text. Revert-check: the quoted branch of `url(` and the `/*` branch in
+    /// `MessageDebugRedactor.redactCSS`.
+    func testRedactCSS_quotedURLWithParentheses_andComments_areRedacted() {
+        let css = "a{background:url('data:image/svg+xml,%3Csvg fill=%22rgb(0,0,0)%22%3EJohn Smith 555%3C/svg%3E')}/* For Jane Doe */"
+
+        let output = MessageDebugRedactor().redactCSS(css)
+
+        XCTAssertEqual(output, "a{background:url('data:image/svg+xml,REDACTED')}/* Xxx Xxxx Xxx */")
+    }
+
+    func testRedactHTML_unknownNamespacePrefix_isMasked() {
+        let output = MessageDebugRedactor().redactHTML("<o:p></o:p><Re:Invoice4411>")
+        XCTAssertTrue(output.hasPrefix("<o:p></o:p>"), output)
+        XCTAssertFalse(output.contains("Invoice") || output.contains("Re:"), output)
+    }
 }

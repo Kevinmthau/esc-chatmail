@@ -157,6 +157,21 @@ struct RawMIMEMessage: Sendable {
         return search(root)
     }
 
+    /// Whether a multipart/mixed in the message has a body leaf of `type` right after an
+    /// `inline` file: sync joins such a leaf to the body (`MIMEBodyExtractor`, Apple Mail's split
+    /// around an inline photo), and `htmlBodyPart`/`plainTextBodyPart` name the first leaf alone.
+    func hasBodyContinuation(ofType type: String) -> Bool {
+        allParts.contains { container in
+            guard container.contentType == "multipart/mixed", !container.isAttachment else { return false }
+            return zip(container.children, container.children.dropFirst()).contains { previous, next in
+                let previousIsInlineFile = previous.children.isEmpty
+                    && previous.disposition == "inline"
+                    && (previous.isAttachment || !previous.contentType.hasPrefix("text/"))
+                return previousIsInlineFile && next.children.isEmpty && !next.isAttachment && next.contentType == type
+            }
+        }
+    }
+
     /// The Content-IDs (without angle brackets, lowercased) of every part, for matching `cid:`
     /// references in the HTML.
     var contentIDs: Set<String> {

@@ -80,6 +80,8 @@ final class MessageDebugRedactor {
         "listing", "plaintext", "xmp", "noframes", "noembed", "spacer", "multicol"
     ]
 
+    private static let knownNamespacePrefixes: Set<String> = ["o", "v", "w", "m", "x", "st1", "xlink", "xml", "svg"]
+
     private var addressPlaceholders: [String: String] = [:]
     private var filenamePlaceholders: [String: String] = [:]
 
@@ -258,19 +260,42 @@ final class MessageDebugRedactor {
         while index < scalars.count {
             if Self.matchesIgnoringCase(scalars, at: index, "url(") {
                 output.append(contentsOf: scalars[index..<(index + 4)])
-                var end = index + 4
-                while end < scalars.count, scalars[end] != ")" { end += 1 }
-                var inner = String.UnicodeScalarView()
-                inner.append(contentsOf: scalars[(index + 4)..<end])
-                var value = String(inner).trimmingCharacters(in: .whitespaces)
+                // The value ends at its closing quote when quoted (a `)` inside the quotes, as
+                // in `data:image/svg+xml,…rgb(0,0,0)…`, is part of it), else at the first `)`.
+                var start = index + 4
+                while start < scalars.count, scalars[start] == " " || scalars[start] == "\t" { start += 1 }
+                var end = start
                 var quote = ""
-                if let first = value.first, first == "\"" || first == "'" {
-                    quote = String(first)
-                    value = String(value.dropFirst())
-                    if value.hasSuffix(quote) { value = String(value.dropLast()) }
+                if start < scalars.count, scalars[start] == "\"" || scalars[start] == "'" {
+                    let quoteScalar = scalars[start]
+                    quote = String(quoteScalar)
+                    end = start + 1
+                    while end < scalars.count, scalars[end] != quoteScalar { end += 1 }
+                    var inner = String.UnicodeScalarView()
+                    inner.append(contentsOf: scalars[(start + 1)..<end])
+                    output.append(contentsOf: (quote + redactURL(String(inner)) + quote).unicodeScalars)
+                    end = min(end + 1, scalars.count)
+                    // Anything between the closing quote and `)` is dropped with the value.
+                    while end < scalars.count, scalars[end] != ")" { end += 1 }
+                } else {
+                    while end < scalars.count, scalars[end] != ")" { end += 1 }
+                    var inner = String.UnicodeScalarView()
+                    inner.append(contentsOf: scalars[start..<end])
+                    let value = String(inner).trimmingCharacters(in: .whitespaces)
+                    output.append(contentsOf: redactURL(value).unicodeScalars)
                 }
-                output.append(contentsOf: (quote + redactURL(value) + quote).unicodeScalars)
                 index = end
+                continue
+            }
+            if Self.matches(scalars, at: index, "/*") {
+                // A comment is the sender's text.
+                let end = Self.find(scalars, "*/", from: index + 2) ?? scalars.count
+                output.append(contentsOf: "/*".unicodeScalars)
+                var comment = String.UnicodeScalarView()
+                comment.append(contentsOf: scalars[(index + 2)..<end])
+                output.append(contentsOf: maskText(String(comment)).unicodeScalars)
+                if end < scalars.count { output.append(contentsOf: "*/".unicodeScalars) }
+                index = min(end + 2, scalars.count)
                 continue
             }
             if Self.matchesIgnoringCase(scalars, at: index, "@import") {
@@ -471,7 +496,10 @@ final class MessageDebugRedactor {
     /// any other masked.
     private func shownTagName(_ name: String, lowered: String) -> String {
         if Self.knownElementNames.contains(lowered) { return name }
-        if let colon = lowered.firstIndex(of: ":"), colon != lowered.startIndex,
+        // Namespaced Office and SVG markup (`o:p`, `v:roundrect`, `w:sdt`); any other prefix is
+        // text that reads as a tag (`<Re:Invoice4411>`).
+        if let colon = lowered.firstIndex(of: ":"),
+           Self.knownNamespacePrefixes.contains(String(lowered[..<colon])),
            lowered.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == ":" || $0 == "-") }) {
             return name
         }

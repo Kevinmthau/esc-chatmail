@@ -73,7 +73,8 @@ struct HTMLDebugMetrics: Equatable, Sendable {
         return count
     }
 
-    /// `cid:` references, read to the first quote, bracket, parenthesis or whitespace.
+    /// `cid:` references, read to the first quote, bracket, parenthesis, whitespace or `&` (an
+    /// escaped quote such as `&quot;` ends one too).
     static func contentIDReferences(in bytes: [UInt8]) -> Set<String> {
         let needle = Array("cid:".utf8)
         var references = Set<String>()
@@ -83,7 +84,7 @@ struct HTMLDebugMetrics: Equatable, Sendable {
             // `cid:` inside a word (`lucid:`, `.placid:hover`) is no reference.
             if index > 0, isWordByte(bytes[index - 1]) { index += needle.count; continue }
             var end = index + needle.count
-            while end < bytes.count, ![34, 39, 41, 62, 60, 32, 9, 10, 13].contains(bytes[end]) { end += 1 }
+            while end < bytes.count, ![34, 39, 41, 62, 60, 32, 9, 10, 13, 38].contains(bytes[end]) { end += 1 }
             let value = String(decoding: bytes[(index + needle.count)..<end], as: UTF8.self)
             let cleaned = (value.removingPercentEncoding ?? value)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))

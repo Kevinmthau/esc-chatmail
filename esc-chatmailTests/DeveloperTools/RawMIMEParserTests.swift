@@ -41,6 +41,34 @@ final class RawMIMEParserTests: XCTestCase {
         XCTAssertEqual(message.htmlBodyPart.map(message.decodedText(of:)), "<p>body</p>")
     }
 
+    /// Apple Mail's split around an inline photo: sync joins the HTML after the photo to the
+    /// body, so the report must not blame sync for the difference.
+    /// Revert-check: `RawMIMEMessage.hasBodyContinuation(ofType:)`.
+    func testHasBodyContinuation_htmlAfterAnInlineImage_isFound() {
+        let message = RawMIMEMessage(data: Self.crlf("""
+            Content-Type: multipart/mixed; boundary=M
+
+            --M
+            Content-Type: text/html
+
+            <p>one</p>
+            --M
+            Content-Type: image/jpeg; name="a.jpg"
+            Content-Disposition: inline; filename="a.jpg"
+
+            AAAA
+            --M
+            Content-Type: text/html
+
+            <p>two</p>
+            --M--
+            """))
+
+        XCTAssertTrue(message.hasBodyContinuation(ofType: "text/html"))
+        XCTAssertFalse(message.hasBodyContinuation(ofType: "text/plain"))
+        XCTAssertEqual(message.htmlBodyPart?.path, "1")
+    }
+
     /// Revert-check: the label cut in `RawMIMEPart.charset`, as `TransferEncodingDecoder.charset(in:)`.
     func testCharset_commentAfterTheLabel_isCutAsTheAppCutsIt() {
         let message = RawMIMEMessage(data: Self.crlf("""

@@ -246,7 +246,11 @@ enum MessageDebugPackageBuilder {
             let (divergence, shown) = comparison(originalHTML, storedHTML)
             comparisons["originalVsStored"] = shown
             if !divergence.equalAfterLineEndingNormalization {
-                findings.append("The stored body differs from the original HTML part at line \(divergence.firstDifferenceLine ?? 0) (sync extraction or decoding).")
+                if message?.hasBodyContinuation(ofType: "text/html") == true {
+                    findings.append("The stored body differs from the original HTML part at line \(divergence.firstDifferenceLine ?? 0). The original has HTML after an inline file, which sync joins to the body (MIMEBodyExtractor); original.html holds the first part alone, so a difference where it ends is expected.")
+                } else {
+                    findings.append("The stored body differs from the original HTML part at line \(divergence.firstDifferenceLine ?? 0) (sync extraction or decoding).")
+                }
             }
         }
         if let storedHTML = snapshot.storedHTML, let renderedHTML = snapshot.renderedHTML {
