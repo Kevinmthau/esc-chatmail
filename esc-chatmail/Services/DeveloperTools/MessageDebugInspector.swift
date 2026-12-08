@@ -43,8 +43,10 @@ struct MessageDebugRequest: Sendable {
 ///   asks for it;
 /// - the stored body: `CanonicalEmailContentLoader.readStoredCanonicalEmailContent`, which
 ///   reads what is on the device and writes nothing (no recovery, no raw-source save);
-/// - the rendered document: `OriginalEmailSourceLoader.loadOriginalEmailSource`, the full-email
-///   reader's own loader and caches, and its base URL (`FullInteractiveEmailWebView.baseURL`),
+/// - the rendered document: `OriginalEmailSourceLoader.warmOriginalEmailSource`, the reader's own
+///   preparation and cache entry from local content alone (never `loadOriginalEmailSource`,
+///   which recovers from Gmail when preparation refuses the HTML), and its base URL
+///   (`FullInteractiveEmailWebView.baseURL`),
 ///   asked only when the stored stage found an HTML body file on the device
 ///   (`readsWithoutWriting`): that loader recovers a missing body from Gmail and saves HTML
 ///   it finds in a raw-source body, and either would change what is inspected.
@@ -79,13 +81,26 @@ final class MessageDebugInspector {
                     )
                 },
                 loadRenderedSource: { request in
-                    await originalLoader.loadOriginalEmailSource(
+                    // The warm path prepares the very document the reader opens (same cache
+                    // entry and producer) from local content only: it never recovers from Gmail
+                    // and never falls back to a recovery when preparation refuses the HTML, as
+                    // `loadOriginalEmailSource` does.
+                    guard let warmed = await originalLoader.warmOriginalEmailSource(
                         messageId: request.gmailMessageID,
                         bodyStorageURI: request.bodyStorageURI,
                         bodyText: request.bodyText,
                         senderEmail: request.senderEmail,
-                        subject: request.subject,
-                        timeout: 20
+                        subject: request.subject
+                    ) else { return nil }
+                    return OriginalEmailSource(
+                        presentation: .html,
+                        html: warmed.html,
+                        plainText: nil,
+                        sourceKind: warmed.sourceKind,
+                        sourceLocation: warmed.sourceLocation,
+                        sourceSignature: warmed.sourceSignature,
+                        hasHTMLSource: warmed.hasHTMLSource,
+                        imageRepairContext: warmed.imageRepairContext
                     )
                 },
                 captureAccountGeneration: { htmlLoader.captureAccountGeneration() },
@@ -167,9 +182,9 @@ final class MessageDebugInspector {
         return html
     }
 
-    /// The final document the reader renders. Only over a body already on the device: the
-    /// reader's loader recovers a missing one from Gmail and writes it (`allowRecovery`), which
-    /// would change what is being inspected.
+    /// The final document the reader renders, prepared from local content alone, and only over
+    /// an HTML body file on the device (`readsWithoutWriting`): the reader's own load recovers a
+    /// missing body from Gmail and writes it, which would change what is being inspected.
     func renderedHTML(for request: MessageDebugRequest) async throws -> String {
         let generation = try captureGeneration()
         let stored = await dependencies.loadStoredContent(request, generation)
@@ -216,7 +231,7 @@ final class MessageDebugInspector {
         if Self.readsWithoutWriting(stored) {
             rendered = await dependencies.loadRenderedSource(request)
             try requireCurrent(generation)
-            if rendered == nil { errors.append("rendered document: the reader's loader returned nothing (timeout or no content)") }
+            if rendered == nil { errors.append("rendered document: the reader's preparation returned nothing (it refused the stored HTML; the reader would then try a recovery from Gmail, which Developer Tools does not run)") }
         } else {
             errors.append("rendered document: not loaded, because no HTML body file is on the device and the reader would fetch or write one")
         }
