@@ -2005,15 +2005,19 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
-    func testIsSignatureSupportLine_nameWithPronounsAndInitials() {
-        // Revert-check: SignatureSignOffPolicy.nameWithoutTrailingPronouns / nameWithoutInitialPeriods.
-        for name in ["Avery R. Fenwick she/her/hers", "Avery Fenwick (they/them)", "J. Smith",
-                     "Avery R. Fenwick", "Jo Lee he/him/his"] {
+    func testIsSignatureSupportLine_nameWithPronounsAndInitials_readsAsName() {
+        // Revert-check: SignatureSignOffPolicy.nameLineForNameTest (its pronoun and
+        // initial-period steps, nameWithoutTrailingPronouns / nameWithoutInitialPeriods).
+        for name in ["Avery R. Fenwick she/her/hers", "Avery Fenwick (they/them)", "J. Smith (he/him)",
+                     "Jo Lee he/him/his"] {
             XCTAssertTrue(EmailDOMQuoteRemover.isSignatureSupportLine(name), name)
         }
         // A pronoun pair that opens with an object pronoun is a sentence's, a period that
         // ends the line is a sentence's, and a lowercase word still disqualifies a name.
-        for prose in ["Ask her/him", "Call Plan A.", "Avery fenwick she/her", "Thanks so much she/her"] {
+        // An initial's period is a name's only on a line that also carries pronouns, so a
+        // short authored answer above a contact block keeps stopping the upward scan.
+        for prose in ["Ask her/him", "Call Plan A.", "Avery fenwick she/her", "Thanks so much she/her",
+                      "Option B. Approved", "See Exhibit A. Thanks"] {
             XCTAssertFalse(EmailDOMQuoteRemover.isSignatureSupportLine(prose), prose)
         }
         XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("Legal Assistant"))
@@ -2086,7 +2090,9 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("LONG ISLAND CITY"), cleaned)
     }
 
-    func testIsSignatureWordmark_shapeRule() throws {
+    func testIsSignatureWordmark_shapeRule_acceptsOnlyShortWideDeclaredImages() throws {
+        // Revert-check: the height, width and aspect thresholds in
+        // EmailDOMQuoteRemover.isSignatureWordmark.
         let document = try SwiftSoup.parse("""
         <img id="wordmark" width="240" height="50">
         <img id="styled" style="width: 180px; height: 40px">
@@ -2105,7 +2111,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
-    func testIsContactSignatureLine_phoneRowEndingInSite() {
+    func testIsContactSignatureLine_phoneRowEndingInSite_isContactRow() {
         // Revert-check: the host-stripping branch of isSignaturePhoneLine.
         XCTAssertTrue(EmailDOMQuoteRemover.isContactSignatureLine("o: 718 555-0100 x692 c: 551 555-0199 EXAMPLE.COM"))
         XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine("o: 718 555-0100 x692 c: 551 555-0199 EXAMPLE.COM"))

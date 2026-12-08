@@ -264,13 +264,26 @@ enum SignatureSignOffPolicy {
     /// sentence punctuation. Only a lone capital letter's period followed by another word
     /// is removed, so a line that ends in "A." still reads as a sentence.
     static func nameWithoutInitialPeriods(_ line: String) -> String {
-        guard line.utf16.count <= nameNormalizationMaxLength else { return line }
-        return line.replacingOccurrences(
-            of: #"(?<![\p{L}\p{N}.])(\p{Lu})\.(?=\s+\p{L})"#,
-            with: "$1",
-            options: .regularExpression
-        )
+        guard line.utf16.count <= nameNormalizationMaxLength, let pattern = initialPeriodPattern else { return line }
+        let range = NSRange(location: 0, length: line.utf16.count)
+        return pattern.stringByReplacingMatches(in: line, range: range, withTemplate: "$1")
     }
+
+    /// The line a signature's name test reads: without a trailing pronoun set, and only
+    /// then without an initial's period. A line with no pronouns keeps its periods, so a
+    /// short authored answer such as "Option B. Approved" above a contact block is still
+    /// a sentence and still stops the upward scan; pronouns after the words are what make
+    /// the line a name row.
+    static func nameLineForNameTest(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutPronouns = nameWithoutTrailingPronouns(trimmed)
+        guard withoutPronouns != trimmed else { return trimmed }
+        return nameWithoutInitialPeriods(withoutPronouns)
+    }
+
+    private static let initialPeriodPattern = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}.])(\p{Lu})\.(?=\s+\p{L})"#
+    )
 
     static let nameNormalizationMaxLength = 80
 
