@@ -54,6 +54,8 @@ final class MessageDebugInspector {
         var captureAccountGeneration: @Sendable () -> HTMLContentAccountGeneration?
         var isAccountGenerationCurrent: @Sendable (HTMLContentAccountGeneration) -> Bool
 
+        /// Main-actor: `GmailAPIClient.shared` is main-actor (the nested struct is not).
+        @MainActor
         static func live() -> Dependencies {
             let client = GmailAPIClient.shared
             let canonicalLoader = CanonicalEmailContentLoader.shared
