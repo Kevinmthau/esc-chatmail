@@ -326,7 +326,8 @@ final class GmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     /// invariant-enforcement#4).
     ///
     /// `session` overrides the transport for every attempt; nil means the
-    /// client's `session`. Only `sendMessage` passes one (`sendSession`).
+    /// client's `session`. `sendMessage` passes `sendSession`, and the raw
+    /// fetch (`getRawMessage`) `transferSession` for its large answer.
     /// `bodyFile`, when given, is the request's body, streamed from disk on every
     /// attempt; only `sendMessage` passes one.
     nonisolated func performRequestWithRetry<T: Decodable>(

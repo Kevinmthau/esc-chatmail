@@ -243,7 +243,12 @@ enum MessageDebugPackageBuilder {
 
         var comparisons: [String: Any] = [:]
         if let originalHTML, let storedHTML = snapshot.storedHTML {
-            let (divergence, shown) = comparison(originalHTML, storedHTML)
+            // The stored body is read trimmed (`CanonicalEmailContentLoader.canonicalHTMLSource`),
+            // so the original is compared trimmed too: a part ending in CRLF is no difference.
+            let (divergence, shown) = comparison(
+                originalHTML.trimmingCharacters(in: .whitespacesAndNewlines),
+                storedHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
             comparisons["originalVsStored"] = shown
             if !divergence.equalAfterLineEndingNormalization {
                 if message?.hasBodyContinuation(ofType: "text/html") == true {

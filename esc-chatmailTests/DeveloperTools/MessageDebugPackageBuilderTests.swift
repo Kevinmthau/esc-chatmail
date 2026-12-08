@@ -83,7 +83,7 @@ final class MessageDebugPackageBuilderTests: XCTestCase {
     func testDiagnostics_storedDiffersFromOriginal_namesTheLine() throws {
         let snapshot = Self.snapshot(
             raw: Self.raw,
-            stored: "<html><body><p>Hello Ann</p><img src=\"cid:gone@x\"></body></html>\n",
+            stored: "<html><body><p>Hello Ann</p><img src=\"cid:gone@x\"></body></html><!-- x -->",
             rendered: nil
         )
         let diagnostics = try Self.diagnostics(of: snapshot)
@@ -134,6 +134,25 @@ final class MessageDebugPackageBuilderTests: XCTestCase {
         let structure = try XCTUnwrap(entries.first { $0.name == "mime-structure.json" }.map { String(decoding: $0.data, as: UTF8.self) })
         let placeholders = ["redacted-1@example.invalid", "redacted-2@example.invalid", "redacted-3@example.invalid"]
         XCTAssertTrue(placeholders.contains { html.contains("cid:\($0)") && structure.contains($0) }, html)
+    }
+
+    /// The stored body is read trimmed, so trailing whitespace on the original part is no
+    /// difference. Revert-check: the trimming before `comparison` in
+    /// `MessageDebugPackageBuilder.diagnosticsObject`.
+    func testDiagnostics_originalEndsInANewline_storedTrimmed_isEqual() throws {
+        let raw = RawMIMEParserTests.crlf("""
+            Content-Type: text/html; charset=utf-8
+
+            <p>Hi</p>
+
+            """)
+        let diagnostics = try Self.diagnostics(of: Self.snapshot(raw: raw, stored: "<p>Hi</p>", rendered: nil))
+        let comparisons = try XCTUnwrap(diagnostics["comparisons"] as? [String: Any])
+        let originalVsStored = try XCTUnwrap(comparisons["originalVsStored"] as? [String: Any])
+
+        XCTAssertEqual(originalVsStored["equalAfterLineEndingNormalization"] as? Bool, true)
+        let findings = try XCTUnwrap(diagnostics["findings"] as? [String])
+        XCTAssertFalse(findings.contains { $0.contains("stored body differs") })
     }
 
     func testDiagnostics_rawUnavailable_saysSoAndStillBuilds() throws {

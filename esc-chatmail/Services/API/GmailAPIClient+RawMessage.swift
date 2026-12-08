@@ -36,7 +36,10 @@ enum RawMessageFetchError: LocalizedError, Equatable {
 extension GmailAPIClient {
     /// The original message as Gmail delivered it: the bytes of its RFC 822 source, decoded
     /// from base64url and otherwise untouched (no line-ending, charset or header change). A read,
-    /// so it rides the ordinary retrying path like every other `messages.get`.
+    /// so it rides the ordinary retrying path like every other `messages.get`, on
+    /// `transferSession`: a message near Gmail's 35 MB limit is about 47 MB of base64 JSON,
+    /// which the default session's whole-request cap (`NetworkConfig.resourceTimeout`) would
+    /// cut off on an ordinary mobile link, attempt after attempt.
     nonisolated func getRawMessage(id: String) async throws -> RawEmailMessage {
         let url = try buildURL(
             endpoint: APIEndpoints.message(id: id),
@@ -45,7 +48,8 @@ extension GmailAPIClient {
         let request = try await authenticatedRequest(url: url)
         let response: GmailRawMessageResponse = try await performRequestWithRetry(
             request,
-            allowsRetransmission: true
+            allowsRetransmission: true,
+            session: transferSession
         )
         return try RawEmailMessage(response: response)
     }
