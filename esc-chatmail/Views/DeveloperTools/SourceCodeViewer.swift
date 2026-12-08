@@ -14,6 +14,8 @@ struct SourceCodeViewer: View {
     static let maximumDisplayedCharacters = 2_000_000
 
     let text: String
+    /// The whole source, which Copy All copies; `text` may be cut to `maximumDisplayedCharacters`.
+    let fullText: String
     let language: SourceLanguage
     let shareURL: URL?
     let note: String?
@@ -55,7 +57,9 @@ struct SourceCodeViewer: View {
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search source")
         .onSubmit(of: .search) { moveMatch(by: 1) }
-        .task(id: query) { await updateMatches() }
+        // Keyed on the preparation too: a query typed while the lines were being prepared is
+        // searched again once they arrive.
+        .task(id: SearchKey(query: query, isPreparing: isPreparing)) { await updateMatches() }
         .task { await prepareLines() }
         .toolbar { bottomBar }
         .alert("Share Source?", isPresented: $isConfirmingShare) {
@@ -122,7 +126,7 @@ struct SourceCodeViewer: View {
             }
             .accessibilityLabel(wrapsLines ? "Turn off line wrapping" : "Wrap lines")
             Button {
-                UIPasteboard.general.string = text
+                UIPasteboard.general.string = fullText
                 didCopy = true
             } label: {
                 Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
@@ -176,6 +180,12 @@ struct SourceCodeViewer: View {
         matchLineIDs = matches
         currentMatchIndex = 0
     }
+}
+
+/// What a search is run again for: a new query, or the prepared lines arriving.
+private struct SearchKey: Equatable {
+    let query: String
+    let isPreparing: Bool
 }
 
 /// One line: its number (blank-padded so the column lines up) and its highlighted text.

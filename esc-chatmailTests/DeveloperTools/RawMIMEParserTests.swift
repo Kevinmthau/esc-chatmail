@@ -8,6 +8,50 @@ final class RawMIMEParserTests: XCTestCase {
 
     // MARK: - Multipart HTML and plain text
 
+    /// A multipart that is itself a file is no body, nor is anything inside it, as sync reads
+    /// it (`MIMEBodyExtractor.isAttachmentContentPart`); a blank leaf is skipped too.
+    /// Revert-check: the removed `guard !isMultipart` in `RawMIMEPart.isAttachment`, and the
+    /// non-blank test in `RawMIMEMessage.firstBodyLeaf`.
+    func testBodyParts_attachedMultipartAndBlankLeaf_areSkipped() {
+        let message = RawMIMEMessage(data: Self.crlf("""
+            Content-Type: multipart/mixed; boundary="M"
+
+            --M
+            Content-Type: multipart/alternative; boundary="A"
+            Content-Disposition: attachment; filename="old.eml"
+
+            --A
+            Content-Type: text/html; charset=utf-8
+
+            <p>attached</p>
+            --A--
+            --M
+            Content-Type: text/html; charset=utf-8
+
+            \("   ")
+            --M
+            Content-Type: text/html; charset=utf-8
+
+            <p>body</p>
+            --M--
+            """))
+
+        XCTAssertEqual(message.root.children.first?.isAttachment, true)
+        XCTAssertEqual(message.htmlBodyPart?.path, "3")
+        XCTAssertEqual(message.htmlBodyPart.map(message.decodedText(of:)), "<p>body</p>")
+    }
+
+    /// Revert-check: the label cut in `RawMIMEPart.charset`, as `TransferEncodingDecoder.charset(in:)`.
+    func testCharset_commentAfterTheLabel_isCutAsTheAppCutsIt() {
+        let message = RawMIMEMessage(data: Self.crlf("""
+            Content-Type: text/html; charset=iso-8859-1 (Latin)
+
+            caf\u{E9}
+            """))
+
+        XCTAssertEqual(message.root.charset, "iso-8859-1")
+    }
+
     func testParse_multipartAlternative_findsBothBodiesAndDecodesQuotedPrintable() {
         let message = RawMIMEMessage(data: Self.crlf("""
             From: a@example.com

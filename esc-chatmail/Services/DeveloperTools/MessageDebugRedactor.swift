@@ -37,6 +37,47 @@ final class MessageDebugRedactor {
     private static let textAttributes: Set<String> = [
         "alt", "title", "value", "placeholder", "aria-label", "label", "summary", "content"
     ]
+    /// Attributes whose values describe layout or structure and are kept (URL-shaped values
+    /// still go through `redactURL`, addresses through `redactAddresses`). Every other
+    /// attribute's value (`data-*`, `ping`, `on*` handlers, a sender's own) is masked as text
+    /// unless it looks like a URL, when it is redacted as one.
+    private static let structuralAttributes: Set<String> = [
+        "class", "id", "width", "height", "align", "valign", "border", "cellpadding",
+        "cellspacing", "bgcolor", "color", "dir", "lang", "xml:lang", "type", "rel", "target",
+        "role", "colspan", "rowspan", "size", "face", "charset", "http-equiv", "media", "nowrap",
+        "span", "start", "frame", "rules", "hspace", "vspace", "scope", "xmlns", "version",
+        "name", "for", "tabindex", "hidden", "html", "public", "system", "loading", "decoding", "referrerpolicy",
+        "crossorigin", "sizes", "layout", "clear", "leftmargin", "topmargin", "marginwidth",
+        "marginheight", "text", "link", "vlink", "alink", "abbr", "axis", "char", "charoff",
+        "compact", "noshade", "reversed", "scrolling", "frameborder", "allowfullscreen",
+        "autoplay", "controls", "loop", "muted", "playsinline", "preload", "method", "enctype",
+        "accept-charset", "autocomplete", "disabled", "readonly", "required", "checked",
+        "selected", "multiple", "maxlength", "minlength", "min", "max", "step", "pattern",
+        "cols", "rows", "wrap", "datetime", "headers", "shape", "coords", "usemap", "ismap",
+        "viewbox", "fill", "stroke", "stroke-width", "x", "y", "cx", "cy", "r", "rx", "ry",
+        "d", "points", "transform", "preserveaspectratio", "xmlns:v", "xmlns:o", "xmlns:w",
+        "xmlns:m", "o:gfxdata", "arcsize", "strokecolor", "fillcolor", "inset", "o:allowincell"
+    ]
+    /// Element names kept as written; any other tag name (text such as `<John Smith>` that
+    /// reads as a tag) is masked. Namespaced names (`o:p`, `v:roundrect`) are kept too.
+    private static let knownElementNames: Set<String> = [
+        "a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo",
+        "big", "blink", "blockquote", "body", "br", "button", "canvas", "caption", "center",
+        "cite", "code", "col", "colgroup", "data", "dd", "del", "details", "dfn", "dialog",
+        "div", "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure", "font", "footer",
+        "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+        "hgroup", "hr", "html", "i", "iframe", "img", "input", "ins", "kbd", "label", "legend",
+        "li", "link", "main", "map", "mark", "marquee", "menu", "meta", "meter", "nav", "nobr",
+        "noscript", "object", "ol", "optgroup", "option", "output", "p", "param", "picture",
+        "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "section", "select",
+        "small", "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "svg",
+        "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title",
+        "tr", "track", "tt", "u", "ul", "var", "video", "wbr", "xml", "doctype", "path", "g",
+        "rect", "circle", "ellipse", "line", "polyline", "polygon", "defs", "use", "symbol",
+        "lineargradient", "radialgradient", "stop", "clippath", "mask", "pattern", "image",
+        "text", "tspan", "foreignobject", "font-face", "bgsound", "acronym", "basefont", "dir",
+        "listing", "plaintext", "xmp", "noframes", "noembed", "spacer", "multicol"
+    ]
 
     private var addressPlaceholders: [String: String] = [:]
     private var filenamePlaceholders: [String: String] = [:]
@@ -242,6 +283,16 @@ final class MessageDebugRedactor {
                     index = min(end + 3, scalars.count)
                     continue
                 }
+                if Self.matches(scalars, at: index, "<![CDATA[") {
+                    let end = Self.find(scalars, "]]>", from: index + 9) ?? scalars.count
+                    output.append(contentsOf: "<![CDATA[".unicodeScalars)
+                    var content = String.UnicodeScalarView()
+                    content.append(contentsOf: scalars[(index + 9)..<end])
+                    output.append(contentsOf: maskText(String(content)).unicodeScalars)
+                    if end < scalars.count { output.append(contentsOf: "]]>".unicodeScalars) }
+                    index = min(end + 3, scalars.count)
+                    continue
+                }
                 if index + 1 < scalars.count, Self.startsTag(scalars[index + 1]) {
                     let tagEnd = Self.tagEnd(scalars, from: index)
                     var tag = String.UnicodeScalarView()
@@ -289,7 +340,7 @@ final class MessageDebugRedactor {
         var nameView = String.UnicodeScalarView()
         nameView.append(contentsOf: scalars[nameStart..<index])
         let name = String(nameView).lowercased()
-        output.append(contentsOf: scalars[nameStart..<index])
+        output.append(contentsOf: shownTagName(String(nameView), lowered: name).unicodeScalars)
 
         while index < scalars.count {
             let scalar = scalars[index]
@@ -304,10 +355,10 @@ final class MessageDebugRedactor {
             var attributeView = String.UnicodeScalarView()
             attributeView.append(contentsOf: scalars[attributeStart..<index])
             let attribute = String(attributeView).lowercased()
-            output.append(contentsOf: attributeView)
+            output.append(contentsOf: shownAttributeName(String(attributeView), lowered: attribute).unicodeScalars)
             if index == attributeStart {
-                // A stray character such as a quote: keep it and move on.
-                output.append(scalars[index])
+                // A stray character such as a quote: kept masked, and move on.
+                output.append(Self.masked(scalars[index]))
                 index += 1
                 continue
             }
@@ -350,7 +401,45 @@ final class MessageDebugRedactor {
         if attribute == "srcset" { return redactSrcset(value) }
         if attribute == "style" { return redactCSS(value) }
         if Self.textAttributes.contains(attribute) { return maskText(value) }
-        return redactAddresses(in: value)
+        if Self.looksLikeURL(value) { return redactURL(value) }
+        if Self.structuralAttributes.contains(attribute) { return redactAddresses(in: value) }
+        // Anything else (`data-*`, `ping`, `on*` handlers, a sender's own attribute) is text.
+        return maskText(value)
+    }
+
+    /// A value that names a URL anywhere in it: a scheme, `www.` or a mail or phone link.
+    private static func looksLikeURL(_ value: String) -> Bool {
+        let lowered = value.lowercased()
+        return lowered.contains("://") || lowered.contains("www.") || lowered.contains("mailto:")
+            || lowered.hasPrefix("//") || lowered.hasPrefix("tel:") || lowered.hasPrefix("sms:")
+    }
+
+    /// An attribute name as the report shows it: a known one as written, any other masked, so
+    /// text a sender wrote inside a tag (or that reads as one) is never copied out.
+    private func shownAttributeName(_ name: String, lowered: String) -> String {
+        if Self.urlAttributes.contains(lowered) || Self.textAttributes.contains(lowered)
+            || Self.structuralAttributes.contains(lowered) || lowered == "srcset" || lowered == "style" {
+            return name
+        }
+        // `data-*`, `aria-*` and `on*` names are markup by their shape; their values are not.
+        let isPlainASCIIName = lowered.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ":" || $0 == ".")
+        }
+        if isPlainASCIIName, lowered.hasPrefix("data-") || lowered.hasPrefix("aria-") || lowered.hasPrefix("on") {
+            return name
+        }
+        return maskText(name)
+    }
+
+    /// A tag name as the report shows it: a known element or a namespaced one as written,
+    /// any other masked.
+    private func shownTagName(_ name: String, lowered: String) -> String {
+        if Self.knownElementNames.contains(lowered) { return name }
+        if let colon = lowered.firstIndex(of: ":"), colon != lowered.startIndex,
+           lowered.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == ":" || $0 == "-") }) {
+            return name
+        }
+        return maskText(name)
     }
 
     // MARK: - Headers

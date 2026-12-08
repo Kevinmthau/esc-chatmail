@@ -97,6 +97,29 @@ final class MessageDebugPackageBuilderTests: XCTestCase {
         XCTAssertTrue(findings.contains { $0.contains("cid: reference") })
     }
 
+    /// Masking maps every letter to x, so a comparison of the masked text would call `Ann` and
+    /// `Bob` equal. Revert-check: comparing the raw stage HTML (`comparison(_:_:)` in
+    /// `MessageDebugPackageBuilder.diagnosticsObject`) rather than the redacted copies.
+    func testDiagnostics_redactedReport_comparesTheRealText_andRedactsOnlyTheExcerpts() throws {
+        let snapshot = Self.snapshot(
+            raw: Self.raw,
+            stored: "<html><body><p>Hello Bob</p><img src=\"cid:gone@x\"></body></html>",
+            rendered: nil
+        )
+        let diagnostics = try Self.diagnostics(of: snapshot, redacted: true)
+        let comparisons = try XCTUnwrap(diagnostics["comparisons"] as? [String: Any])
+        let originalVsStored = try XCTUnwrap(comparisons["originalVsStored"] as? [String: Any])
+
+        XCTAssertEqual(originalVsStored["equalAfterLineEndingNormalization"] as? Bool, false)
+        let findings = try XCTUnwrap(diagnostics["findings"] as? [String])
+        XCTAssertTrue(findings.contains { $0.contains("stored body differs") })
+        let excerpts = [originalVsStored["leftExcerpt"], originalVsStored["rightExcerpt"]].compactMap { $0 as? String }
+        XCTAssertEqual(excerpts.count, 2)
+        for excerpt in excerpts {
+            XCTAssertFalse(excerpt.contains("Ann") || excerpt.contains("Bob"), excerpt)
+        }
+    }
+
     func testDiagnostics_rawUnavailable_saysSoAndStillBuilds() throws {
         let snapshot = Self.snapshot(raw: nil, stored: "<p>x</p>", rendered: "<p>x</p>", rawError: "Network down")
         let entries = MessageDebugPackageBuilder.entries(for: snapshot, redacted: false)
@@ -159,9 +182,9 @@ final class MessageDebugPackageBuilderTests: XCTestCase {
         )
     }
 
-    static func diagnostics(of snapshot: MessageDebugSnapshot) throws -> [String: Any] {
+    static func diagnostics(of snapshot: MessageDebugSnapshot, redacted: Bool = false) throws -> [String: Any] {
         let entry = try XCTUnwrap(
-            MessageDebugPackageBuilder.entries(for: snapshot, redacted: false).first { $0.name == "diagnostics.json" }
+            MessageDebugPackageBuilder.entries(for: snapshot, redacted: redacted).first { $0.name == "diagnostics.json" }
         )
         return try XCTUnwrap(try JSONSerialization.jsonObject(with: entry.data) as? [String: Any])
     }

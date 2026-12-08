@@ -35,19 +35,29 @@ struct RawMIMEPart: Equatable, Sendable {
     /// line without a colon); the tree's are `RawMIMEMessage.allWarnings`.
     let warnings: [String]
 
-    var charset: String? { contentTypeParameters["charset"]?.lowercased() }
+    /// The charset label cut as the app cuts it (`TransferEncodingDecoder.charset(in:)`): up to
+    /// the first space, tab or `(`, so `iso-8859-1 (Latin)` reads `iso-8859-1`; nil when empty.
+    var charset: String? {
+        guard let value = contentTypeParameters["charset"] else { return nil }
+        let label = value.trimmingCharacters(in: .whitespaces)
+            .prefix { $0 != " " && $0 != "\t" && $0 != "(" }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            .lowercased()
+        return label.isEmpty ? nil : label
+    }
     var boundary: String? { contentTypeParameters["boundary"] }
     var isMultipart: Bool { contentType.hasPrefix("multipart/") }
     var filename: String? {
         dispositionParameters["filename"] ?? contentTypeParameters["name"]
     }
 
-    /// A file, by the rule sync uses (`MIMEBodyExtractor.isAttachmentContentPart`): a filename
-    /// or an `attachment` disposition.
+    /// A file, by the rule sync uses (`MIMEBodyExtractor.isAttachmentContentPart`): a non-blank
+    /// filename or an `attachment` disposition. A `multipart/*` container is a file by the same
+    /// rule, and nothing inside a file is a body: never leave containers out (the deleted web
+    /// port's `isAttachmentPart` did, and read an attached multipart's HTML as the body).
     var isAttachment: Bool {
-        guard !isMultipart else { return false }
         if disposition == "attachment" { return true }
-        if let filename, !filename.isEmpty { return true }
+        if let filename, !filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return false
     }
 
@@ -131,7 +141,10 @@ struct RawMIMEMessage: Sendable {
             // A forwarded message's own body is not this message's body.
             if part.contentType == "message/rfc822" { return nil }
             if part.children.isEmpty {
-                guard part.contentType == type, !rawBodyBytes(of: part).isEmpty else { return nil }
+                // The first non-blank leaf of the kind, as sync keeps it (`MIMEBodyExtractor`).
+                guard part.contentType == type,
+                      !decodedText(of: part).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { return nil }
                 return part
             }
             for child in part.children {

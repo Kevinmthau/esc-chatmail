@@ -54,7 +54,9 @@ To find where the app diverges from the original, start with `diagnostics.json` 
 - **The redacted report has no `original.eml` and no screenshot.** In what remains:
   - text is masked letter for letter and digit for digit, so layout and lengths survive;
   - addresses become stable placeholders;
-  - URLs keep their scheme and extension;
+  - URLs keep their scheme and extension, in any attribute that holds one;
+  - the values of attributes that are not structural (`data-*`, `on*`, a sender's own) are masked, and so are unknown tag and attribute names and CDATA;
+  - stage comparisons are worked out on the real text; only their excerpts are redacted;
   - filenames become `attachment-N.ext`;
   - non-structural header values become `[redacted]`.
   Redaction is heuristic. Read a report before sharing it where the mail is sensitive.

@@ -65,4 +65,37 @@ final class MessageDebugRedactorTests: XCTestCase {
             "application/pdf; name=\"attachment-1.pdf\""
         )
     }
+
+    /// Revert-check: the `looksLikeURL`/`structuralAttributes` branches and the masking default
+    /// in `MessageDebugRedactor.redactAttributeValue`.
+    func testRedactHTML_unlistedAttributes_URLsRedactedAndTextMasked() {
+        let html = """
+            <a href="https://bank.example/r" data-saferedirecturl="https://www.google.com/url?q=https://bank.example/reset?user=ann" \
+            ping="https://track.example/p" onclick="alert('Ann Smith')" data-note="call Ann" class="btn">Go</a>
+            """
+
+        let output = MessageDebugRedactor().redactHTML(html)
+
+        for gone in ["google.com", "bank.example", "track.example", "user=ann", "Ann", "Smith", "call"] {
+            XCTAssertFalse(output.contains(gone), "\(gone) survived redaction: \(output)")
+        }
+        XCTAssertTrue(output.contains("data-saferedirecturl=\"https://redacted.invalid/redacted\""), output)
+        XCTAssertTrue(output.contains("class=\"btn\""), output)
+    }
+
+    /// Text inside CDATA, after a stray quote in a tag, or in something that only reads as a
+    /// tag is masked, never copied out as a tag or attribute name.
+    /// Revert-check: `shownTagName`, `shownAttributeName` and the CDATA branch of `redactHTML`.
+    func testRedactHTML_textInsideTagLikeMarkup_isMasked() {
+        let html = """
+            <![CDATA[Ann Smith 555]]><p class=a "Secret Plans">x</p><John Smith>hi</John>
+            """
+
+        let output = MessageDebugRedactor().redactHTML(html)
+
+        for gone in ["Ann", "Smith", "555", "Secret", "Plans", "John"] {
+            XCTAssertFalse(output.contains(gone), "\(gone) survived redaction: \(output)")
+        }
+        XCTAssertTrue(output.hasPrefix("<![CDATA[Xxx Xxxxx 000]]><p class=a"), output)
+    }
 }

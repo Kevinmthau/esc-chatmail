@@ -80,6 +80,8 @@ struct HTMLDebugMetrics: Equatable, Sendable {
         var index = 0
         while index + needle.count <= bytes.count {
             guard bytes[index] == needle[0], matches(bytes, needle, at: index) else { index += 1; continue }
+            // `cid:` inside a word (`lucid:`, `.placid:hover`) is no reference.
+            if index > 0, isWordByte(bytes[index - 1]) { index += needle.count; continue }
             var end = index + needle.count
             while end < bytes.count, ![34, 39, 41, 62, 60, 32, 9, 10, 13].contains(bytes[end]) { end += 1 }
             let value = String(decoding: bytes[(index + needle.count)..<end], as: UTF8.self)
@@ -89,6 +91,10 @@ struct HTMLDebugMetrics: Equatable, Sendable {
             index = end
         }
         return references
+    }
+
+    private static func isWordByte(_ byte: UInt8) -> Bool {
+        (97...122).contains(byte) || (48...57).contains(byte) || byte == 95 || byte == 45 || byte >= 0x80
     }
 
     private static func matches(_ bytes: [UInt8], _ needle: [UInt8], at index: Int) -> Bool {

@@ -14,6 +14,8 @@ final class MessageDeveloperToolsViewModel: ObservableObject {
     struct SourceDocument {
         let title: String
         let text: String
+        /// What Copy All copies: the whole source, never the cut `text` shown.
+        let fullText: String
         let language: SourceLanguage
         /// The file Share hands on: the source as a file, or for the raw message the original bytes.
         let shareURL: URL?
@@ -171,14 +173,15 @@ final class MessageDeveloperToolsViewModel: ObservableObject {
     private static func document(title: String, text: String, language: SourceLanguage, shareURL: URL) -> SourceDocument {
         let limit = SourceCodeViewer.maximumDisplayedCharacters
         guard text.count > limit else {
-            return SourceDocument(title: title, text: text, language: language, shareURL: shareURL, note: nil)
+            return SourceDocument(title: title, text: text, fullText: text, language: language, shareURL: shareURL, note: nil)
         }
         return SourceDocument(
             title: title,
             text: String(text.prefix(limit)),
+            fullText: text,
             language: language,
             shareURL: shareURL,
-            note: "Showing the first \(limit.formatted()) characters of \(text.count.formatted()). Share exports the whole source."
+            note: "Showing the first \(limit.formatted()) characters of \(text.count.formatted()). Copy All and Share take the whole source."
         )
     }
 

@@ -214,14 +214,18 @@ enum MessageDebugPackageBuilder {
             }
         }
 
-        // Stage comparisons.
-        func shown(_ text: String?) -> String? {
-            guard let text else { return nil }
-            return redactor?.redactHTML(text) ?? text
+        // Stage comparisons. Worked out on the real text, never the masked one: masking maps
+        // every letter to x and every URL to one placeholder, so a redacted comparison would
+        // call stages equal that differ. Only the excerpts the report shows are redacted.
+        func comparison(_ left: String, _ right: String) -> (TextDivergence, [String: Any]) {
+            let divergence = TextDivergence(left, right)
+            var shown = divergence.jsonObject
+            if let redactor {
+                shown["leftExcerpt"] = divergence.leftExcerpt.map { redactor.redactHTML($0) }
+                shown["rightExcerpt"] = divergence.rightExcerpt.map { redactor.redactHTML($0) }
+            }
+            return (divergence, shown)
         }
-        let original = shown(originalHTML)
-        let stored = shown(snapshot.storedHTML)
-        let rendered = shown(snapshot.renderedHTML)
 
         var stages: [String: Any] = [:]
         if let originalHTML { stages["original"] = HTMLDebugMetrics(originalHTML).jsonObject }
@@ -230,15 +234,15 @@ enum MessageDebugPackageBuilder {
         object["htmlStages"] = stages
 
         var comparisons: [String: Any] = [:]
-        if let original, let stored {
-            let divergence = TextDivergence(original, stored)
-            comparisons["originalVsStored"] = divergence.jsonObject
+        if let originalHTML, let storedHTML = snapshot.storedHTML {
+            let (divergence, shown) = comparison(originalHTML, storedHTML)
+            comparisons["originalVsStored"] = shown
             if !divergence.equalAfterLineEndingNormalization {
                 findings.append("The stored body differs from the original HTML part at line \(divergence.firstDifferenceLine ?? 0) (sync extraction or decoding).")
             }
         }
-        if let stored, let rendered {
-            comparisons["storedVsRendered"] = TextDivergence(stored, rendered).jsonObject
+        if let storedHTML = snapshot.storedHTML, let renderedHTML = snapshot.renderedHTML {
+            comparisons["storedVsRendered"] = comparison(storedHTML, renderedHTML).1
         }
         object["comparisons"] = comparisons
 

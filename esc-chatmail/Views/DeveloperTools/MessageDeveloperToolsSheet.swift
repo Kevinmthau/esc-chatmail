@@ -42,6 +42,7 @@ struct MessageDeveloperToolsSheet: View {
         case .source(let document):
             SourceCodeViewer(
                 text: document.text,
+                fullText: document.fullText,
                 language: document.language,
                 shareURL: document.shareURL,
                 note: document.note
