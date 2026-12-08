@@ -1,0 +1,239 @@
+import CoreData
+import Foundation
+
+/// Why a Developer Tools action could not finish.
+enum MessageDebugError: LocalizedError, Equatable {
+    /// The row is gone, or not yet saved (an unsent reply has no original at Gmail).
+    case messageUnavailable
+    /// The message exists only on this device: an optimistic send awaiting its echo.
+    case notYetOnServer
+    /// The account changed (sign-out, account switch) while the action ran.
+    case accountChanged
+    /// The message has no HTML body to show.
+    case noHTML
+
+    var errorDescription: String? {
+        switch self {
+        case .messageUnavailable: return "This message is no longer available."
+        case .notYetOnServer: return "This message has not reached Gmail yet, so there is no original to retrieve."
+        case .accountChanged: return "The account changed while the message was being inspected."
+        case .noHTML: return "This message has no HTML body."
+        }
+    }
+}
+
+/// What Developer Tools needs of one message row, read on the view context once, as values.
+struct MessageDebugRequest: Sendable {
+    let gmailMessageID: String
+    let bodyStorageURI: String?
+    let bodyText: String?
+    let senderEmail: String?
+    let subject: String?
+    let isLocalOnly: Bool
+    let storeFacts: MessageDebugStoreFacts
+}
+
+/// Gathers a `MessageDebugSnapshot` for one message from the app's own components, changing
+/// none of them and nothing they store:
+/// - the original: `GmailAPIClient.getRawMessage` (`format=raw`), fetched only when an action
+///   asks for it;
+/// - the stored body: `CanonicalEmailContentLoader` with recovery off, so it reports what is on
+///   the device rather than fetching a replacement;
+/// - the rendered document: `OriginalEmailSourceLoader.loadOriginalEmailSource`, the full-email
+///   reader's own loader and caches, and its base URL (`FullInteractiveEmailWebView.baseURL`).
+///
+/// Account work: the HTML boundary's generation is captured once before the first await and
+/// re-checked after every one; a change throws `MessageDebugError.accountChanged`, and nothing
+/// read for the old account is returned.
+@MainActor
+final class MessageDebugInspector {
+    struct Dependencies {
+        var fetchRawMessage: @Sendable (String) async throws -> RawEmailMessage
+        var loadStoredContent: @Sendable (MessageDebugRequest, HTMLContentAccountGeneration) async -> CanonicalEmailContent?
+        var loadRenderedSource: @Sendable (MessageDebugRequest) async -> OriginalEmailSource?
+        var captureAccountGeneration: @Sendable () -> HTMLContentAccountGeneration?
+        var isAccountGenerationCurrent: @Sendable (HTMLContentAccountGeneration) -> Bool
+
+        static func live() -> Dependencies {
+            let client = GmailAPIClient.shared
+            let canonicalLoader = CanonicalEmailContentLoader.shared
+            let originalLoader = OriginalEmailSourceLoader.shared
+            let htmlLoader = HTMLContentLoader.shared
+            return Dependencies(
+                fetchRawMessage: { id in try await client.getRawMessage(id: id) },
+                loadStoredContent: { request, generation in
+                    await canonicalLoader.loadCanonicalEmailContent(
+                        messageId: request.gmailMessageID,
+                        bodyStorageURI: request.bodyStorageURI,
+                        bodyText: request.bodyText,
+                        allowRecovery: false,
+                        expectedAccountGeneration: generation
+                    )
+                },
+                loadRenderedSource: { request in
+                    await originalLoader.loadOriginalEmailSource(
+                        messageId: request.gmailMessageID,
+                        bodyStorageURI: request.bodyStorageURI,
+                        bodyText: request.bodyText,
+                        senderEmail: request.senderEmail,
+                        subject: request.subject,
+                        timeout: 20
+                    )
+                },
+                captureAccountGeneration: { htmlLoader.captureAccountGeneration() },
+                isAccountGenerationCurrent: { htmlLoader.isAccountGenerationCurrent($0) }
+            )
+        }
+    }
+
+    private let context: NSManagedObjectContext
+    private let dependencies: Dependencies
+
+    init(context: NSManagedObjectContext, dependencies: Dependencies? = nil) {
+        self.context = context
+        self.dependencies = dependencies ?? .live()
+    }
+
+    /// The row's values, or nil where it is gone. `context` must be the main-queue view context.
+    func request(for objectID: NSManagedObjectID) -> MessageDebugRequest? {
+        guard let message = (context.registeredObject(for: objectID) as? Message)
+                ?? (try? context.existingObject(with: objectID) as? Message),
+              !message.isDeleted, !message.id.isEmpty else {
+            return nil
+        }
+        let attachments = (message.attachments ?? []).map { attachment in
+            MessageDebugStoreFacts.AttachmentFacts(
+                filename: attachment.filename,
+                mimeType: attachment.mimeType,
+                state: attachment.stateRaw,
+                byteSize: attachment.byteSize,
+                contentID: attachment.contentId,
+                gmailPartID: attachment.gmailPartID,
+                hasLocalFile: attachment.readableLocalURLValue != nil,
+                originalEvicted: attachment.originalEvicted
+            )
+        }.sorted { ($0.gmailPartID ?? "", $0.filename) < ($1.gmailPartID ?? "", $1.filename) }
+        let facts = MessageDebugStoreFacts(
+            internalDate: message.internalDate,
+            isFromMe: message.isFromMe,
+            isNewsletter: message.isNewsletter,
+            hasAttachments: message.hasAttachments,
+            bodyEvicted: message.bodyEvicted,
+            hasBodyStorageURI: message.bodyStorageURI != nil,
+            richContentVerdict: message.richContentVerdict,
+            systemLabels: message.systemLabelIDs.sorted(),
+            attachments: attachments
+        )
+        return MessageDebugRequest(
+            gmailMessageID: message.id,
+            bodyStorageURI: message.bodyStorageURI,
+            bodyText: message.bodyText,
+            senderEmail: message.senderEmail,
+            subject: message.subject,
+            // An optimistic send awaiting its echo has an app-made ID Gmail does not know.
+            isLocalOnly: OutboundSendDeliveryState.localOptimisticMessageID(for: message) != nil,
+            storeFacts: facts
+        )
+    }
+
+    /// The original message, fetched now.
+    func rawMessage(for request: MessageDebugRequest) async throws -> RawEmailMessage {
+        guard !request.isLocalOnly else { throw MessageDebugError.notYetOnServer }
+        let generation = try captureGeneration()
+        let raw = try await dependencies.fetchRawMessage(request.gmailMessageID)
+        try requireCurrent(generation)
+        return raw
+    }
+
+    /// The decoded HTML body part of the original message.
+    func originalHTML(for request: MessageDebugRequest) async throws -> String {
+        let raw = try await rawMessage(for: request)
+        let parsed = await Task.detached(priority: .userInitiated) { RawMIMEMessage(data: raw.data) }.value
+        guard let part = parsed.htmlBodyPart else { throw MessageDebugError.noHTML }
+        return parsed.decodedText(of: part)
+    }
+
+    /// The final document the reader renders.
+    func renderedHTML(for request: MessageDebugRequest) async throws -> String {
+        let generation = try captureGeneration()
+        let source = await dependencies.loadRenderedSource(request)
+        try requireCurrent(generation)
+        guard let source, source.presentation == .html, let html = source.html else {
+            throw MessageDebugError.noHTML
+        }
+        return html
+    }
+
+    /// Every stage, for the debug package. A failed stage is recorded, never fatal.
+    func snapshot(
+        for request: MessageDebugRequest,
+        environment: [String: String],
+        screenshotPNG: Data?
+    ) async throws -> MessageDebugSnapshot {
+        let generation = try captureGeneration()
+        var errors: [String] = []
+
+        var raw: RawEmailMessage?
+        var rawError: String?
+        if request.isLocalOnly {
+            rawError = MessageDebugError.notYetOnServer.localizedDescription
+        } else {
+            do {
+                raw = try await dependencies.fetchRawMessage(request.gmailMessageID)
+            } catch {
+                rawError = Self.describe(error)
+                errors.append("raw fetch: \(Self.describe(error))")
+            }
+        }
+        try requireCurrent(generation)
+
+        let stored = await dependencies.loadStoredContent(request, generation)
+        try requireCurrent(generation)
+        if stored == nil { errors.append("stored body: none on the device") }
+
+        let rendered = await dependencies.loadRenderedSource(request)
+        try requireCurrent(generation)
+        if rendered == nil { errors.append("rendered document: the reader's loader returned nothing (timeout or no content)") }
+
+        let baseURL = rendered?.html.map {
+            FullInteractiveEmailWebView.baseURL(message: nil, senderEmail: request.senderEmail, html: $0).absoluteString
+        }
+
+        return MessageDebugSnapshot(
+            gmailMessageID: request.gmailMessageID,
+            capturedAt: Date(),
+            raw: raw,
+            rawFetchError: rawError,
+            storedHTML: stored?.html,
+            storedPlainText: stored?.plainText ?? request.bodyText,
+            storedSourceKind: stored?.sourceKind.rawValue,
+            storedSourceLocation: stored?.sourceLocation.rawValue,
+            renderedHTML: rendered?.presentation == .html ? rendered?.html : nil,
+            renderedBaseURL: rendered?.presentation == .html ? baseURL : nil,
+            renderedPresentation: rendered?.presentation.rawValue,
+            renderedSourceKind: rendered?.sourceKind.rawValue,
+            renderedSourceLocation: rendered?.sourceLocation.rawValue,
+            store: request.storeFacts,
+            environment: environment,
+            screenshotPNG: screenshotPNG,
+            gatheringErrors: errors
+        )
+    }
+
+    private func captureGeneration() throws -> HTMLContentAccountGeneration {
+        guard let generation = dependencies.captureAccountGeneration() else { throw MessageDebugError.accountChanged }
+        return generation
+    }
+
+    private func requireCurrent(_ generation: HTMLContentAccountGeneration) throws {
+        try Task.checkCancellation()
+        guard dependencies.isAccountGenerationCurrent(generation) else { throw MessageDebugError.accountChanged }
+    }
+
+    /// An error as the report states it: its description, never a request or a token.
+    static func describe(_ error: Error) -> String {
+        if let localized = (error as? LocalizedError)?.errorDescription { return localized }
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code)"
+    }
+}

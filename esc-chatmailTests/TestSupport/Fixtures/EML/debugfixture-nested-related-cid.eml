@@ -1,0 +1,44 @@
+From: Shop <orders@shop.example>
+To: me@example.com
+Subject: Your receipt
+Date: Tue, 8 Dec 2026 09:00:00 +0000
+Message-ID: <nested-1@shop.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="MIXED"
+
+--MIXED
+Content-Type: multipart/related; boundary="RELATED"; type="multipart/alternative"
+
+--RELATED
+Content-Type: multipart/alternative; boundary="ALT"
+
+--ALT
+Content-Type: text/plain; charset=us-ascii
+
+Receipt
+--ALT
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PGgxPlJlY2VpcHQ8L2gxPjxpbWcgc3JjPSJjaWQ6bG9nb0BleGFtcGxlLm9y
+ZyIgYWx0PSJMb2dvIj48aW1nIHNyYz0iY2lkOm1pc3NpbmdAZXhhbXBsZS5vcmciPjwvYm9keT48
+L2h0bWw+
+--ALT--
+
+--RELATED
+Content-Type: image/png; name="logo.png"
+Content-Transfer-Encoding: base64
+Content-ID: <logo@example.org>
+Content-Disposition: inline; filename="logo.png"
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAACAAFUok9dAAAA
+AElFTkSuQmCC
+--RELATED--
+
+--MIXED
+Content-Type: application/pdf; name="receipt.pdf"
+Content-Disposition: attachment; filename*=UTF-8''re%C3%A7u.pdf
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQgZmFrZQ==
+--MIXED--

@@ -87,6 +87,11 @@ struct ChatMessagesView: View {
     @State private var transcriptOffsetShiftRequest: ChatTranscriptOffsetShifter.Request?
     @State private var transcriptShiftTracking = ChatTranscriptOffsetShifter.Tracking()
     @State private var isBottomAnchorVisible = false
+    /// Developer Mode (Settings → MushMail): adds the Developer Tools submenu to each message's
+    /// context menu (`MessageDeveloperToolsMenu`); off, the menu is unchanged.
+    @AppStorage(DeveloperModePreferences.enabledKey) private var isDeveloperModeEnabled = false
+    /// The Developer Tools action the context menu asked for (`MessageDeveloperToolsPresenter`).
+    @State private var developerToolsRequest: MessageDeveloperToolsRequest?
     @GestureState private var isScrollGestureActive = false
     @ObservedObject private var keyboard = KeyboardResponder.shared
     /// Carried in every geometry report (`ChatScrollGeometry`), so the
@@ -340,6 +345,12 @@ struct ChatMessagesView: View {
                 guard shouldRefreshForPersonDisplayInfoChange(notification, messages: groupingMessages) else { return }
                 coordinator.handlePersonDisplayInfoDidChange(senderGroupingMessages: groupingMessages)
             }
+            .modifier(
+                MessageDeveloperToolsPresenter(
+                    request: $developerToolsRequest,
+                    context: chatDependencies.storage.viewContext
+                )
+            )
         }
     }
 
@@ -1118,6 +1129,15 @@ struct ChatMessagesView: View {
         if message.hasOriginalEmailContent {
             Button(action: { onOpenFullMessage(message.messageObjectID, .contextMenu) }) {
                 SwiftUI.Label("View original email", systemImage: "doc.richtext")
+            }
+        }
+        // This message's own tools, never the conversation's. Only while Developer Mode is on.
+        if isDeveloperModeEnabled && MessageDeveloperToolsMenu.isAvailable {
+            MessageDeveloperToolsMenu { action in
+                developerToolsRequest = MessageDeveloperToolsRequest(
+                    action: action,
+                    messageObjectID: message.messageObjectID
+                )
             }
         }
     }

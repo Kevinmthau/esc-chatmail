@@ -96,6 +96,8 @@ final class FakeGmailMailbox: @unchecked Sendable {
     var historyRecords: [HistoryRecord] = []
     var sendAsEntries: [SendAs]
     var attachmentData: [String: Data] = [:]
+    /// Each message's RFC 822 source, as `format=raw` answers it (`storeRawSource`).
+    var rawSources: [String: Data] = [:]
     var faults: [Route: [Fault]] = [:]
     /// Access tokens every request carrying them is refused with a 401, as Gmail refuses a token
     /// that has expired or been revoked.
@@ -178,6 +180,12 @@ final class FakeGmailMailbox: @unchecked Sendable {
     /// The bytes `users.messages.attachments.get` answers with for one attachment.
     func storeAttachment(_ data: Data, messageID: String, attachmentID: String) {
         lock.withLock { attachmentData[Self.attachmentKey(messageID, attachmentID)] = data }
+    }
+
+    /// The RFC 822 bytes `users.messages.get` with `format=raw` answers with for a stored
+    /// message. A message with none is a request the fake cannot answer.
+    func storeRawSource(_ data: Data, messageID: String) {
+        lock.withLock { rawSources[messageID] = data }
     }
 
     /// Answers the next `times` requests to `route` with `fault` in place of its own answer.

@@ -1,0 +1,14 @@
+From: broken@example.com
+Subject: Broken
+This line has no colon
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=XYZ
+
+--XYZ
+Content-Type: text/html
+
+<html><body><table><tr><td>Unclosed <b>bold<div>oops
+--XYZ
+Content-Type: text/plain
+
+trailing part with no closing boundary

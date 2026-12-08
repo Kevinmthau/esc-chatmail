@@ -36,6 +36,24 @@
 			<key>Type</key>
 			<string>PSGroupSpecifier</string>
 			<key>Title</key>
+			<string>Developer</string>
+			<key>FooterText</key>
+			<string>Adds Developer Tools to each message’s menu: view its original and rendered HTML and raw source, and export the original email or a debug report. Exports are made only when you ask, and go only where you share them.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Developer Mode</string>
+			<key>Key</key>
+			<string>settingsApp.developerMode</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
 			<string>About</string>
 		</dict>
 		<dict>

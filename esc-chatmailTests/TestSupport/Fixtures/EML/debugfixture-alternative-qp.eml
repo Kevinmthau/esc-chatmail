@@ -1,0 +1,30 @@
+Delivered-To: me@example.com
+Return-Path: <alice@example.org>
+From: =?UTF-8?Q?Alice_M=C3=BCller?= <alice@example.org>
+To: Me <me@example.com>
+Subject: =?UTF-8?B?Q2Fmw6kgbWVudQ==?=
+Date: Mon, 7 Dec 2026 10:00:00 +0000
+Message-ID: <alt-qp-1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="ALT-BOUNDARY"
+
+This is a multi-part message in MIME format.
+
+--ALT-BOUNDARY
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Caf=C3=A9 menu: soup & bread.
+See https://example.org/menu?id=3D12345
+
+--ALT-BOUNDARY
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p style=3D"color:#333">Caf=C3=A9 menu: soup &amp; bread. This lin=
+e is soft-wrapped.</p><a href=3D"https://example.org/menu?id=3D12345">Menu</a></=
+body></html>
+
+--ALT-BOUNDARY--
+
+Epilogue text that is not a part.

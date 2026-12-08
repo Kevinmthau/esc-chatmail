@@ -1,0 +1,470 @@
+import Foundation
+
+/// What the redacted debug report does to a message's content: it keeps the message's shape
+/// (tags, attributes, CSS, MIME structure, lengths of text runs, Content-IDs) and removes what
+/// says who or what it is about.
+///
+/// - Text outside markup: letters become `x`/`X`, digits `0`; whitespace, punctuation and
+///   character references are kept, so line breaking and layout stay close to the original.
+/// - URLs (`href`, `src`, `srcset`, `background`, `action`, `poster`, `url(…)` in CSS) keep
+///   their scheme and a file extension, never a host, path, query or fragment; `cid:` and
+///   in-document `#` links are kept (they are how inline images and anchors resolve); a `data:`
+///   URI keeps its media type and drops its payload.
+/// - Email addresses anywhere become `redacted-N@example.invalid`, the same N for the same
+///   address within one report.
+/// - Header values are kept only for the MIME-structural fields in `structuralHeaderNames`;
+///   filenames become `attachment-N.ext`.
+///
+/// HONEST SCOPE: a redaction rule, not a guarantee. Text drawn inside images, CSS `content:`
+/// strings and anything a sender encoded in an unusual way can still carry personal data;
+/// the user is warned before any export (`MessageDeveloperToolsSheet`).
+///
+/// Every scan is a single forward pass (no backtracking regular expressions).
+final class MessageDebugRedactor {
+    static let redactedValue = "[redacted]"
+
+    /// Header fields whose values describe structure, not people.
+    static let structuralHeaderNames: Set<String> = [
+        "content-type", "content-transfer-encoding", "content-disposition", "content-id",
+        "mime-version", "content-language", "date", "x-mailer", "user-agent", "content-location",
+        "content-base", "x-ms-has-attach", "x-ms-tnef-correlator", "content-class"
+    ]
+
+    private static let urlAttributes: Set<String> = [
+        "href", "src", "background", "action", "poster", "cite", "longdesc", "lowsrc", "dynsrc",
+        "formaction", "xlink:href", "data-src", "data-original"
+    ]
+    private static let textAttributes: Set<String> = [
+        "alt", "title", "value", "placeholder", "aria-label", "label", "summary", "content"
+    ]
+
+    private var addressPlaceholders: [String: String] = [:]
+    private var filenamePlaceholders: [String: String] = [:]
+
+    init() {}
+
+    // MARK: - Text
+
+    /// Letters to `x`/`X`, digits to `0`, everything else kept.
+    func maskText(_ text: String) -> String {
+        var output = String.UnicodeScalarView()
+        output.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            output.append(Self.masked(scalar))
+        }
+        return String(output)
+    }
+
+    private static func masked(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
+        let properties = scalar.properties
+        if properties.numericType != nil { return "0" }
+        if properties.isUppercase { return "X" }
+        if properties.isAlphabetic { return "x" }
+        return scalar
+    }
+
+    // MARK: - Addresses
+
+    /// Every `local@domain.tld` in `text` replaced by a stable placeholder. Linear: each `@`
+    /// looks at most 64 characters back and 255 forward.
+    func redactAddresses(in text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
+        guard scalars.contains("@") else { return text }
+        var output = String.UnicodeScalarView()
+        var copiedUpTo = 0
+        var index = 0
+        while index < scalars.count {
+            guard scalars[index] == "@" else { index += 1; continue }
+            var start = index
+            while start > copiedUpTo, index - start < 64, Self.isLocalPartScalar(scalars[start - 1]) { start -= 1 }
+            var end = index + 1
+            while end < scalars.count, end - index < 255, Self.isDomainScalar(scalars[end]) { end += 1 }
+            // Trailing dots are punctuation, not the domain's.
+            while end > index + 1, scalars[end - 1] == "." { end -= 1 }
+            let domain = scalars[(index + 1)..<end]
+            guard start < index, domain.contains("."), domain.first != "." else {
+                index += 1
+                continue
+            }
+            output.append(contentsOf: scalars[copiedUpTo..<start])
+            var address = String.UnicodeScalarView()
+            address.append(contentsOf: scalars[start..<end])
+            output.append(contentsOf: placeholder(forAddress: String(address).lowercased()).unicodeScalars)
+            copiedUpTo = end
+            index = end
+        }
+        output.append(contentsOf: scalars[copiedUpTo...])
+        return String(output)
+    }
+
+    private func placeholder(forAddress address: String) -> String {
+        if let existing = addressPlaceholders[address] { return existing }
+        let value = "redacted-\(addressPlaceholders.count + 1)@example.invalid"
+        addressPlaceholders[address] = value
+        return value
+    }
+
+    private static func isLocalPartScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.isASCII {
+            let value = scalar.value
+            return (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value)
+                || "._%+-'".unicodeScalars.contains(scalar)
+        }
+        return scalar.properties.isAlphabetic
+    }
+
+    private static func isDomainScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.isASCII {
+            let value = scalar.value
+            return (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value)
+                || scalar == "." || scalar == "-"
+        }
+        return scalar.properties.isAlphabetic
+    }
+
+    // MARK: - Filenames and URLs
+
+    /// `attachment-N.ext`, keeping a short extension; the same N for the same name.
+    func redactFilename(_ filename: String) -> String {
+        if let existing = filenamePlaceholders[filename] { return existing }
+        let ext = (filename as NSString).pathExtension
+        let keepsExtension = !ext.isEmpty && ext.count <= 8 && ext.unicodeScalars.allSatisfy { $0.isASCII }
+        let value = "attachment-\(filenamePlaceholders.count + 1)" + (keepsExtension ? ".\(ext.lowercased())" : "")
+        filenamePlaceholders[filename] = value
+        return value
+    }
+
+    func redactURL(_ url: String) -> String {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        if trimmed.isEmpty || lowered.hasPrefix("cid:") || trimmed.hasPrefix("#") { return url }
+        if lowered.hasPrefix("data:") {
+            let header = trimmed.prefix { $0 != "," }
+            return String(header) + ",REDACTED"
+        }
+        if lowered.hasPrefix("mailto:") { return "mailto:redacted@example.invalid" }
+        if lowered.hasPrefix("tel:") || lowered.hasPrefix("sms:") { return String(lowered.prefix { $0 != ":" }) + ":0" }
+        let extensionSuffix = Self.pathExtensionSuffix(of: trimmed)
+        if let schemeEnd = lowered.range(of: "://") {
+            let scheme = lowered[..<schemeEnd.lowerBound]
+            return "\(scheme)://redacted.invalid/redacted\(extensionSuffix)"
+        }
+        if lowered.hasPrefix("//") { return "//redacted.invalid/redacted\(extensionSuffix)" }
+        return "redacted\(extensionSuffix)"
+    }
+
+    private static func pathExtensionSuffix(of url: String) -> String {
+        let path = url.prefix { $0 != "?" && $0 != "#" }
+        let lastComponent = path.lastIndex(of: "/").map { path[path.index(after: $0)...] } ?? path[...]
+        guard let dot = lastComponent.lastIndex(of: ".") else { return "" }
+        let ext = lastComponent[lastComponent.index(after: dot)...]
+        guard !ext.isEmpty, ext.count <= 5, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return "" }
+        return "." + ext.lowercased()
+    }
+
+    /// `srcset`: each candidate's URL redacted, its descriptor kept.
+    func redactSrcset(_ value: String) -> String {
+        value.split(separator: ",", omittingEmptySubsequences: false).map { candidate -> String in
+            let trimmed = candidate.trimmingCharacters(in: .whitespaces)
+            guard let space = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else {
+                return redactURL(trimmed)
+            }
+            return redactURL(String(trimmed[..<space])) + trimmed[space...]
+        }.joined(separator: ", ")
+    }
+
+    // MARK: - CSS
+
+    /// `url(…)` values redacted and `@import "…"` strings too; everything else kept.
+    func redactCSS(_ css: String) -> String {
+        let scalars = Array(css.unicodeScalars)
+        var output = String.UnicodeScalarView()
+        var index = 0
+        while index < scalars.count {
+            if Self.matchesIgnoringCase(scalars, at: index, "url(") {
+                output.append(contentsOf: scalars[index..<(index + 4)])
+                var end = index + 4
+                while end < scalars.count, scalars[end] != ")" { end += 1 }
+                var inner = String.UnicodeScalarView()
+                inner.append(contentsOf: scalars[(index + 4)..<end])
+                var value = String(inner).trimmingCharacters(in: .whitespaces)
+                var quote = ""
+                if let first = value.first, first == "\"" || first == "'" {
+                    quote = String(first)
+                    value = String(value.dropFirst())
+                    if value.hasSuffix(quote) { value = String(value.dropLast()) }
+                }
+                output.append(contentsOf: (quote + redactURL(value) + quote).unicodeScalars)
+                index = end
+                continue
+            }
+            if Self.matchesIgnoringCase(scalars, at: index, "@import") {
+                output.append(contentsOf: scalars[index..<(index + 7)])
+                index += 7
+                while index < scalars.count, scalars[index] == " " { output.append(scalars[index]); index += 1 }
+                if index < scalars.count, scalars[index] == "\"" || scalars[index] == "'" {
+                    let quote = scalars[index]
+                    var end = index + 1
+                    while end < scalars.count, scalars[end] != quote { end += 1 }
+                    var inner = String.UnicodeScalarView()
+                    inner.append(contentsOf: scalars[(index + 1)..<end])
+                    output.append(quote)
+                    output.append(contentsOf: redactURL(String(inner)).unicodeScalars)
+                    if end < scalars.count { output.append(quote) }
+                    index = min(end + 1, scalars.count)
+                }
+                continue
+            }
+            output.append(scalars[index])
+            index += 1
+        }
+        return redactAddresses(in: String(output))
+    }
+
+    // MARK: - HTML
+
+    /// The HTML with its text masked, URLs and addresses redacted, and markup kept.
+    func redactHTML(_ html: String) -> String {
+        let scalars = Array(html.unicodeScalars)
+        var output = String.UnicodeScalarView()
+        output.reserveCapacity(scalars.count)
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            if scalar == "<" {
+                if Self.matches(scalars, at: index, "<!--") {
+                    let end = Self.find(scalars, "-->", from: index + 4) ?? scalars.count
+                    output.append(contentsOf: "<!--".unicodeScalars)
+                    var comment = String.UnicodeScalarView()
+                    comment.append(contentsOf: scalars[(index + 4)..<end])
+                    output.append(contentsOf: maskText(String(comment)).unicodeScalars)
+                    if end < scalars.count { output.append(contentsOf: "-->".unicodeScalars) }
+                    index = min(end + 3, scalars.count)
+                    continue
+                }
+                if index + 1 < scalars.count, Self.startsTag(scalars[index + 1]) {
+                    let tagEnd = Self.tagEnd(scalars, from: index)
+                    var tag = String.UnicodeScalarView()
+                    tag.append(contentsOf: scalars[index..<tagEnd])
+                    let (rewritten, name, isClosing) = redactTag(String(tag))
+                    output.append(contentsOf: rewritten.unicodeScalars)
+                    index = tagEnd
+                    if !isClosing, name == "style" || name == "script" {
+                        let close = Self.findIgnoringCase(scalars, "</\(name)", from: index) ?? scalars.count
+                        var content = String.UnicodeScalarView()
+                        content.append(contentsOf: scalars[index..<close])
+                        let redacted = name == "style" ? redactCSS(String(content)) : maskText(String(content))
+                        output.append(contentsOf: redacted.unicodeScalars)
+                        index = close
+                    }
+                    continue
+                }
+            }
+            if scalar == "&", let entityEnd = Self.characterReferenceEnd(scalars, from: index) {
+                output.append(contentsOf: scalars[index..<entityEnd])
+                index = entityEnd
+                continue
+            }
+            output.append(Self.masked(scalar))
+            index += 1
+        }
+        return String(output)
+    }
+
+    /// One tag's source rewritten: attribute values redacted by kind. Returns the tag's
+    /// lowercased name and whether it is a closing tag.
+    private func redactTag(_ tag: String) -> (String, String, Bool) {
+        let scalars = Array(tag.unicodeScalars)
+        var output = String.UnicodeScalarView()
+        var index = 0
+        // "<", optional "/", "!" or "?", then the name.
+        output.append(scalars[index]); index += 1
+        var isClosing = false
+        if index < scalars.count, scalars[index] == "/" || scalars[index] == "!" || scalars[index] == "?" {
+            isClosing = scalars[index] == "/"
+            output.append(scalars[index]); index += 1
+        }
+        let nameStart = index
+        while index < scalars.count, !Self.isTagNameTerminator(scalars[index]) { index += 1 }
+        var nameView = String.UnicodeScalarView()
+        nameView.append(contentsOf: scalars[nameStart..<index])
+        let name = String(nameView).lowercased()
+        output.append(contentsOf: scalars[nameStart..<index])
+
+        while index < scalars.count {
+            let scalar = scalars[index]
+            if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "/" || scalar == ">" {
+                output.append(scalar)
+                index += 1
+                continue
+            }
+            // Attribute name.
+            let attributeStart = index
+            while index < scalars.count, !Self.isAttributeNameTerminator(scalars[index]) { index += 1 }
+            var attributeView = String.UnicodeScalarView()
+            attributeView.append(contentsOf: scalars[attributeStart..<index])
+            let attribute = String(attributeView).lowercased()
+            output.append(contentsOf: attributeView)
+            if index == attributeStart {
+                // A stray character such as a quote: keep it and move on.
+                output.append(scalars[index])
+                index += 1
+                continue
+            }
+            // Optional whitespace, "=", whitespace, value.
+            var lookahead = index
+            while lookahead < scalars.count, scalars[lookahead] == " " || scalars[lookahead] == "\t" { lookahead += 1 }
+            guard lookahead < scalars.count, scalars[lookahead] == "=" else { continue }
+            output.append(contentsOf: scalars[index...lookahead])
+            index = lookahead + 1
+            while index < scalars.count, scalars[index] == " " || scalars[index] == "\t" {
+                output.append(scalars[index]); index += 1
+            }
+            guard index < scalars.count else { break }
+            var quote: Unicode.Scalar?
+            if scalars[index] == "\"" || scalars[index] == "'" {
+                quote = scalars[index]
+                output.append(scalars[index])
+                index += 1
+            }
+            let valueStart = index
+            if let quote {
+                while index < scalars.count, scalars[index] != quote { index += 1 }
+            } else {
+                while index < scalars.count, scalars[index] != " ", scalars[index] != "\t",
+                      scalars[index] != "\n", scalars[index] != ">" { index += 1 }
+            }
+            var valueView = String.UnicodeScalarView()
+            valueView.append(contentsOf: scalars[valueStart..<index])
+            output.append(contentsOf: redactAttributeValue(String(valueView), attribute: attribute).unicodeScalars)
+            if quote != nil, index < scalars.count {
+                output.append(scalars[index])
+                index += 1
+            }
+        }
+        return (String(output), name, isClosing)
+    }
+
+    private func redactAttributeValue(_ value: String, attribute: String) -> String {
+        if Self.urlAttributes.contains(attribute) { return redactURL(value) }
+        if attribute == "srcset" { return redactSrcset(value) }
+        if attribute == "style" { return redactCSS(value) }
+        if Self.textAttributes.contains(attribute) { return maskText(value) }
+        return redactAddresses(in: value)
+    }
+
+    // MARK: - Headers
+
+    /// A header's value as the redacted report shows it.
+    func redactHeaderValue(name: String, value: String) -> String {
+        let lowered = name.lowercased()
+        guard Self.structuralHeaderNames.contains(lowered) else { return Self.redactedValue }
+        if lowered == "content-type" || lowered == "content-disposition" {
+            return redactFilenameParameters(in: value)
+        }
+        if lowered == "content-location" || lowered == "content-base" { return redactURL(value) }
+        return redactAddresses(in: value)
+    }
+
+    /// `name=`, `filename=` and their RFC 2231 forms replaced by a placeholder.
+    private func redactFilenameParameters(in value: String) -> String {
+        let (primary, parameters) = RawMIMEHeaderParameters.parse(value)
+        var rebuilt = primary
+        for key in parameters.keys.sorted() {
+            let parameterValue = parameters[key] ?? ""
+            let shown = (key == "name" || key == "filename") ? redactFilename(parameterValue) : parameterValue
+            rebuilt += "; \(key)=\"\(shown)\""
+        }
+        return rebuilt
+    }
+
+    // MARK: - Scanning helpers
+
+    private static func startsTag(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == "/" || scalar == "!" || scalar == "?" || scalar.properties.isAlphabetic
+    }
+
+    private static func isTagNameTerminator(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "/" || scalar == ">"
+    }
+
+    private static func isAttributeNameTerminator(_ scalar: Unicode.Scalar) -> Bool {
+        isTagNameTerminator(scalar) || scalar == "=" || scalar == "\"" || scalar == "'"
+    }
+
+    /// The index after the tag that starts at `start`: its `>` outside quotes, or the end.
+    private static func tagEnd(_ scalars: [Unicode.Scalar], from start: Int) -> Int {
+        var quote: Unicode.Scalar?
+        var index = start + 1
+        while index < scalars.count {
+            let scalar = scalars[index]
+            if let open = quote {
+                if scalar == open { quote = nil }
+            } else if scalar == "\"" || scalar == "'" {
+                // Quotes only open inside an attribute value (after `=`), as HTML reads them.
+                if previousNonSpace(scalars, before: index) == "=" {
+                    quote = scalar
+                }
+            } else if scalar == ">" {
+                return index + 1
+            }
+            index += 1
+        }
+        return scalars.count
+    }
+
+    private static func previousNonSpace(_ scalars: [Unicode.Scalar], before index: Int) -> Unicode.Scalar? {
+        var cursor = index - 1
+        while cursor >= 0, scalars[cursor] == " " { cursor -= 1 }
+        return cursor >= 0 ? scalars[cursor] : nil
+    }
+
+    /// `&name;`, `&#123;` or `&#x1F;` starting at `start`: the index after its `;`.
+    private static func characterReferenceEnd(_ scalars: [Unicode.Scalar], from start: Int) -> Int? {
+        var index = start + 1
+        while index < scalars.count, index - start <= 32 {
+            let scalar = scalars[index]
+            if scalar == ";" { return index > start + 1 ? index + 1 : nil }
+            guard scalar == "#" || (scalar.isASCII && scalar.properties.isAlphabetic)
+                    || (48...57).contains(scalar.value) else { return nil }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func matches(_ scalars: [Unicode.Scalar], at index: Int, _ literal: String) -> Bool {
+        let needle = Array(literal.unicodeScalars)
+        guard index + needle.count <= scalars.count else { return false }
+        for offset in 0..<needle.count where scalars[index + offset] != needle[offset] { return false }
+        return true
+    }
+
+    private static func matchesIgnoringCase(_ scalars: [Unicode.Scalar], at index: Int, _ literal: String) -> Bool {
+        let needle = Array(literal.lowercased().unicodeScalars)
+        guard index + needle.count <= scalars.count else { return false }
+        for offset in 0..<needle.count {
+            let scalar = scalars[index + offset]
+            let lowered = (65...90).contains(scalar.value) ? Unicode.Scalar(scalar.value + 32)! : scalar
+            if lowered != needle[offset] { return false }
+        }
+        return true
+    }
+
+    private static func find(_ scalars: [Unicode.Scalar], _ literal: String, from start: Int) -> Int? {
+        var index = start
+        while index < scalars.count {
+            if matches(scalars, at: index, literal) { return index }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func findIgnoringCase(_ scalars: [Unicode.Scalar], _ literal: String, from start: Int) -> Int? {
+        var index = start
+        while index < scalars.count {
+            if matchesIgnoringCase(scalars, at: index, literal) { return index }
+            index += 1
+        }
+        return nil
+    }
+}

@@ -1,0 +1,68 @@
+import XCTest
+@testable import esc_chatmail
+
+final class MessageDebugRedactorTests: XCTestCase {
+    func testMaskText_lettersAndDigits_masked_restKept() {
+        XCTAssertEqual(MessageDebugRedactor().maskText("Hi Ann, call 555-1234!"), "Xx Xxx, xxxx 000-0000!")
+    }
+
+    func testRedactAddresses_sameAddress_samePlaceholder() {
+        let redactor = MessageDebugRedactor()
+        let output = redactor.redactAddresses(in: "From ann@example.com to Bob <bob.smith@mail.example.org>; cc ANN@example.com.")
+
+        XCTAssertEqual(
+            output,
+            "From redacted-1@example.invalid to Bob <redacted-2@example.invalid>; cc redacted-1@example.invalid."
+        )
+    }
+
+    func testRedactAddresses_atSignWithoutDomain_isLeftAlone() {
+        XCTAssertEqual(MessageDebugRedactor().redactAddresses(in: "@media and a@b"), "@media and a@b")
+    }
+
+    func testRedactURL_keepsSchemeExtensionAndContentIDs() {
+        let redactor = MessageDebugRedactor()
+        XCTAssertEqual(redactor.redactURL("https://cdn.bank.example/u/123/photo.JPG?token=abc"), "https://redacted.invalid/redacted.jpg")
+        XCTAssertEqual(redactor.redactURL("cid:logo@x"), "cid:logo@x")
+        XCTAssertEqual(redactor.redactURL("#section"), "#section")
+        XCTAssertEqual(redactor.redactURL("data:image/png;base64,AAAA"), "data:image/png;base64,REDACTED")
+        XCTAssertEqual(redactor.redactURL("mailto:ann@example.com"), "mailto:redacted@example.invalid")
+        XCTAssertEqual(redactor.redactURL("//host.example/a"), "//redacted.invalid/redacted")
+    }
+
+    /// Markup, CSS and entities survive; text, URLs, addresses and text attributes do not.
+    func testRedactHTML_keepsStructure_removesContent() {
+        let html = """
+            <!DOCTYPE html><html><head><style>.a{background:url('https://x.example/bg.png');color:red}</style></head>\
+            <body><!-- note to Ann --><p class="lead" style="background-image:url(https://x.example/i.gif)">Dear Ann &amp; Bob,</p>\
+            <a href="https://bank.example/reset?u=ann%40example.com" title="Reset">Reset password</a>\
+            <img src="cid:logo@x" alt="Bank logo" srcset="https://x.example/a.png 2x, https://x.example/b.png 3x">\
+            <span data-user=ann@example.com>ann@example.com</span><script>var s = "secret";</script></body></html>
+            """
+
+        let output = MessageDebugRedactor().redactHTML(html)
+
+        for gone in ["Ann", "Bob", "bank.example", "x.example", "ann@example.com", "Reset", "secret", "logo\""] {
+            XCTAssertFalse(output.contains(gone), "\(gone) survived redaction: \(output)")
+        }
+        for kept in [
+            "<!DOCTYPE html>", "<p class=\"lead\"", "&amp;", "cid:logo@x", "color:red",
+            "url('https://redacted.invalid/redacted.png')", "https://redacted.invalid/redacted.png 2x",
+            "<script>", "</script>", "<span data-user="
+        ] {
+            XCTAssertTrue(output.contains(kept), "\(kept) was lost: \(output)")
+        }
+        XCTAssertTrue(output.contains("Xxxx Xxx &amp; Xxx,"), output)
+    }
+
+    func testRedactHeaderValue_structuralKept_personalRemoved() {
+        let redactor = MessageDebugRedactor()
+        XCTAssertEqual(redactor.redactHeaderValue(name: "Subject", value: "Your bank statement"), MessageDebugRedactor.redactedValue)
+        XCTAssertEqual(redactor.redactHeaderValue(name: "From", value: "Ann <ann@example.com>"), MessageDebugRedactor.redactedValue)
+        XCTAssertEqual(redactor.redactHeaderValue(name: "Content-Transfer-Encoding", value: "base64"), "base64")
+        XCTAssertEqual(
+            redactor.redactHeaderValue(name: "Content-Type", value: "application/pdf; name=\"Ann tax return.pdf\""),
+            "application/pdf; name=\"attachment-1.pdf\""
+        )
+    }
+}
