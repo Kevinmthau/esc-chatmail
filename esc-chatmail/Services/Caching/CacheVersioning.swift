@@ -29,8 +29,11 @@ enum CacheVersioning {
     /// 2026-12-08: a name row with pronouns or a middle initial ("Avery R. Fenwick
     /// she/her/hers") and the titles Assistant and Paralegal join a trailing signature
     /// (`SignatureSignOffPolicy.nameWithoutTrailingPronouns`), so a firm's signature table
-    /// below the sign-off is removed instead of kept as a contact table.
-    static let chatPreviewDerivationVersion = "2026-12-08-signature-name-pronouns-v1"
+    /// below the sign-off is removed instead of kept as a contact table. Same day: a phone
+    /// row that ends in the company's site is a contact row, and a wordmark logo on a row of
+    /// its own between a signature's rows no longer keeps the signature
+    /// (`EmailDOMQuoteRemover.isSignatureWordmark`).
+    static let chatPreviewDerivationVersion = "2026-12-08-signature-pronouns-wordmark-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -67,7 +70,8 @@ enum CacheVersioning {
     /// (it read on to the end of the message once per greeting, quadratic in its text).
     /// 9: signature removal reads a name row without its pronouns and a middle initial's
     /// period, and takes Assistant and Paralegal as titles, so more signatures leave the
-    /// cleaned text the classifier measures.
+    /// cleaned text the classifier measures; a phone row ending in the company's site and a
+    /// wordmark between a signature's rows no longer keep a signature either.
     static let richContentVerdictEpoch: Int16 = 9
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

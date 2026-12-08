@@ -571,8 +571,11 @@ extension EmailDOMQuoteRemover {
             return
         }
         var checked = Set<ObjectIdentifier>([ObjectIdentifier(first.element)])
-        for line in lines[start...end] where checked.insert(ObjectIdentifier(line.element)).inserted {
-            if try containsSignatureTailMedia(line.element) { return }
+        for index in start...end where checked.insert(ObjectIdentifier(lines[index].element)).inserted {
+            // A wordmark on a row of its own between the signature's rows is the signature's
+            // logo (`isSignatureWordmark`); the same image above or below them is not judged here.
+            let isBetweenSignatureRows = index > start && index < end && lines[index].text.isEmpty
+            if try containsSignatureTailMedia(lines[index].element, allowingWordmarks: isBetweenSignatureRows) { return }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes.
         // Reassigning the unchanged tag invalidates that snapshot without changing markup or attributes.
@@ -841,9 +844,25 @@ extension EmailDOMQuoteRemover {
         return Int(style[match].filter(\.isNumber))
     }
 
-    private static func containsSignatureTailMedia(_ element: Element) throws -> Bool {
+    /// A company wordmark as signature generators size it: an `<img>` with both dimensions
+    /// declared, at most 64 px tall and 320 px wide, and at least three times as wide as it is
+    /// tall (a 240 × 50 logo). Only `removeSignatureLines` asks, and only for an image-only row
+    /// strictly between rows of a signature it has already found from its text, so it never
+    /// claims an image above or below a signature. A photo or screenshot is neither that small
+    /// nor that wide; a `<picture>`, CSS background or `cid:` link still vetoes.
+    static func isSignatureWordmark(_ element: Element) -> Bool {
+        guard element.tagNameNormal() == "img",
+              let width = declaredPixelDimension(of: element, named: "width"),
+              let height = declaredPixelDimension(of: element, named: "height"),
+              height > 0 else { return false }
+        return height <= 64 && width <= 320 && width >= height * 3
+    }
+
+    private static func containsSignatureTailMedia(_ element: Element, allowingWordmarks: Bool = false) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
-        if try element.select(mediaSelector).array().contains(where: { !isSignatureOwnedMedia($0) }) { return true }
+        if try element.select(mediaSelector).array().contains(where: {
+            !isSignatureOwnedMedia($0) && !(allowingWordmarks && isSignatureWordmark($0))
+        }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
         // attributes rather than the serialized HTML so Outlook's VML conditional
         // comments (<v:imagedata src="cid:…"> inside <!--[if gte vml 1]-->) do not veto.
@@ -962,6 +981,20 @@ extension EmailDOMQuoteRemover {
     }
 
     private static func isSignaturePhoneLine(_ text: String) -> Bool {
+        if isSignaturePhoneLineAsWritten(text) { return true }
+        // A generator can end the phone row with the company's site, unlinked or linked by
+        // its text alone ("o: 718 555-0100 x692  c: 551 555-0199   EXAMPLE.COM"). Only a
+        // last token that is a whole allowlisted host comes off, and only once; the rest
+        // must still be a phone row by itself.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lastSpace = trimmed.lastIndex(where: \.isWhitespace) else { return false }
+        let host = String(trimmed[trimmed.index(after: lastSpace)...])
+        let rest = String(trimmed[..<lastSpace])
+        guard !rest.isEmpty, matchesEntireLine(URLPatterns.bareHostLine, text: host) else { return false }
+        return isSignaturePhoneLineAsWritten(rest)
+    }
+
+    private static func isSignaturePhoneLineAsWritten(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let slashNormalized = trimmed.replacingOccurrences(
             of: #"\s+/\s+"#,
