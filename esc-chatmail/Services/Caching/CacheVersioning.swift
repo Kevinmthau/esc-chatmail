@@ -71,6 +71,10 @@ enum CacheVersioning {
     /// (`EmailPreviewSnapshotResult.isComplete`). v7: an email that loads anything over http is
     /// rendered at an http base (`EmailSenderBaseURLResolver.documentBaseURL`), where its http
     /// images load; one stored before could lack a CSS background image the completeness probe
-    /// does not count.
-    static let previewSnapshotRendererVersion = "snapshot-v8"
+    /// does not count. v9: the layout width a card scales to leaves out `max-width`, `@media`
+    /// blocks and HTML comments (`HTMLPreviewScaleCalculator.estimatedLayoutWidth`), so a card
+    /// stored before could show its email at the 0.2 floor, beside a band of background. A
+    /// wrapped document's text that cannot fit its line also breaks there now
+    /// (`HTMLDisplayWrapper`'s `overflow-wrap`).
+    static let previewSnapshotRendererVersion = "snapshot-v9"
 }

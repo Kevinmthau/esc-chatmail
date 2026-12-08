@@ -154,6 +154,13 @@ struct HTMLDisplayWrapper {
                 margin: 0;
                 padding: 8px;
                 background-color: \(theme.backgroundColorHex);
+                /* Text that cannot fit its line breaks at the edge, as Apple Mail's does and
+                   the partial template's already did. Without it one unbreakable run set the
+                   page's width: a newsletter's 1,460 non-breaking spaces (2026-12-07,
+                   `HTMLDisplayWrapperOverflowWrapTests`) made a 402-point iPhone page 1,647
+                   points wide, and the reader showed its column in the left two fifths. Text
+                   that fits is unchanged. */
+                overflow-wrap: break-word;
                 \(fallbackTypographyCSS)
             }
             /* Only constrain images that would overflow */

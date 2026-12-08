@@ -35,20 +35,32 @@ enum HTMLPreviewScaleCalculator {
         return max(minimumScale, min(clampedDefault, fitScale))
     }
 
+    /// The widest layout the email's own markup asks for, read from what lays out the card: a
+    /// table's `width` attribute and the `width` and `min-width` declarations outside HTML
+    /// comments and conditional `@media` blocks. A `max-width` is a cap, never a width, and a
+    /// media block's widths are for another viewport (`@media (min-width: 1400px)`), as an
+    /// Outlook-only comment's are for Outlook. Read as widths, any of them scaled a 600-point
+    /// email to the 0.2 floor: on the card it took less than half the width, in text too small
+    /// to read, with the wrapper's background beside it (the likely reading of two Fidelity
+    /// notices' cards on 2026-12-07, whose HTML was not seen). The reader's fixed-width
+    /// viewport reads the email by the same rules
+    /// (`EmailLayoutDetector.originalFixedLayoutViewportWidth`).
     static func estimatedLayoutWidth(from html: String) -> CGFloat? {
         let normalizedHTML = normalizedForWidthDetection(html)
+        let liveHTML = removingHTMLComments(from: normalizedHTML)
+        let layoutCSSHTML = CSSParser.removingConditionalCSSMediaBlocks(from: liveHTML)
 
         let minWidth = largestMatch(
-            in: normalizedHTML,
-            pattern: #"min-width\s*:\s*([0-9]{2,4})\s*px"#
+            in: layoutCSSHTML,
+            pattern: #"(?<![-\w])min-width\s*:\s*([0-9]{2,4})\s*px"#
         )
         let tableWidth = largestMatch(
-            in: normalizedHTML,
+            in: liveHTML,
             pattern: #"<table[^>]*?\bwidth\s*=\s*["']?([0-9]{2,4})"#
         )
         let cssWidth = largestMatch(
-            in: normalizedHTML,
-            pattern: #"width\s*:\s*([0-9]{2,4})\s*px"#
+            in: layoutCSSHTML,
+            pattern: #"(?<![-\w])width\s*:\s*([0-9]{2,4})\s*px"#
         )
 
         let maxCandidate = [minWidth, tableWidth, cssWidth].compactMap { $0 }.max()
@@ -76,6 +88,21 @@ enum HTMLPreviewScaleCalculator {
         }
 
         return values.max()
+    }
+
+    /// Drops every `<!-- … -->`, and everything after one that never closes, in one pass.
+    static func removingHTMLComments(from html: String) -> String {
+        var result = ""
+        var rest = html[...]
+        while let open = rest.range(of: "<!--") {
+            result += rest[..<open.lowerBound]
+            guard let close = rest[open.upperBound...].range(of: "-->") else {
+                return result
+            }
+            rest = rest[close.upperBound...]
+        }
+        result += rest
+        return result
     }
 
     private static func normalizedForWidthDetection(_ html: String) -> String {
