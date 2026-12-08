@@ -14,8 +14,9 @@ enum MessageDebugError: LocalizedError, Equatable {
     /// No body is on the device (evicted or lost): the reader would fetch it from Gmail and
     /// write it back, and Developer Tools changes nothing it inspects.
     case noStoredBody
-    /// The stored HTML is there, but the reader's preparation refused it (the meaningful-content
-    /// or quality checks): the reader would try a recovery from Gmail and otherwise show plain text.
+    /// The stored HTML is there, but the reader's first preparation gave nothing (refused by the
+    /// meaningful-content or quality checks, or the rendered cache closed): the reader would next
+    /// try its local fallback load, then a recovery from Gmail, then plain text.
     case preparationRefused
 
     var errorDescription: String? {
@@ -24,7 +25,7 @@ enum MessageDebugError: LocalizedError, Equatable {
         case .notYetOnServer: return "This message has not reached Gmail yet, so there is no original to retrieve."
         case .accountChanged: return "The account changed while the message was being inspected."
         case .noHTML: return "This message has no HTML body."
-        case .preparationRefused: return "The reader's preparation refused this message's stored HTML. The reader would try a recovery from Gmail and otherwise show the plain text."
+        case .preparationRefused: return "The reader's first preparation of this message's stored HTML gave nothing. The reader would next try its local fallback load of the same file, then a recovery from Gmail, then plain text; Developer Tools runs none of them, so open the full message to see which it shows."
         case .noStoredBody: return "This message's HTML body is not stored on the device as a file, and showing the rendered document would fetch or write it. Open the full message once, then try again."
         }
     }
@@ -245,7 +246,7 @@ final class MessageDebugInspector {
         if Self.readsWithoutWriting(stored) {
             rendered = await dependencies.loadRenderedSource(request)
             try requireCurrent(generation)
-            if rendered == nil { errors.append("rendered document: the reader's preparation returned nothing (it refused the stored HTML; the reader would then try a recovery from Gmail, which Developer Tools does not run)") }
+            if rendered == nil { errors.append("rendered document: the reader's first preparation returned nothing (\(Self.readerFallbackNote))") }
         } else {
             errors.append("rendered document: not loaded, because no HTML body file is on the device and the reader would fetch or write one")
         }
@@ -278,6 +279,9 @@ final class MessageDebugInspector {
     /// Whether the reader's loader can serve this message from what is stored without writing:
     /// only over an HTML body file (the message file or its storage URI). Over plain text alone
     /// it recovers from Gmail and writes the body; over a raw-source body it saves the HTML.
+    /// Nonisolated: the report builder, off the main actor, quotes it.
+    nonisolated static let readerFallbackNote = "the reader would next try its local fallback load of the same file, then a recovery from Gmail, then plain text; Developer Tools runs none of them"
+
     static func readsWithoutWriting(_ stored: CanonicalEmailContent?) -> Bool {
         guard let stored, stored.html != nil else { return false }
         return stored.sourceLocation == .messageFile || stored.sourceLocation == .storageURI

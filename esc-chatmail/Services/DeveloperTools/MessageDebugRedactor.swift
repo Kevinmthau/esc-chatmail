@@ -80,6 +80,16 @@ final class MessageDebugRedactor {
         "listing", "plaintext", "xmp", "noframes", "noembed", "spacer", "multicol"
     ]
 
+    private static let eventHandlerAttributes: Set<String> = [
+        "onclick", "ondblclick", "onload", "onunload", "onbeforeunload", "onerror", "onabort",
+        "onmouseover", "onmouseout", "onmousedown", "onmouseup", "onmousemove", "onmouseenter",
+        "onmouseleave", "onfocus", "onblur", "onchange", "oninput", "onsubmit", "onreset",
+        "onselect", "onkeydown", "onkeyup", "onkeypress", "onresize", "onscroll", "onwheel",
+        "oncontextmenu", "ontouchstart", "ontouchend", "ontouchmove", "onpointerdown",
+        "onpointerup", "onpointermove", "ondrag", "ondrop", "onanimationend", "ontransitionend",
+        "oncopy", "onpaste", "oncut", "onplay", "onpause", "onended"
+    ]
+
     private static let knownNamespacePrefixes: Set<String> = ["o", "v", "w", "m", "x", "st1", "xlink", "xml", "svg"]
 
     private var addressPlaceholders: [String: String] = [:]
@@ -289,6 +299,21 @@ final class MessageDebugRedactor {
                 index = end
                 continue
             }
+            if scalars[index] == "\"" || scalars[index] == "'" {
+                // A quoted CSS string (`image-set("…")`, `progid:…(src='…')`, a font name): a
+                // URL in it is redacted as one, any other string kept.
+                let quote = scalars[index]
+                var end = index + 1
+                while end < scalars.count, scalars[end] != quote { end += 1 }
+                var inner = String.UnicodeScalarView()
+                inner.append(contentsOf: scalars[(index + 1)..<end])
+                let value = String(inner)
+                output.append(quote)
+                output.append(contentsOf: (Self.looksLikeURL(value) ? redactURL(value) : value).unicodeScalars)
+                if end < scalars.count { output.append(quote) }
+                index = min(end + 1, scalars.count)
+                continue
+            }
             if Self.matches(scalars, at: index, "/*") {
                 // A comment is the sender's text.
                 let end = Self.find(scalars, "*/", from: index + 2) ?? scalars.count
@@ -494,13 +519,15 @@ final class MessageDebugRedactor {
             || Self.structuralAttributes.contains(lowered) || lowered == "srcset" || lowered == "style" {
             return name
         }
-        // `data-*`, `aria-*` and `on*` names are markup by their shape; their values are not.
+        // `data-*` and `aria-*` names are markup by their shape, and known event handlers by
+        // name; their values are not. Any other word (`only`, `Ontario`) is the sender's text.
         let isPlainASCIIName = lowered.allSatisfy {
             $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ":" || $0 == ".")
         }
-        if isPlainASCIIName, lowered.hasPrefix("data-") || lowered.hasPrefix("aria-") || lowered.hasPrefix("on") {
+        if isPlainASCIIName, lowered.hasPrefix("data-") || lowered.hasPrefix("aria-") {
             return name
         }
+        if Self.eventHandlerAttributes.contains(lowered) { return name }
         return maskText(name)
     }
 

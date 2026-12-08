@@ -166,4 +166,14 @@ final class MessageDebugRedactorTests: XCTestCase {
         XCTAssertFalse(style.contains("John") || style.contains("1234"), style)
         XCTAssertTrue(style.hasPrefix("<style>"), style)
     }
+
+    /// Revert-check: the quoted-string branch of `MessageDebugRedactor.redactCSS`.
+    func testRedactCSS_quotedURLOutsideURLFunction_isRedacted() {
+        let output = MessageDebugRedactor().redactCSS(
+            "a{background-image:-webkit-image-set('https://track.example.com/open?uid=8812' 1x);font-family:'Helvetica Neue'}"
+        )
+        XCTAssertFalse(output.contains("track.example") || output.contains("8812"), output)
+        XCTAssertTrue(output.contains("'https://redacted.invalid/redacted' 1x"), output)
+        XCTAssertTrue(output.contains("'Helvetica Neue'"), output)
+    }
 }

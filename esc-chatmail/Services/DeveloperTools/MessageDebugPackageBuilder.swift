@@ -301,7 +301,7 @@ enum MessageDebugPackageBuilder {
             // The rendered stage is read through the reader's local-only preparation, which
             // answers nothing where it refuses the HTML; the reader would then try a recovery
             // and otherwise show the plain text.
-            findings.append("The reader's preparation refused the stored HTML (the meaningful-content or quality checks); the reader would try a recovery from Gmail and otherwise show plain text.")
+            findings.append("The reader's first preparation of the stored HTML gave nothing (the meaningful-content or quality checks, or a closed cache): \(MessageDebugInspector.readerFallbackNote).")
         } else if snapshot.renderedHTML == nil {
             findings.append("The reader produced no document for this message.")
         }

@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// A native, read-only source viewer: monospaced, highlighted (`SourceSyntaxHighlighter`), with
 /// line numbers, search, horizontal scrolling or line wrapping, Copy All and Share.
@@ -28,6 +29,7 @@ struct SourceCodeViewer: View {
     @State private var currentMatchIndex = 0
     @State private var didCopy = false
     @State private var isConfirmingShare = false
+    @State private var isConfirmingCopy = false
     @State private var sharedFile: SharedFile?
 
     private var currentMatchLineID: Int? {
@@ -69,6 +71,19 @@ struct SourceCodeViewer: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(MessageDeveloperToolsCopy.shareSourceWarning)
+        }
+        .alert("Copy Source?", isPresented: $isConfirmingCopy) {
+            Button("Copy") {
+                // Kept on this device and for an hour at most.
+                UIPasteboard.general.setItems(
+                    [[UTType.plainText.identifier: fullText]],
+                    options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(3600)]
+                )
+                didCopy = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(MessageDeveloperToolsCopy.copySourceWarning)
         }
         .sheet(item: $sharedFile) { shared in
             ActivityShareSheet(items: [shared.url])
@@ -126,8 +141,9 @@ struct SourceCodeViewer: View {
             }
             .accessibilityLabel(wrapsLines ? "Turn off line wrapping" : "Wrap lines")
             Button {
-                UIPasteboard.general.string = fullText
-                didCopy = true
+                // Warned first, as Share is: the general pasteboard reaches other apps and,
+                // through Universal Clipboard, the user's other devices.
+                isConfirmingCopy = true
             } label: {
                 Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
             }

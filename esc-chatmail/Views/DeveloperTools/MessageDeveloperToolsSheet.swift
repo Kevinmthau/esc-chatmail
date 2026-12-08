@@ -145,6 +145,10 @@ enum MessageDeveloperToolsCopy {
     static let shareSourceWarning = """
         This file holds the email's content. Share it only with people or tools you trust with it.
         """
+    static let copySourceWarning = """
+        The whole source, with the email's content, goes on the pasteboard, where other apps on \
+        this device can read it. It stays on this device and is cleared after an hour.
+        """
 }
 
 /// A file handed to the share sheet, identified by its URL.
