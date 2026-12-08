@@ -11,6 +11,9 @@ enum MessageDebugError: LocalizedError, Equatable {
     case accountChanged
     /// The message has no HTML body to show.
     case noHTML
+    /// No body is on the device (evicted or lost): the reader would fetch it from Gmail and
+    /// write it back, and Developer Tools changes nothing it inspects.
+    case noStoredBody
 
     var errorDescription: String? {
         switch self {
@@ -18,6 +21,7 @@ enum MessageDebugError: LocalizedError, Equatable {
         case .notYetOnServer: return "This message has not reached Gmail yet, so there is no original to retrieve."
         case .accountChanged: return "The account changed while the message was being inspected."
         case .noHTML: return "This message has no HTML body."
+        case .noStoredBody: return "This message's body is not on the device. Open the message once to download it, then try again."
         }
     }
 }
@@ -40,7 +44,9 @@ struct MessageDebugRequest: Sendable {
 /// - the stored body: `CanonicalEmailContentLoader` with recovery off, so it reports what is on
 ///   the device rather than fetching a replacement;
 /// - the rendered document: `OriginalEmailSourceLoader.loadOriginalEmailSource`, the full-email
-///   reader's own loader and caches, and its base URL (`FullInteractiveEmailWebView.baseURL`).
+///   reader's own loader and caches, and its base URL (`FullInteractiveEmailWebView.baseURL`),
+///   asked only when the stored stage found a body on the device: that loader recovers a
+///   missing body from Gmail and writes it.
 ///
 /// Account work: the HTML boundary's generation is captured once before the first await and
 /// re-checked after every one; a change throws `MessageDebugError.accountChanged`, and nothing
@@ -149,15 +155,26 @@ final class MessageDebugInspector {
 
     /// The decoded HTML body part of the original message.
     func originalHTML(for request: MessageDebugRequest) async throws -> String {
+        let generation = try captureGeneration()
         let raw = try await rawMessage(for: request)
-        let parsed = await Task.detached(priority: .userInitiated) { RawMIMEMessage(data: raw.data) }.value
-        guard let part = parsed.htmlBodyPart else { throw MessageDebugError.noHTML }
-        return parsed.decodedText(of: part)
+        try requireCurrent(generation)
+        let html = await Task.detached(priority: .userInitiated) { () -> String? in
+            let parsed = RawMIMEMessage(data: raw.data)
+            return parsed.htmlBodyPart.map { parsed.decodedText(of: $0) }
+        }.value
+        try requireCurrent(generation)
+        guard let html else { throw MessageDebugError.noHTML }
+        return html
     }
 
-    /// The final document the reader renders.
+    /// The final document the reader renders. Only over a body already on the device: the
+    /// reader's loader recovers a missing one from Gmail and writes it (`allowRecovery`), which
+    /// would change what is being inspected.
     func renderedHTML(for request: MessageDebugRequest) async throws -> String {
         let generation = try captureGeneration()
+        let stored = await dependencies.loadStoredContent(request, generation)
+        try requireCurrent(generation)
+        guard stored != nil else { throw MessageDebugError.noStoredBody }
         let source = await dependencies.loadRenderedSource(request)
         try requireCurrent(generation)
         guard let source, source.presentation == .html, let html = source.html else {
@@ -193,9 +210,16 @@ final class MessageDebugInspector {
         try requireCurrent(generation)
         if stored == nil { errors.append("stored body: none on the device") }
 
-        let rendered = await dependencies.loadRenderedSource(request)
-        try requireCurrent(generation)
-        if rendered == nil { errors.append("rendered document: the reader's loader returned nothing (timeout or no content)") }
+        // The reader's loader recovers a missing body from Gmail and writes it; with no body on
+        // the device the rendered stage is left out rather than change what is inspected.
+        var rendered: OriginalEmailSource?
+        if stored != nil {
+            rendered = await dependencies.loadRenderedSource(request)
+            try requireCurrent(generation)
+            if rendered == nil { errors.append("rendered document: the reader's loader returned nothing (timeout or no content)") }
+        } else {
+            errors.append("rendered document: not loaded, because no body is on the device and the reader would fetch it from Gmail")
+        }
 
         let baseURL = rendered?.html.map {
             FullInteractiveEmailWebView.baseURL(message: nil, senderEmail: request.senderEmail, html: $0).absoluteString

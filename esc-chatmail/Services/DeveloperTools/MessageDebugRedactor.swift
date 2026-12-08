@@ -1,8 +1,8 @@
 import Foundation
 
 /// What the redacted debug report does to a message's content: it keeps the message's shape
-/// (tags, attributes, CSS, MIME structure, lengths of text runs, Content-IDs) and removes what
-/// says who or what it is about.
+/// (tags, attributes, CSS, MIME structure, lengths of text runs, Content-IDs not shaped like an
+/// address) and removes what says who or what it is about.
 ///
 /// - Text outside markup: letters become `x`/`X`, digits `0`; whitespace, punctuation and
 ///   character references are kept, so line breaking and layout stay close to the original.

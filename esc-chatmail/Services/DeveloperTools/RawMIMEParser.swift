@@ -56,7 +56,8 @@ struct RawMIMEPart: Equatable, Sendable {
     /// rule, and nothing inside a file is a body: never leave containers out (the deleted web
     /// port's `isAttachmentPart` did, and read an attached multipart's HTML as the body).
     var isAttachment: Bool {
-        if disposition == "attachment" { return true }
+        // `contains`, as sync's test reads the disposition.
+        if disposition?.contains("attachment") == true { return true }
         if let filename, !filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return false
     }

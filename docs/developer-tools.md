@@ -93,7 +93,7 @@ To find where the app diverges from the original, start with `diagnostics.json` 
 - **iOS only.** The Mac's message menu has no Developer Tools.
 - **The screenshot shows the chat, not the full-email reader.** It is the key window, captured about 0.6 s after the menu closes.
 - **`original.html` is read by `RawMIMEMessage`, an independent parser written for this report.** It is not the app's sync walk, so the two can disagree where a message is malformed, and that disagreement is itself a finding. The sync walk works from Gmail's `format=full` JSON, not from raw MIME.
-- **`rendered.html` comes from the reader's loader**, which a cache may serve. It is prepared for light appearance (`readerPreparedForDarkMode: false`).
+- **`rendered.html` comes from the reader's loader**, which a cache may serve. It is asked only when a body is on the device: that loader fetches a missing or evicted body from Gmail and writes it, which would change what is being inspected. View Rendered HTML says so, and the report leaves the stage out. It is prepared for light appearance (`readerPreparedForDarkMode: false`).
 - **Large sources are cut on screen**, at 2,000,000 characters, and lines are split at 1,000 characters. Share and Copy All take the whole file.
 - **The ZIP is stored, not compressed, and is not ZIP64.** Each entry is limited to 4 GB. Gmail caps a message at about 35 MB.
 - **A message still being sent has no original yet.** For an optimistic send awaiting its echo, the original cannot be retrieved: the report records why, and the other stages are still included.

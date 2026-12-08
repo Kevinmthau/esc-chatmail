@@ -117,18 +117,43 @@ final class MessageDebugInspectorTests: XCTestCase {
         XCTAssertEqual(snapshot.storedPlainText, "plain body", "The row's own text stands in for a missing stored body")
     }
 
+    /// With no body on the device the reader's loader would recover one from Gmail and write
+    /// it, so neither the rendered view nor the report's rendered stage asks it.
+    /// Revert-check: the `stored != nil` guards in `MessageDebugInspector.renderedHTML` and
+    /// `MessageDebugInspector.snapshot`.
+    func testRenderedStage_noStoredBody_neverAsksTheRecoveringLoader() async throws {
+        let rendered = Counter()
+        let inspector = MessageDebugInspector(
+            context: context,
+            dependencies: dependencies(loadRendered: { _ in rendered.increment(); return nil })
+        )
+
+        do {
+            _ = try await inspector.renderedHTML(for: Self.request())
+            XCTFail("Expected noStoredBody")
+        } catch let error as MessageDebugError {
+            XCTAssertEqual(error, .noStoredBody)
+        }
+        let snapshot = try await inspector.snapshot(for: Self.request(), environment: [:], screenshotPNG: nil)
+
+        XCTAssertEqual(rendered.value, 0)
+        XCTAssertNil(snapshot.renderedHTML)
+        XCTAssertTrue(snapshot.gatheringErrors.contains { $0.hasPrefix("rendered document: not loaded") })
+    }
+
     // MARK: - Helpers
 
     private func dependencies(
         fetch: @escaping @Sendable (String) async throws -> RawEmailMessage = { _ in throw URLError(.badURL) },
         capture: (@Sendable () -> HTMLContentAccountGeneration?)? = nil,
-        isCurrent: @escaping @Sendable (HTMLContentAccountGeneration) -> Bool = { _ in true }
+        isCurrent: @escaping @Sendable (HTMLContentAccountGeneration) -> Bool = { _ in true },
+        loadRendered: @escaping @Sendable (MessageDebugRequest) async -> OriginalEmailSource? = { _ in nil }
     ) -> MessageDebugInspector.Dependencies {
         let handler = handler!
         return MessageDebugInspector.Dependencies(
             fetchRawMessage: fetch,
             loadStoredContent: { _, _ in nil },
-            loadRenderedSource: { _ in nil },
+            loadRenderedSource: loadRendered,
             captureAccountGeneration: capture ?? { handler.captureAccountGeneration() },
             isAccountGenerationCurrent: isCurrent
         )

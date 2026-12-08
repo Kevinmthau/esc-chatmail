@@ -396,7 +396,7 @@ enum MessageDebugPackageBuilder {
         Pipeline:
         \(pipelineDescription.joined(separator: "\n"))
 
-        \(redacted ? "Redaction: text is masked (letters to x, digits to 0), URLs keep only their scheme and extension, addresses become redacted-N@example.invalid, and non-structural header values are removed. Structure, CSS and Content-IDs are kept." : "This report holds the full content of the email. Share it only with someone you trust with that email.")
+        \(redacted ? "Redaction: text is masked (letters to x, digits to 0), URLs keep only their scheme and extension, addresses become redacted-N@example.invalid, and non-structural header values are removed. Structure and CSS are kept; Content-IDs are kept unless shaped like an address, when they become the same placeholder wherever they appear." : "This report holds the full content of the email. Share it only with someone you trust with that email.")
         No OAuth token, API key or credential is included.
         """
     }
