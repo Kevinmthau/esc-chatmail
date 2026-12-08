@@ -285,13 +285,15 @@ enum MessageDebugPackageBuilder {
             rendering["baseURL"] = redactor?.redactURL(base) ?? base
         }
         object["rendering"] = rendering
-        if snapshot.renderedPresentation == "nativePlainText", originalHTML != nil {
-            findings.append("The reader shows plain text although the message has an HTML part (the meaningful-content or quality checks refused the HTML).")
-        }
         let renderedStageSkipped = snapshot.gatheringErrors.contains { $0.hasPrefix("rendered document: not loaded") }
         if renderedStageSkipped {
             findings.append("The rendered stage was not gathered: no HTML body file is on the device, and the reader would have fetched or written one.")
-        } else if snapshot.renderedHTML == nil, snapshot.renderedPresentation == nil {
+        } else if snapshot.renderedHTML == nil, snapshot.storedHTML != nil {
+            // The rendered stage is read through the reader's local-only preparation, which
+            // answers nothing where it refuses the HTML; the reader would then try a recovery
+            // and otherwise show the plain text.
+            findings.append("The reader's preparation refused the stored HTML (the meaningful-content or quality checks); the reader would try a recovery from Gmail and otherwise show plain text.")
+        } else if snapshot.renderedHTML == nil {
             findings.append("The reader produced no document for this message.")
         }
         if snapshot.storedHTML == nil, originalHTML != nil {

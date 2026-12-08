@@ -35,7 +35,8 @@ final class MessageDebugRedactor {
         "formaction", "xlink:href", "data-src", "data-original"
     ]
     private static let textAttributes: Set<String> = [
-        "alt", "title", "value", "placeholder", "aria-label", "label", "summary", "content"
+        "alt", "title", "value", "placeholder", "aria-label", "label", "summary", "content", "abbr",
+        "aria-description", "aria-roledescription", "aria-valuetext", "standby", "prompt"
     ]
     /// Attributes whose values describe layout or structure and are kept (URL-shaped values
     /// still go through `redactURL`, addresses through `redactAddresses`). Every other
@@ -48,7 +49,7 @@ final class MessageDebugRedactor {
         "span", "start", "frame", "rules", "hspace", "vspace", "scope", "xmlns", "version",
         "name", "for", "tabindex", "hidden", "html", "public", "system", "loading", "decoding", "referrerpolicy",
         "crossorigin", "sizes", "layout", "clear", "leftmargin", "topmargin", "marginwidth",
-        "marginheight", "text", "link", "vlink", "alink", "abbr", "axis", "char", "charoff",
+        "marginheight", "text", "link", "vlink", "alink", "axis", "char", "charoff",
         "compact", "noshade", "reversed", "scrolling", "frameborder", "allowfullscreen",
         "autoplay", "controls", "loop", "muted", "playsinline", "preload", "method", "enctype",
         "accept-charset", "autocomplete", "disabled", "readonly", "required", "checked",
@@ -175,6 +176,10 @@ final class MessageDebugRedactor {
         return value
     }
 
+    /// A URL with only its scheme and a short file extension kept. The scheme is read only at
+    /// the start of the value and only in its RFC 3986 form (`[a-z][a-z0-9+.-]*:`), so a
+    /// protocol-relative or relative URL, or text with a URL later in it, never has its start
+    /// copied out as a "scheme".
     func redactURL(_ url: String) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()
@@ -185,18 +190,35 @@ final class MessageDebugRedactor {
             return String(trimmed.prefix(4)) + redactContentID(String(trimmed.dropFirst(4)))
         }
         if lowered.hasPrefix("data:") {
-            let header = trimmed.prefix { $0 != "," }
-            return String(header) + ",REDACTED"
+            // The media type and whether it is base64; never its parameters or payload.
+            let header = lowered.dropFirst(5).prefix { $0 != "," }
+            let mediaType = String(header.prefix { $0 != ";" }.filter {
+                $0.isASCII && ($0.isLetter || $0.isNumber || "/+.-".contains($0))
+            })
+            let encoding = header.contains(";base64") ? ";base64" : ""
+            return "data:\(mediaType)\(encoding),REDACTED"
         }
         if lowered.hasPrefix("mailto:") { return "mailto:redacted@example.invalid" }
-        if lowered.hasPrefix("tel:") || lowered.hasPrefix("sms:") { return String(lowered.prefix { $0 != ":" }) + ":0" }
+        if lowered.hasPrefix("tel:") || lowered.hasPrefix("sms:") { return String(lowered.prefix(3)) + ":0" }
         let extensionSuffix = Self.pathExtensionSuffix(of: trimmed)
-        if let schemeEnd = lowered.range(of: "://") {
-            let scheme = lowered[..<schemeEnd.lowerBound]
-            return "\(scheme)://redacted.invalid/redacted\(extensionSuffix)"
-        }
         if lowered.hasPrefix("//") { return "//redacted.invalid/redacted\(extensionSuffix)" }
+        if let scheme = Self.leadingScheme(of: lowered) {
+            let rest = lowered.dropFirst(scheme.count + 1)
+            return rest.hasPrefix("//")
+                ? "\(scheme)://redacted.invalid/redacted\(extensionSuffix)"
+                : "\(scheme):redacted"
+        }
         return "redacted\(extensionSuffix)"
+    }
+
+    /// The scheme at the very start of `value` (`https`, `x-app`), or nil.
+    private static func leadingScheme(of value: String) -> String? {
+        guard let colon = value.firstIndex(of: ":") else { return nil }
+        let candidate = value[..<colon]
+        guard let first = candidate.first, first.isASCII, first.isLetter, candidate.count <= 32,
+              candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+.-".contains($0)) })
+        else { return nil }
+        return String(candidate)
     }
 
     private static func pathExtensionSuffix(of url: String) -> String {

@@ -108,4 +108,18 @@ final class MessageDebugRedactorTests: XCTestCase {
 
         XCTAssertEqual(output, "<p>Xxx xxxx&#64;x xX 0&nbsp;&amp;&mdash;</p>")
     }
+
+    /// Revert-check: `MessageDebugRedactor.leadingScheme` and the `//` check before it in
+    /// `redactURL` (the text before the first `://` used to be copied out as the scheme).
+    func testRedactURL_onlyALeadingSchemeIsKept() {
+        let redactor = MessageDebugRedactor()
+        let protocolRelative = redactor.redactURL("//tracker.example/u/john.smith@corp.com?next=https://x")
+        XCTAssertTrue(protocolRelative.hasPrefix("//redacted.invalid/redacted"), protocolRelative)
+        for gone in ["tracker", "john", "smith", "next"] {
+            XCTAssertFalse(protocolRelative.contains(gone), protocolRelative)
+        }
+        XCTAssertEqual(redactor.redactURL("Call John Smith at https://x"), "redacted")
+        XCTAssertEqual(redactor.redactURL("javascript:alert('John')"), "javascript:redacted")
+        XCTAssertEqual(redactor.redactURL("data:text/plain;name=John;base64,AAAA"), "data:text/plain;base64,REDACTED")
+    }
 }
