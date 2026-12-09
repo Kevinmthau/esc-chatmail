@@ -2120,6 +2120,121 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(EmailDOMQuoteRemover.isContactSignatureLine("o: 718 555-0100 report.docx"))
     }
 
+    // MARK: - WiseStamp signature (no wrapper class; a marker cell closes its table)
+
+    /// The shape of an Outlook reply carrying a WiseStamp signature (observed in a debug
+    /// package, 2026-12-09): the reply, then nested one-column tables for the name and title,
+    /// a 200 × 27 `cid:` wordmark, m:/a:/w:/e: rows, social links and a three-line promotion
+    /// ending in a linked "HERE", the `ws-id` marker row, WiseStamp's tracking pixel and
+    /// Outlook's quoted header.
+    private static func wiseStampReplyHTML(reply: String, markerCell: String) -> String {
+        let row = { (label: String, href: String, text: String) in
+            """
+            <tr><td nowrap="" width="200" style="padding-top:0;white-space:nowrap;width:200px;font-family:Arial;">\
+            <p style="margin:1px;line-height:99%;font-size:11px;color:#212121;"><span style="white-space:nowrap;">\
+            <span style="color:#131176;font-family:Arial;font-size:11px;font-weight:bold;">\(label)</span>&nbsp;\
+            <a href="\(href)" target="_blank" style="font-family:Arial;text-decoration:unset;" rel="nofollow noreferrer">\
+            <span style="line-height:120%;font-family:Arial;font-size:11px;color:#212121;white-space:nowrap;">\(text)</span></a></span></p></td></tr>
+            """
+        }
+        return """
+        <html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body dir="ltr">
+        <div style="font-family: Aptos, Calibri, Helvetica, sans-serif; font-size: 12pt;" class="elementToProof">\(reply)</div>
+        <div id="appendonsend"></div>
+        <div dir="ltr"><table style="direction:ltr;border-collapse:collapse;"><tbody>\
+        <tr><td style="font-size:0;height:12px;line-height:0;"></td></tr><tr><td>\
+        <table cellpadding="0" cellspacing="0" border="0" style="width:100%;" width="100%"><tbody><tr><td>\
+        <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-family:Arial;width:100%;"><tbody><tr>\
+        <td nowrap="" valign="top" style="padding:.01px;vertical-align:top;white-space:nowrap;">\
+        <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;"><tbody>\
+        <tr><td nowrap="" style="line-height:1.08;padding:.01px;font-family:Arial;white-space:nowrap;">\
+        <p style="margin:.1px;line-height:108.0%;font-size:13px;"><span style="font-weight:bold;">Avery Example</span><br>\
+        <span style="font-weight:bold;">Licensed Real Estate Salesperson</span></p></td></tr>
+        <tr><td style="padding:6.0px 0 0 0"><table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tbody><tr>\
+        <td align="left" valign="top" width="200" style="padding:.01px 6.0px 0.01px 1px;vertical-align:top;width:200px">\
+        <p style="margin:1px"><img border="0" src="cid:img_0000.png" height="27" width="200" alt="photo" \
+        style="width:200px;vertical-align:middle;height:27px;border:0;display:block;"></p></td></tr></tbody></table></td></tr>
+        <tr><td><table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tbody>\
+        \(row("m:", "tel:12125550100", "(212) 555-0100"))\
+        \(row("a:", "https://maps.google.com/?q=New York City", "New York City"))\
+        \(row("w:", "https://example.com", "example.com"))\
+        \(row("e:", "mailto:avery@example.com", "avery@example.com"))\
+        </tbody></table></td></tr>
+        <tr><td nowrap="" style="padding:0 0 0 0;white-space:nowrap;"><p style="margin:.1px;font-family:Arial;font-size:11px;color:#212121;">\
+        <a href="https://www.instagram.com/example" target="_blank"><span style="text-decoration:underline;">instagram</span></a>\
+        <span>&nbsp;|&nbsp;</span><a href="https://www.linkedin.com/company/example" target="_blank"><span>linkedin</span></a>\
+        <span>&nbsp;|&nbsp;</span><a href="https://www.youtube.com/example" target="_blank"><span>youtube</span></a>\
+        <span>&nbsp;|&nbsp;</span><a href="https://facebook.com/example" target="_blank"><span>facebook</span></a></p></td></tr>\
+        </tbody></table></td></tr>\
+        <tr><td height="0" style="height:0;line-height:1%;padding-top:0;font-size:1px;"></td></tr>\
+        <tr><td><table cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;width:100%;color:gray;"><tbody><tr>\
+        <td height="0" style="height:0;padding:0 8px 0 0;line-height:120%"><!-- Quill wysiwyg is adding a P tag so no need it here -->\
+        <p><b style="font-size:11px;color:rgb(0, 0, 0);">EXAMPLE. Star | $1M+ Producer 2025<br>The Most Followed Brand in the World<br>\
+        Want to know why everyone is selling with us? Watch </b><a href="https://player.example.com/playback/1.mp4" \
+        style="font-size:11px;color:rgb(0, 0, 0);" target="_blank">HERE</a></p></td></tr></tbody></table></td></tr>\
+        <tr><td height="0" style="height:0;line-height:1%;padding-top:0;font-size:1px;"></td></tr>\
+        </tbody></table></td></tr></tbody></table></td></tr>\
+        <tr>\(markerCell)</tr></tbody></table></div>\
+        <img src="https://tracy.srv.wisestamp.com/a1/px/wsid/AAAA.png" alt="__tpx__"><hr style="display:inline-block;width:98%" tabindex="-1">
+        <div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt" color="#000000">\
+        <b>From:</b> Jordan Example &lt;jordan@example.test&gt;<br><b>Sent:</b> Monday, December 7, 2026 10:03 PM<br>\
+        <b>To:</b> Avery Example &lt;avery@example.com&gt;<br><b>Subject:</b> Re: Access Thursday afternoon?</font><div>&nbsp;</div></div>
+        <div dir="auto"><div dir="ltr">Yep!&nbsp;</div></div>
+        </body></html>
+        """
+    }
+
+    private static let wiseStampMarkerCell = #"<td style="font-family:'ws-id 1';font-size:.01px;line-height:0;">&nbsp;</td>"#
+
+    func testRemoveQuotes_signatureMode_wiseStampSignatureBelowReply_isRemovedWithItsPixel() {
+        // Revert-check: removeSignatureWrappers' call of removeWiseStampSignatures (the
+        // promotion ending the signature stops the heuristic route, and the whole card stays).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.wiseStampReplyHTML(reply: "Thank you Jordan!", markerCell: Self.wiseStampMarkerCell),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertEqual(plainText(cleaned), "Thank you Jordan!", cleaned ?? "")
+        XCTAssertFalse(cleaned?.contains("<img") ?? true, "the wordmark and WiseStamp's pixel go with the signature")
+    }
+
+    func testRemoveQuotes_signatureMode_wiseStampSignatureAfterSignOff_keepsSignOffAndName() {
+        // Revert-check: removeWiseStampSignatures routing the table through removeSignatureContainer
+        // (a bare remove drops the name the wrapper route keeps after a typed sign-off).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.wiseStampReplyHTML(reply: "See you Thursday.</div><div>Best,", markerCell: Self.wiseStampMarkerCell),
+            mode: .quotedAndSignatures
+        )
+        let text = plainText(cleaned)
+        XCTAssertTrue(text.hasPrefix("See you Thursday."), text)
+        XCTAssertTrue(text.contains("Best,"), text)
+        XCTAssertTrue(text.contains("Avery Example"), text)
+        for removed in ["Licensed Real Estate Salesperson", "555-0100", "instagram", "Watch HERE", "Yep!"] {
+            XCTAssertFalse(text.contains(removed), "\(removed) left in: \(text)")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_wiseStampFontOnACellWithTextOrASibling_keepsTheTable() {
+        // HONEST SCOPE: nothing removes this table at HEAD either; it pins that the marker rule
+        // (isWiseStampMarkerCell) claims only an empty cell alone in its row.
+        for markerCell in [
+            #"<td style="font-family:'ws-id 1'">Fees are due Friday.</td>"#,
+            #"<td style="font-family:'ws-id 1'">&nbsp;</td><td>Fees are due Friday.</td>"#
+        ] {
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(
+                from: Self.wiseStampReplyHTML(reply: "Thank you Jordan!", markerCell: markerCell),
+                mode: .quotedAndSignatures
+            )
+            XCTAssertTrue(plainText(cleaned).contains("Fees are due Friday."), cleaned ?? "")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_imageFromAnotherHostNamingWiseStamp_isKept() {
+        // HONEST SCOPE: passes at HEAD; pins that wiseStampHostPattern reads the host, not the path.
+        let html = #"<p>Here is the chart.</p><img src="https://cdn.example.test/wisestamp.com/chart.png" width="600" height="400">"#
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures) ?? ""
+        XCTAssertTrue(cleaned.contains("chart.png"), cleaned)
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
