@@ -132,6 +132,9 @@ class MessageProcessor: @unchecked Sendable {
         // ingest now gives the preview the repair already gave.
         try Task.checkCancellation()
         let classifiesRichContent = MessagePersister.richContentPrerunApplies(to: processedMessage)
+        let formatsSignOffLineBreaks = OwnTextSignOffPolicy.formatsSignOffLineBreaks(
+            isFromMe: processedMessage.headers.isFromMe
+        )
         var storedHTMLDerivation: ChatBubbleTextProcessingResult?
         let storedHTML = processedMessage.storedHTML
         func derivedFromStoredHTML() -> ChatBubbleTextProcessingResult {
@@ -140,7 +143,8 @@ class MessageProcessor: @unchecked Sendable {
             }
             let derived = Self.deriveHTMLChatPreviewAndVerdict(
                 from: storedHTML,
-                classifiesRichContent: classifiesRichContent
+                classifiesRichContent: classifiesRichContent,
+                formatsSignOffLineBreaks: formatsSignOffLineBreaks
             )
             storedHTMLDerivation = derived
             return derived
@@ -150,7 +154,8 @@ class MessageProcessor: @unchecked Sendable {
             plainText: content.plainText,
             snippet: gmailMessage.snippet,
             isOutgoingForward: processedMessage.headers.isFromMe &&
-                ForwardingHeuristics.isForwardedSubject(processedMessage.headers.subject)
+                ForwardingHeuristics.isForwardedSubject(processedMessage.headers.subject),
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks
         )
         if classifiesRichContent, let storedHTML {
             processedMessage.richContentPrerun = RichContentPrerun(
@@ -868,7 +873,8 @@ class MessageProcessor: @unchecked Sendable {
         htmlPreview: () -> String?,
         plainText: String?,
         snippet: String?,
-        isOutgoingForward: Bool = false
+        isOutgoingForward: Bool = false,
+        formatsSignOffLineBreaks: Bool
     ) -> String? {
         if isOutgoingForward {
             let outgoingForwardPreview = createOutgoingForwardChatPreviewText(
@@ -887,7 +893,8 @@ class MessageProcessor: @unchecked Sendable {
         if let plainPreview = processedChatPreviewText(
             content: plainText,
             inputKind: .plainText,
-            sanitizeRawEmailSource: true
+            sanitizeRawEmailSource: true,
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks
         ) {
             return plainPreview
         }
@@ -895,7 +902,8 @@ class MessageProcessor: @unchecked Sendable {
         return processedChatPreviewText(
             content: snippet,
             inputKind: .plainText,
-            sanitizeRawEmailSource: true
+            sanitizeRawEmailSource: true,
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks
         )
     }
 
@@ -908,14 +916,18 @@ class MessageProcessor: @unchecked Sendable {
     /// rich-content classifier's answer over the same cleanup
     /// (`RichContentClassifier.hasGenuineRichContentAfterCleanup`), from one
     /// pass of the cleanup chain. The preview does not depend on whether the
-    /// verdict is asked for.
+    /// verdict is asked for. `formatsSignOffLineBreaks` is false only for the
+    /// user's own mail (`OwnTextSignOffPolicy`); the repair's received rows
+    /// keep the default.
     static func deriveHTMLChatPreviewAndVerdict(
         from html: String?,
-        classifiesRichContent: Bool
+        classifiesRichContent: Bool,
+        formatsSignOffLineBreaks: Bool = true
     ) -> ChatBubbleTextProcessingResult {
         ChatBubbleTextProcessor.htmlCompatibilityFallback(
             from: html,
-            classifyRichContent: classifiesRichContent
+            classifyRichContent: classifiesRichContent,
+            formatSignOffLineBreaks: formatsSignOffLineBreaks
         )
     }
 
@@ -942,22 +954,28 @@ class MessageProcessor: @unchecked Sendable {
         return (false, nil)
     }
 
+    /// `formatsSignOffLineBreaks` reaches the HTML and plain-text branches;
+    /// the auto-detect branch, which only legacy callers use, keeps the
+    /// default.
     private func processedChatPreviewText(
         content: String?,
         inputKind: ChatBubbleTextInputKind,
-        sanitizeRawEmailSource: Bool
+        sanitizeRawEmailSource: Bool,
+        formatsSignOffLineBreaks: Bool = true
     ) -> String? {
         let result: ChatBubbleTextProcessingResult
         switch inputKind {
         case .html:
             result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
                 from: content,
-                classifyRichContent: false
+                classifyRichContent: false,
+                formatSignOffLineBreaks: formatsSignOffLineBreaks
             )
         case .plainText:
             result = ChatBubbleTextProcessor.plainTextOnlyFallback(
                 from: content,
-                sanitizeRawEmailSource: sanitizeRawEmailSource
+                sanitizeRawEmailSource: sanitizeRawEmailSource,
+                formatSignOffLineBreaks: formatsSignOffLineBreaks
             )
         case .autoDetectHTML:
             result = ChatBubbleTextProcessor.legacyAutoDetectedFallback(
