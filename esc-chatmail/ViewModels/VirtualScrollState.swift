@@ -278,6 +278,15 @@ final class VirtualScrollState: ObservableObject {
     /// Saved deletions Core Data still reports among this context's pending deletions.
     /// IDs only, bounded to the context's deleted objects and dropped when observation stops.
     var committedMergedDeletionIDs: Set<NSManagedObjectID> = []
+    /// Gmail message ID to optimistic message ID for sync echoes whose
+    /// Message-ID Gmail replaced, learned from the change that swapped them
+    /// (`learnOutboundSendIdentityAliases`, `OutboundSendEchoIdentityPairing`)
+    /// and handed to every row mapping, so the echo keeps the optimistic
+    /// bubble's view. Kept for the transcript's life, across `cleanup()`, like
+    /// the views it keeps stable; IDs only, at most
+    /// `maxOutboundSendIdentityAliases`.
+    var outboundSendIdentityAliases: [String: String] = [:]
+    static let maxOutboundSendIdentityAliases = 256
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []

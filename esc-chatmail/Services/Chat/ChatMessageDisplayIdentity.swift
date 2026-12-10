@@ -16,6 +16,11 @@ import CoreData
 /// matches it), so keying the user's own sends by the optimistic ID that
 /// Message-ID encodes keeps one view across the swap, refreshed in place.
 ///
+/// Gmail does not always keep that header: a reply sent on 2026-12-10 came
+/// back as `<CALGRnD8…>`. For such an echo the transcript learns the optimistic
+/// ID from the change that swapped the rows (`OutboundSendEchoIdentityPairing`)
+/// and the mapper passes it here as `decodedOutboundSendID`.
+///
 /// View identity only. Caches and loaders stay keyed by `message.id` and the
 /// object ID under their captured account generations; never key a cache or a
 /// `VirtualScrollState` row lookup by this. The one `VirtualScrollState`

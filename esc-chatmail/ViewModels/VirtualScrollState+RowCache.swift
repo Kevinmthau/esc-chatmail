@@ -86,7 +86,7 @@ extension VirtualScrollState {
         request.relationshipKeyPathsForPrefetching = ["attachments"]
 
         let fetchedMessages = try viewContext.fetch(request).filter { !$0.isDeleted }
-        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo)
+        let fetchedRows = ChatMessageRowModelMapper.map(fetchedMessages, forwardMemo: forwardMemo, outboundSendIdentityAliases: outboundSendIdentityAliases)
         let resolvedRows: [NSManagedObjectID: ChatMessageRowModel] = Dictionary(
             uniqueKeysWithValues: zip(fetchedMessages, fetchedRows).map { message, row in
                 (message.objectID, row)
@@ -191,7 +191,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo, outboundSendIdentityAliases: outboundSendIdentityAliases)
         resolvedRowsByID[message.objectID] = row
         resolvedRowsByAbsoluteIndex[index] = row
         return row
@@ -259,7 +259,7 @@ extension VirtualScrollState {
             return nil
         }
 
-        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo)
+        let row = ChatMessageRowModelMapper.map(message, forwardMemo: forwardMemo, outboundSendIdentityAliases: outboundSendIdentityAliases)
         resolvedRowsByID[message.objectID] = row
         return row
     }
@@ -299,7 +299,7 @@ extension VirtualScrollState {
         // Fetch faults by ID so a missing store row never reaches the mapper.
         if let registered = viewContext.registeredObject(for: objectID) as? Message,
            !registered.isDeleted, !registered.isFault {
-            let row = ChatMessageRowModelMapper.map(registered, forwardMemo: forwardMemo)
+            let row = ChatMessageRowModelMapper.map(registered, forwardMemo: forwardMemo, outboundSendIdentityAliases: outboundSendIdentityAliases)
             resolvedRowsByID[objectID] = row
             return row
         }
