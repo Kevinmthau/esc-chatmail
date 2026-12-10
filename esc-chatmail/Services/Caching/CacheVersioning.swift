@@ -33,7 +33,10 @@ enum CacheVersioning {
     /// row that ends in the company's site is a contact row, and a wordmark logo on a row of
     /// its own between a signature's rows no longer keeps the signature
     /// (`EmailDOMQuoteRemover.isSignatureWordmark`).
-    static let chatPreviewDerivationVersion = "2026-12-08-signature-pronouns-wordmark-v1"
+    /// 2026-12-09: a WiseStamp signature, which has no wrapper class, is removed by the
+    /// `ws-id` marker cell that closes its table, with WiseStamp's tracking pixel
+    /// (`EmailDOMQuoteRemover.removeWiseStampSignatures`).
+    static let chatPreviewDerivationVersion = "2026-12-09-signature-wisestamp-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -72,7 +75,8 @@ enum CacheVersioning {
     /// period, and takes Assistant and Paralegal as titles, so more signatures leave the
     /// cleaned text the classifier measures; a phone row ending in the company's site and a
     /// wordmark between a signature's rows no longer keep a signature either.
-    static let richContentVerdictEpoch: Int16 = 9
+    /// 10: a WiseStamp signature table and its tracking pixel leave the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 10
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

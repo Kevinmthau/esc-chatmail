@@ -4,7 +4,8 @@ import SwiftSoup
 // Signature removal — two coupled passes that share sign-off / name-line
 // detection, so they live in one file:
 //   1. Signature wrappers — remove gmail_signature / ms-outlook-signature /
-//      .signature containers, preserving a bare sign-off (+ name) line.
+//      .signature containers and WiseStamp's marker-closed tables, preserving a
+//      bare sign-off (+ name) line.
 //   2. Signature text markers — truncate at "Sent from my iPhone" / "Sent from
 //      Outlook", confidentiality / wire-fraud boilerplate, and trailing
 //      contact-card signatures detected heuristically.
@@ -37,18 +38,68 @@ extension EmailDOMQuoteRemover {
         for selector in signatureWrapperSelectors {
             let elements = try document.select(selector)
             for element in elements.array() {
-                var replacement = preservedSignOffHTML(fromSignatureElement: element)
-                if replacement.isEmpty {
-                    replacement = preservedNameAfterOutsideSignOffHTML(forSignatureElement: element, in: document)
-                }
-                if replacement.isEmpty {
-                    try element.remove()
-                } else {
-                    try element.before(replacement)
-                    try element.remove()
-                }
+                try removeSignatureContainer(element, in: document)
             }
         }
+        try removeWiseStampSignatures(in: document)
+    }
+
+    private static func removeSignatureContainer(_ element: Element, in document: Document) throws {
+        var replacement = preservedSignOffHTML(fromSignatureElement: element)
+        if replacement.isEmpty {
+            replacement = preservedNameAfterOutsideSignOffHTML(forSignatureElement: element, in: document)
+        }
+        if replacement.isEmpty {
+            try element.remove()
+        } else {
+            try element.before(replacement)
+            try element.remove()
+        }
+    }
+
+    // MARK: - WiseStamp signatures
+
+    /// WiseStamp (a signature generator) has no wrapper class. It ends its outermost signature
+    /// table with a row of its own holding one empty cell styled `font-family:'ws-id …'` (the
+    /// signature's ID, drawn at 0.01px), and sends a tracking pixel from its own host after the
+    /// table. Observed in a debug package (2026-12-09): an Outlook reply whose signature (name,
+    /// title, a wordmark, m:/a:/w:/e: rows, social links and a three-line promotion ending in a
+    /// "Watch HERE" link) stayed in the bubble, because the heuristic route starts from the
+    /// last line and a promotion is neither a contact nor a tail line.
+    private static let wiseStampMarkerStylePattern = try? NSRegularExpression(
+        pattern: #"(?:^|;)\s*font-family\s*:\s*['"]?ws-id\s"#, options: [.caseInsensitive]
+    )
+
+    private static let wiseStampHostPattern = try? NSRegularExpression(
+        pattern: #"^https?://(?:[a-z0-9-]+\.)*wisestamp\.com(?:[/:?#]|$)"#, options: [.caseInsensitive]
+    )
+
+    /// Removes the table a WiseStamp marker cell closes, as the wrapper route removes a wrapper
+    /// (a sign-off and name the author typed just above it are kept), and every image served from
+    /// WiseStamp's host. The marker must be the only cell of its row and hold no text or element,
+    /// so a cell that merely names the font in an authored table does not claim it.
+    private static func removeWiseStampSignatures(in document: Document) throws {
+        for cell in try document.select("td[style*=ws-id]").array() {
+            // A marker inside a table an earlier marker already removed is gone with it.
+            guard isWiseStampMarkerCell(cell),
+                  let row = cell.parent(), row.tagNameNormal() == "tr",
+                  let table = signatureAncestor(of: row, tags: ["table"]),
+                  signatureAncestor(of: table, tags: ["body"]) != nil else { continue }
+            try removeSignatureContainer(table, in: document)
+        }
+        for image in try document.select("img[src]").array() {
+            let source = ((try? image.attr("src")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if matchesPattern(wiseStampHostPattern, in: source) { try image.remove() }
+        }
+    }
+
+    private static func isWiseStampMarkerCell(_ cell: Element) -> Bool {
+        guard matchesPattern(wiseStampMarkerStylePattern, in: (try? cell.attr("style")) ?? ""),
+              cell.children().isEmpty(),
+              let row = cell.parent(),
+              row.children().array().filter({ ["td", "th"].contains($0.tagNameNormal()) }).count == 1 else { return false }
+        let text = ((try? cell.text()) ?? "").replacingOccurrences(of: "\u{00a0}", with: " ")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Vendor wrappers often start at the name while the author typed the sign-off
