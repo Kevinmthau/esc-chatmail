@@ -912,4 +912,91 @@ final class ChatBottomInsetPolicyTests: XCTestCase {
         XCTAssertEqual(state.owedKeyboardShift, 274)
         XCTAssertEqual(state.outstandingKeyboardShift, 301)
     }
+
+    // MARK: - Send shrink hold
+
+    // HONEST SCOPE: the policy only. The hold's wiring in `ChatMessagesView`
+    // (`beginReplyBarShrinkHoldForSend`, its release in the send's persistence
+    // callback, its `defer` and its timeout) has no unit seam, as the suite's
+    // header says of the other wiring.
+
+    /// A three-line draft's bar collapsing to one line after Send, keyboard up.
+    private var threeLineDraft: Components {
+        Components(replyBarHeight: replyBarHeight + 44, keyboardOffset: keyboardOffset)
+    }
+
+    /// Revert-check: `ChatBottomInsetPolicy.heldSendShrinkInset` answering nil
+    /// (the spacer then shrinks a frame after the tap and the content drops
+    /// before the bubble exists).
+    func testHeldSendShrinkInset_replyBarCollapseDuringSend_keepsTheSpacer() {
+        XCTAssertEqual(
+            ChatBottomInsetPolicy.heldSendShrinkInset(
+                from: threeLineDraft,
+                to: keyboardShown,
+                appliedInset: threeLineDraft.inset,
+                holdsForSend: true,
+                isTranscriptRevealed: true
+            ),
+            threeLineDraft.inset
+        )
+    }
+
+    /// A second shrink step (the "Replying to" row clearing) after the first
+    /// was held still keeps the height the spacer has, not the step's own
+    /// starting point.
+    func testHeldSendShrinkInset_secondShrinkStep_keepsTheAppliedInset() {
+        let collapsedWithoutRow = Components(replyBarHeight: replyBarHeight - 20, keyboardOffset: keyboardOffset)
+        XCTAssertEqual(
+            ChatBottomInsetPolicy.heldSendShrinkInset(
+                from: keyboardShown,
+                to: collapsedWithoutRow,
+                appliedInset: threeLineDraft.inset,
+                holdsForSend: true,
+                isTranscriptRevealed: true
+            ),
+            threeLineDraft.inset
+        )
+    }
+
+    func testHeldSendShrinkInset_noSendInFlight_appliesAsUsual() {
+        XCTAssertNil(ChatBottomInsetPolicy.heldSendShrinkInset(
+            from: threeLineDraft,
+            to: keyboardShown,
+            appliedInset: threeLineDraft.inset,
+            holdsForSend: false,
+            isTranscriptRevealed: true
+        ))
+    }
+
+    func testHeldSendShrinkInset_hiddenTranscript_appliesAsUsual() {
+        XCTAssertNil(ChatBottomInsetPolicy.heldSendShrinkInset(
+            from: threeLineDraft,
+            to: keyboardShown,
+            appliedInset: threeLineDraft.inset,
+            holdsForSend: true,
+            isTranscriptRevealed: false
+        ))
+    }
+
+    /// A keyboard hide during a send keeps its own animated shrink.
+    func testHeldSendShrinkInset_keyboardHideDuringSend_appliesAsUsual() {
+        XCTAssertNil(ChatBottomInsetPolicy.heldSendShrinkInset(
+            from: keyboardShown,
+            to: keyboardHidden,
+            appliedInset: keyboardShown.inset,
+            holdsForSend: true,
+            isTranscriptRevealed: true
+        ))
+    }
+
+    /// Growth during a send (the reader typing again) is never held back.
+    func testHeldSendShrinkInset_replyBarGrowthDuringSend_appliesAsUsual() {
+        XCTAssertNil(ChatBottomInsetPolicy.heldSendShrinkInset(
+            from: keyboardShown,
+            to: threeLineDraft,
+            appliedInset: keyboardShown.inset,
+            holdsForSend: true,
+            isTranscriptRevealed: true
+        ))
+    }
 }

@@ -99,6 +99,13 @@ struct ChatMessagesView: View {
     /// the spacer reads it: the initial-load overlays pad by the inset `body`
     /// computes live, which that policy's hidden branch relies on.
     @State private var transcriptBottomInset: CGFloat = 1
+    /// A reply of this chat is between its tap and its bubble's publish, so a
+    /// reply-bar shrink keeps the spacer where it was
+    /// (`ChatBottomInsetPolicy.heldSendShrinkInset`).
+    @State private var holdsReplyBarShrinkForSend = false
+    /// Which hold a timeout belongs to, so an earlier send's timeout never
+    /// releases a later send's hold.
+    @State private var replyBarShrinkHoldGeneration: UInt64 = 0
     @State private var transcriptOffsetShiftRequest: ChatTranscriptOffsetShifter.Request?
     @State private var transcriptShiftTracking = ChatTranscriptOffsetShifter.Tracking()
     @State private var isBottomAnchorVisible = false
@@ -721,13 +728,21 @@ struct ChatMessagesView: View {
             focus: isTextFieldFocused,
             style: composerStyle
         ) {
+            // Before `sendReply`, which empties the field in its first turn.
+            let shrinkHold = beginReplyBarShrinkHoldForSend()
             let anchorIntent = coordinator.beginLocalReplySend()
-            defer { coordinator.endLocalReplySend(anchorIntent) }
+            defer {
+                releaseReplyBarShrinkHold(shrinkHold)
+                coordinator.endLocalReplySend(anchorIntent)
+            }
             var persistedOptimisticMessageObjectID: NSManagedObjectID?
             let result = await viewModel.sendReply(
                 onOptimisticMessagePersisted: { optimisticResult in
                     persistedOptimisticMessageObjectID =
                         optimisticResult.optimisticMessageObjectID
+                    // The bubble is published in this turn: give the spacer
+                    // its shrink before the anchoring below scrolls to it.
+                    releaseReplyBarShrinkHold(shrinkHold)
                     coordinator.handleReplyOptimisticMessagePersisted(
                         targetMessageID: optimisticResult.optimisticMessageObjectID,
                         anchorIntent: anchorIntent,
@@ -871,6 +886,39 @@ struct ChatMessagesView: View {
         )
     }
 
+    /// Starts holding reply-bar shrinks for a send
+    /// (`ChatBottomInsetPolicy.heldSendShrinkInset`) and arms its timeout.
+    /// Returns the hold's generation, which the caller passes back to
+    /// `releaseReplyBarShrinkHold`.
+    private func beginReplyBarShrinkHoldForSend() -> UInt64 {
+        replyBarShrinkHoldGeneration &+= 1
+        let generation = replyBarShrinkHoldGeneration
+        holdsReplyBarShrinkForSend = isTranscriptRevealed
+        Task { @MainActor in
+            try? await Task.sleep(for: ChatBottomInsetPolicy.sendShrinkHoldTimeout)
+            releaseReplyBarShrinkHold(generation)
+        }
+        return generation
+    }
+
+    /// Ends the hold `generation` began, if it is still the current one, and
+    /// gives the spacer any shrink held meanwhile, in the transaction the
+    /// shrink would have had (`SpacerTransition.inherited`).
+    private func releaseReplyBarShrinkHold(_ generation: UInt64) {
+        guard generation == replyBarShrinkHoldGeneration,
+              holdsReplyBarShrinkForSend else {
+            return
+        }
+        holdsReplyBarShrinkForSend = false
+        let inset = ChatBottomInsetPolicy.Components(
+            replyBarHeight: replyBarHeight,
+            keyboardOffset: keyboardAvoidanceOffset()
+        ).inset
+        if transcriptBottomInset - inset > ChatBottomInsetPolicy.changeTolerance {
+            transcriptBottomInset = inset
+        }
+    }
+
     /// Applies a bottom-inset change (keyboard, "Replying to" row, wrapped
     /// draft lines, attachment strip) to the transcript spacer and scrolls the
     /// transcript so the content above the composer stays where it was
@@ -881,6 +929,26 @@ struct ChatMessagesView: View {
         to newComponents: ChatBottomInsetPolicy.Components,
         proxy: ScrollViewProxy
     ) {
+        if let heldInset = ChatBottomInsetPolicy.heldSendShrinkInset(
+            from: oldComponents,
+            to: newComponents,
+            appliedInset: transcriptBottomInset,
+            holdsForSend: holdsReplyBarShrinkForSend,
+            isTranscriptRevealed: isTranscriptRevealed
+        ) {
+            // A reply-bar shrink is never compensated by a shift, so there is
+            // nothing more to do until the hold is released.
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView bottom inset \(oldComponents.inset)->\(newComponents.inset) held at \(heldInset) for a send",
+                category: .ui
+            )
+            return
+        }
+        // Anything else ends the hold: the change below applies the inset
+        // whole, held shrink included.
+        holdsReplyBarShrinkForSend = false
         let newInset = newComponents.inset
         switch ChatBottomInsetPolicy.spacerTransition(
             from: oldComponents,
