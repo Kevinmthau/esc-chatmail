@@ -779,7 +779,10 @@ extension VirtualScrollState {
 
         let learned = OutboundSendEchoIdentityPairing.aliases(
             deletedOptimisticRows: deletedOptimisticIDs.map {
-                .init(optimisticMessageID: $0, gmailMessageID: gmailMessageIDsByOptimisticID[$0])
+                OutboundSendEchoIdentityPairing.DeletedOptimisticRow(
+                    optimisticMessageID: $0,
+                    gmailMessageID: gmailMessageIDsByOptimisticID[$0]
+                )
             },
             insertedEchoMessageIDs: insertedEchoMessageIDs
         )
