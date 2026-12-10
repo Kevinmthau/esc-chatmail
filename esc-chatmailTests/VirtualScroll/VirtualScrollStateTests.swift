@@ -183,6 +183,72 @@ final class VirtualScrollStateTests: XCTestCase {
         XCTAssertTrue(state.committedMergedDeletionIDs.isEmpty)
     }
 
+    /// Gmail replaced the Message-ID on a reply sent from the iPhone
+    /// (2026-12-10: `<CALGRnD8…>` where the app wrote `<esc-…>`), so the echo
+    /// decodes to no optimistic ID. The transcript learns the pairing from the
+    /// merged save that swaps the rows, and the echo keeps the optimistic
+    /// bubble's identity: one view refreshed in place, not one animating out
+    /// while the other animates in. The optimistic row's mutation record is
+    /// deleted in the same save, as sync's consumption does, naming the echo's
+    /// Gmail ID.
+    /// Revert-check: the `learnOutboundSendIdentityAliases(in:)` call in
+    /// `VirtualScrollState.handleViewContextChange` (the echo's identity is
+    /// then `.message(objectID)`).
+    func testMergedEchoWithReplacedMessageID_keepsTheOptimisticRowsDisplayIdentity() async throws {
+        stack = TestCoreDataStack(storeKind: .sqlite)
+        viewContext = stack.makeMainQueueViewContext()
+        viewContext.automaticallyMergesChangesFromParent = true
+        let (conversation, _) = try makeConversationWithMessages(count: 4)
+        let stack = self.stack!
+        let state = VirtualScrollState(
+            conversationId: conversation.id.uuidString,
+            initialWindowPosition: .end,
+            viewContext: viewContext,
+            makeBackgroundContext: { stack.newBackgroundContext() }
+        )
+        defer { state.cleanup() }
+        await waitUntil { state.visibleMessages.count == 4 && !state.isLoadingMore }
+
+        let optimisticID = UUID().uuidString
+        let optimistic = makeMessage(id: optimisticID, date: 8, conversation: conversation)
+        optimistic.isFromMe = true
+        optimistic.messageId = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let record = OutboundSendMutationRecord(context: viewContext)
+        record.id = optimisticID
+        record.conversationId = conversation.id
+        record.createdAt = Date(timeIntervalSince1970: 8)
+        record.storeCommittedSend(GmailSendService.SendResult(messageId: "gmail-echo-id", threadId: "gmail-thread"))
+        try viewContext.obtainPermanentIDs(for: [optimistic, record])
+        try viewContext.save()
+        await waitUntil { state.visibleMessages.last?.objectID == optimistic.objectID && !state.isLoadingMore }
+        let optimisticIdentity = try XCTUnwrap(state.visibleMessages.last?.displayIdentity)
+        XCTAssertEqual(optimisticIdentity, .outboundSend(optimisticMessageID: optimisticID))
+
+        let originalID = optimistic.objectID
+        let recordID = record.objectID
+        let conversationObjectID = conversation.objectID
+        let background = stack.newBackgroundContext()
+        let echoID = try await background.perform {
+            let remoteConversation = try background.existingObject(with: conversationObjectID) as! Conversation
+            background.delete(try background.existingObject(with: originalID))
+            background.delete(try background.existingObject(with: recordID))
+            let echo = MessageBuilder().withId("gmail-echo-id")
+                .withSubject("Echo").withDate(Date(timeIntervalSince1970: 8))
+                .inConversation(remoteConversation).fromMe().build(in: background)
+            echo.messageId = "<CALGRnD8synthetic@mail.gmail.com>"
+            try background.save()
+            return echo.objectID
+        }
+        await waitUntil { state.visibleMessages.contains { $0.objectID == echoID } &&
+            !state.visibleMessages.contains { $0.objectID == originalID } && !state.isLoadingMore }
+        await state.taskManager.waitForCompletion(of: state.datasetReconcileTaskKey)
+
+        let echoRow = try XCTUnwrap(state.visibleMessages.first { $0.objectID == echoID })
+        XCTAssertEqual(echoRow.displayIdentity, optimisticIdentity)
+        XCTAssertFalse(echoRow.isAwaitingSyncEcho, "The echo is no optimistic row")
+        XCTAssertEqual(state.outboundSendIdentityAliases, ["gmail-echo-id": optimisticID])
+    }
+
     func testMergedEchoWithLocalDeletion_automaticReconciliationUsesViewContext() async throws {
         try await exerciseMergedEchoWithLocalDeletion(localDeletion: true, deferred: false)
     }

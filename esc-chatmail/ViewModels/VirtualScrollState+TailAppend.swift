@@ -131,7 +131,11 @@ extension VirtualScrollState {
         _ messages: [Message],
         to window: MessageWindow
     ) {
-        let appendedRows = ChatMessageRowModelMapper.map(messages, forwardMemo: forwardMemo)
+        let appendedRows = ChatMessageRowModelMapper.map(
+            messages,
+            forwardMemo: forwardMemo,
+            outboundSendIdentityAliases: outboundSendIdentityAliases
+        )
         let appendedMessageIDs = messages.map(\.objectID)
         // At the tail, so no row below; the row above stays the window's, or
         // a front trim drops a new one.

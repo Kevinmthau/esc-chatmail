@@ -139,9 +139,12 @@ enum ChatBubbleTextProcessor {
         }
     }
 
+    /// - Parameter formatSignOffLineBreaks: false for text the user wrote
+    ///   (`OwnTextSignOffPolicy`); every other caller keeps the default.
     static func htmlCompatibilityFallback(
         from html: String?,
-        classifyRichContent: Bool
+        classifyRichContent: Bool,
+        formatSignOffLineBreaks: Bool = true
     ) -> ChatBubbleTextProcessingResult {
         process(
             content: html,
@@ -149,16 +152,19 @@ enum ChatBubbleTextProcessor {
                 inputKind: .html,
                 sanitizeRawEmailSource: false,
                 decodeHTMLEntities: true,
-                formatSignOffLineBreaks: true,
+                formatSignOffLineBreaks: formatSignOffLineBreaks,
                 classifyRichContent: classifyRichContent
             )
         )
     }
 
+    /// - Parameter formatSignOffLineBreaks: false for text the user wrote
+    ///   (`OwnTextSignOffPolicy`); every other caller keeps the default.
     static func plainTextOnlyFallback(
         from text: String?,
         sanitizeRawEmailSource: Bool = true,
-        decodeHTMLEntities: Bool = true
+        decodeHTMLEntities: Bool = true,
+        formatSignOffLineBreaks: Bool = true
     ) -> ChatBubbleTextProcessingResult {
         process(
             content: text,
@@ -166,7 +172,7 @@ enum ChatBubbleTextProcessor {
                 inputKind: .plainText,
                 sanitizeRawEmailSource: sanitizeRawEmailSource,
                 decodeHTMLEntities: decodeHTMLEntities,
-                formatSignOffLineBreaks: true,
+                formatSignOffLineBreaks: formatSignOffLineBreaks,
                 classifyRichContent: false
             )
         )

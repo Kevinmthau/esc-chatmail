@@ -76,6 +76,9 @@ extension VirtualScrollState {
         guard Self.isRelevantChatContextChange(notification.userInfo) else { return }
         lastValidatedStoreSaveCount = nil
         viewContextChangeGeneration &+= 1
+        // Before anything below maps a row of this change: the echo's first
+        // mapping must already carry the optimistic bubble's identity.
+        learnOutboundSendIdentityAliases(in: notification)
 
         let insertedMessageIDs = visibleInsertedMessageIDsForCurrentConversation(
             in: notification
@@ -726,6 +729,76 @@ extension VirtualScrollState {
     /// Spam or Trash flag.
     func isVisibleInChat(_ message: Message) -> Bool {
         !SystemLabel.chatExcluded.contains(where: message.hasSystemLabel)
+    }
+
+    /// Learns from a change that replaced the user's optimistic reply with its
+    /// sync echo which Gmail message ID the echo has, where the echo's
+    /// Message-ID no longer names the send (`OutboundSendEchoIdentityPairing`
+    /// says why and how they pair).
+    ///
+    /// The deleted optimistic rows are read from this transcript's own cached
+    /// row models (`resolvedRowsByID`), never from the deleted objects, which
+    /// may be faults whose store rows are gone; a deleted mutation record is
+    /// read only where it is no fault.
+    func learnOutboundSendIdentityAliases(in notification: Notification) {
+        let deletedObjects = contextObjects(forKeys: [NSDeletedObjectsKey], in: notification)
+        let deletedOptimisticIDs = deletedObjects.compactMap { object -> String? in
+            guard object is Message,
+                  let row = resolvedRowsByID[object.objectID],
+                  row.isAwaitingSyncEcho else {
+                return nil
+            }
+            return row.id
+        }
+        guard !deletedOptimisticIDs.isEmpty else { return }
+
+        var gmailMessageIDsByOptimisticID: [String: String] = [:]
+        for object in deletedObjects {
+            guard let record = object as? OutboundSendMutationRecord,
+                  !record.isFault,
+                  let gmailMessageID = record.remoteCommittedGmailMessageID,
+                  !gmailMessageID.isEmpty else {
+                continue
+            }
+            gmailMessageIDsByOptimisticID[record.id] = gmailMessageID
+        }
+
+        let insertedEchoMessageIDs = Set(contextObjects(
+            forKeys: [NSInsertedObjectsKey],
+            in: notification
+        ).compactMap { object -> String? in
+            guard let message = object as? Message,
+                  !message.isDeleted,
+                  message.isFromMe,
+                  belongsToCurrentConversation(message),
+                  message.messageIdValue.flatMap(MimeBuilder.optimisticMessageID(from:)) == nil else {
+                return nil
+            }
+            return message.id
+        })
+
+        let learned = OutboundSendEchoIdentityPairing.aliases(
+            deletedOptimisticRows: deletedOptimisticIDs.map {
+                OutboundSendEchoIdentityPairing.DeletedOptimisticRow(
+                    optimisticMessageID: $0,
+                    gmailMessageID: gmailMessageIDsByOptimisticID[$0]
+                )
+            },
+            insertedEchoMessageIDs: insertedEchoMessageIDs
+        )
+        guard !learned.isEmpty else { return }
+        if outboundSendIdentityAliases.count + learned.count > Self.maxOutboundSendIdentityAliases {
+            // A row shown under a dropped alias takes its own identity at its
+            // next mapping: one remount of an old reply, no wrong row.
+            outboundSendIdentityAliases.removeAll()
+        }
+        outboundSendIdentityAliases.merge(learned) { _, new in new }
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "VirtualScroll paired \(learned.count) sync echo(es) with their optimistic rows conv=\(conversationId)",
+            category: .ui
+        )
     }
 
     func contextObjects(

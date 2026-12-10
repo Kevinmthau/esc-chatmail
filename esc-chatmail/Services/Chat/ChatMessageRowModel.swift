@@ -407,8 +407,12 @@ enum ChatMessageRowModelMapper {
     /// when the record fetch fails, where `OutboundSendDeliveryState.resolve`
     /// would `try?` the failure into a `.none` indistinguishable from "accepted".
     @MainActor
-    static func map(_ message: Message, forwardMemo: ForwardSummaryMemo = .current) -> ChatMessageRowModel {
-        map([message], forwardMemo: forwardMemo)[0]
+    static func map(
+        _ message: Message,
+        forwardMemo: ForwardSummaryMemo = .current,
+        outboundSendIdentityAliases: [String: String] = [:]
+    ) -> ChatMessageRowModel {
+        map([message], forwardMemo: forwardMemo, outboundSendIdentityAliases: outboundSendIdentityAliases)[0]
     }
 
     /// The optimistic message ID a row's RFC Message-ID encodes, decoded once
@@ -450,7 +454,8 @@ enum ChatMessageRowModelMapper {
         outboundSendDecoding: OutboundSendDecoding,
         outboundSendDeliveryState: OutboundSendDeliveryState,
         isConfirmedInGmail: Bool,
-        batchedSender: MessageParticipant?
+        batchedSender: MessageParticipant?,
+        aliasedOutboundSendID: String?
     ) -> ChatMessageRowModel {
         let senderParticipant = batchedSender ?? message.participants?
             .first(where: { $0.participantKind == .from })
@@ -540,9 +545,13 @@ enum ChatMessageRowModelMapper {
                 senderHeaderDisplayName: message.senderName,
                 attachmentSnapshots: attachments.map(\.bubbleSnapshot)
             ),
+            // An echo whose Message-ID Gmail replaced decodes to nothing; the
+            // transcript learned its optimistic ID from the swap
+            // (`OutboundSendEchoIdentityPairing`). Identity only: the echo is
+            // still no optimistic row (`isAwaitingSyncEcho`).
             displayIdentity: ChatMessageDisplayIdentity.resolve(
                 isFromMe: message.isFromMe,
-                decodedOutboundSendID: outboundSendDecoding.decodedOutboundSendID,
+                decodedOutboundSendID: outboundSendDecoding.decodedOutboundSendID ?? aliasedOutboundSendID,
                 objectID: message.objectID
             )
         )
@@ -611,9 +620,20 @@ enum ChatMessageRowModelMapper {
         return MessagePreviewText.compactListText(fallback)
     }
 
+    /// - Parameter outboundSendIdentityAliases: Gmail message ID to optimistic
+    ///   message ID, for the display identity of a sync echo whose Message-ID
+    ///   Gmail replaced (`OutboundSendEchoIdentityPairing`). Identity only.
     @MainActor
-    static func map(_ messages: [Message], forwardMemo: ForwardSummaryMemo = .current) -> [ChatMessageRowModel] {
-        map(messages, forwardMemo: forwardMemo) { context, optimisticMessageIDs in
+    static func map(
+        _ messages: [Message],
+        forwardMemo: ForwardSummaryMemo = .current,
+        outboundSendIdentityAliases: [String: String] = [:]
+    ) -> [ChatMessageRowModel] {
+        map(
+            messages,
+            forwardMemo: forwardMemo,
+            outboundSendIdentityAliases: outboundSendIdentityAliases
+        ) { context, optimisticMessageIDs in
             let request = OutboundSendMutationRecord.fetchRequest()
             request.predicate = NSPredicate(
                 format: "id IN %@",
@@ -631,6 +651,7 @@ enum ChatMessageRowModelMapper {
     static func map(
         _ messages: [Message],
         forwardMemo: ForwardSummaryMemo = .current,
+        outboundSendIdentityAliases: [String: String] = [:],
         fetchOutboundSendMutationRecords: (
             _ context: NSManagedObjectContext,
             _ optimisticMessageIDs: Set<String>
@@ -717,7 +738,10 @@ enum ChatMessageRowModelMapper {
                 // A non-optimistic row came from Gmail through sync.
                 isConfirmedInGmail: !isOptimistic ||
                     confirmedInGmailObjectIDs.contains(message.objectID),
-                batchedSender: batchedSenders[message.objectID]
+                batchedSender: batchedSenders[message.objectID],
+                aliasedOutboundSendID: message.isFromMe && decoding.decodedOutboundSendID == nil
+                    ? outboundSendIdentityAliases[message.id]
+                    : nil
             )
         }
     }

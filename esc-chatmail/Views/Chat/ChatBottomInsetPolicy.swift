@@ -31,7 +31,9 @@ import Foundation
 /// - Reply-bar shrink (a sent draft collapsing, a cleared "Replying to" row).
 ///   At the bottom the scroll view clamps the content down with the spacer.
 ///   Scrolled up, the freed space reveals newer content, and post-send
-///   anchoring owns the scroll after a send.
+///   anchoring owns the scroll after a send. A send's own collapse is held
+///   until its bubble is published (`heldSendShrinkInset`), so the clamp and
+///   the anchoring land in one turn instead of a drop and a climb.
 enum ChatBottomInsetPolicy {
     /// Inputs of the transcript's bottom inset. Tracked as components rather
     /// than a total so the policy can tell a keyboard-driven change from a
@@ -223,6 +225,54 @@ enum ChatBottomInsetPolicy {
         }
         return .inherited
     }
+
+    /// The spacer height to keep in place of a reply-bar shrink that lands
+    /// while a reply is between its tap and its bubble's publish, or nil where
+    /// the change applies as usual.
+    ///
+    /// Why: the composer empties in the tap's turn (`ChatViewModel.sendReply`),
+    /// a frame or two after which the reply bar measures shorter, while the
+    /// bubble is published only once the optimistic message is saved, several
+    /// frames later. At the bottom the scroll view clamped the content down
+    /// with the shrinking spacer, older messages slid into view at the top, and
+    /// post-send anchoring then scrolled back up to the new bubble: the drop
+    /// and climb seen after every send of a multi-line reply (2026-12 screen
+    /// recording). Held, the content stays where it was and the bubble lands in
+    /// the freed space; `ChatMessagesView` applies the held shrink in the turn
+    /// the bubble is published, before its anchoring scroll, or when the send
+    /// ends or `sendShrinkHoldTimeout` passes, whichever is first.
+    ///
+    /// Only a pure reply-bar shrink of a revealed transcript is held: a keyboard
+    /// change or any growth applies as usual (and ends the hold), and a hidden
+    /// transcript's changes stay `.immediate` (`spacerTransition`).
+    ///
+    /// - Parameters:
+    ///   - appliedInset: the spacer's current height, which an earlier held
+    ///     step may have left above `oldComponents.inset`.
+    ///   - holdsForSend: a reply of this chat is between its tap and its
+    ///     bubble's publish.
+    static func heldSendShrinkInset(
+        from oldComponents: Components,
+        to newComponents: Components,
+        appliedInset: CGFloat,
+        holdsForSend: Bool,
+        isTranscriptRevealed: Bool
+    ) -> CGFloat? {
+        guard holdsForSend,
+              isTranscriptRevealed,
+              abs(newComponents.keyboardOffset - oldComponents.keyboardOffset) <= changeTolerance,
+              newComponents.replyBarHeight < oldComponents.replyBarHeight - changeTolerance,
+              newComponents.inset < appliedInset - changeTolerance else {
+            return nil
+        }
+        return appliedInset
+    }
+
+    /// The longest a send holds the spacer (`heldSendShrinkInset`). An
+    /// optimistic save that waits longer (a queued gate, a busy store) gives
+    /// the shrink back and lets post-send anchoring scroll as before, rather
+    /// than leaving an empty band above the composer.
+    static let sendShrinkHoldTimeout: Duration = .milliseconds(750)
 
     /// Whether the transcript can be scrolled by these shifts at all.
     ///
