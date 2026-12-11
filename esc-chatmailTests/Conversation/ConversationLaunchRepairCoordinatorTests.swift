@@ -707,6 +707,44 @@ final class ConversationLaunchRepairCoordinatorTests: XCTestCase {
         XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey))
     }
 
+    // A list conversation stored before model 12, stuck on its first poster's name since others
+    // posted, goes back to its List-Id in the per-launch pass's own save, and the machine title
+    // the first half of the pass upgrades keeps the source that upgrade gave it.
+    // Revert-check: dropping the `classifyListConversationTitleSources` call from
+    // `repairListConversationTitles(lease:request:)` leaves the group on "Paul Baumgart".
+    func testRepairListConversationTitles_legacyGroupStuckOnFirstPoster_revertsToListIdInTheSave() async throws {
+        let machine = makeMachineTitledListConversation()
+        let group = ConversationBuilder()
+            .asList()
+            .withListId("offers.anodize.com")
+            .withDisplayName("Paul Baumgart")
+            .visible()
+            .build(in: viewContext)
+        for (index, sender) in [
+            ("paul@baumgart.example", "Paul Baumgart"),
+            ("francisco@tolmasky.example", "Francisco Tolmasky")
+        ].enumerated() {
+            MessageBuilder()
+                .withId("coordinator-group-\(index)")
+                .withSender(email: sender.0, name: sender.1)
+                .withDate(Date(timeIntervalSince1970: TimeInterval(100 + index)))
+                .inConversation(group)
+                .build(in: viewContext)
+        }
+        try viewContext.save()
+        let coordinator = makeCoordinator()
+
+        coordinator.repairListConversationTitles()
+        await coordinator.waitForListConversationTitleRepairCompletion()
+
+        let repairedGroup = try fetchConversation(group.objectID)
+        XCTAssertEqual(repairedGroup.displayName, "offers.anodize.com")
+        XCTAssertEqual(repairedGroup.listTitleSource, .listId)
+        let upgraded = try fetchConversation(machine.objectID)
+        XCTAssertEqual(upgraded.displayName, "Time Out")
+        XCTAssertEqual(upgraded.listTitleSource, .singleSender)
+    }
+
     // Revert-check: dropping `!stopsForDeviceState(.perLaunchRepair)` from the guard in `repairListConversationTitles` heals the title while the device is hot.
     func testRepairListConversationTitles_deviceHot_writesNothing_andRunsOnceItCools() async throws {
         let conversation = makeMachineTitledListConversation()

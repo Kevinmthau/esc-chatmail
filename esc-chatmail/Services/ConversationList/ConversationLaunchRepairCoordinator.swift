@@ -1117,7 +1117,21 @@ final class ConversationLaunchRepairCoordinator {
             // mirroring the failed-save path below.
             return false
         }
-        guard repairedCount > 0 else { return true }
+        // Then, on the same context and in the same save, the rows stored
+        // before model 12 get a title source, and a title stuck on one
+        // sender's name since a second person posted goes back to the List-Id
+        // (`ConversationDisplayNameSource`). After it, so a title the first
+        // pass just upgraded carries its source already. The store-trump
+        // policy above covers it too: a sync that saved a fresher title and
+        // source for a row meanwhile keeps them.
+        guard !Task.isCancelled,
+              let classifiedCount = await conversationManager.classifyListConversationTitleSources(in: context) else {
+            // A failed scan is not an empty one: leave the pass incomplete,
+            // and write nothing of the first pass's either.
+            await context.perform { context.rollback() }
+            return false
+        }
+        guard repairedCount > 0 || classifiedCount > 0 else { return true }
         // A refused lease or a failed save leaves the pass incomplete, so a
         // later runLaunchRepairsIfNeeded() can retry it this launch.
         guard !Task.isCancelled,
@@ -1127,7 +1141,7 @@ final class ConversationLaunchRepairCoordinator {
             return false
         }
         Log.info(
-            "Repaired \(repairedCount) identifier-derived list conversation titles",
+            "Repaired \(repairedCount) identifier-derived list conversation titles; recorded \(classifiedCount) list title sources",
             category: .conversation
         )
         return true

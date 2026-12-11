@@ -215,11 +215,20 @@ struct ConversationFactory {
         // A list title must never be derived from the first message's sender:
         // senders vary across posts. Prefer the List-Id display phrase and use
         // the normalized List-Id itself as a stable fallback for bare headers.
+        // The title's source is recorded with it, so the rollup can tell a
+        // listId placeholder it may upgrade to a single sender's name (and
+        // later undo) from a human phrase it must keep
+        // (`ConversationDisplayNameSource`).
         if let listId = identity.listId {
             let listTitle = identity.listTitle?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            conversation.displayName = listTitle.flatMap { $0.isEmpty ? nil : $0 }
-                ?? listId
+            if let phrase = listTitle.flatMap({ $0.isEmpty ? nil : $0 }) {
+                conversation.displayName = phrase
+                conversation.listTitleSource = .listPhrase
+            } else {
+                conversation.displayName = listId
+                conversation.listTitleSource = .listId
+            }
         }
         // New conversations start as active (not archived)
         conversation.archivedAt = nil

@@ -29,6 +29,7 @@ final class ConversationBuilder {
     private var inboxUnreadCount: Int32 = 0
     private var type: String = "personal"
     private var listId: String?
+    private var displayNameSource: ConversationDisplayNameSource?
     private var participants: [(person: Person, role: ParticipantRole)] = []
 
     // MARK: - Fluent Setters
@@ -143,6 +144,13 @@ final class ConversationBuilder {
         return self
     }
 
+    /// Sets where a list conversation's title came from (model 12). Left
+    /// unset, the row reads as one stored before model 12.
+    func withDisplayNameSource(_ source: ConversationDisplayNameSource) -> Self {
+        self.displayNameSource = source
+        return self
+    }
+
     /// Attaches a `ConversationParticipant` row linking the given person to
     /// the built conversation. The person must belong to the same context the
     /// conversation is built in.
@@ -175,6 +183,7 @@ final class ConversationBuilder {
         conversation.inboxUnreadCount = inboxUnreadCount
         conversation.type = type
         conversation.listId = listId
+        conversation.listTitleSource = displayNameSource
 
         for entry in participants {
             let participant = context.insertTestObject(ConversationParticipant.self)

@@ -15,6 +15,11 @@ extension Conversation {
     /// keeps the grouping key recoverable for debugging and future backfill.
     @NSManaged public var listId: String?
     @NSManaged public var displayName: String?
+    /// Where a list conversation's `displayName` came from: the raw value of a
+    /// `ConversationDisplayNameSource`, read and written through
+    /// `listTitleSource`. Nil on every other conversation, and on a list row
+    /// stored before model 12 until the per-launch repair classifies it.
+    @NSManaged public var displayNameSource: String?
     @NSManaged public var lastMessageDate: Date?
     @NSManaged public var snippet: String?
     @NSManaged public var pinned: Bool
@@ -40,6 +45,19 @@ extension Conversation {
         set {
             if type != newValue.rawValue {
                 type = newValue.rawValue
+            }
+        }
+    }
+
+    /// `displayNameSource` as its enum. An unknown stored raw value reads nil,
+    /// as an unclassified row does. The setter leaves the attribute alone when
+    /// the raw value is unchanged, as `conversationType`'s does: an equal-value
+    /// assignment still marks the row updated.
+    var listTitleSource: ConversationDisplayNameSource? {
+        get { displayNameSource.flatMap(ConversationDisplayNameSource.init(rawValue:)) }
+        set {
+            if displayNameSource != newValue?.rawValue {
+                displayNameSource = newValue?.rawValue
             }
         }
     }
