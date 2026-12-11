@@ -244,11 +244,32 @@ struct ChatMessagesView: View {
                         )
                     }
                 }
+                // The keyboard changes no viewport size: the transcript
+                // makes room for it with its trailing spacer
+                // (`ChatBottomInsetPolicy`), never a shorter frame.
+                .ignoresSafeArea(.keyboard, edges: .bottom)
 
+                // The composer alone keeps the keyboard's safe area, so it
+                // rides on the keyboard frame by frame, through a swipe-down
+                // dismissal too. It used to ignore the safe area and be lifted
+                // by `KeyboardResponder`'s height, which comes from keyboard
+                // notifications: UIKit posts none while a finger drags the
+                // keyboard down (`scrollDismissesKeyboard(.interactively)`),
+                // so the composer stayed where the open keyboard had put it,
+                // up to about 200pt above the keyboard, with the transcript
+                // showing in between. Those notifications also arrive a
+                // frame or two after the keyboard starts to move, so the
+                // keyboard covered the composer by up to about 130pt while it
+                // opened. Both measured on the iOS 27 simulator, in a probe
+                // app and in this view mounted in the test host with a UI
+                // test dragging the keyboard; with the safe area the reply
+                // field stayed at its 16pt above the keyboard in every frame
+                // of a show, a drag and a hide. The spacer
+                // still follows the notifications, so while the keyboard
+                // opens or closes the newest rows catch up with the composer
+                // instead of the keyboard catching up with it.
                 replyBarOverlay(proxy: proxy)
-                    .padding(.bottom, keyboardOffset)
             }
-            .ignoresSafeArea(.keyboard, edges: .bottom)
             .onAppear {
                 handleAppear(
                     proxy: proxy,
