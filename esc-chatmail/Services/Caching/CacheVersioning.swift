@@ -76,7 +76,9 @@ enum CacheVersioning {
     /// cleaned text the classifier measures; a phone row ending in the company's site and a
     /// wordmark between a signature's rows no longer keep a signature either.
     /// 10: a WiseStamp signature table and its tracking pixel leave the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 10
+    /// 11: a web page shared through Safari's Share ▸ Mail is rich however plain the page
+    /// (`SharedLinkPreviewBuilder.isSharedPage`), so it reaches its link card.
+    static let richContentVerdictEpoch: Int16 = 11
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

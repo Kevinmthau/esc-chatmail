@@ -260,3 +260,25 @@ struct BuildingNotificationPreviewModel: Equatable, Sendable {
     /// The unit the mail is addressed to, "4,5B".
     let unitLabel: String?
 }
+
+/// A web page shared through Safari's Share ▸ Mail (on the iPhone, the iPad and the Mac) as its
+/// summary card shows it: the page's picture, title, opening lines and site, as a messaging app
+/// draws a shared link. Built by `SharedLinkPreviewBuilder` from the mail alone; nothing is
+/// fetched from the page.
+struct SharedLinkPreviewModel: Equatable, Sendable {
+    /// The page's headline: the reader's title, else the page's own (`og:title`, its first
+    /// `h1`), else the mail's subject, which Safari fills with the page's title.
+    let title: String
+    /// The shared page's address, as the mail's first line gives it.
+    let pageURL: String
+    /// The site's own name where the page states one (`og:site_name`), else the page's host
+    /// without a leading "www.": "nytimes.com".
+    let sourceLabel: String
+    /// The page's opening paragraph, or its stated description.
+    let excerpt: String?
+    /// The page's lead picture, an absolute http(s) address; nil where it has none the card
+    /// can load.
+    let imageURL: String?
+    /// What the sender wrote above the shared page, if anything.
+    let note: String?
+}

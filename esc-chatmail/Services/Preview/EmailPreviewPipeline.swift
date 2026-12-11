@@ -72,6 +72,7 @@ enum EmailPreviewRenderModel: Equatable, Sendable {
     case transactional(TransactionalPreviewModel)
     case netlifyDeploy(NetlifyDeployPreviewModel)
     case buildingNotification(BuildingNotificationPreviewModel)
+    case sharedLink(SharedLinkPreviewModel)
     case html(HTMLPreviewPayload)
 }
 
@@ -86,6 +87,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
     private let transactionalPreviewBuilder: TransactionalPreviewBuilder
     private let netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder
     private let buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder
+    private let sharedLinkPreviewBuilder: SharedLinkPreviewBuilder
     private let renderedMessageCache: RenderedMessageCache
     /// Told when a fallback preview is about to be loaded, for tests that count them.
     private let fallbackWillLoad: @Sendable () -> Void
@@ -104,6 +106,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         transactionalPreviewBuilder: TransactionalPreviewBuilder = TransactionalPreviewBuilder(),
         netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder = NetlifyDeployPreviewBuilder(),
         buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder = BuildingLinkNotificationPreviewBuilder(),
+        sharedLinkPreviewBuilder: SharedLinkPreviewBuilder = SharedLinkPreviewBuilder(),
         renderedMessageCache: RenderedMessageCache = .shared,
         fallbackWillLoad: @escaping @Sendable () -> Void = {}
     ) {
@@ -115,6 +118,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         self.transactionalPreviewBuilder = transactionalPreviewBuilder
         self.netlifyDeployPreviewBuilder = netlifyDeployPreviewBuilder
         self.buildingLinkNotificationPreviewBuilder = buildingLinkNotificationPreviewBuilder
+        self.sharedLinkPreviewBuilder = sharedLinkPreviewBuilder
         self.renderedMessageCache = renderedMessageCache
         self.fallbackWillLoad = fallbackWillLoad
     }
@@ -245,6 +249,17 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             subject: request.subject
            ) {
             return .buildingNotification(model)
+        }
+
+        // A web page shared from Safari (Share ▸ Mail): the page's picture, title and opening
+        // lines as a link card, where the snapshot drew the whole article in tiny serif text.
+        // Decided on the mail's own structure, ahead of the classifier, as the cards above are.
+        if !request.isForwardedEmail,
+           let model = sharedLinkPreviewBuilder.buildPreview(
+            canonicalHTML: canonicalHTML,
+            subject: request.subject
+           ) {
+            return .sharedLink(model)
         }
 
         for route in Self.nativePreviewCardRoutes(

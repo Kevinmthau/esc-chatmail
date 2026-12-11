@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The text sizes, the date tile and the padding of the chat's cards, as a value: the email
 /// preview cards (calendar invite, reservation, newsletter, transactional, deploy, building
-/// notification), the
+/// notification, shared link), the
 /// forwarded-message card, the shared-document cards, the "Open original email" fallback and
 /// the attachment cards (document, PDF, video).
 ///
