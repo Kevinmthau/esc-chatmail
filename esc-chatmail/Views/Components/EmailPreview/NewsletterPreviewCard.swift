@@ -77,13 +77,35 @@ struct NewsletterPreviewCard: View {
     }
 }
 
-private struct NewsletterPreviewHeroImage: View {
+/// A card's remote picture over a tinted ground, loaded through `EmailPreviewCardImageLoader`:
+/// the newsletter card's hero, and the shared-link card's page picture.
+struct NewsletterPreviewHeroImage: View {
     let imageURL: String
     let displayMode: NewsletterPreviewHeroImageDisplayMode
+    /// Drawn while there is no picture and none is loading.
+    let placeholderSystemImage: String
+    /// Which part of a filled picture stays in view. The shared-link card keeps the top: a
+    /// news photo is mostly portrait, and its middle third cut a person off at the neck.
+    let fillAlignment: Alignment
 
     @State private var loadedImage: PlatformImage?
     @State private var isLoading = false
     @State private var activeImageURL: String?
+
+    /// Declared, not memberwise: under CI's Swift 6.3 the private state's initial values make
+    /// the memberwise initializer private, and the shared-link card builds this in another
+    /// file.
+    init(
+        imageURL: String,
+        displayMode: NewsletterPreviewHeroImageDisplayMode,
+        placeholderSystemImage: String = "newspaper.fill",
+        fillAlignment: Alignment = .center
+    ) {
+        self.imageURL = imageURL
+        self.displayMode = displayMode
+        self.placeholderSystemImage = placeholderSystemImage
+        self.fillAlignment = fillAlignment
+    }
 
     var body: some View {
         ZStack {
@@ -104,7 +126,7 @@ private struct NewsletterPreviewHeroImage: View {
                     .controlSize(.small)
                     .tint(.secondary)
             } else {
-                Image(systemName: "newspaper.fill")
+                Image(systemName: placeholderSystemImage)
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
@@ -124,6 +146,9 @@ private struct NewsletterPreviewHeroImage: View {
             Image(platformImage: image)
                 .resizable()
                 .scaledToFill()
+                // The zero minimums keep the frame at the card's size: with none, a frame
+                // takes a child taller than its proposal whole, and the picture centered.
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: fillAlignment)
         case .fit:
             VStack(spacing: 0) {
                 Image(platformImage: image)

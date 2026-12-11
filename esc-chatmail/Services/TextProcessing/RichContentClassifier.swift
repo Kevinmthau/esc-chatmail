@@ -22,6 +22,16 @@ enum RichContentClassifier {
         // person-to-person emails that contain a URL. Treat those blocks as non-rich to avoid routing
         // personal messages into the HTML preview path.
         let htmlForAnalysis = stripAppleRichLinkPreviews(from: html)
+
+        // A web page shared through Safari's Share ▸ Mail is a link the chat shows as its card
+        // (`SharedLinkPreviewBuilder`), however plain the page: by the counts below a share of
+        // a blog post read as a letter, and its bubble held the whole article as text. The same
+        // structural test the card's builder applies (one wrapper, outside quoted history, with
+        // a web address), which parses only HTML that names the wrapper's class.
+        if SharedLinkPreviewBuilder.isSharedPage(htmlForAnalysis) {
+            return true
+        }
+
         let lowercased = htmlForAnalysis.lowercased()
 
         // Always rich: video/iframe/embed/object (inline PDFs, videos, embedded content)
