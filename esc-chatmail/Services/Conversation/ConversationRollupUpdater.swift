@@ -798,6 +798,171 @@ struct ConversationRollupUpdater: Sendable {
         }
     }
 
+    /// What the per-launch repair makes of a list conversation stored before
+    /// model 12, which has no `listTitleSource`.
+    enum LegacyListTitleClassification: Equatable {
+        /// Record this source and keep the title.
+        case keep(ConversationDisplayNameSource)
+        /// The title is the From name of one of two or more senders who go
+        /// by different names: an upgrade the old rule could not undo. Go
+        /// back to the List-Id.
+        case resetToListId
+    }
+
+    /// Gives every list conversation stored before model 12 a
+    /// `listTitleSource`, and puts back the List-Id title of one stuck on a
+    /// single sender's name since a second person posted. Runs in the
+    /// per-launch list-title pass after
+    /// `repairIdentifierDerivedListConversationTitles`, on the same context
+    /// and in the same save (`ConversationLaunchRepairCoordinator`).
+    ///
+    /// Every candidate is classified, a newsletter included, not only the
+    /// stuck ones: a newsletter titled with its sender's name and left with
+    /// no source would get stuck the day a second sender posts. So after one
+    /// launch has saved, the scan finds nothing; a list conversation created
+    /// since has a source from `ConversationFactory`. A row with no title is
+    /// left unclassified, and is read again at the next launch.
+    ///
+    /// The senders are read with the bounded reader's grouped query on
+    /// SQLite, never by loading the messages: the first launch after the
+    /// update reads every list conversation in the mailbox, and a newsletter
+    /// can hold years of posts. Elsewhere (the in-memory test store) they are
+    /// walked.
+    /// - Returns: The number of conversations changed (a source recorded, a
+    ///   title put back, or both), or nil when the scan failed: a failed scan
+    ///   is not an empty one.
+    @MainActor
+    func classifyListConversationTitleSources(
+        in context: NSManagedObjectContext,
+        myEmail: String
+    ) async -> Int? {
+        await context.perform { () -> Int? in
+            let request = Conversation.fetchRequest()
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                ConversationPredicates.hasListId,
+                NSPredicate(format: "displayNameSource == nil")
+            ])
+            request.fetchBatchSize = 100
+            request.relationshipKeyPathsForPrefetching = ["participants", "participants.person"]
+
+            let fetched: [Conversation]
+            do {
+                fetched = try context.fetch(request)
+            } catch {
+                Log.error("Failed to fetch list conversations for title-source classification", category: .conversation, error: error)
+                return nil
+            }
+            // Read the source off the object too: the identifier-derived pass
+            // that ran first on this context may have stamped a row unsaved.
+            let candidates = fetched.filter { $0.conversationType == .list && $0.listTitleSource == nil }
+            guard !candidates.isEmpty else { return 0 }
+
+            let readsBounded = ConversationRollupBoundedReader.supportsBoundedReads(in: context)
+            let overlays = readsBounded ? ConversationRollupBoundedReader.overlays(in: context) : [:]
+            let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
+                .union([EmailNormalizer.normalize(myEmail)])
+
+            var changedCount = 0
+            for conversation in candidates {
+                let senders: ConversationSenderSummary = readsBounded
+                    ? Self.boundedSenders(of: conversation, overlay: overlays[conversation.objectID], in: context)
+                    : .walking(conversation.messages ?? [])
+                guard let classification = Self.legacyListTitleClassification(
+                    of: conversation,
+                    senders: senders,
+                    normalizedSelfAddresses: selfAddresses
+                ) else { continue }
+
+                switch classification {
+                case .keep(let source):
+                    conversation.listTitleSource = source
+                case .resetToListId:
+                    guard let listId = conversation.listId else { continue }
+                    conversation.displayName = listId
+                    conversation.listTitleSource = .listId
+                }
+                changedCount += 1
+            }
+            return changedCount
+        }
+    }
+
+    /// The legacy classification of one list conversation, or nil to leave it
+    /// unclassified (no title or no List-Id). Must be called on the
+    /// conversation's context queue.
+    ///
+    /// A title that is identifier-derived is the List-Id placeholder. A title
+    /// that is the From name of one of the list's non-self senders came from
+    /// the single-sender upgrade, or from a participant-derived title an
+    /// older build stored: kept for one sender (the newsletter), put back to
+    /// the List-Id for two or more. Anything else is kept as a phrase, as it
+    /// was before. HONEST SCOPE: no stored copy of the List-Id phrase exists,
+    /// so a real phrase that happens to equal one sender's From name, on a
+    /// list whose senders go by two or more names, is put back to the List-Id
+    /// too; and on a list with one sender (a newsletter whose phrase is its
+    /// From name) it is classified `.singleSender`, so it follows that
+    /// sender's renames and goes back to the List-Id if a sender under
+    /// another name ever posts.
+    static func legacyListTitleClassification(
+        of conversation: Conversation,
+        senders: ConversationSenderSummary,
+        normalizedSelfAddresses: Set<String>
+    ) -> LegacyListTitleClassification? {
+        guard let title = conversation.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty,
+              let listId = conversation.listId,
+              !listId.isEmpty else {
+            return nil
+        }
+        if ParsedListId.isIdentifierDerivedDisplayTitle(title, listId: listId) {
+            return .keep(.listId)
+        }
+
+        let senderEmails = senders.senderEmails.subtracting(normalizedSelfAddresses)
+        let headerNames = senders.headerDisplayNamesByEmail
+        var senderNames = Set<String>()
+        for email in senderEmails {
+            if let names = senders.candidatesByEmail[email] {
+                senderNames.formUnion(names.keys)
+            }
+        }
+        // The upgrade resolved the name with the participant row's stored
+        // name too (`singleSenderDisplayName`), and an older build's
+        // participant-derived title read that name alone.
+        for participant in conversation.participants ?? [] {
+            guard let person = participant.person else { continue }
+            let email = EmailNormalizer.normalize(person.email)
+            guard senderEmails.contains(email) else { continue }
+            if let stored = person.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty {
+                senderNames.insert(stored)
+            }
+            let resolved = PersonDisplayNameResolver.participantDisplayName(
+                email: email,
+                contactDisplayName: nil,
+                headerDisplayName: headerNames[email],
+                storedDisplayName: person.displayName
+            )
+            if resolved.isReal {
+                senderNames.insert(resolved.name)
+            }
+        }
+
+        let isSenderName = senderNames.contains { $0.caseInsensitiveCompare(title) == .orderedSame }
+        guard isSenderName else { return .keep(.listPhrase) }
+        // Two or more addresses that all go by one name are one sender to the
+        // title (a newsletter posting from a second address), as the rollup
+        // reads them (`sharedSenderDisplayName`).
+        if senderEmails.count >= 2,
+           sharedSenderDisplayName(
+               for: conversation,
+               normalizedSelfAddresses: normalizedSelfAddresses,
+               senders: senders
+           ) == nil {
+            return .resetToListId
+        }
+        return .keep(.singleSender)
+    }
+
     // MARK: - Private Helper Methods
 
     private func logRollupSnapshot(
@@ -828,7 +993,10 @@ struct ConversationRollupUpdater: Sendable {
     /// messages' From names, so on the bounded route a list conversation that
     /// keeps its stored title reads no sender at all (a walk has read the
     /// messages already). A walk passes `.walking(messages)`, a large
-    /// conversation the bounded reader's grouped query.
+    /// conversation the bounded reader's grouped query. The exception is a
+    /// `.singleSender` title, which is checked against its senders at every
+    /// rollup, so a large newsletter with one pays one grouped query each
+    /// time a run touches it.
     private func updateDisplayNameOnly(
         for conversation: Conversation,
         myEmail: String,
@@ -936,7 +1104,49 @@ struct ConversationRollupUpdater: Sendable {
         // opaque identifier. Upgrade it to the sender's From name once a single
         // distinct sender is known, so a newsletter shows its brand ("TBPN")
         // instead of provider metadata.
+        //
+        // That upgrade is recorded (`listTitleSource == .singleSender`) and
+        // undone: a single-sender title follows its sender's name while every
+        // distinct non-self sender goes by that one name, and goes back to the
+        // List-Id once senders under two names post. Before the source was
+        // recorded, the upgraded name no longer read as identifier-derived,
+        // the early return below kept it, and a discussion group stayed
+        // titled with its first poster's name for good. It goes back to the List-Id rather than a
+        // phrase: the upgrade only ever replaced an identifier-derived title,
+        // and no phrase is stored anywhere to go back to.
         if conversation.conversationType == .list {
+            if conversation.listTitleSource == .singleSender {
+                let summary = senderSummary()
+                // Every non-self sender goes by one real name (one address,
+                // or a newsletter that posts from a second address under its
+                // brand): follow it, so a rename flows through. Counting
+                // addresses alone sent such a newsletter back to its raw
+                // List-Id.
+                if let sharedName = Self.sharedSenderDisplayName(
+                    for: conversation,
+                    normalizedSelfAddresses: allSelfAddresses,
+                    senders: summary
+                ) {
+                    if conversation.displayName != sharedName {
+                        conversation.displayName = sharedName
+                    }
+                    return
+                }
+                // Two or more senders under different names (or one with no
+                // real name): a discussion, so back to the List-Id.
+                let distinctSenderCount = summary.senderEmails.subtracting(allSelfAddresses).count
+                if distinctSenderCount >= 2, let listId = conversation.listId {
+                    if conversation.displayName != listId {
+                        conversation.displayName = listId
+                    }
+                    conversation.listTitleSource = .listId
+                    return
+                }
+                // One sender with no real name, or none but the user: keep
+                // the title.
+                return
+            }
+
             let sanitizedStoredTitle = PersonDisplayNameResolver.sanitizedConversationDisplayNameHint(
                 conversation.displayName,
                 participantEmails: participantEmails
@@ -959,6 +1169,7 @@ struct ConversationRollupUpdater: Sendable {
                     if conversation.displayName != senderName {
                         conversation.displayName = senderName
                     }
+                    conversation.listTitleSource = .singleSender
                     return
                 }
 
@@ -1021,7 +1232,43 @@ struct ConversationRollupUpdater: Sendable {
               let senderEmail = distinctSenderEmails.first else {
             return nil
         }
+        return Self.resolvedSenderDisplayName(email: senderEmail, of: conversation, senders: senders)
+    }
 
+    /// The one real From name every distinct non-self sender of a list
+    /// conversation goes by, or nil when there is no such sender, when one
+    /// resolves no real name, or when two go by different names (compared
+    /// case-insensitively; the name of the first address in sorted order is
+    /// returned). With one sender it answers as `singleSenderDisplayName`.
+    /// A `.singleSender` title is kept while this answers, so a newsletter
+    /// that posts from a second address under its brand keeps its brand.
+    static func sharedSenderDisplayName(
+        for conversation: Conversation,
+        normalizedSelfAddresses: Set<String>,
+        senders: ConversationSenderSummary
+    ) -> String? {
+        let distinctSenderEmails = senders.senderEmails.subtracting(normalizedSelfAddresses).sorted()
+        var sharedName: String?
+        for email in distinctSenderEmails {
+            guard let name = resolvedSenderDisplayName(email: email, of: conversation, senders: senders) else {
+                return nil
+            }
+            if let sharedName {
+                guard sharedName.caseInsensitiveCompare(name) == .orderedSame else { return nil }
+            } else {
+                sharedName = name
+            }
+        }
+        return sharedName
+    }
+
+    /// One sender's resolved From name (its newest header name, else its
+    /// participant row's stored name), or nil when no real name resolves.
+    private static func resolvedSenderDisplayName(
+        email senderEmail: String,
+        of conversation: Conversation,
+        senders: ConversationSenderSummary
+    ) -> String? {
         let storedDisplayName = conversation.participants?
             .first { participant in
                 guard let person = participant.person else { return false }

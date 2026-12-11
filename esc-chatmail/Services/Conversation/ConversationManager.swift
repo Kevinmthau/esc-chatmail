@@ -159,6 +159,20 @@ final class ConversationManager: Sendable {
         )
     }
 
+    /// Records a title source on every list conversation stored before model
+    /// 12, and puts back the List-Id title of one stuck on a single sender's
+    /// name. Returns nil when the scan failed (see
+    /// `ConversationRollupUpdater.classifyListConversationTitleSources`).
+    @MainActor
+    func classifyListConversationTitleSources(
+        in context: NSManagedObjectContext
+    ) async -> Int? {
+        await rollupUpdater.classifyListConversationTitleSources(
+            in: context,
+            myEmail: currentUserEmail()
+        )
+    }
+
     /// Updates rollups for ALL conversations - expensive O(n*m) operation.
     @MainActor
     func updateAllConversationRollups(in context: NSManagedObjectContext) async {
