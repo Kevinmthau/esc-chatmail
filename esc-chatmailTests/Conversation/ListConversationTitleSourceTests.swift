@@ -127,6 +127,35 @@ final class ListConversationTitleSourceTests: XCTestCase {
         XCTAssertEqual(conversation.listTitleSource, .singleSender)
     }
 
+    // Revert-check: the `sharedSenderDisplayName` check at the top of the
+    // single-sender branch of `updateDisplayNameOnly`: counting addresses
+    // alone sends a newsletter that posts from a second address under its
+    // brand back to its raw List-Id.
+    func testUpdateDisplayNameOnly_singleSenderTitle_secondAddressSameName_keepsBrand() throws {
+        let conversation = ConversationBuilder()
+            .asList()
+            .withListId("morningbrew.example")
+            .withDisplayName("Morning Brew")
+            .withDisplayNameSource(.singleSender)
+            .build(in: context)
+        addPost(id: "brew-crew", from: "crew@morningbrew.example", name: "Morning Brew", at: 100, to: conversation)
+        addPost(id: "brew-news", from: "news@morningbrew.example", name: "Morning Brew", at: 200, to: conversation)
+        try context.save()
+
+        updater.updateDisplayNameOnly(for: conversation, myEmail: Self.myEmail)
+
+        XCTAssertEqual(conversation.displayName, "Morning Brew")
+        XCTAssertEqual(conversation.listTitleSource, .singleSender)
+
+        // A sender under another name is a discussion: back to the List-Id.
+        addPost(id: "brew-reader", from: "reader@example.com", name: "Dana Reader", at: 300, to: conversation)
+        try context.save()
+        updater.updateDisplayNameOnly(for: conversation, myEmail: Self.myEmail)
+
+        XCTAssertEqual(conversation.displayName, "morningbrew.example")
+        XCTAssertEqual(conversation.listTitleSource, .listId)
+    }
+
     // HONEST SCOPE: this pins behavior the change keeps (the early return for
     // a human title), so no hunk of this change makes it fail; routing a
     // `.listPhrase` title into the single-sender branch would.
@@ -154,7 +183,7 @@ final class ListConversationTitleSourceTests: XCTestCase {
     // MARK: - Creation
 
     // Revert-check: the `listTitleSource` stamps in `ConversationFactory.create`.
-    func testConversationFactory_recordsPhraseOrListIdSource() throws {
+    func testConversationFactory_phraseOrBareListId_recordsMatchingSource() throws {
         let phrased = makeConversationIdentity(
             from: [
                 MessageHeader(name: "From", value: "Bob <bob@example.com>"),
@@ -201,6 +230,27 @@ final class ListConversationTitleSourceTests: XCTestCase {
         XCTAssertEqual(again, 0, "a classified row is not a candidate again")
     }
 
+    // Revert-check: the `sharedSenderDisplayName` condition on
+    // `.resetToListId` in `legacyListTitleClassification`: resetting on the
+    // address count alone puts a newsletter that posts from two addresses
+    // under one brand back to its raw List-Id at the first launch.
+    func testClassifyListConversationTitleSources_twoAddressesOneName_keepsSingleSender() async throws {
+        let newsletter = ConversationBuilder()
+            .asList()
+            .withListId("morningbrew.example")
+            .withDisplayName("Morning Brew")
+            .build(in: context)
+        addPost(id: "legacy-brew-crew", from: "crew@morningbrew.example", name: "Morning Brew", at: 100, to: newsletter)
+        addPost(id: "legacy-brew-news", from: "news@morningbrew.example", name: "Morning Brew", at: 200, to: newsletter)
+        try context.save()
+
+        let changed = await updater.classifyListConversationTitleSources(in: context, myEmail: Self.myEmail)
+
+        XCTAssertEqual(changed, 1)
+        XCTAssertEqual(newsletter.displayName, "Morning Brew")
+        XCTAssertEqual(newsletter.listTitleSource, .singleSender)
+    }
+
     /// The same on a SQLite store, where production reads the senders with
     /// the bounded reader's grouped query instead of walking the messages.
     // Revert-check: `boundedSenders` in `classifyListConversationTitleSources`
@@ -223,7 +273,7 @@ final class ListConversationTitleSourceTests: XCTestCase {
     // `classifyListConversationTitleSources`' fetch catch: answering 0
     // instead makes a failed scan read as a clean one, and the launch pass
     // would latch its completion guard on it.
-    func testClassifyListConversationTitleSources_fetchFailureReturnsNil() async throws {
+    func testClassifyListConversationTitleSources_fetchFails_returnsNil() async throws {
         let failingContext = try FailingReadStore.makeFailingContext()
 
         let changed = await updater.classifyListConversationTitleSources(in: failingContext, myEmail: Self.myEmail)

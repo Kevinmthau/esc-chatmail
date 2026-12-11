@@ -26,7 +26,8 @@ enum ConversationDisplayNameSource: String, Sendable {
     case listId
     /// The From name of the list's one distinct non-self sender (the
     /// newsletter rule: "TBPN" instead of `tbpn.mail.beehiiv.com`). It
-    /// follows that sender's name while the list has one sender, and goes
-    /// back to the List-Id once a second one posts.
+    /// follows that sender's name while every non-self sender goes by one
+    /// name (a newsletter may post from a second address under its brand),
+    /// and goes back to the List-Id once senders under two names post.
     case singleSender
 }
