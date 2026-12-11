@@ -244,11 +244,50 @@ struct ChatMessagesView: View {
                         )
                     }
                 }
+                // The keyboard changes no viewport size: the transcript
+                // makes room for it with its trailing spacer
+                // (`ChatBottomInsetPolicy`), never a shorter frame.
+                .ignoresSafeArea(.keyboard, edges: .bottom)
 
+                // The composer alone keeps the keyboard's safe area, so it
+                // rides on the keyboard frame by frame, through a swipe-down
+                // dismissal too. It used to ignore the safe area and be lifted
+                // by `KeyboardResponder`'s height, which comes from keyboard
+                // notifications: UIKit posts none while a finger drags the
+                // keyboard down (`scrollDismissesKeyboard(.interactively)`),
+                // so the composer stayed where the open keyboard had put it,
+                // up to about 200pt above the keyboard, with the transcript
+                // showing in between. Those notifications also arrive a
+                // frame or two after the keyboard starts to move, so the
+                // keyboard covered the composer by up to about 130pt while it
+                // opened. Both measured on the iOS 27 simulator, in a probe
+                // app and in this view mounted in the test host with a UI
+                // test dragging the keyboard; with the safe area the reply
+                // field stayed at its 16pt above the keyboard in every frame
+                // of a show, a drag and a hide. The spacer
+                // still follows the notifications, so while the keyboard
+                // opens or closes the newest rows catch up with the composer
+                // instead of the keyboard catching up with it.
                 replyBarOverlay(proxy: proxy)
-                    .padding(.bottom, keyboardOffset)
+                    // The frame takes whatever height the composer is offered and
+                    // holds the bar at its bottom edge. Keeping the keyboard's safe
+                    // area, the composer is offered only the room between the
+                    // navigation bar and the keyboard: about 100pt in landscape on
+                    // an iPhone 17 Pro, which a bar with an attachment strip, or at
+                    // an accessibility text size, cannot shrink to. Without the
+                    // frame such a bar made this ZStack taller than what it was
+                    // offered, and a view taller than its room is centred on it:
+                    // half of what the bar lacked went under the keyboard, the
+                    // field and Send with it. Measured in this view mounted in the
+                    // test host on the iOS 27.0 simulator, landscape, keyboard up:
+                    // the field's bottom was 13pt below the keyboard's top with one
+                    // attachment (40pt at AX3, 17pt at AX5 with none), and with the
+                    // frame 16pt above it, as wherever the bar fits. The bar's top
+                    // then runs up under the navigation bar, as it did while the
+                    // keyboard's height lifted the bar
+                    // (`ChatComposerPlacementHostedTests`).
+                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .bottom)
             }
-            .ignoresSafeArea(.keyboard, edges: .bottom)
             .onAppear {
                 handleAppear(
                     proxy: proxy,

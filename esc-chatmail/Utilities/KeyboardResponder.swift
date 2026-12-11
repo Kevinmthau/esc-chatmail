@@ -79,10 +79,12 @@ final class KeyboardResponder: ObservableObject {
         let effectiveAnimationDuration = max(notificationDuration, Self.minimumAnimationDuration)
         self.animationDuration = effectiveAnimationDuration
         // Visibility is published inside the same animation as the height:
-        // the chat composer's keyboard offset is gated on it, and publishing
-        // it outside made the composer snap to the bottom on every hide while
-        // the keyboard (and now the transcript) eased down after it, opening
-        // a blank band between the newest message and the composer.
+        // the chat transcript's keyboard offset is gated on it. Publishing it
+        // outside once made the composer, then lifted by this offset, snap to
+        // the bottom on every hide while the keyboard (and the transcript)
+        // eased down after it, opening a blank band between the newest
+        // message and the composer. The composer now takes the keyboard's
+        // safe area instead (`ChatMessagesView`).
         withAnimation(.easeOut(duration: effectiveAnimationDuration)) {
             self.isKeyboardVisible = keyboardIsVisible
             self.currentHeight = keyboardHeight
