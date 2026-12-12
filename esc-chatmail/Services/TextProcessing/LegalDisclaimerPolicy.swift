@@ -2,7 +2,8 @@ import Foundation
 
 /// Recognizes a legal disclaimer at the end of a message, for both the HTML cleanup
 /// (`EmailDOMQuoteRemover.truncateTrailingLegalDisclaimer`) and the plain-text one
-/// (`PlainTextSignatureRemover.removeSignature`). Mirrored by `web/src/mime/legalDisclaimer.ts`.
+/// (`PlainTextSignatureRemover.removeSignature`), and for the paragraphs of a signature
+/// container's tail (`EmailDOMQuoteRemover.signOffContainerTail`).
 ///
 /// The sentence markers (`If you are not the intended recipient`, `This email is
 /// confidential`) only know a few fixed wordings, so a disclaimer worded any other way
@@ -129,6 +130,13 @@ enum LegalDisclaimerPolicy {
 
     // MARK: - Paragraphs
 
+    /// The paragraphs of `lines` by the rule `trailingDisclaimerStartLine` reads them with: an
+    /// empty line ends one, and a line that starts lowercase after one that ends no sentence
+    /// continues it.
+    static func paragraphTexts(in lines: [String]) -> [String] {
+        paragraphs(in: lines).map(\.text)
+    }
+
     private struct Paragraph {
         let firstLine: Int
         var text: String
@@ -160,8 +168,8 @@ enum LegalDisclaimerPolicy {
 
     // MARK: - Patterns
 
-    /// Explicit word edges, so ICU here and JavaScript's `u` flag on the web agree on
-    /// where a word starts (`\b` is Unicode-aware in ICU and ASCII-only in JavaScript).
+    /// Explicit word edges, kept from when a JavaScript port (deleted 2026-12-03) had to agree
+    /// with ICU on where a word starts; they still say plainly what a word edge is here.
     private static let wordStart = #"(?<![\p{L}\p{N}_])"#
     private static let wordEnd = #"(?![\p{L}\p{N}_])"#
 
