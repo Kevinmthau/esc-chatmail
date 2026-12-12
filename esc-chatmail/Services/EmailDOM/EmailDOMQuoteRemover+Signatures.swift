@@ -366,10 +366,17 @@ extension EmailDOMQuoteRemover {
         guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return }
         var lastContact = lastNonEmpty
         var tailCount = 0
+        var containerTail: SignOffContainerTail?
         while !isTrailingSignatureContactLine(lines[lastContact]) {
             guard !isContactSignatureLine(lines[lastContact].text),
                   tailCount < 3, isSignatureTailLine(lines[lastContact].text),
-                  let previous = previousNonEmptyLineIndex(before: lastContact, lowerBound: 0, in: lines) else { return }
+                  let previous = previousNonEmptyLineIndex(before: lastContact, lowerBound: 0, in: lines) else {
+                guard let found = signOffContainerTail(in: lines, lastNonEmpty: lastNonEmpty, body: body) else { return }
+                containerTail = found
+                lastContact = found.lastContact
+                tailCount = 1
+                break
+            }
             tailCount += 1
             lastContact = previous
         }
@@ -432,6 +439,14 @@ extension EmailDOMQuoteRemover {
                 continue
             }
 
+            // A license row between the title and the contact rows ("CA Agency License:
+            // 0K07565") is the signature's; it counts as neither a contact nor a support row.
+            if contactLineCount > 0, isSignatureLicenseLine(text) {
+                signatureStart = scanIndex
+                scanIndex -= 1
+                continue
+            }
+
             if isSignatureProductList(text) {
                 // Once the name/title has been reached, a product list above it belongs to the body.
                 guard contactLineCount > 0, fillerCount < 3, signatureSupportLineCount == 0 else {
@@ -462,6 +477,9 @@ extension EmailDOMQuoteRemover {
         // must not read as two contact rows.
         guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
               !isSignatureProductList(lines[signatureStart].text) else { return }
+        // The container's tail is the signature's only when its rows run unbroken from the
+        // sign-off that opens the container down to its last contact row.
+        if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return }
 
         if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
             (text: $0.text, isContact: isTrailingSignatureContactLine($0))
@@ -489,9 +507,13 @@ extension EmailDOMQuoteRemover {
 
         // Widening the range for metadata must not claim unmarked body media,
         // including images between the contacts and footer or inside a footer line.
+        // A container's tail may also hold a wordmark (`isSignatureWordmark`); any other
+        // media there still keeps the whole signature.
         if tailCount > 0 {
             for index in signatureStart...lastNonEmpty {
-                guard try !containsSignatureTailMedia(lines[index].element) else { return }
+                guard try !containsSignatureTailMedia(
+                    lines[index].element, allowingWordmarks: containerTail != nil && index > lastContact
+                ) else { return }
             }
         }
         var preservedHTML = ""
@@ -509,7 +531,85 @@ extension EmailDOMQuoteRemover {
         // Preserve unmarked media after the signature; only explicit wrappers and
         // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
         // own their images.
-        try removeSignatureLines(lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML)
+        try removeSignatureLines(
+            lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
+            allowingWordmarksAfter: containerTail == nil ? nil : lastContact
+        )
+    }
+
+    /// Where a sign-off's own container ends the message: the sign-off that opens it, and the
+    /// last contact row inside it.
+    private struct SignOffContainerTail {
+        let signOff: Int
+        let lastContact: Int
+    }
+
+    /// The tail of a signature that its own container closes (debug package 2026-12-11).
+    ///
+    /// An Outlook signature is a `<div>` of its own. An insurance broker's opened with
+    /// "Sincerely," and the name, then title, license, address and contact rows, then a
+    /// bolded notice about premium payments, a 229 × 27 `cid:` wordmark and an italic
+    /// "Coverage may not be bound … without written confirmation" disclaimer, and the
+    /// quoted reply. The walk up from the last line skips at most three known footer
+    /// lines (`isSignatureTailLine`), and the notice is prose, so the whole signature
+    /// stayed in the bubble.
+    ///
+    /// The rest of such a container below its contact rows is the signature's too, when:
+    /// the container is an element below the body whose children hold the lines (the
+    /// sign-off's line is not the container itself, so one `<div>` of `<br>` lines, where
+    /// an author may type on after the signature, never qualifies); its first visible line
+    /// is a sign-off; it holds the message's last line; nothing in the tail is a postscript;
+    /// and the caller's scan up from the last contact row reaches that same sign-off through
+    /// contact and support rows alone. Media in the tail keeps the signature unless it is a
+    /// wordmark.
+    ///
+    /// HONEST SCOPE: an author who types below the signature inside the signature's own
+    /// `<div>` loses that text too, unless it reads as a postscript.
+    private static func signOffContainerTail(
+        in lines: [SignatureLine], lastNonEmpty: Int, body: Element
+    ) -> SignOffContainerTail? {
+        let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
+        guard let lastContact = stride(from: lastNonEmpty - 1, through: lowerBound, by: -1).first(where: {
+            !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
+        }) else { return nil }
+        guard let signOff = stride(from: lastContact - 1, through: lowerBound, by: -1).first(where: {
+            isLikelySignOffLine(lines[$0].text)
+        }) else { return nil }
+        let tailLines = lines[(lastContact + 1)...lastNonEmpty].filter { !$0.text.isEmpty }
+        guard !tailLines.contains(where: { LegalDisclaimerPolicy.evidence(for: $0.text).isPostscript }) else { return nil }
+
+        guard let container = commonAncestor(lines[signOff].element, lines[lastNonEmpty].element),
+              container !== body, container.tagNameNormal() != "body",
+              lines[signOff].element !== container else { return nil }
+        // The sign-off opens the container: no visible line above it lies inside.
+        guard !lines[..<signOff].contains(where: {
+            !$0.text.isEmpty && isElement($0.element, inside: container)
+        }) else { return nil }
+        return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
+    }
+
+    private static func commonAncestor(_ first: Element, _ second: Element) -> Element? {
+        var ancestors = Set<ObjectIdentifier>()
+        var current: Element? = first
+        while let element = current {
+            ancestors.insert(ObjectIdentifier(element))
+            current = element.parent()
+        }
+        current = second
+        while let element = current {
+            if ancestors.contains(ObjectIdentifier(element)) { return element }
+            current = element.parent()
+        }
+        return nil
+    }
+
+    private static func isElement(_ element: Element, inside container: Element) -> Bool {
+        var current: Element? = element
+        while let candidate = current {
+            if candidate === container { return true }
+            current = candidate.parent()
+        }
+        return false
     }
 
     /// Consecutive name/title/company lines share one record until contact details complete it.
@@ -600,7 +700,8 @@ extension EmailDOMQuoteRemover {
 
     /// Trim within a shared block; only remove whole rows when no authored prefix shares that row.
     private static func removeSignatureLines(
-        _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String
+        _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
+        allowingWordmarksAfter tailStart: Int? = nil
     ) throws {
         let first = lines[start]
         // Text embedded in a diagram is part of the media, not a safe signature boundary.
@@ -630,7 +731,11 @@ extension EmailDOMQuoteRemover {
             let element = lines[index].element
             let isBetweenSignatureRows = index > start && index < end && lines[index].text.isEmpty &&
                 !lines[start...end].contains { $0.element === element && !$0.text.isEmpty }
-            if try containsSignatureTailMedia(lines[index].element, allowingWordmarks: isBetweenSignatureRows) { return }
+            // In a signature container's tail (`signOffContainerTail`) a wordmark is the signature's too.
+            let isInContainerTail = tailStart.map { index > $0 } ?? false
+            if try containsSignatureTailMedia(
+                lines[index].element, allowingWordmarks: isBetweenSignatureRows || isInContainerTail
+            ) { return }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes.
         // Reassigning the unchanged tag invalidates that snapshot without changing markup or attributes.
@@ -944,11 +1049,18 @@ extension EmailDOMQuoteRemover {
             return true
         }
 
-        // A whole license/registration identifier is metadata. Sentences containing
-        // a number, short slogans, and pipe-separated choices are ambiguous body text.
+        return isSignatureLicenseLine(text)
+    }
+
+    /// A whole license/registration identifier is metadata. Sentences containing
+    /// a number, short slogans, and pipe-separated choices are ambiguous body text.
+    /// The identifier may name its jurisdiction and kind first ("CA Agency License:
+    /// 0K07565", debug package 2026-12-11); the jurisdiction is two capitals as written,
+    /// so "my license 12345" stays prose.
+    private static func isSignatureLicenseLine(_ text: String) -> Bool {
         guard text.utf16.count <= 160 else { return false }
         return text.range(
-            of: #"^(?:(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+            of: #"^(?:(?:(?-i:[A-Z]{2})\s+)?(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }
