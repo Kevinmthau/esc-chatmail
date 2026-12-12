@@ -650,7 +650,13 @@ extension EmailDOMQuoteRemover {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
             guard !evidence.isPostscript else { return nil }
-            if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
+            // A labeled payment row's link, if it has one, goes to the site too, never a page on
+            // it ("Pay here: <a href=…/inv/4512>pay.example.com</a>" is an invoice).
+            if line.element === contactElement, isLabeledLinkRow(line.text),
+               line.links.allSatisfy({ isSiteAddress($0.rawTarget) }) { continue }
+            // A known footer or license row is the signature's wherever it sits, as the walk up
+            // from the last line takes it (`isSignatureTailLine`).
+            if isSignatureTailLine(line.text) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
             // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
@@ -658,7 +664,7 @@ extension EmailDOMQuoteRemover {
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
-            if isSignatureTailLine(line.text) || isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
+            if isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
             if let lastDisclaimerElement, lastDisclaimerElement !== line.element { disclaimerLines.append("") }
             disclaimerLines.append(line.text)
             lastDisclaimerElement = line.element
@@ -679,8 +685,8 @@ extension EmailDOMQuoteRemover {
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
 
-    /// Seven or more digits joined by spaces, dots, dashes, slashes or parentheses that are
-    /// not a date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
+    /// Seven or more digits joined by spaces, dots, hyphens and dashes (Unicode's too, as
+    /// text substitution writes them), slashes or parentheses that are not a date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
     private static func containsPhoneNumberRun(_ text: String) -> Bool {
         guard let pattern = phoneNumberRunPattern else { return true }
         let range = NSRange(location: 0, length: text.utf16.count)
@@ -692,7 +698,7 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s()./-]*\d){6,}"#)
+    private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s()./\x{2010}-\x{2015}\x{2212}-]*\d){6,}"#)
 
     /// The nearest sign-off that opens a container holding the message's last line, with a
     /// contact row below it: an element below the body, not the sign-off's own line and not
@@ -746,12 +752,15 @@ extension EmailDOMQuoteRemover {
         let words = text[..<colon].split(whereSeparator: \.isWhitespace)
         guard (1...4).contains(words.count), words.allSatisfy({ $0.allSatisfy(\.isLetter) }),
               words.contains(where: { labeledLinkRowWords.contains($0.lowercased()) }) else { return false }
-        let value = text[text.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
-        // A site, never a page on it: "Payment link: https://pay.example.com/inv/4512" is an
-        // invoice the author is sending.
+        return isSiteAddress(text[text.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// A site's address, with or without its scheme, never a page on it: "Payment link:
+    /// https://pay.example.com/inv/4512" is an invoice the author is sending.
+    private static func isSiteAddress(_ value: String) -> Bool {
         var host = value.replacingOccurrences(of: #"^https?://"#, with: "", options: [.regularExpression, .caseInsensitive])
         if host.hasSuffix("/") { host.removeLast() }
-        return !host.contains("/") && matchesEntireLine(URLPatterns.bareHostLine, text: host)
+        return !host.contains("/") && !host.contains("?") && matchesEntireLine(URLPatterns.bareHostLine, text: host)
     }
 
     /// Whether the sign-off's line holds `container`'s first visible text, compared by text
@@ -844,6 +853,8 @@ extension EmailDOMQuoteRemover {
                 if property == "font", let size = words.firstIndex(where: Self.isFontSizeToken) {
                     words = Array(words[..<size])
                 }
+                // `inherit`, `unset` and `revert` decide nothing; the nearest decider above does.
+                if words.count == 1, ["inherit", "unset", "revert", "revert-layer"].contains(words[0]) { continue }
                 let isBold = words.contains { ["bold", "bolder", "600", "700", "800", "900"].contains($0) }
                 let isSlanted = words.contains { $0 == "italic" || $0 == "oblique" }
                 switch property {
@@ -1358,7 +1369,9 @@ extension EmailDOMQuoteRemover {
                 return
             }
             if tag == "img" { lineMedia.append(ObjectIdentifier(child)) }
-            let isBlock = child.isBlock()
+            // The cells of one row are one line: a label in one cell and an image in the next
+            // read side by side.
+            let isBlock = child.isBlock() && !["td", "th"].contains(tag)
             if isBlock { endLine() }
             child.getChildNodes().forEach(visit)
             if isBlock { endLine() }

@@ -2745,6 +2745,62 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(named).contains("Let me know by Friday."), named ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_paymentRowLinkingToAPage_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks isSiteAddress of a labeled payment row's link targets.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>Pay your bill here: \
+        <a href="https://pay.example.com/inv/4512">pay.example.com</a></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(cleaned?.contains("/inv/4512") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_phoneNumberWithEnDashesInContainerTail_keepsTheTail() {
+        // Revert-check: phoneNumberRunPattern joins digits across Unicode dashes.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Call me at 818\u{2013}555\u{2013}0123 before 5.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("818\u{2013}555\u{2013}0123"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_imageInTheCellBesideTailText_keepsTheSignature() {
+        // Revert-check: mediaOnLinesOfTheirOwn reads the cells of one row as one line.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<table><tr><td><b>Pay your bill here:</b></td><td><img width="180" height="40" src="https://pay.example.com/paynow.png"></td></tr></table>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("paynow.png") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseRowBelowTheEmailInTheContactBlock_isPartOfTheSignature() {
+        // Revert-check: signOffContainerTail takes isSignatureTailLine before refusing a line in
+        // the contact rows' block.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br>CA Agency License: 0K12345</p>\
+        <p><b>Premiums are due on the first of the month.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), "Thanks for the update.\n\nSincerely,\nAvery Example", cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_inheritedWeightInsideBoldNotice_isStillEmphasized() {
+        // Revert-check: Emphasis(of:) leaves font-weight:inherit undecided.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: #"<b><span style="font-weight:inherit">***Changes in premium payments***<br>Effective immediately, we will no longer contact our customers.<br></span></b>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
