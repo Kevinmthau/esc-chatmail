@@ -2754,6 +2754,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(cleaned?.contains("/inv/4512") ?? false, cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Pay your bill here"), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_phoneNumberWithEnDashesInContainerTail_keepsTheTail() {
@@ -2869,8 +2870,9 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     }
 
     func testRemoveQuotes_signatureMode_linkWrappingAWordmarkParagraph_keepsTheSignature() {
-        // HONEST SCOPE: this shape (a review's, 2026-12-12) is kept whole even with
-        // containsSignatureTailMedia's link check removed; it guards the outcome, not one symbol.
+        // Revert-check: containsSignatureTailMedia's linkBound (the image's enclosing link is
+        // looked for up to the container, past its own paragraph). Asserts the image itself: an
+        // empty <a> keeps the URL in the output even when the image goes.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
                 media: "",
@@ -2878,7 +2880,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(cleaned?.contains("/inv/4512") ?? false, cleaned ?? "")
+        XCTAssertTrue(cleaned?.contains("button.png") ?? false, cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_fontShorthandWithoutASize_isNoWeight() {
@@ -2890,6 +2892,29 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
             mode: .quotedAndSignatures
         )
         XCTAssertTrue(plainText(cleaned).contains("I will call you Monday"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_boldWithInheritedFont_keepsTheTail() {
+        // Revert-check: Emphasis(of:) reads "font: inherit" before the shorthand's size gate.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b style="font: inherit">I will call you Monday about the claim.</b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("I will call you Monday"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_linkWrappingALicenseRow_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks for a page link wrapping the line's block before
+        // taking a known footer or license row.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<a href="https://pay.example.com/inv/4512"><p class="MsoNormal">CA License #0A99999</p></a>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("CA License #0A99999"), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_stateCodeThatIsAWord_isNoLicenseRow() {

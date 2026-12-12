@@ -560,7 +560,8 @@ extension EmailDOMQuoteRemover {
                 let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
                 guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
                 guard try !containsSignatureTailMedia(
-                    element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks
+                    element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks,
+                    linkBound: containerTail?.container
                 ) else { return }
             }
         }
@@ -581,7 +582,7 @@ extension EmailDOMQuoteRemover {
         // own their images.
         try removeSignatureLines(
             lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
-            allowingWordmarksAfter: containerTail == nil ? nil : lastContact
+            allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container
         )
     }
 
@@ -590,6 +591,7 @@ extension EmailDOMQuoteRemover {
     private struct SignOffContainerTail {
         let signOff: Int
         let lastContact: Int
+        let container: Element
     }
 
     /// The tail of a signature that its own container closes (debug package 2026-12-11).
@@ -654,19 +656,19 @@ extension EmailDOMQuoteRemover {
             guard !evidence.isPostscript,
                   line.text.range(of: #"^\s*(?:p\.?\s?){2,}s(?:\.|:|\s|$)"#, options: [.regularExpression, .caseInsensitive]) == nil
             else { return nil }
-            // A labeled payment row's link, if it has one, goes to the site too, never a page on
-            // it ("Pay here: <a href=…/inv/4512>pay.example.com</a>" is an invoice).
-            if line.element === contactElement, isLabeledLinkRow(line.text),
-               line.links.allSatisfy({ isSiteAddress($0.rawTarget) }) { continue }
+            // A link to a page is the author's ("Review and sign the renewal" linking to an e-sign
+            // page), inside the line or wrapping its whole block (`<a href=…><p>…</p></a>`).
+            guard line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
+                  linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true
+            else { return nil }
+            // A labeled payment row in the contact block ("Bill Pay Online: pay.example.com").
+            if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
             // A known footer or license row is the signature's wherever it sits, as the walk up
             // from the last line takes it (`isSignatureTailLine`).
             if isSignatureTailLine(line.text) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
-            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too, and
-            // so is a link to a page ("Review and sign the renewal" linking to an e-sign page).
+            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
-                  line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
-                  linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true,
                   !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
@@ -689,7 +691,7 @@ extension EmailDOMQuoteRemover {
                   LegalDisclaimerPolicy.isDisclaimer(disclaimerParagraphs.joined(separator: " "))
             else { return nil }
         }
-        return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
+        return SignOffContainerTail(signOff: signOff, lastContact: lastContact, container: container)
     }
 
     /// Seven or more digits joined by spaces, dots, hyphens and dashes (Unicode's too, as
@@ -875,13 +877,6 @@ extension EmailDOMQuoteRemover {
                 let property = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
                 var words = parts[1].replacingOccurrences(of: "!important", with: "")
                     .split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
-                // The shorthand names its weight and style before the size; the family after it
-                // ("font: 12px Boldini") is no weight.
-                if property == "font" {
-                    // Without a size the shorthand is invalid, and a browser drops it.
-                    guard let size = words.firstIndex(where: Self.isFontSizeToken) else { continue }
-                    words = Array(words[..<size])
-                }
                 if words.count == 1, ["inherit", "unset", "revert", "revert-layer"].contains(words[0]) {
                     let fromParent = words[0] == "inherit" || words[0] == "unset"
                     if property == "font-weight" || property == "font" {
@@ -893,6 +888,18 @@ extension EmailDOMQuoteRemover {
                         slantFromParent = fromParent
                     }
                     continue
+                }
+                // The shorthand names its weight and style before the size; the family after it
+                // ("font: 12px Boldini") is no weight. A system font ("font: caption") sets both to
+                // normal; with neither a size nor a system font the shorthand is invalid, and a
+                // browser drops it.
+                if property == "font" {
+                    if words.count == 1, ["caption", "icon", "menu", "message-box", "small-caption", "status-bar"].contains(words[0]) {
+                        words = []
+                    } else {
+                        guard let size = words.firstIndex(where: Self.isFontSizeToken) else { continue }
+                        words = Array(words[..<size])
+                    }
                 }
                 let isBold = words.contains { ["bold", "bolder", "600", "700", "800", "900"].contains($0) }
                 let isSlanted = words.contains { $0 == "italic" || $0 == "oblique" }
@@ -1040,7 +1047,7 @@ extension EmailDOMQuoteRemover {
     /// Trim within a shared block; only remove whole rows when no authored prefix shares that row.
     private static func removeSignatureLines(
         _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
-        allowingWordmarksAfter tailStart: Int? = nil
+        allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil
     ) throws {
         let first = lines[start]
         // Text embedded in a diagram is part of the media, not a safe signature boundary.
@@ -1075,7 +1082,7 @@ extension EmailDOMQuoteRemover {
             let isInContainerTail = tailStart.map { index > $0 } ?? false
             if try containsSignatureTailMedia(
                 lines[index].element, allowingWordmarks: isBetweenSignatureRows,
-                allowingWordmarksOnTheirOwnLine: isInContainerTail
+                allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound
             ) { return }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes.
@@ -1362,8 +1369,11 @@ extension EmailDOMQuoteRemover {
         return height <= 64 && width <= 320 && width >= height * 3
     }
 
+    /// `linkBound` is how far up a tail wordmark's enclosing link is looked for: the signature's
+    /// container, so a link wrapping the image's whole paragraph is seen.
     private static func containsSignatureTailMedia(
-        _ element: Element, allowingWordmarks: Bool = false, allowingWordmarksOnTheirOwnLine: Bool = false
+        _ element: Element, allowingWordmarks: Bool = false, allowingWordmarksOnTheirOwnLine: Bool = false,
+        linkBound: Element? = nil
     ) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
         var ownLineMedia: Set<ObjectIdentifier>?
@@ -1371,7 +1381,7 @@ extension EmailDOMQuoteRemover {
             if isSignatureOwnedMedia(media) || (allowingWordmarks && isSignatureWordmark(media)) { return false }
             guard allowingWordmarksOnTheirOwnLine, isSignatureWordmark(media) else { return true }
             // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the author's.
-            if let href = linkTarget(enclosing: media, within: element), !isSiteAddress(href) { return true }
+            if let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
             // One walk of the element answers for all its images (`mediaOnLinesOfTheirOwn(in:)`).
             if ownLineMedia == nil { ownLineMedia = mediaOnLinesOfTheirOwn(in: element) }
             return ownLineMedia?.contains(ObjectIdentifier(media)) != true
