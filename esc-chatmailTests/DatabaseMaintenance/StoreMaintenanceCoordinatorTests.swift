@@ -183,17 +183,20 @@ final class StoreMaintenanceCoordinatorTests: XCTestCase {
         XCTAssertTrue(ran)
     }
 
+    /// The caller starts at `.background` priority. The test awaits the caller's task
+    /// rather than an expectation with a deadline: CI can take seconds to start a
+    /// `.background` task (a 2 s wait failed there on 2026-12-12).
+    ///
+    /// Revert-check: `Task(priority: .utility)` in
+    /// `StoreMaintenanceCoordinator.resultOfExclusiveRun` made a plain `Task` samples
+    /// `.background` (9) and fails, awaited this way too.
     func testMaintenanceOperationHasAtLeastUtilityPriority() async {
         let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
-        let sampled = expectation(description: "priority sampled")
         let task = Task.detached(priority: .background) {
             await coordinator.resultOfExclusiveRun(operationName: "priority") {
-                let priority = Task.currentPriority.rawValue
-                sampled.fulfill()
-                return priority
+                Task.currentPriority.rawValue
             }
         }
-        await fulfillment(of: [sampled], timeout: 2)
         let priority = await task.value
         XCTAssertNotNil(priority)
         if let priority {
