@@ -609,7 +609,8 @@ extension EmailDOMQuoteRemover {
     /// holds its first visible text node, counting text that sits in the container itself
     /// (Gmail writes a message's first line straight into its `<div dir="ltr">`); it holds
     /// the message's last line; and the caller's scan up from the last contact row reaches
-    /// that same sign-off through contact and support rows alone. The tail itself must read
+    /// that same sign-off through contact, support, license and product-list rows and blank
+    /// lines alone. The tail itself must read
     /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript, each
     /// either a labeled payment link in the contact rows' block (`isLabeledLinkRow`, the
     /// broker's "Bill Pay Online:" row) or a line carrying no contact details, not even in a
@@ -665,6 +666,7 @@ extension EmailDOMQuoteRemover {
             // so is a link to a page ("Review and sign the renewal" linking to an e-sign page).
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
                   line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
+                  linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true,
                   !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
@@ -714,9 +716,11 @@ extension EmailDOMQuoteRemover {
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element
     ) -> (signOff: Int, container: Element)? {
         let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
-        let messageOpening = firstVisibleTextNode(in: body)
+        // Found at the first sign-off candidate, so a message with none walks nothing.
+        var messageOpening: TextNode??
         func holdsMessageOpening(_ container: Element) -> Bool {
-            var current = messageOpening?.parent() as? Element
+            if messageOpening == nil { messageOpening = .some(firstVisibleTextNode(in: body)) }
+            var current = messageOpening??.parent() as? Element
             while let element = current {
                 if element === container { return true }
                 current = element.parent()
@@ -1377,7 +1381,8 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    /// The target of the nearest `<a href>` around `media`, up to and including `element`.
+    /// The target of the nearest `<a href>` around `media`, up to and including `element`: a
+    /// link may wrap a whole block (`<a href=…><p>…</p></a>`), not only text inside one.
     private static func linkTarget(enclosing media: Element, within element: Element) -> String? {
         var current: Element? = media.parent()
         while let candidate = current {
@@ -1443,11 +1448,13 @@ extension EmailDOMQuoteRemover {
     /// The identifier may name its jurisdiction and kind first ("CA Agency License:
     /// 0K07565", debug package 2026-12-11); the jurisdiction is a US state's or Canadian
     /// province's code in capitals as written, so "my license 12345" and "IT registration
-    /// 2026" stay prose, and a kind names only a license ("Broker registration 2026" is prose).
+    /// 2026" stay prose (codes that are everyday words, HI, IN, ME, OK, OR and ON, are left
+    /// out: "OK registration 4512" is prose), and a kind names only a license ("Broker
+    /// registration 2026" is prose).
     private static func isSignatureLicenseLine(_ text: String) -> Bool {
         guard text.utf16.count <= 160 else { return false }
         return text.range(
-            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|ID|IL|IA|KS|KY|LA|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }

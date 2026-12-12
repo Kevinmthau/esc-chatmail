@@ -2856,6 +2856,28 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("P.P.S. The renewal check is in the mail."), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_linkWrappingATailBlock_keepsTheTail() {
+        // Revert-check: signOffContainerTail's linkTarget(enclosing:within:) climb from the line's
+        // element to the container (a link around the whole <p> holds no <a> inside it).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<a href="https://sign.example.com/doc/4512"><p class="MsoNormal"><b>Review and sign the renewal</b></p></a>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Review and sign the renewal"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_stateCodeThatIsAWord_isNoLicenseRow() {
+        // Revert-check: isSignatureLicenseLine leaves out the codes that are everyday words.
+        let html = """
+        <p>See attached.</p><p>Best,</p><p>Sam Example<br>Direct: 555-123-4567<br>\
+        Email: sam@example.com<br>OK registration 4512</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("OK registration 4512"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
