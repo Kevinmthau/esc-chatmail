@@ -2984,6 +2984,19 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("Please call the office about the renewal."), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_lineAfterABlankLineBelowADisclaimer_keepsTheTail() {
+        // Revert-check: signOffContainerTail starts a new disclaimer paragraph at a blank line
+        // inside one element.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: "",
+                afterNotice: "<p class=\"MsoNormal\">This message is privileged and meant only for the named addressee; please notify us and destroy all copies<br><br>and leave the gate code with the front desk</p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("leave the gate code with the front desk"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

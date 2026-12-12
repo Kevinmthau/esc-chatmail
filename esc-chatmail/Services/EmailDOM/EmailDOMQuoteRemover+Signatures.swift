@@ -426,7 +426,7 @@ extension EmailDOMQuoteRemover {
                 guard isContactSignatureLine(previousText) || linkedContactEvidence(in: lines[previousNonEmptyIndex]) != nil ||
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
-                    (isSignatureLicenseLine(previousText) && takesLicenseRows()) else {
+                    (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -474,7 +474,7 @@ extension EmailDOMQuoteRemover {
                 // A license row counts as neither a contact nor a support row (`licenseSignOff`).
                 // Asked only after the support test, so a license row that is support ("Broker
                 // License #0G12345") still counts as one.
-                if isSignatureLicenseLine(text), takesLicenseRows() {
+                if isSignatureLicenseLine(text, namingJurisdiction: true), takesLicenseRows() {
                     if beforeLicenseRows == nil {
                         beforeLicenseRows = (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount,
                                              bareHostContactLineCount, signatureSupportLineCount, strongSupportLineCount,
@@ -645,10 +645,10 @@ extension EmailDOMQuoteRemover {
         let tail = ((lastContact + 1)...lastNonEmpty).filter { !lines[$0].text.isEmpty }
         guard tail.count <= maximumContainerTailLines else { return nil }
         // Plain lines that may be a legal disclaimer, judged together after the loop; a new
-        // element starts a new paragraph (the empty string), and within one element
-        // `LegalDisclaimerPolicy.paragraphTexts` splits them by its own rule.
+        // element or a blank line (`<br><br>`) starts a new paragraph (the empty string), and
+        // within one `LegalDisclaimerPolicy.paragraphTexts` splits them by its own rule.
         var disclaimerLines: [String] = []
-        var lastDisclaimerElement: Element?
+        var lastDisclaimerLine: (index: Int, element: Element)?
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
@@ -680,9 +680,12 @@ extension EmailDOMQuoteRemover {
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
             if isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
-            if let lastDisclaimerElement, lastDisclaimerElement !== line.element { disclaimerLines.append("") }
+            if let last = lastDisclaimerLine,
+               last.element !== line.element || ((last.index + 1)..<index).contains(where: { lines[$0].text.isEmpty }) {
+                disclaimerLines.append("")
+            }
             disclaimerLines.append(line.text)
-            lastDisclaimerElement = line.element
+            lastDisclaimerLine = (index, line.element)
         }
         // The rest must be a disclaimer by `LegalDisclaimerPolicy`'s own run rule: each
         // paragraph part of one, the first able to open one, and together naming enough clauses.
@@ -1495,13 +1498,13 @@ extension EmailDOMQuoteRemover {
     /// The identifier may name its jurisdiction and kind first ("CA Agency License:
     /// 0K07565", debug package 2026-12-11); the jurisdiction is a US state's or Canadian
     /// province's code in capitals as written, so "my license 12345" and "IT registration
-    /// 2026" stay prose (codes that are everyday words, HI, IN, ME, OK, OR and ON, are left
+    /// 2026" stay prose (codes that are everyday words, HI, ID, IN, ME, OK, OR and ON, are left
     /// out: "OK registration 4512" is prose), and a kind names only a license ("Broker
     /// registration 2026" is prose). Those forms count only where `namingJurisdiction`: in a
     /// container a sign-off opens (`signOffContainerTail`, the scan's `takesLicenseRows`); the
     /// walk up from any message's last line keeps the bare form ("CA License 7ABC123" under
     /// another driver's details is the author's).
-    private static func isSignatureLicenseLine(_ text: String, namingJurisdiction: Bool = true) -> Bool {
+    private static func isSignatureLicenseLine(_ text: String, namingJurisdiction: Bool) -> Bool {
         guard text.utf16.count <= 160 else { return false }
         if !namingJurisdiction {
             return text.range(
@@ -1510,7 +1513,7 @@ extension EmailDOMQuoteRemover {
             ) != nil
         }
         return text.range(
-            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|ID|IL|IA|KS|KY|LA|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|IL|IA|KS|KY|LA|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }
