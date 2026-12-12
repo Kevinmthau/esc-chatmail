@@ -129,6 +129,13 @@ enum LegalDisclaimerPolicy {
 
     // MARK: - Paragraphs
 
+    /// The paragraphs of `lines` by the rule `trailingDisclaimerStartLine` reads them with: an
+    /// empty line ends one, and a line that starts lowercase after one that ends no sentence
+    /// continues it.
+    static func paragraphTexts(in lines: [String]) -> [String] {
+        paragraphs(in: lines).map(\.text)
+    }
+
     private struct Paragraph {
         let firstLine: Int
         var text: String

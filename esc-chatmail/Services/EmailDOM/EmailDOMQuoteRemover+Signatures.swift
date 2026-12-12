@@ -547,8 +547,8 @@ extension EmailDOMQuoteRemover {
         // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
         // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
         if tailCount > 0 {
-            // An element shared by several lines is asked once for each allowance.
-            var checked: [Bool: Set<ObjectIdentifier>] = [:]
+            // An element shared by several lines is asked once for each pair of allowances.
+            var checked: [Int: Set<ObjectIdentifier>] = [:]
             for index in signatureStart...lastNonEmpty {
                 let element = lines[index].element
                 let allowsWordmarks = containerTail != nil && index > lastContact
@@ -557,8 +557,8 @@ extension EmailDOMQuoteRemover {
                 let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
                     lines[index].text.isEmpty &&
                     !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
-                guard isBetweenSignatureRows || checked[allowsWordmarks, default: []].insert(ObjectIdentifier(element)).inserted
-                else { continue }
+                let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
+                guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
                 guard try !containsSignatureTailMedia(
                     element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks
                 ) else { return }
@@ -641,9 +641,11 @@ extension EmailDOMQuoteRemover {
 
         let tail = ((lastContact + 1)...lastNonEmpty).filter { !lines[$0].text.isEmpty }
         guard tail.count <= maximumContainerTailLines else { return nil }
-        // Plain lines that may be a legal disclaimer, as paragraphs (lines sharing an element
-        // are one hard-wrapped paragraph), judged together after the loop.
-        var disclaimerParagraphs: [(element: Element, text: String)] = []
+        // Plain lines that may be a legal disclaimer, judged together after the loop; a new
+        // element starts a new paragraph (the empty string), and within one element
+        // `LegalDisclaimerPolicy.paragraphTexts` splits them by its own rule.
+        var disclaimerLines: [String] = []
+        var lastDisclaimerElement: Element?
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
@@ -657,27 +659,28 @@ extension EmailDOMQuoteRemover {
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
             if isSignatureTailLine(line.text) || isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
-            if let last = disclaimerParagraphs.last, last.element === line.element {
-                disclaimerParagraphs[disclaimerParagraphs.count - 1].text += " " + line.text
-            } else {
-                disclaimerParagraphs.append((line.element, line.text))
-            }
+            if let lastDisclaimerElement, lastDisclaimerElement !== line.element { disclaimerLines.append("") }
+            disclaimerLines.append(line.text)
+            lastDisclaimerElement = line.element
         }
         // The rest must be a disclaimer by `LegalDisclaimerPolicy`'s own run rule: each
         // paragraph part of one, the first able to open one, and together naming enough clauses.
-        // One line naming two clauses ("This is confidential, please delete it after you review
-        // the numbers.") is the author's.
+        // One line naming two clauses ("This is confidential, please delete this message after
+        // you review the numbers."), or one ending a sentence above a disclaimer in the same
+        // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
+        // is the author's.
+        let disclaimerParagraphs = LegalDisclaimerPolicy.paragraphTexts(in: disclaimerLines)
         if !disclaimerParagraphs.isEmpty {
-            let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0.text) }
+            let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0) }
             guard evidence[0].opensDisclaimer, evidence.allSatisfy(\.belongsToDisclaimer),
-                  LegalDisclaimerPolicy.isDisclaimer(disclaimerParagraphs.map(\.text).joined(separator: " "))
+                  LegalDisclaimerPolicy.isDisclaimer(disclaimerParagraphs.joined(separator: " "))
             else { return nil }
         }
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
 
-    /// Seven or more digits joined by spaces, dots, dashes or parentheses that are not a
-    /// date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
+    /// Seven or more digits joined by spaces, dots, dashes, slashes or parentheses that are
+    /// not a date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
     private static func containsPhoneNumberRun(_ text: String) -> Bool {
         guard let pattern = phoneNumberRunPattern else { return true }
         let range = NSRange(location: 0, length: text.utf16.count)
@@ -689,19 +692,32 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s().-]*\d){6,}"#)
+    private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s()./-]*\d){6,}"#)
 
     /// The nearest sign-off that opens a container holding the message's last line, with a
-    /// contact row below it: an element below the body, not the sign-off's own line, whose
-    /// first visible text is the sign-off's (`opensWith`). A sign-off phrase in a tail ("Thank
+    /// contact row below it: an element below the body, not the sign-off's own line and not
+    /// holding the message's first visible text, whose first visible text is the sign-off's
+    /// (`opensWith`). A sign-off phrase in a tail ("Thank
     /// you!" above a disclaimer) opens nothing, or nothing with contact rows, and is passed over.
     private static func signOffOpening(
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element
     ) -> (signOff: Int, container: Element)? {
         let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
+        let messageOpening = firstVisibleTextNode(in: body)
+        func holdsMessageOpening(_ container: Element) -> Bool {
+            var current = messageOpening?.parent() as? Element
+            while let element = current {
+                if element === container { return true }
+                current = element.parent()
+            }
+            return false
+        }
         for index in stride(from: lastNonEmpty - 1, through: lowerBound, by: -1) where isLikelySignOffLine(lines[index].text) {
             guard let candidate = commonAncestor(lines[index].element, lines[lastNonEmpty].element),
                   candidate !== body, candidate.tagNameNormal() != "body",
+                  // A wrapper around the whole message (Outlook's `div.WordSection1` round a reply
+                  // that opens "Thanks!") is no signature's own container.
+                  !holdsMessageOpening(candidate),
                   lines[index].element !== candidate,
                   opensWith(lines[index], candidate),
                   // A sign-off below every contact row ("Thank you!" opening a nested
@@ -720,7 +736,7 @@ extension EmailDOMQuoteRemover {
     /// (the broker's bill-pay row, the notice's two lines and the disclaimer are four).
     private static let maximumContainerTailLines = 5
 
-    /// A few words of a payment label and a link and nothing else ("Bill Pay Online:
+    /// A few words of a payment label and a site's address and nothing else ("Bill Pay Online:
     /// pay.example.com"): a row of the signature's own in the contact rows' block, where a
     /// sentence typed after a blank `<br>` is the author's. The label must name where a
     /// business takes payment (`labeledLinkRowWords`), so "Agenda: https://…" and "Online:
@@ -731,8 +747,11 @@ extension EmailDOMQuoteRemover {
         guard (1...4).contains(words.count), words.allSatisfy({ $0.allSatisfy(\.isLetter) }),
               words.contains(where: { labeledLinkRowWords.contains($0.lowercased()) }) else { return false }
         let value = text[text.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return matchesEntireLine(URLPatterns.bareHostLine, text: value) ||
-            value.range(of: #"^https?://\S+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        // A site, never a page on it: "Payment link: https://pay.example.com/inv/4512" is an
+        // invoice the author is sending.
+        var host = value.replacingOccurrences(of: #"^https?://"#, with: "", options: [.regularExpression, .caseInsensitive])
+        if host.hasSuffix("/") { host.removeLast() }
+        return !host.contains("/") && matchesEntireLine(URLPatterns.bareHostLine, text: host)
     }
 
     /// Whether the sign-off's line holds `container`'s first visible text, compared by text
@@ -742,9 +761,7 @@ extension EmailDOMQuoteRemover {
         guard let start = signOff.startTextNode else {
             return firstVisibleTextNode(in: signOff.element) === first
         }
-        guard start === first else { return false }
-        return String(start.getWholeText().utf16.prefix(signOff.startUTF16Offset))
-            .map { $0.trimmingCharacters(in: visibleTextTrimSet).isEmpty } ?? false
+        return start === first
     }
 
     private static let visibleTextTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
@@ -820,9 +837,14 @@ extension EmailDOMQuoteRemover {
                 let parts = declaration.split(separator: ":", maxSplits: 1)
                 guard parts.count == 2 else { continue }
                 let property = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                let words = parts[1].replacingOccurrences(of: "!important", with: "")
+                var words = parts[1].replacingOccurrences(of: "!important", with: "")
                     .split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
-                let isBold = words.contains { $0.hasPrefix("bold") || ["600", "700", "800", "900"].contains($0) }
+                // The shorthand names its weight and style before the size; the family after it
+                // ("font: 12px Boldini") is no weight.
+                if property == "font", let size = words.firstIndex(where: Self.isFontSizeToken) {
+                    words = Array(words[..<size])
+                }
+                let isBold = words.contains { ["bold", "bolder", "600", "700", "800", "900"].contains($0) }
                 let isSlanted = words.contains { $0 == "italic" || $0 == "oblique" }
                 switch property {
                 case "font-weight": weight = isBold
@@ -836,6 +858,11 @@ extension EmailDOMQuoteRemover {
             let tag = element.tagNameNormal()
             if weight == nil, ["b", "strong"].contains(tag) { weight = true }
             if slant == nil, ["i", "em"].contains(tag) { slant = true }
+        }
+
+        private static func isFontSizeToken(_ token: String) -> Bool {
+            token.range(of: #"^[\d.]+(?:px|pt|em|rem|ex|ch|%|vw|vh|cm|mm|in|pc)(?:/\S*)?$"#, options: .regularExpression) != nil ||
+                ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"].contains(token)
         }
 
         /// This, with what an ancestor above says filling what nothing nearer decided.
