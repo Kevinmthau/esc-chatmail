@@ -439,14 +439,6 @@ extension EmailDOMQuoteRemover {
                 continue
             }
 
-            // A license row between the title and the contact rows ("CA Agency License:
-            // 0K07565") is the signature's; it counts as neither a contact nor a support row.
-            if contactLineCount > 0, isSignatureLicenseLine(text) {
-                signatureStart = scanIndex
-                scanIndex -= 1
-                continue
-            }
-
             if isSignatureProductList(text) {
                 // Once the name/title has been reached, a product list above it belongs to the body.
                 guard contactLineCount > 0, fillerCount < 3, signatureSupportLineCount == 0 else {
@@ -460,6 +452,15 @@ extension EmailDOMQuoteRemover {
             }
 
             guard isSignatureSupportLine(text) else {
+                // A license row between the title and the contact rows ("CA Agency License:
+                // 0K07565") is the signature's; it counts as neither a contact nor a support
+                // row. Asked only after the support test, so a license row that is support
+                // ("Broker License #0G12345") still counts as one.
+                if contactLineCount > 0, isSignatureLicenseLine(text) {
+                    signatureStart = scanIndex
+                    scanIndex -= 1
+                    continue
+                }
                 precedingBodyLine = text
                 break
             }
@@ -508,11 +509,15 @@ extension EmailDOMQuoteRemover {
         // Widening the range for metadata must not claim unmarked body media,
         // including images between the contacts and footer or inside a footer line.
         // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
-        // own (`isOnLineOfItsOwn`); any other media there still keeps the whole signature.
+        // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
         if tailCount > 0 {
+            // An element shared by several lines is asked once for each allowance.
+            var checked: [Bool: Set<ObjectIdentifier>] = [:]
             for index in signatureStart...lastNonEmpty {
+                let allowsWordmarks = containerTail != nil && index > lastContact
+                guard checked[allowsWordmarks, default: []].insert(ObjectIdentifier(lines[index].element)).inserted else { continue }
                 guard try !containsSignatureTailMedia(
-                    lines[index].element, allowingWordmarksOnTheirOwnLine: containerTail != nil && index > lastContact
+                    lines[index].element, allowingWordmarksOnTheirOwnLine: allowsWordmarks
                 ) else { return }
             }
         }
@@ -586,7 +591,7 @@ extension EmailDOMQuoteRemover {
         guard let container = commonAncestor(lines[signOff].element, lines[lastNonEmpty].element),
               container !== body, container.tagNameNormal() != "body",
               lines[signOff].element !== container,
-              try opensWith(lines[signOff].text, container) else { return nil }
+              opensWith(lines[signOff], container) else { return nil }
 
         let tail = ((lastContact + 1)...lastNonEmpty).filter { !lines[$0].text.isEmpty }
         guard tail.count <= maximumContainerTailLines else { return nil }
@@ -596,47 +601,71 @@ extension EmailDOMQuoteRemover {
             // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
                   line.text.range(of: #"\d(?:[\s().-]*\d){6,}"#, options: .regularExpression) == nil else { return nil }
-            if isLabeledLinkRow(line.text) { continue }
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
-            guard !evidence.isPostscript, line.element !== lines[lastContact].element,
+            guard !evidence.isPostscript else { return nil }
+            if isLabeledLinkRow(line.text) { continue }
+            guard line.element !== lines[lastContact].element,
                   isSignatureTailLine(line.text) || evidence.belongsToDisclaimer ||
                   isEmphasizedThroughout(line.element, below: container) else { return nil }
         }
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
 
+    private static let labeledLinkRowWords: Set<String> = [
+        "pay", "payment", "payments", "bill", "billing", "portal", "online", "website", "web",
+        "claim", "claims", "service", "customer",
+    ]
+
     /// The most non-empty lines a signature container's tail may hold below its contact rows
     /// (the broker's bill-pay row, the notice's two lines and the disclaimer are four).
     private static let maximumContainerTailLines = 5
 
-    /// A few words of label and a link and nothing else ("Bill Pay Online: pay.example.com"):
-    /// a row of the signature's own even in the contact rows' block, where a sentence typed
-    /// after a blank `<br>` is the author's.
+    /// A few words of a service's label and a link and nothing else ("Bill Pay Online:
+    /// pay.example.com"): a row of the signature's own even in the contact rows' block, where
+    /// a sentence typed after a blank `<br>` is the author's. The label must name a service
+    /// a business points its customers to (`labeledLinkRowWords`), so "Agenda: https://…"
+    /// stays the author's.
     private static func isLabeledLinkRow(_ text: String) -> Bool {
         guard let colon = text.firstIndex(of: ":") else { return false }
         let words = text[..<colon].split(whereSeparator: \.isWhitespace)
-        guard (1...4).contains(words.count), words.allSatisfy({ $0.allSatisfy(\.isLetter) }) else { return false }
+        guard (1...4).contains(words.count), words.allSatisfy({ $0.allSatisfy(\.isLetter) }),
+              words.contains(where: { labeledLinkRowWords.contains($0.lowercased()) }) else { return false }
         let value = text[text.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
         return matchesEntireLine(URLPatterns.bareHostLine, text: value) ||
             value.range(of: #"^https?://\S+$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    /// Whether `container`'s visible text starts with `signOff` as a line of its own.
-    private static func opensWith(_ signOff: String, _ container: Element) throws -> Bool {
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
-        let signOff = signOff.trimmingCharacters(in: trimSet)
-        let text = try container.text().trimmingCharacters(in: trimSet)
-        guard !signOff.isEmpty, text.hasPrefix(signOff) else { return false }
-        guard let next = text.dropFirst(signOff.count).unicodeScalars.first else { return true }
-        return trimSet.contains(next)
+    /// Whether the sign-off's line holds `container`'s first visible text, compared by text
+    /// node: an earlier line that reads the same ("Thanks," above the reply) is not it.
+    private static func opensWith(_ signOff: SignatureLine, _ container: Element) -> Bool {
+        guard let first = firstVisibleTextNode(in: container) else { return false }
+        guard let start = signOff.startTextNode else {
+            return firstVisibleTextNode(in: signOff.element) === first
+        }
+        guard start === first else { return false }
+        return String(start.getWholeText().utf16.prefix(signOff.startUTF16Offset))
+            .map { $0.trimmingCharacters(in: visibleTextTrimSet).isEmpty } ?? false
+    }
+
+    private static let visibleTextTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
+
+    /// The first text node in document order with visible text; one walk of `element`.
+    private static func firstVisibleTextNode(in element: Element) -> TextNode? {
+        for node in element.getChildNodes() {
+            if let text = node as? TextNode {
+                if !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty { return text }
+            } else if let child = node as? Element, let found = firstVisibleTextNode(in: child) {
+                return found
+            }
+        }
+        return nil
     }
 
     /// Whether every non-blank text node in `element` sits in bold or italic, by tag or by
     /// inline style, at or below `element` or in an ancestor short of `container`.
     private static func isEmphasizedThroughout(_ element: Element, below container: Element) -> Bool {
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
         let texts = ((try? element.getAllElements().array()) ?? []).flatMap { $0.textNodes() }
-        let visible = texts.filter { !$0.text().trimmingCharacters(in: trimSet).isEmpty }
+        let visible = texts.filter { !$0.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty }
         guard !visible.isEmpty else { return false }
         return visible.allSatisfy { node in
             var current = node.parent() as? Element
@@ -670,15 +699,6 @@ extension EmailDOMQuoteRemover {
             current = element.parent()
         }
         return nil
-    }
-
-    private static func isElement(_ element: Element, inside container: Element) -> Bool {
-        var current: Element? = element
-        while let candidate = current {
-            if candidate === container { return true }
-            current = candidate.parent()
-        }
-        return false
     }
 
     /// Consecutive name/title/company lines share one record until contact details complete it.
@@ -796,7 +816,7 @@ extension EmailDOMQuoteRemover {
             // A wordmark on a row of its own between the signature's rows is the signature's
             // logo (`isSignatureWordmark`); the same image above the rows is not judged here,
             // and below them only in a signature container's tail (`signOffContainerTail`),
-            // where it must sit on a line of its own (`isOnLineOfItsOwn`).
+            // where it must sit on a line of its own (`mediaOnLinesOfTheirOwn`).
             // The row's element must hold no text row of the signature, or the allowance would
             // reach images beside text that share it (one cell split by <br>s).
             let element = lines[index].element
@@ -1080,7 +1100,7 @@ extension EmailDOMQuoteRemover {
     /// tall (a 240 × 50 logo). It is asked only about an image-only row strictly between rows
     /// of a signature already found from its text (`removeSignatureLines`), or about an image
     /// on a line of its own in the tail of a signature container (`signOffContainerTail`,
-    /// `isOnLineOfItsOwn`), so it never claims an image above a signature, nor one below it
+    /// `mediaOnLinesOfTheirOwn`), so it never claims an image above a signature, nor one below it
     /// outside such a container. A photo or screenshot is neither that small
     /// nor that wide; a `<picture>`, CSS background or `cid:` href still vetoes (a `cid:`
     /// `src` does not, as for the small icons `isSignatureOwnedMedia` already removes).
@@ -1096,10 +1116,13 @@ extension EmailDOMQuoteRemover {
         _ element: Element, allowingWordmarks: Bool = false, allowingWordmarksOnTheirOwnLine: Bool = false
     ) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
-        if try element.select(mediaSelector).array().contains(where: {
-            !isSignatureOwnedMedia($0) &&
-                !(allowingWordmarks && isSignatureWordmark($0)) &&
-                !(allowingWordmarksOnTheirOwnLine && isSignatureWordmark($0) && isOnLineOfItsOwn($0, within: element))
+        var ownLineMedia: Set<ObjectIdentifier>?
+        if try element.select(mediaSelector).array().contains(where: { media in
+            if isSignatureOwnedMedia(media) || (allowingWordmarks && isSignatureWordmark(media)) { return false }
+            guard allowingWordmarksOnTheirOwnLine, isSignatureWordmark(media) else { return true }
+            // One walk of the element answers for all its images (`mediaOnLinesOfTheirOwn(in:)`).
+            if ownLineMedia == nil { ownLineMedia = mediaOnLinesOfTheirOwn(in: element) }
+            return ownLineMedia?.contains(ObjectIdentifier(media)) != true
         }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
         // attributes rather than the serialized HTML so Outlook's VML conditional
@@ -1116,34 +1139,31 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    /// Whether `media` shares no visible text with anything on its line inside `element`:
-    /// a `<br>` or a block boundary ends a line. "Your payment link: <img>" is one line,
-    /// so its image is the author's, wordmark-shaped or not.
-    private static func isOnLineOfItsOwn(_ media: Element, within element: Element) -> Bool {
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
+    /// The images in `element` that share no visible text with anything on their line: a
+    /// `<br>` or a block boundary ends a line. "Your payment link: <img>" is one line, so its
+    /// image is the author's, wordmark-shaped or not. One walk of `element`, whatever the
+    /// number of images (text derivation is never super-linear in the sender's markup).
+    private static func mediaOnLinesOfTheirOwn(in element: Element) -> Set<ObjectIdentifier> {
+        var found = Set<ObjectIdentifier>()
         var lineHasText = false
-        var lineHasMedia = false
-        var verdict: Bool?
+        var lineMedia: [ObjectIdentifier] = []
         func endLine() {
-            if lineHasMedia, verdict == nil { verdict = !lineHasText }
+            if !lineHasText { found.formUnion(lineMedia) }
             lineHasText = false
-            lineHasMedia = false
+            lineMedia.removeAll(keepingCapacity: true)
         }
         func visit(_ node: Node) {
-            guard verdict == nil else { return }
             if let text = node as? TextNode {
-                if !text.text().trimmingCharacters(in: trimSet).isEmpty { lineHasText = true }
+                if !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty { lineHasText = true }
                 return
             }
             guard let child = node as? Element else { return }
-            if child === media {
-                lineHasMedia = true
-                return
-            }
-            if child.tagNameNormal() == "br" {
+            let tag = child.tagNameNormal()
+            if tag == "br" {
                 endLine()
                 return
             }
+            if tag == "img" { lineMedia.append(ObjectIdentifier(child)) }
             let isBlock = child.isBlock()
             if isBlock { endLine() }
             child.getChildNodes().forEach(visit)
@@ -1151,7 +1171,7 @@ extension EmailDOMQuoteRemover {
         }
         element.getChildNodes().forEach(visit)
         endLine()
-        return verdict ?? false
+        return found
     }
 
     private static func isSignatureTailLine(_ text: String) -> Bool {
@@ -1170,12 +1190,13 @@ extension EmailDOMQuoteRemover {
     /// A whole license/registration identifier is metadata. Sentences containing
     /// a number, short slogans, and pipe-separated choices are ambiguous body text.
     /// The identifier may name its jurisdiction and kind first ("CA Agency License:
-    /// 0K07565", debug package 2026-12-11); the jurisdiction is two capitals as written,
-    /// so "my license 12345" stays prose.
+    /// 0K07565", debug package 2026-12-11); the jurisdiction is a US state's or Canadian
+    /// province's code in capitals as written, so "my license 12345" and "IT registration
+    /// 2026" stay prose.
     private static func isSignatureLicenseLine(_ text: String) -> Bool {
         guard text.utf16.count <= 160 else { return false }
         return text.range(
-            of: #"^(?:(?:(?-i:[A-Z]{2})\s+)?(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT))\s+)?(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }

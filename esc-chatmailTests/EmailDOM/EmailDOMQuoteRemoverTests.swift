@@ -2411,6 +2411,57 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("818-555-0100"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_sameSignOffOpeningTheWrapper_keepsTheTail() {
+        // Revert-check: opensWith compares the sign-off's text node, not its text (an earlier
+        // "Thanks," opening the whole reply's wrapper reads the same).
+        let html = """
+        <div><p>Thanks,</p><p>I reviewed the quote and it looks right.</p><p>Thanks,</p>\
+        <p>Avery Example<br>Direct: 818-555-0100<br>Email: avery@example.com</p>\
+        <p><b>The deadline is Friday, do not miss it.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("The deadline is Friday"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_labeledPostscriptInContactBlock_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks for a postscript before accepting a labeled link row.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>PS pay online: renewal.example.com</p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("PS pay online: renewal.example.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_labeledLinkOfTheAuthorInContactBlock_keepsTheTail() {
+        // Revert-check: isLabeledLinkRow's labeledLinkRowWords.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>Agenda: docs.example.com</p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Agenda: docs.example.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseRowThatIsStrongSupport_stillCountsAsSupport() {
+        // Revert-check: the scan asks isSignatureLicenseLine only after isSignatureSupportLine, so
+        // "Broker License #0G12345" keeps counting as a strong support row.
+        let html = "<p>See attached.</p><p>Broker License #0G12345<br>Direct: 818-555-0100<br>Email: avery@example.com</p>"
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), "See attached.", cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_twoCapitalsThatAreNoJurisdiction_isNoLicenseRow() {
+        // Revert-check: isSignatureLicenseLine's state and province codes (any two capitals read
+        // "IT registration 2026" as a license row, and it went with the signature).
+        let html = """
+        <p>See attached.</p><p>Sincerely,</p><p>Avery Example<br>Direct: 818-555-0100<br>\
+        Email: avery@example.com<br>IT registration 2026</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("IT registration 2026"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
