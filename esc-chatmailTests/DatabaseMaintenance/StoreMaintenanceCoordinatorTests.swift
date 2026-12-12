@@ -183,21 +183,31 @@ final class StoreMaintenanceCoordinatorTests: XCTestCase {
         XCTAssertTrue(ran)
     }
 
-    /// The caller starts at `.background` priority. The test awaits the caller's task
-    /// rather than an expectation with a deadline: CI can take seconds to start a
-    /// `.background` task (a 2 s wait failed there on 2026-12-12).
+    /// The caller starts at `.background` priority, and its answer comes back through an
+    /// `AsyncStream`, with no deadline: CI can take seconds to start a `.background` task
+    /// (a 2 s expectation failed there on 2026-12-12). Never read the answer by awaiting
+    /// `task.value` before the operation has sampled: that await escalates the caller to
+    /// the test's own priority (25), and the escalation reached a plain `Task`'s operation,
+    /// which then sampled 25 and passed in 8 of 10 iterations under the revert-check.
     ///
     /// Revert-check: `Task(priority: .utility)` in
     /// `StoreMaintenanceCoordinator.resultOfExclusiveRun` made a plain `Task` samples
-    /// `.background` (9) and fails, awaited this way too.
+    /// `.background` (9) and fails.
     func testMaintenanceOperationHasAtLeastUtilityPriority() async {
         let coordinator = StoreMaintenanceCoordinator(syncRunCoordinator: SyncRunCoordinator())
+        let (answers, answer) = AsyncStream.makeStream(of: UInt8?.self)
         let task = Task.detached(priority: .background) {
-            await coordinator.resultOfExclusiveRun(operationName: "priority") {
+            let priority = await coordinator.resultOfExclusiveRun(operationName: "priority") {
                 Task.currentPriority.rawValue
             }
+            answer.yield(priority)
+            answer.finish()
         }
-        let priority = await task.value
+        var priority: UInt8?
+        for await sampled in answers {
+            priority = sampled
+        }
+        await task.value
         XCTAssertNotNil(priority)
         if let priority {
             XCTAssertGreaterThanOrEqual(priority, TaskPriority.utility.rawValue)
