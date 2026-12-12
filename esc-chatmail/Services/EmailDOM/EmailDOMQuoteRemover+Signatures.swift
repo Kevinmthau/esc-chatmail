@@ -652,6 +652,8 @@ extension EmailDOMQuoteRemover {
         // within one `LegalDisclaimerPolicy.paragraphTexts` splits them by its own rule.
         var disclaimerLines: [String] = []
         var lastDisclaimerLine: (index: Int, element: Element)?
+        // Emphasized lines by element (a paragraph), asked to read as English after the loop.
+        var emphasizedParagraphs: [(element: Element, text: String)] = []
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
@@ -661,7 +663,8 @@ extension EmailDOMQuoteRemover {
             else { return nil }
             // A link to a page is the author's ("Review and sign the renewal" linking to an e-sign
             // page), inside the line or wrapping its whole block (`<a href=…><p>…</p></a>`).
-            guard line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
+            // A bookmark (`<a name="_Hlk…">`, as Word pastes) links nowhere.
+            guard line.links.allSatisfy({ $0.rawTarget.trimmingCharacters(in: .whitespaces).isEmpty || isSiteAddress($0.rawTarget) }),
                   linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true
             else { return nil }
             // A line in the first person singular or asking a question ("I'm out Dec 24 to Jan
@@ -683,7 +686,13 @@ extension EmailDOMQuoteRemover {
             // janvier.") is the author's.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
             if isEmphasizedThroughout(line.element, below: emphasisBound) {
-                guard readsAsEnglish(line.text) else { return nil }
+                // A sign-off phrase ("Thanks,") says nothing for the author to lose.
+                guard !isLikelySignOffLine(line.text) else { continue }
+                if let last = emphasizedParagraphs.last, last.element === line.element {
+                    emphasizedParagraphs[emphasizedParagraphs.count - 1].text += " " + line.text
+                } else {
+                    emphasizedParagraphs.append((line.element, line.text))
+                }
                 continue
             }
             if let last = lastDisclaimerLine,
@@ -699,6 +708,7 @@ extension EmailDOMQuoteRemover {
         // you review the numbers."), or one ending a sentence above a disclaimer in the same
         // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
         // is the author's.
+        guard emphasizedParagraphs.allSatisfy({ readsAsEnglish($0.text) }) else { return nil }
         let disclaimerParagraphs = LegalDisclaimerPolicy.paragraphTexts(in: disclaimerLines)
         if !disclaimerParagraphs.isEmpty {
             let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0) }
@@ -716,21 +726,22 @@ extension EmailDOMQuoteRemover {
                        options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    /// At least one common English function word: the broker's notice ("Changes in premium
-    /// payments to our customers"), its second line and its disclaimer ("Coverage may not be
-    /// bound …") each have several, and a line in another language rarely has one.
+    /// Two distinct common English function words in a paragraph: the broker's notice ("…
+    /// payments to our customers", "we will no longer contact our customers …") and its
+    /// disclaimer ("Coverage may not be bound or changed …") have several. Words the nearby
+    /// languages share ("a", "in", "no", "as", "do", "is", "we", "on", "over", "also") are
+    /// left out, so "No estaré en la oficina hasta el 5 de enero." has none.
     private static func readsAsEnglish(_ text: String) -> Bool {
-        text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" })
-            .contains { englishFunctionWords.contains(String($0)) }
+        Set(text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" })
+            .map(String.init).filter(englishFunctionWords.contains)).count >= 2
     }
 
     private static let englishFunctionWords: Set<String> = [
-        "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be",
-        "been", "before", "by", "can", "could", "do", "does", "for", "from", "has", "have", "if",
-        "in", "into", "is", "it", "its", "may", "more", "must", "new", "no", "not", "now", "of",
-        "on", "only", "or", "our", "over", "please", "should", "than", "thank", "thanks", "that",
-        "the", "their", "there", "they", "this", "to", "under", "us", "was", "we", "were", "when",
-        "which", "who", "will", "with", "would", "you", "your",
+        "about", "after", "all", "and", "any", "are", "at", "be", "been", "before", "by", "can",
+        "could", "does", "for", "from", "has", "have", "if", "into", "it", "its", "may", "more",
+        "must", "new", "not", "now", "of", "only", "or", "our", "please", "should", "than",
+        "thank", "thanks", "that", "the", "their", "there", "they", "this", "to", "under", "us",
+        "was", "were", "when", "which", "who", "will", "with", "would", "you", "your",
     ]
 
     /// Seven or more digits joined by spaces, dots, hyphens and dashes (Unicode's too, as
@@ -1432,7 +1443,9 @@ extension EmailDOMQuoteRemover {
             guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
             // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
             // table row the whole row is one line: a label in another cell, even in a `<p>` of its
-            // own, reads beside the image, so the row must hold no visible text.
+            // own, reads beside the image, so the row must hold no visible text. HONEST SCOPE: a
+            // wordmark under a notice in the same cell of a table-laid signature therefore keeps
+            // the whole signature.
             if ownLineMedia == nil {
                 if let row = enclosingRow(of: element, within: linkBound) {
                     ownLineMedia = firstVisibleTextNode(in: row) == nil ? Set(try row.select("img").array().map(ObjectIdentifier.init)) : []

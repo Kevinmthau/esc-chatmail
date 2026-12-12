@@ -2563,7 +2563,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: containsPhoneNumberRun passes over date shapes.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                notice: "<b><span>***Changes in premium payments***<br>Effective 2026-12-11, premiums are paid online.<br></span></b>"
+                notice: "<b><span>***Changes in premium payments***<br>Effective 2026-12-11, premiums are paid online at our site.<br></span></b>"
             ),
             mode: .quotedAndSignatures
         )
@@ -2668,7 +2668,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         let html = """
         <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
         Direct: 818-555-0100<br>Email: avery@example.com</p>\
-        <div><p><b>Thanks,</b></p><p><i>Coverage is subject to underwriting review.</i></p></div></div>
+        <div><p><b>Thanks,</b></p><p><i>Coverage is subject to review by the underwriter.</i></p></div></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertFalse(plainText(cleaned).contains("Coverage is subject"), cleaned ?? "")
@@ -3045,6 +3045,30 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(cleaned?.contains("paynow.png") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_emphasizedNoteInSpanish_keepsTheTail() {
+        // Revert-check: readsAsEnglish asks for two English function words and leaves out the
+        // ones nearby languages share ("no", "a", "in").
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>No estaré en la oficina hasta el 5 de enero.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("No estaré en la oficina"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_bookmarkAnchorInContainerTail_isNoLink() {
+        // Revert-check: signOffContainerTail passes over a link with no target (Word's bookmarks).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML().replacingOccurrences(
+                of: "<i><span>Coverage may not be bound or changed without receiving written confirmation from an authorized representative.</span></i>",
+                with: "<i><span><a name=\"_Hlk123\">Coverage may not be bound or changed without receiving written confirmation from an authorized representative.</a></span></i>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Coverage may not be bound"), cleaned ?? "")
     }
 
     // MARK: - Idempotence
