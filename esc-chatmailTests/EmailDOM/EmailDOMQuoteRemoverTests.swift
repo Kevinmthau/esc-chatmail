@@ -2633,6 +2633,56 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_twoClauseLineTheAuthorTyped_keepsTheTail() {
+        // Revert-check: signOffContainerTail judges plain tail lines by LegalDisclaimerPolicy's run
+        // rule (opensDisclaimer, isDisclaimer), not belongsToDisclaimer line by line.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\">This is confidential, please delete this message after you review the numbers.</p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("please delete this message after you review"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_plainHardWrappedDisclaimerInContainerTail_isRemoved() {
+        // Revert-check: signOffContainerTail joins the lines of one element into a paragraph
+        // before asking LegalDisclaimerPolicy.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: "",
+                afterNotice: "<p class=\"MsoNormal\">This message is privileged<br>and meant only for the named addressee.<br>Please notify us and destroy all copies.</p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("This message is privileged"), cleaned ?? "")
+        XCTAssertFalse(plainText(cleaned).contains("818-555-0100"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_signOffOpeningANestedNoticeBlock_isPassedOver() {
+        // Revert-check: signOffOpening requires a contact row below the sign-off it returns (the
+        // nested block's "Thanks," opens a container holding the last line, with no contact row).
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com</p>\
+        <div><p><b>Thanks,</b></p><p><i>Coverage is subject to underwriting review.</i></p></div></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertFalse(plainText(cleaned).contains("Coverage is subject"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Avery Example"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_laterFontWeightDeclarationWins_keepsTheTail() {
+        // Revert-check: Emphasis(of:) reads declarations in order, the last winning.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><span style="font-weight:bold;font-weight:normal">Call the office about the claim tomorrow.</span></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Call the office about the claim tomorrow."), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

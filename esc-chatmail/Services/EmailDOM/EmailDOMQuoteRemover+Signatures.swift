@@ -615,9 +615,10 @@ extension EmailDOMQuoteRemover {
     /// broker's "Bill Pay Online:" row) or a line carrying no contact details, not even in a
     /// sentence ("Call me at 818-555-0123 before 5" is refused), in an element
     /// other than the contact rows' block (where text typed after a blank `<br>` is the
-    /// author's), that is a known footer line, part of a legal disclaimer, or emphasized
-    /// throughout by emphasis of its own, not by a wrapper that also covers the contact
-    /// rows (the broker's bold notice and italic disclaimer). Media in the tail keeps the
+    /// author's), that is a known footer line or emphasized throughout by emphasis of its
+    /// own, not by a wrapper that also covers the contact rows (the broker's bold notice and
+    /// italic disclaimer); plain lines left over must together be a legal disclaimer by
+    /// `LegalDisclaimerPolicy`'s run rule, judged as paragraphs. Media in the tail keeps the
     /// signature unless it is a wordmark on a line of its own.
     ///
     /// The cheap structural tests run first: most messages end in no signature at all, and
@@ -640,6 +641,9 @@ extension EmailDOMQuoteRemover {
 
         let tail = ((lastContact + 1)...lastNonEmpty).filter { !lines[$0].text.isEmpty }
         guard tail.count <= maximumContainerTailLines else { return nil }
+        // Plain lines that may be a legal disclaimer, as paragraphs (lines sharing an element
+        // are one hard-wrapped paragraph), judged together after the loop.
+        var disclaimerParagraphs: [(element: Element, text: String)] = []
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
@@ -652,8 +656,22 @@ extension EmailDOMQuoteRemover {
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
-            guard isSignatureTailLine(line.text) || evidence.belongsToDisclaimer ||
-                isEmphasizedThroughout(line.element, below: emphasisBound) else { return nil }
+            if isSignatureTailLine(line.text) || isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
+            if let last = disclaimerParagraphs.last, last.element === line.element {
+                disclaimerParagraphs[disclaimerParagraphs.count - 1].text += " " + line.text
+            } else {
+                disclaimerParagraphs.append((line.element, line.text))
+            }
+        }
+        // The rest must be a disclaimer by `LegalDisclaimerPolicy`'s own run rule: each
+        // paragraph part of one, the first able to open one, and together naming enough clauses.
+        // One line naming two clauses ("This is confidential, please delete it after you review
+        // the numbers.") is the author's.
+        if !disclaimerParagraphs.isEmpty {
+            let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0.text) }
+            guard evidence[0].opensDisclaimer, evidence.allSatisfy(\.belongsToDisclaimer),
+                  LegalDisclaimerPolicy.isDisclaimer(disclaimerParagraphs.map(\.text).joined(separator: " "))
+            else { return nil }
         }
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
@@ -673,10 +691,10 @@ extension EmailDOMQuoteRemover {
 
     private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s().-]*\d){6,}"#)
 
-    /// The nearest sign-off that opens a container holding the message's last line: an element
-    /// below the body, not the sign-off's own line, whose first visible text is the sign-off's
-    /// (`opensWith`). A sign-off phrase in a tail ("Thank you!" above a disclaimer) opens
-    /// nothing and is passed over.
+    /// The nearest sign-off that opens a container holding the message's last line, with a
+    /// contact row below it: an element below the body, not the sign-off's own line, whose
+    /// first visible text is the sign-off's (`opensWith`). A sign-off phrase in a tail ("Thank
+    /// you!" above a disclaimer) opens nothing, or nothing with contact rows, and is passed over.
     private static func signOffOpening(
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element
     ) -> (signOff: Int, container: Element)? {
@@ -685,7 +703,12 @@ extension EmailDOMQuoteRemover {
             guard let candidate = commonAncestor(lines[index].element, lines[lastNonEmpty].element),
                   candidate !== body, candidate.tagNameNormal() != "body",
                   lines[index].element !== candidate,
-                  opensWith(lines[index], candidate) else { continue }
+                  opensWith(lines[index], candidate),
+                  // A sign-off below every contact row ("Thank you!" opening a nested
+                  // `<div>` of notices) is no signature's; keep looking above it.
+                  ((index + 1)...lastNonEmpty).contains(where: {
+                      !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
+                  }) else { continue }
             return (index, candidate)
         }
         return nil
@@ -788,24 +811,31 @@ extension EmailDOMQuoteRemover {
             self.slant = slant
         }
 
+        /// The inline style's declarations in order, a later one winning as in CSS (the `font`
+        /// shorthand sets both, to normal where it names neither); the tag only where the style
+        /// says nothing. `!important` is not weighed.
         init(of element: Element) {
             let style = ((try? element.attr("style")) ?? "").lowercased()
-            func declared(_ property: String) -> String? {
-                guard let match = style.range(of: "(?:^|;)\\s*\(property)\\s*:\\s*[a-z0-9]+", options: .regularExpression)
-                else { return nil }
-                return style[match].split(separator: ":").last.map { $0.trimmingCharacters(in: .whitespaces) }
+            for declaration in style.split(separator: ";") {
+                let parts = declaration.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let property = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let words = parts[1].replacingOccurrences(of: "!important", with: "")
+                    .split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+                let isBold = words.contains { $0.hasPrefix("bold") || ["600", "700", "800", "900"].contains($0) }
+                let isSlanted = words.contains { $0 == "italic" || $0 == "oblique" }
+                switch property {
+                case "font-weight": weight = isBold
+                case "font-style": slant = isSlanted
+                case "font":
+                    weight = isBold
+                    slant = isSlanted
+                default: continue
+                }
             }
             let tag = element.tagNameNormal()
-            if let value = declared("font-weight") {
-                weight = value.hasPrefix("bold") || ["600", "700", "800", "900"].contains(value)
-            } else if ["b", "strong"].contains(tag) {
-                weight = true
-            }
-            if let value = declared("font-style") {
-                slant = value == "italic" || value == "oblique"
-            } else if ["i", "em"].contains(tag) {
-                slant = true
-            }
+            if weight == nil, ["b", "strong"].contains(tag) { weight = true }
+            if slant == nil, ["i", "em"].contains(tag) { slant = true }
         }
 
         /// This, with what an ancestor above says filling what nothing nearer decided.
@@ -816,8 +846,8 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    /// Text no reader sees: `<style>`, `<script>`, `<title>`, `<template>` or an element
-    /// `isHiddenFromVisibleText` hides.
+    /// Text no reader sees: `<style>`, `<script>`, `<title>`, `<template>`, `<head>` or an
+    /// element `isHiddenFromVisibleText` hides.
     private static func isHiddenOrUnrendered(_ element: Element) -> Bool {
         ["style", "script", "title", "template", "head"].contains(element.tagNameNormal()) ||
             isHiddenFromVisibleText(element)
