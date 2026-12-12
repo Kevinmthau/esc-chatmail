@@ -407,7 +407,8 @@ extension EmailDOMQuoteRemover {
                 let previousText = lines[previousNonEmptyIndex].text
                 guard isContactSignatureLine(previousText) || linkedContactEvidence(in: lines[previousNonEmptyIndex]) != nil ||
                     isSignatureSupportLine(previousText) ||
-                    isLikelySignOffLine(previousText) || isSignatureProductList(previousText) else {
+                    isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
+                    isSignatureLicenseLine(previousText) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -452,11 +453,11 @@ extension EmailDOMQuoteRemover {
             }
 
             guard isSignatureSupportLine(text) else {
-                // A license row between the title and the contact rows ("CA Agency License:
-                // 0K07565") is the signature's; it counts as neither a contact nor a support
-                // row. Asked only after the support test, so a license row that is support
-                // ("Broker License #0G12345") still counts as one.
-                if contactLineCount > 0, isSignatureLicenseLine(text) {
+                // A license row above the contact rows ("CA Agency License: 0K07565") is the
+                // signature's; it counts as neither a contact nor a support row. Asked only
+                // after the support test, so a license row that is support ("Broker License
+                // #0G12345") still counts as one.
+                if isSignatureLicenseLine(text) {
                     signatureStart = scanIndex
                     scanIndex -= 1
                     continue
@@ -562,29 +563,31 @@ extension EmailDOMQuoteRemover {
     /// The rest of such a container below its contact rows is the signature's too, when:
     /// the container is an element below the body whose children hold the lines (the
     /// sign-off's line is not the container itself, so one `<div>` of `<br>` lines, where
-    /// an author may type on after the signature, never qualifies); its visible text opens
-    /// with the sign-off, counting text that sits in the container itself (Gmail writes a
-    /// message's first line straight into its `<div dir="ltr">`); it holds the message's
-    /// last line; and the caller's scan up from the last contact row reaches that same
-    /// sign-off through contact and support rows alone. The tail itself must read as
-    /// boilerplate: at most `maximumContainerTailLines` lines, none carrying contact details
-    /// ("Call me at 818-555-0123 before 5"), each either a labeled link
-    /// (`isLabeledLinkRow`, the broker's "Bill Pay Online:" row) or, in an element of its
-    /// own (never the contact rows' block, where text typed after a blank `<br>` is the
-    /// author's), a line that is no postscript and is a known footer line, part of a legal
-    /// disclaimer, or emphasized throughout (the broker's bold notice and italic disclaimer). Media in the tail keeps the signature unless it is a wordmark on
-    /// a line of its own.
+    /// an author may type on after the signature, never qualifies); the sign-off's line
+    /// holds its first visible text node, counting text that sits in the container itself
+    /// (Gmail writes a message's first line straight into its `<div dir="ltr">`); it holds
+    /// the message's last line; and the caller's scan up from the last contact row reaches
+    /// that same sign-off through contact and support rows alone. The tail itself must read
+    /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript, each
+    /// either a labeled link (`isLabeledLinkRow`, the broker's "Bill Pay Online:" row) or a
+    /// line carrying no contact details ("Call me at 818-555-0123 before 5"), in an element
+    /// other than the contact rows' block (where text typed after a blank `<br>` is the
+    /// author's), that is a known footer line, part of a legal disclaimer, or emphasized
+    /// throughout by emphasis of its own, not by a wrapper that also covers the contact
+    /// rows (the broker's bold notice and italic disclaimer). Media in the tail keeps the
+    /// signature unless it is a wordmark on a line of its own.
+    ///
+    /// The cheap structural tests run first: most messages end in no signature at all, and
+    /// leave at the search for a sign-off.
     ///
     /// HONEST SCOPE: an author who types a few emphasized lines below the signature inside
-    /// the signature's own `<div>` loses them too.
+    /// the signature's own `<div>` loses them too, and a wordmark in a paragraph of its own
+    /// below the tail's last text stays (removal ends at the message's last line of text).
     private static func signOffContainerTail(
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element
     ) throws -> SignOffContainerTail? {
         let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
-        guard let lastContact = stride(from: lastNonEmpty - 1, through: lowerBound, by: -1).first(where: {
-            !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
-        }) else { return nil }
-        guard let signOff = stride(from: lastContact - 1, through: lowerBound, by: -1).first(where: {
+        guard let signOff = stride(from: lastNonEmpty - 1, through: lowerBound, by: -1).first(where: {
             isLikelySignOffLine(lines[$0].text)
         }) else { return nil }
 
@@ -593,20 +596,28 @@ extension EmailDOMQuoteRemover {
               lines[signOff].element !== container,
               opensWith(lines[signOff], container) else { return nil }
 
+        guard let lastContact = stride(from: lastNonEmpty - 1, through: signOff + 1, by: -1).first(where: {
+            !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
+        }) else { return nil }
+        let contactElement = lines[lastContact].element
+
         let tail = ((lastContact + 1)...lastNonEmpty).filter { !lines[$0].text.isEmpty }
         guard tail.count <= maximumContainerTailLines else { return nil }
         for index in tail {
             let line = lines[index]
-            // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
-            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
-            guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
-                  line.text.range(of: #"\d(?:[\s().-]*\d){6,}"#, options: .regularExpression) == nil else { return nil }
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
             guard !evidence.isPostscript else { return nil }
             if isLabeledLinkRow(line.text) { continue }
-            guard line.element !== lines[lastContact].element,
-                  isSignatureTailLine(line.text) || evidence.belongsToDisclaimer ||
-                  isEmphasizedThroughout(line.element, below: container) else { return nil }
+            // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
+            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
+            guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
+                  line.text.range(of: #"\d(?:[\s().-]*\d){6,}"#, options: .regularExpression) == nil,
+                  line.element !== contactElement else { return nil }
+            // Emphasis counts only below the element the line shares with the contact rows: a
+            // `<b>` around the whole signature says nothing about a line typed under it.
+            let emphasisBound = commonAncestor(line.element, contactElement) ?? container
+            guard isSignatureTailLine(line.text) || evidence.belongsToDisclaimer ||
+                isEmphasizedThroughout(line.element, below: emphasisBound) else { return nil }
         }
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
@@ -662,14 +673,14 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Whether every non-blank text node in `element` sits in bold or italic, by tag or by
-    /// inline style, at or below `element` or in an ancestor short of `container`.
-    private static func isEmphasizedThroughout(_ element: Element, below container: Element) -> Bool {
+    /// inline style, at or below `element` or in an ancestor short of `bound`.
+    private static func isEmphasizedThroughout(_ element: Element, below bound: Element) -> Bool {
         let texts = ((try? element.getAllElements().array()) ?? []).flatMap { $0.textNodes() }
         let visible = texts.filter { !$0.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty }
         guard !visible.isEmpty else { return false }
         return visible.allSatisfy { node in
             var current = node.parent() as? Element
-            while let candidate = current, candidate !== container {
+            while let candidate = current, candidate !== bound {
                 if isEmphasis(candidate) { return true }
                 current = candidate.parent()
             }

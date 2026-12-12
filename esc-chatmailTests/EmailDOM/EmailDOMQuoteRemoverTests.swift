@@ -2321,7 +2321,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
 
     func testRemoveQuotes_signatureMode_photoInSignatureContainerTail_keepsTheSignature() {
         // Revert-check: the wordmark-only allowance in the container's tail
-        // (containsSignatureTailMedia's allowingWordmarks for indices after lastContact).
+        // (containsSignatureTailMedia's allowingWordmarksOnTheirOwnLine for indices after lastContact).
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(media: #"<img width="600" height="400" src="cid:photo.jpg@01DD894B">"#),
             mode: .quotedAndSignatures
@@ -2399,7 +2399,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     }
 
     func testRemoveQuotes_signatureMode_wordmarkShapedImageBesideTailText_keepsTheSignature() {
-        // Revert-check: isOnLineOfItsOwn in containsSignatureTailMedia's container-tail allowance.
+        // Revert-check: mediaOnLinesOfTheirOwn in containsSignatureTailMedia's container-tail allowance.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
                 notice: #"<b><span>Your payment link:</span></b> <img width="300" height="60" src="https://pay.example.com/button.png">"#,
@@ -2460,6 +2460,39 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("IT registration 2026"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_boldWrapperAroundContactRowsAndTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail's emphasis bound (commonAncestor of the tail line and
+        // the last contact row): a <b> around the contact rows is not the tail line's own.
+        let html = """
+        <p>Reply below.</p><div><p>Thanks,</p><b><p>Sam Example<br>Phone: 555-123-4567<br>sam@example.com</p>\
+        <p>Please ask Jane about the claim tomorrow.</p></b></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Please ask Jane about the claim tomorrow."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_billPayRowWithWebAddress_isPartOfTheSignature() {
+        // Revert-check: signOffContainerTail asks isLabeledLinkRow before refusing a line carrying
+        // contact details (a www. or https:// value is a contact line, and this label is no
+        // name or title, so the row is no contact row either).
+        let html = Self.signatureContainerReplyHTML().replacingOccurrences(
+            of: "Bill Pay Online: pay.example.com", with: "Pay your bill online: https://pay.example.com"
+        )
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+        XCTAssertFalse(plainText(cleaned).contains("818-555-0100"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseRowAboveABlankLine_isPartOfTheSignature() {
+        // Revert-check: the scan's blank-line step admits isSignatureLicenseLine.
+        let html = """
+        <p>Thanks for the update.</p><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        CA Agency License: 0K12345<br><br>Direct: 818-555-0100<br>Email: avery@example.com</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), "Thanks for the update.\n\nSincerely,\nAvery Example", cleaned ?? "")
     }
 
     // MARK: - Idempotence
