@@ -2279,7 +2279,8 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
 
     func testRemoveQuotes_signatureMode_signatureContainerWithNoticeAndDisclaimer_keepsSignOffAndName() {
         // Revert-check: truncateTrailingContactSignature's fallback to signOffContainerTail (the
-        // notice ending the message stops the walk up from the last line, and every row stays).
+        // notice ending the message stops the walk up from the last line, and every row stays),
+        // and isLabeledLinkRow (the bill-pay row in the contact rows' block).
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: Self.signatureContainerReplyHTML(), mode: .quotedAndSignatures)
         XCTAssertEqual(
             plainText(cleaned),
@@ -2338,6 +2339,76 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("please send the renewal form"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_gmailWrapperOpeningWithTextNode_keepsTheTail() {
+        // Revert-check: signOffContainerTail's opensWith (Gmail writes the first line straight into
+        // its <div dir="ltr">, where no line element sees it).
+        let html = """
+        <div dir="ltr">Can you send the form?<div><br></div><div>Thanks,</div><div>Sam Example</div>\
+        <div>Phone: 555-123-4567</div><div>sam@example.com</div><div><br></div>\
+        <div><b>Also the deadline is Friday.</b></div></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Also the deadline is Friday."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_textTypedInTheContactBlock_keepsTheTail() {
+        // Revert-check: signOffContainerTail's refusal of a tail line in the last contact row's element.
+        // The whole block is bold, so the emphasis test alone would let the typed line go.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p><b>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>Also, please send the renewal form by Friday.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("please send the renewal form"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_contactInstructionInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail's refusal of a tail line carrying contact details.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Call me at 818-555-0123 before 5 so we can bind the policy.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Call me at 818-555-0123"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_plainProseInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail's requirement that each tail line be a footer line,
+        // a disclaimer's or emphasized throughout (isEmphasizedThroughout).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\">I also looked at the umbrella policy and it renews in March.</p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("umbrella policy"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_longEmphasizedContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail's maximumContainerTailLines.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Your renewal quote is attached.</b></p><p class=\"MsoNormal\"><b>The premium went down.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Your renewal quote is attached."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_wordmarkShapedImageBesideTailText_keepsTheSignature() {
+        // Revert-check: isOnLineOfItsOwn in containsSignatureTailMedia's container-tail allowance.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: #"<b><span>Your payment link:</span></b> <img width="300" height="60" src="https://pay.example.com/button.png">"#,
+                media: ""
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("button.png") ?? false, cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("818-555-0100"), cleaned ?? "")
     }
 
     // MARK: - Idempotence
