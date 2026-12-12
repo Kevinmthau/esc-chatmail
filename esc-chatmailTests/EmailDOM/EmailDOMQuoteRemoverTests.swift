@@ -3137,6 +3137,29 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_iconSizedPayButtonInContainerTail_keepsTheSignature() {
+        // Revert-check: containsSignatureTailMedia checks a tail image's link before
+        // isSignatureOwnedMedia claims an icon-sized linked image.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><a href="https://pay.example.com/inv/4512"><img width="100" height="32" alt="Pay now" src="https://pay.example.com/btn.png"></a></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("btn.png") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_firstPersonInCapitalsInContainerTail_keepsTheTail() {
+        // Revert-check: isInTheAuthorsVoice matches "my" in any case.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>MY OFFICE WILL BE CLOSED UNTIL JAN 2, PLEASE EMAIL THE TEAM</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("MY OFFICE WILL BE CLOSED"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

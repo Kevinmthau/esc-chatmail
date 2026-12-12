@@ -722,11 +722,11 @@ extension EmailDOMQuoteRemover {
     }
 
     /// First person singular, or a question (ASCII or full-width question mark). "I" is a
-    /// capital and "me" or "my" lowercase or capitalized, never all capitals: "ME" is Maine's
-    /// code.
+    /// capital and "me" lowercase or capitalized, never all capitals: "ME" is Maine's code;
+    /// "my", "mine" and "myself" in any case.
     private static func isInTheAuthorsVoice(_ text: String) -> Bool {
         text.contains("?") || text.contains("\u{FF1F}") ||
-            text.range(of: #"(?<![\p{L}\p{N}_'’ʼ])(?:I|I['’ʼ](?:m|ll|ve|d)|[Mm]e|[Mm]y|[Mm]ine|[Mm]yself)(?![\p{L}\p{N}_'’ʼ])"#,
+            text.range(of: #"(?<![\p{L}\p{N}_'’ʼ])(?:I|I['’ʼ](?:m|ll|ve|d)|[Mm]e|(?i:my|mine|myself))(?![\p{L}\p{N}_'’ʼ])"#,
                        options: .regularExpression) != nil
     }
 
@@ -1454,6 +1454,10 @@ extension EmailDOMQuoteRemover {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
         var ownLineMedia: Set<ObjectIdentifier>?
         if try element.select(mediaSelector).array().contains(where: { media in
+            // In a container's tail any image that links to a page is the author's ("Pay now" to an
+            // invoice), an icon-sized one too, which `isSignatureOwnedMedia` would claim.
+            if allowingWordmarksOnTheirOwnLine,
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
             if isSignatureOwnedMedia(media) { return false }
             let isWordmark = isSignatureWordmark(media)
             // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
