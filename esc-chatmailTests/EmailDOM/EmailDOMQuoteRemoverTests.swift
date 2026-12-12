@@ -2997,6 +2997,53 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("leave the gate code with the front desk"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_emphasizedNoteInAnotherLanguage_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks readsAsEnglish of an emphasized tail line (the
+        // voice test knows English alone).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Je serai absent jusqu'au 5 janvier.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Je serai absent"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_fontShorthandWithAKeywordSizeAndLineHeight_decidesTheWeight() {
+        // Revert-check: isFontSizeToken reads a size with a line height ("small/1.4").
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b><span style="font: small/1.4 Arial">Please sign the attached by Friday.</span></b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please sign the attached by Friday."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_firstPersonPaymentRowInContactBlock_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks isInTheAuthorsVoice before taking a labeled
+        // payment row.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>Pay me back: venmo.com</p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Pay me back: venmo.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_wordmarkBetweenRowsLinkingToAPage_keepsTheSignature() {
+        // Revert-check: containsSignatureTailMedia's link check for the between-rows allowance in
+        // a container's signature (linkBound set).
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager</p>\
+        <p><a href="https://pay.example.com/inv/4512"><img width="200" height="50" src="https://pay.example.com/paynow.png"></a></p>\
+        <p>Direct: 818-555-0100<br>Email: avery@example.com</p>\
+        <p><b>Premiums are due on the first of the month.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(cleaned?.contains("paynow.png") ?? false, cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

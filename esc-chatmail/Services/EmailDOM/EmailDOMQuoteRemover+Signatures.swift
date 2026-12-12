@@ -661,25 +661,28 @@ extension EmailDOMQuoteRemover {
             guard line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
                   linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true
             else { return nil }
+            // A line in the first person singular or asking a question ("I'm out Dec 24 to Jan
+            // 2.", "Pay me back: venmo.com") is the author's: a business's notice speaks as "we".
+            guard !isInTheAuthorsVoice(line.text) else { return nil }
             // A labeled payment row in the contact block ("Bill Pay Online: pay.example.com").
             if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
             // A known footer or license row is the signature's wherever it sits, as the walk up
             // from the last line takes it (`isSignatureTailLine`).
             if isSignatureTailLine(line.text, inSignatureContainer: true) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
-            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too. So
-            // is a line in the first person singular or asking a question ("I'm out Dec 24 to
-            // Jan 2."): a business's notice speaks as "we".
+            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
-                  !containsPhoneNumberRun(line.text), line.element !== contactElement,
-                  !line.text.contains("?"),
-                  line.text.range(of: #"(?<![\p{L}\p{N}_'’])(?:i|i['’](?:m|ll|ve|d)|me|my|mine|myself)(?![\p{L}\p{N}_'’])"#,
-                                  options: [.regularExpression, .caseInsensitive]) == nil
-            else { return nil }
+                  !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
-            // `<b>` around the whole signature says nothing about a line typed under it.
+            // `<b>` around the whole signature says nothing about a line typed under it. The voice
+            // test above knows English alone, so an emphasized line must read as English
+            // (`readsAsEnglish`); a note in another language ("Je serai absent jusqu'au 5
+            // janvier.") is the author's.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
-            if isEmphasizedThroughout(line.element, below: emphasisBound) { continue }
+            if isEmphasizedThroughout(line.element, below: emphasisBound) {
+                guard readsAsEnglish(line.text) else { return nil }
+                continue
+            }
             if let last = lastDisclaimerLine,
                last.element !== line.element || ((last.index + 1)..<index).contains(where: { lines[$0].text.isEmpty }) {
                 disclaimerLines.append("")
@@ -702,6 +705,30 @@ extension EmailDOMQuoteRemover {
         }
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact, container: container)
     }
+
+    /// First person singular, or a question (ASCII or full-width question mark).
+    private static func isInTheAuthorsVoice(_ text: String) -> Bool {
+        text.contains("?") || text.contains("\u{FF1F}") ||
+            text.range(of: #"(?<![\p{L}\p{N}_'’])(?:i|i['’](?:m|ll|ve|d)|me|my|mine|myself)(?![\p{L}\p{N}_'’])"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// At least one common English function word: the broker's notice ("Changes in premium
+    /// payments to our customers"), its second line and its disclaimer ("Coverage may not be
+    /// bound …") each have several, and a line in another language rarely has one.
+    private static func readsAsEnglish(_ text: String) -> Bool {
+        text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" })
+            .contains { englishFunctionWords.contains(String($0)) }
+    }
+
+    private static let englishFunctionWords: Set<String> = [
+        "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be",
+        "been", "before", "by", "can", "could", "do", "does", "for", "from", "has", "have", "if",
+        "in", "into", "is", "it", "its", "may", "more", "must", "new", "no", "not", "now", "of",
+        "on", "only", "or", "our", "over", "please", "should", "than", "thank", "thanks", "that",
+        "the", "their", "there", "they", "this", "to", "under", "us", "was", "we", "were", "when",
+        "which", "who", "will", "with", "would", "you", "your",
+    ]
 
     /// Seven or more digits joined by spaces, dots, hyphens and dashes (Unicode's too, as
     /// text substitution writes them), slashes or parentheses that are not a date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
@@ -933,8 +960,13 @@ extension EmailDOMQuoteRemover {
         }
 
         private static func isFontSizeToken(_ token: String) -> Bool {
-            ["var(", "calc(", "clamp(", "min(", "max(", "env("].contains(where: token.hasPrefix) || token.range(of: #"^[\d.]+(?:px|pt|em|rem|ex|ch|%|vw|vh|cm|mm|in|pc)(?:/\S*)?$"#, options: .regularExpression) != nil ||
-                ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"].contains(token)
+            if ["var(", "calc(", "clamp(", "min(", "max(", "env("].contains(where: token.hasPrefix) { return true }
+            // A size may carry a line height after a slash ("small/1.4", "12px/1.5").
+            let size = token.split(separator: "/", maxSplits: 1).first.map(String.init) ?? token
+            return size == "0" ||
+                size.range(of: #"^[\d.]+(?:px|pt|em|rem|ex|ch|%|vw|vh|vmin|vmax|vi|vb|lh|rlh|cap|ic|cm|mm|q|in|pc)$"#,
+                           options: .regularExpression) != nil ||
+                ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger"].contains(size)
         }
 
         /// This, with what an ancestor above says filling what nothing nearer decided.
@@ -1387,10 +1419,14 @@ extension EmailDOMQuoteRemover {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
         var ownLineMedia: Set<ObjectIdentifier>?
         if try element.select(mediaSelector).array().contains(where: { media in
-            if isSignatureOwnedMedia(media) || (allowingWordmarks && isSignatureWordmark(media)) { return false }
-            guard allowingWordmarksOnTheirOwnLine, isSignatureWordmark(media) else { return true }
-            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the author's.
-            if let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if isSignatureOwnedMedia(media) { return false }
+            let isWordmark = isSignatureWordmark(media)
+            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
+            // author's: in a container's signature between its rows too (`linkBound` set).
+            if isWordmark, allowingWordmarksOnTheirOwnLine || (allowingWordmarks && linkBound != nil),
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if allowingWordmarks && isWordmark { return false }
+            guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
             // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
             // table row the whole row is one line: a label in another cell, even in a `<p>` of its
             // own, reads beside the image, so the row must hold no visible text.
