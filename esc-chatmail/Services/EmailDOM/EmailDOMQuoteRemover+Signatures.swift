@@ -621,7 +621,10 @@ extension EmailDOMQuoteRemover {
     /// other than the contact rows' block (where text typed after a blank `<br>` is the
     /// author's), that is a known footer line or emphasized throughout by emphasis of its
     /// own, not by a wrapper that also covers the contact rows (the broker's bold notice and
-    /// italic disclaimer); plain lines left over must together be a legal disclaimer by
+    /// italic disclaimer), each emphasized paragraph reading as English and either a notice's
+    /// size (`isNoticeSized`) or fine print (`isFinePrintThroughout`: the real notice runs to
+    /// three sentences in 9pt, the disclaimer to two in 8pt); plain
+    /// lines left over must together be a legal disclaimer by
     /// `LegalDisclaimerPolicy`'s run rule, judged as paragraphs. Media in the tail keeps the
     /// signature unless it is a wordmark on a line of its own.
     ///
@@ -631,7 +634,9 @@ extension EmailDOMQuoteRemover {
     /// HONEST SCOPE: an author who types a few emphasized English lines below the signature
     /// inside the signature's own `<div>` loses them too, when each is one short sentence with
     /// no first person, question, contact detail or page link ("Please sign and return the
-    /// attached forms before the 15th." in bold goes with the notice), and a wordmark in a
+    /// attached forms before the 15th." in bold goes with the notice), or any length of them
+    /// set in fine print (Outlook carries a run's size into the paragraph typed after it, so a
+    /// note typed on from the end of a 9pt signature is 9pt too), and a wordmark in a
     /// paragraph of its own below the tail's last text stays (removal ends at the message's
     /// last line of text).
     /// A reply quotes the original through the same cleanup
@@ -656,8 +661,9 @@ extension EmailDOMQuoteRemover {
         // within one `LegalDisclaimerPolicy.paragraphTexts` splits them by its own rule.
         var disclaimerLines: [String] = []
         var lastDisclaimerLine: (index: Int, element: Element)?
-        // Emphasized lines by element (a paragraph), asked to read as English after the loop.
-        var emphasizedParagraphs: [(element: Element, text: String)] = []
+        // Emphasized lines by element (a paragraph), with the element their emphasis was read
+        // below, asked to read as English and to be a notice's size or fine print after the loop.
+        var emphasizedParagraphs: [(element: Element, bound: Element, text: String)] = []
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
@@ -696,7 +702,7 @@ extension EmailDOMQuoteRemover {
                 if let last = emphasizedParagraphs.last, last.element === line.element {
                     emphasizedParagraphs[emphasizedParagraphs.count - 1].text += " " + line.text
                 } else {
-                    emphasizedParagraphs.append((line.element, line.text))
+                    emphasizedParagraphs.append((line.element, emphasisBound, line.text))
                 }
                 continue
             }
@@ -713,7 +719,23 @@ extension EmailDOMQuoteRemover {
         // you review the numbers."), or one ending a sentence above a disclaimer in the same
         // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
         // is the author's.
-        guard emphasizedParagraphs.allSatisfy({ readsAsEnglish($0.text) && isNoticeSized($0.text) }) else { return nil }
+        // An emphasized paragraph longer than a notice must be fine print, set smaller than the
+        // message's own text (the broker's three-sentence notice in 9pt and its two-sentence
+        // disclaimer in 8pt; debug package 2026-12-12). The message's opening is read once, at
+        // the first paragraph that needs it: most tails are a notice's size.
+        var openingSize: DeclaredFontSize??
+        func messageOpeningSize() -> DeclaredFontSize? {
+            if openingSize == nil {
+                openingSize = .some(firstVisibleTextNode(in: body).flatMap { declaredFontSize(enclosing: $0) })
+            }
+            return openingSize ?? nil
+        }
+        guard emphasizedParagraphs.allSatisfy({ paragraph in
+            readsAsEnglish(paragraph.text) && (
+                isNoticeSized(paragraph.text) ||
+                    isFinePrintThroughout(paragraph.element, below: paragraph.bound, smallerThan: messageOpeningSize())
+            )
+        }) else { return nil }
         let disclaimerParagraphs = LegalDisclaimerPolicy.paragraphTexts(in: disclaimerLines)
         if !disclaimerParagraphs.isEmpty {
             let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0) }
@@ -733,10 +755,10 @@ extension EmailDOMQuoteRemover {
                        options: .regularExpression) != nil
     }
 
-    /// A notice is short: at most one sentence (under a heading, as the broker's
-    /// "***Changes in premium payments…*** Effective immediately, … when premiums are due.")
-    /// and 200 characters. A bold paragraph of several sentences is the author's, as the line
-    /// cap alone would not say: one `<p>` is one line however long.
+    /// A notice is short: at most one sentence (under a heading, as in "***Changes in premium
+    /// payments…*** Effective immediately, … when premiums are due.") and 200 characters. A bold
+    /// paragraph of several sentences is the author's, as the line cap alone would not say: one
+    /// `<p>` is one line however long, unless it is fine print (`isFinePrintThroughout`).
     private static func isNoticeSized(_ text: String) -> Bool {
         guard text.count <= 200 else { return false }
         let characters = Array(text)
@@ -745,6 +767,141 @@ extension EmailDOMQuoteRemover {
                 (index + 1 == characters.count || characters[index + 1].isWhitespace)
         }.count
         return sentenceEnds <= 1
+    }
+
+    /// Fine print: every visible text node in `element` is set small
+    /// (`DeclaredFontSize.isFinePrint`) by a size declared at or below `element` or in an
+    /// ancestor short of `bound`, and in less than `ceiling`, the size the message's opening is
+    /// set in, where an inline size declares it. The nearest element that sets a size decides
+    /// it, and a size this does not read (`DeclaredFontSize.unread`) is not fine print, nor is
+    /// anything under an unread ceiling. A business's notice and disclaimer under a signature
+    /// are set smaller than the text a person types; the ceiling keeps a long bold paragraph
+    /// below the signature of a sender whose opening carries a size that small inline. Hidden
+    /// and unrendered text is passed over. One top-down walk of `element`, after one climb from
+    /// it to `bound`.
+    ///
+    /// HONEST SCOPE: sizes are read from inline styles and tags alone, never a stylesheet. A
+    /// class that sets a larger size inside a fine-print span is not seen, and the ceiling does
+    /// not see a size the message sets in its stylesheet (Outlook's `p.MsoNormal`): an Outlook
+    /// sender who writes in 9pt that way and types a long bold note on from the end of a 9pt
+    /// signature (Outlook carries a run's size into the paragraph typed after it) loses the
+    /// note. `<small>`, `<sub>` and `<sup>` are read as the size around them, which they only
+    /// make smaller. A first line set small (a gateway's "[EXTERNAL]" tag) or in a size this
+    /// does not read sets the ceiling, and the signature then stays whole.
+    private static func isFinePrintThroughout(
+        _ element: Element, below bound: Element, smallerThan ceiling: DeclaredFontSize?
+    ) -> Bool {
+        var ceilingPoints: Double?
+        if let ceiling {
+            guard let points = ceiling.inPoints else { return false }
+            ceilingPoints = points
+        }
+        var inherited: DeclaredFontSize?
+        var ancestor = element.parent()
+        while inherited == nil, let candidate = ancestor, candidate !== bound {
+            inherited = DeclaredFontSize(of: candidate)
+            ancestor = candidate.parent()
+        }
+
+        var sawVisibleText = false
+        func walk(_ node: Element, _ outer: DeclaredFontSize?) -> Bool {
+            guard !isHiddenOrUnrendered(node) else { return true }
+            let size = DeclaredFontSize(of: node) ?? outer
+            for child in node.getChildNodes() {
+                if let text = child as? TextNode {
+                    guard !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty else { continue }
+                    sawVisibleText = true
+                    guard let size, size.isFinePrint, let points = size.inPoints,
+                          ceilingPoints.map({ points < $0 }) ?? true else { return false }
+                } else if let childElement = child as? Element, !walk(childElement, size) {
+                    return false
+                }
+            }
+            return true
+        }
+        return walk(element, inherited) && sawVisibleText
+    }
+
+    /// The size the nearest element around `node` sets, up to the document; nil where none
+    /// sets one.
+    private static func declaredFontSize(enclosing node: Node) -> DeclaredFontSize? {
+        var current = node.parent() as? Element
+        while let element = current {
+            if let size = DeclaredFontSize(of: element) { return size }
+            current = element.parent()
+        }
+        return nil
+    }
+
+    /// A font size one element sets: an inline `font-size` in `pt` or `px`, or `unread`: a
+    /// `font-size` in any other unit or keyword (`em`, `%`, `small`, `inherit`), a `font`
+    /// shorthand, a size marked `!important` (which a later declaration does not override), a
+    /// style holding a CSS comment (which can hide a property's name), or a tag that sets a size
+    /// (`<font size>`, `<big>`, a heading). A later declaration wins, as in CSS, and the inline
+    /// style decides before the tag.
+    private enum DeclaredFontSize {
+        case points(Double)
+        case pixels(Double)
+        case unread
+
+        /// Fine print by the habit of the composers that write the unit. Outlook and Word write
+        /// points, and the text a person types there is usually 10pt or more (Outlook's 11pt and 12pt),
+        /// so 9pt is fine print: the broker's notice is 9pt and its disclaimer 8pt. Apple Mail
+        /// and web composers write pixels, and Apple Mail's own text is 12px (Gmail's 13px), so
+        /// fine print there is under 12px, though 12px is 9pt.
+        var isFinePrint: Bool {
+            switch self {
+            case .points(let points): return points <= 9
+            case .pixels(let pixels): return pixels < 12
+            case .unread: return false
+            }
+        }
+
+        /// The size in points, a pixel being three quarters of one; nil where unread.
+        var inPoints: Double? {
+            switch self {
+            case .points(let points): return points
+            case .pixels(let pixels): return pixels * 0.75
+            case .unread: return nil
+            }
+        }
+
+        /// What `element` sets itself; nil where it sets no size.
+        init?(of element: Element) {
+            let style = ((try? element.attr("style")) ?? "").lowercased()
+            if style.contains("/*") {
+                self = .unread
+                return
+            }
+            var declared: DeclaredFontSize?
+            for declaration in style.split(separator: ";") {
+                let parts = declaration.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let property = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard property == "font-size" || property == "font" else { continue }
+                let value = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.contains("!important") {
+                    self = .unread
+                    return
+                }
+                declared = property == "font" ? .unread : Self.size(in: value) ?? .unread
+            }
+            if let declared {
+                self = declared
+                return
+            }
+            let tag = element.tagNameNormal()
+            guard tag == "big" || ["h1", "h2", "h3", "h4", "h5", "h6"].contains(tag) ||
+                    (tag == "font" && element.hasAttr("size")) else { return nil }
+            self = .unread
+        }
+
+        /// "9pt", "9.0pt" or "11px"; nil for anything else.
+        private static func size(in value: String) -> DeclaredFontSize? {
+            guard value.range(of: #"^(?:\d+(?:\.\d*)?|\.\d+)(?:pt|px)$"#, options: .regularExpression) != nil,
+                  let number = Double(value.dropLast(2)) else { return nil }
+            return value.hasSuffix("px") ? .pixels(number) : .points(number)
+        }
     }
 
     /// English function words make up a quarter of a paragraph's words, two distinct ones at
