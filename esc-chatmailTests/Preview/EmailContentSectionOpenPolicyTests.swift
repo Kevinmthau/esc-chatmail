@@ -37,6 +37,21 @@ final class EmailContentSectionOpenPolicyTests: XCTestCase {
         )
     }
 
+    func testSharedLinkOpensWithoutPreparationGate() {
+        let model = SharedLinkPreviewModel(
+            title: "The Harbor Bridge Vote Is Over",
+            pageURL: "https://www.example-times.com/bridge.html",
+            sourceLabel: "example-times.com",
+            excerpt: nil,
+            imageURL: nil,
+            note: nil
+        )
+
+        XCTAssertFalse(
+            EmailContentSection.shouldPrepareFullEmailBeforeOpening(.sharedLink(model))
+        )
+    }
+
     func testHTMLPreviewOpensWithoutPreparationGate() {
         let payload = HTMLPreviewPayload(
             html: "<html><body>Message</body></html>",

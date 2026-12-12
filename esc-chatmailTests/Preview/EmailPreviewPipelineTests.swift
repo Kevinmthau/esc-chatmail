@@ -880,6 +880,58 @@ final class EmailPreviewPipelineTests: XCTestCase {
         }
     }
 
+    /// A page shared from Safari reaches its link card from stored HTML through the real source
+    /// loader, ahead of whatever the classifier says of it: the chat drew it as the HTML
+    /// snapshot, the whole article in tiny serif text.
+    ///
+    /// Revert-check: the `.sharedLink` step in `EmailPreviewPipeline.buildPreview`.
+    func testLoadPreview_safariSharedPage_buildsSharedLinkCard() async throws {
+        let preview = try await loadSharedLinkFixturePreview(isForwardedEmail: false)
+
+        guard case .sharedLink(let model) = preview else {
+            XCTFail("Expected shared link preview, got \(String(describing: preview))")
+            return
+        }
+
+        XCTAssertEqual(model.title, SharedLinkFixture.headline)
+        XCTAssertEqual(model.pageURL, SharedLinkFixture.pageURL)
+        XCTAssertEqual(model.imageURL, SharedLinkFixture.imageURL)
+        XCTAssertEqual(model.sourceLabel, "example-times.com")
+    }
+
+    /// A forwarded share is someone's message about it, and keeps the card it had.
+    ///
+    /// Revert-check: the `!request.isForwardedEmail` condition on that step.
+    func testLoadPreview_forwardedSafariSharedPage_doesNotBuildSharedLinkCard() async throws {
+        let preview = try await loadSharedLinkFixturePreview(isForwardedEmail: true)
+
+        if case .sharedLink = preview {
+            XCTFail("A forwarded share must not get the shared link card")
+        }
+    }
+
+    private func loadSharedLinkFixturePreview(isForwardedEmail: Bool) async throws -> EmailPreviewRenderModel? {
+        let messageId = "preview-pipeline-sharedlink-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        _ = contentHandler.saveHTML(SharedLinkFixture.html(), for: messageId)
+
+        return await pipeline.loadPreview(
+            request: EmailPreviewPipelineRequest(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                bodyText: SharedLinkFixture.pageURL + "\n\n" + SharedLinkFixture.headline + "\n\n" + SharedLinkFixture.openingParagraph,
+                cleanedSnippet: nil,
+                senderName: "A Sender",
+                senderEmail: "sender@example.com",
+                subject: SharedLinkFixture.subject,
+                isNewsletter: false,
+                isForwardedEmail: isForwardedEmail,
+                cleanupMode: .none,
+                isDarkMode: false
+            )
+        )
+    }
+
     private func loadBuildingLinkFixturePreview(isForwardedEmail: Bool) async throws -> EmailPreviewRenderModel? {
         let messageId = "preview-pipeline-buildinglink-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

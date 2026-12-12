@@ -82,7 +82,9 @@ enum CacheVersioning {
     /// 10: a WiseStamp signature table and its tracking pixel leave the cleaned text.
     /// 11: a signature container's tail below its contact rows, and a license row naming
     /// its jurisdiction, leave the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 11
+    /// 12: a web page shared through Safari's Share ▸ Mail is rich however plain the page
+    /// (`SharedLinkPreviewBuilder.isSharedPage`), so it reaches its link card.
+    static let richContentVerdictEpoch: Int16 = 12
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

@@ -1195,6 +1195,14 @@ actor RenderedMessageCache: MemoryWarningHandler {
                 128
         case .netlifyDeploy, .buildingNotification:
             return 512
+        case .sharedLink(let model):
+            return stringSize(model.title) +
+                stringSize(model.pageURL) +
+                stringSize(model.sourceLabel) +
+                stringSize(model.excerpt) +
+                stringSize(model.imageURL) +
+                stringSize(model.note) +
+                128
         case .html(let payload):
             let htmlSize = wrappedHTMLIdentities.contains(payload.htmlStorageIdentity) ? 0 : stringSize(payload.html)
             return htmlSize + stringSize(payload.previewCacheKey) + 64

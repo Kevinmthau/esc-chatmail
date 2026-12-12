@@ -366,6 +366,15 @@ struct EmailContentSection: View {
             .buttonStyle(.plain)
             .accessibilityLabel(BuildingNotificationPreviewCard.accessibilityLabel(for: model))
             .accessibilityHint("Opens the full original email")
+        case .sharedLink(let model):
+            Button {
+                openPreviewCard(renderedPreview)
+            } label: {
+                SharedLinkPreviewCard(model: model)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(SharedLinkPreviewCard.accessibilityLabel(for: model))
+            .accessibilityHint("Opens the full original email")
         case .html(let payload):
             Button {
                 openPreviewCard(renderedPreview)
@@ -382,7 +391,7 @@ struct EmailContentSection: View {
         switch renderedPreview {
         case .newsletter:
             return true
-        case .calendarInvite, .reservationSummary, .transactional, .netlifyDeploy, .buildingNotification, .html:
+        case .calendarInvite, .reservationSummary, .transactional, .netlifyDeploy, .buildingNotification, .sharedLink, .html:
             return false
         }
     }
