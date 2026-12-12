@@ -2868,6 +2868,30 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("Review and sign the renewal"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_linkWrappingAWordmarkParagraph_keepsTheSignature() {
+        // HONEST SCOPE: this shape (a review's, 2026-12-12) is kept whole even with
+        // containsSignatureTailMedia's link check removed; it guards the outcome, not one symbol.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                media: "",
+                afterNotice: #"<a href="https://pay.example.com/inv/4512"><p class="MsoNormal"><img width="240" height="40" src="https://pay.example.com/button.png"></p></a>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("/inv/4512") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_fontShorthandWithoutASize_isNoWeight() {
+        // Revert-check: Emphasis(of:) drops a font shorthand with no size, as a browser does.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><span style="font: bold">I will call you Monday about the claim.</span></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("I will call you Monday"), cleaned ?? "")
+    }
+
     func testRemoveQuotes_signatureMode_stateCodeThatIsAWord_isNoLicenseRow() {
         // Revert-check: isSignatureLicenseLine leaves out the codes that are everyday words.
         let html = """

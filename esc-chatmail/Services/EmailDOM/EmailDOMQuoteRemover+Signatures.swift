@@ -727,6 +727,16 @@ extension EmailDOMQuoteRemover {
             }
             return false
         }
+        // The last trailing contact row, found once, at the first candidate that needs it.
+        var lastContactIndex: Int??
+        func lastTrailingContact() -> Int {
+            if lastContactIndex == nil {
+                lastContactIndex = .some(stride(from: lastNonEmpty, through: lowerBound, by: -1).first(where: {
+                    !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
+                }))
+            }
+            return (lastContactIndex ?? nil) ?? -1
+        }
         for index in stride(from: lastNonEmpty - 1, through: lowerBound, by: -1) where isLikelySignOffLine(lines[index].text) {
             guard let candidate = commonAncestor(lines[index].element, lines[lastNonEmpty].element),
                   candidate !== body, candidate.tagNameNormal() != "body",
@@ -737,9 +747,7 @@ extension EmailDOMQuoteRemover {
                   opensWith(lines[index], candidate),
                   // A sign-off below every contact row ("Thank you!" opening a nested
                   // `<div>` of notices) is no signature's; keep looking above it.
-                  ((index + 1)...lastNonEmpty).contains(where: {
-                      !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
-                  }) else { continue }
+                  index < lastTrailingContact() else { continue }
             return (index, candidate)
         }
         return nil
@@ -869,7 +877,9 @@ extension EmailDOMQuoteRemover {
                     .split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
                 // The shorthand names its weight and style before the size; the family after it
                 // ("font: 12px Boldini") is no weight.
-                if property == "font", let size = words.firstIndex(where: Self.isFontSizeToken) {
+                if property == "font" {
+                    // Without a size the shorthand is invalid, and a browser drops it.
+                    guard let size = words.firstIndex(where: Self.isFontSizeToken) else { continue }
                     words = Array(words[..<size])
                 }
                 if words.count == 1, ["inherit", "unset", "revert", "revert-layer"].contains(words[0]) {
