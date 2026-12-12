@@ -2293,9 +2293,10 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_licenseRowNamingItsJurisdiction_isPartOfTheSignature() {
         // Revert-check: the scan's isSignatureLicenseLine branch, and its jurisdiction and kind
         // ("CA Agency License:"); without either the scan stops at that row, short of the sign-off.
+        // License rows are taken only in a container the sign-off opens (signOffOpening).
         let html = """
-        <p>Thanks for the update.</p><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
-        CA Agency License: 0K12345<br>Direct: 818-555-0100<br>Email: avery@example.com</p>
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        CA Agency License: 0K12345<br>Direct: 818-555-0100<br>Email: avery@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertEqual(plainText(cleaned), "Thanks for the update.\n\nSincerely,\nAvery Example", cleaned ?? "")
@@ -2488,16 +2489,16 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_licenseRowAboveABlankLine_isPartOfTheSignature() {
         // Revert-check: the scan's blank-line step admits isSignatureLicenseLine.
         let html = """
-        <p>Thanks for the update.</p><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
-        CA Agency License: 0K12345<br><br>Direct: 818-555-0100<br>Email: avery@example.com</p>
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        CA Agency License: 0K12345<br><br>Direct: 818-555-0100<br>Email: avery@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertEqual(plainText(cleaned), "Thanks for the update.\n\nSincerely,\nAvery Example", cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_registrationLineTheAuthorReports_staysAboveTheSignature() {
-        // Revert-check: the scan's pendingLicenseRows (license rows with body right above them
-        // are the author's).
+        // Revert-check: the scan takes license rows only under a sign-off that opens the
+        // signature's container (takesLicenseRows); neither message has one.
         let html = """
         <p>I renewed it last week.</p><p>Registration #7ABC123</p><p>Sincerely,</p>\
         <p>John Smith<br>Sales Manager<br>Direct: 555-123-4567<br>Email: john@example.com</p>
@@ -2585,6 +2586,50 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         )
         XCTAssertTrue(html.contains("display:none"), "the fixture's container opens as expected")
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseRowWhoseScanMissesTheSignOff_endsTheScan() {
+        // Revert-check: the scan's rewind to beforeLicenseRows when it does not reach the sign-off
+        // opening the container ("New Plate Info" would otherwise read as a name row).
+        let html = """
+        <div><p>Thanks,</p><p>Please update the file.</p><p>New Plate Info<br>Registration 7ABC123<br><br>\
+        Avery Example<br>Senior Account Manager<br>Direct: 818-555-0100<br>Email: avery@example.com</p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("New Plate Info"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Registration 7ABC123"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_signOffPhraseInContainerTail_isPassedOver() {
+        // Revert-check: signOffOpening passes over a sign-off that opens no container.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(afterNotice: "<p class=\"MsoNormal\"><b>Thank you!</b></p>"),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_emphasisTagResetByItsOwnStyle_keepsTheTail() {
+        // Revert-check: Emphasis(of:) reads the inline style before the tag
+        // (<b style="font-weight:normal">, Google Docs' paste wrapper, is plain).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b style="font-weight:normal">Please ask Jane about the claim tomorrow.</b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please ask Jane"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_slantResetInsideBoldNotice_isStillEmphasized() {
+        // Revert-check: Emphasis tracks weight and slant apart (a font-style reset leaves the bold).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: #"<b><span style="font-style:normal">***Changes in premium payments***<br>Effective immediately, we will no longer contact our customers.<br></span></b>"#
+            ),
+            mode: .quotedAndSignatures
+        )
         XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 

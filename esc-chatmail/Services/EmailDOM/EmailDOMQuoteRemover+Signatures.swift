@@ -392,9 +392,24 @@ extension EmailDOMQuoteRemover {
         var sawSignOffBeforeSignature = false
         var precedingBodyLine: String?
         var scanIndex = lastContact
-        // License rows the scan stepped over with no name, title or contact row above them
-        // yet (`isSignatureLicenseLine`), and where the signature started below them.
-        var pendingLicenseRows: (lowest: Int, signatureStartBelow: Int)?
+        // License rows ("CA Agency License: 0K07565") are the signature's only inside a
+        // container a sign-off opens (`signOffOpening`), found once the scan meets one: nil
+        // until asked, then that sign-off's index or none. The scan must still reach that
+        // sign-off; if it does not, it rewinds to the first license row it took
+        // (`beforeLicenseRows`) and ends there as body, as it did before license rows were
+        // taken, so a license row the author typed above a signature ("I renewed it last
+        // week. / Registration #7ABC123") stays.
+        var licenseSignOff: Int??
+        if let containerTail { licenseSignOff = .some(containerTail.signOff) }
+        func takesLicenseRows() -> Bool {
+            if licenseSignOff == nil {
+                licenseSignOff = .some(signOffOpening(in: lines, lastNonEmpty: lastNonEmpty, body: body)?.signOff)
+            }
+            if case .some(.some) = licenseSignOff { return true }
+            return false
+        }
+        var beforeLicenseRows: (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
+                                bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)?
 
         while scanIndex >= scanStart {
             let text = lines[scanIndex].text
@@ -411,7 +426,7 @@ extension EmailDOMQuoteRemover {
                 guard isContactSignatureLine(previousText) || linkedContactEvidence(in: lines[previousNonEmptyIndex]) != nil ||
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
-                    isSignatureLicenseLine(previousText) else {
+                    (isSignatureLicenseLine(previousText) && takesLicenseRows()) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -438,7 +453,6 @@ extension EmailDOMQuoteRemover {
                 if linkedContact == nil, matchesEntireLine(URLPatterns.bareHostLine, text: text) {
                     bareHostContactLineCount += 1
                 }
-                pendingLicenseRows = nil
                 signatureStart = scanIndex
                 scanIndex -= 1
                 continue
@@ -451,20 +465,21 @@ extension EmailDOMQuoteRemover {
                     break
                 }
                 fillerCount += 1
-                pendingLicenseRows = nil
                 signatureStart = scanIndex
                 scanIndex -= 1
                 continue
             }
 
             guard isSignatureSupportLine(text) else {
-                // A license row above the contact rows ("CA Agency License: 0K07565") is the
-                // signature's; it counts as neither a contact nor a support row. Asked only
-                // after the support test, so a license row that is support ("Broker License
-                // #0G12345") still counts as one. It stays the signature's only once a row of
-                // the signature or its sign-off is found above it (`pendingLicenseRows`).
-                if isSignatureLicenseLine(text) {
-                    if pendingLicenseRows == nil { pendingLicenseRows = (scanIndex, signatureStart) }
+                // A license row counts as neither a contact nor a support row (`licenseSignOff`).
+                // Asked only after the support test, so a license row that is support ("Broker
+                // License #0G12345") still counts as one.
+                if isSignatureLicenseLine(text), takesLicenseRows() {
+                    if beforeLicenseRows == nil {
+                        beforeLicenseRows = (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount,
+                                             bareHostContactLineCount, signatureSupportLineCount, strongSupportLineCount,
+                                             fillerCount)
+                    }
                     signatureStart = scanIndex
                     scanIndex -= 1
                     continue
@@ -477,15 +492,21 @@ extension EmailDOMQuoteRemover {
                 strongSupportLineCount += 1
             }
             signatureSupportLineCount += 1
-            pendingLicenseRows = nil
             signatureStart = scanIndex
             scanIndex -= 1
         }
-        // The scan stopped at body right above license rows: they are the author's ("I renewed
-        // it last week. / Registration #7ABC123"), as they were before the scan admitted them.
-        if let pending = pendingLicenseRows, precedingBodyLine != nil {
-            signatureStart = pending.signatureStartBelow
-            precedingBodyLine = lines[pending.lowest].text
+        if let before = beforeLicenseRows, case .some(.some(let signOff)) = licenseSignOff,
+           !(sawSignOffBeforeSignature && scanIndex == signOff) {
+            scanIndex = before.scanIndex
+            signatureStart = before.signatureStart
+            contactLineCount = before.contacts
+            nonEmailContactLineCount = before.nonEmailContacts
+            bareHostContactLineCount = before.bareHostContacts
+            signatureSupportLineCount = before.support
+            strongSupportLineCount = before.strongSupport
+            fillerCount = before.filler
+            sawSignOffBeforeSignature = false
+            precedingBodyLine = lines[before.scanIndex].text
         }
 
         // A whole-line host corroborates a contact block but never anchors one: a list
@@ -591,7 +612,8 @@ extension EmailDOMQuoteRemover {
     /// that same sign-off through contact and support rows alone. The tail itself must read
     /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript, each
     /// either a labeled payment link in the contact rows' block (`isLabeledLinkRow`, the
-    /// broker's "Bill Pay Online:" row) or a line carrying no contact details ("Call me at 818-555-0123 before 5"), in an element
+    /// broker's "Bill Pay Online:" row) or a line carrying no contact details, not even in a
+    /// sentence ("Call me at 818-555-0123 before 5" is refused), in an element
     /// other than the contact rows' block (where text typed after a blank `<br>` is the
     /// author's), that is a known footer line, part of a legal disclaimer, or emphasized
     /// throughout by emphasis of its own, not by a wrapper that also covers the contact
@@ -607,15 +629,9 @@ extension EmailDOMQuoteRemover {
     private static func signOffContainerTail(
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element
     ) throws -> SignOffContainerTail? {
-        let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
-        guard let signOff = stride(from: lastNonEmpty - 1, through: lowerBound, by: -1).first(where: {
-            isLikelySignOffLine(lines[$0].text)
-        }) else { return nil }
-
-        guard let container = commonAncestor(lines[signOff].element, lines[lastNonEmpty].element),
-              container !== body, container.tagNameNormal() != "body",
-              lines[signOff].element !== container,
-              opensWith(lines[signOff], container) else { return nil }
+        guard let opening = signOffOpening(in: lines, lastNonEmpty: lastNonEmpty, body: body) else { return nil }
+        let signOff = opening.signOff
+        let container = opening.container
 
         guard let lastContact = stride(from: lastNonEmpty - 1, through: signOff + 1, by: -1).first(where: {
             !lines[$0].text.isEmpty && isTrailingSignatureContactLine(lines[$0])
@@ -656,6 +672,24 @@ extension EmailDOMQuoteRemover {
     }
 
     private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s().-]*\d){6,}"#)
+
+    /// The nearest sign-off that opens a container holding the message's last line: an element
+    /// below the body, not the sign-off's own line, whose first visible text is the sign-off's
+    /// (`opensWith`). A sign-off phrase in a tail ("Thank you!" above a disclaimer) opens
+    /// nothing and is passed over.
+    private static func signOffOpening(
+        in lines: [SignatureLine], lastNonEmpty: Int, body: Element
+    ) -> (signOff: Int, container: Element)? {
+        let lowerBound = max(0, lastNonEmpty - trailingSignatureLookback)
+        for index in stride(from: lastNonEmpty - 1, through: lowerBound, by: -1) where isLikelySignOffLine(lines[index].text) {
+            guard let candidate = commonAncestor(lines[index].element, lines[lastNonEmpty].element),
+                  candidate !== body, candidate.tagNameNormal() != "body",
+                  lines[index].element !== candidate,
+                  opensWith(lines[index], candidate) else { continue }
+            return (index, candidate)
+        }
+        return nil
+    }
 
     private static let labeledLinkRowWords: Set<String> = ["pay", "payment", "payments", "bill", "billing", "portal"]
 
@@ -698,7 +732,7 @@ extension EmailDOMQuoteRemover {
         for node in element.getChildNodes() {
             if let text = node as? TextNode {
                 if !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty { return text }
-            } else if let child = node as? Element, !isHiddenOrUnrendered(child, below: element),
+            } else if let child = node as? Element, !isHiddenOrUnrendered(child),
                       let found = firstVisibleTextNode(in: child) {
                 return found
             }
@@ -706,50 +740,87 @@ extension EmailDOMQuoteRemover {
         return nil
     }
 
-    /// Whether every non-blank text node in `element` sits in bold or italic, by tag or by
-    /// inline style, at or below `element` or in an ancestor short of `bound`.
+    /// Whether every visible text node in `element` is bold or italic, by tag or by inline
+    /// style, set at or below `element` or in an ancestor short of `bound`. The nearest element
+    /// that decides weight decides it, and likewise slant, each on its own: a
+    /// `<span style="font-weight:normal">` inside a `<b>` reads as plain, and inside an `<i>`
+    /// still as italic. An element's inline style decides before its tag
+    /// (`<b style="font-weight:normal">`, Google Docs' paste wrapper, is plain). Hidden and
+    /// unrendered text is passed over. One top-down walk of `element`, after one climb from
+    /// it to `bound`.
     private static func isEmphasizedThroughout(_ element: Element, below bound: Element) -> Bool {
-        let texts = ((try? element.getAllElements().array()) ?? [])
-            .filter { !isHiddenOrUnrendered($0, below: bound) }
-            .flatMap { $0.textNodes() }
-        let visible = texts.filter { !$0.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty }
-        guard !visible.isEmpty else { return false }
-        return visible.allSatisfy { node in
-            // The nearest element that sets a weight or style decides: a
-            // `<span style="font-weight:normal">` inside a `<b>` reads as plain text.
-            var current = node.parent() as? Element
-            while let candidate = current, candidate !== bound {
-                if let emphasis = emphasis(of: candidate) { return emphasis }
-                current = candidate.parent()
+        var inherited = Emphasis()
+        var hiddenAbove = false
+        var ancestor = element.parent()
+        while let candidate = ancestor, candidate !== bound {
+            inherited = inherited.inheriting(from: candidate)
+            hiddenAbove = hiddenAbove || isHiddenOrUnrendered(candidate)
+            ancestor = candidate.parent()
+        }
+        guard !hiddenAbove else { return false }
+
+        var sawVisibleText = false
+        func walk(_ node: Element, _ outer: Emphasis) -> Bool {
+            guard !isHiddenOrUnrendered(node) else { return true }
+            let own = Emphasis(of: node)
+            let state = Emphasis(weight: own.weight ?? outer.weight, slant: own.slant ?? outer.slant)
+            for child in node.getChildNodes() {
+                if let text = child as? TextNode {
+                    guard !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty else { continue }
+                    sawVisibleText = true
+                    guard state.weight == true || state.slant == true else { return false }
+                } else if let childElement = child as? Element, !walk(childElement, state) {
+                    return false
+                }
             }
-            return false
+            return true
+        }
+        return walk(element, inherited) && sawVisibleText
+    }
+
+    /// What one element says of bold (`weight`) and italic (`slant`); nil where it says nothing.
+    private struct Emphasis {
+        var weight: Bool?
+        var slant: Bool?
+
+        init(weight: Bool? = nil, slant: Bool? = nil) {
+            self.weight = weight
+            self.slant = slant
+        }
+
+        init(of element: Element) {
+            let style = ((try? element.attr("style")) ?? "").lowercased()
+            func declared(_ property: String) -> String? {
+                guard let match = style.range(of: "(?:^|;)\\s*\(property)\\s*:\\s*[a-z0-9]+", options: .regularExpression)
+                else { return nil }
+                return style[match].split(separator: ":").last.map { $0.trimmingCharacters(in: .whitespaces) }
+            }
+            let tag = element.tagNameNormal()
+            if let value = declared("font-weight") {
+                weight = value.hasPrefix("bold") || ["600", "700", "800", "900"].contains(value)
+            } else if ["b", "strong"].contains(tag) {
+                weight = true
+            }
+            if let value = declared("font-style") {
+                slant = value == "italic" || value == "oblique"
+            } else if ["i", "em"].contains(tag) {
+                slant = true
+            }
+        }
+
+        /// This, with what an ancestor above says filling what nothing nearer decided.
+        func inheriting(from ancestor: Element) -> Emphasis {
+            guard weight == nil || slant == nil else { return self }
+            let outer = Emphasis(of: ancestor)
+            return Emphasis(weight: weight ?? outer.weight, slant: slant ?? outer.slant)
         }
     }
 
-    /// True for bold or italic, false for a style that resets both, nil when `element` says
-    /// nothing about either.
-    private static func emphasis(of element: Element) -> Bool? {
-        if ["b", "strong", "i", "em"].contains(element.tagNameNormal()) { return true }
-        let style = ((try? element.attr("style")) ?? "").lowercased()
-        if style.range(
-            of: #"(?:^|;)\s*(?:font-weight\s*:\s*(?:bold(?:er)?|[6-9]00)|font-style\s*:\s*(?:italic|oblique))"#,
-            options: .regularExpression
-        ) != nil { return true }
-        if style.range(of: #"(?:^|;)\s*(?:font-weight\s*:\s*(?:normal|lighter|[1-5]00)|font-style\s*:\s*normal)"#,
-                       options: .regularExpression) != nil { return false }
-        return nil
-    }
-
-    /// Text no reader sees: inside `<style>`, `<script>`, `<title>`, `<template>` or an element
-    /// `isHiddenFromVisibleText` hides, at or above `element` and short of `bound`.
-    private static func isHiddenOrUnrendered(_ element: Element, below bound: Element) -> Bool {
-        var current: Element? = element
-        while let candidate = current, candidate !== bound {
-            if ["style", "script", "title", "template", "head"].contains(candidate.tagNameNormal()) ||
-                isHiddenFromVisibleText(candidate) { return true }
-            current = candidate.parent()
-        }
-        return false
+    /// Text no reader sees: `<style>`, `<script>`, `<title>`, `<template>` or an element
+    /// `isHiddenFromVisibleText` hides.
+    private static func isHiddenOrUnrendered(_ element: Element) -> Bool {
+        ["style", "script", "title", "template", "head"].contains(element.tagNameNormal()) ||
+            isHiddenFromVisibleText(element)
     }
 
     private static func commonAncestor(_ first: Element, _ second: Element) -> Element? {
