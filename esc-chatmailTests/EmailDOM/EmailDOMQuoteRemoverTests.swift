@@ -3160,6 +3160,17 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("MY OFFICE WILL BE CLOSED"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_greetingAsTextInTheWrapper_keepsTheTail() {
+        // HONEST SCOPE: a PR review's example (2026-12-12), refused twice over, by
+        // holdsMessageOpening and by opensWith (the wrapper's first text node is the greeting).
+        let html = """
+        <div>Hi Jordan, thanks for the update.<p>Sincerely,</p><p>Avery Example<br>Direct: 818-555-0100<br>\
+        Email: avery@example.com</p><p><b>Also, please send the renewal form by Friday.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("please send the renewal form by Friday"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
