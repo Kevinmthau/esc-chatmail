@@ -2,7 +2,8 @@ import Foundation
 
 /// Recognizes a legal disclaimer at the end of a message, for both the HTML cleanup
 /// (`EmailDOMQuoteRemover.truncateTrailingLegalDisclaimer`) and the plain-text one
-/// (`PlainTextSignatureRemover.removeSignature`). Mirrored by `web/src/mime/legalDisclaimer.ts`.
+/// (`PlainTextSignatureRemover.removeSignature`), and for the paragraphs of a signature
+/// container's tail (`EmailDOMQuoteRemover.signOffContainerTail`).
 ///
 /// The sentence markers (`If you are not the intended recipient`, `This email is
 /// confidential`) only know a few fixed wordings, so a disclaimer worded any other way

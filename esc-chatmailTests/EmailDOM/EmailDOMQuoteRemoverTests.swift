@@ -2801,6 +2801,61 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_strongWithInheritedWeight_keepsTheTail() {
+        // Revert-check: Emphasis(of:) hands an inherit weight to the parent, over the tag's own.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><strong style="font-weight:inherit">Please ask Jane about the claim tomorrow.</strong></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please ask Jane"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_emphasizedLinkToAPageInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail refuses a tail line whose link targets fail isSiteAddress.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b><a href="https://sign.example.com/sign/abc">Review and sign the renewal</a></b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Review and sign the renewal"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_wordmarkLinkingToAPageInContainerTail_keepsTheSignature() {
+        // Revert-check: containsSignatureTailMedia's linkTarget(enclosing:within:) refusal.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                media: #"<a href="https://pay.example.com/inv/4512"><img width="180" height="40" src="https://pay.example.com/button.png"></a>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("/inv/4512") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_byteOrderMarkBeforeTheMessageWrapper_isNoVisibleText() {
+        // Revert-check: visibleTextTrimSet's format characters (a byte-order mark before the
+        // wrapper made the wrapper look as if it did not hold the message's opening).
+        let html = """
+        <html><body>\u{FEFF}<div class="WordSection1"><p>Thanks,</p><p>Kevin Example</p><p>Direct: 818-555-0100</p>\
+        <p>kevin@example.com</p><p><b>Heads up: the office is closed Friday.</b></p></div></body></html>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Heads up: the office is closed Friday."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_secondPostscriptInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail's "P.P.S." refusal.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>P.P.S. The renewal check is in the mail.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("P.P.S. The renewal check is in the mail."), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

@@ -649,7 +649,10 @@ extension EmailDOMQuoteRemover {
         for index in tail {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
-            guard !evidence.isPostscript else { return nil }
+            // "P.P.S." too, which the policy's pattern does not read as a postscript.
+            guard !evidence.isPostscript,
+                  line.text.range(of: #"^\s*(?:p\.?\s?){2,}s(?:\.|:|\s|$)"#, options: [.regularExpression, .caseInsensitive]) == nil
+            else { return nil }
             // A labeled payment row's link, if it has one, goes to the site too, never a page on
             // it ("Pay here: <a href=…/inv/4512>pay.example.com</a>" is an invoice).
             if line.element === contactElement, isLabeledLinkRow(line.text),
@@ -658,8 +661,10 @@ extension EmailDOMQuoteRemover {
             // from the last line takes it (`isSignatureTailLine`).
             if isSignatureTailLine(line.text) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
-            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
+            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too, and
+            // so is a link to a page ("Review and sign the renewal" linking to an e-sign page).
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
+                  line.links.allSatisfy({ isSiteAddress($0.rawTarget) }),
                   !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
@@ -773,7 +778,12 @@ extension EmailDOMQuoteRemover {
         return start === first
     }
 
-    private static let visibleTextTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
+    /// Whitespace, the no-break space, and the zero-width and format characters an editor
+    /// can leave, a byte-order mark among them.
+    private static let visibleTextTrimSet = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "\u{00A0}"))
+        .union(.controlCharacters)
+        .union(CharacterSet(charactersIn: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"))
 
     /// The first text node in document order with visible text, passing over hidden and
     /// unrendered elements as the line model does (`isHiddenOrUnrendered`); one walk of `element`.
@@ -842,6 +852,11 @@ extension EmailDOMQuoteRemover {
         /// says nothing. `!important` is not weighed.
         init(of element: Element) {
             let style = ((try? element.attr("style")) ?? "").lowercased()
+            // `inherit` and `unset` hand the property to the parent, over the tag's own
+            // ("<b style=\"font-weight:inherit\">" is plain under a plain parent); `revert`
+            // goes back to the tag's.
+            var weightFromParent = false
+            var slantFromParent = false
             for declaration in style.split(separator: ";") {
                 let parts = declaration.split(separator: ":", maxSplits: 1)
                 guard parts.count == 2 else { continue }
@@ -853,22 +868,38 @@ extension EmailDOMQuoteRemover {
                 if property == "font", let size = words.firstIndex(where: Self.isFontSizeToken) {
                     words = Array(words[..<size])
                 }
-                // `inherit`, `unset` and `revert` decide nothing; the nearest decider above does.
-                if words.count == 1, ["inherit", "unset", "revert", "revert-layer"].contains(words[0]) { continue }
+                if words.count == 1, ["inherit", "unset", "revert", "revert-layer"].contains(words[0]) {
+                    let fromParent = words[0] == "inherit" || words[0] == "unset"
+                    if property == "font-weight" || property == "font" {
+                        weight = nil
+                        weightFromParent = fromParent
+                    }
+                    if property == "font-style" || property == "font" {
+                        slant = nil
+                        slantFromParent = fromParent
+                    }
+                    continue
+                }
                 let isBold = words.contains { ["bold", "bolder", "600", "700", "800", "900"].contains($0) }
                 let isSlanted = words.contains { $0 == "italic" || $0 == "oblique" }
                 switch property {
-                case "font-weight": weight = isBold
-                case "font-style": slant = isSlanted
+                case "font-weight":
+                    weight = isBold
+                    weightFromParent = false
+                case "font-style":
+                    slant = isSlanted
+                    slantFromParent = false
                 case "font":
                     weight = isBold
                     slant = isSlanted
+                    weightFromParent = false
+                    slantFromParent = false
                 default: continue
                 }
             }
             let tag = element.tagNameNormal()
-            if weight == nil, ["b", "strong"].contains(tag) { weight = true }
-            if slant == nil, ["i", "em"].contains(tag) { slant = true }
+            if weight == nil, !weightFromParent, ["b", "strong"].contains(tag) { weight = true }
+            if slant == nil, !slantFromParent, ["i", "em"].contains(tag) { slant = true }
         }
 
         private static func isFontSizeToken(_ token: String) -> Bool {
@@ -1325,6 +1356,8 @@ extension EmailDOMQuoteRemover {
         if try element.select(mediaSelector).array().contains(where: { media in
             if isSignatureOwnedMedia(media) || (allowingWordmarks && isSignatureWordmark(media)) { return false }
             guard allowingWordmarksOnTheirOwnLine, isSignatureWordmark(media) else { return true }
+            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the author's.
+            if let href = linkTarget(enclosing: media, within: element), !isSiteAddress(href) { return true }
             // One walk of the element answers for all its images (`mediaOnLinesOfTheirOwn(in:)`).
             if ownLineMedia == nil { ownLineMedia = mediaOnLinesOfTheirOwn(in: element) }
             return ownLineMedia?.contains(ObjectIdentifier(media)) != true
@@ -1342,6 +1375,17 @@ extension EmailDOMQuoteRemover {
             let style = (try? candidate.attr("style")) ?? ""
             return style.range(of: #"url\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil
         }
+    }
+
+    /// The target of the nearest `<a href>` around `media`, up to and including `element`.
+    private static func linkTarget(enclosing media: Element, within element: Element) -> String? {
+        var current: Element? = media.parent()
+        while let candidate = current {
+            if candidate.tagNameNormal() == "a", candidate.hasAttr("href") { return try? candidate.attr("href") }
+            if candidate === element { break }
+            current = candidate.parent()
+        }
+        return nil
     }
 
     /// The images in `element` that share no visible text with anything on their line: a
