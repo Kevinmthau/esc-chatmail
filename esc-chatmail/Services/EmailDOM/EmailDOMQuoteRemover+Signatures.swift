@@ -629,8 +629,11 @@ extension EmailDOMQuoteRemover {
     /// leave at the search for a sign-off.
     ///
     /// HONEST SCOPE: an author who types a few emphasized English lines below the signature
-    /// inside the signature's own `<div>` loses them too, and a wordmark in a paragraph of its
-    /// own below the tail's last text stays (removal ends at the message's last line of text).
+    /// inside the signature's own `<div>` loses them too, when each is one short sentence with
+    /// no first person, question, contact detail or page link ("Please sign and return the
+    /// attached forms before the 15th." in bold goes with the notice), and a wordmark in a
+    /// paragraph of its own below the tail's last text stays (removal ends at the message's
+    /// last line of text).
     /// A reply quotes the original through the same cleanup
     /// (`MimeBuilder.prepareOriginalHTMLForQuote`), so the quoted history loses the tail as it
     /// already lost the signature.
