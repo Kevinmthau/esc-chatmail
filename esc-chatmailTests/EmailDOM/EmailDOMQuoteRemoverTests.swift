@@ -2369,11 +2369,11 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: signOffContainerTail's refusal of a tail line carrying contact details.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: "<p class=\"MsoNormal\"><b>Call me at 818-555-0123 before 5 so we can bind the policy.</b></p>"
+                afterNotice: "<p class=\"MsoNormal\"><b>Call the office at 818-555-0123 before 5 so we can bind the policy.</b></p>"
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(cleaned).contains("Call me at 818-555-0123"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Call the office at 818-555-0123"), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_plainProseInContainerTail_keepsTheTail() {
@@ -2381,7 +2381,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // a disclaimer's or emphasized throughout (isEmphasizedThroughout).
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: "<p class=\"MsoNormal\">I also looked at the umbrella policy and it renews in March.</p>"
+                afterNotice: "<p class=\"MsoNormal\">The umbrella policy also renews in March.</p>"
             ),
             mode: .quotedAndSignatures
         )
@@ -2720,7 +2720,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: phoneNumberRunPattern joins digits across slashes.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: "<p class=\"MsoNormal\"><b>Call me at 818/555/0123 before 5 so we can bind the policy.</b></p>"
+                afterNotice: "<p class=\"MsoNormal\"><b>Call the office at 818/555/0123 before 5 so we can bind the policy.</b></p>"
             ),
             mode: .quotedAndSignatures
         )
@@ -2731,18 +2731,18 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: Emphasis(of:) reads only the font shorthand's tokens before its size (isFontSizeToken).
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: #"<p class="MsoNormal" style="font: 12px Boldini, serif">Let me know by Friday.</p>"#
+                afterNotice: #"<p class="MsoNormal" style="font: 12px Boldini, serif">Send the form by Friday.</p>"#
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(cleaned).contains("Let me know by Friday."), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Send the form by Friday."), cleaned ?? "")
         let named = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: #"<p class="MsoNormal" style="font: 12px Bold, serif">Let me know by Friday.</p>"#
+                afterNotice: #"<p class="MsoNormal" style="font: 12px Bold, serif">Send the form by Friday.</p>"#
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(named).contains("Let me know by Friday."), named ?? "")
+        XCTAssertTrue(plainText(named).contains("Send the form by Friday."), named ?? "")
     }
 
     func testRemoveQuotes_signatureMode_paymentRowLinkingToAPage_keepsTheTail() {
@@ -2761,7 +2761,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: phoneNumberRunPattern joins digits across Unicode dashes.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: "<p class=\"MsoNormal\"><b>Call me at 818\u{2013}555\u{2013}0123 before 5.</b></p>"
+                afterNotice: "<p class=\"MsoNormal\"><b>Call the office at 818\u{2013}555\u{2013}0123 before 5.</b></p>"
             ),
             mode: .quotedAndSignatures
         )
@@ -2887,22 +2887,22 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: Emphasis(of:) drops a font shorthand with no size, as a browser does.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: #"<p class="MsoNormal"><span style="font: bold">I will call you Monday about the claim.</span></p>"#
+                afterNotice: #"<p class="MsoNormal"><span style="font: bold">The office will call you Monday about the claim.</span></p>"#
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(cleaned).contains("I will call you Monday"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("will call you Monday"), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_boldWithInheritedFont_keepsTheTail() {
         // Revert-check: Emphasis(of:) reads "font: inherit" before the shorthand's size gate.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: #"<p class="MsoNormal"><b style="font: inherit">I will call you Monday about the claim.</b></p>"#
+                afterNotice: #"<p class="MsoNormal"><b style="font: inherit">The office will call you Monday about the claim.</b></p>"#
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(cleaned).contains("I will call you Monday"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("will call you Monday"), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_linkWrappingALicenseRow_keepsTheTail() {
@@ -2925,6 +2925,63 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("OK registration 4512"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseNamingItsJurisdictionOutsideAContainer_endsTheWalk() {
+        // Revert-check: isSignatureTailLine admits the jurisdiction form only inSignatureContainer;
+        // the walk up from the last line of a message with no signature container keeps the bare
+        // form, as before ("CA License 7ABC123" below another driver's details is the author's).
+        let html = """
+        <p>Thanks for the update.</p><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br>CA License 7ABC123</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("CA License 7ABC123"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_firstPersonNoteInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail refuses a tail line in the first person singular.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>I'm out Dec 24 to Jan 2. Please send the signed form before then.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please send the signed form before then."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_questionInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail refuses a tail line that asks a question.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Can the renewal wait until January?</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Can the renewal wait until January?"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_imageInAParagraphOfTheCellBesideALabel_keepsTheSignature() {
+        // Revert-check: containsSignatureTailMedia walks the own-line test from the enclosing row
+        // (enclosingRow(of:within:)), so a label in the next cell's <p> reads beside the image.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<table><tr><td><p><b>Scan to pay your premium:</b></p></td><td><p><img width="240" height="60" src="https://pay.example.com/pay.png"></p></td></tr></table>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(cleaned?.contains("pay.png") ?? false, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_fontShorthandWithAVariableSize_decidesTheWeight() {
+        // Revert-check: isFontSizeToken takes a var() size, so "font: 400 var(…) Arial" is plain.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b style="font: 400 var(--body-size) Arial">Please call the office about the renewal.</b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please call the office about the renewal."), cleaned ?? "")
     }
 
     // MARK: - Idempotence

@@ -665,11 +665,17 @@ extension EmailDOMQuoteRemover {
             if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
             // A known footer or license row is the signature's wherever it sits, as the walk up
             // from the last line takes it (`isSignatureTailLine`).
-            if isSignatureTailLine(line.text) { continue }
+            if isSignatureTailLine(line.text, inSignatureContainer: true) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
-            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
+            // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too. So
+            // is a line in the first person singular or asking a question ("I'm out Dec 24 to
+            // Jan 2."): a business's notice speaks as "we".
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
-                  !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
+                  !containsPhoneNumberRun(line.text), line.element !== contactElement,
+                  !line.text.contains("?"),
+                  line.text.range(of: #"(?<![\p{L}\p{N}_'’])(?:i|i['’](?:m|ll|ve|d)|me|my|mine|myself)(?![\p{L}\p{N}_'’])"#,
+                                  options: [.regularExpression, .caseInsensitive]) == nil
+            else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
@@ -924,7 +930,7 @@ extension EmailDOMQuoteRemover {
         }
 
         private static func isFontSizeToken(_ token: String) -> Bool {
-            token.range(of: #"^[\d.]+(?:px|pt|em|rem|ex|ch|%|vw|vh|cm|mm|in|pc)(?:/\S*)?$"#, options: .regularExpression) != nil ||
+            ["var(", "calc(", "clamp(", "min(", "max(", "env("].contains(where: token.hasPrefix) || token.range(of: #"^[\d.]+(?:px|pt|em|rem|ex|ch|%|vw|vh|cm|mm|in|pc)(?:/\S*)?$"#, options: .regularExpression) != nil ||
                 ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"].contains(token)
         }
 
@@ -1382,8 +1388,16 @@ extension EmailDOMQuoteRemover {
             guard allowingWordmarksOnTheirOwnLine, isSignatureWordmark(media) else { return true }
             // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the author's.
             if let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
-            // One walk of the element answers for all its images (`mediaOnLinesOfTheirOwn(in:)`).
-            if ownLineMedia == nil { ownLineMedia = mediaOnLinesOfTheirOwn(in: element) }
+            // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
+            // table row the whole row is one line: a label in another cell, even in a `<p>` of its
+            // own, reads beside the image, so the row must hold no visible text.
+            if ownLineMedia == nil {
+                if let row = enclosingRow(of: element, within: linkBound) {
+                    ownLineMedia = firstVisibleTextNode(in: row) == nil ? Set(try row.select("img").array().map(ObjectIdentifier.init)) : []
+                } else {
+                    ownLineMedia = mediaOnLinesOfTheirOwn(in: element)
+                }
+            }
             return ownLineMedia?.contains(ObjectIdentifier(media)) != true
         }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
@@ -1399,6 +1413,17 @@ extension EmailDOMQuoteRemover {
             let style = (try? candidate.attr("style")) ?? ""
             return style.range(of: #"url\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil
         }
+    }
+
+    /// The nearest `<tr>` at or above `element`, short of `bound` (nil: none looked for).
+    private static func enclosingRow(of element: Element, within bound: Element?) -> Element? {
+        guard let bound else { return nil }
+        var current: Element? = element
+        while let candidate = current, candidate !== bound {
+            if candidate.tagNameNormal() == "tr" { return candidate }
+            current = candidate.parent()
+        }
+        return nil
     }
 
     /// The target of the nearest `<a href>` around `media`, up to and including `element`: a
@@ -1450,7 +1475,9 @@ extension EmailDOMQuoteRemover {
         return found
     }
 
-    private static func isSignatureTailLine(_ text: String) -> Bool {
+    /// `inSignatureContainer` admits the jurisdiction and kind forms of a license row
+    /// (`isSignatureLicenseLine`), which only the container paths ask for.
+    private static func isSignatureTailLine(_ text: String, inSignatureContainer: Bool = false) -> Bool {
         // Match the entire known boilerplate sentence. A heading or keyword match
         // would also swallow authored discussion or a postscript in the same block.
         if text.range(
@@ -1460,7 +1487,7 @@ extension EmailDOMQuoteRemover {
             return true
         }
 
-        return isSignatureLicenseLine(text)
+        return isSignatureLicenseLine(text, namingJurisdiction: inSignatureContainer)
     }
 
     /// A whole license/registration identifier is metadata. Sentences containing
@@ -1470,9 +1497,18 @@ extension EmailDOMQuoteRemover {
     /// province's code in capitals as written, so "my license 12345" and "IT registration
     /// 2026" stay prose (codes that are everyday words, HI, IN, ME, OK, OR and ON, are left
     /// out: "OK registration 4512" is prose), and a kind names only a license ("Broker
-    /// registration 2026" is prose).
-    private static func isSignatureLicenseLine(_ text: String) -> Bool {
+    /// registration 2026" is prose). Those forms count only where `namingJurisdiction`: in a
+    /// container a sign-off opens (`signOffContainerTail`, the scan's `takesLicenseRows`); the
+    /// walk up from any message's last line keeps the bare form ("CA License 7ABC123" under
+    /// another driver's details is the author's).
+    private static func isSignatureLicenseLine(_ text: String, namingJurisdiction: Bool = true) -> Bool {
         guard text.utf16.count <= 160 else { return false }
+        if !namingJurisdiction {
+            return text.range(
+                of: #"^(?:(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+        }
         return text.range(
             of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|ID|IL|IA|KS|KY|LA|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
