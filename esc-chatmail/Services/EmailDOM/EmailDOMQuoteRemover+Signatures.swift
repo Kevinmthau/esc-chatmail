@@ -392,6 +392,9 @@ extension EmailDOMQuoteRemover {
         var sawSignOffBeforeSignature = false
         var precedingBodyLine: String?
         var scanIndex = lastContact
+        // License rows the scan stepped over with no name, title or contact row above them
+        // yet (`isSignatureLicenseLine`), and where the signature started below them.
+        var pendingLicenseRows: (lowest: Int, signatureStartBelow: Int)?
 
         while scanIndex >= scanStart {
             let text = lines[scanIndex].text
@@ -435,6 +438,7 @@ extension EmailDOMQuoteRemover {
                 if linkedContact == nil, matchesEntireLine(URLPatterns.bareHostLine, text: text) {
                     bareHostContactLineCount += 1
                 }
+                pendingLicenseRows = nil
                 signatureStart = scanIndex
                 scanIndex -= 1
                 continue
@@ -447,6 +451,7 @@ extension EmailDOMQuoteRemover {
                     break
                 }
                 fillerCount += 1
+                pendingLicenseRows = nil
                 signatureStart = scanIndex
                 scanIndex -= 1
                 continue
@@ -456,8 +461,10 @@ extension EmailDOMQuoteRemover {
                 // A license row above the contact rows ("CA Agency License: 0K07565") is the
                 // signature's; it counts as neither a contact nor a support row. Asked only
                 // after the support test, so a license row that is support ("Broker License
-                // #0G12345") still counts as one.
+                // #0G12345") still counts as one. It stays the signature's only once a row of
+                // the signature or its sign-off is found above it (`pendingLicenseRows`).
                 if isSignatureLicenseLine(text) {
+                    if pendingLicenseRows == nil { pendingLicenseRows = (scanIndex, signatureStart) }
                     signatureStart = scanIndex
                     scanIndex -= 1
                     continue
@@ -470,8 +477,15 @@ extension EmailDOMQuoteRemover {
                 strongSupportLineCount += 1
             }
             signatureSupportLineCount += 1
+            pendingLicenseRows = nil
             signatureStart = scanIndex
             scanIndex -= 1
+        }
+        // The scan stopped at body right above license rows: they are the author's ("I renewed
+        // it last week. / Registration #7ABC123"), as they were before the scan admitted them.
+        if let pending = pendingLicenseRows, precedingBodyLine != nil {
+            signatureStart = pending.signatureStartBelow
+            precedingBodyLine = lines[pending.lowest].text
         }
 
         // A whole-line host corroborates a contact block but never anchors one: a list
@@ -515,10 +529,17 @@ extension EmailDOMQuoteRemover {
             // An element shared by several lines is asked once for each allowance.
             var checked: [Bool: Set<ObjectIdentifier>] = [:]
             for index in signatureStart...lastNonEmpty {
+                let element = lines[index].element
                 let allowsWordmarks = containerTail != nil && index > lastContact
-                guard checked[allowsWordmarks, default: []].insert(ObjectIdentifier(lines[index].element)).inserted else { continue }
+                // In a container's signature, a logo on a row of its own between the rows is
+                // the signature's too, as `removeSignatureLines` judges it.
+                let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
+                    lines[index].text.isEmpty &&
+                    !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
+                guard isBetweenSignatureRows || checked[allowsWordmarks, default: []].insert(ObjectIdentifier(element)).inserted
+                else { continue }
                 guard try !containsSignatureTailMedia(
-                    lines[index].element, allowingWordmarksOnTheirOwnLine: allowsWordmarks
+                    element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks
                 ) else { return }
             }
         }
@@ -569,8 +590,8 @@ extension EmailDOMQuoteRemover {
     /// the message's last line; and the caller's scan up from the last contact row reaches
     /// that same sign-off through contact and support rows alone. The tail itself must read
     /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript, each
-    /// either a labeled link (`isLabeledLinkRow`, the broker's "Bill Pay Online:" row) or a
-    /// line carrying no contact details ("Call me at 818-555-0123 before 5"), in an element
+    /// either a labeled payment link in the contact rows' block (`isLabeledLinkRow`, the
+    /// broker's "Bill Pay Online:" row) or a line carrying no contact details ("Call me at 818-555-0123 before 5"), in an element
     /// other than the contact rows' block (where text typed after a blank `<br>` is the
     /// author's), that is a known footer line, part of a legal disclaimer, or emphasized
     /// throughout by emphasis of its own, not by a wrapper that also covers the contact
@@ -607,12 +628,11 @@ extension EmailDOMQuoteRemover {
             let line = lines[index]
             let evidence = LegalDisclaimerPolicy.evidence(for: line.text)
             guard !evidence.isPostscript else { return nil }
-            if isLabeledLinkRow(line.text) { continue }
+            if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
             // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
-                  line.text.range(of: #"\d(?:[\s().-]*\d){6,}"#, options: .regularExpression) == nil,
-                  line.element !== contactElement else { return nil }
+                  !containsPhoneNumberRun(line.text), line.element !== contactElement else { return nil }
             // Emphasis counts only below the element the line shares with the contact rows: a
             // `<b>` around the whole signature says nothing about a line typed under it.
             let emphasisBound = commonAncestor(line.element, contactElement) ?? container
@@ -622,20 +642,32 @@ extension EmailDOMQuoteRemover {
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact)
     }
 
-    private static let labeledLinkRowWords: Set<String> = [
-        "pay", "payment", "payments", "bill", "billing", "portal", "online", "website", "web",
-        "claim", "claims", "service", "customer",
-    ]
+    /// Seven or more digits joined by spaces, dots, dashes or parentheses that are not a
+    /// date ("Effective 2026-12-11" is a notice's, "818-555-0123" is a phone number).
+    private static func containsPhoneNumberRun(_ text: String) -> Bool {
+        guard let pattern = phoneNumberRunPattern else { return true }
+        let range = NSRange(location: 0, length: text.utf16.count)
+        return pattern.matches(in: text, range: range).contains { match in
+            guard let run = Range(match.range, in: text) else { return true }
+            return String(text[run]).range(
+                of: #"^(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4})$"#, options: .regularExpression
+            ) == nil
+        }
+    }
+
+    private static let phoneNumberRunPattern = try? NSRegularExpression(pattern: #"\d(?:[\s().-]*\d){6,}"#)
+
+    private static let labeledLinkRowWords: Set<String> = ["pay", "payment", "payments", "bill", "billing", "portal"]
 
     /// The most non-empty lines a signature container's tail may hold below its contact rows
     /// (the broker's bill-pay row, the notice's two lines and the disclaimer are four).
     private static let maximumContainerTailLines = 5
 
-    /// A few words of a service's label and a link and nothing else ("Bill Pay Online:
-    /// pay.example.com"): a row of the signature's own even in the contact rows' block, where
-    /// a sentence typed after a blank `<br>` is the author's. The label must name a service
-    /// a business points its customers to (`labeledLinkRowWords`), so "Agenda: https://…"
-    /// stays the author's.
+    /// A few words of a payment label and a link and nothing else ("Bill Pay Online:
+    /// pay.example.com"): a row of the signature's own in the contact rows' block, where a
+    /// sentence typed after a blank `<br>` is the author's. The label must name where a
+    /// business takes payment (`labeledLinkRowWords`), so "Agenda: https://…" and "Online:
+    /// https://zoom.us/j/…" stay the author's.
     private static func isLabeledLinkRow(_ text: String) -> Bool {
         guard let colon = text.firstIndex(of: ":") else { return false }
         let words = text[..<colon].split(whereSeparator: \.isWhitespace)
@@ -660,12 +692,14 @@ extension EmailDOMQuoteRemover {
 
     private static let visibleTextTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{00A0}"))
 
-    /// The first text node in document order with visible text; one walk of `element`.
+    /// The first text node in document order with visible text, passing over hidden and
+    /// unrendered elements as the line model does (`isHiddenOrUnrendered`); one walk of `element`.
     private static func firstVisibleTextNode(in element: Element) -> TextNode? {
         for node in element.getChildNodes() {
             if let text = node as? TextNode {
                 if !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty { return text }
-            } else if let child = node as? Element, let found = firstVisibleTextNode(in: child) {
+            } else if let child = node as? Element, !isHiddenOrUnrendered(child, below: element),
+                      let found = firstVisibleTextNode(in: child) {
                 return found
             }
         }
@@ -675,26 +709,47 @@ extension EmailDOMQuoteRemover {
     /// Whether every non-blank text node in `element` sits in bold or italic, by tag or by
     /// inline style, at or below `element` or in an ancestor short of `bound`.
     private static func isEmphasizedThroughout(_ element: Element, below bound: Element) -> Bool {
-        let texts = ((try? element.getAllElements().array()) ?? []).flatMap { $0.textNodes() }
+        let texts = ((try? element.getAllElements().array()) ?? [])
+            .filter { !isHiddenOrUnrendered($0, below: bound) }
+            .flatMap { $0.textNodes() }
         let visible = texts.filter { !$0.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty }
         guard !visible.isEmpty else { return false }
         return visible.allSatisfy { node in
+            // The nearest element that sets a weight or style decides: a
+            // `<span style="font-weight:normal">` inside a `<b>` reads as plain text.
             var current = node.parent() as? Element
             while let candidate = current, candidate !== bound {
-                if isEmphasis(candidate) { return true }
+                if let emphasis = emphasis(of: candidate) { return emphasis }
                 current = candidate.parent()
             }
             return false
         }
     }
 
-    private static func isEmphasis(_ element: Element) -> Bool {
+    /// True for bold or italic, false for a style that resets both, nil when `element` says
+    /// nothing about either.
+    private static func emphasis(of element: Element) -> Bool? {
         if ["b", "strong", "i", "em"].contains(element.tagNameNormal()) { return true }
         let style = ((try? element.attr("style")) ?? "").lowercased()
-        return style.range(
+        if style.range(
             of: #"(?:^|;)\s*(?:font-weight\s*:\s*(?:bold(?:er)?|[6-9]00)|font-style\s*:\s*(?:italic|oblique))"#,
             options: .regularExpression
-        ) != nil
+        ) != nil { return true }
+        if style.range(of: #"(?:^|;)\s*(?:font-weight\s*:\s*(?:normal|lighter|[1-5]00)|font-style\s*:\s*normal)"#,
+                       options: .regularExpression) != nil { return false }
+        return nil
+    }
+
+    /// Text no reader sees: inside `<style>`, `<script>`, `<title>`, `<template>` or an element
+    /// `isHiddenFromVisibleText` hides, at or above `element` and short of `bound`.
+    private static func isHiddenOrUnrendered(_ element: Element, below bound: Element) -> Bool {
+        var current: Element? = element
+        while let candidate = current, candidate !== bound {
+            if ["style", "script", "title", "template", "head"].contains(candidate.tagNameNormal()) ||
+                isHiddenFromVisibleText(candidate) { return true }
+            current = candidate.parent()
+        }
+        return false
     }
 
     private static func commonAncestor(_ first: Element, _ second: Element) -> Element? {
@@ -1203,11 +1258,11 @@ extension EmailDOMQuoteRemover {
     /// The identifier may name its jurisdiction and kind first ("CA Agency License:
     /// 0K07565", debug package 2026-12-11); the jurisdiction is a US state's or Canadian
     /// province's code in capitals as written, so "my license 12345" and "IT registration
-    /// 2026" stay prose.
+    /// 2026" stay prose, and a kind names only a license ("Broker registration 2026" is prose).
     private static func isSignatureLicenseLine(_ text: String) -> Bool {
         guard text.utf16.count <= 160 else { return false }
         return text.range(
-            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT))\s+)?(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?(?:licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
+            of: #"^(?:(?:(?-i:(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT))\s+)?(?:(?:(?:agency|producer|insurance|broker(?:age)?)\s+)?licen[cs]e|registration|npn)\b(?:\s+(?:number|no\.?))?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]*|licensed in [A-Z]{2}(?:\s*(?:,|&|\band\b)\s*[A-Z]{2})*\s*[-–—]\s*NPN\s*[:#]?\s*\d[\d-]*)\.?$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }

@@ -309,7 +309,7 @@ extension EmailDOMQuoteRemover {
         return sawText
     }
 
-    private static func isHiddenFromVisibleText(_ element: Element) -> Bool {
+    static func isHiddenFromVisibleText(_ element: Element) -> Bool {
         if element.hasAttr("hidden") {
             return true
         }

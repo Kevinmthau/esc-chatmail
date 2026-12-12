@@ -2495,6 +2495,99 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertEqual(plainText(cleaned), "Thanks for the update.\n\nSincerely,\nAvery Example", cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_registrationLineTheAuthorReports_staysAboveTheSignature() {
+        // Revert-check: the scan's pendingLicenseRows (license rows with body right above them
+        // are the author's).
+        let html = """
+        <p>I renewed it last week.</p><p>Registration #7ABC123</p><p>Sincerely,</p>\
+        <p>John Smith<br>Sales Manager<br>Direct: 555-123-4567<br>Email: john@example.com</p>
+        """
+        let withSignOff = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(withSignOff).contains("Registration #7ABC123"), withSignOff ?? "")
+        let bare = """
+        <p>I renewed it last week.<br>Registration #7ABC123<br>John Smith<br>Sales Manager<br>\
+        Direct: 555-123-4567<br>Email: john@example.com</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: bare, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Registration #7ABC123"), cleaned ?? "")
+        XCTAssertFalse(plainText(cleaned).contains("john@example.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_meetingLinkLabeledOnline_keepsTheTail() {
+        // Revert-check: labeledLinkRowWords names payment words only ("online" alone is not one).
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com<br><br>Online: meet.example.com</p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Online: meet.example.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_paymentLinkInAParagraphOfItsOwn_keepsTheTail() {
+        // Revert-check: signOffContainerTail takes a labeled link row only in the contact rows' block.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(afterNotice: "<p class=\"MsoNormal\">Pay online: renew.example.com</p>"),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Pay online: renew.example.com"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_kindWordBeforeRegistration_isNoLicenseRow() {
+        // Revert-check: isSignatureLicenseLine takes a kind word ("Broker") only before "license".
+        let html = """
+        <p>See attached.</p><p>Best,</p><p>Sam Example<br>Direct: 555-123-4567<br>\
+        Email: sam@example.com<br>Broker registration 2026</p>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertTrue(plainText(cleaned).contains("Broker registration 2026"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_logoBetweenRowsOfAContainerSignature_isRemovedWithIt() {
+        // Revert-check: the pre-check's between-rows wordmark allowance in the container path.
+        let html = """
+        <p>Thanks for the update.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager</p>\
+        <p><img width="240" height="50" src="cid:logo.png@01DD"></p>\
+        <p>Direct: 818-555-0100<br>Email: avery@example.com</p>\
+        <p><b>Premiums are due on the first of the month.</b></p></div>
+        """
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertFalse(plainText(cleaned).contains("Premiums are due"), cleaned ?? "")
+        XCTAssertFalse(cleaned?.contains("cid:logo.png") ?? true, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_dateInContainerTailNotice_isNoPhoneNumber() {
+        // Revert-check: containsPhoneNumberRun passes over date shapes.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                notice: "<b><span>***Changes in premium payments***<br>Effective 2026-12-11, premiums are paid online.<br></span></b>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Effective 2026-12-11"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_normalWeightInsideBoldInContainerTail_keepsTheTail() {
+        // Revert-check: emphasis(of:) answers false for a font-weight:normal reset, nearest first.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: #"<p class="MsoNormal"><b><span style="font-weight:normal">Please ask Jane about the claim tomorrow.</span></b></p>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please ask Jane"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_hiddenTextOpeningTheSignatureContainer_isPassedOver() {
+        // Revert-check: firstVisibleTextNode passes over hidden elements (isHiddenOrUnrendered).
+        let html = Self.signatureContainerReplyHTML().replacingOccurrences(
+            of: "<div><p class=\"MsoNormal\"><b><span style=\"font-family",
+            with: "<div><span style=\"display:none\">Your policy update</span><p class=\"MsoNormal\"><b><span style=\"font-family"
+        )
+        XCTAssertTrue(html.contains("display:none"), "the fixture's container opens as expected")
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {
