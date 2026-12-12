@@ -2394,11 +2394,11 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: signOffContainerTail's maximumContainerTailLines.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                afterNotice: "<p class=\"MsoNormal\"><b>Your renewal quote is attached.</b></p><p class=\"MsoNormal\"><b>The premium went down.</b></p>"
+                afterNotice: "<p class=\"MsoNormal\"><b>Your renewal quote is attached to this email.</b></p><p class=\"MsoNormal\"><b>The premium went down.</b></p>"
             ),
             mode: .quotedAndSignatures
         )
-        XCTAssertTrue(plainText(cleaned).contains("Your renewal quote is attached."), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("Your renewal quote is attached to this email."), cleaned ?? "")
     }
 
     func testRemoveQuotes_signatureMode_wordmarkShapedImageBesideTailText_keepsTheSignature() {
@@ -2629,7 +2629,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: Emphasis tracks weight and slant apart (a font-style reset leaves the bold).
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                notice: #"<b><span style="font-style:normal">***Changes in premium payments***<br>Effective immediately, we will no longer contact our customers.<br></span></b>"#
+                notice: #"<b><span style="font-style:normal">***Changes in premium payments to our customers***<br>Effective immediately, we will no longer contact our customers when premiums are due.<br></span></b>"#
             ),
             mode: .quotedAndSignatures
         )
@@ -2798,7 +2798,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: Emphasis(of:) leaves font-weight:inherit undecided.
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.signatureContainerReplyHTML(
-                notice: #"<b><span style="font-weight:inherit">***Changes in premium payments***<br>Effective immediately, we will no longer contact our customers.<br></span></b>"#
+                notice: #"<b><span style="font-weight:inherit">***Changes in premium payments to our customers***<br>Effective immediately, we will no longer contact our customers when premiums are due.<br></span></b>"#
             ),
             mode: .quotedAndSignatures
         )
@@ -3069,6 +3069,38 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
             mode: .quotedAndSignatures
         )
         XCTAssertFalse(plainText(cleaned).contains("Coverage may not be bound"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_emphasizedNoteInDanish_keepsTheTail() {
+        // Revert-check: readsAsEnglish asks a quarter of the words to be English function words.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Jeg er på ferie under julen, kontakt kontoret for hjælp.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Jeg er på ferie"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_licenseRowNamingMaineInContainerTail_isPartOfTheSignature() {
+        // HONEST SCOPE: holds under either of two rules, footer and license rows taken before the
+        // voice test and isInTheAuthorsVoice reading "ME" as no "me"; reverting one alone keeps it.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(afterNotice: "<p class=\"MsoNormal\">Licensed in ME &amp; NH – NPN 1234567</p>"),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_maineInEmphasizedNotice_isNoFirstPerson() {
+        // Revert-check: isInTheAuthorsVoice matches "me" and "my" only lowercase or capitalized.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Serving all of our customers in CA, NV and ME with the same care.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Serving all of our customers"), cleaned ?? "")
     }
 
     // MARK: - Idempotence

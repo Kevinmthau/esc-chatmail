@@ -613,9 +613,10 @@ extension EmailDOMQuoteRemover {
     /// the message's last line; and the caller's scan up from the last contact row reaches
     /// that same sign-off through contact, support, license and product-list rows and blank
     /// lines alone. The tail itself must read
-    /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript, each
-    /// either a labeled payment link in the contact rows' block (`isLabeledLinkRow`, the
-    /// broker's "Bill Pay Online:" row) or a line carrying no contact details, not even in a
+    /// as boilerplate: at most `maximumContainerTailLines` lines, none a postscript or linking
+    /// to a page, each either a known footer or license row wherever it sits, a labeled
+    /// payment link in the contact rows' block (`isLabeledLinkRow`, the broker's "Bill Pay
+    /// Online:" row), or a line in no first-person voice carrying no contact details, not even in a
     /// sentence ("Call me at 818-555-0123 before 5" is refused), in an element
     /// other than the contact rows' block (where text typed after a blank `<br>` is the
     /// author's), that is a known footer line or emphasized throughout by emphasis of its
@@ -667,14 +668,15 @@ extension EmailDOMQuoteRemover {
             guard line.links.allSatisfy({ $0.rawTarget.trimmingCharacters(in: .whitespaces).isEmpty || isSiteAddress($0.rawTarget) }),
                   linkTarget(enclosing: line.element, within: container).map(isSiteAddress) ?? true
             else { return nil }
+            // A known footer or license row is the signature's wherever it sits, the contact
+            // rows' block included, as the walk up from the last line takes it
+            // (`isSignatureTailLine`; "Licensed in ME & NH – NPN 1234567" is no "me").
+            if isSignatureTailLine(line.text, inSignatureContainer: true) { continue }
             // A line in the first person singular or asking a question ("I'm out Dec 24 to Jan
             // 2.", "Pay me back: venmo.com") is the author's: a business's notice speaks as "we".
             guard !isInTheAuthorsVoice(line.text) else { return nil }
             // A labeled payment row in the contact block ("Bill Pay Online: pay.example.com").
             if line.element === contactElement, isLabeledLinkRow(line.text) { continue }
-            // A known footer or license row is the signature's wherever it sits, as the walk up
-            // from the last line takes it (`isSignatureTailLine`).
-            if isSignatureTailLine(line.text, inSignatureContainer: true) { continue }
             // `isContactSignatureLine` takes a phone number only as a whole row; one inside a
             // sentence ("Call me at 818-555-0123 before 5") is the author's instruction too.
             guard !isContactSignatureLine(line.text), linkedContactEvidence(in: line) == nil,
@@ -719,29 +721,34 @@ extension EmailDOMQuoteRemover {
         return SignOffContainerTail(signOff: signOff, lastContact: lastContact, container: container)
     }
 
-    /// First person singular, or a question (ASCII or full-width question mark).
+    /// First person singular, or a question (ASCII or full-width question mark). "I" is a
+    /// capital and "me" or "my" lowercase or capitalized, never all capitals: "ME" is Maine's
+    /// code.
     private static func isInTheAuthorsVoice(_ text: String) -> Bool {
         text.contains("?") || text.contains("\u{FF1F}") ||
-            text.range(of: #"(?<![\p{L}\p{N}_'’])(?:i|i['’](?:m|ll|ve|d)|me|my|mine|myself)(?![\p{L}\p{N}_'’])"#,
-                       options: [.regularExpression, .caseInsensitive]) != nil
+            text.range(of: #"(?<![\p{L}\p{N}_'’])(?:I|I['’](?:m|ll|ve|d)|[Mm]e|[Mm]y|[Mm]ine|[Mm]yself)(?![\p{L}\p{N}_'’])"#,
+                       options: .regularExpression) != nil
     }
 
-    /// Two distinct common English function words in a paragraph: the broker's notice ("…
-    /// payments to our customers", "we will no longer contact our customers …") and its
-    /// disclaimer ("Coverage may not be bound or changed …") have several. Words the nearby
-    /// languages share ("a", "in", "no", "as", "do", "is", "we", "on", "over", "also") are
-    /// left out, so "No estaré en la oficina hasta el 5 de enero." has none.
+    /// English function words make up a quarter of a paragraph's words, two distinct ones at
+    /// least: the broker's notice ("… payments to our customers, … we will no longer contact
+    /// our customers when premiums are due") and its disclaimer ("Coverage may not be bound or
+    /// changed …") are a third or more. Words other languages share ("a", "in", "no", "as",
+    /// "do", "is", "we", "on", "for", "under", "all", "was") are left out, so "No estaré en la
+    /// oficina hasta el 5 de enero." has none and a Danish note ("… kontakt kontoret for
+    /// hjælp.") too few.
     private static func readsAsEnglish(_ text: String) -> Bool {
-        Set(text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" })
-            .map(String.init).filter(englishFunctionWords.contains)).count >= 2
+        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).map(String.init)
+        let english = words.filter(englishFunctionWords.contains)
+        return Set(english).count >= 2 && english.count * 4 >= words.count
     }
 
     private static let englishFunctionWords: Set<String> = [
-        "about", "after", "all", "and", "any", "are", "at", "be", "been", "before", "by", "can",
-        "could", "does", "for", "from", "has", "have", "if", "into", "it", "its", "may", "more",
-        "must", "new", "not", "now", "of", "only", "or", "our", "please", "should", "than",
-        "thank", "thanks", "that", "the", "their", "there", "they", "this", "to", "under", "us",
-        "was", "were", "when", "which", "who", "will", "with", "would", "you", "your",
+        "about", "after", "and", "any", "are", "at", "be", "been", "before", "by", "can",
+        "could", "does", "from", "have", "if", "into", "it", "its", "may", "more", "must",
+        "not", "now", "of", "only", "or", "our", "please", "should", "than", "thank", "thanks",
+        "that", "the", "their", "there", "they", "this", "to", "us", "were", "when", "which",
+        "who", "will", "with", "would", "you", "your",
     ]
 
     /// Seven or more digits joined by spaces, dots, hyphens and dashes (Unicode's too, as
