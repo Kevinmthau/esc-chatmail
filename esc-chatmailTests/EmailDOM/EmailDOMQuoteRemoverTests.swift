@@ -2267,7 +2267,9 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         <p class="MsoNormal"><i><span>Coverage may not be bound or changed without receiving written confirmation from an authorized representative.</span></i></p>
         <p class="MsoNormal">&nbsp;</p>
         """
-        let body = wrapsReply ? "<div>\(reply)\(signature)</div>" : "\(reply)<p class=\"MsoNormal\">&nbsp;</p><div>\(signature)</div>"
+        let body = wrapsReply
+            ? "<p class=\"MsoNormal\">Hello,</p><div>\(reply)\(signature)</div>"
+            : "\(reply)<p class=\"MsoNormal\">&nbsp;</p><div>\(signature)</div>"
         return """
         <html><body><div class="WordSection1">\(body)
         <div><div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in"><p class="MsoNormal"><b>From:</b> Jordan Example &lt;jordan@example.test&gt;<br>\
@@ -2343,10 +2345,10 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     }
 
     func testRemoveQuotes_signatureMode_gmailWrapperOpeningWithTextNode_keepsTheTail() {
-        // Revert-check: signOffContainerTail's opensWith (Gmail writes the first line straight into
-        // its <div dir="ltr">, where no line element sees it).
+        // Revert-check: signOffContainerTail's opensWith (a container's first line can be a bare
+        // text node, as Gmail writes into its <div dir="ltr">, where no line element sees it).
         let html = """
-        <div dir="ltr">Can you send the form?<div><br></div><div>Thanks,</div><div>Sam Example</div>\
+        <p>Hi Sam,</p><div dir="ltr">Can you send the form?<div><br></div><div>Thanks,</div><div>Sam Example</div>\
         <div>Phone: 555-123-4567</div><div>sam@example.com</div><div><br></div>\
         <div><b>Also the deadline is Friday.</b></div></div>
         """
@@ -2416,7 +2418,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: opensWith compares the sign-off's text node, not its text (an earlier
         // "Thanks," opening the whole reply's wrapper reads the same).
         let html = """
-        <div><p>Thanks,</p><p>I reviewed the quote and it looks right.</p><p>Thanks,</p>\
+        <p>Hi,</p><div><p>Thanks,</p><p>I reviewed the quote and it looks right.</p><p>Thanks,</p>\
         <p>Avery Example<br>Direct: 818-555-0100<br>Email: avery@example.com</p>\
         <p><b>The deadline is Friday, do not miss it.</b></p></div>
         """
@@ -2445,8 +2447,9 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     }
 
     func testRemoveQuotes_signatureMode_licenseRowThatIsStrongSupport_stillCountsAsSupport() {
-        // Revert-check: the scan asks isSignatureLicenseLine only after isSignatureSupportLine, so
-        // "Broker License #0G12345" keeps counting as a strong support row.
+        // HONEST SCOPE: guards the outcome from before license rows were taken. The scan takes a
+        // license row only under a sign-off that opens the signature's container, a strong signal
+        // of its own, so the branch's place behind isSignatureSupportLine cannot change this one.
         let html = "<p>See attached.</p><p>Broker License #0G12345<br>Direct: 818-555-0100<br>Email: avery@example.com</p>"
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertEqual(plainText(cleaned), "See attached.", cleaned ?? "")
@@ -2456,8 +2459,8 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: isSignatureLicenseLine's state and province codes (any two capitals read
         // "IT registration 2026" as a license row, and it went with the signature).
         let html = """
-        <p>See attached.</p><p>Sincerely,</p><p>Avery Example<br>Direct: 818-555-0100<br>\
-        Email: avery@example.com<br>IT registration 2026</p>
+        <p>See attached.</p><div><p>Sincerely,</p><p>Avery Example<br>Senior Account Manager<br>IT registration 2026<br>\
+        Direct: 818-555-0100<br>Email: avery@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("IT registration 2026"), cleaned ?? "")
@@ -2536,8 +2539,8 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_kindWordBeforeRegistration_isNoLicenseRow() {
         // Revert-check: isSignatureLicenseLine takes a kind word ("Broker") only before "license".
         let html = """
-        <p>See attached.</p><p>Best,</p><p>Sam Example<br>Direct: 555-123-4567<br>\
-        Email: sam@example.com<br>Broker registration 2026</p>
+        <p>See attached.</p><div><p>Best,</p><p>Sam Example<br>Account Manager<br>Broker registration 2026<br>\
+        Direct: 555-123-4567<br>Email: sam@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("Broker registration 2026"), cleaned ?? "")
@@ -2593,7 +2596,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // Revert-check: the scan's rewind to beforeLicenseRows when it does not reach the sign-off
         // opening the container ("New Plate Info" would otherwise read as a name row).
         let html = """
-        <div><p>Thanks,</p><p>Please update the file.</p><p>New Plate Info<br>Registration 7ABC123<br><br>\
+        <p>Hi Sam,</p><div><p>Thanks,</p><p>Please update the file.</p><p>New Plate Info<br>Registration 7ABC123<br><br>\
         Avery Example<br>Senior Account Manager<br>Direct: 818-555-0100<br>Email: avery@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
@@ -2920,8 +2923,8 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_stateCodeThatIsAWord_isNoLicenseRow() {
         // Revert-check: isSignatureLicenseLine leaves out the codes that are everyday words.
         let html = """
-        <p>See attached.</p><p>Best,</p><p>Sam Example<br>Direct: 555-123-4567<br>\
-        Email: sam@example.com<br>OK registration 4512</p>
+        <p>See attached.</p><div><p>Best,</p><p>Sam Example<br>Account Manager<br>OK registration 4512<br>\
+        Direct: 555-123-4567<br>Email: sam@example.com</p></div>
         """
         let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
         XCTAssertTrue(plainText(cleaned).contains("OK registration 4512"), cleaned ?? "")
