@@ -3103,6 +3103,40 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(plainText(cleaned).contains("Serving all of our customers"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_longEmphasizedParagraphInContainerTail_keepsTheTail() {
+        // Revert-check: signOffContainerTail asks isNoticeSized of an emphasized paragraph (one
+        // <p> is one line for the line cap, however long).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>Please sign and return the attached form by Friday. The office closes at noon that day, so late forms will go out with the next batch.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Please sign and return the attached form by Friday."), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_modifierLetterApostropheInContainerTail_isFirstPerson() {
+        // Revert-check: isInTheAuthorsVoice takes U+02BC as an apostrophe.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                afterNotice: "<p class=\"MsoNormal\"><b>I\u{02BC}ll be out of the office until the 5th, so send any changes to the team.</b></p>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("be out of the office"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_hiddenTextOnAWordmarksLine_isNoText() {
+        // Revert-check: mediaOnLinesOfTheirOwn passes over hidden elements.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.signatureContainerReplyHTML(
+                media: #"<span style="display:none">x</span><img border="0" width="229" height="27" src="cid:image002.png@01DD894B.0711EA30" alt="">"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertFalse(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

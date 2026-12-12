@@ -710,7 +710,7 @@ extension EmailDOMQuoteRemover {
         // you review the numbers."), or one ending a sentence above a disclaimer in the same
         // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
         // is the author's.
-        guard emphasizedParagraphs.allSatisfy({ readsAsEnglish($0.text) }) else { return nil }
+        guard emphasizedParagraphs.allSatisfy({ readsAsEnglish($0.text) && isNoticeSized($0.text) }) else { return nil }
         let disclaimerParagraphs = LegalDisclaimerPolicy.paragraphTexts(in: disclaimerLines)
         if !disclaimerParagraphs.isEmpty {
             let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0) }
@@ -726,8 +726,22 @@ extension EmailDOMQuoteRemover {
     /// code.
     private static func isInTheAuthorsVoice(_ text: String) -> Bool {
         text.contains("?") || text.contains("\u{FF1F}") ||
-            text.range(of: #"(?<![\p{L}\p{N}_'’])(?:I|I['’](?:m|ll|ve|d)|[Mm]e|[Mm]y|[Mm]ine|[Mm]yself)(?![\p{L}\p{N}_'’])"#,
+            text.range(of: #"(?<![\p{L}\p{N}_'’ʼ])(?:I|I['’ʼ](?:m|ll|ve|d)|[Mm]e|[Mm]y|[Mm]ine|[Mm]yself)(?![\p{L}\p{N}_'’ʼ])"#,
                        options: .regularExpression) != nil
+    }
+
+    /// A notice is short: at most one sentence (under a heading, as the broker's
+    /// "***Changes in premium payments…*** Effective immediately, … when premiums are due.")
+    /// and 200 characters. A bold paragraph of several sentences is the author's, as the line
+    /// cap alone would not say: one `<p>` is one line however long.
+    private static func isNoticeSized(_ text: String) -> Bool {
+        guard text.count <= 200 else { return false }
+        let characters = Array(text)
+        let sentenceEnds = characters.indices.filter { index in
+            (characters[index] == "." || characters[index] == "!") &&
+                (index + 1 == characters.count || characters[index + 1].isWhitespace)
+        }.count
+        return sentenceEnds <= 1
     }
 
     /// English function words make up a quarter of a paragraph's words, two distinct ones at
@@ -1518,7 +1532,7 @@ extension EmailDOMQuoteRemover {
                 if !text.text().trimmingCharacters(in: visibleTextTrimSet).isEmpty { lineHasText = true }
                 return
             }
-            guard let child = node as? Element else { return }
+            guard let child = node as? Element, !isHiddenOrUnrendered(child) else { return }
             let tag = child.tagNameNormal()
             if tag == "br" {
                 endLine()
