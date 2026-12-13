@@ -2368,11 +2368,12 @@ final class ChatMessagesCoordinator: ObservableObject {
             return
         }
         armFreshPostRevealBottomFollow()
-        // Not while a reply of this chat is waiting for its publication anchor
-        // (`localReplySendsAwaitingPublication`): that anchor scrolls to the bottom anchor
-        // and arms a follow of its own, and a second scroll parked here could run during
-        // its slide and change the motion (third review of PR 748). The follow above stays.
-        if messageCount > 0, localReplySendsAwaitingPublication.isEmpty {
+        // Parked even while another reply of this chat waits for its publication anchor
+        // (`localReplySendsAwaitingPublication`), on purpose. Both scrolls go to the bottom, so
+        // at worst one runs during the other's slide and the motion differs. Without this one,
+        // a taller echo laid out after that anchor's scroll is left to the follow alone, which
+        // misses the growth on iOS 26.5, and the reader stays above the end (review of PR 749).
+        if messageCount > 0 {
             // Replaces a scroll an earlier change was waiting to make: both go to the bottom.
             countScrollRevision &+= 1
             countScrollAwaitingArrivalRefresh = CountChangeScroll(
