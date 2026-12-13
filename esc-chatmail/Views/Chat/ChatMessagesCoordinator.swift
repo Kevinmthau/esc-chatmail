@@ -1092,7 +1092,10 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
 
             if contentMovedTowardHistory || isReaderScrolling {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             guard didObserveFollowGrowth else { return }
@@ -1120,7 +1123,10 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             guard !contentMovedTowardHistory, !isReaderScrolling else {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             // The in-flight validation matches on the exact deadline, so the
@@ -1147,7 +1153,10 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             if contentMovedTowardHistory || isReaderScrolling {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             if didObserveFollowGrowth {
@@ -2336,13 +2345,19 @@ final class ChatMessagesCoordinator: ObservableObject {
             isUserScrollInteractionActive: isTrackedUserScrollInteractionActive,
             isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
         ) else {
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView sent reply replaced by its sync echo -> no follow revealed=\(isReadyToShow) visible=\(isVisible) latest=\(isTrackedShowingLatestWindow) takeover=\(isUserScrollTakeoverActive) finger=\(isTrackedUserScrollInteractionActive) userPhase=\(isTrackedScrollPhaseUserDriven) \(trackedGeometryDescription)",
+                category: .ui
+            )
             return
         }
         armFreshPostRevealBottomFollow()
         Log.diagnostic(
             .chatView,
             level: .info,
-            "ChatView sent reply replaced by its sync echo at the bottom -> fresh bottom follow",
+            "ChatView sent reply replaced by its sync echo at the bottom -> fresh bottom follow \(trackedGeometryDescription)",
             category: .ui
         )
     }
@@ -2727,12 +2742,15 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 
-    private func cancelPostRevealBottomFollowForNonLayoutScroll() {
+    private func cancelPostRevealBottomFollowForNonLayoutScroll(
+        contentMovedTowardHistory: Bool,
+        isReaderScrolling: Bool
+    ) {
         postRevealBottomFollowState = .inactive
         Log.diagnostic(
             .chatView,
             level: .info,
-            "ChatView post-reveal bottom follow cancelled by non-layout scroll",
+            "ChatView post-reveal bottom follow cancelled by non-layout scroll towardHistory=\(contentMovedTowardHistory) readerScrolling=\(isReaderScrolling) \(trackedGeometryDescription)",
             category: .ui
         )
     }
@@ -2774,6 +2792,12 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             postRevealBottomFollowState = .waitingForGrowth(follow)
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView post-reveal follow scrolls left the anchor off screen -> waiting for growth \(trackedGeometryDescription)",
+                category: .ui
+            )
             return
         }
 

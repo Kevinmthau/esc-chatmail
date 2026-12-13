@@ -3,6 +3,7 @@ import XCTest
 import SwiftUI
 import CoreData
 import UIKit
+import OSLog
 @testable import esc_chatmail
 
 /// The chat transcript mounted over a seeded store, as `ChatTranscriptRevealHostedTests` mounts
@@ -41,6 +42,7 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// `VirtualScrollState.handleViewContextChange` answering an empty set grows the content
     /// by the echo's row and moves the offset with it, until the count check's reload.
     func testMountedTranscript_echoReplacingAnOptimisticReply_neverMovesTheTranscript() async throws {
+        reportTheTranscriptsDiagnosticsOnFailure()
         let fixture = try makeFixture(messageCount: 30)
         var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
         let host = try mountInNavigationStack(
@@ -64,12 +66,15 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         let offsetBeforeEcho = transcript.contentOffset.y
 
         let echoGmailID = "send-echo-\(fixture.idSuffix)"
+        markTimeline("saving the echo")
         let sync = try await saveEcho(of: reply, gmailID: echoGmailID, in: fixture)
+        markTimeline("echo saved")
 
         var largestHeightChange: CGFloat = 0
         var largestOffsetChange: CGFloat = 0
         let sampleUntil = Date().addingTimeInterval(1.0)
         while Date() < sampleUntil {
+            sampleGeometry(of: transcript)
             largestHeightChange = max(largestHeightChange, abs(transcript.contentSize.height - heightBeforeEcho))
             largestOffsetChange = max(largestOffsetChange, abs(transcript.contentOffset.y - offsetBeforeEcho))
             try await Task.sleep(nanoseconds: 4_000_000)
@@ -115,6 +120,7 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` arming nothing, the wait for the
     /// transcript's end times out.
     func testMountedTranscript_echoTallerThanItsReply_afterEveryFollowExpired_endsAtTheBottom() async throws {
+        reportTheTranscriptsDiagnosticsOnFailure()
         let fixture = try makeFixture(messageCount: 30)
         var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
         let host = try mountInNavigationStack(
@@ -141,15 +147,24 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         let tallerText = (1...8)
             .map { "Line \($0) of what Gmail's copy of the reply says." }
             .joined(separator: "\n\n")
+        markTimeline("saving the echo")
         _ = try await saveEcho(of: reply, gmailID: "send-echo-\(fixture.idSuffix)", body: tallerText, in: fixture)
+        markTimeline("echo saved")
 
-        await waitUntil(timeout: 10) { transcript.contentSize.height > heightBeforeEcho + 100 }
+        await waitUntil(timeout: 10, pollIntervalNanoseconds: 4_000_000) {
+            self.sampleGeometry(of: transcript)
+            return transcript.contentSize.height > heightBeforeEcho + 100
+        }
         let growth = transcript.contentSize.height - heightBeforeEcho
-        await waitUntil(timeout: 5) { abs(Self.distanceToBottom(of: transcript)) < 2 }
+        await waitUntil(timeout: 5, pollIntervalNanoseconds: 4_000_000) {
+            self.sampleGeometry(of: transcript)
+            return abs(Self.distanceToBottom(of: transcript)) < 2
+        }
         // And it stays there.
         var largestDistance: CGFloat = 0
         let sampleUntil = Date().addingTimeInterval(0.5)
         while Date() < sampleUntil {
+            sampleGeometry(of: transcript)
             largestDistance = max(largestDistance, abs(Self.distanceToBottom(of: transcript)))
             try await Task.sleep(nanoseconds: 4_000_000)
         }
@@ -201,13 +216,16 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             try writer.save()
             return message.objectID
         }
+        markTimeline("reply saved")
         await waitUntil(timeout: 10) {
-            transcript.contentSize.height > contentHeightBeforeReply + 10 &&
+            self.sampleGeometry(of: transcript)
+            return transcript.contentSize.height > contentHeightBeforeReply + 10 &&
                 abs(Self.distanceToBottom(of: transcript)) < 2
         }
         var restingSince = Date()
         var restingHeight = transcript.contentSize.height
         await waitUntil(timeout: rest + 10, pollIntervalNanoseconds: 8_000_000) {
+            self.sampleGeometry(of: transcript)
             if transcript.contentSize.height != restingHeight || abs(Self.distanceToBottom(of: transcript)) >= 2 {
                 restingHeight = transcript.contentSize.height
                 restingSince = Date()
@@ -246,6 +264,72 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             try sync.save()
         }
         return sync
+    }
+
+    // MARK: - What the transcript did, when a test fails
+
+    /// When the test's diagnostics started (`reportTheTranscriptsDiagnosticsOnFailure`); the
+    /// timeline's and the log lines' times count from it.
+    private var diagnosticsStart = Date()
+    /// What the test saw, in order: its own steps (`markTimeline`) and every change of the
+    /// transcript's content height or offset it sampled (`sampleGeometry`).
+    private var sampledTimeline: [String] = []
+    private var lastSampledGeometry = ""
+
+    /// Turns the transcript's chat-view diagnostics on for this test, in the unified log
+    /// alone, and has a failure print and attach them with `sampledTimeline`; a test that
+    /// passes reports nothing. CI runs these tests on another iOS runtime than this Mac's,
+    /// and the first CI failure here (iOS 26, 2026-12-13, the review of PR 748) said only
+    /// where the transcript ended, not what it did.
+    private func reportTheTranscriptsDiagnosticsOnFailure() {
+        let savedConfiguration = LoggerConfiguration.current
+        LoggerConfiguration.current.enabledDiagnostics.insert(.chatView)
+        diagnosticsStart = Date()
+        addTeardownBlock { @MainActor [weak self] in
+            LoggerConfiguration.current = savedConfiguration
+            guard let self, self.testRun?.hasSucceeded == false else { return }
+            let report = (["timeline:"] + self.sampledTimeline + ["chat-view diagnostics:"]
+                + Self.chatViewDiagnostics(since: self.diagnosticsStart))
+                .joined(separator: "\n")
+            print("ChatTranscriptSendEchoHostedTests failure report\n\(report)\nend of report")
+            let attachment = XCTAttachment(string: report)
+            attachment.name = "Transcript diagnostics"
+            attachment.lifetime = .keepAlways
+            self.add(attachment)
+        }
+    }
+
+    private func markTimeline(_ step: String) {
+        sampledTimeline.append(String(format: "%.3f ", Date().timeIntervalSince(diagnosticsStart)) + step)
+    }
+
+    private func sampleGeometry(of transcript: UIScrollView) {
+        let geometry = String(
+            format: "height=%.1f offset=%.1f fromEnd=%.1f",
+            transcript.contentSize.height,
+            transcript.contentOffset.y,
+            Self.distanceToBottom(of: transcript)
+        )
+        guard geometry != lastSampledGeometry else { return }
+        lastSampledGeometry = geometry
+        markTimeline(geometry)
+    }
+
+    /// This process's log lines from the transcript's subsystem since `start`.
+    private static func chatViewDiagnostics(since start: Date) -> [String] {
+        do {
+            let store = try OSLogStore(scope: .currentProcessIdentifier)
+            let entries = try store.getEntries(
+                at: store.position(date: start),
+                matching: NSPredicate(format: "subsystem == %@", LogCategory.ui.subsystem)
+            )
+            return entries.compactMap { entry -> String? in
+                guard let log = entry as? OSLogEntryLog else { return nil }
+                return String(format: "%.3f ", log.date.timeIntervalSince(start)) + log.composedMessage
+            }
+        } catch {
+            return ["The log could not be read: \(error.localizedDescription)"]
+        }
     }
 
     // MARK: - Fixture
