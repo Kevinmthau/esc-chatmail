@@ -85,17 +85,24 @@ extension VirtualScrollState {
         // Found gone once: a later change that lands before this one's reload
         // must not find them gone again.
         unreportedOptimisticDeletionIDsAwaitingReload.formUnion(unreportedOptimisticDeletionIDs)
+        // The ones whose echo is not already a row of this window: only those
+        // can be this change's swap. One whose echo an earlier change brought
+        // in was consumed by a save of its own that nothing reported, and this
+        // change only found it gone (`optimisticRowsEchoedInWindow`).
+        let unreportedSwapCandidateIDs = unreportedOptimisticDeletionIDs.subtracting(
+            optimisticRowsEchoedInWindow(unreportedOptimisticDeletionIDs)
+        )
         // Before anything below maps a row of this change: the echo's first
         // mapping must already carry the optimistic bubble's identity.
         learnOutboundSendIdentityAliases(
             in: notification,
-            unreportedOptimisticDeletionIDs: unreportedOptimisticDeletionIDs
+            unreportedOptimisticDeletionIDs: unreportedSwapCandidateIDs
         )
         // In this turn, ahead of the reload that lays the echo out: a follow
         // armed from it has to be in place before the echo's growth is reported.
         if replacesSentReplyWithItsEcho(
             in: notification,
-            unreportedOptimisticDeletionIDs: unreportedOptimisticDeletionIDs
+            unreportedOptimisticDeletionIDs: unreportedSwapCandidateIDs
         ) {
             sentReplyEchoSwaps.send()
         }
@@ -715,12 +722,9 @@ extension VirtualScrollState {
         }
         guard !candidateIDs.isEmpty, insertsOwnSyncedMessage(in: notification) else { return [] }
 
-        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
-        request.predicate = NSPredicate(format: "SELF IN %@", candidateIDs)
-        request.resultType = .managedObjectIDResultType
-        let storedIDs: [NSManagedObjectID]
+        let storedIDs: Set<NSManagedObjectID>
         do {
-            storedIDs = try viewContext.fetch(request)
+            storedIDs = try Self.storedMessageIDs(among: candidateIDs, in: viewContext)
         } catch {
             Log.error(
                 "Failed to read which optimistic chat rows the store still has",
@@ -739,6 +743,55 @@ extension VirtualScrollState {
             )
         }
         return unreported
+    }
+
+    /// The rows of `optimisticRowIDs` whose sync echo is already a row of this window: a
+    /// stored message of the user's own whose Message-ID names the same send, so whose view
+    /// identity is the optimistic row's (`ChatMessageDisplayIdentity.outboundSend`).
+    ///
+    /// Why: `unreportedOptimisticRowDeletions` asks which optimistic rows the store has now,
+    /// not which this change's save removed. A row consumed in an earlier save that inserted
+    /// nothing (its echo stored by a run before) and that nothing reported is found gone by
+    /// the next change that inserts a message of the user's own, such as one sent from Gmail
+    /// on the web. It is still a deletion for the count and the reload, but it is no swap of
+    /// that change: paired by the swap's shape, the web message took the gone bubble's view,
+    /// and a bottom follow was armed for a swap that never happened (second review of
+    /// PR 748). An echo whose Message-ID Gmail replaced carries no such identity, so a row
+    /// whose echo came that way is not seen here and can still pair: the review's HONEST
+    /// SCOPE, narrow (the consume and the other insert in one sync, before its validation)
+    /// and only a view identity.
+    func optimisticRowsEchoedInWindow(
+        _ optimisticRowIDs: Set<NSManagedObjectID>
+    ) -> Set<NSManagedObjectID> {
+        guard !optimisticRowIDs.isEmpty, let window = messageWindow else { return [] }
+        let echoedIdentities = Set(window.messageIDs.compactMap { objectID -> ChatMessageDisplayIdentity? in
+            guard !optimisticRowIDs.contains(objectID),
+                  let row = resolvedRowsByID[objectID],
+                  !row.isAwaitingSyncEcho,
+                  case .outboundSend = row.displayIdentity else {
+                return nil
+            }
+            return row.displayIdentity
+        })
+        guard !echoedIdentities.isEmpty else { return [] }
+        return optimisticRowIDs.filter { objectID in
+            guard let row = resolvedRowsByID[objectID] else { return false }
+            return echoedIdentities.contains(.outboundSend(optimisticMessageID: row.id))
+        }
+    }
+
+    /// Which of `objectIDs` the store still has: one fetch of their IDs, on `context`'s queue
+    /// (the view context's, from `unreportedOptimisticRowDeletions`). A search of the message
+    /// table by primary key for each, which walks no table
+    /// (`ScaleQueryPlanTests.testUnreportedOptimisticRowCheck_isASearchByPrimaryKey`).
+    nonisolated static func storedMessageIDs(
+        among objectIDs: [NSManagedObjectID],
+        in context: NSManagedObjectContext
+    ) throws -> Set<NSManagedObjectID> {
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+        request.predicate = NSPredicate(format: "SELF IN %@", objectIDs)
+        request.resultType = .managedObjectIDResultType
+        return Set(try context.fetch(request))
     }
 
     /// Whether `notification` inserts into this conversation a visible message of the user's

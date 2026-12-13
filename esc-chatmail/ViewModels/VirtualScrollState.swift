@@ -772,9 +772,16 @@ final class VirtualScrollState: ObservableObject {
     /// off screen (any `row(atAbsoluteIndex:)` or `rowForGrouping`, a body pass's included) and
     /// what it refilled then was never observed either. The published rows stay on screen; the
     /// first load after it re-maps every row it publishes.
+    ///
+    /// It also drops `unreportedOptimisticDeletionIDsAwaitingReload`, which guards only rows
+    /// still cached: with no cached row a gone row is no candidate to be found again
+    /// (`unreportedOptimisticRowDeletions` asks for one), and a reload that `cleanup()`
+    /// cancelled must not leave the record standing until the next window is set (second
+    /// review of PR 748).
     private func discardRowCacheNothingObserved() {
         resolvedRowsByID.removeAll()
         resolvedRowsByAbsoluteIndex.removeAll()
+        unreportedOptimisticDeletionIDsAwaitingReload.removeAll()
     }
 
     /// Restores observation and any interrupted initial load when the chat reappears.
