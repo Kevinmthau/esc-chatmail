@@ -3171,6 +3171,309 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("please send the renewal form by Friday"), cleaned ?? "")
     }
 
+    // MARK: - Fine print in a signature container's tail (debug package 2026-12-12)
+
+    /// The broker's message as it arrived (debug package 2026-12-12), in Outlook's markup as sent,
+    /// with the names, numbers and addresses changed: the notice runs to three sentences in 9pt
+    /// under its heading, and the italic coverage disclaimer to two in 8pt. The fixture above
+    /// shortened both to one sentence, so the notice-size cap a later review added
+    /// (`isNoticeSized`) kept the real signature whole.
+    private static func finePrintSignatureReplyHTML(
+        opening: String = "Hi Jordan,",
+        containerStyle: String = "",
+        noticeStyle: String = "font-size:9.0pt;",
+        noticeBody: String = "We may have contacted you in the past when a payment was due. &nbsp;Effective immediately, we will no longer contact our customers when premiums are due. &nbsp;You are responsible for making premium payments before the due date to avoid cancellation of your insurance\n policies.",
+        disclaimerStyle: String = "font-size:8.0pt;"
+    ) -> String {
+        """
+        <html><head><style><!--
+        p.MsoNormal, li.MsoNormal, div.MsoNormal {margin:0in; font-size:12.0pt; font-family:"Aptos",sans-serif;}
+        --></style></head>
+        <body lang="EN-US" link="blue" vlink="purple" style="word-wrap:break-word">
+        <div class="WordSection1">
+        <p class="MsoNormal">\(opening)<o:p></o:p></p>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <p class="MsoNormal">If I can find you a new policy at a lower cost, would you reconsider?<o:p></o:p></p>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <ul style="margin-top:0in" type="disc">
+        <li class="MsoNormal" style="mso-list:l0 level1 lfo1"><span style="mso-ligatures:standardcontextual">Are there any pieces worn regularly?<o:p></o:p></span></li></ul>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <div\(containerStyle.isEmpty ? "" : " style=\"\(containerStyle)\"")>
+        <p class="MsoNormal" style="line-height:15.0pt"><b><span style="font-size:11.0pt;font-family:Roboto"><o:p>&nbsp;</o:p></span></b></p>
+        <p class="MsoNormal" style="line-height:15.0pt"><b><span style="font-size:14.0pt;font-family:&quot;Brush Script MT&quot;">Sincerely,<o:p></o:p></span></b></p>
+        <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt"><b><span style="font-size:10.5pt;font-family:&quot;Century Gothic&quot;,sans-serif">Avery Example<br>
+        </span></b><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif">Senior Account Manager | CA License #0A12345<br>
+        Personal Lines<br>
+        West Division<br>
+        <span style="color:#0070C0">CA Agency License:</span> 0K12345<br>
+        100 Example Blvd, #300 South<br>
+        Springfield, CA 91300<br>
+        Direct: 818-555-0100<br>
+        Fax: 818-555-0199<br>
+        Email: <a href="mailto:avery@example.com"><span style="color:#467886">avery@example.com</span></a><br>
+        <br>
+        Bill Pay Online: pay.example.com<o:p></o:p></span></p>
+        <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt"><b><span style="\(noticeStyle)font-family:&quot;Century Gothic&quot;,sans-serif;color:#3399FF">***Changes in premium payments to our customers***<br>
+        \(noticeBody)<br>
+        </span></b><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif"><br>
+        </span><img border="0" width="229" height="27" style="width:2.3833in;height:.2833in" id="Picture_x0020_461993585" src="cid:image002.png@01DD894B.0711EA30" alt="A black background with a black square
+
+        AI-generated content may be incorrect."><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif"><o:p></o:p></span></p>
+        <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt;vertical-align:baseline">
+        <i><span style="\(disclaimerStyle)font-family:&quot;Century Gothic&quot;,sans-serif">Coverage may not be issued, bound, changed, &nbsp;modified, &nbsp;altered, canceled, or terminated without receiving written confirmation thereof from an authorized representative of Example, LLC,
+         or applicable insurer. &nbsp;Please contact your Example representative with any questions.
+        <o:p></o:p></span></i></p>
+        <p class="MsoNormal"><span style="mso-ligatures:standardcontextual"><o:p>&nbsp;</o:p></span></p>
+        </div>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <div>
+        <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+        <p class="MsoNormal"><b><span style="font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif">From:</span></b><span style="font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif"> Jordan Example &lt;jordan@example.test&gt;
+        <br>
+        <b>Sent:</b> Tuesday, November 24, 2026 11:48 AM<br>
+        <b>To:</b> Avery Example &lt;avery@example.com&gt;<br>
+        <b>Subject:</b> RE: Policy<o:p></o:p></span></p>
+        </div>
+        </div>
+        <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+        <p class="MsoNormal">Please cancel the policy.<o:p></o:p></p>
+        </div>
+        </body></html>
+        """
+    }
+
+    private static let finePrintReplyKept =
+        "Hi Jordan,\n\nIf I can find you a new policy at a lower cost, would you reconsider?\n\n" +
+        "Are there any pieces worn regularly?\n\nSincerely,\nAvery Example"
+
+    func testRemoveQuotes_signatureMode_finePrintNoticeAndDisclaimerInContainerTail_keepsSignOffAndName() {
+        // Revert-check: signOffContainerTail's isFinePrintThroughout alternative to isNoticeSized
+        // (the notice's three sentences and the disclaimer's two are past the cap, and every
+        // row stays).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: Self.finePrintSignatureReplyHTML(), mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), Self.finePrintReplyKept, cleaned ?? "")
+        XCTAssertFalse(cleaned?.contains("<img") ?? true, "the wordmark goes with the signature")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintInPixels_isFinePrint() {
+        // Revert-check: DeclaredFontSize.size reading px.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(noticeStyle: "font-size:11px;", disclaimerStyle: "font-size:10px;"),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertEqual(plainText(cleaned), Self.finePrintReplyKept, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_twelvePixelNoticeInContainerTail_keepsTheTail() {
+        // Revert-check: DeclaredFontSize.isFinePrint's pixel limit (12px is Apple Mail's own text
+        // size, though it is 9pt; a PR review's example, 2026-12-12).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(noticeStyle: "font-size:12px;", disclaimerStyle: "font-size:11px;"),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_tenPointNoticeInContainerTail_keepsTheTail() {
+        // Revert-check: DeclaredFontSize.isFinePrint's point limit (10pt is a person's own text).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(noticeStyle: "font-size:10.0pt;"), mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintMessage_keepsALongBoldParagraphBelowTheSignature() {
+        // Revert-check: isFinePrintThroughout's ceiling from the message's opening
+        // (messageOpeningSize): a sender who writes in 9pt types a 9pt note below the signature.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:9.0pt">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_openingInAnUnreadSize_keepsTheTail() {
+        // Revert-check: isFinePrintThroughout's refusal under an unread ceiling.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:small">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_relativeSizeInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading a font-size in another unit as unread.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <span style="font-size:150%">You are responsible for paying before the due date.</span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_fontShorthandInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading a font shorthand as unread. The shorthand names
+        // bold, or it would set the weight to normal and the emphasis test would keep the notice.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <span style="font:bold 14pt Arial">You are responsible for paying before the due date.</span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_sizedFontTagInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading a tag that sets a size (<font size>) as unread.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <font size="5">You are responsible for paying before the due date.</font>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_importantSizeInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading an !important size as unread (a browser shows
+        // 14pt here; the later 9pt does not override it).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <span style="font-size:14pt !important;font-size:9pt">You are responsible for paying before the due date.</span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_commentedSizeInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading a style with a CSS comment as unread (a browser
+        // applies the 14pt the comment sits in front of).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <span style="/**/font-size:14pt">You are responsible for paying before the due date.</span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_largerSizeInsideFinePrint_keepsTheTail() {
+        // Revert-check: isFinePrintThroughout's walk letting a nearer size decide (the 12pt span
+        // inside the 9pt one).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: #"We will no longer contact our customers when premiums are due. <span style="font-size:12.0pt">You are responsible for paying before the due date.</span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintSetOnTheWholeContainer_keepsTheTail() {
+        // Revert-check: isFinePrintThroughout's climb stopping at the emphasis bound: a size set
+        // on the signature's container says nothing about a paragraph typed inside it.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(containerStyle: "font-size:8.0pt", noticeStyle: "", disclaimerStyle: ""),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintPastTheTailLengthBound_keepsTheTail() {
+        // Revert-check: signOffContainerTail's maximumFinePrintTailLength bound on the fine-print
+        // alternative (without it fine print of any length goes with the signature, an author's
+        // whole note typed on in the signature's size among it), and its count over the whole
+        // tail (`finePrintLength +=`: the notice here, about 600 characters with its heading, and
+        // the 270-character disclaimer are each under the bound and together past it, as a note
+        // typed in several paragraphs is; PR 747's reviews, 2026-12-12). The same notice at its
+        // real length is removed by the first test above.
+        let longNotice = "We may have contacted you in the past when a payment was due. Effective immediately, " +
+            "we will no longer contact our customers when premiums are due. You are responsible for making " +
+            "premium payments before the due date to avoid cancellation of your insurance policies. Payments " +
+            "received after the due date may not be accepted by the insurer, and a policy that has been canceled " +
+            "for late payment may not be reinstated. Please review each billing statement when it arrives and " +
+            "contact our office with any change of address before the next renewal."
+        XCTAssertGreaterThan(longNotice.count, 530)
+        XCTAssertLessThan(longNotice.count, 700)
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(noticeBody: longNotice), mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("before the next renewal"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_sizeABrowserReadsOtherwiseInsideFinePrint_keepsTheTail() {
+        // A browser shows each sentence large while a looser reading of its style finds 9pt
+        // (PR 747's reviews, 2026-12-12). Revert-check, one per row, in DeclaredFontSize: the `!`
+        // test on a value (back to "!important"); size(in:)'s digit after the dot; the split that
+        // keeps an empty property; closesItsQuotesAndParentheses; the backslash test; the `all`
+        // test.
+        let styles: [(style: String, why: String)] = [
+            ("font-size:14pt ! important;font-size:9pt", "a priority written with a space"),
+            ("font-size:14pt;font-size:9.pt", "a number with nothing after its dot, which a browser drops"),
+            ("font-size:14pt;:font-size:9pt", "a declaration with no property, which a browser drops"),
+            ("font-size:14pt;font-family:'a;font-size:9pt;b'", "a semicolon inside a quoted family"),
+            (#"f\6fnt-size:14pt"#, "an escaped property name"),
+            ("all:initial", "a size reset without being named"),
+        ]
+        for (style, why) in styles {
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(
+                from: Self.finePrintSignatureReplyHTML(
+                    noticeBody: "We will no longer contact our customers when premiums are due. " +
+                        "<span style=\"\(style)\">You are responsible for paying before the due date.</span>"
+                ),
+                mode: .quotedAndSignatures
+            )
+            XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), "\(why): \(cleaned ?? "")")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_bigTagInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading <big> as unread.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: "We will no longer contact our customers when premiums are due. <big>You are responsible for paying before the due date.</big>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintUnderAnElevenPointOpening_keepsSignOffAndName() {
+        // Revert-check: isFinePrintThroughout's comparison with the ceiling (`points < $0`).
+        // Outlook's usual opening carries its 11pt inline, and the 9pt notice and the 8pt
+        // disclaimer are smaller.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:11.0pt">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertEqual(plainText(cleaned), Self.finePrintReplyKept, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_twelvePixelOpeningOverANinePointNotice_keepsTheTail() {
+        // Revert-check: DeclaredFontSize.inPoints' three quarters of a point to the pixel (12px
+        // is 9pt, so the 9pt notice is no smaller than the opening).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:12px">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_openingSizedByAnOuterElement_keepsTheTail() {
+        // Revert-check: declaredFontSize(enclosing:)'s climb past the element that holds the
+        // opening's text (the 9pt is set on the span around it).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                opening: #"<span style="font-size:9.0pt"><span style="color:#1F497D">Hi Jordan,</span></span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

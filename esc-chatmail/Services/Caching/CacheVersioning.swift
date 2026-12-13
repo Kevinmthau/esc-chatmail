@@ -40,7 +40,10 @@ enum CacheVersioning {
     /// the message takes the rest of that container with it, below its contact rows (a
     /// notice, a wordmark, a disclaimer: `EmailDOMQuoteRemover.signOffContainerTail`), and a
     /// license row may name its jurisdiction and kind ("CA Agency License: 0K07565").
-    static let chatPreviewDerivationVersion = "2026-12-11-signature-container-tail-v1"
+    /// 2026-12-12: an emphasized paragraph in that tail longer than a notice goes too when it
+    /// is fine print (`EmailDOMQuoteRemover.isFinePrintThroughout`): the real broker's notice
+    /// and disclaimer ran past the notice-size cap.
+    static let chatPreviewDerivationVersion = "2026-12-12-signature-container-fine-print-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -84,7 +87,9 @@ enum CacheVersioning {
     /// its jurisdiction, leave the cleaned text.
     /// 12: a web page shared through Safari's Share ▸ Mail is rich however plain the page
     /// (`SharedLinkPreviewBuilder.isSharedPage`), so it reaches its link card.
-    static let richContentVerdictEpoch: Int16 = 12
+    /// 13: fine-print paragraphs in a signature container's tail leave the cleaned text past
+    /// a notice's size, up to `EmailDOMQuoteRemover.maximumFinePrintTailLength` together.
+    static let richContentVerdictEpoch: Int16 = 13
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the
