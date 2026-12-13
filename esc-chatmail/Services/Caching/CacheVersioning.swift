@@ -87,8 +87,8 @@ enum CacheVersioning {
     /// its jurisdiction, leave the cleaned text.
     /// 12: a web page shared through Safari's Share ▸ Mail is rich however plain the page
     /// (`SharedLinkPreviewBuilder.isSharedPage`), so it reaches its link card.
-    /// 13: a fine-print paragraph in a signature container's tail leaves the cleaned text
-    /// past a notice's size, up to `EmailDOMQuoteRemover.maximumFinePrintParagraphLength`.
+    /// 13: fine-print paragraphs in a signature container's tail leave the cleaned text past
+    /// a notice's size, up to `EmailDOMQuoteRemover.maximumFinePrintTailLength` together.
     static let richContentVerdictEpoch: Int16 = 13
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

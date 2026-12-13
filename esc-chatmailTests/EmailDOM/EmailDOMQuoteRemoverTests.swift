@@ -3381,23 +3381,97 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
-    func testRemoveQuotes_signatureMode_finePrintParagraphPastTheLengthBound_keepsTheTail() {
-        // Revert-check: signOffContainerTail's maximumFinePrintParagraphLength bound on the
-        // fine-print alternative (without it a 9pt bold paragraph of any length goes with the
-        // signature, an author's whole note typed on in the signature's size among them; PR 747's
-        // review, 2026-12-12). The same notice at its real length is removed by the first test above.
+    func testRemoveQuotes_signatureMode_finePrintPastTheTailLengthBound_keepsTheTail() {
+        // Revert-check: signOffContainerTail's maximumFinePrintTailLength bound on the fine-print
+        // alternative (without it fine print of any length goes with the signature, an author's
+        // whole note typed on in the signature's size among it), and its count over the whole
+        // tail (`finePrintLength +=`: the notice here, about 600 characters with its heading, and
+        // the 270-character disclaimer are each under the bound and together past it, as a note
+        // typed in several paragraphs is; PR 747's reviews, 2026-12-12). The same notice at its
+        // real length is removed by the first test above.
         let longNotice = "We may have contacted you in the past when a payment was due. Effective immediately, " +
             "we will no longer contact our customers when premiums are due. You are responsible for making " +
             "premium payments before the due date to avoid cancellation of your insurance policies. Payments " +
             "received after the due date may not be accepted by the insurer, and a policy that has been canceled " +
             "for late payment may not be reinstated. Please review each billing statement when it arrives and " +
             "contact our office with any change of address before the next renewal."
-        XCTAssertGreaterThan(longNotice.count, 500)
+        XCTAssertGreaterThan(longNotice.count, 530)
+        XCTAssertLessThan(longNotice.count, 700)
         let cleaned = EmailDOMQuoteRemover.removeQuotes(
             from: Self.finePrintSignatureReplyHTML(noticeBody: longNotice), mode: .quotedAndSignatures
         )
         XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
         XCTAssertTrue(plainText(cleaned).contains("before the next renewal"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_sizeABrowserReadsOtherwiseInsideFinePrint_keepsTheTail() {
+        // A browser shows each sentence large while a looser reading of its style finds 9pt
+        // (PR 747's reviews, 2026-12-12). Revert-check, one per row, in DeclaredFontSize: the `!`
+        // test on a value (back to "!important"); size(in:)'s digit after the dot; the split that
+        // keeps an empty property; closesItsQuotesAndParentheses; the backslash test; the `all`
+        // test.
+        let styles: [(style: String, why: String)] = [
+            ("font-size:14pt ! important;font-size:9pt", "a priority written with a space"),
+            ("font-size:14pt;font-size:9.pt", "a number with nothing after its dot, which a browser drops"),
+            ("font-size:14pt;:font-size:9pt", "a declaration with no property, which a browser drops"),
+            ("font-size:14pt;font-family:'a;font-size:9pt;b'", "a semicolon inside a quoted family"),
+            (#"f\6fnt-size:14pt"#, "an escaped property name"),
+            ("all:initial", "a size reset without being named"),
+        ]
+        for (style, why) in styles {
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(
+                from: Self.finePrintSignatureReplyHTML(
+                    noticeBody: "We will no longer contact our customers when premiums are due. " +
+                        "<span style=\"\(style)\">You are responsible for paying before the due date.</span>"
+                ),
+                mode: .quotedAndSignatures
+            )
+            XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), "\(why): \(cleaned ?? "")")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_bigTagInsideFinePrint_keepsTheTail() {
+        // Revert-check: DeclaredFontSize reading <big> as unread.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                noticeBody: "We will no longer contact our customers when premiums are due. <big>You are responsible for paying before the due date.</big>"
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_finePrintUnderAnElevenPointOpening_keepsSignOffAndName() {
+        // Revert-check: isFinePrintThroughout's comparison with the ceiling (`points < $0`).
+        // Outlook's usual opening carries its 11pt inline, and the 9pt notice and the 8pt
+        // disclaimer are smaller.
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:11.0pt">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertEqual(plainText(cleaned), Self.finePrintReplyKept, cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_twelvePixelOpeningOverANinePointNotice_keepsTheTail() {
+        // Revert-check: DeclaredFontSize.inPoints' three quarters of a point to the pixel (12px
+        // is 9pt, so the 9pt notice is no smaller than the opening).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(opening: #"<span style="font-size:12px">Hi Jordan,</span>"#),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_openingSizedByAnOuterElement_keepsTheTail() {
+        // Revert-check: declaredFontSize(enclosing:)'s climb past the element that holds the
+        // opening's text (the 9pt is set on the span around it).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(
+                opening: #"<span style="font-size:9.0pt"><span style="color:#1F497D">Hi Jordan,</span></span>"#
+            ),
+            mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
     // MARK: - Idempotence
