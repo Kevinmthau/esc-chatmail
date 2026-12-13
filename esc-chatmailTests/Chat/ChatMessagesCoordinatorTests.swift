@@ -961,6 +961,56 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(anchorSteps.first?.logMessage, "ChatView animated scroll -> bottom anchor")
     }
 
+    /// The reader starts dragging between the swap and the publication of the echo's layout:
+    /// the scroll the swap parked is dropped with the drag, as an arrival's is, so the layout
+    /// moves no reader who has taken the transcript over (third review of PR 748).
+    ///
+    /// Revert-check: dropping `countScrollAwaitingArrivalRefresh = nil` from
+    /// `ChatMessagesCoordinator.discardPendingArrivals` scrolls at the layout.
+    func testSentReplyEchoSwap_thenADrag_scrollsNothingAtTheEchosLayout() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        let echoID = makeMessageObjectID("echo")
+
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [echoID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleUserScrollInteraction()
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [echoID])
+        ) { _ in XCTFail("A reader who took the transcript over must not be scrolled at the echo's layout") }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    /// An echo swapped in while another reply of the chat waits for its publication anchor parks
+    /// no scroll: that anchor scrolls to the bottom itself, and a second scroll could run during
+    /// its slide (third review of PR 748). The swap's follow is still armed.
+    ///
+    /// Revert-check: dropping `localReplySendsAwaitingPublication.isEmpty` from
+    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` scrolls at the layout.
+    func testSentReplyEchoSwap_whileAnotherReplyAwaitsItsAnchor_parksNoScroll() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        let echoID = makeMessageObjectID("echo")
+        _ = coordinator.beginLocalReplySend()
+
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [echoID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [echoID])
+        ) { _ in XCTFail("The other reply's anchor owns the scroll to the bottom") }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500
+        ) { anchorSteps.append($0) }
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll], "The swap's follow still answers growth")
+    }
+
     /// A reader moved into history has the anchor off screen, and their own reply's echo must
     /// not pull them back to the bottom: no takeover is needed to say so (a trackpad, a mouse
     /// wheel and VoiceOver set none). Neither the follow nor the scroll once the echo's layout

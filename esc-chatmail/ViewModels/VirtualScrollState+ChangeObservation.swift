@@ -791,6 +791,10 @@ extension VirtualScrollState {
         let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
         request.predicate = NSPredicate(format: "SELF IN %@", objectIDs)
         request.resultType = .managedObjectIDResultType
+        // The store's answer alone: the question is which rows a save removed, and this runs
+        // inside `objectsDidChange`, where pending changes of the view context are neither
+        // that nor worth processing (third review of PR 748).
+        request.includesPendingChanges = false
         return Set(try context.fetch(request))
     }
 

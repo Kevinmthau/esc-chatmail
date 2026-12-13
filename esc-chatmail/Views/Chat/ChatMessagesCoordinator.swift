@@ -2368,7 +2368,11 @@ final class ChatMessagesCoordinator: ObservableObject {
             return
         }
         armFreshPostRevealBottomFollow()
-        if messageCount > 0 {
+        // Not while a reply of this chat is waiting for its publication anchor
+        // (`localReplySendsAwaitingPublication`): that anchor scrolls to the bottom anchor
+        // and arms a follow of its own, and a second scroll parked here could run during
+        // its slide and change the motion (third review of PR 748). The follow above stays.
+        if messageCount > 0, localReplySendsAwaitingPublication.isEmpty {
             // Replaces a scroll an earlier change was waiting to make: both go to the bottom.
             countScrollRevision &+= 1
             countScrollAwaitingArrivalRefresh = CountChangeScroll(
