@@ -1427,6 +1427,45 @@ final class ScaleQueryPlanTests: XCTestCase {
         }
     }
 
+    /// The transcript's check of which optimistic rows the store still has
+    /// (`VirtualScrollState.storedMessageIDs(among:in:)`, from
+    /// `unreportedOptimisticRowDeletions`) runs on the main thread inside the view context's
+    /// change handler, for every arrival of a message of the user's own while the window holds
+    /// an optimistic row. It is a search of the message table by primary key for each ID,
+    /// never a walk of ZMESSAGE, with and without statistics. The plan is matched by the
+    /// primary key, never by how Core Data binds a list (which differs on CI's iOS 26).
+    ///
+    /// HONEST SCOPE: no one line of production code reverts this. It fails if the check
+    /// stops being a lookup of its ID list (a term beside it, say, or a fetch of the chat's
+    /// rows to compare in memory). Added in the second review of PR 748.
+    func testUnreportedOptimisticRowCheck_isASearchByPrimaryKey() async throws {
+        for statistics in Self.bothStatistics {
+            let (stack, manifest) = try ScaleStoreTemplate.s2.makeStack(statistics: statistics)
+            let page = await VirtualScrollState.loadMessagePage(
+                conversationId: manifest.largestConversationID.uuidString,
+                range: 0..<3,
+                in: stack.newBackgroundContext()
+            )
+            let objectIDs = page.messageIDs
+            XCTAssertEqual(objectIDs.count, 3, "\(statistics)")
+            let context = stack.newBackgroundContext()
+
+            var stored = Set<NSManagedObjectID>()
+            let plans = try await SQLiteQueryPlanRecorder.record {
+                stored = try await context.perform {
+                    try VirtualScrollState.storedMessageIDs(among: objectIDs, in: context)
+                }
+            }
+
+            XCTAssertEqual(stored, Set(objectIDs), "\(statistics)")
+            let messagePlans = plans.filter { $0.reads("ZMESSAGE") }
+            XCTAssertEqual(messagePlans.count, 1, "\(statistics):\n\(messagePlans)")
+            let plan = try XCTUnwrap(messagePlans.first, "\(statistics): no check recorded:\n\(plans)")
+            XCTAssertEqual(plan.scans(of: "ZMESSAGE"), [], "\(statistics): \(plan)")
+            XCTAssertTrue(plan.steps.contains { $0.contains("USING INTEGER PRIMARY KEY") }, "\(statistics): \(plan)")
+        }
+    }
+
     /// The alias an `UPDATE` of `table` gives it (`t0` in `UPDATE OR FAIL ZMESSAGE AS t0 SET …`),
     /// or nil for any other statement. Read loosely, `OR FAIL` or not, so that another
     /// runtime's spelling of the same statement is still found.

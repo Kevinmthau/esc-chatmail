@@ -822,6 +822,140 @@ final class MessagePersisterDispositionTests: XCTestCase {
         }
     }
 
+    /// A reply typed on several lines keeps them when Gmail's copy replaces the optimistic
+    /// row. The echo is what the app sends for it, built by its own reply builder with the
+    /// quoted original: ingest derives the echo's preview from that HTML, and its unwrapping
+    /// of hard-wrapped lines rewrites every single line break, either joining the two lines
+    /// ("…reply second line third line…") or setting them apart with a blank line ("Hi
+    /// Alice," then a blank line then "Thanks for this."), so the bubble, which draws
+    /// `chatPreviewText`, was redrawn a line shorter or two lines taller about a second
+    /// after every such reply (Kevin, 2026-12-12: "the chat bubble jumps around").
+    ///
+    /// Revert-check: without the `previewKeepingAuthoredLineBreaks` assignment in
+    /// `preserveSupersededOptimisticContentIfNeeded` the echo stores the derived text, which
+    /// each failure names.
+    @MainActor
+    func testSaveMessage_echoOfAReplyTypedOnSeveralLines_keepsItsLineBreaks() async throws {
+        let persister = makePersister()
+        let context = coreDataStack.newBackgroundContext()
+        let quoted = QuotedMessage(
+            senderName: "Friend",
+            senderEmail: "friend@example.com",
+            date: Date(timeIntervalSince1970: 1_800_000_000),
+            body: "I can book a table for seven if that suits everyone."
+        )
+        let cases: [(suffix: String, typed: String, derived: String)] = [
+            (
+                "joined",
+                "First line of a longer reply\nsecond line\nthird line\nand a fourth line to finish",
+                "First line of a longer reply second line third line and a fourth line to finish"
+            ),
+            (
+                "set-apart",
+                "Hi Alice,\nThanks for this.\nSee you Friday.",
+                "Hi Alice,\n\nThanks for this.\n\nSee you Friday."
+            )
+        ]
+
+        for (suffix, typed, derived) in cases {
+            let optimisticID = "optimistic-line-breaks-\(suffix)"
+            let remoteID = "remote-line-breaks-\(suffix)"
+            try await seedOptimisticSend(
+                optimisticID: optimisticID,
+                remoteMessageID: OutboundSendRemoteState.inFlightMessageID,
+                authoredBody: typed,
+                cleanedSnippet: typed.replacingOccurrences(of: "\n", with: " "),
+                chatPreviewText: typed,
+                in: context
+            )
+            let plain = MimeBuilder.formatReplyBody(body: typed, originalMessage: quoted)
+            let html = MimeBuilder.formatReplyHTMLBody(body: typed, originalMessage: quoted)
+            // The premise: left to itself, ingest rewrites the typed line breaks.
+            XCTAssertEqual(
+                MessageProcessor.deriveHTMLChatPreviewAndVerdict(
+                    from: html,
+                    classifiesRichContent: false,
+                    formatsSignOffLineBreaks: false
+                ).mainText,
+                derived,
+                suffix
+            )
+            let echo = GmailMessageBuilder()
+                .withId(remoteID)
+                .withThreadId("remote-line-breaks-thread-\(suffix)")
+                .sent()
+                .withFrom(Self.myEmail, name: "Me")
+                .withTo(["friend@example.com"])
+                .withMessageId(MimeBuilder.messageId(forOptimisticMessageID: optimisticID))
+                .withSnippet(String(plain.replacingOccurrences(of: "\r\n", with: " ").prefix(100)))
+                .withBodyText(plain)
+                .withBodyHtml(html)
+                .build()
+
+            let disposition = try await persister.saveMessage(echo, myAliases: [Self.myEmail], in: context)
+            XCTAssertEqual(disposition, .persisted, suffix)
+            try await coreDataStack.saveAsync(context: context)
+
+            let stored: (chatPreviewText: String?, optimisticCount: Int) = try await context.perform {
+                let remoteRequest = Message.fetchRequest()
+                remoteRequest.predicate = MessagePredicates.id(remoteID)
+                remoteRequest.fetchLimit = 1
+                let remoteMessage = try XCTUnwrap(context.fetch(remoteRequest).first)
+                let optimisticRequest = Message.fetchRequest()
+                optimisticRequest.predicate = MessagePredicates.id(optimisticID)
+                return (remoteMessage.chatPreviewText, try context.count(for: optimisticRequest))
+            }
+            XCTAssertEqual(stored.chatPreviewText, typed, suffix)
+            XCTAssertEqual(stored.optimisticCount, 0, suffix)
+        }
+    }
+
+    /// The typed text is taken only where ingest's text is the same to the body comparison
+    /// (`normalizedBodyComparisonText`): where it has other words (it removed a typed line it
+    /// read as a quote, or the echo is another text), or there is nothing typed or nothing
+    /// derived, the derived value stays as it was. That comparison reads past whitespace and
+    /// past the spelling of an HTML entity, so a typed `&amp;` the derivation decoded stays as
+    /// typed, which is what the optimistic bubble showed.
+    ///
+    /// Revert-check: `previewKeepingAuthoredLineBreaks` without its comparison of the two
+    /// texts' words (the typed text wherever both exist) fails the third assertion.
+    func testPreviewKeepingAuthoredLineBreaks_takesTheTypedTextOnlyWhereTheWordsAreTheSame() {
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(
+                authored: "Milk\neggs\n\nand bread",
+                derived: "Milk eggs and bread"
+            ),
+            "Milk\neggs\n\nand bread"
+        )
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(
+                authored: "Tom &amp; Jerry\nand friends",
+                derived: "Tom & Jerry and friends"
+            ),
+            "Tom &amp; Jerry\nand friends"
+        )
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(
+                authored: "Here is what they said\n> a quoted line",
+                derived: "Here is what they said"
+            ),
+            "Here is what they said"
+        )
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(authored: "Same text", derived: "Same text"),
+            "Same text"
+        )
+        XCTAssertNil(MessagePersister.previewKeepingAuthoredLineBreaks(authored: "Typed", derived: nil))
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(authored: nil, derived: "Derived"),
+            "Derived"
+        )
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(authored: "  \n", derived: "Derived"),
+            "Derived"
+        )
+    }
+
     // Revert-check: fails if the update path's preview overwrite stops routing
     // through `richerSupersededPreview` when `shouldPreserveOutgoingLocalBodyText`
     // holds — re-syncing the same snippet-truncated echo would revert

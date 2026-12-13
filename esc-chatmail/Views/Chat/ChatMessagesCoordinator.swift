@@ -1092,7 +1092,10 @@ final class ChatMessagesCoordinator: ObservableObject {
             }
 
             if contentMovedTowardHistory || isReaderScrolling {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             guard didObserveFollowGrowth else { return }
@@ -1120,7 +1123,10 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             guard !contentMovedTowardHistory, !isReaderScrolling else {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             // The in-flight validation matches on the exact deadline, so the
@@ -1147,7 +1153,10 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             if contentMovedTowardHistory || isReaderScrolling {
-                cancelPostRevealBottomFollowForNonLayoutScroll()
+                cancelPostRevealBottomFollowForNonLayoutScroll(
+                    contentMovedTowardHistory: contentMovedTowardHistory,
+                    isReaderScrolling: isReaderScrolling
+                )
                 return
             }
             if didObserveFollowGrowth {
@@ -2319,6 +2328,62 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 
+    /// Sync is replacing a reply the user sent with Gmail's copy of it
+    /// (`VirtualScrollState.sentReplyEchoSwaps`), heard in the turn of the merge that brings
+    /// it, before the reload that lays the copy out where the reply was. A reader at rest at
+    /// the bottom (`ChatTranscriptEchoSwapFollowPolicy`, which says why) gets two things, so a
+    /// copy laid out taller than the reply is answered whenever it lands, not only within the
+    /// send's own follow:
+    /// - one scroll to the bottom once the layout that shows the copy is published, the
+    ///   scroll an arrival's count change waits for (`countScrollAwaitingArrivalRefresh`,
+    ///   run by `handleRefreshedInsertedMessageEvent`). It reads no geometry report, which is
+    ///   why it is there: on CI's iOS 26.5 the report carrying the copy's growth never reached
+    ///   the follow below (no follow scroll, cancel or give-up was logged, and the transcript
+    ///   ended 484 points above its end), where on iOS 27.0 it does;
+    /// - a fresh follow, over a follow still live as the send's is
+    ///   (`armPostSendBottomFollow`), which answers growth a later report carries (a bubble
+    ///   whose content resolves after the scroll).
+    ///
+    /// - Parameters:
+    ///   - messageCount: the transcript's message count, which the scroll takes as an
+    ///     arrival's does (the swap leaves it where it was).
+    ///   - stabilizeBottomAnchor: the keyboard or the field is up, so the scroll is followed
+    ///     by a correction, as an arrival's is.
+    func handleSentReplyEchoSwap(messageCount: Int, stabilizeBottomAnchor: Bool) {
+        guard ChatTranscriptEchoSwapFollowPolicy.armsFollow(
+            wasBottomAnchorVisible: isTrackedBottomAnchorVisible,
+            isTranscriptRevealed: isReadyToShow,
+            isChatVisible: isVisible,
+            isShowingLatestWindow: isTrackedShowingLatestWindow,
+            isUserScrollTakeoverActive: isUserScrollTakeoverActive,
+            isUserScrollInteractionActive: isTrackedUserScrollInteractionActive,
+            isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
+        ) else {
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView sent reply replaced by its sync echo -> no follow revealed=\(isReadyToShow) visible=\(isVisible) latest=\(isTrackedShowingLatestWindow) takeover=\(isUserScrollTakeoverActive) finger=\(isTrackedUserScrollInteractionActive) userPhase=\(isTrackedScrollPhaseUserDriven) \(trackedGeometryDescription)",
+                category: .ui
+            )
+            return
+        }
+        armFreshPostRevealBottomFollow()
+        if messageCount > 0 {
+            // Replaces a scroll an earlier change was waiting to make: both go to the bottom.
+            countScrollRevision &+= 1
+            countScrollAwaitingArrivalRefresh = CountChangeScroll(
+                messageCount: messageCount,
+                stabilizeForComposer: stabilizeBottomAnchor
+            )
+        }
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "ChatView sent reply replaced by its sync echo at the bottom -> fresh bottom follow and a scroll once its layout is published \(trackedGeometryDescription)",
+            category: .ui
+        )
+    }
+
     /// A post-reveal follow is armed and its deadline has not passed. One whose deadline has
     /// passed is ended by the next report that reaches it, which answers nothing, so a resize
     /// arriving then arms a fresh follow instead.
@@ -2699,12 +2764,15 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 
-    private func cancelPostRevealBottomFollowForNonLayoutScroll() {
+    private func cancelPostRevealBottomFollowForNonLayoutScroll(
+        contentMovedTowardHistory: Bool,
+        isReaderScrolling: Bool
+    ) {
         postRevealBottomFollowState = .inactive
         Log.diagnostic(
             .chatView,
             level: .info,
-            "ChatView post-reveal bottom follow cancelled by non-layout scroll",
+            "ChatView post-reveal bottom follow cancelled by non-layout scroll towardHistory=\(contentMovedTowardHistory) readerScrolling=\(isReaderScrolling) \(trackedGeometryDescription)",
             category: .ui
         )
     }
@@ -2746,6 +2814,12 @@ final class ChatMessagesCoordinator: ObservableObject {
                 return
             }
             postRevealBottomFollowState = .waitingForGrowth(follow)
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView post-reveal follow scrolls left the anchor off screen -> waiting for growth \(trackedGeometryDescription)",
+                category: .ui
+            )
             return
         }
 

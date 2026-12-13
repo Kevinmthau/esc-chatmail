@@ -254,6 +254,14 @@ final class VirtualScrollState: ObservableObject {
 
     let insertedVisibleMessageEvents = PassthroughSubject<VirtualScrollInsertedMessageEvent, Never>()
     let refreshedInsertedMessageEvents = PassthroughSubject<VirtualScrollInsertedMessageRefresh, Never>()
+    /// Sent in the turn of a change in which sync replaces a reply of the user's in this
+    /// window with Gmail's copy of it (`replacesSentReplyWithItsEcho`), so before the reload
+    /// that publishes the copy where the reply was. The copy can be laid out taller than the
+    /// reply, and the coordinator arms a bottom follow from this for a reader at rest at the
+    /// bottom (`ChatMessagesCoordinator.handleSentReplyEchoSwap`;
+    /// `ChatTranscriptEchoSwapFollowPolicy` says why it cannot wait for the reload's own
+    /// publish).
+    let sentReplyEchoSwaps = PassthroughSubject<Void, Never>()
 
     let configuration: VirtualScrollConfiguration
     let initialWindowPosition: InitialWindowPosition
@@ -287,6 +295,14 @@ final class VirtualScrollState: ObservableObject {
     /// `maxOutboundSendIdentityAliases`.
     var outboundSendIdentityAliases: [String: String] = [:]
     static let maxOutboundSendIdentityAliases = 256
+    /// The window's optimistic rows whose store rows `unreportedOptimisticRowDeletions` has
+    /// found gone, for as long as the window still holds them: until the reload their change
+    /// asked for replaces it (`setMessageWindow` keeps only the new window's). Such a row
+    /// keeps its cached row model, so every republish of the window from the cache before
+    /// that reload still shows it, and this record is what keeps a later change in that gap
+    /// from finding it gone a second time, which would take it off the count and pair it with
+    /// an echo again. IDs only.
+    var unreportedOptimisticDeletionIDsAwaitingReload: Set<NSManagedObjectID> = []
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []
@@ -756,9 +772,16 @@ final class VirtualScrollState: ObservableObject {
     /// off screen (any `row(atAbsoluteIndex:)` or `rowForGrouping`, a body pass's included) and
     /// what it refilled then was never observed either. The published rows stay on screen; the
     /// first load after it re-maps every row it publishes.
+    ///
+    /// It also drops `unreportedOptimisticDeletionIDsAwaitingReload`, which guards only rows
+    /// still cached: with no cached row a gone row is no candidate to be found again
+    /// (`unreportedOptimisticRowDeletions` asks for one), and a reload that `cleanup()`
+    /// cancelled must not leave the record standing until the next window is set (second
+    /// review of PR 748).
     private func discardRowCacheNothingObserved() {
         resolvedRowsByID.removeAll()
         resolvedRowsByAbsoluteIndex.removeAll()
+        unreportedOptimisticDeletionIDsAwaitingReload.removeAll()
     }
 
     /// Restores observation and any interrupted initial load when the chat reappears.
