@@ -19,6 +19,9 @@ import UIKit
 /// echo test passed throughout, because that test held the message. Here nothing holds it,
 /// and the test says so before the echo is saved.
 ///
+/// And where the echo is laid out taller than the reply, the transcript must still end at its
+/// end, whenever the echo comes (the second test).
+///
 /// Hygiene is the reveal suite's: a main-queue view context, `NobodyContactsResolver`, an
 /// `HTMLContentHandler` in a temporary directory, the test's own auth session, message IDs
 /// that carry a UUID, waits by wall-clock deadline, and a `MessageActions` over this test's
@@ -26,11 +29,12 @@ import UIKit
 ///
 /// HONEST SCOPE: an iPhone-sized window on one OS runtime and plain text rows. The rows are
 /// saved as the send and the sync save theirs (the optimistic row by a context of its own, the
-/// swap in one save), but no send runs, so nothing here is the post-send anchor's, and the echo
-/// carries the text the reply was sent with. What is measured is the scroll view's content
-/// height and offset, sampled every few milliseconds: a second bubble that came and went
-/// between two samples would not be seen, and the one this guards against stayed for 50 ms or
-/// more.
+/// swap in one save), but no send runs, so nothing here is the post-send anchor's or the send's
+/// own follow's, and the echo carries the text the reply was sent with, or in the second test a
+/// longer text standing for whatever makes Gmail's copy taller. What is measured is the scroll
+/// view's content height and offset, sampled every few milliseconds: a second bubble that came
+/// and went between two samples would not be seen, and the one this guards against stayed for
+/// 50 ms or more.
 @MainActor
 final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// Revert-check: `unreportedOptimisticRowDeletions` in
@@ -54,62 +58,13 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             return XCTFail("The reveal was not confirmed: \(outcomes)")
         }
         let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
-        func distanceToBottom() -> CGFloat {
-            transcript.contentSize.height + transcript.adjustedContentInset.bottom
-                - transcript.bounds.maxY
-        }
 
-        // The reply, stored as a text reply's optimistic graph is: by a context of its own.
-        let contentHeightBeforeReply = transcript.contentSize.height
-        let optimisticID = UUID().uuidString
-        let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
-        let replyDate = fixture.newestSeededDate.addingTimeInterval(60)
-        let conversationObjectID = fixture.conversation.objectID
-        let writer = fixture.stack.newBackgroundContext()
-        let optimisticObjectID = try await writer.perform {
-            let conversation = try XCTUnwrap(
-                try writer.existingObject(with: conversationObjectID) as? Conversation
-            )
-            let message = Self.ownReply(id: optimisticID, date: replyDate, in: conversation, context: writer)
-            message.messageId = rfcMessageID
-            try writer.obtainPermanentIDs(for: [message])
-            try writer.save()
-            return message.objectID
-        }
-        await waitUntil(timeout: 10) {
-            transcript.contentSize.height > contentHeightBeforeReply + 10 && abs(distanceToBottom()) < 2
-        }
-        // At rest at the bottom, with the bubble's late layout done.
-        var restingSince = Date()
-        var restingHeight = transcript.contentSize.height
-        await waitUntil(timeout: 10, pollIntervalNanoseconds: 8_000_000) {
-            if transcript.contentSize.height != restingHeight || abs(distanceToBottom()) >= 2 {
-                restingHeight = transcript.contentSize.height
-                restingSince = Date()
-            }
-            return Date().timeIntervalSince(restingSince) > 0.5
-        }
-        // The premise: the view context no longer holds the optimistic message, so a merge
-        // that deletes it has nothing to report.
-        let viewContext = fixture.viewContext
-        await waitUntil(timeout: 5) {
-            autoreleasepool { viewContext.registeredObject(for: optimisticObjectID) == nil }
-        }
+        let reply = try await storeOptimisticReply(in: fixture, shownBy: transcript, restingFor: 0.5)
         let heightBeforeEcho = transcript.contentSize.height
         let offsetBeforeEcho = transcript.contentOffset.y
 
-        // Sync's save: Gmail's copy in, the optimistic row out.
         let echoGmailID = "send-echo-\(fixture.idSuffix)"
-        let sync = fixture.stack.newBackgroundContext()
-        try await sync.perform {
-            let conversation = try XCTUnwrap(
-                try sync.existingObject(with: conversationObjectID) as? Conversation
-            )
-            sync.delete(try sync.existingObject(with: optimisticObjectID))
-            let echo = Self.ownReply(id: echoGmailID, date: replyDate, in: conversation, context: sync)
-            echo.messageId = rfcMessageID
-            try sync.save()
-        }
+        let sync = try await saveEcho(of: reply, gmailID: echoGmailID, in: fixture)
 
         var largestHeightChange: CGFloat = 0
         var largestOffsetChange: CGFloat = 0
@@ -128,8 +83,9 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
 
         XCTAssertLessThan(largestHeightChange, 1, "A second row was laid out while the echo replaced the reply")
         XCTAssertLessThan(largestOffsetChange, 1, "The transcript scrolled while the echo replaced the reply")
-        XCTAssertEqual(distanceToBottom(), 0, accuracy: 2)
+        XCTAssertEqual(Self.distanceToBottom(of: transcript), 0, accuracy: 2)
         // The swap did happen, and reached the transcript's store.
+        let optimisticID = reply.optimisticID
         let stored: (optimistic: Int, echo: Int) = try await sync.perform {
             let request = Message.fetchRequest()
             request.predicate = NSPredicate(format: "id == %@", optimisticID)
@@ -139,6 +95,157 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         }
         XCTAssertEqual(stored.optimistic, 0)
         XCTAssertEqual(stored.echo, 1)
+    }
+
+    /// Gmail's copy laid out taller than the reply it replaces, saved once every bottom follow
+    /// has expired, as an echo that syncs back late is (a slow connection, a long upload). The
+    /// copy still ends above the composer, with the transcript at its end: the swap arms a
+    /// follow of its own for a reader at rest at the bottom
+    /// (`ChatTranscriptEchoSwapFollowPolicy`). Without it the copy grew under the composer and
+    /// the transcript was left 484 points above its end (this mount, 2026-12-13, the review of
+    /// PR 748), where until that PR the echo's short life as a second bubble had raised the
+    /// count, and the count's scroll had brought the transcript to its end (five of six runs
+    /// of this test with the swap's detection off; the sixth stopped 298 points short).
+    ///
+    /// That the content grows at all is also what says the transcript took the swap: a
+    /// transcript still showing the reply has the reply's height.
+    ///
+    /// Revert-check: without `sentReplyEchoSwaps.send()` in
+    /// `VirtualScrollState.handleViewContextChange`, or with
+    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` arming nothing, the wait for the
+    /// transcript's end times out.
+    func testMountedTranscript_echoTallerThanItsReply_afterEveryFollowExpired_endsAtTheBottom() async throws {
+        let fixture = try makeFixture(messageCount: 30)
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let host = try mountInNavigationStack(
+            EchoHarness(
+                conversation: fixture.conversation,
+                viewModel: fixture.viewModel,
+                chatDependencies: fixture.chatDependencies,
+                onInitialReveal: { outcomes.append($0) }
+            )
+            .environmentObject(fixture.dependencies)
+        )
+        defer { unmount(host) }
+        await waitUntil(timeout: 10) { !outcomes.isEmpty }
+        guard case .confirmed? = outcomes.first else {
+            return XCTFail("The reveal was not confirmed: \(outcomes)")
+        }
+        let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
+
+        // At rest for longer than a follow's grace (3 s, slid by growth): the reveal's follow,
+        // which the reply's own row slid, has expired when the echo is saved.
+        let reply = try await storeOptimisticReply(in: fixture, shownBy: transcript, restingFor: 4.0)
+        let heightBeforeEcho = transcript.contentSize.height
+
+        let tallerText = (1...8)
+            .map { "Line \($0) of what Gmail's copy of the reply says." }
+            .joined(separator: "\n\n")
+        _ = try await saveEcho(of: reply, gmailID: "send-echo-\(fixture.idSuffix)", body: tallerText, in: fixture)
+
+        await waitUntil(timeout: 10) { transcript.contentSize.height > heightBeforeEcho + 100 }
+        let growth = transcript.contentSize.height - heightBeforeEcho
+        await waitUntil(timeout: 5) { abs(Self.distanceToBottom(of: transcript)) < 2 }
+        // And it stays there.
+        var largestDistance: CGFloat = 0
+        let sampleUntil = Date().addingTimeInterval(0.5)
+        while Date() < sampleUntil {
+            largestDistance = max(largestDistance, abs(Self.distanceToBottom(of: transcript)))
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        let measurement = XCTAttachment(
+            string: "the echo grew the content by \(growth) pt; at rest at most \(largestDistance) pt from its end"
+        )
+        measurement.name = "Taller echo"
+        measurement.lifetime = .keepAlways
+        add(measurement)
+        XCTAssertLessThan(largestDistance, 2, "The transcript left its end after the echo was laid out")
+    }
+
+    // MARK: - The reply and its echo
+
+    private struct StoredReply {
+        let optimisticID: String
+        let rfcMessageID: String
+        let objectID: NSManagedObjectID
+        let date: Date
+    }
+
+    /// How far the transcript's visible bottom is above its content's end.
+    private static func distanceToBottom(of transcript: UIScrollView) -> CGFloat {
+        transcript.contentSize.height + transcript.adjustedContentInset.bottom - transcript.bounds.maxY
+    }
+
+    /// Stores the reply as a text reply's optimistic graph is stored, by a context of its own,
+    /// and waits until the transcript shows it, has rested at its end for `rest` with the
+    /// bubble's late layout done, and the view context no longer holds the optimistic message:
+    /// the premise, since a merge that deletes it then has nothing to report.
+    private func storeOptimisticReply(
+        in fixture: Fixture,
+        shownBy transcript: UIScrollView,
+        restingFor rest: TimeInterval
+    ) async throws -> StoredReply {
+        let contentHeightBeforeReply = transcript.contentSize.height
+        let optimisticID = UUID().uuidString
+        let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let replyDate = fixture.newestSeededDate.addingTimeInterval(60)
+        let conversationObjectID = fixture.conversation.objectID
+        let writer = fixture.stack.newBackgroundContext()
+        let optimisticObjectID = try await writer.perform {
+            let conversation = try XCTUnwrap(
+                try writer.existingObject(with: conversationObjectID) as? Conversation
+            )
+            let message = Self.ownReply(id: optimisticID, date: replyDate, in: conversation, context: writer)
+            message.messageId = rfcMessageID
+            try writer.obtainPermanentIDs(for: [message])
+            try writer.save()
+            return message.objectID
+        }
+        await waitUntil(timeout: 10) {
+            transcript.contentSize.height > contentHeightBeforeReply + 10 &&
+                abs(Self.distanceToBottom(of: transcript)) < 2
+        }
+        var restingSince = Date()
+        var restingHeight = transcript.contentSize.height
+        await waitUntil(timeout: rest + 10, pollIntervalNanoseconds: 8_000_000) {
+            if transcript.contentSize.height != restingHeight || abs(Self.distanceToBottom(of: transcript)) >= 2 {
+                restingHeight = transcript.contentSize.height
+                restingSince = Date()
+            }
+            return Date().timeIntervalSince(restingSince) > rest
+        }
+        let viewContext = fixture.viewContext
+        await waitUntil(timeout: 5) {
+            autoreleasepool { viewContext.registeredObject(for: optimisticObjectID) == nil }
+        }
+        return StoredReply(
+            optimisticID: optimisticID,
+            rfcMessageID: rfcMessageID,
+            objectID: optimisticObjectID,
+            date: replyDate
+        )
+    }
+
+    /// Sync's save: Gmail's copy in, the optimistic row out. Returns the context that made it.
+    private func saveEcho(
+        of reply: StoredReply,
+        gmailID: String,
+        body: String = sendEchoReplyText,
+        in fixture: Fixture
+    ) async throws -> NSManagedObjectContext {
+        let conversationObjectID = fixture.conversation.objectID
+        let (optimisticObjectID, rfcMessageID, replyDate) = (reply.objectID, reply.rfcMessageID, reply.date)
+        let sync = fixture.stack.newBackgroundContext()
+        try await sync.perform {
+            let conversation = try XCTUnwrap(
+                try sync.existingObject(with: conversationObjectID) as? Conversation
+            )
+            sync.delete(try sync.existingObject(with: optimisticObjectID))
+            let echo = Self.ownReply(id: gmailID, date: replyDate, in: conversation, context: sync, body: body)
+            echo.messageId = rfcMessageID
+            try sync.save()
+        }
+        return sync
     }
 
     // MARK: - Fixture
@@ -158,13 +265,14 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         id: String,
         date: Date,
         in conversation: Conversation,
-        context: NSManagedObjectContext
+        context: NSManagedObjectContext,
+        body: String = sendEchoReplyText
     ) -> Message {
         MessageBuilder()
             .withId(id)
             .withSubject("")
-            .withBody("Sounds good, see you then!")
-            .withSnippet("Sounds good, see you then!")
+            .withBody(body)
+            .withSnippet(body)
             .withDate(date)
             .withSender(email: "me@example.com", name: "Me")
             .read()
@@ -342,6 +450,9 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         }
     }
 }
+
+/// What the reply says, and its echo where a test gives the echo no text of its own.
+private let sendEchoReplyText = "Sounds good, see you then!"
 
 /// `ChatMessagesView` as `ChatView` mounts it on the iPhone, with a reply field focus of its
 /// own and nothing else of the chat screen.

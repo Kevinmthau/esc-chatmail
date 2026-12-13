@@ -12,6 +12,8 @@ extension VirtualScrollState {
 
         let allowedIDs = Set(window.messageIDs)
         resolvedRowsByID = resolvedRowsByID.filter { allowedIDs.contains($0.key) }
+        // A row found gone is remembered only while a window still holds it.
+        unreportedOptimisticDeletionIDsAwaitingReload.formIntersection(allowedIDs)
     }
 
     func invalidateCachedRows(for objectIDs: Set<NSManagedObjectID>) {

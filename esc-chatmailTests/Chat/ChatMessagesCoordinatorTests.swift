@@ -910,6 +910,77 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         )
     }
 
+    // MARK: - A sent reply's echo (the review of PR 748)
+
+    /// The reader is at rest at the bottom, every follow long expired, when sync replaces a
+    /// reply of theirs with Gmail's copy: the swap is heard of first, and the report that then
+    /// carries the copy's growth, with the anchor pushed off, is answered with one unanimated
+    /// scroll to the bottom.
+    ///
+    /// Revert-check: deleting `armFreshPostRevealBottomFollow()` from
+    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` fails this (no scroll).
+    func testSentReplyEchoSwap_atRestAtTheBottomAfterTheFollowExpired_scrollsToTheBottomOnce() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        coordinator.handleSentReplyEchoSwap()
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500
+        ) { anchorSteps.append($0) }
+
+        XCTAssertEqual(anchorSteps, [Self.postRevealLayoutScroll])
+    }
+
+    /// A reader moved into history has the anchor off screen, and their own reply's echo must
+    /// not pull them back to the bottom: no takeover is needed to say so (a trackpad, a mouse
+    /// wheel and VoiceOver set none).
+    ///
+    /// Revert-check: passing `wasBottomAnchorVisible: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` fails this.
+    func testSentReplyEchoSwap_withTheAnchorOffscreen_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+
+        coordinator.handleSentReplyEchoSwap()
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 500
+        ) { _ in XCTFail("A reader in history must not be pulled to the bottom by their reply's echo") }
+    }
+
+    /// At the end of a historical window the anchor reads as on screen too, and a follow there
+    /// would chase each page that loads below the reader.
+    ///
+    /// Revert-check: passing `isShowingLatestWindow: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` fails this.
+    func testSentReplyEchoSwap_atTheEndOfAHistoricalWindow_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -200,
+            contentHeight: 300,
+            isShowingLatestWindow: false
+        ) { _ in XCTFail("A report at the window's end must not scroll") }
+
+        coordinator.handleSentReplyEchoSwap()
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500,
+            isShowingLatestWindow: false
+        ) { _ in XCTFail("A swap at the end of a historical window must not follow") }
+    }
+
     // MARK: - Text size (architecture review 2026-11, gap-accessibility-architecture#4)
 
     /// The reader is at rest at the bottom, the reveal's follow long expired, and changes the text

@@ -2319,6 +2319,34 @@ final class ChatMessagesCoordinator: ObservableObject {
         )
     }
 
+    /// Sync is replacing a reply the user sent with Gmail's copy of it
+    /// (`VirtualScrollState.sentReplyEchoSwaps`), heard in the turn of the merge that brings
+    /// it, before the reload that lays the copy out where the reply was. A reader at rest at
+    /// the bottom gets a fresh follow (`ChatTranscriptEchoSwapFollowPolicy`, which says why),
+    /// so a copy laid out taller than the reply is answered whenever it lands, not only
+    /// within the send's own follow. Fresh over a follow still live, as the send's is
+    /// (`armPostSendBottomFollow`).
+    func handleSentReplyEchoSwap() {
+        guard ChatTranscriptEchoSwapFollowPolicy.armsFollow(
+            wasBottomAnchorVisible: isTrackedBottomAnchorVisible,
+            isTranscriptRevealed: isReadyToShow,
+            isChatVisible: isVisible,
+            isShowingLatestWindow: isTrackedShowingLatestWindow,
+            isUserScrollTakeoverActive: isUserScrollTakeoverActive,
+            isUserScrollInteractionActive: isTrackedUserScrollInteractionActive,
+            isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
+        ) else {
+            return
+        }
+        armFreshPostRevealBottomFollow()
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "ChatView sent reply replaced by its sync echo at the bottom -> fresh bottom follow",
+            category: .ui
+        )
+    }
+
     /// A post-reveal follow is armed and its deadline has not passed. One whose deadline has
     /// passed is ended by the next report that reaches it, which answers nothing, so a resize
     /// arriving then arms a fresh follow instead.

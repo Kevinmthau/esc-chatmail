@@ -126,12 +126,20 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
     /// `!hasDeletedWindowMessage` from that condition and the `knownTotalCount ==
     /// totalMessageCount + insertedMessages.count` check together appends the echo in the
     /// merge's turn: the first assertion fails. Either alone keeps this passing.
+    ///
+    /// The swap is also told in the merge's turn (`sentReplyEchoSwaps`), ahead of that reload,
+    /// for the follow the coordinator arms from it. Revert-check:
+    /// `VirtualScrollState.replacesSentReplyWithItsEcho` answering false for a deletion the
+    /// change names tells nothing here.
     func testSendEcho_followingLatest_takesTheFullReload() async throws {
         let (state, conversation, messages) = try await makeFollowedChat()
         defer { state.cleanup() }
         let optimistic = try makeOptimisticMessage(date: 8, conversation: conversation)
         XCTAssertEqual(state.visibleMessages.last?.objectID, optimistic.objectID)
         let loadGenerationBeforeEcho = state.windowLoadGeneration
+        var swapCount = 0
+        let swaps = state.sentReplyEchoSwaps.sink { _ in swapCount += 1 }
+        defer { swaps.cancel() }
 
         let optimisticObjectID = optimistic.objectID
         let rfcMessageID = try XCTUnwrap(optimistic.messageId)
@@ -149,11 +157,13 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             state.visibleMessages.map(\.objectID).contains(echoID),
             "The echo is not appended in the merge's turn"
         )
+        XCTAssertEqual(swapCount, 1, "The swap is told in the merge's turn, once")
         await waitUntil {
             state.visibleMessages.map(\.objectID) == Array(messages.suffix(4)).map(\.objectID) + [echoID] &&
                 !state.isLoadingMore
         }
         XCTAssertNotEqual(state.windowLoadGeneration, loadGenerationBeforeEcho)
+        XCTAssertEqual(swapCount, 1)
     }
 
     /// The echo as the app's view context hears of it: with nothing holding the optimistic
@@ -169,7 +179,8 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
     /// Revert-check: `unreportedOptimisticRowDeletions` in
     /// `VirtualScrollState.handleViewContextChange` answering an empty set appends the echo
     /// in the merge's turn, under the optimistic row, with a count of 10: the first three
-    /// assertions after the merge fail.
+    /// assertions after the merge fail. Without `sentReplyEchoSwaps.send()` there, the swap
+    /// assertion fails.
     func testSendEcho_ofAnOptimisticRowTheViewContextLetGo_isNeverShownBesideIt() async throws {
         try await checkEchoOfAnOptimisticRowTheViewContextLetGo(
             echoMessageID: { $0 },
@@ -224,11 +235,14 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
 
         var publishedWindows: [[NSManagedObjectID]] = []
         var publishedCounts: [Int] = []
+        var swapCount = 0
         let windows = state.$visibleMessages.sink { publishedWindows.append($0.map(\.objectID)) }
         let counts = state.$totalMessageCount.sink { publishedCounts.append($0) }
+        let swaps = state.sentReplyEchoSwaps.sink { _ in swapCount += 1 }
         defer {
             windows.cancel()
             counts.cancel()
+            swaps.cancel()
         }
         let loadGenerationBeforeEcho = state.windowLoadGeneration
 
@@ -250,6 +264,7 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             line: line
         )
         XCTAssertEqual(state.totalMessageCount, 9, "The swap leaves the count where it was", file: file, line: line)
+        XCTAssertEqual(swapCount, 1, "The swap is told in the merge's turn, once", file: file, line: line)
         await waitUntil(file: file, line: line) {
             state.visibleMessages.map(\.objectID) == Array(messages.suffix(4)).map(\.objectID) + [echoID] &&
                 !state.isLoadingMore
@@ -274,6 +289,177 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         XCTAssertFalse(echoRow.isAwaitingSyncEcho, file: file, line: line)
         XCTAssertEqual(state.outboundSendIdentityAliases, expectedAliases(echoGmailID, optimisticID), file: file, line: line)
         XCTAssertNotEqual(state.windowLoadGeneration, loadGenerationBeforeEcho, file: file, line: line)
+        XCTAssertEqual(swapCount, 1, file: file, line: line)
+    }
+
+    /// The echo saved together with another message of the user's own, one sent from Gmail on
+    /// the web, whose Message-ID decodes to no send. The echo kept its `<esc-…>` Message-ID,
+    /// so it already carries the reply's identity. The reply must not also be the one
+    /// optimistic row the swap's shape pairs with the other message, which then took the sent
+    /// bubble's view for the transcript's life while the real echo mounted as a new one (the
+    /// review of PR 748).
+    ///
+    /// Revert-check: without `deletedOptimisticIDs.removeAll(where:
+    /// optimisticIDsEchoedByHeader.contains)` in
+    /// `VirtualScrollState.learnOutboundSendIdentityAliases` the other message is paired with
+    /// the reply: the alias assertion and the other message's identity fail.
+    func testSendEcho_savedWithAnotherMessageOfTheUsersOwn_pairsTheReplyWithNeither() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let reply = try await mergeAnOptimisticReplyTheViewContextLetsGo(into: state, conversation: conversation)
+
+        let echoGmailID = "virtual-scroll-echo-\(UUID().uuidString)"
+        let otherGmailID = "virtual-scroll-own-\(UUID().uuidString)"
+        let (replyObjectID, replyMessageID) = (reply.objectID, reply.rfcMessageID)
+        let inserted = try await mergeBackgroundSaveIDs { context in
+            context.delete(try context.existingObject(with: replyObjectID))
+            return [
+                try Self.insertOwnMessage(
+                    id: echoGmailID, date: 8, messageID: replyMessageID,
+                    conversation: conversation, in: context
+                ),
+                try Self.insertOwnMessage(
+                    id: otherGmailID, date: 7.5, messageID: "<CAsyntheticWeb@mail.gmail.com>",
+                    conversation: conversation, in: context
+                )
+            ]
+        }
+        let (echoID, otherID) = (inserted[0], inserted[1])
+
+        await waitUntil {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [otherID, echoID] && !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:])
+        let rows = Dictionary(uniqueKeysWithValues: state.visibleMessages.map { ($0.objectID, $0) })
+        XCTAssertEqual(rows[echoID]?.displayIdentity, .outboundSend(optimisticMessageID: reply.id))
+        XCTAssertEqual(rows[otherID]?.displayIdentity, .message(otherID))
+        XCTAssertEqual(state.totalMessageCount, 10)
+    }
+
+    /// The window is republished from the row cache between the merge that swaps the reply for
+    /// its echo and the reload that merge asks for, which is what a row appearing during a
+    /// scroll does (`markIndexVisible`, a position the window covers). The reply stays
+    /// published until the echo is: its store row is gone, so a row model evicted with the
+    /// merge cannot be mapped again, and the republish took the just-sent bubble off screen
+    /// until the reload brought the echo (the review of PR 748).
+    ///
+    /// Revert-check: `.union(unreportedOptimisticDeletionIDs)` put back on `affectedMessageIDs`
+    /// in `VirtualScrollState.handleViewContextChange` publishes the window with neither the
+    /// reply nor its echo.
+    func testSendEcho_ofARowTheViewContextLetGo_republishedBeforeItsReload_neverLeavesTheWindow() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        // As after the reveal: a row's `onAppear` is a position again.
+        state.endInitialAnchorHold()
+        let reply = try await mergeAnOptimisticReplyTheViewContextLetsGo(into: state, conversation: conversation)
+        var publishedWindows: [[NSManagedObjectID]] = []
+        let windows = state.$visibleMessages.sink { publishedWindows.append($0.map(\.objectID)) }
+        defer { windows.cancel() }
+
+        let (replyObjectID, replyMessageID) = (reply.objectID, reply.rfcMessageID)
+        let echoID = try await mergeBackgroundSave { context in
+            context.delete(try context.existingObject(with: replyObjectID))
+            return try Self.insertOwnMessage(
+                id: "virtual-scroll-echo-\(UUID().uuidString)", date: 8, messageID: replyMessageID,
+                conversation: conversation, in: context
+            )
+        }
+        XCTAssertFalse(state.visibleMessages.map(\.objectID).contains(echoID), "The reload has not published yet")
+        // The newest row appears: the window covers its position, so nothing loads and the
+        // window's rows are read again from the cache.
+        state.markIndexVisible(8)
+
+        await waitUntil { state.visibleMessages.last?.objectID == echoID && !state.isLoadingMore }
+        await joinTheChangeTasks(of: state)
+
+        XCTAssertFalse(
+            publishedWindows.contains { !$0.contains(reply.objectID) && !$0.contains(echoID) },
+            "A window was published with neither the reply nor its echo: \(publishedWindows.map(\.count))"
+        )
+        XCTAssertFalse(publishedWindows.contains { $0.contains(reply.objectID) && $0.contains(echoID) })
+        XCTAssertEqual(state.totalMessageCount, 9)
+    }
+
+    /// A second change lands before the reload the swap asked for: another message of the
+    /// user's own, from another device. The reply's row is still cached then, and it is not
+    /// found gone a second time: it comes off the count once and is paired once.
+    ///
+    /// Revert-check: without the `unreportedOptimisticDeletionIDsAwaitingReload` term in
+    /// `VirtualScrollState.unreportedOptimisticRowDeletions` the second change finds the reply
+    /// gone again, so the arrival does not raise the count in its merge's turn and is paired
+    /// with the reply: the first two assertions fail.
+    func testSendEcho_ofARowTheViewContextLetGo_thenAnotherOwnArrivalBeforeItsReload_isFoundGoneOnce() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let reply = try await mergeAnOptimisticReplyTheViewContextLetsGo(into: state, conversation: conversation)
+
+        let echoGmailID = "virtual-scroll-echo-\(UUID().uuidString)"
+        let replyObjectID = reply.objectID
+        let echo = try await backgroundSave { context in
+            context.delete(try context.existingObject(with: replyObjectID))
+            return try Self.insertOwnMessage(
+                id: echoGmailID, date: 8, messageID: "<CAsyntheticEcho@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        let other = try await backgroundSave { context in
+            try Self.insertOwnMessage(
+                id: "virtual-scroll-own-\(UUID().uuidString)", date: 9, messageID: "<CAsyntheticWeb@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        // Both merges in one main-actor turn, ahead of the reload the first asks for.
+        viewContext.mergeChanges(fromContextDidSave: echo.notification)
+        viewContext.mergeChanges(fromContextDidSave: other.notification)
+
+        XCTAssertEqual(state.totalMessageCount, 10, "The swap leaves the count and the arrival raises it by one")
+        XCTAssertEqual(state.outboundSendIdentityAliases, [echoGmailID: reply.id])
+        await waitUntil {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [echo.objectID, other.objectID] &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        XCTAssertEqual(state.totalMessageCount, 10)
+        XCTAssertEqual(state.outboundSendIdentityAliases, [echoGmailID: reply.id])
+        XCTAssertEqual(state.visibleMessages.suffix(2).first?.displayIdentity, .outboundSend(optimisticMessageID: reply.id))
+    }
+
+    /// A message of the user's own from another device, beside a reply the window still holds
+    /// as an optimistic row and the store still has (one waiting for its echo, or kept as Not
+    /// sent). The store is asked once which of the window's optimistic rows it still has, one
+    /// fetch of their IDs, and the arrival is then appended in the merge's turn like any other.
+    /// Nothing is swapped, so no swap is told and nothing is paired.
+    ///
+    /// Revert-check: `VirtualScrollState.unreportedOptimisticRowDeletions` answering every
+    /// candidate gone (no fetch) sends the arrival to the reload: the first assertion fails.
+    func testOwnArrivalFromAnotherDevice_besideAnOptimisticRowTheStoreStillHas_isAppended() async throws {
+        let (state, conversation, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let reply = try await mergeAnOptimisticReplyTheViewContextLetsGo(into: state, conversation: conversation)
+        var swapCount = 0
+        let swaps = state.sentReplyEchoSwaps.sink { _ in swapCount += 1 }
+        defer { swaps.cancel() }
+        let loadGenerationBeforeArrival = state.windowLoadGeneration
+        viewContext.resetRecordedFetches()
+
+        let arrivalID = try await mergeBackgroundSave { context in
+            try Self.insertOwnMessage(
+                id: "virtual-scroll-own-\(UUID().uuidString)", date: 9, messageID: "<CAsyntheticWeb@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+
+        XCTAssertEqual(
+            state.visibleMessages.map(\.objectID),
+            Array(messages.suffix(4)).map(\.objectID) + [reply.objectID, arrivalID]
+        )
+        XCTAssertEqual(state.totalMessageCount, 10)
+        XCTAssertEqual(viewContext.messageFetches.map(\.selfInIDCount), [1], "One fetch, of the one optimistic row's ID")
+        XCTAssertEqual(state.windowLoadGeneration, loadGenerationBeforeArrival)
+        XCTAssertEqual(swapCount, 0)
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:])
     }
 
     /// An arrival dated before the window's last row (a delayed delivery) is placed by
@@ -575,6 +761,55 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         return message.objectID
     }
 
+    /// A message of the user's own as sync saves one, or as a text reply's optimistic graph is
+    /// saved where `id` is the optimistic ID that `messageID` encodes.
+    private nonisolated static func insertOwnMessage(
+        id: String,
+        date: TimeInterval,
+        messageID: String,
+        conversation conversationID: NSManagedObjectID,
+        in context: NSManagedObjectContext
+    ) throws -> NSManagedObjectID {
+        let objectID = try insertMessage(id: id, date: date, conversation: conversationID, in: context)
+        let message = try XCTUnwrap(try context.existingObject(with: objectID) as? Message)
+        message.isFromMe = true
+        message.messageId = messageID
+        return objectID
+    }
+
+    private struct OptimisticReply {
+        let id: String
+        let rfcMessageID: String
+        let objectID: NSManagedObjectID
+    }
+
+    /// The user's reply as a text reply is stored: saved by a context of its own and merged
+    /// (`writeOptimisticGraphOffMain`), dated after the chat's eight messages, appended to the
+    /// window, and no longer registered in the view context when this returns, so a merge that
+    /// deletes it has nothing to report.
+    private func mergeAnOptimisticReplyTheViewContextLetsGo(
+        into state: VirtualScrollState,
+        conversation: NSManagedObjectID,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> OptimisticReply {
+        let optimisticID = UUID().uuidString
+        let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let objectID = try await mergeBackgroundSave { context in
+            try Self.insertOwnMessage(
+                id: optimisticID, date: 8, messageID: rfcMessageID, conversation: conversation, in: context
+            )
+        }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, objectID, file: file, line: line)
+        XCTAssertEqual(state.visibleMessages.last?.isAwaitingSyncEcho, true, file: file, line: line)
+        XCTAssertEqual(state.totalMessageCount, 9, file: file, line: line)
+        let viewContext = self.viewContext!
+        await waitUntil(file: file, line: line) {
+            autoreleasepool { viewContext.registeredObject(for: objectID) == nil }
+        }
+        return OptimisticReply(id: optimisticID, rfcMessageID: rfcMessageID, objectID: objectID)
+    }
+
     /// Joins every task a change can schedule a reload through, so what follows sees the
     /// state they left.
     private func joinTheChangeTasks(of state: VirtualScrollState) async {
@@ -622,6 +857,22 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             try background.save()
             return ids
         }
+    }
+
+    /// `mergeBackgroundSave` for a change that inserts several messages.
+    private func mergeBackgroundSaveIDs(
+        _ change: @escaping @Sendable (NSManagedObjectContext) throws -> [NSManagedObjectID]
+    ) async throws -> [NSManagedObjectID] {
+        let background = stack.newBackgroundContext()
+        let saveNotification = ArrivalSaveNotificationRecorder(object: background)
+        let objectIDs = try await background.perform {
+            let objectIDs = try change(background)
+            try background.save()
+            return objectIDs
+        }
+        let notification = try XCTUnwrap(saveNotification.first, "The background save posted no did-save")
+        viewContext.mergeChanges(fromContextDidSave: notification)
+        return objectIDs
     }
 
     /// Runs `change` on a background context, saves it, and merges the save into the view

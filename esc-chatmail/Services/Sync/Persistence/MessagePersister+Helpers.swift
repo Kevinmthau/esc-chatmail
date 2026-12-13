@@ -305,7 +305,8 @@ extension MessagePersister {
     }
 
     /// The chat preview the echo of a send stores: what the user typed, where what ingest
-    /// derived from Gmail's copy is the same text and differs only in its whitespace;
+    /// derived from Gmail's copy is the same text to the body comparison
+    /// (`normalizedBodyComparisonText`), which is how a difference of whitespace alone reads;
     /// otherwise the derived text.
     ///
     /// Why: the bubble draws `chatPreviewText`. The optimistic row's is the composer's
@@ -324,10 +325,13 @@ extension MessagePersister {
     /// family as the closing phrase `OwnTextSignOffPolicy` stopped breaking. The reply is the
     /// user's, and they wrote the breaks.
     ///
-    /// Only whitespace is ever taken from the typed text: where the derivation removed or
-    /// changed words (a typed line the quote cleanup read as quoted, say), the derived text
-    /// stays, as before. Creation only: a later full refetch of the echo derives its preview
-    /// again (`performExistingMessageUpdate`); the send's own sync, as measured, made none.
+    /// The typed text is taken only where the two compare equal there: where the derivation
+    /// removed or changed words (a typed line the quote cleanup read as quoted, say), the
+    /// derived text stays, as before. That comparison also reads past the spelling of an HTML
+    /// entity and whatever the raw-source sanitizer drops, so a typed `&amp;` the derivation
+    /// decoded stays as typed too, which is what the optimistic bubble showed. Creation only:
+    /// a later full refetch of the echo derives its preview again
+    /// (`performExistingMessageUpdate`); the send's own sync, as measured, made none.
     nonisolated static func previewKeepingAuthoredLineBreaks(
         authored: String?,
         derived: String?

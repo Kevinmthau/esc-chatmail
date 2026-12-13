@@ -910,19 +910,29 @@ final class MessagePersisterDispositionTests: XCTestCase {
         }
     }
 
-    /// Only whitespace is taken from what was typed: where ingest's text has other words
-    /// (it removed a typed line it read as a quote, or the echo is another text), or there
-    /// is nothing typed or nothing derived, the derived value stays as it was.
+    /// The typed text is taken only where ingest's text is the same to the body comparison
+    /// (`normalizedBodyComparisonText`): where it has other words (it removed a typed line it
+    /// read as a quote, or the echo is another text), or there is nothing typed or nothing
+    /// derived, the derived value stays as it was. That comparison reads past whitespace and
+    /// past the spelling of an HTML entity, so a typed `&amp;` the derivation decoded stays as
+    /// typed, which is what the optimistic bubble showed.
     ///
     /// Revert-check: `previewKeepingAuthoredLineBreaks` without its comparison of the two
-    /// texts' words (the typed text wherever both exist) fails the second assertion.
-    func testPreviewKeepingAuthoredLineBreaks_takesOnlyWhitespaceFromTheTypedText() {
+    /// texts' words (the typed text wherever both exist) fails the third assertion.
+    func testPreviewKeepingAuthoredLineBreaks_takesTheTypedTextOnlyWhereTheWordsAreTheSame() {
         XCTAssertEqual(
             MessagePersister.previewKeepingAuthoredLineBreaks(
                 authored: "Milk\neggs\n\nand bread",
                 derived: "Milk eggs and bread"
             ),
             "Milk\neggs\n\nand bread"
+        )
+        XCTAssertEqual(
+            MessagePersister.previewKeepingAuthoredLineBreaks(
+                authored: "Tom &amp; Jerry\nand friends",
+                derived: "Tom & Jerry and friends"
+            ),
+            "Tom &amp; Jerry\nand friends"
         )
         XCTAssertEqual(
             MessagePersister.previewKeepingAuthoredLineBreaks(

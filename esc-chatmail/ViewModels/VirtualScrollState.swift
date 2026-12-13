@@ -254,6 +254,14 @@ final class VirtualScrollState: ObservableObject {
 
     let insertedVisibleMessageEvents = PassthroughSubject<VirtualScrollInsertedMessageEvent, Never>()
     let refreshedInsertedMessageEvents = PassthroughSubject<VirtualScrollInsertedMessageRefresh, Never>()
+    /// Sent in the turn of a change in which sync replaces a reply of the user's in this
+    /// window with Gmail's copy of it (`replacesSentReplyWithItsEcho`), so before the reload
+    /// that publishes the copy where the reply was. The copy can be laid out taller than the
+    /// reply, and the coordinator arms a bottom follow from this for a reader at rest at the
+    /// bottom (`ChatMessagesCoordinator.handleSentReplyEchoSwap`;
+    /// `ChatTranscriptEchoSwapFollowPolicy` says why it cannot wait for the reload's own
+    /// publish).
+    let sentReplyEchoSwaps = PassthroughSubject<Void, Never>()
 
     let configuration: VirtualScrollConfiguration
     let initialWindowPosition: InitialWindowPosition
@@ -287,6 +295,14 @@ final class VirtualScrollState: ObservableObject {
     /// `maxOutboundSendIdentityAliases`.
     var outboundSendIdentityAliases: [String: String] = [:]
     static let maxOutboundSendIdentityAliases = 256
+    /// The window's optimistic rows whose store rows `unreportedOptimisticRowDeletions` has
+    /// found gone, for as long as the window still holds them: until the reload their change
+    /// asked for replaces it (`setMessageWindow` keeps only the new window's). Such a row
+    /// keeps its cached row model, so every republish of the window from the cache before
+    /// that reload still shows it, and this record is what keeps a later change in that gap
+    /// from finding it gone a second time, which would take it off the count and pair it with
+    /// an echo again. IDs only.
+    var unreportedOptimisticDeletionIDsAwaitingReload: Set<NSManagedObjectID> = []
     var syncCompletedCancellable: AnyCancellable?
     var cachedConversationObjectID: NSManagedObjectID?
     var pendingInsertedMessageEvents: [VirtualScrollInsertedMessageEvent] = []

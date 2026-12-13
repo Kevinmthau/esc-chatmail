@@ -346,6 +346,9 @@ struct ChatMessagesView: View {
                     currentLayoutID: scrollState.latestWindowLayoutID
                 ) { performBottomAnchor($0, proxy: proxy) }
             }
+            .onReceive(scrollState.sentReplyEchoSwaps) { _ in
+                coordinator.handleSentReplyEchoSwap()
+            }
             .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
                 // Someone can look at the chat again (the Mac's window came forward, the
                 // scene became active, a sheet over the chat closed): the arrivals shown at its
