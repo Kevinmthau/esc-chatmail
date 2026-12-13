@@ -261,6 +261,13 @@ extension MessagePersister {
             return
         }
 
+        // Before the snippet-only test below, which returns for every echo
+        // that carries its whole body: this is for those.
+        remoteMessage.chatPreviewText = Self.previewKeepingAuthoredLineBreaks(
+            authored: optimisticCandidate.message.chatPreviewText,
+            derived: remoteMessage.chatPreviewText
+        )
+
         // When the echo carries no usable plain-text body there is nothing to
         // compare against, so the copy below runs unconditionally. The update
         // path's shouldPreserveOutgoingLocalBodyText refuses in that case
@@ -295,6 +302,44 @@ extension MessagePersister {
             optimisticMessage.chatPreviewText,
             replacing: remoteMessage.chatPreviewText
         )
+    }
+
+    /// The chat preview the echo of a send stores: what the user typed, where what ingest
+    /// derived from Gmail's copy is the same text and differs only in its whitespace;
+    /// otherwise the derived text.
+    ///
+    /// Why: the bubble draws `chatPreviewText`. The optimistic row's is the composer's
+    /// trimmed text, line breaks and all; the echo's is derived from the HTML the app sent,
+    /// through the cleanup written for received mail, whose unwrapping of hard-wrapped lines
+    /// (`TextProcessing.unwrapEmailLineBreaks`) leaves no single line break as it was typed:
+    /// a line is joined to the one before it with a space, or, where that one ends a
+    /// sentence or a colon or the line starts with a capital, a list marker or a URL, set
+    /// apart from it by a blank line. A reply typed as four short lines came back as one
+    /// paragraph: about a second after the send the bubble was drawn again as three wrapped
+    /// lines, a line shorter and wider, and the transcript, left scrolled past its new end,
+    /// was pulled down by that line (measured 2026-12-12 in the real `ChatMessagesView`, a
+    /// real send against the fake Gmail and a real sync). Three sentences typed on three
+    /// lines come back with two blank lines between them, two lines taller (by the
+    /// derivation's own answer, `MessagePersisterDispositionTests`; not mounted). The same
+    /// family as the closing phrase `OwnTextSignOffPolicy` stopped breaking. The reply is the
+    /// user's, and they wrote the breaks.
+    ///
+    /// Only whitespace is ever taken from the typed text: where the derivation removed or
+    /// changed words (a typed line the quote cleanup read as quoted, say), the derived text
+    /// stays, as before. Creation only: a later full refetch of the echo derives its preview
+    /// again (`performExistingMessageUpdate`); the send's own sync, as measured, made none.
+    nonisolated static func previewKeepingAuthoredLineBreaks(
+        authored: String?,
+        derived: String?
+    ) -> String? {
+        guard let authoredText = MessagePreviewText.nonEmpty(authored),
+              let derivedText = MessagePreviewText.nonEmpty(derived),
+              authoredText != derivedText,
+              let normalizedAuthored = normalizedBodyComparisonText(authoredText),
+              normalizedAuthored == normalizedBodyComparisonText(derivedText) else {
+            return derived
+        }
+        return authoredText
     }
 
     nonisolated static func richerSupersededPreview(
