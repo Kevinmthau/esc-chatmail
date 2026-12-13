@@ -3381,6 +3381,25 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
     }
 
+    func testRemoveQuotes_signatureMode_finePrintParagraphPastTheLengthBound_keepsTheTail() {
+        // Revert-check: signOffContainerTail's maximumFinePrintParagraphLength bound on the
+        // fine-print alternative (without it a 9pt bold paragraph of any length goes with the
+        // signature, an author's whole note typed on in the signature's size among them; PR 747's
+        // review, 2026-12-12). The same notice at its real length is removed by the first test above.
+        let longNotice = "We may have contacted you in the past when a payment was due. Effective immediately, " +
+            "we will no longer contact our customers when premiums are due. You are responsible for making " +
+            "premium payments before the due date to avoid cancellation of your insurance policies. Payments " +
+            "received after the due date may not be accepted by the insurer, and a policy that has been canceled " +
+            "for late payment may not be reinstated. Please review each billing statement when it arrives and " +
+            "contact our office with any change of address before the next renewal."
+        XCTAssertGreaterThan(longNotice.count, 500)
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(
+            from: Self.finePrintSignatureReplyHTML(noticeBody: longNotice), mode: .quotedAndSignatures
+        )
+        XCTAssertTrue(plainText(cleaned).contains("Changes in premium payments"), cleaned ?? "")
+        XCTAssertTrue(plainText(cleaned).contains("before the next renewal"), cleaned ?? "")
+    }
+
     // MARK: - Idempotence
 
     func testRemoveQuotes_isIdempotent() {

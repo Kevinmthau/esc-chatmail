@@ -623,7 +623,8 @@ extension EmailDOMQuoteRemover {
     /// own, not by a wrapper that also covers the contact rows (the broker's bold notice and
     /// italic disclaimer), each emphasized paragraph reading as English and either a notice's
     /// size (`isNoticeSized`) or fine print (`isFinePrintThroughout`: the real notice runs to
-    /// three sentences in 9pt, the disclaimer to two in 8pt); plain
+    /// three sentences in 9pt, the disclaimer to two in 8pt) of at most
+    /// `maximumFinePrintParagraphLength` characters; plain
     /// lines left over must together be a legal disclaimer by
     /// `LegalDisclaimerPolicy`'s run rule, judged as paragraphs. Media in the tail keeps the
     /// signature unless it is a wordmark on a line of its own.
@@ -634,7 +635,8 @@ extension EmailDOMQuoteRemover {
     /// HONEST SCOPE: an author who types a few emphasized English lines below the signature
     /// inside the signature's own `<div>` loses them too, when each is one short sentence with
     /// no first person, question, contact detail or page link ("Please sign and return the
-    /// attached forms before the 15th." in bold goes with the notice), or any length of them
+    /// attached forms before the 15th." in bold goes with the notice), or a paragraph of up to
+    /// `maximumFinePrintParagraphLength` characters
     /// set in fine print (Outlook carries a run's size into the paragraph typed after it, so a
     /// note typed on from the end of a 9pt signature is 9pt too), and a wordmark in a
     /// paragraph of its own below the tail's last text stays (removal ends at the message's
@@ -713,16 +715,13 @@ extension EmailDOMQuoteRemover {
             disclaimerLines.append(line.text)
             lastDisclaimerLine = (index, line.element)
         }
-        // The rest must be a disclaimer by `LegalDisclaimerPolicy`'s own run rule: each
-        // paragraph part of one, the first able to open one, and together naming enough clauses.
-        // One line naming two clauses ("This is confidential, please delete this message after
-        // you review the numbers."), or one ending a sentence above a disclaimer in the same
-        // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
-        // is the author's.
         // An emphasized paragraph longer than a notice must be fine print, set smaller than the
         // message's own text (the broker's three-sentence notice in 9pt and its two-sentence
-        // disclaimer in 8pt; debug package 2026-12-12). The message's opening is read once, at
-        // the first paragraph that needs it: most tails are a notice's size.
+        // disclaimer in 8pt; debug package 2026-12-12), and no longer than
+        // `maximumFinePrintParagraphLength`: fine print says nothing of who typed it, so what an
+        // author typing on in the signature's size can lose is kept to a short note. The
+        // message's opening is read once, at the first paragraph that needs it: most tails are
+        // a notice's size.
         var openingSize: DeclaredFontSize??
         func messageOpeningSize() -> DeclaredFontSize? {
             if openingSize == nil {
@@ -732,10 +731,18 @@ extension EmailDOMQuoteRemover {
         }
         guard emphasizedParagraphs.allSatisfy({ paragraph in
             readsAsEnglish(paragraph.text) && (
-                isNoticeSized(paragraph.text) ||
-                    isFinePrintThroughout(paragraph.element, below: paragraph.bound, smallerThan: messageOpeningSize())
+                isNoticeSized(paragraph.text) || (
+                    paragraph.text.count <= maximumFinePrintParagraphLength &&
+                        isFinePrintThroughout(paragraph.element, below: paragraph.bound, smallerThan: messageOpeningSize())
+                )
             )
         }) else { return nil }
+        // The rest must be a disclaimer by `LegalDisclaimerPolicy`'s own run rule: each
+        // paragraph part of one, the first able to open one, and together naming enough clauses.
+        // One line naming two clauses ("This is confidential, please delete this message after
+        // you review the numbers."), or one ending a sentence above a disclaimer in the same
+        // `<p>` ("Please keep this confidential.<br>If you are not the intended recipient…"),
+        // is the author's.
         let disclaimerParagraphs = LegalDisclaimerPolicy.paragraphTexts(in: disclaimerLines)
         if !disclaimerParagraphs.isEmpty {
             let evidence = disclaimerParagraphs.map { LegalDisclaimerPolicy.evidence(for: $0) }
@@ -758,7 +765,8 @@ extension EmailDOMQuoteRemover {
     /// A notice is short: at most one sentence (under a heading, as in "***Changes in premium
     /// payments…*** Effective immediately, … when premiums are due.") and 200 characters. A bold
     /// paragraph of several sentences is the author's, as the line cap alone would not say: one
-    /// `<p>` is one line however long, unless it is fine print (`isFinePrintThroughout`).
+    /// `<p>` is one line however long, unless it is fine print (`isFinePrintThroughout`) within
+    /// `maximumFinePrintParagraphLength`.
     private static func isNoticeSized(_ text: String) -> Bool {
         guard text.count <= 200 else { return false }
         let characters = Array(text)
@@ -991,6 +999,14 @@ extension EmailDOMQuoteRemover {
     /// The most non-empty lines a signature container's tail may hold below its contact rows
     /// (the broker's bill-pay row, the notice's two lines and the disclaimer are four).
     private static let maximumContainerTailLines = 5
+
+    /// The most characters an emphasized paragraph past a notice's size may run to and still
+    /// go as fine print (`isFinePrintThroughout`). The broker's notice is about 320 with its
+    /// heading and its disclaimer 270 (debug package 2026-12-12); half as much again leaves room
+    /// for another business's wording. Without it a fine-print paragraph of any length went
+    /// with the signature, an author's whole note typed on in the signature's size among them
+    /// (PR 747's review, 2026-12-12); a longer one keeps the signature whole, as before.
+    private static let maximumFinePrintParagraphLength = 500
 
     /// A few words of a payment label and a site's address and nothing else ("Bill Pay Online:
     /// pay.example.com"): a row of the signature's own in the contact rows' block, where a
