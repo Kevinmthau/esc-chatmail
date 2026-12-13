@@ -113,7 +113,9 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
 
     /// The send's echo is saved by sync with the delete of the optimistic row it replaces,
     /// so it is not an insertion-only change: it keeps the reload, which shows the echo
-    /// where the optimistic row was.
+    /// where the optimistic row was. Here the merge names the delete, because this test
+    /// holds the optimistic message; the app's view context usually does not
+    /// (`testSendEcho_ofAnOptimisticRowTheViewContextLetGo_isNeverShownBesideIt`).
     ///
     /// Two checks keep it there, each alone enough: the deletion terms of the `tailAppend`
     /// condition in `VirtualScrollState.handleViewContextChange`, and the count check in
@@ -152,6 +154,126 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
                 !state.isLoadingMore
         }
         XCTAssertNotEqual(state.windowLoadGeneration, loadGenerationBeforeEcho)
+    }
+
+    /// The echo as the app's view context hears of it: with nothing holding the optimistic
+    /// message there, the merge of sync's save names the echo's insert and no deletion at all
+    /// (a merge deletes only what its context has registered). The echo still takes the
+    /// reload: it is never published beside the row it replaces, the count never moves, and
+    /// it takes that row's place under the same view identity.
+    ///
+    /// The test above holds the optimistic `Message`, which is why it passed while every
+    /// reply in the app showed its bubble twice and jumped (Kevin, 2026-12-12): held, the
+    /// object stays registered and the merge reports its deletion.
+    ///
+    /// Revert-check: `unreportedOptimisticRowDeletions` in
+    /// `VirtualScrollState.handleViewContextChange` answering an empty set appends the echo
+    /// in the merge's turn, under the optimistic row, with a count of 10: the first three
+    /// assertions after the merge fail.
+    func testSendEcho_ofAnOptimisticRowTheViewContextLetGo_isNeverShownBesideIt() async throws {
+        try await checkEchoOfAnOptimisticRowTheViewContextLetGo(
+            echoMessageID: { $0 },
+            expectedAliases: { _, _ in [:] }
+        )
+    }
+
+    /// The same swap where Gmail replaced the reply's Message-ID
+    /// (`OutboundSendEchoIdentityPairing`): the echo's header names no send, and the change
+    /// names neither the deleted row nor its record, so the pairing is by the swap's shape,
+    /// one optimistic row gone and one own row in.
+    ///
+    /// Revert-check: not passing `unreportedOptimisticDeletionIDs` to
+    /// `learnOutboundSendIdentityAliases` in `VirtualScrollState.handleViewContextChange`
+    /// gives the echo an identity of its own (`.message`), a second view: the identity and
+    /// alias assertions fail.
+    func testSendEcho_withAReplacedMessageID_ofARowTheViewContextLetGo_keepsItsIdentity() async throws {
+        try await checkEchoOfAnOptimisticRowTheViewContextLetGo(
+            echoMessageID: { _ in "<CALGRnD8synthetic@mail.gmail.com>" },
+            expectedAliases: { echoID, optimisticID in [echoID: optimisticID] }
+        )
+    }
+
+    private func checkEchoOfAnOptimisticRowTheViewContextLetGo(
+        echoMessageID: @escaping @Sendable (String) -> String,
+        expectedAliases: (String, String) -> [String: String],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let (state, conversation, messages) = try await makeFollowedChat()
+        defer { state.cleanup() }
+
+        // As a text reply is stored: saved by a context of its own and merged
+        // (`writeOptimisticGraphOffMain`), so nothing here ever holds the object.
+        let optimisticID = UUID().uuidString
+        let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let optimisticObjectID = try await mergeBackgroundSave { context in
+            let objectID = try Self.insertMessage(id: optimisticID, date: 8, conversation: conversation, in: context)
+            let message = try XCTUnwrap(try context.existingObject(with: objectID) as? Message)
+            message.isFromMe = true
+            message.messageId = rfcMessageID
+            return objectID
+        }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, optimisticObjectID, file: file, line: line)
+        XCTAssertEqual(state.totalMessageCount, 9, file: file, line: line)
+        let optimisticIdentity = try XCTUnwrap(state.visibleMessages.last?.displayIdentity)
+        XCTAssertEqual(optimisticIdentity, .outboundSend(optimisticMessageID: optimisticID), file: file, line: line)
+        let viewContext = self.viewContext!
+        await waitUntil(file: file, line: line) {
+            autoreleasepool { viewContext.registeredObject(for: optimisticObjectID) == nil }
+        }
+
+        var publishedWindows: [[NSManagedObjectID]] = []
+        var publishedCounts: [Int] = []
+        let windows = state.$visibleMessages.sink { publishedWindows.append($0.map(\.objectID)) }
+        let counts = state.$totalMessageCount.sink { publishedCounts.append($0) }
+        defer {
+            windows.cancel()
+            counts.cancel()
+        }
+        let loadGenerationBeforeEcho = state.windowLoadGeneration
+
+        let echoGmailID = "virtual-scroll-echo-\(UUID().uuidString)"
+        let echoID = try await mergeBackgroundSave { context in
+            let row = try XCTUnwrap(try context.existingObject(with: optimisticObjectID) as? Message)
+            context.delete(row)
+            let echo = try Self.insertMessage(id: echoGmailID, date: 8, conversation: conversation, in: context)
+            let echoMessage = try XCTUnwrap(try context.existingObject(with: echo) as? Message)
+            echoMessage.isFromMe = true
+            echoMessage.messageId = echoMessageID(rfcMessageID)
+            return echo
+        }
+
+        XCTAssertFalse(
+            state.visibleMessages.map(\.objectID).contains(echoID),
+            "The echo is not appended in the merge's turn",
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(state.totalMessageCount, 9, "The swap leaves the count where it was", file: file, line: line)
+        await waitUntil(file: file, line: line) {
+            state.visibleMessages.map(\.objectID) == Array(messages.suffix(4)).map(\.objectID) + [echoID] &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+
+        XCTAssertFalse(
+            publishedWindows.contains { $0.contains(optimisticObjectID) && $0.contains(echoID) },
+            "The echo was published beside the row it replaces: \(publishedWindows.count) windows",
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(Set(publishedCounts), [9], "The count moved: \(publishedCounts)", file: file, line: line)
+        XCTAssertEqual(
+            state.visibleMessages.map(\.objectID),
+            Array(messages.suffix(4)).map(\.objectID) + [echoID],
+            file: file,
+            line: line
+        )
+        let echoRow = try XCTUnwrap(state.visibleMessages.last)
+        XCTAssertEqual(echoRow.displayIdentity, optimisticIdentity, "One view across the swap", file: file, line: line)
+        XCTAssertFalse(echoRow.isAwaitingSyncEcho, file: file, line: line)
+        XCTAssertEqual(state.outboundSendIdentityAliases, expectedAliases(echoGmailID, optimisticID), file: file, line: line)
+        XCTAssertNotEqual(state.windowLoadGeneration, loadGenerationBeforeEcho, file: file, line: line)
     }
 
     /// An arrival dated before the window's last row (a delayed delivery) is placed by

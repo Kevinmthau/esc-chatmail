@@ -76,9 +76,18 @@ extension VirtualScrollState {
         guard Self.isRelevantChatContextChange(notification.userInfo) else { return }
         lastValidatedStoreSaveCount = nil
         viewContextChangeGeneration &+= 1
+        // The optimistic rows this change's save removed without the change
+        // saying so (`unreportedOptimisticRowDeletions`). From here on they
+        // are deletions of this change like the ones it names.
+        let unreportedOptimisticDeletionIDs = unreportedOptimisticRowDeletions(
+            in: notification
+        )
         // Before anything below maps a row of this change: the echo's first
         // mapping must already carry the optimistic bubble's identity.
-        learnOutboundSendIdentityAliases(in: notification)
+        learnOutboundSendIdentityAliases(
+            in: notification,
+            unreportedOptimisticDeletionIDs: unreportedOptimisticDeletionIDs
+        )
 
         let insertedMessageIDs = visibleInsertedMessageIDsForCurrentConversation(
             in: notification
@@ -91,9 +100,10 @@ extension VirtualScrollState {
             in: notification
         ).compactMap { $0 as? Message }
         let deletedMessageIDs = Set(deletedMessages.map(\.objectID))
-        let hasCurrentConversationDeletion = deletedMessages.contains {
-            belongsToCurrentConversation($0)
-        }
+            .union(unreportedOptimisticDeletionIDs)
+        // An unreported one is a row of this window, so of this conversation.
+        let hasCurrentConversationDeletion = !unreportedOptimisticDeletionIDs.isEmpty ||
+            deletedMessages.contains { belongsToCurrentConversation($0) }
         let hasDeletedWindowMessage = messageWindow.map {
             !Set($0.messageIDs).isDisjoint(with: deletedMessageIDs)
         } ?? false
@@ -132,7 +142,10 @@ extension VirtualScrollState {
         let requiresWindowReconciliation =
             orderedDatasetDidChange &&
             !canPreserveHistoricalWindowForTailInsertion
-        let knownTotalCount = estimatedTotalCountAfterLocalMessageMutation(in: notification)
+        let knownTotalCount = estimatedTotalCountAfterLocalMessageMutation(
+            in: notification,
+            unreportedDeletionCount: unreportedOptimisticDeletionIDs.count
+        )
         // Classified against the pre-change count and pending-event queue, so
         // it must run before the bookkeeping below mutates either.
         let tailAppend = hasVisibleInsertion &&
@@ -183,12 +196,14 @@ extension VirtualScrollState {
 
         let boundaryMessageIDs = Set(resolvedRowsByAbsoluteIndex.values.map(\.objectID))
         let cachedMessageIDs = Set(window.messageIDs).union(boundaryMessageIDs)
+        // With the rows deleted unreported: each is a cached row of this
+        // window, stale like a deletion the change names.
         let affectedMessageIDs = cachedMessageIDs.isEmpty
             ? []
             : refreshedCachedMessageIDs(
                 in: notification,
                 cachedMessageIDs: cachedMessageIDs
-            )
+            ).union(unreportedOptimisticDeletionIDs)
 
         let didInvalidateBoundaryRow = !boundaryMessageIDs.isDisjoint(
             with: affectedMessageIDs
@@ -605,11 +620,100 @@ extension VirtualScrollState {
             insertedMessages.allSatisfy { $0.internalDate > boundaryDate }
     }
 
-    private func estimatedTotalCountAfterLocalMessageMutation(in notification: Notification) -> Int {
+    /// - Parameter unreportedDeletionCount: the window's rows this change's save removed
+    ///   without the change naming them (`unreportedOptimisticRowDeletions`). Each was on
+    ///   screen, so each was counted.
+    private func estimatedTotalCountAfterLocalMessageMutation(
+        in notification: Notification,
+        unreportedDeletionCount: Int
+    ) -> Int {
         let insertedCount = visibleInsertedMessageCountForCurrentConversation(in: notification)
         let deletedCount = visibleDeletedMessageCountForCurrentConversation(in: notification)
+            + unreportedDeletionCount
 
         return max(0, totalMessageCount + insertedCount - deletedCount)
+    }
+
+    /// The window's optimistic rows whose store rows are gone though `notification` names
+    /// no deletion of them: the rows a send's echo in this change replaced.
+    ///
+    /// Why: sync saves the echo's insert and the optimistic row's delete in one save, and
+    /// the transcript keeps the echo on the full reload by that delete (`tailAppendMessages`).
+    /// But a merge reports a deletion only for an object its context has registered, and
+    /// nothing keeps a window's messages registered: the transcript holds row snapshots and
+    /// object IDs, and a text reply's optimistic graph is written by a context of its own
+    /// (`writeOptimisticGraphOffMain`). In a mounted chat the
+    /// view context held two objects when the echo arrived, neither of them the optimistic
+    /// message or its record, so the swap came as the echo's insert alone. It was appended
+    /// as an arrival under the bubble it replaces, the count rose by one, and the follow
+    /// scrolled the transcript up by the new row; 50 ms later the count check
+    /// (`scheduleAppendedArrivalCountCheck`) reloaded the window, the first bubble left
+    /// and the transcript dropped back: the sent bubble jumping up and settling down again
+    /// about a second after every reply ("the flickering is still happening", Kevin,
+    /// 2026-12-12; measured that day frame by frame in the real `ChatMessagesView` on the
+    /// iOS 27.0 simulator, a real send against the fake Gmail and a real incremental sync:
+    /// 85 points up and back for a one-line reply). With the optimistic objects held
+    /// registered the same run showed no movement at all, which is the path this restores.
+    /// By the history, not by a measurement of the older build, it dates from the arrivals'
+    /// append (2026-11-29), before which every insertion reloaded.
+    /// `testSendEcho_followingLatest_takesTheFullReload` passed throughout, because the
+    /// test itself holds the optimistic message.
+    ///
+    /// Asked only where the swap's shape is there: a change that inserts a message of the
+    /// user's own that is no optimistic row, into a window that holds an optimistic row the
+    /// change does not name as deleted. Then one fetch of those rows' IDs says which the
+    /// store still has. An arrival from anyone else, and every change while no reply waits
+    /// for its echo, fetches nothing, as the append promises. A failed read answers
+    /// nothing gone, which leaves the change to the append and its count check, as before.
+    ///
+    /// What this does not see: a deletion that comes with no such insert (the optimistic
+    /// row consumed after its echo was already stored), which reaches nobody here until the
+    /// post-sync validation.
+    func unreportedOptimisticRowDeletions(in notification: Notification) -> Set<NSManagedObjectID> {
+        guard let window = messageWindow else { return [] }
+        let reportedDeletionIDs = Set(
+            contextObjects(forKeys: [NSDeletedObjectsKey], in: notification).map(\.objectID)
+        )
+        let candidateIDs = window.messageIDs.filter { objectID in
+            guard !objectID.isTemporaryID,
+                  !reportedDeletionIDs.contains(objectID),
+                  resolvedRowsByID[objectID]?.isAwaitingSyncEcho == true else {
+                return false
+            }
+            // A row still unsaved here has no store row to ask about yet.
+            return viewContext.registeredObject(for: objectID)?.isInserted != true
+        }
+        guard !candidateIDs.isEmpty else { return [] }
+
+        let insertsOwnSyncedMessage = contextObjects(
+            forKeys: [NSInsertedObjectsKey],
+            in: notification
+        ).contains { object in
+            guard let message = object as? Message,
+                  !message.isDeleted,
+                  message.isFromMe,
+                  OutboundSendDeliveryState.localOptimisticMessageID(for: message) == nil,
+                  belongsToCurrentConversation(message) else {
+                return false
+            }
+            return isVisibleInChat(message)
+        }
+        guard insertsOwnSyncedMessage else { return [] }
+
+        let request = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+        request.predicate = NSPredicate(format: "SELF IN %@", candidateIDs)
+        request.resultType = .managedObjectIDResultType
+        guard let storedIDs = try? viewContext.fetch(request) else { return [] }
+        let unreported = Set(candidateIDs).subtracting(storedIDs)
+        if !unreported.isEmpty {
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "VirtualScroll found \(unreported.count) optimistic row(s) deleted with no deletion reported conv=\(conversationId)",
+                category: .ui
+            )
+        }
+        return unreported
     }
 
     private func visibleInsertedMessageCountForCurrentConversation(in notification: Notification) -> Int {
@@ -740,11 +844,23 @@ extension VirtualScrollState {
     /// row models (`resolvedRowsByID`), never from the deleted objects, which
     /// may be faults whose store rows are gone; a deleted mutation record is
     /// read only where it is no fault.
-    func learnOutboundSendIdentityAliases(in notification: Notification) {
+    ///
+    /// - Parameter unreportedOptimisticDeletionIDs: the optimistic rows the
+    ///   change's save removed without the change naming them
+    ///   (`unreportedOptimisticRowDeletions`), which is the usual way the swap
+    ///   arrives. Their records are not in the change either, so they pair by
+    ///   the swap's shape alone. No default: a caller that left them out would
+    ///   pair only the swaps a test can make by holding the message.
+    func learnOutboundSendIdentityAliases(
+        in notification: Notification,
+        unreportedOptimisticDeletionIDs: Set<NSManagedObjectID>
+    ) {
         let deletedObjects = contextObjects(forKeys: [NSDeletedObjectsKey], in: notification)
-        let deletedOptimisticIDs = deletedObjects.compactMap { object -> String? in
-            guard object is Message,
-                  let row = resolvedRowsByID[object.objectID],
+        let deletedMessageObjectIDs = Set(
+            deletedObjects.compactMap { ($0 as? Message)?.objectID }
+        ).union(unreportedOptimisticDeletionIDs)
+        let deletedOptimisticIDs = deletedMessageObjectIDs.compactMap { objectID -> String? in
+            guard let row = resolvedRowsByID[objectID],
                   row.isAwaitingSyncEcho else {
                 return nil
             }

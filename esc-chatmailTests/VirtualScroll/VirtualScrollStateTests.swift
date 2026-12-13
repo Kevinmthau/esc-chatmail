@@ -191,7 +191,7 @@ final class VirtualScrollStateTests: XCTestCase {
     /// while the other animates in. The optimistic row's mutation record is
     /// deleted in the same save, as sync's consumption does, naming the echo's
     /// Gmail ID.
-    /// Revert-check: the `learnOutboundSendIdentityAliases(in:)` call in
+    /// Revert-check: the `learnOutboundSendIdentityAliases(in:unreportedOptimisticDeletionIDs:)` call in
     /// `VirtualScrollState.handleViewContextChange` (the echo's identity is
     /// then `.message(objectID)`).
     func testMergedEchoWithReplacedMessageID_keepsTheOptimisticRowsDisplayIdentity() async throws {

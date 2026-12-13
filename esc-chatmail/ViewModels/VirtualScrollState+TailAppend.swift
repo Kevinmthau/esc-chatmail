@@ -50,7 +50,9 @@ extension VirtualScrollState {
     /// - an insertion-only change. The caller rules out deletions, ordered updates
     ///   and ambiguous refreshes, and so keeps the send's echo on the reload: sync
     ///   saves the echo's insert and the optimistic row's delete together, and owns
-    ///   that replacement;
+    ///   that replacement. The merge names that delete only where the view context
+    ///   still holds the optimistic message, which it usually does not, so the
+    ///   caller also asks the store (`unreportedOptimisticRowDeletions`);
     /// - every visible inserted message of this conversation has a permanent ID and
     ///   sorts strictly after the window's last row. An arrival dated earlier (a
     ///   delayed delivery, a skewed date) goes to the reload, which places it.
