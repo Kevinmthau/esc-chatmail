@@ -961,6 +961,27 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         XCTAssertEqual(anchorSteps.first?.logMessage, "ChatView animated scroll -> bottom anchor")
     }
 
+    /// The reader starts dragging between the swap and the publication of the echo's layout:
+    /// the scroll the swap parked is dropped with the drag, as an arrival's is, so the layout
+    /// moves no reader who has taken the transcript over (third review of PR 748).
+    ///
+    /// Revert-check: dropping `countScrollAwaitingArrivalRefresh = nil` from
+    /// `ChatMessagesCoordinator.discardPendingArrivals` scrolls at the layout.
+    func testSentReplyEchoSwap_thenADrag_scrollsNothingAtTheEchosLayout() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        let echoID = makeMessageObjectID("echo")
+
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [echoID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleUserScrollInteraction()
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [echoID])
+        ) { _ in XCTFail("A reader who took the transcript over must not be scrolled at the echo's layout") }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
     /// A reader moved into history has the anchor off screen, and their own reply's echo must
     /// not pull them back to the bottom: no takeover is needed to say so (a trackpad, a mouse
     /// wheel and VoiceOver set none). Neither the follow nor the scroll once the echo's layout
