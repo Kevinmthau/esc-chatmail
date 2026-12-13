@@ -347,7 +347,10 @@ struct ChatMessagesView: View {
                 ) { performBottomAnchor($0, proxy: proxy) }
             }
             .onReceive(scrollState.sentReplyEchoSwaps) { _ in
-                coordinator.handleSentReplyEchoSwap()
+                coordinator.handleSentReplyEchoSwap(
+                    messageCount: totalMessageCountForCoordinator(),
+                    stabilizeBottomAnchor: keyboard.currentHeight > 0 || isTextFieldFocused.wrappedValue
+                )
             }
             .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
                 // Someone can look at the chat again (the Mac's window came forward, the

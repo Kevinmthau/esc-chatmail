@@ -119,6 +119,13 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// `VirtualScrollState.handleViewContextChange`, or with
     /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` arming nothing, the wait for the
     /// transcript's end times out.
+    ///
+    /// HONEST SCOPE: the swap answers in two ways, and on this Mac's iOS 27.0 its follow scrolls
+    /// on the growth's report before the scroll it parks for the echo's layout runs, so this
+    /// test alone does not tell the two apart here. On CI's iOS 26.5 the follow never saw that
+    /// report and the transcript stayed 484 points above its end (runs of `fc07bb4b5` and
+    /// `91f3b5f5d`); the parked scroll is pinned by `ChatMessagesCoordinatorTests`'
+    /// `testSentReplyEchoSwap_withNoGrowthReport_scrollsOnceTheEchosLayoutIsPublished`.
     func testMountedTranscript_echoTallerThanItsReply_afterEveryFollowExpired_endsAtTheBottom() async throws {
         reportTheTranscriptsDiagnosticsOnFailure()
         let fixture = try makeFixture(messageCount: 30)
@@ -287,7 +294,10 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         diagnosticsStart = Date()
         addTeardownBlock { @MainActor [weak self] in
             LoggerConfiguration.current = savedConfiguration
-            guard let self, self.testRun?.hasSucceeded == false else { return }
+            // The failure count, not `hasSucceeded`, which reads false until the run has
+            // stopped, so during teardown for every test (it printed a passing test's report
+            // on CI).
+            guard let self, (self.testRun?.totalFailureCount ?? 0) > 0 else { return }
             let report = (["timeline:"] + self.sampledTimeline + ["chat-view diagnostics:"]
                 + Self.chatViewDiagnostics(since: self.diagnosticsStart))
                 .joined(separator: "\n")
@@ -323,8 +333,9 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
                 at: store.position(date: start),
                 matching: NSPredicate(format: "subsystem == %@", LogCategory.ui.subsystem)
             )
+            // The position is approximate: lines from earlier tests come with it.
             return entries.compactMap { entry -> String? in
-                guard let log = entry as? OSLogEntryLog else { return nil }
+                guard let log = entry as? OSLogEntryLog, log.date >= start else { return nil }
                 return String(format: "%.3f ", log.date.timeIntervalSince(start)) + log.composedMessage
             }
         } catch {

@@ -29,6 +29,15 @@ import Foundation
 /// the new follow answers. A follow answers only growth reported after it is armed, so one armed
 /// from the published rows' own change could come after that report, as the text size's
 /// `onChange` did (`ChatTranscriptTextSizeFollowPolicy`).
+///
+/// A follow alone was not enough: on CI's iOS 26.5 the follow was armed (the anchor on screen)
+/// and the echo grew the content by 484 points, but no report carrying that growth reached the
+/// follow, which logged no scroll, no cancel and no give-up (the mounted test's diagnostics,
+/// run of `91f3b5f5d`). The likeliest cause, read from the code and not reproduced (this Mac
+/// has no iOS 26 runtime): the growth lands in the update that publishes a new layout ID, which
+/// re-creates the view that reports the geometry. So the same terms also park the scroll an
+/// arrival's count change makes once its layout is published
+/// (`ChatMessagesCoordinator.handleSentReplyEchoSwap`), which reads no report.
 enum ChatTranscriptEchoSwapFollowPolicy {
     /// The text size's terms (`ChatTranscriptTextSizeFollowPolicy.armsFollow`), for the same
     /// reasons.
