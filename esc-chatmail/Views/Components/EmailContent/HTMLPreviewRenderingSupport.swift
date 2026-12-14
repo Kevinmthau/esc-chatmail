@@ -41,7 +41,9 @@ enum HTMLPreviewScalingWrapper {
                    widening `<html>` instead: the common template rule
                    `html, body { width: 100% !important }` comes later and beats a rule on `html`,
                    as does an inline `<html style="width:100% !important">`, and either then drew
-                   the email in half its card (`HTMLPreviewScalingWrapperLayoutTests`). */
+                   the email in half its card (`HTMLPreviewScalingWrapperLayoutTests`). An email
+                   that marks its own `min-width` important beats this one too, so the body's
+                   `style` attribute carries the floor as well (`HTMLPreviewBodyFloor`). */
                 min-width: \(100.0 / scale)% !important;
                 min-height: 1px !important;
                 display: block !important;
@@ -56,7 +58,7 @@ enum HTMLPreviewScalingWrapper {
             return ensureDoctype(html)
         }
 
-        var result = html
+        var result = HTMLPreviewBodyFloor.applying(minimumWidthPercent: 100.0 / scale, to: html)
 
         if let headRange = result.range(of: "<head>", options: .caseInsensitive) {
             result.insert(contentsOf: "\n" + injected + "\n", at: headRange.upperBound)

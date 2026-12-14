@@ -235,7 +235,9 @@ struct HTMLDisplayWrapper {
         return nil
     }
 
-    private func openingTagRange(named tagName: String, in html: String) -> Range<String.Index>? {
+    /// The first `<tagName …>` start tag, outside comments and raw-text elements. Also finds the
+    /// preview's `<body>` (`HTMLPreviewBodyFloor`).
+    func openingTagRange(named tagName: String, in html: String) -> Range<String.Index>? {
         var index = html.startIndex
 
         while let tagStart = html[index...].firstIndex(of: "<") {
