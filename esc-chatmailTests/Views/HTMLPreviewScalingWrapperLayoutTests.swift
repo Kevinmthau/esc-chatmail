@@ -64,6 +64,10 @@ final class HTMLPreviewScalingWrapperLayoutTests: XCTestCase {
     ///
     /// Revert-check: moving the widened width to an `html { width: 200% !important }` rule, with
     /// `html body` at `width: 100%`, fails this: the body measures 140 of 280.
+    ///
+    /// HONEST SCOPE: this passes on main too, and with the body's `min-width` back at `0`, because
+    /// `html body` outranks the reset's `body`. It guards against widening the root instead, not
+    /// against removing the floor.
     func testWrap_templateResetSettingHtmlAndBodyWidth_scaledBodyFillsTheCard() async throws {
         try await assertScaledBodyFillsTheCard("""
         <!DOCTYPE html>
@@ -78,6 +82,9 @@ final class HTMLPreviewScalingWrapperLayoutTests: XCTestCase {
     ///
     /// Revert-check: as for the template reset, an `html` rule carrying the widened width fails
     /// this: the body measures 140 of 280.
+    ///
+    /// HONEST SCOPE: as for the template reset, this passes with the body's `min-width` back at
+    /// `0`: the body's own widened width already sets it.
     func testWrap_htmlWithInlineImportantWidth_scaledBodyFillsTheCard() async throws {
         try await assertScaledBodyFillsTheCard("""
         <!DOCTYPE html>
