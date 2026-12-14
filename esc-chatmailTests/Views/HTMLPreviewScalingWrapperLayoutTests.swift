@@ -93,6 +93,33 @@ final class HTMLPreviewScalingWrapperLayoutTests: XCTestCase {
         """)
     }
 
+    /// BILL's approval reminder of 2026-12-14, by its own `<body>` style: the template pair
+    /// `min-width:100% !important; width:100% !important`. It beats the stylesheet's floor as well
+    /// as its width, so after PR 750 its email still filled 42% of the card.
+    ///
+    /// Revert-check: without `HTMLPreviewBodyFloor.applying` in `HTMLPreviewScalingWrapper` this
+    /// fails: the body measures 140 of 280.
+    func testWrap_bodyWithInlineImportantWidthAndMinWidth_scaledBodyFillsTheCard() async throws {
+        try await assertScaledBodyFillsTheCard("""
+        <!DOCTYPE html>
+        <html><head>\(Self.viewport)</head>
+        <body style="padding:0 !important; margin:0 auto !important; display:block !important; min-width:100% !important; width:100% !important; -webkit-text-size-adjust:none; background:#FFFFFF;">\(Self.content)</body></html>
+        """)
+    }
+
+    /// The same pair in the email's stylesheet, under a selector as specific as the wrapper's
+    /// `html body` and later than it.
+    ///
+    /// Revert-check: as for the inline pair: the body measures 140 of 280.
+    func testWrap_bodyClassWithImportantWidthAndMinWidth_scaledBodyFillsTheCard() async throws {
+        try await assertScaledBodyFillsTheCard("""
+        <!DOCTYPE html>
+        <html><head>\(Self.viewport)
+        <style>body.mail { margin: 0; width: 100% !important; min-width: 100% !important; }</style>
+        </head><body class="mail">\(Self.content)</body></html>
+        """)
+    }
+
     private func assertScaledBodyFillsTheCard(
         _ html: String,
         file: StaticString = #filePath,

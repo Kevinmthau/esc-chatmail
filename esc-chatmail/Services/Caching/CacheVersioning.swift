@@ -107,6 +107,8 @@ enum CacheVersioning {
     /// wrapped document's text that cannot fit its line also breaks there now
     /// (`HTMLDisplayWrapper`'s `overflow-wrap`). v10: the preview's widened body width is also its
     /// `min-width` (`HTMLPreviewScalingWrapper`), so an email whose body has an inline
-    /// `width:100% !important` no longer fills half its card, clipped.
-    static let previewSnapshotRendererVersion = "snapshot-v10"
+    /// `width:100% !important` no longer fills half its card, clipped. v11: that floor is also on
+    /// the `<body>` tag's own `style` (`HTMLPreviewBodyFloor`), so neither does one whose body
+    /// marks its `min-width` important too.
+    static let previewSnapshotRendererVersion = "snapshot-v11"
 }
