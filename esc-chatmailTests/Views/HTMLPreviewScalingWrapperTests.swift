@@ -31,20 +31,21 @@ private enum FrozenHTMLPreviewScalingWrapper {
                 overflow: hidden !important;
                 min-height: 1px !important;
             }
-            /* The widened layout is the root's, and the body fills it: an email's own inline
-               `<body style="width:100% !important">` (Disney+, 2026-12-13) beats any stylesheet
-               `!important`, so a body widened here stayed one viewport wide and its scaled
-               layout filled half the card, clipped. */
-            html {
-                width: \(100.0 / scale)% !important;
-            }
             /* Use higher specificity + !important so template body rules don't override preview scaling. */
             html body {
                 -webkit-text-size-adjust: 100% !important;
                 transform: scale(\(scale)) !important;
                 transform-origin: top left !important;
-                width: 100% !important;
-                min-width: 0 !important;
+                width: \(100.0 / scale)% !important;
+                /* The widened width is also the body's floor. An email's own inline
+                   `<body style="width:100% !important">` (Disney+, 2026-12-13) beats any stylesheet
+                   `!important`, so its body stayed one viewport wide and the scaled layout filled
+                   half the card, clipped; an inline width leaves `min-width` alone. Not done by
+                   widening `<html>` instead: the common template rule
+                   `html, body { width: 100% !important }` comes later and beats a rule on `html`,
+                   as does an inline `<html style="width:100% !important">`, and either then drew
+                   the email in half its card (`HTMLPreviewScalingWrapperLayoutTests`). */
+                min-width: \(100.0 / scale)% !important;
                 min-height: 1px !important;
                 display: block !important;
             }

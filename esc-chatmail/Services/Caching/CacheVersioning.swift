@@ -105,8 +105,8 @@ enum CacheVersioning {
     /// comments outside `<style>` and `<script>` are left out (inside, `<!--` is CSS text the
     /// browser applies), and an unclosed `<!--` leaves the rest of the email in place. A
     /// wrapped document's text that cannot fit its line also breaks there now
-    /// (`HTMLDisplayWrapper`'s `overflow-wrap`). v10: the preview's widened layout is set on
-    /// `<html>` and the body fills it (`HTMLPreviewScalingWrapper`), so an email whose body has an
-    /// inline `width:100% !important` no longer fills half its card, clipped.
+    /// (`HTMLDisplayWrapper`'s `overflow-wrap`). v10: the preview's widened body width is also its
+    /// `min-width` (`HTMLPreviewScalingWrapper`), so an email whose body has an inline
+    /// `width:100% !important` no longer fills half its card, clipped.
     static let previewSnapshotRendererVersion = "snapshot-v10"
 }
