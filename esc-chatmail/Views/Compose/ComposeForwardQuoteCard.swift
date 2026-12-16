@@ -94,11 +94,13 @@ struct ComposeForwardQuoteCard: View {
                 // The appearance the HTML was built for, not the environment's: at a change
                 // of appearance the old HTML stays until the new one is built off the main
                 // actor, and given the new appearance meanwhile WebKit would reload it on
-                // the wrong background, then again (`ForwardedPreviewState.html`).
+                // the wrong background, then again (`ForwardedPreviewState.html`). An email that
+                // sets its own colors is built on a light page for a dark app too
+                // (`HTMLPreviewPage`).
                 BaseEmailWebView(
                     htmlContent: previewHTML,
                     mode: .scrollingSimplePreview,
-                    isDarkMode: previewIsDarkMode,
+                    isDarkMode: HTMLPreviewPage.isDark(previewHTML, inDarkMode: previewIsDarkMode),
                     inlineResources: inlineResources
                 )
                 .frame(height: ComposeForwardQuote.htmlBodyHeight)

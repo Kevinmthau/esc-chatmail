@@ -148,9 +148,11 @@ final class ComposeForwardedPreviewTests: XCTestCase {
         XCTAssertTrue(gate.recordedCalls.isEmpty)
     }
 
-    // Revert-check: `isDarkMode: previewIsDarkMode` in `ComposeForwardQuoteCard.messageBody`
-    // (the environment's `isDarkMode` there). HONEST SCOPE: read from source; no test mounts
-    // the sheet, so the web view's single reload is not observed.
+    // Revert-check: `previewIsDarkMode` in `ComposeForwardQuoteCard.messageBody` (the
+    // environment's `isDarkMode` there), and the `HTMLPreviewPage.isDark` around it, which gives
+    // an email that sets its own colors a light web view for its light page
+    // (`WebViewRepresentableTests` mounts one). HONEST SCOPE: read from source; no test mounts the
+    // sheet, so the web view's single reload is not observed.
     func testComposeView_drawsThePreviewWithItsOwnAppearance_andAPlaceholderAsTallAsIt() throws {
         let path = "esc-chatmail/Views/Compose/ComposeForwardQuoteCard.swift"
         let source = try repositorySource(path)
@@ -165,7 +167,11 @@ final class ComposeForwardedPreviewTests: XCTestCase {
         let appearanceArguments = webView.split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { $0.hasPrefix("isDarkMode:") }
-        XCTAssertEqual(appearanceArguments, ["isDarkMode: previewIsDarkMode,"], webView)
+        XCTAssertEqual(
+            appearanceArguments,
+            ["isDarkMode: HTMLPreviewPage.isDark(previewHTML, inDarkMode: previewIsDarkMode),"],
+            webView
+        )
 
         let preparingStart = try XCTUnwrap(section.range(of: "case .preparing:"))
         let preparingEnd = try XCTUnwrap(section.range(of: "case .plainText:"))

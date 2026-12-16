@@ -56,7 +56,8 @@ struct HTMLDisplayWrapper {
     /// Returns the wrapper fallback theme for a display purpose.
     ///
     /// Preview rendering follows the app appearance so chat cards remain readable
-    /// in dark mode. Original-email rendering deliberately returns the light theme
+    /// in dark mode, except for an email that sets colors of its own, which is wrapped with the
+    /// light theme there too (`HTMLPreviewPage`). Original-email rendering deliberately returns the light theme
     /// for both system appearances to preserve authored colors and layout intent.
     static func theme(
         isDarkMode: Bool,
@@ -87,7 +88,12 @@ struct HTMLDisplayWrapper {
     ) -> String {
         // Content is pre-sanitized by HTMLSanitizerService, so we just wrap it
         let sanitized = html
-        let theme = Self.theme(isDarkMode: isDarkMode, displayPurpose: displayPurpose)
+        // Nil where the app's appearance decides nothing: a light app, and the full reader, which
+        // is light in both.
+        let darkModePage = isDarkMode && displayPurpose == .preview
+            ? HTMLPreviewPage.inDarkMode(for: sanitized)
+            : nil
+        let theme = Self.theme(isDarkMode: isDarkMode && darkModePage != .light, displayPurpose: displayPurpose)
         let fallbackTypographyCSS = originalFallbackTypographyCSSIfNeeded(
             for: sanitized,
             displayPurpose: displayPurpose,
@@ -102,7 +108,7 @@ struct HTMLDisplayWrapper {
         if hasDoctype || hasHtmlTag {
             return wrapExistingDocument(
                 sanitized,
-                isDarkMode: isDarkMode,
+                darkModePage: darkModePage,
                 theme: theme,
                 displayPurpose: displayPurpose,
                 fallbackTypographyCSS: fallbackTypographyCSS,
@@ -113,7 +119,7 @@ struct HTMLDisplayWrapper {
         // For partial HTML (no document structure), wrap with our template
         return wrapPartialHTML(
             sanitized,
-            isDarkMode: isDarkMode,
+            darkModePage: darkModePage,
             theme: theme,
             displayPurpose: displayPurpose,
             fallbackTypographyCSS: fallbackTypographyCSS
@@ -123,7 +129,7 @@ struct HTMLDisplayWrapper {
     /// Wraps HTML that already has document structure - inject styles without breaking existing layout
     private func wrapExistingDocument(
         _ html: String,
-        isDarkMode: Bool,
+        darkModePage: HTMLPreviewPage?,
         theme: Theme,
         displayPurpose: HTMLDisplayPurpose,
         fallbackTypographyCSS: String,
@@ -132,14 +138,12 @@ struct HTMLDisplayWrapper {
         // Inject our viewport meta, CSP, and minimal styles into the existing document
         // This preserves the email's original <style> tags and media queries
 
-        // Preview is the only display purpose that gets dark-mode fallback text.
-        // Full original emails stay light-authored, including when the app is dark.
-        let shouldApplyDarkModeFallbackText = isDarkMode && displayPurpose == .preview
         let originalColorSchemeHead = colorSchemeHead(for: displayPurpose)
         let originalColorSchemeCSS = colorSchemeCSS(for: displayPurpose)
         let viewportMetaTag = viewportMetaTag(for: displayPurpose, html: html)
 
         let injectedHead = """
+        \(darkModePage == .light ? HTMLPreviewPage.lightPageMarker : "")
         \(viewportMetaTag)
         \(originalColorSchemeHead)
         \(Self.contentSecurityPolicyMetaTag)
@@ -147,13 +151,13 @@ struct HTMLDisplayWrapper {
             /* Minimal resets - don't override email's own styles */
             html {
                 -webkit-text-size-adjust: 100%;
-                background-color: \(theme.backgroundColorHex);
+                \(rootBackgroundCSS(for: darkModePage, theme: theme))
                 \(originalColorSchemeCSS)
             }
             body {
                 margin: 0;
                 padding: 8px;
-                background-color: \(theme.backgroundColorHex);
+                \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
                 /* Text that cannot fit its line breaks at the edge, as Apple Mail's does and
                    the partial template's already did. Without it one unbreakable run set the
                    page's width: a newsletter's 1,460 non-breaking spaces (2026-12-07,
@@ -173,7 +177,7 @@ struct HTMLDisplayWrapper {
                 max-width: 100%;
             }
             \(linkCSS(for: displayPurpose))
-            \(shouldApplyDarkModeFallbackText ? darkModeCSS(textColor: theme.textColorHex) : "")
+            \(darkModeCSS(for: darkModePage, textColor: theme.textColorHex))
         </style>
         """
 
@@ -202,7 +206,7 @@ struct HTMLDisplayWrapper {
         if headSerialization == .stringOnly {
             return wrapPartialHTML(
                 html,
-                isDarkMode: isDarkMode,
+                darkModePage: darkModePage,
                 theme: theme,
                 displayPurpose: displayPurpose,
                 fallbackTypographyCSS: fallbackTypographyCSS
@@ -412,14 +416,11 @@ struct HTMLDisplayWrapper {
     /// Wraps partial HTML (no document structure) with our full template
     private func wrapPartialHTML(
         _ html: String,
-        isDarkMode: Bool,
+        darkModePage: HTMLPreviewPage?,
         theme: Theme,
         displayPurpose: HTMLDisplayPurpose,
         fallbackTypographyCSS: String
     ) -> String {
-        // Preview is the only display purpose that gets dark-mode fallback text.
-        // Full original emails stay light-authored, including when the app is dark.
-        let shouldApplyDarkModeFallbackText = isDarkMode && displayPurpose == .preview
         let originalColorSchemeHead = colorSchemeHead(for: displayPurpose)
         let originalColorSchemeCSS = colorSchemeCSS(for: displayPurpose)
         let viewportMetaTag = viewportMetaTag(for: displayPurpose, html: html)
@@ -429,6 +430,7 @@ struct HTMLDisplayWrapper {
         <html>
         <head>
             <meta charset="UTF-8">
+            \(darkModePage == .light ? HTMLPreviewPage.lightPageMarker : "")
             \(viewportMetaTag)
             \(originalColorSchemeHead)
             \(Self.contentSecurityPolicyMetaTag)
@@ -438,12 +440,12 @@ struct HTMLDisplayWrapper {
                 }
                 html {
                     -webkit-text-size-adjust: 100%;
-                    background-color: \(theme.backgroundColorHex);
+                    \(rootBackgroundCSS(for: darkModePage, theme: theme))
                     \(originalColorSchemeCSS)
                 }
                 body {
                     color: \(theme.textColorHex);
-                    background-color: \(theme.backgroundColorHex);
+                    \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
                     padding: 8px;
                     margin: 0;
                     word-wrap: break-word;
@@ -469,7 +471,7 @@ struct HTMLDisplayWrapper {
                 td, th {
                     vertical-align: top;
                 }
-                \(shouldApplyDarkModeFallbackText ? darkModeCSS(textColor: theme.textColorHex) : "")
+                \(darkModeCSS(for: darkModePage, textColor: theme.textColorHex))
             </style>
         </head>
         <body>
@@ -583,21 +585,65 @@ struct HTMLDisplayWrapper {
         """
     }
 
-    /// Preview-only dark-mode fallback text.
+    /// The root's own background, left out in dark mode for an email that sets colors: the body's
+    /// then fills the whole card, as it does in a browser, and not only as far as a short email
+    /// reaches. An email authored dark would otherwise end in a band of the light page.
     ///
-    /// This intentionally targets common unstyled elements and avoids elements
-    /// with inline colors so authored color choices survive where possible.
-    private func darkModeCSS(textColor: String) -> String {
-        return """
-        /* Dark mode: only override text color if not already specified */
-        p:not([style*="color"]),
-        span:not([style*="color"]),
-        div:not([style*="color"]),
-        td:not([style*="color"]),
-        th:not([style*="color"]),
-        li:not([style*="color"]) {
+    /// On the dark page it beats the email's own rules: that email sets no color, and an old CSS
+    /// reset that clears `html` and `body` left its light text on the white behind a snapshot.
+    private func rootBackgroundCSS(for darkModePage: HTMLPreviewPage?, theme: Theme) -> String {
+        switch darkModePage {
+        case .light, .darkWithOwnStyles:
+            return ""
+        case .dark:
+            return "background-color: \(theme.backgroundColorHex) !important;"
+        case nil:
+            return "background-color: \(theme.backgroundColorHex);"
+        }
+    }
+
+    /// The body's own background, left out on the light page of a dark app where the email gives
+    /// its page one: this rule beats a `bgcolor` attribute and covers a background on `html`, so
+    /// an email authored dark that way was white text on the light page.
+    private func bodyBackgroundCSS(for darkModePage: HTMLPreviewPage?, html: String, theme: Theme) -> String {
+        guard darkModePage == .light, HTMLPreviewPage.setsPageBackground(html) else {
+            return "background-color: \(theme.backgroundColorHex);"
+        }
+        return ""
+    }
+
+    /// The text color of a preview in dark mode (`HTMLPreviewPage`).
+    private func darkModeCSS(for darkModePage: HTMLPreviewPage?, textColor: String) -> String {
+        // A default the email's own rules beat, for text in any element or in none. Tables in a
+        // document with no doctype do not inherit the body's color by themselves.
+        let inheritedText = """
+        body {
             color: \(textColor);
         }
+        table {
+            color: inherit;
+        }
         """
+        switch darkModePage {
+        case .dark:
+            // Only for an email that sets no color anywhere: this beats a color set on an
+            // element's parent, which it would inherit, and one set by a class.
+            return """
+            \(inheritedText)
+            /* Dark mode: only override text color if not already specified */
+            p:not([style*="color"]),
+            span:not([style*="color"]),
+            div:not([style*="color"]),
+            td:not([style*="color"]),
+            th:not([style*="color"]),
+            li:not([style*="color"]) {
+                color: \(textColor);
+            }
+            """
+        case .darkWithOwnStyles:
+            return inheritedText
+        case .light, nil:
+            return ""
+        }
     }
 }

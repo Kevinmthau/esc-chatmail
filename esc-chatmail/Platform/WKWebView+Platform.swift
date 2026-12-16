@@ -15,9 +15,14 @@ import WebKit
 extension WKWebView {
     /// Forces the web view light or dark, or lets it follow its surroundings. CSS
     /// `prefers-color-scheme` follows on both platforms.
+    ///
+    /// On iOS the traits are updated at once: a web view in no window (a preview snapshot's) is
+    /// never sent the change, and drew every email for the system's appearance, whichever it was
+    /// asked for (measured on iOS 27.0, 2026-12-16; `HTMLPreviewPageRenderTests`).
     func applyInterfaceStyle(_ style: PlatformInterfaceStyle) {
         #if canImport(UIKit)
         overrideUserInterfaceStyle = style
+        updateTraitsIfNeeded()
         #elseif canImport(AppKit)
         appearance = style.appearance
         #endif
@@ -28,8 +33,9 @@ extension WKWebView {
     /// On iOS the view is also made non-opaque, so `.clear` shows whatever is behind it. On the
     /// Mac only `underPageBackgroundColor` is set: the page itself stays opaque white, because
     /// only the private `drawsBackground` key makes a Mac web view see-through, and the app
-    /// avoids private API. That costs nothing today: the HTML wrapper paints a theme color over
-    /// every preview and the full reader, and the one see-through case (`BaseEmailWebView`'s
+    /// avoids private API. That costs little: the HTML wrapper paints a theme color over every
+    /// preview and the full reader but a light page whose email clears its own background, which
+    /// shows that white (`HTMLDisplayWrapper.bodyBackgroundCSS`), and the one see-through case (`BaseEmailWebView`'s
     /// `.simplePreview` with no `isDarkMode`) has no caller, since compose passes its theme.
     func applyNativeBackgroundColor(_ color: PlatformColor) {
         #if canImport(UIKit)

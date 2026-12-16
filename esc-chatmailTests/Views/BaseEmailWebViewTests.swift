@@ -287,10 +287,10 @@ final class BaseEmailWebViewTests: XCTestCase {
         XCTAssertFalse(EmailWebViewMode.simplePreview.scrollsInsideItsFrame)
     }
 
-    func testModeUserInterfaceStyleLeavesPreviewsUnspecified() {
-        XCTAssertEqual(EmailWebViewMode.scaledPreview(scale: 0.5).webViewUserInterfaceStyle, .unspecified)
-        XCTAssertEqual(EmailWebViewMode.simplePreview.webViewUserInterfaceStyle, .unspecified)
-        XCTAssertEqual(EmailWebViewMode.scrollingSimplePreview.webViewUserInterfaceStyle, .unspecified)
+    func testUserInterfaceStyle_isThePagesOwn() {
+        XCTAssertEqual(makeWebView(message: nil, isDarkMode: true).userInterfaceStyle, .dark)
+        XCTAssertEqual(makeWebView(message: nil, isDarkMode: false).userInterfaceStyle, .light)
+        XCTAssertEqual(makeWebView(message: nil, isDarkMode: nil).userInterfaceStyle, .unspecified)
     }
 
     private func makeWebView(

@@ -119,6 +119,9 @@ struct EmailPreviewSnapshotView: View {
             ProgressView()
                 .controlSize(.small)
         }
+        // The page's appearance, as the fill is chosen by: in a dark app a light card would
+        // otherwise follow a dark placeholder.
+        .environment(\.colorScheme, isDarkMode ? .dark : .light)
     }
 
     private func loadIdentity(for width: CGFloat) -> String {

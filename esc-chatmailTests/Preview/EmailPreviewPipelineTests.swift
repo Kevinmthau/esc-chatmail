@@ -822,6 +822,73 @@ final class EmailPreviewPipelineTests: XCTestCase {
         XCTAssertFalse(secondPayload.previewCacheKey.contains("plainText:"))
     }
 
+    /// In a dark app the payload carries the appearance of the page its HTML was given, which the
+    /// web view takes: light for an email that sets its own colors, dark for one that sets none
+    /// and for the app's own page of a plain-text body, whose quotes it styles for both.
+    ///
+    /// Revert-checks: `isDarkMode: request.isDarkMode` in place of `HTMLPreviewPage.isDark` for
+    /// the main payload and for the fallback's, and the `plainTextStylesID` line in
+    /// `HTMLPreviewPage.inDarkMode(for:)`.
+    func testLoadPreview_darkMode_payloadTakesThePagesAppearance() async throws {
+        // With no preview source the pipeline takes its fallback, which loads the HTML itself.
+        let fallbackPipeline = EmailPreviewPipeline(
+            previewSourceLoader: NoEmailPreviewSourceLoader(),
+            htmlContentLoader: HTMLContentLoader(
+                contentHandler: contentHandler,
+                sanitizer: .shared,
+                recoveryService: NoopHTMLContentRecoverer()
+            ),
+            renderedMessageCache: renderedMessageCache
+        )
+        func payload(
+            html: String?,
+            bodyText: String? = nil,
+            from pipeline: EmailPreviewPipeline
+        ) async throws -> HTMLPreviewPayload {
+            let messageId = "preview-pipeline-page-\(UUID().uuidString)"
+            defer { contentHandler.deleteHTML(for: messageId) }
+            if let html { _ = contentHandler.saveHTML(html, for: messageId) }
+            let preview = await pipeline.loadPreview(request: EmailPreviewPipelineRequest(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                bodyText: bodyText,
+                cleanedSnippet: nil,
+                senderName: "A Sender",
+                senderEmail: "sender@example.com",
+                subject: "Hello",
+                isNewsletter: false,
+                isForwardedEmail: true,
+                cleanupMode: .none,
+                isDarkMode: true
+            ))
+            var payload: HTMLPreviewPayload?
+            if case .html(let value) = preview { payload = value }
+            return try XCTUnwrap(payload, "Expected an HTML preview, got \(String(describing: preview))")
+        }
+
+        for source in [pipeline!, fallbackPipeline] {
+            let authored = try await payload(
+                html: "<html><body style=\"color:#111\"><p>Your statement is ready.</p></body></html>",
+                from: source
+            )
+            XCTAssertFalse(authored.isDarkMode)
+
+            let unstyled = try await payload(
+                html: "<html><body><p>Your statement is ready.</p></body></html>",
+                from: source
+            )
+            XCTAssertTrue(unstyled.isDarkMode)
+        }
+
+        let plain = try await payload(
+            html: nil,
+            bodyText: "Thanks, got it.\n\nOn Dec 10, 2026, at 8:41 PM, A Sender <sender@example.com> wrote:\n> Your statement is ready.",
+            from: pipeline
+        )
+        XCTAssertTrue(plain.html.contains("esc-plain-text-styles"))
+        XCTAssertTrue(plain.isDarkMode)
+    }
+
     /// Revert-check: the `.reservationSummary` step in `EmailPreviewPipeline.buildPreview`.
     func testLoadPreview_reservationRoutedAsCalendarEvent_buildsReservationSummaryCard() async throws {
         let preview = try await loadReservationFixturePreview(isLikelyCalendarInvite: true)
@@ -1182,6 +1249,19 @@ final class EmailPreviewPipelineTests: XCTestCase {
 
 private struct NoopHTMLContentRecoverer: HTMLContentRecovering {
     func recoverHTMLContent(messageId: String) async -> String? {
+        nil
+    }
+}
+
+private struct NoEmailPreviewSourceLoader: EmailPreviewSourceLoading {
+    func loadPreviewSource(
+        messageId: String,
+        bodyStorageURI: String?,
+        bodyText: String?,
+        senderEmail: String?,
+        subject: String?,
+        allowRecovery: Bool
+    ) async -> EmailPreviewSource? {
         nil
     }
 }

@@ -162,7 +162,6 @@ final class HTMLDisplayWrapperTests: XCTestCase {
 
     func testWrapHTMLForDisplay_darkPreviewAppliesFallbackTextCSSOnlyForPreview() {
         let html = """
-        <p style="color: #123456;">Authored color survives</p>
         <p>Fallback color can adapt</p>
         """
 
@@ -172,11 +171,26 @@ final class HTMLDisplayWrapperTests: XCTestCase {
 
         XCTAssertTrue(darkPreview.contains(#"p:not([style*="color"])"#))
         XCTAssertTrue(darkPreview.contains("color: #ffffff"))
-        XCTAssertTrue(darkPreview.contains("color: #123456;"))
         XCTAssertFalse(lightPreview.contains(#"p:not([style*="color"])"#))
         XCTAssertFalse(darkOriginal.contains(#"p:not([style*="color"])"#))
         XCTAssertTrue(darkOriginal.contains("background-color: #ffffff"))
         XCTAssertFalse(darkOriginal.contains("background-color: #1c1c1e"))
+    }
+
+    /// An email that sets a color is drawn on the light page it was designed for, and no text of
+    /// it is recolored: `#123456` on the dark page was about 1.4:1 (`HTMLPreviewPage`).
+    func testWrapHTMLForDisplay_darkPreviewOfAuthoredColors_keepsThemOnTheLightPage() {
+        let html = """
+        <p style="color: #123456;">Authored color survives</p>
+        <p>Uncolored text goes with it</p>
+        """
+
+        let darkPreview = sut.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .preview)
+
+        XCTAssertTrue(darkPreview.contains("color: #123456;"))
+        XCTAssertTrue(darkPreview.contains("background-color: #f2f2f7;"))
+        XCTAssertFalse(darkPreview.contains(#"p:not([style*="color"])"#))
+        XCTAssertFalse(darkPreview.contains("#ffffff"))
     }
 
     func testWrapHTMLForDisplay_existingDocument_darkPreviewUsesReadableFallbackStyling() {

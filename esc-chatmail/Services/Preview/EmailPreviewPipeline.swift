@@ -31,6 +31,8 @@ struct HTMLPreviewPayload: Equatable, Sendable {
     var htmlStorageIdentity: ObjectIdentifier { ObjectIdentifier(storageIdentity) }
     let html: String
     let previewCacheKey: String
+    /// The appearance of the page in `html` (`HTMLPreviewPage.isDark`), which the web view that
+    /// loads it takes: light in a dark app for an email that sets its own colors.
     let isDarkMode: Bool
     /// What the snapshot view and its render read off `html`, computed where the payload is made,
     /// off the main actor (`EmailPreviewPipeline.loadPreview`), instead of at every body evaluation
@@ -364,7 +366,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                     isDarkMode: request.isDarkMode,
                     cleanupMode: request.cleanupMode
                 ),
-                isDarkMode: request.isDarkMode
+                isDarkMode: HTMLPreviewPage.isDark(previewHTML, inDarkMode: request.isDarkMode)
             )
         }) else {
             // As in `loadPreview`: a cancelled render-model producer's nil is no lack of HTML, and
@@ -512,7 +514,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                     isDarkMode: request.isDarkMode,
                     cleanupMode: request.cleanupMode
                 ),
-                isDarkMode: request.isDarkMode
+                isDarkMode: HTMLPreviewPage.isDark(html, inDarkMode: request.isDarkMode)
             )
         )
     }
