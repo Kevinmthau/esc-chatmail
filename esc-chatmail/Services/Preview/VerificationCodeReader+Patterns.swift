@@ -20,8 +20,11 @@ extension VerificationCodeReader {
     static let codeName = regex(names)
     /// "your sign-in code", "your Example login code".
     static let ownStrongName = regex(#"(?i:\byour )(?:[\w.&'-]{1,20} ){0,3}?"# + strongNames)
-    /// "is your code", "Your code expires in …", on the line under a code.
-    static let openingOwnCode = regex(#"^(?i:is (?:your|the)|your|this|the) "#)
+    /// "is your code", "This code expires in …", on the line under a code; not "Your code is in the
+    /// app", under a number that is something else.
+    static let openingOwnCode = regex(
+        #"^(?i)(?:is (?:your|the) |(?:your|this|the) [^.!?]{0,60}?\b(?:expires?|works|is valid|is good|can only)\b)"#
+    )
     static let anyCodeWord = regex(#"(?i)\b(?:(?:pass)?code|(?:one|single)[^a-z]{1,8}(?:time|use)[^a-z]{1,8}password|otp|pin)\b"#)
 
     // MARK: - A code's shape
@@ -76,7 +79,7 @@ extension VerificationCodeReader {
     )
 
     /// Between "code" and what follows, words that give the value to something else.
-    static let otherThing = regex(#"(?i)\b(?:order|ticket|case|phone|call|text|sms|until|expir[a-z]{0,6}|valid|extension|ext|zip|year|reference|ref)\b"#)
+    static let otherThing = regex(#"(?i)\b(?:order|request|ticket|case|phone|call|text|sms|until|expir[a-z]{0,6}|valid|extension|ext|zip|year|reference|ref)\b"#)
     static let otherThingBeforeColon = regex(#"(?i)\b(?:ending(?: in| with)?|number|no|id|at|for (?:the |your )?(?:account|user|username|device))$"#)
     /// A sentence that names a code and gives none: a warning, or where one was sent.
     static let noAnnouncement = regex(
@@ -100,7 +103,7 @@ extension VerificationCodeReader {
     ]
     /// What else in such an email works for a while.
     static let otherOwner = regex(
-        #"(?i)\b(?:links?|buttons?|team|support|offers?|sale|deal|trial|stores?|office|agents?|staff|we|we're|sessions?|invitation|tickets?|subscription|password reset)\b"#
+        #"(?i)\b(?:links?|buttons?|team|support|offers?|sale|deal|trial|stores?|office|agents?|staff|we|we're|sessions?|invitation|tickets?|subscription|cancellation|password reset)\b"#
     )
 
     /// What automated mail says to someone who did not ask for the code.
@@ -119,7 +122,7 @@ extension VerificationCodeReader {
     /// A person writing. "I didn't request this" is a button in such mail.
     static let personalWords = regex(
         #"\bI(?:'m|'ll|'ve|'d)\b|\bI (?!did\b|didn't\b|do\b|don't\b|am not\b|never\b)[a-z]{2,}"#
-            + #"|(?i:\b(?:see you|love you|talk soon|call me|let me know|thanks so much|lol|mum|mom|dad|xoxo)\b)"#
+            + #"|(?i:\b(?:see you (?:at|on|then|there|later|tomorrow|tonight)|love you|talk soon|call me|let me know|thanks so much|lol|mum|mom|dad|xoxo)\b)"#
     )
 
     static let signInWords = regex(#"(?i)\b(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b"#)

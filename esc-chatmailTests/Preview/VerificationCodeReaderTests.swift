@@ -23,13 +23,21 @@ final class VerificationCodeReaderTests: XCTestCase {
             ("Login with your one-time code\n482913\nIf you didn't try to login, you can safely ignore this email.", "482913"),
             ("Here's your one-time code to sign in: 48291377\nIt will expire in 30 minutes. We'll never call to ask for it.", "48291377"),
             ("To authenticate, please use the following One Time Password (OTP):\n482913\n"
-                + "Do not share this OTP with anyone. Customer service will never ask you for it.", "482913"),
+                + "Do not share this OTP with anyone. Customer service will never ask you for it. We hope to see you again soon.", "482913"),
             ("Press the button to sign in, or enter a code instead: 482913. It expires in 5 minutes. Sign in safely.", "482913"),
             ("Your one-time passcode is 482913 for your purchase of $42.10 at Example. It expires in 10 minutes.", "482913")
         ]
         for (text, code) in cases {
             XCTAssertEqual(read(subject: nil, text)?.code, code, text)
         }
+    }
+
+    /// The line under a code can name it too.
+    ///
+    /// Revert-check: the step for the line after the code in `announcement(above:in:)`.
+    func testReading_codeNamedByTheLineUnderIt_isRead() {
+        XCTAssertEqual(read(subject: nil, "Example\n482913\nThis verification code expires in 10 minutes.")?.code, "482913")
+        XCTAssertEqual(read(subject: nil, "Example\n482913\nis your login code. It works for 10 minutes.")?.code, "482913")
     }
 
     /// Revert-check: the standalone-line step in `VerificationCodeReader.candidates`.
@@ -216,6 +224,7 @@ final class VerificationCodeReaderTests: XCTestCase {
             "Didn't get your verification code? Text HELP to: 48291\nIt expires in 10 minutes.",
             "Your verification code for order: 48291\nIt expires in 10 minutes.",
             "Here's the login code for user: kevin123\nIt expires in 10 minutes.",
+            "48291377\nYour verification code is shown in the app. It expires in 10 minutes.",
             "We sent a verification code to the phone number ending in:\n4471\nIt expires in 10 minutes.",
             "Never share your verification code.\n94107\nIt expires in 10 minutes.",
             "Enter your verification code for the card ending\n4471\nIt expires in 10 minutes.",
@@ -242,6 +251,7 @@ final class VerificationCodeReaderTests: XCTestCase {
             "Your verification code is a1b2 c3d4." + notice,
             "Your verification code is 4829 - 1377." + notice,
             "Your verification code:\n4829\n1377\n" + notice,
+            "Your verification code:\n4\n8\n2\n9\n-\n1\n3\n7\n7\n" + notice,
             "Your verification code is 123 456 789." + notice,
             "Your verification code is 4829\u{B7}1377." + notice,
             "123 456 789 is your verification code." + notice,

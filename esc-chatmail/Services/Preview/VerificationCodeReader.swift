@@ -84,7 +84,7 @@ enum VerificationCodeReader {
         guard matches(anyCodeWord, in: approximateText) else { return false }
         // "verification&nbsp;code", "didn&#39;t", and the "didn&#x27;t" the decoder has no entry for.
         let text = plainSeparators(HTMLEntityDecoder.decode(
-            approximateText.replacingOccurrences(of: "&#x27;", with: "'", options: .caseInsensitive)
+            approximateText.replacingOccurrences(of: "&#x(?:27|2019);", with: "'", options: [.regularExpression, .caseInsensitive])
         ))
         return matches(lifetimePattern, in: text) || matches(requestDisclaimer, in: text) || matches(shareWarning, in: text)
     }
@@ -257,7 +257,9 @@ enum VerificationCodeReader {
             while end < lines.count, lines[end].count == 1, isCodeCharacter(lines[end]) { end += 1 }
             if end > index {
                 let joined = lines[index..<end].joined()
-                if (4...8).contains(joined.count), joined.contains(where: \.isNumber) {
+                // Boxes in two groups with a dash between: neither group is the code.
+                let isHalf = (end < lines.count && lines[end] == "-") || (index > 0 && lines[index - 1] == "-")
+                if !isHalf, (4...8).contains(joined.count), joined.contains(where: \.isNumber) {
                     codes.append(StandaloneCode(code: joined, lines: index..<end, isLettersOnly: false))
                 }
                 index = end
