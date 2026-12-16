@@ -34,9 +34,10 @@ extension WKWebView {
     /// Mac only `underPageBackgroundColor` is set: the page itself stays opaque white, because
     /// only the private `drawsBackground` key makes a Mac web view see-through, and the app
     /// avoids private API. That costs little: the HTML wrapper paints a theme color over every
-    /// preview and the full reader but a light page whose email clears its own background, which
-    /// shows that white (`HTMLDisplayWrapper.bodyBackgroundCSS`), and the one see-through case (`BaseEmailWebView`'s
-    /// `.simplePreview` with no `isDarkMode`) has no caller, since compose passes its theme.
+    /// preview and the full reader but a light page that is left to the email
+    /// (`HTMLDisplayWrapper.rootBackgroundCSS`), which shows that white where the email paints
+    /// none, and the one see-through case (`BaseEmailWebView`'s `.simplePreview` with no
+    /// `isDarkMode`) has no caller, since compose passes its theme.
     func applyNativeBackgroundColor(_ color: PlatformColor) {
         #if canImport(UIKit)
         isOpaque = false

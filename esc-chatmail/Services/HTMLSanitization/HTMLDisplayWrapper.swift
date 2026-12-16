@@ -94,6 +94,8 @@ struct HTMLDisplayWrapper {
             ? HTMLPreviewPage.inDarkMode(for: sanitized)
             : nil
         let theme = Self.theme(isDarkMode: isDarkMode && darkModePage != .light, displayPurpose: displayPurpose)
+        // On every light page: a preview's in either appearance, and the reader's.
+        let keepsEmailPage = (darkModePage ?? .light) == .light && HTMLPreviewPage.setsPageBackground(sanitized)
         let fallbackTypographyCSS = originalFallbackTypographyCSSIfNeeded(
             for: sanitized,
             displayPurpose: displayPurpose,
@@ -109,6 +111,7 @@ struct HTMLDisplayWrapper {
             return wrapExistingDocument(
                 sanitized,
                 darkModePage: darkModePage,
+                keepsEmailPage: keepsEmailPage,
                 theme: theme,
                 displayPurpose: displayPurpose,
                 fallbackTypographyCSS: fallbackTypographyCSS,
@@ -120,6 +123,7 @@ struct HTMLDisplayWrapper {
         return wrapPartialHTML(
             sanitized,
             darkModePage: darkModePage,
+            keepsEmailPage: keepsEmailPage,
             theme: theme,
             displayPurpose: displayPurpose,
             fallbackTypographyCSS: fallbackTypographyCSS
@@ -130,6 +134,7 @@ struct HTMLDisplayWrapper {
     private func wrapExistingDocument(
         _ html: String,
         darkModePage: HTMLPreviewPage?,
+        keepsEmailPage: Bool,
         theme: Theme,
         displayPurpose: HTMLDisplayPurpose,
         fallbackTypographyCSS: String,
@@ -151,13 +156,13 @@ struct HTMLDisplayWrapper {
             /* Minimal resets - don't override email's own styles */
             html {
                 -webkit-text-size-adjust: 100%;
-                \(rootBackgroundCSS(for: darkModePage, theme: theme))
+                \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, theme: theme))
                 \(originalColorSchemeCSS)
             }
             body {
                 margin: 0;
                 padding: 8px;
-                \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
+                \(keepsEmailPage ? "" : "background-color: \(theme.backgroundColorHex);")
                 /* Text that cannot fit its line breaks at the edge, as Apple Mail's does and
                    the partial template's already did. Without it one unbreakable run set the
                    page's width: a newsletter's 1,460 non-breaking spaces (2026-12-07,
@@ -207,6 +212,7 @@ struct HTMLDisplayWrapper {
             return wrapPartialHTML(
                 html,
                 darkModePage: darkModePage,
+                keepsEmailPage: keepsEmailPage,
                 theme: theme,
                 displayPurpose: displayPurpose,
                 fallbackTypographyCSS: fallbackTypographyCSS
@@ -417,6 +423,7 @@ struct HTMLDisplayWrapper {
     private func wrapPartialHTML(
         _ html: String,
         darkModePage: HTMLPreviewPage?,
+        keepsEmailPage: Bool,
         theme: Theme,
         displayPurpose: HTMLDisplayPurpose,
         fallbackTypographyCSS: String
@@ -440,12 +447,12 @@ struct HTMLDisplayWrapper {
                 }
                 html {
                     -webkit-text-size-adjust: 100%;
-                    \(rootBackgroundCSS(for: darkModePage, theme: theme))
+                    \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, theme: theme))
                     \(originalColorSchemeCSS)
                 }
                 body {
-                    color: \(theme.textColorHex);
-                    \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
+                    \(keepsEmailPage ? "" : "color: \(theme.textColorHex);")
+                    \(keepsEmailPage ? "" : "background-color: \(theme.backgroundColorHex);")
                     padding: 8px;
                     margin: 0;
                     word-wrap: break-word;
@@ -585,31 +592,27 @@ struct HTMLDisplayWrapper {
         """
     }
 
-    /// The root's own background, left out in dark mode for an email that sets colors: the body's
-    /// then fills the whole card, as it does in a browser, and not only as far as a short email
-    /// reaches. An email authored dark would otherwise end in a band of the light page.
+    /// The root's own background. Left out where the email gives its page one (`keepsEmailPage`),
+    /// and in dark mode for any email that sets colors: the body's then fills the whole card or
+    /// screen, as it does in a browser, and not only as far as a short email reaches. An email
+    /// authored dark would otherwise end in a band of the light page.
+    ///
+    /// `keepsEmailPage` leaves the body's background out too, and the partial template's text
+    /// color. A rule of ours beats a `bgcolor` or `text` attribute, and one for `body` covers a
+    /// background on `html` and stops a color set there: `<body bgcolor="#000000" text="#ffffff">`
+    /// was white text on the light page, and black on black with the background alone left out.
     ///
     /// On the dark page it beats the email's own rules: that email sets no color, and an old CSS
     /// reset that clears `html` and `body` left its light text on the white behind a snapshot.
-    private func rootBackgroundCSS(for darkModePage: HTMLPreviewPage?, theme: Theme) -> String {
+    private func rootBackgroundCSS(for darkModePage: HTMLPreviewPage?, keepsEmailPage: Bool, theme: Theme) -> String {
         switch darkModePage {
         case .light, .darkWithOwnStyles:
             return ""
         case .dark:
             return "background-color: \(theme.backgroundColorHex) !important;"
         case nil:
-            return "background-color: \(theme.backgroundColorHex);"
+            return keepsEmailPage ? "" : "background-color: \(theme.backgroundColorHex);"
         }
-    }
-
-    /// The body's own background, left out on the light page of a dark app where the email gives
-    /// its page one: this rule beats a `bgcolor` attribute and covers a background on `html`, so
-    /// an email authored dark that way was white text on the light page.
-    private func bodyBackgroundCSS(for darkModePage: HTMLPreviewPage?, html: String, theme: Theme) -> String {
-        guard darkModePage == .light, HTMLPreviewPage.setsPageBackground(html) else {
-            return "background-color: \(theme.backgroundColorHex);"
-        }
-        return ""
     }
 
     /// The text color of a preview in dark mode (`HTMLPreviewPage`).
