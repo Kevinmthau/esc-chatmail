@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The text sizes, the date tile and the padding of the chat's cards, as a value: the email
 /// preview cards (calendar invite, reservation, newsletter, transactional, deploy, building
-/// notification, shared link), the
+/// notification, shared link, verification code), the
 /// forwarded-message card, the shared-document cards, the "Open original email" fallback and
 /// the attachment cards (document, PDF, video).
 ///
@@ -46,7 +46,7 @@ struct EmailPreviewCardMetrics: Equatable {
     /// The source line in a card's header, a status or action capsule, a timestamp, a
     /// forwarded message's recipients, and the plain shared-link card's address.
     let labelSize: CGFloat
-    /// The amount on a transactional card.
+    /// The amount on a transactional card, and the code on a verification code's.
     let amountSize: CGFloat
     /// The title of a shared-file card, which reserves two lines of it.
     let linkTitleSize: CGFloat

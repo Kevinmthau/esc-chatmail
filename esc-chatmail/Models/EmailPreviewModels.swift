@@ -282,3 +282,19 @@ struct SharedLinkPreviewModel: Equatable, Sendable {
     /// What the sender wrote above the shared page, if anything.
     let note: String?
 }
+
+/// A sign-in or verification code an automated email was sent to deliver, as its card shows it.
+/// Built by `VerificationCodePreviewBuilder`.
+struct VerificationCodePreviewModel: Equatable, Sendable {
+    /// What the email calls the code: "Sign-in code".
+    let title: String
+    /// The code as the email writes it: "482913", "123 456", "ABC-DEF".
+    let code: String
+    /// What Copy puts on the clipboard: the code without the spaces that only group it
+    /// (`VerificationCodeReader.pasteForm`).
+    let copyText: String
+    /// "Works for 10 minutes", where the email says.
+    let lifetime: String?
+    /// The sender's name, else the domain the email came from.
+    let sourceLabel: String?
+}

@@ -64,6 +64,11 @@ struct EmailContentSection: View {
     /// The bubble's count of changes to the message's HTML source on disk
     /// (`MessageBubbleViewModel.sourceRevision`), which both task keys carry.
     private let sourceRevision: Int
+    /// The row's VoiceOver prefix where this section leads the row (`MessageRowAccessibilityPolicy`),
+    /// nil where something above it does. Said by the section and not by a modifier around it,
+    /// because a verification code's card is two controls and only its first may say it.
+    private let accessibilityPrefix: String?
+    private let copyText: @MainActor (String) -> Void
     private let loadPreview: @MainActor (EmailPreviewPipelineRequest) async -> EmailPreviewRenderModel?
     private let heightMemo: EmailPreviewCardHeightMemo
     private let snapshotCache: EmailPreviewSnapshotCache
@@ -78,6 +83,8 @@ struct EmailContentSection: View {
         fullEmailOpener: any FullEmailOpening,
         sourceRevision: Int,
         transcriptWidth: CGFloat = 0,
+        accessibilityPrefix: String? = nil,
+        copyText: @escaping @MainActor (String) -> Void = { PlatformPasteboard.copy($0) },
         heightMemo: EmailPreviewCardHeightMemo? = nil,
         snapshotCache: EmailPreviewSnapshotCache = .shared,
         snapshotCacheLookup: EmailPreviewSnapshotView.CacheLookup? = nil,
@@ -101,6 +108,8 @@ struct EmailContentSection: View {
         self.originalEmailSourceWarmer = originalEmailSourceWarmer
         self.fullEmailOpener = fullEmailOpener
         self.sourceRevision = sourceRevision
+        self.accessibilityPrefix = accessibilityPrefix
+        self.copyText = copyText
     }
 
     private var loadKey: EmailContentSectionLoadKey {
@@ -154,12 +163,14 @@ struct EmailContentSection: View {
                         .clipped()
                 }
                 .buttonStyle(.plain)
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
             } else {
                 // Fallback when no HTML content available
                 // (EmailContentFallback is already tappable, no extra button needed)
                 EmailContentFallback(subject: message.subject) {
                     onOpenFullMessage(.debugOrFallback)
                 }
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
                 .background(GeometryReader { geometry in
                     Color.clear.preference(key: EmailPreviewCardHeightPreference.self, value: geometry.size.height)
                 })
@@ -310,7 +321,26 @@ struct EmailContentSection: View {
 
     @ViewBuilder
     private func previewView(for renderedPreview: EmailPreviewRenderModel) -> some View {
+        if case .verificationCode(let model) = renderedPreview {
+            VerificationCodePreviewCard(
+                model: model,
+                accessibilityPrefix: accessibilityPrefix,
+                onOpen: { openPreviewCard(renderedPreview) },
+                copyText: copyText
+            )
+        } else {
+            openingCard(for: renderedPreview)
+                .modifier(MessageRowAccessibilityLabel(prefix: accessibilityPrefix))
+        }
+    }
+
+    /// A card that is one button, which opens the original: every card but a verification code's.
+    @ViewBuilder
+    private func openingCard(for renderedPreview: EmailPreviewRenderModel) -> some View {
         switch renderedPreview {
+        case .verificationCode:
+            // `previewView(for:)` draws it: it holds two buttons.
+            EmptyView()
         case .calendarInvite(let model):
             Button {
                 openPreviewCard(renderedPreview)
@@ -391,7 +421,8 @@ struct EmailContentSection: View {
         switch renderedPreview {
         case .newsletter:
             return true
-        case .calendarInvite, .reservationSummary, .transactional, .netlifyDeploy, .buildingNotification, .sharedLink, .html:
+        case .calendarInvite, .reservationSummary, .transactional, .netlifyDeploy, .buildingNotification, .sharedLink,
+             .verificationCode, .html:
             return false
         }
     }

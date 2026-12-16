@@ -60,6 +60,16 @@ enum RichContentClassifier {
         // footer does not force the card. The greeting has to open a line: "say hello
         // Kevin" in a sentence is not one, and must not hide an `<article>`.
         let textContent = approximateTextContent(from: htmlForAnalysis)
+
+        // An email that delivers a sign-in code shows it on a card with a Copy button
+        // (`VerificationCodePreviewBuilder`), however little it says: most say less than the 200
+        // characters the rules below want, and "Hi Kevin, … just reply to this email" around a
+        // code is no letter. Asks the reader the card asks, which wants automated mail's own
+        // words, so a person passing on a code keeps their bubble.
+        if VerificationCodePreviewBuilder.isCodeMail(html: htmlForAnalysis, approximateText: textContent) {
+            return true
+        }
+
         if !hasNewsletterIndicators && isPersonalCoverLetter(html: htmlForAnalysis) {
             return false
         }
