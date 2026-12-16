@@ -123,10 +123,12 @@ struct VerificationCodePreviewCard: View {
 
             HStack(spacing: 4) {
                 Image(systemName: showsCopied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(showsCopied ? Color.green : Color.blue)
+                // The word in green was about 1.7:1 on this field in light mode.
                 Text(showsCopied ? "Copied" : "Copy")
+                    .foregroundStyle(showsCopied ? Color.primary : Color.blue)
             }
             .font(metrics.font(\.detailSize, .semibold))
-            .foregroundStyle(showsCopied ? Color.green : Color.blue)
             .lineLimit(1)
             .fixedSize()
         }

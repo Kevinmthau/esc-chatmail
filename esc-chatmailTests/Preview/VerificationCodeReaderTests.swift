@@ -9,6 +9,26 @@ import XCTest
 final class VerificationCodeReaderTests: XCTestCase {
     // MARK: - Codes
 
+    /// How senders commonly lay these out: a heading, a sentence, the code on its own line, a
+    /// notice. Written from memory of the wording, not captured.
+    func testReading_commonLayouts_giveTheirCode() {
+        let cases: [(text: String, code: String)] = [
+            ("A sign in attempt requires further verification.\nDevice: Chrome on macOS\nVerification code: 482913\n"
+                + "If you did not attempt to sign in to your account, your password may be compromised.", "482913"),
+            ("The verification code you need to access your account is:\n482913\n"
+                + "If you did not request this code, someone else may be trying to access it.", "482913"),
+            ("We received your request for a single-use code.\nYour single-use code is: 4829137\nDon't share it with anyone.", "4829137"),
+            ("To verify your email address, enter this code:\n482913\nThis code will expire 10 minutes after this email was sent.", "482913"),
+            ("Your Example verification code\n482913\nThis code can only be used once. It expires in 15 minutes.", "482913"),
+            ("Login with your one-time code\n482913\nIf you didn't try to login, you can safely ignore this email.", "482913"),
+            ("Here's your one-time code to sign in: 48291377\nIt will expire in 30 minutes. We'll never call to ask for it.", "48291377"),
+            ("Your one-time passcode is 482913 for your purchase of $42.10 at Example. It expires in 10 minutes.", "482913")
+        ]
+        for (text, code) in cases {
+            XCTAssertEqual(read(subject: nil, text)?.code, code, text)
+        }
+    }
+
     /// Revert-check: the standalone-line step in `VerificationCodeReader.codes`.
     func testReading_codeOnItsOwnLineUnderItsSentence_isRead() {
         let reading = read(
@@ -27,7 +47,11 @@ final class VerificationCodeReaderTests: XCTestCase {
             ("Use 482913 to sign in. Your one-time passcode expires in 15 minutes.", "482913", "One-time code"),
             ("Your one-time password (OTP) is 48291376. Valid for 3 mins.", "48291376", "One-time password"),
             ("Your authentication code for the account ending in 4471 is 482913. Never share it.", "482913", "Authentication code"),
-            ("Enter this verification code: 482 913", "482 913", "Verification code"),
+            ("Enter this verification code: 482 913. It expires in 10 minutes.", "482 913", "Verification code"),
+            ("Enter this code to sign in: 482913. It expires in 10 minutes.", "482913", "Sign-in code"),
+            ("Use code 482913 to sign in. It expires in 10 minutes.", "482913", "Sign-in code"),
+            ("Your one\u{2011}time passcode is 4829\u{2011}1377. Expires in 10 minutes", "4829-1377", "One-time code"),
+            ("Your verification code is 482913. It expires in 10 minutes.\nAccount 48291376", "482913", "Verification code"),
             ("Your login code is R2D3F. If you didn't request it, ignore this email.", "R2D3F", "Login code")
         ]
 
@@ -67,9 +91,20 @@ final class VerificationCodeReaderTests: XCTestCase {
         XCTAssertNil(read(subject: nil, "Use your login code.\nVERIFY\n\(notice)"))
     }
 
-    func testReading_codeNamedOnlyByTheSubject_isRead() {
-        XCTAssertEqual(read(subject: "Your Example sign-in code", "Example\n482913\nThanks")?.code, "482913")
+    /// A subject can give the code, or say what the email is for. It announces no line of the
+    /// body: the lone number there can be the end of an address.
+    func testReading_subject_givesACodeButAnnouncesNoLine() {
         XCTAssertEqual(read(subject: "482913 is your verification code", "Thanks for signing up.")?.code, "482913")
+        XCTAssertEqual(read(subject: "Your Example sign-in code", "Example\nEnter this code:\n482913\nThanks")?.code, "482913")
+        XCTAssertNil(read(subject: "Your Example sign-in code", "Example\nSee the picture above.\n94107"))
+    }
+
+    /// A sender's name with a digit in it is no second code.
+    func testReading_nameWithADigit_isNoSecondCode() {
+        for name in ["Auth0", "23andMe"] {
+            let text = "\(name)\nYour verification code is:\n482913\nExpires in 10 minutes"
+            XCTAssertEqual(read(subject: "Your \(name) verification code", text)?.code, "482913", name)
+        }
     }
 
     func testLifetime_isWhatTheEmailSays() {
@@ -80,6 +115,9 @@ final class VerificationCodeReaderTests: XCTestCase {
         XCTAssertEqual(lifetime("This code will expire in 1 hour."), "Works for 1 hour")
         XCTAssertEqual(lifetime("It is valid for ten minutes."), "Works for 10 minutes")
         XCTAssertNil(lifetime("It expires soon."))
+        // Someone else's time: the card said the code worked as long.
+        XCTAssertNil(lifetime("Our support team works 24 hours a day."))
+        XCTAssertEqual(lifetime("This link is valid for 24 hours. The code expires in 10 minutes."), "Works for 10 minutes")
     }
 
     // MARK: - Not codes
@@ -104,8 +142,7 @@ final class VerificationCodeReaderTests: XCTestCase {
         XCTAssertEqual(read(subject: nil, "Your verification code is 482-913. Enter the code 482913. Do not share it.")?.code, "482-913")
     }
 
-    /// Revert-checks: the `bookingOrOffer`, `meeting` and `noun` exclusions, the
-    /// `hasAutomatedNotice` conditions in `isCodeMail`, and `boundedToken`'s bounds.
+    /// Revert-checks: `meeting`, and `hasNotice` in `isDelivered`.
     func testReading_mailThatDeliversNoCode_givesNone() {
         let cases: [(name: String, subject: String?, text: String)] = [
             ("a friend's message", nil, "Hey, the code is 4471, see you at 7"),
@@ -125,6 +162,122 @@ final class VerificationCodeReaderTests: XCTestCase {
 
         for (name, subject, text) in cases {
             XCTAssertNil(read(subject: subject, text), name)
+        }
+    }
+
+    /// A code of another kind has "code" in its name too. The emails are about money, parcels and
+    /// offers, with the security footer such mail carries.
+    ///
+    /// Revert-checks: `plainNames` taking any word before "code"; the `bookingOrOffer` and
+    /// `purchase` conditions in `isDelivered`, and its `isDigitsOrHyphenated`.
+    func testReading_otherKindsOfCode_giveNone() {
+        for text in [
+            "Enter your one-time use code SAVE2026 at checkout for 20% off your first order.",
+            "20% off your next purchase\nYour single-use code: A7K2P9QX\nExpires in 24 hours.",
+            "You're in! Your code: SAVE2026. Valid for 24 hours. Log in to start.",
+            "Amount $42.10\nAuthorization code: 048291\nIf you did not make this purchase, log in to your account.",
+            "Order number 12\nAuthorization code: 048291\nNever share your security code with anyone.",
+            "You sent 250 to J Smith\nSort code: 20-45-67\nNever share your one-time passcode with anyone.",
+            "Your wire was sent.\nSWIFT code: CHASUS33\nWe will never ask for your security code.",
+            "You will get verification codes from short code 72975. Never share your verification code with anyone.",
+            "Your payment was returned. Reason code: R0123. Log in to update your account. If this wasn't you, contact us.",
+            "Booking number: 4482.913.771\nPIN code: 4829\nCheck-in Friday. Never share your verification code.",
+            "Confirmation code: HM4K29XT\nNever share your verification code with anyone.",
+            "Your confirmation code is HM4K29. If you did not request this change, log in to your account.",
+            "Your code is 482913. Log in to see your receipt. It works for 24 hours.",
+            "Your order is ready.\nPickup code: 482913\nSign in to see it. Didn't request this? Contact us.",
+            "Your document is ready. Access code: 48291\nSign in to view. This link expires in 48 hours."
+        ] {
+            XCTAssertNil(read(subject: nil, text), text)
+        }
+    }
+
+    /// A link's own value is not for typing, and neither is what stands beside a code's name by
+    /// chance.
+    ///
+    /// Revert-checks: `webAddress` in `normalized`; `useCodeToSignIn` taking letters;
+    /// `namesSomethingElse`; `noAnnouncement` in `announces`; in `announcement(above:in:)`,
+    /// `labelOfSomethingElse`, `isSentence`, and `announces` for `announcesWhatFollows`.
+    func testReading_valuesNothingCallsACode_giveNone() {
+        for text in [
+            "Verify your email with the button below, or paste this link:\nhttps://example.com/verify?code=48291377\n"
+                + "This link expires in 24 hours. If you didn't request this, ignore it.",
+            "Click to sign in: https://example.com/login?otp:482913&u=7\nIf you didn't request this, ignore it.",
+            "Starting in May, apps must use OAuth2 to sign in. Never share your security code.",
+            "Your verification code expires at: 1430\nEnter it on the sign-in page. Never share your verification code.",
+            "Didn't get your verification code? Text HELP to: 48291\nIt expires in 10 minutes.",
+            "Your verification code for order: 48291\nIt expires in 10 minutes.",
+            "We sent a verification code to the phone number ending in:\n4471\nIt expires in 10 minutes.",
+            "Never share your verification code.\n94107\nIt expires in 10 minutes.",
+            "Enter your verification code on the sign-in page.\nCase\n48291377\nIt expires in 10 minutes.",
+            "Enter your verification code on the sign-in page.\nIt expires in 10 minutes.\nAustin TX\n78701",
+            "This verification code expires in 10 minutes.\n78701"
+        ] {
+            XCTAssertNil(read(subject: nil, text), text)
+        }
+    }
+
+    /// A code the rules cannot read to its end is none of it: the card copied "Tr4x". Where the
+    /// email announced it, no number further down stands in for it.
+    ///
+    /// Revert-checks: `runEnd` in `openingCode`; `furtherGroup`; `continuesAnEarlierRun`;
+    /// `return nil` at each `.unreadable` in `candidates`.
+    func testReading_codeThatCannotBeReadWhole_givesNone() {
+        let notice = " It expires in 10 minutes."
+        for text in [
+            "Your one-time password is: Tr4x!9Qz" + notice,
+            "Your one-time password is aB3d#9kQ2." + notice,
+            "Your verification code is A1B2 C3D4." + notice,
+            "Your verification code is 4829 XKTP." + notice,
+            "Your verification code is 123 456 789." + notice,
+            "Your verification code is 4829\u{B7}1377." + notice,
+            "123 456 789 is your verification code." + notice,
+            "12 34 56 78 is your verification code." + notice,
+            "Your verification code 482913 has expired." + notice,
+            "Your verification code is BKRTQ." + notice + "\nYour verification code:\n2026",
+            "Your verification code is BKRTQX9ZW." + notice + " Enter the code below.\n94107",
+            "Your verification code:\nAB12CD34E\n94107\n" + notice,
+            "Your verification code\n2026\n" + notice
+        ] {
+            XCTAssertNil(read(subject: nil, text), text)
+        }
+    }
+
+    /// The card replaces the bubble, so a person's message would lose all but the code. None of
+    /// these says what only automated mail says.
+    ///
+    /// Revert-checks: `shareWarning` counted without `ownStrongName`, an instruction counted as a
+    /// notice, and `personalWords`, in `isDelivered`.
+    func testReading_personPassingOnACode_givesNone() {
+        for text in [
+            "Hi! Use the login code 4829 on the keypad, then the alarm. The dog needs a walk at 5. Thanks, Anna",
+            "Thanks for feeding the cat! Enter the security code 4829 to get in, the keys are under the mat.",
+            "Here's the verification code: 482913, don't share it with anyone. Are we still on for Friday?",
+            "Your login code is 482913, it expires in 10 minutes. I can bring dessert on Friday.",
+            "Your verification code is 482913. It expires in 10 minutes. Dinner is at 7, bring wine! Mum"
+        ] {
+            XCTAssertNil(read(subject: nil, text), text)
+        }
+        XCTAssertNil(read(
+            subject: "Netflix code",
+            "Here you go, and call Mum please.\nFrom: Example <a@example.com>\nSent: Tuesday, December 16, 2026 7:44 AM\n"
+                + "To: Anna\nSubject: Your code\nYour verification code is 482913. It expires in 10 minutes."
+        ))
+    }
+
+    /// The sender writes the text, so no step may be worse than linear in it: each input repeats
+    /// something a pattern could start over on, at the longest text each entry reads. The bound is
+    /// far above what they take and far below a quadratic step.
+    func testFinding_repeatedInput_isLinear() {
+        for unit in [
+            "code ", "your code ", "your code for ", "your code is ", "code: 1", "1 ", "A\n", "1234\n", "your code:\n1234\n",
+            "use ", "A1-", "is your ", "works ", "works for 1", "didn't ", "http://", "From:\n", "didn&#39;t "
+        ] {
+            let start = Date()
+            let text = String(repeating: unit, count: VerificationCodeReader.maximumTextBytes / unit.utf8.count)
+            _ = VerificationCodeReader.finding(subject: nil, text: text)
+            _ = VerificationCodeReader.mayHoldCode(String(repeating: unit, count: 200_000 / unit.utf8.count))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3, unit)
         }
     }
 

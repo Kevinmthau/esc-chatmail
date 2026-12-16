@@ -7,22 +7,25 @@ import Foundation
 /// pastes it without reading the email. Every rule here therefore answers nil on doubt, and the
 /// email keeps the preview it had.
 ///
-/// Three things have to hold:
+/// Four things have to hold:
 ///
-/// - The email is about a code. It names one in words only such mail uses ("sign-in code",
-///   "one-time password") and reads as automated (it says how long the code works, disowns a
-///   request the reader did not make, or tells them to enter it), or names a plain "code" and
-///   has a lifetime or that disclaimer, and signing in or verifying, and nothing of a booking or
-///   an offer. A friend's "the code is 4471, see you at 7" stays a bubble.
-/// - The code is tied to those words: in the same sentence ("Your code is 482913", "482913 is
-///   your code"), or alone on a line beside one that names a code. An order number, a ZIP code
-///   or a year elsewhere in the email is never asked about.
-/// - Exactly one such code. Two that differ are no code at all.
+/// - The code is called one. Its name is on a list ("sign-in code", "one-time password", "your
+///   code"), never any word before "code": a receipt's authorization code, a sort code and a
+///   promo code are named too. The name is in the code's own sentence ("Your code is 482913",
+///   "482913 is your code"), or announces it just above a line that is the code alone.
+/// - It is read whole. A run the rules below cannot read to its end ("Tr4x!9Qz", "123 456 789")
+///   is no code, and where the email announced it, no other number may stand in for it.
+/// - There is exactly one. Two that differ are no code at all.
+/// - The email reads as automated (`isDelivered`): it says how long the code works, or disowns a
+///   request the reader did not make. What a friend also writes ("enter the code", "don't share
+///   it") is not enough, because the card would hide the rest of their message.
 ///
 /// English wording only.
 ///
 /// Cost: the text is the sender's, so it is read only up to `maximumTextBytes`, and every
 /// pattern's repeats are bounded. A code email is short; a longer one is something else.
+///
+/// The words and shapes it knows are in `VerificationCodeReader+Patterns.swift`.
 enum VerificationCodeReader {
     struct Reading: Equatable, Sendable {
         /// The code as the email writes it: "482913", "123 456", "ABC-DEF".
@@ -40,8 +43,9 @@ enum VerificationCodeReader {
         case code(Reading)
         /// Nothing in it points at a code, so the email's other part may be asked.
         case none
-        /// It holds something the card would hide: two codes, one it does not deliver, quoted
-        /// history, a meeting, or more text than is read. No other part makes up for it.
+        /// It holds something the card would hide: two codes, one it does not deliver or that
+        /// cannot be read, quoted history, a meeting, or more text than is read. No other part
+        /// makes up for it.
         case unclear
     }
 
@@ -56,13 +60,13 @@ enum VerificationCodeReader {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         let flattened = lines.joined(separator: " ")
-        guard !lines.contains(where: isQuotedHistory), !matches(meeting, in: flattened) else { return .unclear }
+        guard !holdsQuotedHistory(lines), !matches(meeting, in: flattened) else { return .unclear }
 
-        let found = codes(subject: subject, lines: lines)
-        guard let code = found.first else { return .none }
-        guard found.count == 1, isCodeMail(subject: subject, flattened: flattened) else { return .unclear }
+        guard let found = candidates(subject: subject, lines: lines) else { return .unclear }
+        guard let candidate = found.first else { return .none }
+        guard found.count == 1, isDelivered(candidate, subject: subject, flattened: flattened) else { return .unclear }
         return .code(Reading(
-            code: code,
+            code: candidate.written,
             title: title(subject: subject, flattened: flattened),
             lifetime: lifetime(in: flattened)
         ))
@@ -77,9 +81,10 @@ enum VerificationCodeReader {
     /// A first look before any HTML is parsed, over text that may still hold a style sheet's
     /// rules and has no line breaks: whether it names a code in a way `reading` could accept.
     static func mayHoldCode(_ approximateText: String) -> Bool {
-        matches(strongPhrase, in: approximateText)
-            || (matches(codeNoun, in: approximateText) && matches(lifetimePattern, in: approximateText))
-            || (matches(codeNoun, in: approximateText) && matches(disclaimer, in: approximateText))
+        guard matches(anyCodeWord, in: approximateText) else { return false }
+        // "verification&nbsp;code", "didn&#39;t".
+        let text = plainSeparators(HTMLEntityDecoder.decode(approximateText))
+        return matches(lifetimePattern, in: text) || matches(requestDisclaimer, in: text) || matches(shareWarning, in: text)
     }
 
     /// The code as it is pasted. Spaces only group a code for reading, and so does a hyphen
@@ -89,57 +94,136 @@ enum VerificationCodeReader {
         return unspaced.contains(where: \.isLetter) ? unspaced : unspaced.filter(\.isNumber)
     }
 
-    // MARK: - Is it a code email
+    // MARK: - Is it the code's delivery
 
-    private static func isCodeMail(subject: String, flattened: String) -> Bool {
-        let hasAutomatedNotice = matches(lifetimePattern, in: flattened) || matches(disclaimer, in: flattened)
-
-        if matches(strongPhrase, in: subject) { return true }
-        if matches(strongPhrase, in: flattened) {
-            return hasAutomatedNotice || matches(instruction, in: flattened)
+    private static func isDelivered(_ candidate: Candidate, subject: String, flattened: String) -> Bool {
+        guard !matches(personalWords, in: flattened),
+              !matches(bookingOrOffer, in: flattened),
+              !matches(bookingOrOffer, in: subject) else {
+            return false
         }
-        return hasAutomatedNotice
-            && matches(codeNoun, in: flattened)
+        let subjectNamesIt = matches(strongName, in: subject)
+        let hasNotice = codeLifetime(in: flattened) != nil || matches(requestDisclaimer, in: flattened)
+        if candidate.isStronglyNamed || subjectNamesIt {
+            // A warning not to share it counts only beside "your … code", which the code's sender
+            // writes; "here's the login code, don't share it" is a friend's.
+            return subjectNamesIt || hasNotice
+                || (matches(shareWarning, in: flattened) && matches(ownStrongName, in: flattened))
+        }
+        // Letters in one run are a promo code or a booking reference as often as a sign-in code.
+        let isDigitsOrHyphenated = !candidate.written.contains(where: \.isLetter) || candidate.written.contains("-")
+        return hasNotice
+            && isDigitsOrHyphenated
             && matches(identityWords, in: flattened)
-            && !matches(bookingOrOffer, in: flattened)
-            && !matches(bookingOrOffer, in: subject)
+            && !matches(purchase, in: flattened)
     }
 
-    private static func isQuotedHistory(_ line: String) -> Bool {
-        let lowercased = line.lowercased()
-        return line.hasPrefix(">")
-            || lowercased.hasSuffix(" wrote:")
-            || lowercased.hasPrefix("-----original message")
-            || lowercased.hasPrefix("---------- forwarded message")
-            || lowercased.hasPrefix("begin forwarded message")
+    private static func holdsQuotedHistory(_ lines: [String]) -> Bool {
+        for (index, line) in lines.enumerated() {
+            let lowercased = line.lowercased()
+            if line.hasPrefix(">")
+                || lowercased.hasSuffix(" wrote:")
+                || lowercased.hasPrefix("-----original message")
+                || lowercased.hasPrefix("---------- forwarded message")
+                || lowercased.hasPrefix("begin forwarded message") {
+                return true
+            }
+            // Outlook's header has no line of its own above it.
+            if lowercased.hasPrefix("from:"),
+               lines[(index + 1)...].prefix(3).contains(where: {
+                   let next = $0.lowercased()
+                   return next.hasPrefix("sent:") || next.hasPrefix("date:")
+               }) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - The code
 
-    /// The codes the email's words point at, each as first written. Two spellings that paste
-    /// alike ("482 913", "482913") are one.
-    private static func codes(subject: String, lines: [String]) -> [String] {
-        var found: [(pasted: String, written: String)] = []
-        func add(_ candidate: String) {
-            let pasted = pasteForm(of: candidate)
-            if !found.contains(where: { $0.pasted == pasted }) { found.append((pasted, candidate)) }
+    private struct Candidate {
+        let written: String
+        let pasted: String
+        /// The words that point at it are ones only a code email uses (`strongName`).
+        var isStronglyNamed: Bool
+    }
+
+    /// The codes the email's words point at, each as first written, or nil where they announce one
+    /// that cannot be read. Two spellings that paste alike ("482 913", "482913") are one.
+    private static func candidates(subject: String, lines: [String]) -> [Candidate]? {
+        var found: [Candidate] = []
+        func add(_ code: String, strong: Bool) {
+            let written = ungroupedIfBoxed(code)
+            let pasted = pasteForm(of: written)
+            if let index = found.firstIndex(where: { $0.pasted == pasted }) {
+                found[index].isStronglyNamed = found[index].isStronglyNamed || strong
+            } else {
+                found.append(Candidate(written: written, pasted: pasted, isStronglyNamed: strong))
+            }
         }
 
         for line in lines + [subject] {
-            for pattern in sentencePatterns {
-                captures(of: pattern, in: line).forEach(add)
+            for pattern in announcements {
+                for announcement in captures(of: pattern, in: line)
+                where !namesSomethingElse(announcement.filler, isBeforeColon: announcement.separator.contains(":")) {
+                    switch codeThatOpens(announcement.rest) {
+                    case .code(let code):
+                        add(code, strong: matches(strongName, in: announcement.name))
+                    case .unreadable:
+                        guard !announcement.separator.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+                        return nil
+                    case .nothing:
+                        continue
+                    }
+                }
+            }
+            for match in firstGroups(of: codeThenName, in: line) where !continuesAnEarlierRun(match.range, in: line) {
+                add(match.text, strong: matches(strongName, in: line))
+            }
+            for match in firstGroups(of: useCodeToSignIn, in: line) {
+                add(match.text, strong: matches(strongName, in: subject) || lines.contains { matches(strongName, in: $0) })
             }
         }
-        let subjectNamesCode = matches(codeNoun, in: subject)
-        for (candidate, range) in standaloneCodes(in: lines) {
-            // The heading, then a sentence or two, then the code: three lines back covers the
-            // templates, and the line after covers "482913 / is your code".
-            let nearby = lines[max(0, range.lowerBound - 3)..<min(lines.count, range.upperBound + 1)]
-            if subjectNamesCode || nearby.contains(where: { matches(codeNoun, in: $0) }) {
-                add(candidate)
+        for standalone in standaloneCodes(in: lines) {
+            switch announcement(above: standalone, in: lines) {
+            case .none: continue
+            case .unreadable: return nil
+            case .named(let strong): add(standalone.code, strong: strong)
             }
         }
-        return found.map { ungroupedIfBoxed($0.written) }
+        return found
+    }
+
+    private enum Opening {
+        case code(String)
+        /// Something that looks like a code and cannot be read to its end.
+        case unreadable
+        case nothing
+    }
+
+    /// The code at the start of what follows "Your code is", read whole: it ends at a space or
+    /// closing punctuation, and the next word is no further group of it.
+    private static func codeThatOpens(_ rest: String) -> Opening {
+        if let code = firstGroups(of: openingCode, in: rest).first {
+            let next = rest[code.range.upperBound...]
+            return matches(furtherGroup, in: String(next.prefix(40))) ? .unreadable : .code(code.text)
+        }
+        let run = rest.prefix { !$0.isWhitespace }.trimmingCharacters(in: .punctuationCharacters)
+        return run.count >= 4 && matches(looksLikeACode, in: String(run)) ? .unreadable : .nothing
+    }
+
+    /// "123 456 789 is your code": the pattern found "456 789".
+    private static func continuesAnEarlierRun(_ range: Range<String.Index>, in line: String) -> Bool {
+        let words = line[..<range.lowerBound].split(separator: " ", omittingEmptySubsequences: true)
+        guard line[..<range.lowerBound].hasSuffix(" "), let previous = words.last else { return false }
+        return matches(groupWord, in: String(previous))
+    }
+
+    /// Whether the words between "code" and "is" or ":" turn it to something else: "code for
+    /// order: 12345", "verification code expires at: 1430".
+    private static func namesSomethingElse(_ filler: String, isBeforeColon: Bool) -> Bool {
+        matches(otherThing, in: filler) || (isBeforeColon && matches(otherThingBeforeColon, in: filler))
     }
 
     /// "4 8 2 9 1 3" is one character to a box, not a way of grouping them.
@@ -148,10 +232,16 @@ enum VerificationCodeReader {
         return groups.allSatisfy { $0.count == 1 } ? groups.joined() : code
     }
 
+    private struct StandaloneCode {
+        let code: String
+        let lines: Range<Int>
+        let isLettersOnly: Bool
+    }
+
     /// Lines that are a code and nothing else, and the lines each covers: a template that draws
     /// one box per character puts each on a line of its own.
-    private static func standaloneCodes(in lines: [String]) -> [(code: String, lines: Range<Int>)] {
-        var codes: [(String, Range<Int>)] = []
+    private static func standaloneCodes(in lines: [String]) -> [StandaloneCode] {
+        var codes: [StandaloneCode] = []
         var index = 0
         while index < lines.count {
             var end = index
@@ -159,18 +249,15 @@ enum VerificationCodeReader {
             if end > index {
                 let joined = lines[index..<end].joined()
                 if (4...8).contains(joined.count), joined.contains(where: \.isNumber) {
-                    codes.append((joined, index..<end))
+                    codes.append(StandaloneCode(code: joined, lines: index..<end, isLettersOnly: false))
                 }
                 index = end
                 continue
             }
-            if let code = captures(of: standalonePattern, in: lines[index]).first {
-                codes.append((code, index..<(index + 1)))
-            } else if index > 0, lines[index - 1].hasSuffix(":"), matches(codeNoun, in: lines[index - 1]),
-                      matches(lettersOnlyCode, in: lines[index]) {
-                // "Your code is:" over "BKRTQ". Letters alone are a code only right under a line
-                // that announces one: elsewhere they are a button or a wordmark.
-                codes.append((lines[index], index..<(index + 1)))
+            if let code = firstGroups(of: standalonePattern, in: lines[index]).first?.text {
+                codes.append(StandaloneCode(code: code, lines: index..<(index + 1), isLettersOnly: false))
+            } else if matches(lettersOnlyCode, in: lines[index]) {
+                codes.append(StandaloneCode(code: lines[index], lines: index..<(index + 1), isLettersOnly: true))
             }
             index += 1
         }
@@ -179,6 +266,73 @@ enum VerificationCodeReader {
 
     private static func isCodeCharacter(_ text: String) -> Bool {
         text.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || ("A"..."Z").contains($0) }
+    }
+
+    private enum Announcement {
+        case named(strongly: Bool)
+        /// A code was announced, and what stands between it and this line looks like that code.
+        case unreadable
+        case none
+    }
+
+    /// Whether the lines around a line that is a code alone announce it: the heading, then a
+    /// sentence or two, then the code (three lines back covers the templates), or the line after
+    /// it ("482913 / is your code"). A label between them ("Case", "Austin TX") names the number
+    /// itself.
+    private static func announcement(above code: StandaloneCode, in lines: [String]) -> Announcement {
+        let before = lines[max(0, code.lines.lowerBound - 3)..<code.lines.lowerBound]
+        if code.isLettersOnly {
+            // Letters alone are a code only right under a line that announces one: elsewhere they
+            // are a button or a wordmark.
+            guard let previous = before.last, previous.hasSuffix(":"), announces(previous),
+                  !matches(buttonWord, in: code.code) else {
+                return .none
+            }
+            return .named(strongly: matches(strongName, in: previous))
+        }
+        // "… to the phone number ending in:" points at the line, and at no code.
+        if let previous = before.last,
+           matches(labelOfSomethingElse, in: previous) || (previous.hasSuffix(":") && !announces(previous)) {
+            return .none
+        }
+
+        if let nearest = before.lastIndex(where: announcesWhatFollows) {
+            let between = lines[(nearest + 1)..<code.lines.lowerBound]
+            if between.contains(where: isLoneUnreadableRun) { return .unreadable }
+            guard between.allSatisfy(isSentence) else { return .none }
+            return .named(strongly: before.contains { announcesWhatFollows($0) && matches(strongName, in: $0) })
+        }
+        guard code.lines.upperBound < lines.count else { return .none }
+        let after = lines[code.lines.upperBound]
+        guard matches(openingOwnCode, in: after), announces(after) else { return .none }
+        return .named(strongly: matches(strongName, in: after))
+    }
+
+    /// Whether a sentence of the line names a code in order to give it: not a warning about one,
+    /// and not a word on where one was sent.
+    private static func announces(_ line: String) -> Bool {
+        line.split(whereSeparator: { ".!?".contains($0) }).contains { sentence in
+            let sentence = sentence.trimmingCharacters(in: .whitespaces)
+            return matches(codeName, in: sentence) && !matches(noAnnouncement, in: sentence)
+        }
+    }
+
+    /// The same, of a code below the line: "This code expires in 10 minutes." closes an email, and
+    /// the number under it is the footer's.
+    private static func announcesWhatFollows(_ line: String) -> Bool {
+        announces(line) && (line.hasSuffix(":") || !matches(lifetimeWord, in: line))
+    }
+
+    /// A sentence and not a label: three words or more, with its punctuation.
+    private static func isSentence(_ line: String) -> Bool {
+        guard let last = line.last, ".!?:".contains(last) else { return false }
+        return line.split(separator: " ").count >= 3
+    }
+
+    /// One word with a digit in it that no rule reads as a code ("ABC123XYZ").
+    private static func isLoneUnreadableRun(_ line: String) -> Bool {
+        line.count >= 4 && !line.contains(" ") && line.contains(where: \.isNumber)
+            && firstGroups(of: standalonePattern, in: line).isEmpty
     }
 
     // MARK: - What the card says of it
@@ -195,106 +349,34 @@ enum VerificationCodeReader {
         return matches(signInWords, in: flattened) ? "Sign-in code" : "Verification code"
     }
 
-    private static let numberWords = [
-        "one": 1, "five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "sixty": 60
-    ]
-
     private static func lifetime(in text: String) -> String? {
-        guard let match = firstMatch(of: lifetimePattern, in: text),
-              let amountRange = Range(match.range(at: 1), in: text),
-              let unitRange = Range(match.range(at: 2), in: text) else {
-            return nil
+        codeLifetime(in: text).map { "Works for \($0.amount) \($0.unit)\($0.amount == 1 ? "" : "s")" }
+    }
+
+    /// How long the code works, and not how long a link does or when a support team answers: the
+    /// words just ahead of the verb say whose time it is.
+    private static func codeLifetime(in text: String) -> (amount: Int, unit: String)? {
+        guard let lifetimePattern else { return nil }
+        for match in lifetimePattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let range = Range(match.range, in: text),
+                  let amountRange = Range(match.range(at: 1), in: text),
+                  let unitRange = Range(match.range(at: 2), in: text) else {
+                continue
+            }
+            let sentenceSoFar = text[..<range.lowerBound].suffix(60).split(whereSeparator: { ".!?".contains($0) }).last
+            let owner = text[..<range.lowerBound].suffix(2).contains(where: { ".!?".contains($0) })
+                ? ""
+                : (sentenceSoFar ?? "").split(separator: " ").suffix(3).joined(separator: " ")
+            if matches(otherOwner, in: owner), !matches(anyCodeWord, in: owner) { continue }
+
+            let amountText = text[amountRange].lowercased()
+            guard let amount = Int(amountText) ?? numberWords[amountText], amount > 0 else { continue }
+            return (amount, text[unitRange].lowercased().hasPrefix("h") ? "hour" : "minute")
         }
-        let amountText = text[amountRange].lowercased()
-        guard let amount = Int(amountText) ?? numberWords[amountText], amount > 0 else { return nil }
-        let unit = text[unitRange].lowercased().hasPrefix("h") ? "hour" : "minute"
-        return "Works for \(amount) \(unit)\(amount == 1 ? "" : "s")"
+        return nil
     }
 
-    // MARK: - Patterns
-
-    /// Digits, grouped or not; one character at a time; two equal groups with a letter in them and
-    /// a hyphen between ("ABC-DEF", so "555-1234" is none); or letters and digits. Every
-    /// alternative but the hyphenated pair needs a digit, so no plain word is ever a code, and
-    /// "24hours" is a length of time.
-    private static let token = #"(?:\d{3}[ -]\d{3}|\d{4}[ -]\d{4}|\d{2}[ -]\d{2}[ -]\d{2}"#
-        + #"|(?=(?:[A-Z] ){0,7}\d)(?:[A-Z0-9] ){3,7}[A-Z0-9]"#
-        + #"|(?=[0-9-]{0,9}[A-Z])(?:[A-Z0-9]{3}-[A-Z0-9]{3}|[A-Z0-9]{4}-[A-Z0-9]{4}|[A-Z0-9]{5}-[A-Z0-9]{5})"#
-        + #"|(?!\d+[a-z]+(?![A-Za-z0-9]))(?=[A-Za-z]{0,9}\d)[A-Za-z0-9]{4,8})"#
-
-    /// The token is the whole of its run: not part of a longer number, an amount, a date, an
-    /// address or a file name.
-    private static let boundedToken = #"(?<![A-Za-z0-9$€£#./@_-])("# + token + #")(?![A-Za-z0-9@_%]|[-/.:,]\w| ?\d)"#
-
-    private static let openingQuote = #"["'“‘(\[*]?"#
-
-    /// A code, and not a ZIP code, a promo code or the like. The words ahead of it are asked
-    /// about only where a code was found: a lookbehind that led the pattern would run at every
-    /// character of the text.
-    private static let noun = #"(?i:\b(?:(?:pass)?code|one[- ]time (?:password|pin)|otp|pin)\b(?<!\b(?:zip|postal|post|area|promo|promotion|promotional|coupon|discount|offer|referral|invite|invitation|tracking|country|dial|source|qr|bar|error|status|reference|booking|reservation|gate|door|order|product|item|dress)[ -]code))"#
-
-    private static let codeNoun = regex(noun)
-
-    /// The ways a sentence names its code: "code 482913", "code: 482913", "code for Acme is
-    /// 482913", "482913 is your code", "use 482913 to sign in".
-    private static let sentencePatterns = [
-        regex(noun + #"(?: is)? ?[:=–—-]? ?"# + openingQuote + boundedToken),
-        regex(noun + #"[^.\n:]{1,60}?(?: is ?:?|:) ?"# + openingQuote + boundedToken),
-        regex(boundedToken + #"["'”’)\]*]? (?i:is (?:your|the) )[^.\n]{0,60}?"# + noun),
-        regex(#"\b(?i:use|enter|type) "# + openingQuote + boundedToken + #"["'”’)\]*]? (?i:to|as|on|in)\b"#)
-    ]
-
-    private static let standalonePattern = regex(#"^["'“‘(\[*]?("# + token + #")["'”’)\]*.]?$"#)
-    private static let lettersOnlyCode = regex(#"^[A-Z]{5,8}$"#)
-
-    private static let titledPhrases: [(pattern: NSRegularExpression?, title: String)] = [
-        (regex(#"(?i)\bsign[- ]?in (?:verification )?(?:pass)?code\b"#), "Sign-in code"),
-        (regex(#"(?i)\blog[- ]?in (?:verification )?(?:pass)?code\b"#), "Login code"),
-        (regex(#"(?i)\bverification (?:pass)?code\b"#), "Verification code"),
-        (regex(#"(?i)\bsecurity (?:pass)?code\b"#), "Security code"),
-        (regex(#"(?i)\b(?:authentication|two-factor|two-step|2fa|mfa) (?:pass)?code\b"#), "Authentication code"),
-        (regex(#"(?i)\b(?:one|single)[- ](?:time|use) (?:[a-z-]{1,20} )?(?:passcode|code|pin)\b"#), "One-time code"),
-        (regex(#"(?i)\bone[- ]time (?:[a-z-]{1,20} )?password\b|\botp\b"#), "One-time password")
-    ]
-
-    /// Any of `titledPhrases`: words that only a code email uses.
-    private static let strongPhrase = regex(
-        #"(?i)\b(?:(?:sign[- ]?in|log[- ]?in|verification|security|authentication|two-factor|two-step|2fa|mfa)(?: verification)? (?:pass)?code|(?:one|single)[- ](?:time|use) (?:[a-z-]{1,20} )?(?:passcode|code|pin|password)|otp)\b"#
-    )
-
-    /// "It works for 10 minutes", "expires in 5 minutes", "valid for one hour".
-    private static let lifetimePattern = regex(
-        #"(?i)\b(?:expires?|expiring|valid|works?|good|active)\b[^.\n]{0,40}?\b(\d{1,3}|one|five|ten|fifteen|twenty|thirty|sixty)[- ]?(minutes?|mins?|hours?|hrs?)\b"#
-    )
-
-    /// What automated mail says to someone who did not ask for the code, or of keeping it secret.
-    private static let disclaimer = regex(
-        #"(?i)\b(?:did not|didn't|haven't|have not|never) (?:[a-z]{1,12} ){0,2}?(?:request|requested|ask|asked|try|tried|attempt|attempted|initiate|make|made|sign|log)\b|\b(?:do not|don't|never|not) share\b|\bnever ask\b|\b(?:wasn't|was not) you\b"#
-    )
-
-    private static let instruction = regex(
-        #"(?i)\b(?:enter|use|type|copy|paste|input) (?:[a-z-]{1,20} ){0,4}?(?:(?:pass)?code|pin|password|otp)\b|\benter it\b"#
-    )
-
-    private static let signInWords = regex(#"(?i)\b(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b"#)
-
-    private static let identityWords = regex(
-        #"(?i)\b(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in|verify|verifying|verification|authenticate|confirm your (?:email|identity|account|address))\b"#
-    )
-
-    /// Mail whose own content matters more than a code in it, for a "code" nothing else names.
-    private static let bookingOrOffer = regex(
-        #"(?i)\b(?:reservation|booking|itinerary|check-?in|flight|promo|promotion|coupon|discount|checkout|voucher|gift card|redeem|order (?:number|no|id)|tracking)\b|% off\b"#
-    )
-
-    /// A meeting's passcode belongs to its invitation.
-    private static let meeting = regex(#"(?i)\bmeeting id\b|\bwebinar\b|\bjoin (?:zoom|the meeting|meeting)\b|\bdial[- ]in\b"#)
-
-    private static func regex(_ pattern: String) -> NSRegularExpression? {
-        let expression = try? NSRegularExpression(pattern: pattern)
-        assert(expression != nil, "Invalid pattern: \(pattern)")
-        return expression
-    }
+    // MARK: - Matching
 
     private static func firstMatch(of regex: NSRegularExpression?, in text: String) -> NSTextCheckingResult? {
         regex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
@@ -305,16 +387,52 @@ enum VerificationCodeReader {
     }
 
     /// Every match's first capture group.
-    private static func captures(of regex: NSRegularExpression?, in text: String) -> [String] {
+    private static func firstGroups(of regex: NSRegularExpression?, in text: String) -> [(text: String, range: Range<String.Index>)] {
         guard let regex else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-            Range(match.range(at: 1), in: text).map { String(text[$0]) }
+            Range(match.range(at: 1), in: text).map { (String(text[$0]), $0) }
+        }
+    }
+
+    /// Every place an `announcements` pattern names a code: the name, the words after it, "is" or
+    /// ":", and as much of what follows as a code and its neighbor can take.
+    private static func captures(
+        of regex: NSRegularExpression?,
+        in line: String
+    ) -> [(name: String, filler: String, separator: String, rest: String)] {
+        guard let regex else { return [] }
+        return regex.matches(in: line, range: NSRange(line.startIndex..., in: line)).compactMap { match in
+            func group(_ index: Int) -> String {
+                Range(match.range(at: index), in: line).map { String(line[$0]) } ?? ""
+            }
+            guard let whole = Range(match.range, in: line) else { return nil }
+            return (group(1), group(2), group(3), String(line[whole.upperBound...].prefix(80)))
         }
     }
 
     /// Entities decoded, invisible characters dropped, runs of spaces made one
-    /// (`PreviewTextUtilities`), and curly apostrophes made plain ("didn’t").
+    /// (`PreviewTextUtilities`), curly apostrophes and the several hyphens made plain, and web
+    /// addresses taken out: a sign-in link's own "code=48291377" is not for typing.
     private static func normalized(_ text: String) -> String {
-        PreviewTextUtilities.normalizedText(text).replacingOccurrences(of: "\u{2019}", with: "'")
+        let plain = plainSeparators(PreviewTextUtilities.normalizedText(text))
+        guard let webAddress else { return plain }
+        return webAddress.stringByReplacingMatches(
+            in: plain,
+            range: NSRange(plain.startIndex..., in: plain),
+            withTemplate: "|"
+        )
+    }
+
+    private static func plainSeparators(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x2019: scalars.append("'")
+            case 0x2010...0x2013, 0x2212: scalars.append("-")
+            case 0x00A0: scalars.append(" ")
+            default: scalars.append(scalar)
+            }
+        }
+        return String(scalars)
     }
 }

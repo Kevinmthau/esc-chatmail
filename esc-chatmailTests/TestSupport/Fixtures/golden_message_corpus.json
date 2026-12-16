@@ -1265,6 +1265,12 @@
       "notes": "A person's message that mentions a code has none of automated mail's words (how long it works, a request the reader did not make), so it stays a bubble and nothing they wrote is hidden behind a card.",
       "inputHTML": "<html><body><div dir=\"ltr\">Hey, the verification code they sent is 482913, see you at 7</div></body></html>",
       "expectedHasRichHTMLContent": false
+    },
+    {
+      "id": "person_giving_a_code_to_use_is_not_rich",
+      "notes": "A person telling another to use a login code: \"use the login code\" read as automated mail's instruction (review of PR 752), and a card showing only the code replaced the rest of the message. An instruction is no longer enough.",
+      "inputHTML": "<html><body><div dir=\"ltr\">Hi! Use the login code 4829 on the keypad, then the alarm. The dog needs a walk at 5 and dinner at 7.<br><br>Anna</div></body></html>",
+      "expectedHasRichHTMLContent": false
     }
   ],
   "htmlTagDetectionCases": [
