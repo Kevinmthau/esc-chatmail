@@ -56,20 +56,22 @@ extension VerificationCodeReader {
     static let standalonePattern = regex(
         #"^"# + openingQuote + #"(?!(?:19|20)\d\d\b)((?:"# + groupedToken + #"|(?=[A-Z]{0,7}\d)[A-Z0-9]{4,8}))"# + closingQuote + #"\.?$"#
     )
+    static let year = regex(#"^(?:19|20)\d\d$"#)
     static let lettersOnlyCode = regex(#"^[A-Z]{5,8}$"#)
     static let buttonWord = regex(#"^(?:VERIFY|CONFIRM|CONTINUE|SIGNIN|LOGIN|SUBMIT|ACTIVATE|EXPIRED|CANCEL|WELCOME|SUPPORT)$"#)
 
     // MARK: - Sentences that give a code
 
-    /// The ways a sentence leads to its code, each capturing the name, the words after it and the
-    /// separator: "code 482913", "code: 482913", then "code for Acme is 482913".
+    /// The ways a sentence leads to its code, each capturing the name, the words after it, the
+    /// separator and an opening quote: "code 482913", "code: 482913", then "code for Acme is 482913".
     static let announcements = [
-        regex("(" + names + #")()\)?( is ?:?| ?[:-]|) ?"# + openingQuote),
-        regex("(" + names + #")( (?:for|to|from|you|that|we|instead)\b[^.!?\n:,]{0,60}?)( is ?:?| ?:) ?"# + openingQuote)
+        regex("(" + names + #")()\)?( is ?:?| ?[:-]|) ?("# + openingQuote + ")"),
+        regex("(" + names + #")( (?:for|to|from|you|that|we|instead)\b[^.!?\n:,]{0,60}?)( is ?:?| ?:) ?("# + openingQuote + ")")
     ]
-    /// "482913 is your sign-in code".
+    /// "482913 is your sign-in code", "482913 is your code".
     static let codeThenName = regex(
-        #"(?<![A-Za-z0-9$€£#./@_-])("# + token + ")" + closingQuote + #" (?i:is (?:your|the) )(?:[^.!?\n]{0,60}? )?"# + names
+        #"(?<![A-Za-z0-9$€£#./@_-])("# + token + ")" + closingQuote
+            + #" (?i:is (?:your|the) )(?:(?i:(?:pass)?code\b)|(?:[^.!?\n]{0,60}? )?"# + names + ")"
     )
     /// "Use 482913 to sign in", "use code 482913 to sign in": digits alone, because "use OAuth2 to
     /// sign in" and "use code SAVE2026" read the same.

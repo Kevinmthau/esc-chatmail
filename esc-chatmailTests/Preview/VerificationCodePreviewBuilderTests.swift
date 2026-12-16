@@ -96,6 +96,24 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
         }
     }
 
+    /// One message for each marker, so that none can go without a test noticing.
+    ///
+    /// Revert-check: any name in `mailAppMarkup`.
+    func testIsWrittenInAMailApp_knowsEachMarker() {
+        for marker in [
+            "class=\"gmail_default\"", "class=\"gmail_signature\"", "class=\"gmail_quote\"", "class=\"gmail_attr\"",
+            "class=\"MsoNormal\"", "class=\"MsoPlainText\"", "class=\"WordSection1\"", "class=\"elementToProof\"",
+            "id=\"divRplyFwdMsg\"", "class=\"ydp1 yahoo-style-wrap\"", "class=\"protonmail_signature_block\"",
+            "class=\"moz-signature\"", "class=\"moz-cite-prefix\"", "id=\"AppleMailSignature\"",
+            "class=\"Apple-interchange-newline\"", "name=\"messageBodySection\"", "style=\"line-break: after-white-space;\""
+        ] {
+            XCTAssertTrue(VerificationCodePreviewBuilder.isWrittenInAMailApp("<table></table><div \(marker)>Hello</div>"), marker)
+        }
+        for template in ["class=\"button\"", "class=\"mso-hide\"", "id=\"signature\"", "style=\"line-break:auto\""] {
+            XCTAssertFalse(VerificationCodePreviewBuilder.isWrittenInAMailApp("<table></table><div \(template)>Hello</div>"), template)
+        }
+    }
+
     /// A template for both directions names one as well.
     func testTemplateWithADirection_isCodeMail() {
         let html = "<html dir=\"ltr\"><body dir=\"ltr\"><div dir=\"ltr\"><table dir=\"ltr\"><tr><td>"

@@ -99,6 +99,11 @@ enum VerificationCodeReader {
     // MARK: - Is it the code's delivery
 
     private static func isDelivered(_ candidate: Candidate, subject: String, flattened: String) -> Bool {
+        // "New security code for the pool gate: 4471" is a notice, and its body says the rest.
+        guard candidate.isInBody || matches(anyCodeWord, in: flattened)
+                || codeLifetime(in: flattened) != nil || matches(requestDisclaimer, in: flattened) else {
+            return false
+        }
         guard !matches(personalWords, in: flattened),
               !matches(bookingOrOffer, in: flattened),
               !matches(bookingOrOffer, in: subject) else {
@@ -152,6 +157,7 @@ enum VerificationCodeReader {
         let pasted: String
         /// The words that point at it are ones only a code email uses (`strongName`).
         var isStronglyNamed: Bool
+        var isInBody: Bool
     }
 
     /// The codes the email's words point at, each as first written, or nil where they announce one
@@ -160,38 +166,46 @@ enum VerificationCodeReader {
         // Asked once: a lookup in the whole text at every match was quadratic in it.
         let emailNamesItStrongly = (lines + [subject]).contains { matches(strongName, in: $0) }
         var found: [Candidate] = []
-        func add(_ code: String, strong: Bool) {
+        func add(_ code: String, strong: Bool, isInBody: Bool = true) {
+            // A subject names the sender as it names a code: "Your login code - Base44", "Security
+            // code 2026 changes".
+            guard isInBody || !(code.contains(where: \.isLetter) || matches(year, in: code)) else { return }
             let written = ungroupedIfBoxed(code)
             let pasted = pasteForm(of: written)
             if let index = found.firstIndex(where: { $0.pasted == pasted }) {
                 found[index].isStronglyNamed = found[index].isStronglyNamed || strong
+                found[index].isInBody = found[index].isInBody || isInBody
             } else {
-                found.append(Candidate(written: written, pasted: pasted, isStronglyNamed: strong))
+                found.append(Candidate(written: written, pasted: pasted, isStronglyNamed: strong, isInBody: isInBody))
             }
         }
 
-        for line in lines + [subject] {
+        for (line, isInBody) in lines.map({ ($0, true) }) + [(subject, false)] {
             for pattern in announcements {
                 for announcement in captures(of: pattern, in: line)
                 where !namesSomethingElse(announcement.filler, isBeforeColon: announcement.separator.contains(":")) {
-                    switch codeThatOpens(announcement.rest) {
+                    let isSeparated = !announcement.separator.trimmingCharacters(in: .whitespaces).isEmpty
+                    switch codeThatOpens(announcement.rest, after: announcement.opening) {
                     case .code(let code):
-                        add(code, strong: matches(strongName, in: announcement.name))
+                        guard isInBody || isSeparated else { continue }
+                        add(code, strong: matches(strongName, in: announcement.name), isInBody: isInBody)
                     case .unreadable:
-                        guard !announcement.separator.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+                        guard isInBody, isSeparated else { continue }
                         return nil
                     case .nothing:
                         continue
                     }
                 }
             }
-            let codesThenNames = firstGroups(of: codeThenName, in: line).filter { !continuesAnEarlierRun($0.range, in: line) }
+            let codesThenNames = firstGroups(of: codeThenName, in: line).filter {
+                !continuesAnEarlierRun($0.range, in: line) && !isCutFromAPassword($0.range, in: line)
+            }
             if !codesThenNames.isEmpty {
                 let isStrong = matches(strongName, in: line)
-                for match in codesThenNames { add(match.text, strong: isStrong) }
+                for match in codesThenNames { add(match.text, strong: isStrong, isInBody: isInBody) }
             }
             for match in firstGroups(of: useCodeToSignIn, in: line) {
-                add(match.text, strong: emailNamesItStrongly)
+                add(match.text, strong: emailNamesItStrongly, isInBody: isInBody)
             }
         }
         for standalone in standaloneCodes(in: lines) {
@@ -213,13 +227,25 @@ enum VerificationCodeReader {
 
     /// The code at the start of what follows "Your code is", read whole: it ends at a space or
     /// closing punctuation, and the next word is no further group of it.
-    private static func codeThatOpens(_ rest: String) -> Opening {
+    private static func codeThatOpens(_ rest: String, after opening: String) -> Opening {
         if let code = firstGroups(of: openingCode, in: rest).first {
+            if isCutFromAPassword(code.text, before: opening.last, after: rest[code.range.upperBound...].first) { return .unreadable }
             let next = rest[code.range.upperBound...]
             return matches(furtherGroup, in: String(next.prefix(40))) ? .unreadable : .code(code.text)
         }
         let run = rest.prefix { !$0.isWhitespace }.trimmingCharacters(in: .punctuationCharacters)
         return run.count >= 4 && matches(looksLikeACode, in: String(run)) ? .unreadable : .nothing
+    }
+
+    /// Whether a run with a letter in it has a symbol at either edge, which a one-time password
+    /// can end in ("Kx7mPq2!") as a sentence can. Digits have no such doubt: "(482913)".
+    private static func isCutFromAPassword(_ code: String, before: Character?, after: Character?) -> Bool {
+        guard code.contains(where: \.isLetter) else { return false }
+        return before.map { "*([{".contains($0) } == true || after.map { "!?*-)]}".contains($0) } == true
+    }
+
+    private static func isCutFromAPassword(_ range: Range<String.Index>, in line: String) -> Bool {
+        isCutFromAPassword(String(line[range]), before: line[..<range.lowerBound].last, after: line[range.upperBound...].first)
     }
 
     /// "123 456 789 is your code": the pattern found "456 789".
@@ -265,7 +291,7 @@ enum VerificationCodeReader {
                 index = end
                 continue
             }
-            if let code = firstGroups(of: standalonePattern, in: lines[index]).first?.text {
+            if let code = codeAlone(in: lines[index]) {
                 codes.append(StandaloneCode(code: code, lines: index..<(index + 1), isLettersOnly: false))
             } else if matches(lettersOnlyCode, in: lines[index]) {
                 codes.append(StandaloneCode(code: lines[index], lines: index..<(index + 1), isLettersOnly: true))
@@ -348,7 +374,11 @@ enum VerificationCodeReader {
     }
 
     private static func isCodeAlone(_ line: String) -> Bool {
-        !firstGroups(of: standalonePattern, in: line).isEmpty
+        codeAlone(in: line) != nil
+    }
+
+    private static func codeAlone(in line: String) -> String? {
+        firstGroups(of: standalonePattern, in: line).first { !isCutFromAPassword($0.range, in: line) }?.text
     }
 
     // MARK: - What the card says of it
@@ -411,18 +441,19 @@ enum VerificationCodeReader {
     }
 
     /// Every place an `announcements` pattern names a code: the name, the words after it, "is" or
-    /// ":", and as much of what follows as a code and its neighbor can take.
+    /// ":", an opening quote or bracket, and as much of what follows as a code and its neighbor can
+    /// take.
     private static func captures(
         of regex: NSRegularExpression?,
         in line: String
-    ) -> [(name: String, filler: String, separator: String, rest: String)] {
+    ) -> [(name: String, filler: String, separator: String, opening: String, rest: String)] {
         guard let regex else { return [] }
         return regex.matches(in: line, range: NSRange(line.startIndex..., in: line)).compactMap { match in
             func group(_ index: Int) -> String {
                 Range(match.range(at: index), in: line).map { String(line[$0]) } ?? ""
             }
             guard let whole = Range(match.range, in: line) else { return nil }
-            return (group(1), group(2), group(3), String(line[whole.upperBound...].prefix(80)))
+            return (group(1), group(2), group(3), group(4), String(line[whole.upperBound...].prefix(80)))
         }
     }
 
