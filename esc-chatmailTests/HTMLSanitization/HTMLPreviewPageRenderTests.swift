@@ -43,8 +43,9 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// by a class, over a white card (a sign-in email of 2026-12-16 showed a blank where its code
     /// was); a white card with no text color; dark text with no background.
     ///
-    /// Revert-check: `theme` taken from `isDarkMode` alone in `HTMLDisplayWrapper`, and the dark
-    /// text rule applied to `.light` in `darkModeCSS(for:textColor:)`, each fail this.
+    /// Revert-check: `theme` taken from `isDarkMode` alone in `HTMLDisplayWrapper`, the dark
+    /// text rule applied to `.light` in `darkModeCSS(for:textColor:)`, and the
+    /// `setsPageBackground` guard in `bodyBackgroundCSS`, each fail this.
     func testDarkMode_emailThatSetsColors_isReadable() async throws {
         let card = "<table width=\"100%\" style=\"background:#ffffff\"><tr><td style=\"padding:24px\">\(Self.text)</td></tr></table>"
         let emails = [
@@ -56,6 +57,13 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
             "white card, no text color": document("<table bgcolor=\"#ffffff\"><tr><td>\(Self.text)</td></tr></table>"),
             "dark text, no background": document("<p style=\"color:#222222\">Hello</p><p>Plain</p>"),
             "old markup": document(body: "<body bgcolor=\"#ffffff\" text=\"#000000\">", "<font color=\"navy\">Hello</font>\(Self.text)"),
+            // The wrapper's own body rule beats the attribute and covers a background on `html`.
+            "authored dark by the body's attributes": document(body: "<body bgcolor=\"#000000\" text=\"#ffffff\">"),
+            "authored dark by attribute and style": document(body: "<body bgcolor=\"#1a1a1a\" style=\"color:#eee\">"),
+            "authored dark on the root": document(head: "<style>html{background:#111}body{color:#eee}</style>"),
+            "a background whose color comes last": document(
+                "<div style=\"background:none repeat scroll 0 0 #ffffff\"><p>Hello</p></div>"
+            ),
             "a fragment": "<div style=\"color:#222\">\(Self.text)</div>",
             "a dark query that only hides a logo": document(
                 head: "<style>body{color:#222}@media (prefers-color-scheme: dark){.logo{display:none}}</style>"
@@ -78,9 +86,15 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// An email with no colors keeps the app's dark page and light text.
     ///
     /// Revert-check: `.dark` in `HTMLPreviewPage.inDarkMode(for:)`, and the text rule of
-    /// `.dark` in `darkModeCSS(for:textColor:)`.
+    /// `.dark` in `darkModeCSS(for:textColor:)`; its `inheritedText` for the last shape, where the
+    /// text is in none of the elements that rule names.
     func testDarkMode_unstyledEmail_staysOnTheDarkPage() async throws {
-        for html in [document(), Self.text, "<html><body><table><tr><td>No doctype</td></tr></table></body></html>"] {
+        for html in [
+            document(),
+            Self.text,
+            "<html><body><table><tr><td>No doctype</td></tr></table></body></html>",
+            "<html><body dir=\"auto\">Typed on a phone<br><h2>A heading</h2><blockquote>Quoted</blockquote></body></html>"
+        ] {
             let rendered = try await render(html)
             XCTAssertEqual(rendered.canvas, "rgb(28, 28, 30)", html)
             XCTAssertGreaterThan(rendered.worstContrast, 4.5, html)

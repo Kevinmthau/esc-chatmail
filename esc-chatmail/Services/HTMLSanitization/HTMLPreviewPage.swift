@@ -32,6 +32,12 @@ enum HTMLPreviewPage: Equatable, Sendable {
         return bringsDarkStyles(html) ? .darkWithOwnStyles : .light
     }
 
+    /// Whether the email gives its page a background: on the `<body>` or `<html>` tag, or in a
+    /// rule for either. The wrapper then adds none of its own on the light page.
+    static func setsPageBackground(_ html: String) -> Bool {
+        matches(pageBackgroundTag, in: html) || matches(pageBackgroundRule, in: html)
+    }
+
     // MARK: - The page wrapped HTML was given
 
     /// The first thing `HTMLDisplayWrapper` writes into the head of a preview asked for in dark
@@ -55,12 +61,24 @@ enum HTMLPreviewPage: Equatable, Sendable {
     /// A value that names a color (or an image), not one that takes what is already there.
     private static let value = #"\s{0,8}(?!(?:inherit|initial|unset|revert|transparent|currentcolor|none)\b)[#a-z]"#
 
-    /// `color:` and not `border-color:`; `background:` and `background-color:`.
+    /// The same for a background, whose color may follow its other parts: "none repeat scroll 0 0
+    /// #fff".
+    private static let backgroundValue = #"\s{0,8}(?:"# + backgroundPart + #"[\s/]{1,8}){0,10}(?!"# + backgroundPart + #"(?![\w-]))[#a-z]"#
+    private static let backgroundPart = #"(?:inherit|initial|unset|revert|transparent|currentcolor|none|repeat-x|repeat-y|repeat|no-repeat"#
+        + #"|scroll|fixed|local|center|top|left|right|bottom|\d{1,4}(?:px|em|%)?)"#
+
+    /// `color:` and not `border-color:`; `background:`, `background-color:` and `background-image:`.
     private static let textDeclaration = regex(#"(?<![\w-])color\s{0,8}:"# + value)
-    private static let backgroundDeclaration = regex(#"(?<![\w-])background(?:-color)?\s{0,8}:"# + value)
+    private static let backgroundDeclaration = regex(#"(?<![\w-])background(?:-color|-image)?\s{0,8}:"# + backgroundValue)
     /// `<font color=…>`, `<body text=…>`. Old markup may leave the `#` off.
     private static let textAttribute = regex(#"\s(?:text|color)\s{0,8}=\s{0,8}["']?\s{0,8}[#a-z0-9]"#)
-    private static let backgroundAttribute = regex(#"\sbgcolor\s{0,8}=\s{0,8}["']?"# + #"\s{0,8}(?!transparent\b)[#a-z0-9]"#)
+    private static let bgcolorAttribute = #"\sbgcolor\s{0,8}=\s{0,8}["']?\s{0,8}(?!transparent\b)[#a-z0-9]"#
+    /// `<table bgcolor=…>`, and `<td background="paper.gif">`.
+    private static let backgroundAttribute = regex(bgcolorAttribute + #"|\sbackground\s{0,8}=\s{0,8}["']?\s{0,8}[a-z0-9./]"#)
+    /// The scan stops at the next tag, so a run of unclosed ones costs each its own length.
+    private static let pageBackgroundTag = regex(
+        #"<(?:body|html)\b[^<>]{0,2000}?(?:"# + bgcolorAttribute + #"|(?<![\w-])background(?:-color)?\s{0,8}:"# + backgroundValue + ")"
+    )
 
     private static func setsTextColor(_ html: String) -> Bool {
         matches(textDeclaration, in: html) || matches(textAttribute, in: html)
@@ -74,7 +92,7 @@ enum HTMLPreviewPage: Equatable, Sendable {
     /// that sets the page's text color, or its background. The repeats are bounded, so a run of
     /// either word costs a fixed amount each.
     private static let pageTextRule = regex(pageRule + #"(?<![\w-])color\s{0,8}:"# + value)
-    private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + value)
+    private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + backgroundValue)
     private static let pageRule = #"(?<![\w.#-])(?:body|html)(?:[.#:\[][^\s{},]{0,60})?\s{0,8}(?:,[^{}]{0,200})?\{[^{}]{0,1000}?"#
 
     /// Whether one `@media (prefers-color-scheme: dark)` block sets the page's own background and
@@ -84,7 +102,8 @@ enum HTMLPreviewPage: Equatable, Sendable {
     ///
     /// One forward pass: each search starts past the block or the words the last one read, and
     /// looks a bounded way ahead for the brace that opens a block. `<source media="(prefers-…)">`
-    /// opens none.
+    /// opens none. A query with a further condition ("and (min-width: 600px)") is not counted: it
+    /// may not hold at the preview's width, and the light page reads right whether it does or not.
     private static func bringsDarkStyles(_ html: String) -> Bool {
         var searchStart = html.startIndex
         while let words = html.range(
@@ -100,7 +119,7 @@ enum HTMLPreviewPage: Equatable, Sendable {
             }
             let end = blockEnd(from: stop, in: html.utf8)
             let block = String(html[stop..<end])
-            if html[words.upperBound..<stop].range(of: "dark", options: .caseInsensitive) != nil,
+            if html[words.upperBound..<stop].filter({ !$0.isWhitespace }).lowercased() == ":dark)",
                matches(pageTextRule, in: block), matches(pageBackgroundRule, in: block) {
                 return true
             }

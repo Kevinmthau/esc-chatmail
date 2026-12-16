@@ -13,6 +13,8 @@ final class HTMLPreviewPageTests: XCTestCase {
             "<p style=\"border-color:#ccc;border:1px solid #ddd\">Hello</p>",
             "<style>a{color:inherit !important} td{background:none;background-color:transparent}</style><p>Hello</p>",
             "<p style=\"caret-color: rgb(0, 0, 0)\">Hello</p>",
+            "<p style=\"background:transparent none repeat scroll 0% 0%\">Hello</p>",
+            "<p style=\"background-image: none\">Hello</p>",
             "<a href=\"https://example.com/?color=red&text=1\">Hello</a>"
         ] {
             XCTAssertEqual(HTMLPreviewPage.inDarkMode(for: html), .dark, html)
@@ -27,6 +29,10 @@ final class HTMLPreviewPageTests: XCTestCase {
             "<div style='background-color:rgb(255,255,255)'>Hello</div>",
             "<table bgcolor=\"#ffffff\"><tr><td>Hello</td></tr></table>",
             "<table BGCOLOR=ffffff><tr><td>Hello</td></tr></table>",
+            "<p style=\"background: none repeat scroll 0 0 #fff\">Hello</p>",
+            "<p style=\"background:0px 0px/cover url(card.png)\">Hello</p>",
+            "<p style=\"background-image:url(card.png)\">Hello</p>",
+            "<table background=\"card.png\"><tr><td>Hello</td></tr></table>",
             "<font color=\"navy\">Hello</font>",
             "<body text=\"#000000\">Hello</body>"
         ] {
@@ -59,6 +65,27 @@ final class HTMLPreviewPageTests: XCTestCase {
         XCTAssertEqual(page("a{color:#9cf !important}"), .light)
         XCTAssertEqual(page(".b{background:#111}"), .light)
         XCTAssertEqual(page("body{color:#111;background:#fff}", query: "(prefers-color-scheme: light)"), .light)
+        // It may not hold at a preview's width, and then the dark page has the light design on it.
+        XCTAssertEqual(page("body{background:#111;color:#eee}", query: "(prefers-color-scheme: dark) and (min-width: 600px)"), .light)
+    }
+
+    /// Revert-check: either pattern in `HTMLPreviewPage.setsPageBackground`.
+    func testSetsPageBackground_countsThePageAndNotWhatIsOnIt() {
+        for html in [
+            "<body bgcolor=\"#000000\" text=\"#ffffff\">Hello</body>",
+            "<BODY class='a' BGCOLOR=black>Hello</BODY>",
+            "<html style=\"background:#111\"><body>Hello</body></html>",
+            "<style>html, body { margin:0; background: none #111 }</style>Hello"
+        ] {
+            XCTAssertTrue(HTMLPreviewPage.setsPageBackground(html), html)
+        }
+        for html in [
+            "<body style=\"color:#111\"><table bgcolor=\"#ffffff\"><tr><td>Hello</td></tr></table></body>",
+            "<body style=\"background:transparent\"><p>Hello</p></body>",
+            "<style>.card{background:#fff} body p{background:#eee}</style>Hello"
+        ] {
+            XCTAssertFalse(HTMLPreviewPage.setsPageBackground(html), html)
+        }
     }
 
     /// The query in a `<source>` opens no block, so the rules of the next `@media` are not its own.
@@ -98,10 +125,11 @@ final class HTMLPreviewPageTests: XCTestCase {
     /// repeats something a scan could start over on; the bound is far above a linear pass and far
     /// below a quadratic one.
     func testInDarkMode_repeatedInput_isLinear() {
-        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{", "body,", "body{", "body{color "] {
+        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{", "body,", "body{", "body{color ", "<body ", "<body a", "background:none ", "background:0 0 "] {
             let html = String(repeating: unit, count: 1_000_000 / unit.utf8.count)
             let start = Date()
             _ = HTMLPreviewPage.inDarkMode(for: html + "<p style=\"color:#111\">Hello</p>")
+            _ = HTMLPreviewPage.setsPageBackground(html)
             // And inside a dark block, where the page's rules are looked for.
             _ = HTMLPreviewPage.inDarkMode(for: "<style>.a{color:#111}@media (prefers-color-scheme: dark){" + html)
             XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)

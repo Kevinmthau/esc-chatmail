@@ -15,9 +15,6 @@ enum EmailWebViewMode {
     /// background adapt to the app appearance while keeping authored colors where possible.
     case scaledPreview(scale: CGFloat)
     /// Simple non-interactive preview at full size.
-    ///
-    /// Preview modes leave the WebView trait style unspecified so CSS can resolve
-    /// against the surrounding app appearance.
     case simplePreview
     /// The Forward sheet's original, at full size, scrolling inside the card.
     ///
@@ -36,10 +33,6 @@ extension EmailWebViewMode {
     var displayPurpose: HTMLDisplayPurpose {
         .preview
     }
-
-    var webViewUserInterfaceStyle: PlatformInterfaceStyle {
-        .unspecified
-    }
 }
 
 /// Unified preview WebView for rendering non-interactive email HTML content.
@@ -47,6 +40,8 @@ extension EmailWebViewMode {
 struct BaseEmailWebView: WebViewRepresentable {
     let htmlContent: String
     let mode: EmailWebViewMode
+    /// The appearance of the page `htmlContent` was wrapped with (`HTMLPreviewPage.isDark`), nil
+    /// where the caller names none.
     var isDarkMode: Bool? = nil
     var senderEmail: String? = nil
     /// Optional message for resolving cid: URLs to inline attachments.
@@ -55,6 +50,20 @@ struct BaseEmailWebView: WebViewRepresentable {
     var inlineResources: [CIDSchemeHandler.LocalResource] = []
     /// Optional callback for non-interactive previews that need their rendered height.
     var onPreviewHeightChange: ((CGFloat) -> Void)? = nil
+
+    /// The page's own appearance, never the window's: an email that sets colors is on a light page
+    /// in a dark app, and there a dark web view applies the email's dark rules, light text
+    /// included, to the light page. Unspecified only where the caller names no appearance.
+    var userInterfaceStyle: PlatformInterfaceStyle {
+        switch isDarkMode {
+        case true:
+            return .dark
+        case false:
+            return .light
+        case nil:
+            return .unspecified
+        }
+    }
 
     func makeWebView(context: Context) -> WKWebView {
         makePreviewWebView(context: context)
@@ -289,7 +298,7 @@ struct BaseEmailWebView: WebViewRepresentable {
         }
 
         func applyBackgroundAppearance(to webView: WKWebView) {
-            webView.applyInterfaceStyle(parent.mode.webViewUserInterfaceStyle)
+            webView.applyInterfaceStyle(parent.userInterfaceStyle)
             webView.applyNativeBackgroundColor(nativeBackgroundColor(for: parent.mode) ?? .clear)
         }
 

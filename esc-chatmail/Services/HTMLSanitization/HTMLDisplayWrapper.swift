@@ -157,7 +157,7 @@ struct HTMLDisplayWrapper {
             body {
                 margin: 0;
                 padding: 8px;
-                background-color: \(theme.backgroundColorHex);
+                \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
                 /* Text that cannot fit its line breaks at the edge, as Apple Mail's does and
                    the partial template's already did. Without it one unbreakable run set the
                    page's width: a newsletter's 1,460 non-breaking spaces (2026-12-07,
@@ -445,7 +445,7 @@ struct HTMLDisplayWrapper {
                 }
                 body {
                     color: \(theme.textColorHex);
-                    background-color: \(theme.backgroundColorHex);
+                    \(bodyBackgroundCSS(for: darkModePage, html: html, theme: theme))
                     padding: 8px;
                     margin: 0;
                     word-wrap: break-word;
@@ -597,13 +597,34 @@ struct HTMLDisplayWrapper {
         }
     }
 
+    /// The body's own background, left out on the light page of a dark app where the email gives
+    /// its page one: this rule beats a `bgcolor` attribute and covers a background on `html`, so
+    /// an email authored dark that way was white text on the light page.
+    private func bodyBackgroundCSS(for darkModePage: HTMLPreviewPage?, html: String, theme: Theme) -> String {
+        guard darkModePage == .light, HTMLPreviewPage.setsPageBackground(html) else {
+            return "background-color: \(theme.backgroundColorHex);"
+        }
+        return ""
+    }
+
     /// The text color of a preview in dark mode (`HTMLPreviewPage`).
     private func darkModeCSS(for darkModePage: HTMLPreviewPage?, textColor: String) -> String {
+        // A default the email's own rules beat, for text in any element or in none. Tables in a
+        // document with no doctype do not inherit the body's color by themselves.
+        let inheritedText = """
+        body {
+            color: \(textColor);
+        }
+        table {
+            color: inherit;
+        }
+        """
         switch darkModePage {
         case .dark:
             // Only for an email that sets no color anywhere: this beats a color set on an
             // element's parent, which it would inherit, and one set by a class.
             return """
+            \(inheritedText)
             /* Dark mode: only override text color if not already specified */
             p:not([style*="color"]),
             span:not([style*="color"]),
@@ -615,16 +636,7 @@ struct HTMLDisplayWrapper {
             }
             """
         case .darkWithOwnStyles:
-            // A default the email's own rules beat. Tables in a document with no doctype do not
-            // inherit the body's color by themselves.
-            return """
-            body {
-                color: \(textColor);
-            }
-            table {
-                color: inherit;
-            }
-            """
+            return inheritedText
         case .light, nil:
             return ""
         }

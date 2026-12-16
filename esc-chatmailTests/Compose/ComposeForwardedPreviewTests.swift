@@ -150,8 +150,9 @@ final class ComposeForwardedPreviewTests: XCTestCase {
 
     // Revert-check: `previewIsDarkMode` in `ComposeForwardQuoteCard.messageBody` (the
     // environment's `isDarkMode` there), and the `HTMLPreviewPage.isDark` around it, which gives
-    // an email that sets its own colors a light web view for its light page. HONEST SCOPE: read from source; no test mounts
-    // the sheet, so the web view's single reload is not observed.
+    // an email that sets its own colors a light web view for its light page
+    // (`WebViewRepresentableTests` mounts one). HONEST SCOPE: read from source; no test mounts the
+    // sheet, so the web view's single reload is not observed.
     func testComposeView_drawsThePreviewWithItsOwnAppearance_andAPlaceholderAsTallAsIt() throws {
         let path = "esc-chatmail/Views/Compose/ComposeForwardQuoteCard.swift"
         let source = try repositorySource(path)
