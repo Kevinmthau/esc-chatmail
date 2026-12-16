@@ -67,6 +67,51 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
         XCTAssertEqual(build(extractedText: shownText, senderName: nil)?.sourceLabel, "mail.example.com")
     }
 
+    // MARK: - A person's message
+
+    /// What each mail app writes around the same message. It says how long the code works, so its
+    /// words pass for automated mail's, and the card would hide the dinner.
+    ///
+    /// Revert-check: `isWrittenInAMailApp` in `isCodeMail`, and in `buildPreview`.
+    func testMessageWrittenInAMailApp_isNoCodeMail() {
+        let words = "Your verification code is 482913. It expires in 10 minutes. Dinner is at 7, bring wine! Anna"
+        let messages = [
+            "Gmail": "<div dir=\"ltr\">\(words)</div>",
+            "Gmail on a phone": "<div dir=\"auto\">\(words)</div>",
+            "Gmail with a signature": "<div dir=\"ltr\"><div class=\"gmail_default\" style=\"color:#222\">\(words)</div>"
+                + "<table><tr><td>Anna Example</td></tr></table></div>",
+            "Apple Mail on a phone": "<html><head></head><body dir=\"auto\">\(words)</body></html>",
+            "Apple Mail": "<html><body style=\"overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;\">\(words)</body></html>",
+            "Outlook": "<html><body><div class=\"WordSection1\"><p class=\"MsoNormal\">\(words)</p></div></body></html>",
+            "Outlook on the web": "<html><body><div class=\"elementToProof\" style=\"font-size:12pt\">\(words)</div></body></html>"
+        ]
+        for (app, html) in messages {
+            XCTAssertFalse(RichContentClassifier.hasGenuineRichContentAfterCleanup(html), app)
+            XCTAssertNil(build(
+                canonicalHTML: html,
+                plainText: words,
+                extractedText: EmailPreviewDOMQuery(html: html)?.plainText(),
+                subject: "Tonight"
+            ), app)
+        }
+    }
+
+    /// A template for both directions names one as well.
+    func testTemplateWithADirection_isCodeMail() {
+        let html = "<html dir=\"ltr\"><body dir=\"ltr\"><div dir=\"ltr\"><table dir=\"ltr\"><tr><td>"
+            + "Your verification code is 482913. It expires in 10 minutes.</td></tr></table></div></body></html>"
+        XCTAssertFalse(VerificationCodePreviewBuilder.isWrittenInAMailApp(html))
+        XCTAssertTrue(RichContentClassifier.hasGenuineRichContentAfterCleanup(html))
+    }
+
+    func testIsWrittenInAMailApp_repeatedInput_isLinear() {
+        for unit in ["<div ", "<div a", "<div class=\"a ", "<div class=\"a b c d ", "<body dir", "line-break:", "class=\"", "<a class="] {
+            let start = Date()
+            _ = VerificationCodePreviewBuilder.isWrittenInAMailApp(String(repeating: unit, count: 200_000 / unit.utf8.count))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1, unit)
+        }
+    }
+
     // MARK: - Routing to a card
 
     /// A code email that says little reads as a letter by the classifier's counts, and stayed a
@@ -83,6 +128,10 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
                 + "<p>If you have any questions, just reply to this email.</p></body></html>"
         ))
         XCTAssertTrue(RichContentClassifier.hasGenuineRichContentAfterCleanup(VerificationCodeFixture.html))
+        // "didn&#x27;t", as a React template writes it, with no other notice.
+        XCTAssertTrue(RichContentClassifier.hasGenuineRichContentAfterCleanup(
+            "<html><body><p>Your login code is 482913.</p><p>If you didn&#x27;t request it, ignore this.</p></body></html>"
+        ))
     }
 
     /// A person passing on a code keeps their bubble: the card would hide what else they wrote.
@@ -99,12 +148,14 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
     }
 
     private func build(
+        canonicalHTML: String = VerificationCodeFixture.html,
         plainText: String? = VerificationCodeFixture.plainText,
         extractedText: String?,
         senderName: String? = VerificationCodeFixture.senderName,
         subject: String = VerificationCodeFixture.subject
     ) -> VerificationCodePreviewModel? {
         builder.buildPreview(
+            canonicalHTML: canonicalHTML,
             plainText: plainText,
             extractedText: extractedText,
             senderName: senderName,

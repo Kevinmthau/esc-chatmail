@@ -939,10 +939,31 @@ final class EmailPreviewPipelineTests: XCTestCase {
         }
     }
 
-    private func loadVerificationCodeFixturePreview(isForwardedEmail: Bool) async -> EmailPreviewRenderModel? {
+    /// A message typed in a mail app keeps its preview, whatever it says of a code: the markup that
+    /// tells it apart has to survive the stored HTML's way to the builder.
+    ///
+    /// Revert-check: the `isWrittenInAMailApp` condition in
+    /// `VerificationCodePreviewBuilder.buildPreview`.
+    func testLoadPreview_codeInAPersonsMessage_doesNotBuildVerificationCodeCard() async throws {
+        let words = "Your verification code is 482913. It expires in 10 minutes. Dinner is at 7, bring wine! Anna"
+        for html in [
+            "<div dir=\"ltr\">\(words)</div>",
+            "<html><head></head><body dir=\"auto\">\(words)</body></html>",
+            "<html><body style=\"overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;\">\(words)</body></html>",
+            "<html><body><div class=\"WordSection1\"><p class=\"MsoNormal\">\(words)</p></div></body></html>"
+        ] {
+            let preview = await loadVerificationCodeFixturePreview(isForwardedEmail: false, html: html)
+            if case .verificationCode = preview { XCTFail("A card hides what the person wrote: \(html)") }
+        }
+    }
+
+    private func loadVerificationCodeFixturePreview(
+        isForwardedEmail: Bool,
+        html: String = VerificationCodeFixture.html
+    ) async -> EmailPreviewRenderModel? {
         let messageId = "preview-pipeline-code-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }
-        _ = contentHandler.saveHTML(VerificationCodeFixture.html, for: messageId)
+        _ = contentHandler.saveHTML(html, for: messageId)
 
         return await pipeline.loadPreview(
             request: EmailPreviewPipelineRequest(

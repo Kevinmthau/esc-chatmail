@@ -82,8 +82,10 @@ enum VerificationCodeReader {
     /// rules and has no line breaks: whether it names a code in a way `reading` could accept.
     static func mayHoldCode(_ approximateText: String) -> Bool {
         guard matches(anyCodeWord, in: approximateText) else { return false }
-        // "verification&nbsp;code", "didn&#39;t".
-        let text = plainSeparators(HTMLEntityDecoder.decode(approximateText))
+        // "verification&nbsp;code", "didn&#39;t", and the "didn&#x27;t" the decoder has no entry for.
+        let text = plainSeparators(HTMLEntityDecoder.decode(
+            approximateText.replacingOccurrences(of: "&#x27;", with: "'", options: .caseInsensitive)
+        ))
         return matches(lifetimePattern, in: text) || matches(requestDisclaimer, in: text) || matches(shareWarning, in: text)
     }
 
@@ -103,16 +105,19 @@ enum VerificationCodeReader {
             return false
         }
         let subjectNamesIt = matches(strongName, in: subject)
-        let hasNotice = codeLifetime(in: flattened) != nil || matches(requestDisclaimer, in: flattened)
+        let saysHowLong = codeLifetime(in: flattened) != nil
+        let disownsARequest = matches(requestDisclaimer, in: flattened)
         if candidate.isStronglyNamed || subjectNamesIt {
             // A warning not to share it counts only beside "your … code", which the code's sender
             // writes; "here's the login code, don't share it" is a friend's.
-            return subjectNamesIt || hasNotice
+            return subjectNamesIt || saysHowLong || disownsARequest
                 || (matches(shareWarning, in: flattened) && matches(ownStrongName, in: flattened))
         }
         // Letters in one run are a promo code or a booking reference as often as a sign-in code.
         let isDigitsOrHyphenated = !candidate.written.contains(where: \.isLetter) || candidate.written.contains("-")
-        return hasNotice
+        // "Confirmation code: 482913. If you didn't request this change, log in" confirms a change:
+        // a code to sign in with is one to enter.
+        return (saysHowLong || (disownsARequest && matches(instruction, in: flattened)))
             && isDigitsOrHyphenated
             && matches(identityWords, in: flattened)
             && !matches(purchase, in: flattened)
@@ -152,6 +157,8 @@ enum VerificationCodeReader {
     /// The codes the email's words point at, each as first written, or nil where they announce one
     /// that cannot be read. Two spellings that paste alike ("482 913", "482913") are one.
     private static func candidates(subject: String, lines: [String]) -> [Candidate]? {
+        // Asked once: a lookup in the whole text at every match was quadratic in it.
+        let emailNamesItStrongly = (lines + [subject]).contains { matches(strongName, in: $0) }
         var found: [Candidate] = []
         func add(_ code: String, strong: Bool) {
             let written = ungroupedIfBoxed(code)
@@ -178,11 +185,13 @@ enum VerificationCodeReader {
                     }
                 }
             }
-            for match in firstGroups(of: codeThenName, in: line) where !continuesAnEarlierRun(match.range, in: line) {
-                add(match.text, strong: matches(strongName, in: line))
+            let codesThenNames = firstGroups(of: codeThenName, in: line).filter { !continuesAnEarlierRun($0.range, in: line) }
+            if !codesThenNames.isEmpty {
+                let isStrong = matches(strongName, in: line)
+                for match in codesThenNames { add(match.text, strong: isStrong) }
             }
             for match in firstGroups(of: useCodeToSignIn, in: line) {
-                add(match.text, strong: matches(strongName, in: subject) || lines.contains { matches(strongName, in: $0) })
+                add(match.text, strong: emailNamesItStrongly)
             }
         }
         for standalone in standaloneCodes(in: lines) {
@@ -215,8 +224,8 @@ enum VerificationCodeReader {
 
     /// "123 456 789 is your code": the pattern found "456 789".
     private static func continuesAnEarlierRun(_ range: Range<String.Index>, in line: String) -> Bool {
-        let words = line[..<range.lowerBound].split(separator: " ", omittingEmptySubsequences: true)
-        guard line[..<range.lowerBound].hasSuffix(" "), let previous = words.last else { return false }
+        let before = line[..<range.lowerBound].suffix(20)
+        guard before.hasSuffix(" "), let previous = before.split(separator: " ").last else { return false }
         return matches(groupWord, in: String(previous))
     }
 
@@ -300,6 +309,8 @@ enum VerificationCodeReader {
             let between = lines[(nearest + 1)..<code.lines.lowerBound]
             if between.contains(where: isLoneUnreadableRun) { return .unreadable }
             guard between.allSatisfy(isSentence) else { return .none }
+            // "4829" over "1377": one code in two halves, or two codes.
+            if code.lines.upperBound < lines.count, isCodeAlone(lines[code.lines.upperBound]) { return .unreadable }
             return .named(strongly: before.contains { announcesWhatFollows($0) && matches(strongName, in: $0) })
         }
         guard code.lines.upperBound < lines.count else { return .none }
@@ -331,8 +342,11 @@ enum VerificationCodeReader {
 
     /// One word with a digit in it that no rule reads as a code ("ABC123XYZ").
     private static func isLoneUnreadableRun(_ line: String) -> Bool {
-        line.count >= 4 && !line.contains(" ") && line.contains(where: \.isNumber)
-            && firstGroups(of: standalonePattern, in: line).isEmpty
+        line.count >= 4 && !line.contains(" ") && line.contains(where: \.isNumber) && !isCodeAlone(line)
+    }
+
+    private static func isCodeAlone(_ line: String) -> Bool {
+        !firstGroups(of: standalonePattern, in: line).isEmpty
     }
 
     // MARK: - What the card says of it
@@ -354,7 +368,7 @@ enum VerificationCodeReader {
     }
 
     /// How long the code works, and not how long a link does or when a support team answers: the
-    /// words just ahead of the verb say whose time it is.
+    /// words just ahead of the verb, or between it and the time, say whose it is.
     private static func codeLifetime(in text: String) -> (amount: Int, unit: String)? {
         guard let lifetimePattern else { return nil }
         for match in lifetimePattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
@@ -365,8 +379,8 @@ enum VerificationCodeReader {
             }
             let sentenceSoFar = text[..<range.lowerBound].suffix(60).split(whereSeparator: { ".!?".contains($0) }).last
             let owner = text[..<range.lowerBound].suffix(2).contains(where: { ".!?".contains($0) })
-                ? ""
-                : (sentenceSoFar ?? "").split(separator: " ").suffix(3).joined(separator: " ")
+                ? String(text[range])
+                : (sentenceSoFar ?? "").split(separator: " ").suffix(3).joined(separator: " ") + " " + text[range]
             if matches(otherOwner, in: owner), !matches(anyCodeWord, in: owner) { continue }
 
             let amountText = text[amountRange].lowercased()

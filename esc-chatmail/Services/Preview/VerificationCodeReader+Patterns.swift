@@ -22,7 +22,7 @@ extension VerificationCodeReader {
     static let ownStrongName = regex(#"(?i:\byour )(?:[\w.&'-]{1,20} ){0,3}?"# + strongNames)
     /// "is your code", "Your code expires in …", on the line under a code.
     static let openingOwnCode = regex(#"^(?i:is (?:your|the)|your|this|the) "#)
-    static let anyCodeWord = regex(#"(?i)\b(?:(?:pass)?code|one[- ]time password|single[- ]use password|otp|pin)\b"#)
+    static let anyCodeWord = regex(#"(?i)\b(?:(?:pass)?code|(?:one|single)[^a-z]{1,8}(?:time|use)[^a-z]{1,8}password|otp|pin)\b"#)
 
     // MARK: - A code's shape
 
@@ -41,8 +41,9 @@ extension VerificationCodeReader {
     private static let runEnd = #"(?=["'”’)\]*]{0,3}[.,;:!?-]?["'”’)\]*]{0,3}(?:\s|—|$))"#
 
     static let openingCode = regex("^(" + token + ")" + runEnd)
-    /// Right after a code: one more group of it ("789", "XKTP"), or that it no longer works.
-    static let furtherGroup = regex(#"^ (?:[A-Z0-9-]{0,8}\d[A-Z0-9-]{0,8}|[A-Z]{3,8})(?![A-Za-z0-9])|^"# + closingQuote + #",?(?: has| is)?(?: now)? expired\b"#)
+    /// Right after a code: one more group of it ("789", "XKTP", "c3d4", "- 1377"), or that it no
+    /// longer works.
+    static let furtherGroup = regex(#"^ (?:- ?)?(?:[A-Za-z0-9-]{0,8}\d[A-Za-z0-9-]{0,8}|[A-Z]{3,8})(?![A-Za-z0-9])|^"# + closingQuote + #",?(?: has| is)?(?: now)? expired\b"#)
     static let groupWord = regex(#"^(?:[A-Z0-9-]{0,8}\d[A-Z0-9-]{0,8}|[A-Z]{3,8})$"#)
     /// A run that was meant as a code: it holds a digit, or is all capitals.
     static let looksLikeACode = regex(#"\d|^[A-Z]{4,12}$"#)
@@ -61,7 +62,7 @@ extension VerificationCodeReader {
     /// separator: "code 482913", "code: 482913", then "code for Acme is 482913".
     static let announcements = [
         regex("(" + names + #")()\)?( is ?:?| ?[:-]|) ?"# + openingQuote),
-        regex("(" + names + #")( (?:for|to|from|you|that|we)\b[^.!?\n:,]{0,60}?)( is ?:?| ?:) ?"# + openingQuote)
+        regex("(" + names + #")( (?:for|to|from|you|that|we|instead)\b[^.!?\n:,]{0,60}?)( is ?:?| ?:) ?"# + openingQuote)
     ]
     /// "482913 is your sign-in code".
     static let codeThenName = regex(
@@ -76,7 +77,7 @@ extension VerificationCodeReader {
 
     /// Between "code" and what follows, words that give the value to something else.
     static let otherThing = regex(#"(?i)\b(?:order|ticket|case|phone|call|text|sms|until|expir[a-z]{0,6}|valid|extension|ext|zip|year|reference|ref)\b"#)
-    static let otherThingBeforeColon = regex(#"(?i)\b(?:ending(?: in| with)?|number|no|id|at)$"#)
+    static let otherThingBeforeColon = regex(#"(?i)\b(?:ending(?: in| with)?|number|no|id|at|for (?:the |your )?(?:account|user|username|device))$"#)
     /// A sentence that names a code and gives none: a warning, or where one was sent.
     static let noAnnouncement = regex(
         #"(?i)\b(?:never|not|no|cannot|nobody|[a-z]{2,6}n't)\b|\b(?:ending in|ending with|phone|text|call|sms|expired)\b"#
@@ -99,13 +100,18 @@ extension VerificationCodeReader {
     ]
     /// What else in such an email works for a while.
     static let otherOwner = regex(
-        #"(?i)\b(?:link|button|team|support|offer|sale|deal|trial|store|office|agents?|staff|we|we're|session|invitation|ticket|subscription|password reset)\b"#
+        #"(?i)\b(?:links?|buttons?|team|support|offers?|sale|deal|trial|stores?|office|agents?|staff|we|we're|sessions?|invitation|tickets?|subscription|password reset)\b"#
     )
 
     /// What automated mail says to someone who did not ask for the code.
     static let requestDisclaimer = regex(
         #"(?i)\b(?:did not|didn't|haven't|have not) (?:[a-z]{1,12} ){0,2}?(?:request|requested|ask|asked|try|tried|attempt|attempted|initiate|sign|log)\b"#
             + #"|\b(?:did not|didn't) make this request\b|\b(?:wasn't|was not) you\b"#
+            + #"|\b(?:will|would|we'll) never (?:[a-z]{1,12} )?(?:ask|call|email)\b"#
+    )
+    /// Not proof of automated mail, only that a code is one to enter.
+    static let instruction = regex(
+        #"(?i)\b(?:enter|use|type|copy|paste|input) (?:[a-z-]{1,20} ){0,4}?(?:(?:pass)?code|pin)\b|\b(?:enter|paste|type) it\b"#
     )
     /// Of keeping it secret, which a person may write too.
     static let shareWarning = regex(#"(?i)\b(?:do not|don't|never|not) share\b|\b(?:never|not) ask\b"#)
@@ -123,7 +129,7 @@ extension VerificationCodeReader {
 
     /// Mail whose own content matters more than a code in it. Booking.com also sends sign-in codes.
     static let bookingOrOffer = regex(
-        #"(?i)\b(?:reservation|booking(?!\.com)|itinerary|check-?in|flight|promo|promotion|coupon|discount|checkout|voucher|gift card|redeem|order (?:number|no|id)|tracking)\b|% off\b"#
+        #"(?i)\b(?:reservation|booking(?!\.com)|itinerary|check-?in|flight|promo|promotion|coupon|discount|checkout|voucher|gift card|redeem|order (?:number|no|id)|tracking)\b|% off\b|[$£€]\d{1,4} off\b"#
     )
     /// And for a plain "code", mail about money or a parcel.
     static let purchase = regex(#"(?i)\b(?:receipt|purchase|paid|payment|invoice|refund|shipped|shipping|delivery|pickup)\b"#)

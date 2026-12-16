@@ -271,6 +271,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         // cards above are.
         if !request.isForwardedEmail,
            let model = verificationCodePreviewBuilder.buildPreview(
+            canonicalHTML: canonicalHTML,
             plainText: previewSource.plainText,
             extractedText: previewSource.extractedText,
             senderName: request.senderName,

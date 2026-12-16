@@ -22,6 +22,9 @@ final class VerificationCodeReaderTests: XCTestCase {
             ("Your Example verification code\n482913\nThis code can only be used once. It expires in 15 minutes.", "482913"),
             ("Login with your one-time code\n482913\nIf you didn't try to login, you can safely ignore this email.", "482913"),
             ("Here's your one-time code to sign in: 48291377\nIt will expire in 30 minutes. We'll never call to ask for it.", "48291377"),
+            ("To authenticate, please use the following One Time Password (OTP):\n482913\n"
+                + "Do not share this OTP with anyone. Customer service will never ask you for it.", "482913"),
+            ("Press the button to sign in, or enter a code instead: 482913. It expires in 5 minutes. Sign in safely.", "482913"),
             ("Your one-time passcode is 482913 for your purchase of $42.10 at Example. It expires in 10 minutes.", "482913")
         ]
         for (text, code) in cases {
@@ -29,7 +32,7 @@ final class VerificationCodeReaderTests: XCTestCase {
         }
     }
 
-    /// Revert-check: the standalone-line step in `VerificationCodeReader.codes`.
+    /// Revert-check: the standalone-line step in `VerificationCodeReader.candidates`.
     func testReading_codeOnItsOwnLineUnderItsSentence_isRead() {
         let reading = read(
             subject: nil,
@@ -84,7 +87,8 @@ final class VerificationCodeReaderTests: XCTestCase {
 
     /// Letters alone are a code only right under the line that announces one.
     ///
-    /// Revert-check: the `lettersOnlyCode` branch in `standaloneCodes`, and its `hasSuffix(":")`.
+    /// Revert-check: the `lettersOnlyCode` branch in `standaloneCodes`, and `hasSuffix(":")` in
+    /// `announcement(above:in:)`.
     func testReading_lettersOnlyLine_isACodeOnlyUnderItsAnnouncement() {
         let notice = "It expires in 10 minutes."
         XCTAssertEqual(read(subject: nil, "Your login code is:\nBKRTQ\n\(notice)")?.code, "BKRTQ")
@@ -117,6 +121,8 @@ final class VerificationCodeReaderTests: XCTestCase {
         XCTAssertNil(lifetime("It expires soon."))
         // Someone else's time: the card said the code worked as long.
         XCTAssertNil(lifetime("Our support team works 24 hours a day."))
+        XCTAssertNil(lifetime("Magic links expire in 24 hours."))
+        XCTAssertNil(lifetime("Active sessions end after 12 hours."))
         XCTAssertEqual(lifetime("This link is valid for 24 hours. The code expires in 10 minutes."), "Works for 10 minutes")
     }
 
@@ -136,7 +142,7 @@ final class VerificationCodeReaderTests: XCTestCase {
     /// Two spellings that would be pasted differently are two codes: a hyphen in a code with
     /// letters is part of it (`pasteForm`).
     ///
-    /// Revert-check: `pasteForm` as what tells two codes apart in `VerificationCodeReader.codes`.
+    /// Revert-check: `pasteForm` as what tells two codes apart in `VerificationCodeReader.candidates`.
     func testReading_codesThatDifferInAKeptHyphen_giveNone() {
         XCTAssertNil(read(subject: nil, "Your verification code is AB1-DEF. Your verification code is AB1DEF. Do not share them."))
         XCTAssertEqual(read(subject: nil, "Your verification code is 482-913. Enter the code 482913. Do not share it.")?.code, "482-913")
@@ -185,6 +191,8 @@ final class VerificationCodeReaderTests: XCTestCase {
             "Confirmation code: HM4K29XT\nNever share your verification code with anyone.",
             "Your confirmation code is HM4K29. If you did not request this change, log in to your account.",
             "Your code is 482913. Log in to see your receipt. It works for 24 hours.",
+            "We changed your address. Confirmation code: 482913. If you didn't request this change, log in to your account.",
+            "Take $10 off. Your single-use code: A7K2P9QX. Expires in 24 hours.",
             "Your order is ready.\nPickup code: 482913\nSign in to see it. Didn't request this? Contact us.",
             "Your document is ready. Access code: 48291\nSign in to view. This link expires in 48 hours."
         ] {
@@ -207,6 +215,7 @@ final class VerificationCodeReaderTests: XCTestCase {
             "Your verification code expires at: 1430\nEnter it on the sign-in page. Never share your verification code.",
             "Didn't get your verification code? Text HELP to: 48291\nIt expires in 10 minutes.",
             "Your verification code for order: 48291\nIt expires in 10 minutes.",
+            "Here's the login code for user: kevin123\nIt expires in 10 minutes.",
             "We sent a verification code to the phone number ending in:\n4471\nIt expires in 10 minutes.",
             "Never share your verification code.\n94107\nIt expires in 10 minutes.",
             "Enter your verification code for the card ending\n4471\nIt expires in 10 minutes.",
@@ -230,6 +239,9 @@ final class VerificationCodeReaderTests: XCTestCase {
             "Your one-time password is aB3d#9kQ2." + notice,
             "Your verification code is A1B2 C3D4." + notice,
             "Your verification code is 4829 XKTP." + notice,
+            "Your verification code is a1b2 c3d4." + notice,
+            "Your verification code is 4829 - 1377." + notice,
+            "Your verification code:\n4829\n1377\n" + notice,
             "Your verification code is 123 456 789." + notice,
             "Your verification code is 4829\u{B7}1377." + notice,
             "123 456 789 is your verification code." + notice,
@@ -246,6 +258,9 @@ final class VerificationCodeReaderTests: XCTestCase {
 
     /// The card replaces the bubble, so a person's message would lose all but the code. None of
     /// these says what only automated mail says.
+    ///
+    /// Where they do say it, the markup tells them apart (`isWrittenInAMailApp`,
+    /// `VerificationCodePreviewBuilderTests`).
     ///
     /// Revert-checks: `shareWarning` counted without `ownStrongName`, an instruction counted as a
     /// notice, and `personalWords`, in `isDelivered`.
@@ -267,18 +282,20 @@ final class VerificationCodeReaderTests: XCTestCase {
     }
 
     /// The sender writes the text, so no step may be worse than linear in it: each input repeats
-    /// something a pattern could start over on, at the longest text each entry reads. The bound is
-    /// far above what they take and far below a quadratic step.
+    /// something a pattern could start over on, at the longest text each entry reads. The slowest
+    /// takes a few hundredths of a second; one lookup in the whole text at each match took 0.6 s.
+    ///
+    /// HONEST SCOPE: the bound catches a step that hangs, not that one.
     func testFinding_repeatedInput_isLinear() {
         for unit in [
             "code ", "your code ", "your code for ", "your code is ", "code: 1", "1 ", "A\n", "1234\n", "your code:\n1234\n",
-            "use ", "A1-", "is your ", "works ", "works for 1", "didn't ", "http://", "From:\n", "didn&#39;t "
+            "use ", "A1-", "is your ", "use 12345 to sign ", "482913 is your code ", "your code is 482913 ", "code 482913 ", "works ", "works for 1", "didn't ", "http://", "From:\n", "didn&#39;t "
         ] {
             let start = Date()
             let text = String(repeating: unit, count: VerificationCodeReader.maximumTextBytes / unit.utf8.count)
             _ = VerificationCodeReader.finding(subject: nil, text: text)
             _ = VerificationCodeReader.mayHoldCode(String(repeating: unit, count: 200_000 / unit.utf8.count))
-            XCTAssertLessThan(Date().timeIntervalSince(start), 3, unit)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1, unit)
         }
     }
 
