@@ -17,7 +17,7 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
         ))
     }
 
-    /// Revert-check: `?? plain` in `VerificationCodePreviewBuilder.buildPreview`.
+    /// Revert-check: `case .none` in `VerificationCodePreviewBuilder.buildPreview`.
     func testBuildPreview_htmlWithoutTheCode_usesThePlainPart() {
         XCTAssertEqual(build(extractedText: "Your code is in the picture.")?.code, VerificationCodeFixture.code)
     }
@@ -30,6 +30,31 @@ final class VerificationCodePreviewBuilderTests: XCTestCase {
             plainText: VerificationCodeFixture.plainText.replacingOccurrences(of: VerificationCodeFixture.code, with: "771305"),
             extractedText: shownText
         ))
+    }
+
+    /// The plain part stands in only for HTML that names no code. HTML that names two, or one it
+    /// does not deliver, or that is too long to read, shows the reader something the card would
+    /// hide.
+    ///
+    /// Revert-check: `case .unclear` falling to the plain part in
+    /// `VerificationCodePreviewBuilder.buildPreview`.
+    func testBuildPreview_htmlThatIsUnclear_isNotOverruledByThePlainPart() {
+        let code = VerificationCodeFixture.code
+        for shown in [
+            "Your sign-in code is \(code). Your sign-in code is 771305. Each works for 10 minutes.",
+            "Your sign-in code is 771305. Your sign-in code is 880416. Each works for 10 minutes.",
+            "Got it, thanks!\nOn Dec 16, 2026, Example wrote:\nYour sign-in code is \(code).",
+            "Your sign-in code is 771305. It works for 10 minutes. " + String(repeating: "More of the story. ", count: 700)
+        ] {
+            XCTAssertNil(build(extractedText: shown), String(shown.prefix(80)))
+        }
+    }
+
+    /// A plain part that cannot be read, as one full of tracking links, leaves the code the HTML
+    /// shows.
+    func testBuildPreview_plainPartTooLongToRead_usesTheHTML() {
+        let long = VerificationCodeFixture.plainText + String(repeating: " https://example.com/track", count: 700)
+        XCTAssertEqual(build(plainText: long, extractedText: shownText)?.code, VerificationCodeFixture.code)
     }
 
     /// Revert-check: the `isReplyOrForwardSubject` guard.

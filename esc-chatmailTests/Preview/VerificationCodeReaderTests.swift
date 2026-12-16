@@ -9,7 +9,7 @@ import XCTest
 final class VerificationCodeReaderTests: XCTestCase {
     // MARK: - Codes
 
-    /// Revert-check: the standalone-line step in `VerificationCodeReader.onlyCode`.
+    /// Revert-check: the standalone-line step in `VerificationCodeReader.codes`.
     func testReading_codeOnItsOwnLineUnderItsSentence_isRead() {
         let reading = read(
             subject: nil,
@@ -52,8 +52,7 @@ final class VerificationCodeReaderTests: XCTestCase {
 
     /// One box per character: a cell each (spaces between) or a line each.
     ///
-    /// Revert-check: the single-character run in `standaloneCodes`, and the group join at the end
-    /// of `onlyCode`.
+    /// Revert-check: the single-character run in `standaloneCodes`, and `ungroupedIfBoxed`.
     func testReading_oneCharacterPerBox_isOneCode() {
         XCTAssertEqual(read(subject: nil, "Your verification code\n4 8 2 9 1 3\nExpires in 10 minutes")?.code, "482913")
         XCTAssertEqual(read(subject: nil, "Your verification code\n4\n8\n2\n9\n1\n3\nExpires in 10 minutes")?.code, "482913")
@@ -87,13 +86,22 @@ final class VerificationCodeReaderTests: XCTestCase {
 
     /// Two codes that differ leave no answer; the same one twice, grouped or not, is one.
     ///
-    /// Revert-check: `found.count == 1` in `VerificationCodeReader.onlyCode`.
+    /// Revert-check: `found.count == 1` in `VerificationCodeReader.finding`.
     func testReading_twoDifferentCodes_giveNone() {
         XCTAssertNil(read(subject: nil, "Your verification code is 482913. Your verification code is 771305. Do not share them."))
         XCTAssertEqual(
             read(subject: "Your verification code is 482913", "Your code:\n482 913\nExpires in 10 minutes")?.code,
             "482913"
         )
+    }
+
+    /// Two spellings that would be pasted differently are two codes: a hyphen in a code with
+    /// letters is part of it (`pasteForm`).
+    ///
+    /// Revert-check: `pasteForm` as what tells two codes apart in `VerificationCodeReader.codes`.
+    func testReading_codesThatDifferInAKeptHyphen_giveNone() {
+        XCTAssertNil(read(subject: nil, "Your verification code is AB1-DEF. Your verification code is AB1DEF. Do not share them."))
+        XCTAssertEqual(read(subject: nil, "Your verification code is 482-913. Enter the code 482913. Do not share it.")?.code, "482-913")
     }
 
     /// Revert-checks: the `bookingOrOffer`, `meeting` and `noun` exclusions, the
@@ -120,7 +128,7 @@ final class VerificationCodeReaderTests: XCTestCase {
         }
     }
 
-    /// Revert-check: the `maximumTextBytes` guard in `VerificationCodeReader.reading`.
+    /// Revert-check: the `maximumTextBytes` guard in `VerificationCodeReader.finding`.
     func testReading_longText_isNotRead() {
         let code = "Your sign-in code is 482913. It works for 10 minutes. "
         XCTAssertNotNil(read(subject: nil, code))

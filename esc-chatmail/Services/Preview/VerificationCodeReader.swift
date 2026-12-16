@@ -35,27 +35,43 @@ enum VerificationCodeReader {
 
     static let maximumTextBytes = 12_000
 
+    /// What one part of an email says of a code.
+    enum Finding: Equatable, Sendable {
+        case code(Reading)
+        /// Nothing in it points at a code, so the email's other part may be asked.
+        case none
+        /// It holds something the card would hide: two codes, one it does not deliver, quoted
+        /// history, a meeting, or more text than is read. No other part makes up for it.
+        case unclear
+    }
+
     /// - Parameter subject: nil where only the body is known (`RichContentClassifier`). Adding a
-    ///   subject can turn a nil answer into a code, or find a second code and give none.
-    static func reading(subject: String?, text: String?) -> Reading? {
-        guard let text, text.utf8.count <= maximumTextBytes else { return nil }
+    ///   subject can turn no code into one, or find a second code and leave none.
+    static func finding(subject: String?, text: String?) -> Finding {
+        guard let text else { return .none }
+        guard text.utf8.count <= maximumTextBytes else { return .unclear }
         let subject = normalized(subject ?? "")
         let lines = normalized(text)
             .components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard !lines.isEmpty, !lines.contains(where: isQuotedHistory) else { return nil }
-
         let flattened = lines.joined(separator: " ")
-        guard isCodeMail(subject: subject, flattened: flattened),
-              let code = onlyCode(subject: subject, lines: lines) else {
-            return nil
-        }
-        return Reading(
+        guard !lines.contains(where: isQuotedHistory), !matches(meeting, in: flattened) else { return .unclear }
+
+        let found = codes(subject: subject, lines: lines)
+        guard let code = found.first else { return .none }
+        guard found.count == 1, isCodeMail(subject: subject, flattened: flattened) else { return .unclear }
+        return .code(Reading(
             code: code,
             title: title(subject: subject, flattened: flattened),
             lifetime: lifetime(in: flattened)
-        )
+        ))
+    }
+
+    /// The code a text delivers, nil for none or an unclear one.
+    static func reading(subject: String?, text: String?) -> Reading? {
+        guard case .code(let reading) = finding(subject: subject, text: text) else { return nil }
+        return reading
     }
 
     /// A first look before any HTML is parsed, over text that may still hold a style sheet's
@@ -76,7 +92,6 @@ enum VerificationCodeReader {
     // MARK: - Is it a code email
 
     private static func isCodeMail(subject: String, flattened: String) -> Bool {
-        guard !matches(meeting, in: flattened) else { return false }
         let hasAutomatedNotice = matches(lifetimePattern, in: flattened) || matches(disclaimer, in: flattened)
 
         if matches(strongPhrase, in: subject) { return true }
@@ -101,12 +116,13 @@ enum VerificationCodeReader {
 
     // MARK: - The code
 
-    /// The one code the email's words point at, nil where they point at none or at several.
-    private static func onlyCode(subject: String, lines: [String]) -> String? {
-        var found: [String: String] = [:]
+    /// The codes the email's words point at, each as first written. Two spellings that paste
+    /// alike ("482 913", "482913") are one.
+    private static func codes(subject: String, lines: [String]) -> [String] {
+        var found: [(pasted: String, written: String)] = []
         func add(_ candidate: String) {
-            let key = comparisonKey(candidate)
-            if found[key] == nil { found[key] = candidate }
+            let pasted = pasteForm(of: candidate)
+            if !found.contains(where: { $0.pasted == pasted }) { found.append((pasted, candidate)) }
         }
 
         for line in lines + [subject] {
@@ -123,14 +139,13 @@ enum VerificationCodeReader {
                 add(candidate)
             }
         }
-        guard found.count == 1, let code = found.values.first else { return nil }
-        // "5 9 9 6 8 9" is one character to a box, not a way of grouping them.
-        let groups = code.split(separator: " ")
-        return groups.allSatisfy { $0.count == 1 } ? groups.joined() : code
+        return found.map { ungroupedIfBoxed($0.written) }
     }
 
-    private static func comparisonKey(_ code: String) -> String {
-        String(code.filter { $0.isLetter || $0.isNumber })
+    /// "4 8 2 9 1 3" is one character to a box, not a way of grouping them.
+    private static func ungroupedIfBoxed(_ code: String) -> String {
+        let groups = code.split(separator: " ")
+        return groups.allSatisfy { $0.count == 1 } ? groups.joined() : code
     }
 
     /// Lines that are a code and nothing else, and the lines each covers: a template that draws

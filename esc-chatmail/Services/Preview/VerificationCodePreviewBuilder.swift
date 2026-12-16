@@ -26,15 +26,23 @@ struct VerificationCodePreviewBuilder {
             return nil
         }
 
-        // The HTML's text is what the email shows; the plain part stands in where the HTML gives
-        // no code. Two parts that give different codes are no answer.
-        let shown = VerificationCodeReader.reading(subject: subject, text: extractedText)
+        // The HTML's text is what the email shows; the plain part stands in only where the HTML
+        // names no code. Two parts that give different codes are no answer.
         let plain = VerificationCodeReader.reading(subject: subject, text: plainText)
-        if let shown, let plain,
-           VerificationCodeReader.pasteForm(of: shown.code) != VerificationCodeReader.pasteForm(of: plain.code) {
+        let reading: VerificationCodeReader.Reading
+        switch VerificationCodeReader.finding(subject: subject, text: extractedText) {
+        case .unclear:
             return nil
+        case .none:
+            guard let plain else { return nil }
+            reading = plain
+        case .code(let shown):
+            if let plain,
+               VerificationCodeReader.pasteForm(of: shown.code) != VerificationCodeReader.pasteForm(of: plain.code) {
+                return nil
+            }
+            reading = shown
         }
-        guard let reading = shown ?? plain else { return nil }
 
         return VerificationCodePreviewModel(
             title: reading.title,
