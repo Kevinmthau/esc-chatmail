@@ -180,7 +180,7 @@ final class VerificationCodeReaderTests: XCTestCase {
             "You sent 250 to J Smith\nSort code: 20-45-67\nNever share your one-time passcode with anyone.",
             "Your wire was sent.\nSWIFT code: CHASUS33\nWe will never ask for your security code.",
             "You will get verification codes from short code 72975. Never share your verification code with anyone.",
-            "Your payment was returned. Reason code: R0123. Log in to update your account. If this wasn't you, contact us.",
+            "Your transfer was returned. Reason code: 48291. Log in to see why. If this wasn't you, contact us.",
             "Booking number: 4482.913.771\nPIN code: 4829\nCheck-in Friday. Never share your verification code.",
             "Confirmation code: HM4K29XT\nNever share your verification code with anyone.",
             "Your confirmation code is HM4K29. If you did not request this change, log in to your account.",
@@ -202,13 +202,14 @@ final class VerificationCodeReaderTests: XCTestCase {
         for text in [
             "Verify your email with the button below, or paste this link:\nhttps://example.com/verify?code=48291377\n"
                 + "This link expires in 24 hours. If you didn't request this, ignore it.",
-            "Click to sign in: https://example.com/login?otp:482913&u=7\nIf you didn't request this, ignore it.",
+            "Click to sign in: https://example.com/login/otp:482913\nIf you didn't request this, ignore it.",
             "Starting in May, apps must use OAuth2 to sign in. Never share your security code.",
             "Your verification code expires at: 1430\nEnter it on the sign-in page. Never share your verification code.",
             "Didn't get your verification code? Text HELP to: 48291\nIt expires in 10 minutes.",
             "Your verification code for order: 48291\nIt expires in 10 minutes.",
             "We sent a verification code to the phone number ending in:\n4471\nIt expires in 10 minutes.",
             "Never share your verification code.\n94107\nIt expires in 10 minutes.",
+            "Enter your verification code for the card ending\n4471\nIt expires in 10 minutes.",
             "Enter your verification code on the sign-in page.\nCase\n48291377\nIt expires in 10 minutes.",
             "Enter your verification code on the sign-in page.\nIt expires in 10 minutes.\nAustin TX\n78701",
             "This verification code expires in 10 minutes.\n78701"
@@ -235,7 +236,7 @@ final class VerificationCodeReaderTests: XCTestCase {
             "12 34 56 78 is your verification code." + notice,
             "Your verification code 482913 has expired." + notice,
             "Your verification code is BKRTQ." + notice + "\nYour verification code:\n2026",
-            "Your verification code is BKRTQX9ZW." + notice + " Enter the code below.\n94107",
+            "Your verification code is BKRTQX9ZW.\nEnter the code on the page.\n94107\n" + notice,
             "Your verification code:\nAB12CD34E\n94107\n" + notice,
             "Your verification code\n2026\n" + notice
         ] {
@@ -260,7 +261,7 @@ final class VerificationCodeReaderTests: XCTestCase {
         }
         XCTAssertNil(read(
             subject: "Netflix code",
-            "Here you go, and call Mum please.\nFrom: Example <a@example.com>\nSent: Tuesday, December 16, 2026 7:44 AM\n"
+            "Here you go, and bring the keys please.\nFrom: Example <a@example.com>\nSent: Tuesday, December 16, 2026 7:44 AM\n"
                 + "To: Anna\nSubject: Your code\nYour verification code is 482913. It expires in 10 minutes."
         ))
     }
