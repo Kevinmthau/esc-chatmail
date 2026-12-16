@@ -93,10 +93,10 @@ struct MessageContentView: View {
                 originalEmailSourceWarmer: originalEmailSourceWarmer,
                 fullEmailOpener: fullEmailOpener,
                 sourceRevision: sourceRevision,
-                transcriptWidth: transcriptWidth
+                transcriptWidth: transcriptWidth,
+                accessibilityPrefix: prefix
             )
             .id(message.id)
-            .modifier(MessageRowAccessibilityLabel(prefix: prefix))
 
             if !sharedDocumentLinks.isEmpty {
                 sharedDocumentCards(prefix: nil)

@@ -73,6 +73,7 @@ enum EmailPreviewRenderModel: Equatable, Sendable {
     case netlifyDeploy(NetlifyDeployPreviewModel)
     case buildingNotification(BuildingNotificationPreviewModel)
     case sharedLink(SharedLinkPreviewModel)
+    case verificationCode(VerificationCodePreviewModel)
     case html(HTMLPreviewPayload)
 }
 
@@ -88,6 +89,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
     private let netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder
     private let buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder
     private let sharedLinkPreviewBuilder: SharedLinkPreviewBuilder
+    private let verificationCodePreviewBuilder: VerificationCodePreviewBuilder
     private let renderedMessageCache: RenderedMessageCache
     /// Told when a fallback preview is about to be loaded, for tests that count them.
     private let fallbackWillLoad: @Sendable () -> Void
@@ -107,6 +109,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         netlifyDeployPreviewBuilder: NetlifyDeployPreviewBuilder = NetlifyDeployPreviewBuilder(),
         buildingLinkNotificationPreviewBuilder: BuildingLinkNotificationPreviewBuilder = BuildingLinkNotificationPreviewBuilder(),
         sharedLinkPreviewBuilder: SharedLinkPreviewBuilder = SharedLinkPreviewBuilder(),
+        verificationCodePreviewBuilder: VerificationCodePreviewBuilder = VerificationCodePreviewBuilder(),
         renderedMessageCache: RenderedMessageCache = .shared,
         fallbackWillLoad: @escaping @Sendable () -> Void = {}
     ) {
@@ -119,6 +122,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
         self.netlifyDeployPreviewBuilder = netlifyDeployPreviewBuilder
         self.buildingLinkNotificationPreviewBuilder = buildingLinkNotificationPreviewBuilder
         self.sharedLinkPreviewBuilder = sharedLinkPreviewBuilder
+        self.verificationCodePreviewBuilder = verificationCodePreviewBuilder
         self.renderedMessageCache = renderedMessageCache
         self.fallbackWillLoad = fallbackWillLoad
     }
@@ -260,6 +264,20 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             subject: request.subject
            ) {
             return .sharedLink(model)
+        }
+
+        // A sign-in or verification code: the code over a Copy button, so it is used without
+        // opening the email. Decided on the mail's own words, ahead of the classifier, as the
+        // cards above are.
+        if !request.isForwardedEmail,
+           let model = verificationCodePreviewBuilder.buildPreview(
+            plainText: previewSource.plainText,
+            extractedText: previewSource.extractedText,
+            senderName: request.senderName,
+            senderEmail: request.senderEmail,
+            subject: request.subject
+           ) {
+            return .verificationCode(model)
         }
 
         for route in Self.nativePreviewCardRoutes(

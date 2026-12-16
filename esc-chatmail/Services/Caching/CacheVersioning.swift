@@ -89,7 +89,9 @@ enum CacheVersioning {
     /// (`SharedLinkPreviewBuilder.isSharedPage`), so it reaches its link card.
     /// 13: fine-print paragraphs in a signature container's tail leave the cleaned text past
     /// a notice's size, up to `EmailDOMQuoteRemover.maximumFinePrintTailLength` together.
-    static let richContentVerdictEpoch: Int16 = 13
+    /// 14: an email that delivers a sign-in or verification code is rich however short
+    /// (`VerificationCodePreviewBuilder.isCodeMail`), so it reaches its card and its Copy button.
+    static let richContentVerdictEpoch: Int16 = 14
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

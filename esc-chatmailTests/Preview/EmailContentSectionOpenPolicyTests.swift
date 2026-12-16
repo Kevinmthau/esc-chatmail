@@ -52,6 +52,20 @@ final class EmailContentSectionOpenPolicyTests: XCTestCase {
         )
     }
 
+    func testVerificationCodeOpensWithoutPreparationGate() {
+        let model = VerificationCodePreviewModel(
+            title: "Sign-in code",
+            code: "482913",
+            copyText: "482913",
+            lifetime: nil,
+            sourceLabel: nil
+        )
+
+        XCTAssertFalse(
+            EmailContentSection.shouldPrepareFullEmailBeforeOpening(.verificationCode(model))
+        )
+    }
+
     func testHTMLPreviewOpensWithoutPreparationGate() {
         let payload = HTMLPreviewPayload(
             html: "<html><body>Message</body></html>",

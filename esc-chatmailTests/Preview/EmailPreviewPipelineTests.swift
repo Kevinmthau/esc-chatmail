@@ -910,6 +910,57 @@ final class EmailPreviewPipelineTests: XCTestCase {
         }
     }
 
+    /// A sign-in code email reaches its card from stored HTML through the real source loader: the
+    /// chat drew it as the HTML snapshot, and the code was only to be had by opening the email.
+    ///
+    /// Revert-check: the `.verificationCode` step in `EmailPreviewPipeline.buildPreview`.
+    func testLoadPreview_signInCodeEmail_buildsVerificationCodeCard() async throws {
+        let preview = await loadVerificationCodeFixturePreview(isForwardedEmail: false)
+
+        guard case .verificationCode(let model) = preview else {
+            XCTFail("Expected verification code preview, got \(String(describing: preview))")
+            return
+        }
+
+        XCTAssertEqual(model.copyText, VerificationCodeFixture.code)
+        XCTAssertEqual(model.title, "Sign-in code")
+        XCTAssertEqual(model.lifetime, "Works for 10 minutes")
+        XCTAssertEqual(model.sourceLabel, VerificationCodeFixture.senderName)
+    }
+
+    /// A forwarded code is someone's message about it, and keeps the card it had.
+    ///
+    /// Revert-check: the `!request.isForwardedEmail` condition on that step.
+    func testLoadPreview_forwardedSignInCodeEmail_doesNotBuildVerificationCodeCard() async throws {
+        let preview = await loadVerificationCodeFixturePreview(isForwardedEmail: true)
+
+        if case .verificationCode = preview {
+            XCTFail("A forwarded code must not get the verification code card")
+        }
+    }
+
+    private func loadVerificationCodeFixturePreview(isForwardedEmail: Bool) async -> EmailPreviewRenderModel? {
+        let messageId = "preview-pipeline-code-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        _ = contentHandler.saveHTML(VerificationCodeFixture.html, for: messageId)
+
+        return await pipeline.loadPreview(
+            request: EmailPreviewPipelineRequest(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                bodyText: VerificationCodeFixture.plainText,
+                cleanedSnippet: nil,
+                senderName: VerificationCodeFixture.senderName,
+                senderEmail: VerificationCodeFixture.senderEmail,
+                subject: VerificationCodeFixture.subject,
+                isNewsletter: false,
+                isForwardedEmail: isForwardedEmail,
+                cleanupMode: .none,
+                isDarkMode: true
+            )
+        )
+    }
+
     private func loadSharedLinkFixturePreview(isForwardedEmail: Bool) async throws -> EmailPreviewRenderModel? {
         let messageId = "preview-pipeline-sharedlink-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

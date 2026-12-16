@@ -1193,7 +1193,7 @@ actor RenderedMessageCache: MemoryWarningHandler {
                 stringSize(model.sourceLabel) +
                 stringSize(model.sourceDomain) +
                 128
-        case .netlifyDeploy, .buildingNotification:
+        case .netlifyDeploy, .buildingNotification, .verificationCode:
             return 512
         case .sharedLink(let model):
             return stringSize(model.title) +
