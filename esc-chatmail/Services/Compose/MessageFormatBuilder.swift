@@ -212,16 +212,21 @@ struct MessageFormatBuilder {
 
     /// Builds HTML content for forwarded message with proper header styling
     private func buildHTMLForward(originalHTML: String, from: String, date: String, subject: String, to: String, cc: String) -> String {
-        let headerHTML = """
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; \
-        padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; \
-        color: #555;\(HTMLPreviewPage.setsPageBackground(originalHTML) ? " background-color: #fff;" : "")">
+        let needsItsOwnColors = TextOverOriginalPage.needsItsOwnColors(over: originalHTML)
+        let lines = """
         <div style="margin-bottom: 5px;"><strong>---------- Forwarded message ---------</strong></div>
         <div><strong>From:</strong> \(escapeHTML(from))</div>
         <div><strong>Date:</strong> \(escapeHTML(date))</div>
         \(subject.isEmpty ? "" : "<div><strong>Subject:</strong> \(escapeHTML(subject))</div>")
         \(to.isEmpty ? "" : "<div><strong>To:</strong> \(escapeHTML(to))</div>")
         \(cc.isEmpty ? "" : "<div><strong>Cc:</strong> \(escapeHTML(cc))</div>")
+        """
+        // `ComposeForwardQuote.previewHTML(fromStored:)` finds the header by how it opens.
+        let headerHTML = """
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; \
+        padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; \
+        color: #555;\(needsItsOwnColors ? " " + TextOverOriginalPage.box(color: "#555") : "")">
+        \(needsItsOwnColors ? TextOverOriginalPage.colored(lines, color: "#555") : lines)
         </div>
         <hr style="border: none; border-top: 1px solid #ccc; margin: 10px 0;">
         """
@@ -284,10 +289,10 @@ struct MessageFormatBuilder {
 
         // Convert user's plain text to HTML
         let noteHTML = convertPlainTextToHTML(userMessage)
-        // The note goes into the original's own body: over a page the original paints, dark or not,
-        // it brings its own colors. Any other email's forward is written as it always was.
-        let userHTML = HTMLPreviewPage.setsPageBackground(forwardedHTML)
-            ? "<div style=\"color: #222; background-color: #fff; padding: 10px;\">\(noteHTML)</div>"
+        // The note goes into the original's own body (`TextOverOriginalPage`).
+        let userHTML = TextOverOriginalPage.needsItsOwnColors(over: forwardedHTML)
+            ? "<div style=\"padding: 10px; \(TextOverOriginalPage.box(color: "#222"))\">"
+                + TextOverOriginalPage.colored(noteHTML, color: "#222") + "</div>"
             : noteHTML
 
         // Insert user's content at the beginning of the body

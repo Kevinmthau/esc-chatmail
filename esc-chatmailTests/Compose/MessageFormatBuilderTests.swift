@@ -232,23 +232,34 @@ final class MessageFormatBuilderTests: XCTestCase {
     /// dark, with no text color there to inherit, left both dark on dark in the reader and in every
     /// other client, so there they bring both of their colors.
     ///
-    /// Revert-check: either `setsPageBackground` in `MessageFormatBuilder`.
+    /// Revert-check: either `needsItsOwnColors` in `MessageFormatBuilder`.
     func testForward_ofAnEmailThatPaintsItsPage_givesNoteAndHeaderTheirOwnColors() throws {
         let forwarded = try XCTUnwrap(forward(of: "<html><body bgcolor=\"#222222\"><p style=\"color:#fff\">Sale</p></body></html>"))
         let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
 
-        XCTAssertTrue(sent.contains("<div style=\"color: #222; background-color: #fff; padding: 10px;\"><div style=\"margin: 0;\">See below</div></div>"), sent)
-        XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; background-color: #fff;\">"), forwarded)
+        func own(_ color: String) -> String { "color: \(color) !important; background: none !important;" }
+        func box(_ color: String) -> String {
+            "color: \(color); background-color: #fff; color: \(color) !important; background-color: #fff !important;"
+        }
+        XCTAssertTrue(sent.contains("<div style=\"padding: 10px; \(box("#222"))\"><div style=\"\(own("#222")) margin: 0;\">See below</div></div>"), sent)
+        XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; \(box("#555"))\">"), forwarded)
+        XCTAssertTrue(forwarded.contains("<div style=\"\(own("#555"))\"><strong style=\"\(own("#555"))\">From:</strong> Shop"), forwarded)
         // The sheet's preview still finds the header to leave out.
         XCTAssertFalse(ComposeForwardQuote.previewHTML(fromStored: forwarded).contains("Forwarded message"))
     }
 
-    /// Any other email's forward is written as it always was.
-    func testForward_ofAnEmailThatPaintsNoPage_addsNoBackground() throws {
+    /// Any other email's forward is written as it always was, to the character.
+    func testForward_ofAnEmailThatPaintsNoPage_addsNoColors() throws {
         let forwarded = try XCTUnwrap(forward(of: "<html><body><p style=\"color:#333\">Sale</p></body></html>"))
         let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
 
-        XCTAssertFalse(sent.contains("background-color"), sent)
+        XCTAssertFalse(sent.contains("background"), sent)
+        XCTAssertFalse(sent.contains("!important"), sent)
+        XCTAssertTrue(forwarded.contains("""
+        padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; color: #555;">
+        <div style="margin-bottom: 5px;"><strong>---------- Forwarded message ---------</strong></div>
+        <div><strong>From:</strong> Shop &lt;shop@example.com&gt;</div>
+        """), forwarded)
         XCTAssertTrue(sent.contains("\n<div style=\"margin: 0;\">See below</div>\n"), sent)
     }
 

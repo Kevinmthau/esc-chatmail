@@ -118,30 +118,49 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
         }
     }
 
-    /// What the user writes over an email that paints its page dark and colors its own text inline:
-    /// a forward's note and header, a reply's "wrote:" line. With no colors of their own they were
-    /// 1.52:1 in the reader (measured in the review of PR 754).
+    /// What the user writes over an email that paints its page: a forward's note and header, a
+    /// reply's text and "wrote:" line. With no colors of their own they were dark on a page painted
+    /// dark (1.32:1), and with colors only inherited from a box, white on the box where the original
+    /// has a rule for the element (1.00:1 over Postmark's dark block). The threshold is under the
+    /// link's blue on white, 4.02:1.
     ///
-    /// Revert-check: `setsPageBackground` in `MessageFormatBuilder`, and the attribution's `style` in
-    /// `MimeBuilder.buildReplyHTMLWithOriginalDocument`.
-    func testLightPages_whatTheUserWritesOverADarkPage_isReadable() async throws {
-        let original = document(
-            body: "<body width=\"100%\" bgcolor=\"#222222\" style=\"margin: 0;\">",
-            "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555\">Your statement is ready to read.</td></tr></table>"
-        )
+    /// Revert-checks: `needsItsOwnColors` in `MessageFormatBuilder` and `MimeBuilder+Reply`; in
+    /// `TextOverOriginalPage.colored`, each `!important` and each of the elements.
+    func testEverySurface_whatTheUserWritesOverAPaintedPage_isReadable() async throws {
+        let cell = "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555 !important\">Your statement is ready.</td></tr></table>"
+        let originals = [
+            "dark by an attribute": document(body: "<body width=\"100%\" bgcolor=\"#222222\" style=\"margin: 0;\">", cell),
+            "a dark block": document(
+                head: "<style>body{background-color:#F4F4F7;color:#51545E} p{color:#51545E} @media (prefers-color-scheme: dark)"
+                    + "{body{background-color:#333333 !important;color:#FFF !important} p,div,strong,a{color:#FFF !important}}</style>",
+                "<p>Your statement is ready.</p>"
+            ),
+            "a rule for each element": document(
+                head: "<style>body{background:#111;color:#eee} p{color:#eee} div{color:#eee;background:#111} strong,a{color:#eee !important}</style>",
+                "<p>Your statement is ready.</p>"
+            )
+        ]
         let builder = MessageFormatBuilder(authSession: .shared)
-        let forwarded = try XCTUnwrap(builder.formatForwardedMessage(.init(
-            id: UUID().uuidString, subject: "Statement", internalDate: Date(), sender: .init(email: "bank@example.com", displayName: "Bank"),
-            bodyText: "Your statement", snippet: nil, originalHTML: original, to: [], cc: []
-        )).htmlBody)
-        let reply = MimeBuilder.formatReplyHTMLBody(body: "Thanks!", originalMessage: QuotedMessage(
-            senderName: "Bank", senderEmail: "bank@example.com", date: Date(), body: "Your statement", originalHTML: original
-        ))
+        let notes = ["one paragraph": "See below", "two and a link": "See below.\n\nMore at https://example.com/statement"]
 
-        for surface in [Surface.lightPreview, .darkPreview, .reader] {
-            for (name, html) in ["forward": builder.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded), "reply": reply] {
-                let rendered = try await render(html, on: surface)
-                XCTAssertGreaterThan(rendered.worstContrast, 4.5, "\(name), \(surface)")
+        for (name, original) in originals {
+            let forwarded = try XCTUnwrap(builder.formatForwardedMessage(.init(
+                id: UUID().uuidString, subject: "Statement", internalDate: Date(), sender: .init(email: "bank@example.com", displayName: "Bank"),
+                bodyText: "Your statement", snippet: nil, originalHTML: original, to: [], cc: []
+            )).htmlBody)
+            for (length, note) in notes {
+                let sent = [
+                    "forward": builder.buildFinalHTMLForForward(userContent: note, forwardedHTML: forwarded),
+                    "reply": MimeBuilder.formatReplyHTMLBody(body: note, originalMessage: QuotedMessage(
+                        senderName: "Bank", senderEmail: "bank@example.com", date: Date(), body: "Your statement", originalHTML: original
+                    ))
+                ]
+                for (kind, html) in sent {
+                    for surface in [Surface.lightPreview, .darkPreview, .reader] {
+                        let rendered = try await render(html, on: surface)
+                        XCTAssertGreaterThan(rendered.worstContrast, 3.9, "\(kind) over \(name), \(length), \(surface)")
+                    }
+                }
             }
         }
     }
@@ -153,9 +172,9 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// Revert-check: `paintsPageWithAPicture` in `HTMLDisplayWrapper.rootBackgroundCSS`.
     func testPreviews_pagePaintedWithAPicture_staysOnTheBody() async throws {
         let emails = [
-            "a style": document(body: "<body style=\"background:#fff url(https://example.invalid/a.png) no-repeat center top\">"),
-            "a rule": document(head: "<style>body{background-color:#fff;background-image:linear-gradient(#fff,#eee)}</style>"),
-            "an attribute": document(body: "<body bgcolor=\"#ffffff\" background=\"https://example.invalid/a.png\">")
+            "a style": document(body: "<body style=\"background:#f4f4f4 url(https://example.invalid/a.png) no-repeat center top\">"),
+            "a rule": document(head: "<style>body{background-color:#f4f4f4;background-image:linear-gradient(#fff,#eee)}</style>"),
+            "an attribute": document(body: "<body bgcolor=\"#f4f4f4\" background=\"https://example.invalid/a.png\">")
         ]
         for (name, html) in emails {
             for surface in [Surface.lightPreview, .darkPreview] {
@@ -163,7 +182,7 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
                 XCTAssertEqual(canvas, "rgb(242, 242, 247)", "\(name), \(surface)")
             }
             let canvas = try await render(html, on: .reader).canvas
-            XCTAssertEqual(canvas, "rgb(255, 255, 255)", name)
+            XCTAssertEqual(canvas, "rgb(244, 244, 244)", name)
         }
     }
 
