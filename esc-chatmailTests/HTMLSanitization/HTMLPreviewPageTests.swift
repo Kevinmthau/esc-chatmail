@@ -44,7 +44,8 @@ final class HTMLPreviewPageTests: XCTestCase {
     /// the media query to swap a logo or recolor a button, and the rest of those emails keeps its
     /// light colors.
     ///
-    /// Revert-check: either `matches` in `HTMLPreviewPage.bringsDarkStyles`.
+    /// Revert-check: either `matches` in `HTMLPreviewPage.bringsDarkStyles`, and each of its two
+    /// conditions on the query.
     func testInDarkMode_ownDarkStyles_countOnlyWithTextAndBackground() {
         func page(_ darkRules: String, query: String = "(prefers-color-scheme: dark)") -> HTMLPreviewPage {
             HTMLPreviewPage.inDarkMode(for: """
@@ -66,7 +67,11 @@ final class HTMLPreviewPageTests: XCTestCase {
         XCTAssertEqual(page(".b{background:#111}"), .light)
         XCTAssertEqual(page("body{color:#111;background:#fff}", query: "(prefers-color-scheme: light)"), .light)
         // It may not hold at a preview's width, and then the dark page has the light design on it.
-        XCTAssertEqual(page("body{background:#111;color:#eee}", query: "(prefers-color-scheme: dark) and (min-width: 600px)"), .light)
+        let dark = "body{background:#111;color:#eee}"
+        XCTAssertEqual(page(dark, query: "(prefers-color-scheme: dark) and (min-width: 600px)"), .light)
+        XCTAssertEqual(page(dark, query: "only screen and (min-width: 600px) and (prefers-color-scheme: dark)"), .light)
+        XCTAssertEqual(page(dark, query: "not all and (prefers-color-scheme: dark)"), .light)
+        XCTAssertEqual(page(dark, query: "only screen and (prefers-color-scheme: dark)"), .darkWithOwnStyles)
     }
 
     /// Revert-check: either pattern in `HTMLPreviewPage.setsPageBackground`.

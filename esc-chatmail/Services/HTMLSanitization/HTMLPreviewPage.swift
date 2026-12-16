@@ -120,12 +120,22 @@ enum HTMLPreviewPage: Equatable, Sendable {
             let end = blockEnd(from: stop, in: html.utf8)
             let block = String(html[stop..<end])
             if html[words.upperBound..<stop].filter({ !$0.isWhitespace }).lowercased() == ":dark)",
+               opensAPlainQuery(html[..<words.lowerBound]),
                matches(pageTextRule, in: block), matches(pageBackgroundRule, in: block) {
                 return true
             }
             searchStart = end
         }
         return false
+    }
+
+    /// Whether nothing but a screen is asked for between `@media` and the words: a width may come
+    /// ahead of them as well.
+    private static func opensAPlainQuery(_ head: Substring) -> Bool {
+        let near = head.suffix(80).lowercased()
+        guard let media = near.range(of: "@media", options: .backwards) else { return false }
+        return ["(", "screenand(", "onlyscreenand(", "alland("]
+            .contains(near[media.upperBound...].filter { !$0.isWhitespace })
     }
 
     private static let openingOrMarkup: Set<UInt8> = [

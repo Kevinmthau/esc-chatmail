@@ -613,14 +613,20 @@ final class EmailPreviewSnapshotRenderSession: NSObject, WKNavigationDelegate {
     }
 
     private func applyBackgroundAppearance() {
-        // Snapshot previews explicitly set dark/light traits from the request so
-        // offscreen rendering matches the app appearance encoded into the cache key.
+        // The traits of the page the HTML was wrapped with (`HTMLPreviewPage.isDark`), not the
+        // app's: an email that sets colors is on a light page in a dark app.
         webView.applyInterfaceStyle(EmailPreviewSnapshotAppearance.userInterfaceStyle(
             isDarkMode: request.isDarkMode
         ))
         let theme = EmailPreviewSnapshotAppearance.theme(isDarkMode: request.isDarkMode)
         let color = PlatformColor(hex: theme.backgroundColorHex) ?? .systemBackground
         webView.applyNativeBackgroundColor(color)
+        #if canImport(UIKit)
+        // That made the view see-through, and the native color behind it is in no snapshot: a page
+        // left with no background of its own (`HTMLDisplayWrapper.rootBackgroundCSS`) was captured
+        // as clear, and the card drew its dark text over the dark card.
+        webView.isOpaque = true
+        #endif
     }
 
     private func finish(_ result: Result<EmailPreviewSnapshotResult, Error>) {

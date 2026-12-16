@@ -145,6 +145,55 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
         }
     }
 
+    #if os(iOS)
+    /// The picture the card shows is opaque and light behind the text, whatever the email leaves
+    /// its page: the card under it is dark, and a snapshot with nothing behind its dark text was
+    /// read against that. A body made transparent, and a page background set only by rules that do
+    /// not apply on the light page, each left nothing.
+    ///
+    /// Revert-check: `webView.isOpaque = true` in `EmailPreviewSnapshotRenderSession`.
+    func testDarkMode_snapshotOfALightPage_isOpaqueBehindTheText() async throws {
+        let text = "<p style=\"color:#222222\">Hello</p>"
+        let emails = [
+            "a transparent body": document(body: "<body style=\"background-color:transparent\">", text),
+            "a body with no background": document(head: "<style>body{background:none}</style>", text),
+            "a clear color": document(body: "<body style=\"background-color:rgba(0, 0, 0, 0)\">", text),
+            "a dark rule for the body alone": document(
+                head: "<style>@media (prefers-color-scheme: dark){body{background-color:#111 !important}}</style>", text
+            ),
+            "a rule for print": document(head: "<style>@media print{body{background:#fff}}</style>", text),
+            "a white page": document(body: "<body style=\"background:#ffffff\">", text)
+        ]
+        for (name, html) in emails {
+            let wrapped = HTMLSanitizerService.shared.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .preview)
+            let request = EmailPreviewSnapshotRequest(
+                html: wrapped,
+                cacheKey: UUID().uuidString,
+                containerWidth: 280,
+                isDarkMode: HTMLPreviewPage.isDark(wrapped, inDarkMode: true),
+                senderEmail: nil,
+                message: nil
+            )
+            let image = try await renderRetryingWebKitStartupTimeouts(request).image
+            let corner = try bottomRightPixel(of: image)
+            XCTAssertEqual(corner[3], 255, "\(name): \(corner)")
+            XCTAssertGreaterThan(try XCTUnwrap(corner[0...2].min()), 230, "\(name): \(corner)")
+        }
+    }
+
+    /// Red, green, blue and alpha, premultiplied, of the last pixel: below and beside any text.
+    private func bottomRightPixel(of image: PlatformImage) throws -> [UInt8] {
+        let cgImage = try XCTUnwrap(image.cgImage)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(cgImage, in: CGRect(x: 1 - cgImage.width, y: 0, width: cgImage.width, height: cgImage.height))
+        return pixel
+    }
+    #endif
+
     // MARK: - Rendering
 
     private func render(_ html: String) async throws -> Rendered {

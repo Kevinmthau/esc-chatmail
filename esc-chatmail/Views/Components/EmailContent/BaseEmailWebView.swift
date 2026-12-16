@@ -11,8 +11,8 @@ import WebKit
 enum EmailWebViewMode {
     /// Scaled preview (e.g., 50%) with no interaction.
     ///
-    /// Preview modes follow the preview policy: the wrapped HTML and native
-    /// background adapt to the app appearance while keeping authored colors where possible.
+    /// Preview modes follow the preview policy: the native background and the web view take the
+    /// appearance of the page the HTML was wrapped with (`HTMLPreviewPage`).
     case scaledPreview(scale: CGFloat)
     /// Simple non-interactive preview at full size.
     case simplePreview
