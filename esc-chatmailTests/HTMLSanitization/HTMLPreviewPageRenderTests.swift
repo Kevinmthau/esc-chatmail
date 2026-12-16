@@ -7,7 +7,7 @@ import XCTest
 /// is behind it.
 ///
 /// HONEST SCOPE: the contrast is worked out from computed colors, so text over an image is
-/// measured against the color under the image, and nothing here reads pixels.
+/// measured against the color under the image. Only the snapshot tests read pixels.
 @MainActor
 final class HTMLPreviewPageRenderTests: XCTestCase {
     private final class LoadWaiter: NSObject, WKNavigationDelegate {
@@ -61,6 +61,7 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
             "authored dark by the body's attributes": document(body: "<body bgcolor=\"#000000\" text=\"#ffffff\">"),
             "authored dark by attribute and style": document(body: "<body bgcolor=\"#1a1a1a\" style=\"color:#eee\">"),
             "authored dark on the root": document(head: "<style>html{background:#111}body{color:#eee}</style>"),
+            "authored dark on :root": document(head: "<style>:root{background:#111;color:#eee}</style>"),
             "a background whose color comes last": document(
                 "<div style=\"background:none repeat scroll 0 0 #ffffff\"><p>Hello</p></div>"
             ),
@@ -165,20 +166,36 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
             "a white page": document(body: "<body style=\"background:#ffffff\">", text)
         ]
         for (name, html) in emails {
-            let wrapped = HTMLSanitizerService.shared.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .preview)
-            let request = EmailPreviewSnapshotRequest(
-                html: wrapped,
-                cacheKey: UUID().uuidString,
-                containerWidth: 280,
-                isDarkMode: HTMLPreviewPage.isDark(wrapped, inDarkMode: true),
-                senderEmail: nil,
-                message: nil
-            )
-            let image = try await renderRetryingWebKitStartupTimeouts(request).image
-            let corner = try bottomRightPixel(of: image)
+            let corner = try await snapshotCorner(html)
             XCTAssertEqual(corner[3], 255, "\(name): \(corner)")
             XCTAssertGreaterThan(try XCTUnwrap(corner[0...2].min()), 230, "\(name): \(corner)")
         }
+    }
+
+    /// The dark page is there under an email that clears `html` and `body`, as an old CSS reset
+    /// does: its white text was on the white WebKit fills an opaque view with.
+    ///
+    /// Revert-check: `!important` in `HTMLDisplayWrapper.rootBackgroundCSS`.
+    func testDarkMode_snapshotOfADarkPage_isDarkBehindTheText() async throws {
+        let reset = "<style>html,body,div,p{margin:0;padding:0;border:0;background:transparent}</style>"
+        for html in [document(head: reset), document()] {
+            let corner = try await snapshotCorner(html)
+            XCTAssertEqual(corner[3], 255, "\(corner)")
+            XCTAssertLessThan(try XCTUnwrap(corner[0...2].max()), 50, "\(corner)")
+        }
+    }
+
+    private func snapshotCorner(_ html: String) async throws -> [UInt8] {
+        let wrapped = HTMLSanitizerService.shared.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .preview)
+        let request = EmailPreviewSnapshotRequest(
+            html: wrapped,
+            cacheKey: UUID().uuidString,
+            containerWidth: 280,
+            isDarkMode: HTMLPreviewPage.isDark(wrapped, inDarkMode: true),
+            senderEmail: nil,
+            message: nil
+        )
+        return try bottomRightPixel(of: try await renderRetryingWebKitStartupTimeouts(request).image)
     }
 
     /// Red, green, blue and alpha, premultiplied, of the last pixel: below and beside any text.

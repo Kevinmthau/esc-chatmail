@@ -588,11 +588,16 @@ struct HTMLDisplayWrapper {
     /// The root's own background, left out in dark mode for an email that sets colors: the body's
     /// then fills the whole card, as it does in a browser, and not only as far as a short email
     /// reaches. An email authored dark would otherwise end in a band of the light page.
+    ///
+    /// On the dark page it beats the email's own rules: that email sets no color, and an old CSS
+    /// reset that clears `html` and `body` left its light text on the white behind a snapshot.
     private func rootBackgroundCSS(for darkModePage: HTMLPreviewPage?, theme: Theme) -> String {
         switch darkModePage {
         case .light, .darkWithOwnStyles:
             return ""
-        case .dark, nil:
+        case .dark:
+            return "background-color: \(theme.backgroundColorHex) !important;"
+        case nil:
             return "background-color: \(theme.backgroundColorHex);"
         }
     }

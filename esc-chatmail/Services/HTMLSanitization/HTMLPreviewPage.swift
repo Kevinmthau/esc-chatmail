@@ -88,12 +88,12 @@ enum HTMLPreviewPage: Equatable, Sendable {
         matches(backgroundDeclaration, in: html) || matches(backgroundAttribute, in: html)
     }
 
-    /// A rule for `body` or `html` itself, alone or in a list of selectors (`body p` is none),
+    /// A rule for `body`, `html` or `:root` itself, alone or in a list of selectors (`body p` is none),
     /// that sets the page's text color, or its background. The repeats are bounded, so a run of
     /// either word costs a fixed amount each.
     private static let pageTextRule = regex(pageRule + #"(?<![\w-])color\s{0,8}:"# + value)
     private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + backgroundValue)
-    private static let pageRule = #"(?<![\w.#-])(?:body|html)(?:[.#:\[][^\s{},]{0,60})?\s{0,8}(?:,[^{}]{0,200})?\{[^{}]{0,1000}?"#
+    private static let pageRule = #"(?<![\w.#-])(?:body|html|:root)(?:[.#:\[][^\s{},]{0,60})?\s{0,8}(?:,[^{}]{0,200})?\{[^{}]{0,1000}?"#
 
     /// Whether one `@media (prefers-color-scheme: dark)` block sets the page's own background and
     /// text color. Many templates carry the block to swap a logo or recolor one button: the rest
