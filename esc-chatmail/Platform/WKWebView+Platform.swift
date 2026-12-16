@@ -15,9 +15,14 @@ import WebKit
 extension WKWebView {
     /// Forces the web view light or dark, or lets it follow its surroundings. CSS
     /// `prefers-color-scheme` follows on both platforms.
+    ///
+    /// On iOS the traits are updated at once: a web view in no window (a preview snapshot's) is
+    /// never sent the change, and drew every email for the system's appearance, whichever it was
+    /// asked for (measured on iOS 27.0, 2026-12-16; `HTMLPreviewPageRenderTests`).
     func applyInterfaceStyle(_ style: PlatformInterfaceStyle) {
         #if canImport(UIKit)
         overrideUserInterfaceStyle = style
+        updateTraitsIfNeeded()
         #elseif canImport(AppKit)
         appearance = style.appearance
         #endif

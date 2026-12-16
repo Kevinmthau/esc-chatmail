@@ -47,7 +47,8 @@ enum EmailPreviewSnapshotRenderError: Error {
 
 enum EmailPreviewSnapshotAppearance {
     /// Snapshot previews follow the preview policy, not the original-email policy:
-    /// render against the requested app appearance so cached images match chat UI.
+    /// render against the appearance of the page the HTML was wrapped with
+    /// (`HTMLPreviewPayload.isDarkMode`) so cached images match chat UI.
     static func userInterfaceStyle(isDarkMode: Bool) -> PlatformInterfaceStyle {
         isDarkMode ? .dark : .light
     }

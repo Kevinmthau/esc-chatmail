@@ -109,6 +109,8 @@ enum CacheVersioning {
     /// `min-width` (`HTMLPreviewScalingWrapper`), so an email whose body has an inline
     /// `width:100% !important` no longer fills half its card, clipped. v11: that floor is also on
     /// the `<body>` tag's own `style` (`HTMLPreviewBodyFloor`), so neither does one whose body
-    /// marks its `min-width` important too.
-    static let previewSnapshotRendererVersion = "snapshot-v11"
+    /// marks its `min-width` important too. v12: in dark mode an email that sets its own colors is
+    /// drawn on a light page (`HTMLPreviewPage`); one stored before could show white text on white.
+    /// A snapshot also takes the appearance it asks for, not the system's.
+    static let previewSnapshotRendererVersion = "snapshot-v12"
 }

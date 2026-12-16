@@ -1,0 +1,100 @@
+import XCTest
+@testable import esc_chatmail
+
+/// Which page a preview is drawn on in dark mode (`HTMLPreviewPage`). What the text then looks
+/// like is measured in a web view (`HTMLPreviewPageRenderTests`).
+final class HTMLPreviewPageTests: XCTestCase {
+    /// Revert-check: the `setsTextColor(html) || setsBackground(html)` guard in
+    /// `HTMLPreviewPage.inDarkMode(for:)`.
+    func testInDarkMode_emailThatSetsNoColor_takesTheDarkPage() {
+        for html in [
+            "<p>Hello</p>",
+            "<html><body style=\"margin:0;font-family:Arial\"><p>Hello</p></body></html>",
+            "<p style=\"border-color:#ccc;border:1px solid #ddd\">Hello</p>",
+            "<style>a{color:inherit !important} td{background:none;background-color:transparent}</style><p>Hello</p>",
+            "<p style=\"caret-color: rgb(0, 0, 0)\">Hello</p>",
+            "<a href=\"https://example.com/?color=red&text=1\">Hello</a>"
+        ] {
+            XCTAssertEqual(HTMLPreviewPage.inDarkMode(for: html), .dark, html)
+        }
+    }
+
+    func testInDarkMode_emailThatSetsAColor_takesTheLightPage() {
+        for html in [
+            "<body style=\"color:#111\"><p>Hello</p></body>",
+            "<p style=\"COLOR : black\">Hello</p>",
+            "<style>.text { color: #333 }</style><p class=\"text\">Hello</p>",
+            "<div style='background-color:rgb(255,255,255)'>Hello</div>",
+            "<table bgcolor=\"#ffffff\"><tr><td>Hello</td></tr></table>",
+            "<table BGCOLOR=ffffff><tr><td>Hello</td></tr></table>",
+            "<font color=\"navy\">Hello</font>",
+            "<body text=\"#000000\">Hello</body>"
+        ] {
+            XCTAssertEqual(HTMLPreviewPage.inDarkMode(for: html), .light, html)
+        }
+    }
+
+    /// Only a block that sets both text and background is a dark design: templates carry the
+    /// media query to swap a logo or recolor a link.
+    ///
+    /// Revert-check: either `matches` in `HTMLPreviewPage.bringsDarkStyles`.
+    func testInDarkMode_ownDarkStyles_countOnlyWithTextAndBackground() {
+        func page(_ darkRules: String, query: String = "(prefers-color-scheme: dark)") -> HTMLPreviewPage {
+            HTMLPreviewPage.inDarkMode(for: """
+            <style>body{background:#fff;color:#222} @media \(query) { \(darkRules) } .after{background:#eee;color:#111}</style><p>Hello</p>
+            """)
+        }
+
+        XCTAssertEqual(page(".a{color:#eee !important} .b{background:#111 !important}"), .darkWithOwnStyles)
+        XCTAssertEqual(page(".a{color:#eee;background-color:#111}", query: "screen and (PREFERS-COLOR-SCHEME:dark)"), .darkWithOwnStyles)
+        XCTAssertEqual(page(".logo{display:none}"), .light)
+        XCTAssertEqual(page("a{color:#9cf !important}"), .light)
+        XCTAssertEqual(page(".b{background:#111}"), .light)
+        XCTAssertEqual(page(".a{color:#111;background:#fff}", query: "(prefers-color-scheme: light)"), .light)
+    }
+
+    /// The query in a `<source>` opens no block, so the rules of the next one are not its own.
+    ///
+    /// Revert-check: `openingOrMarkup`'s markup characters in `HTMLPreviewPage`.
+    func testInDarkMode_queryInASourceTag_isNoDarkStyle() {
+        XCTAssertEqual(HTMLPreviewPage.inDarkMode(for: """
+        <picture><source media="(prefers-color-scheme: dark)" srcset="d.png"><img src="l.png"></picture>\
+        <style>.a{background:#fff;color:#222}</style><p class="a">Hello</p>
+        """), .light)
+    }
+
+    /// The marker is what the web view's appearance is read from, so it has to survive both
+    /// templates, the DOM one's serialization included, and the light app and the reader carry none.
+    ///
+    /// Revert-check: `lightPageMarker` in either template of `HTMLDisplayWrapper`.
+    func testWrappedPreview_saysWhichPageItIs() {
+        let wrapper = HTMLDisplayWrapper()
+        let authored = "<p style=\"color:#111\">Hello</p>"
+        for html in [authored, "<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><body>\(authored)</body></html>"] {
+            let dark = wrapper.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .preview)
+            XCTAssertFalse(HTMLPreviewPage.isDark(dark, inDarkMode: true), dark)
+            XCTAssertFalse(dark.contains("#1c1c1e"), dark)
+
+            let light = wrapper.wrapHTMLForDisplay(html, isDarkMode: false, displayPurpose: .preview)
+            let reader = wrapper.wrapHTMLForDisplay(html, isDarkMode: true, displayPurpose: .original)
+            XCTAssertFalse(light.contains(HTMLPreviewPage.lightPageMarker))
+            XCTAssertFalse(reader.contains(HTMLPreviewPage.lightPageMarker))
+            XCTAssertFalse(HTMLPreviewPage.isDark(light, inDarkMode: false))
+        }
+
+        let unstyled = wrapper.wrapHTMLForDisplay("<p>Hello</p>", isDarkMode: true, displayPurpose: .preview)
+        XCTAssertTrue(HTMLPreviewPage.isDark(unstyled, inDarkMode: true))
+    }
+
+    /// The sender writes this HTML, so nothing here may be worse than linear in it. Each input
+    /// repeats something a scan could start over on; the bound is far above a linear pass and far
+    /// below a quadratic one.
+    func testInDarkMode_repeatedInput_isLinear() {
+        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{"] {
+            let html = String(repeating: unit, count: 1_000_000 / unit.utf8.count)
+            let start = Date()
+            _ = HTMLPreviewPage.inDarkMode(for: html + "<p style=\"color:#111\">Hello</p>")
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
+        }
+    }
+}
