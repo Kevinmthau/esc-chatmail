@@ -228,6 +228,26 @@ final class MimeBuilderReplyTests: XCTestCase {
         XCTAssertTrue(result.contains("<div class=\"original-body\">Original <strong>HTML</strong></div>"))
     }
 
+    /// The "wrote:" line is written into the original's own body, as a forward's header is
+    /// (`MessageFormatBuilderTests`): over a page the original paints it brings its own colors.
+    ///
+    /// Revert-check: the attribution's `style` in `buildReplyHTMLWithOriginalDocument`.
+    func testFormatReplyHTMLBody_originalThatPaintsItsPage_givesTheAttributionItsOwnColors() {
+        func reply(to html: String) -> String {
+            MimeBuilder.formatReplyHTMLBody(body: "Thanks!", originalMessage: QuotedMessage(
+                senderName: "Friend",
+                senderEmail: "friend@example.com",
+                date: Date(timeIntervalSince1970: 1_700_000_000),
+                body: "Sale",
+                originalHTML: html
+            ))
+        }
+        let colored = "<div dir=\"ltr\" class=\"gmail_attr\" style=\"color: #222; background-color: #fff;\">On "
+
+        XCTAssertTrue(reply(to: "<html><body bgcolor=\"#222222\"><p>Sale</p></body></html>").contains(colored))
+        XCTAssertTrue(reply(to: "<html><body><p>Sale</p></body></html>").contains("<div dir=\"ltr\" class=\"gmail_attr\">On "))
+    }
+
     func testFormatReplyHTMLBody_withOriginalHTMLStripsExistingQuotedHistoryAndSignatures() {
         let originalMessage = QuotedMessage(
             senderName: "Friend",

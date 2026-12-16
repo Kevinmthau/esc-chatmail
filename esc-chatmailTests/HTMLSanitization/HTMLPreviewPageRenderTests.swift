@@ -118,6 +118,55 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
         }
     }
 
+    /// What the user writes over an email that paints its page dark and colors its own text inline:
+    /// a forward's note and header, a reply's "wrote:" line. With no colors of their own they were
+    /// 1.52:1 in the reader (measured in the review of PR 754).
+    ///
+    /// Revert-check: `setsPageBackground` in `MessageFormatBuilder`, and the attribution's `style` in
+    /// `MimeBuilder.buildReplyHTMLWithOriginalDocument`.
+    func testLightPages_whatTheUserWritesOverADarkPage_isReadable() async throws {
+        let original = document(
+            body: "<body width=\"100%\" bgcolor=\"#222222\" style=\"margin: 0;\">",
+            "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555\">Your statement is ready to read.</td></tr></table>"
+        )
+        let builder = MessageFormatBuilder(authSession: .shared)
+        let forwarded = try XCTUnwrap(builder.formatForwardedMessage(.init(
+            id: UUID().uuidString, subject: "Statement", internalDate: Date(), sender: .init(email: "bank@example.com", displayName: "Bank"),
+            bodyText: "Your statement", snippet: nil, originalHTML: original, to: [], cc: []
+        )).htmlBody)
+        let reply = MimeBuilder.formatReplyHTMLBody(body: "Thanks!", originalMessage: QuotedMessage(
+            senderName: "Bank", senderEmail: "bank@example.com", date: Date(), body: "Your statement", originalHTML: original
+        ))
+
+        for surface in [Surface.lightPreview, .darkPreview, .reader] {
+            for (name, html) in ["forward": builder.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded), "reply": reply] {
+                let rendered = try await render(html, on: surface)
+                XCTAssertGreaterThan(rendered.worstContrast, 4.5, "\(name), \(surface)")
+            }
+        }
+    }
+
+    /// A page painted with a picture keeps the wrapper's color on the root of a preview: a body's
+    /// background moves to the canvas where the root has none, and the preview's scaling does not
+    /// shrink that, so the picture was drawn at twice its size under the text.
+    ///
+    /// Revert-check: `paintsPageWithAPicture` in `HTMLDisplayWrapper.rootBackgroundCSS`.
+    func testPreviews_pagePaintedWithAPicture_staysOnTheBody() async throws {
+        let emails = [
+            "a style": document(body: "<body style=\"background:#fff url(https://example.invalid/a.png) no-repeat center top\">"),
+            "a rule": document(head: "<style>body{background-color:#fff;background-image:linear-gradient(#fff,#eee)}</style>"),
+            "an attribute": document(body: "<body bgcolor=\"#ffffff\" background=\"https://example.invalid/a.png\">")
+        ]
+        for (name, html) in emails {
+            for surface in [Surface.lightPreview, .darkPreview] {
+                let canvas = try await render(html, on: surface).canvas
+                XCTAssertEqual(canvas, "rgb(242, 242, 247)", "\(name), \(surface)")
+            }
+            let canvas = try await render(html, on: .reader).canvas
+            XCTAssertEqual(canvas, "rgb(255, 255, 255)", name)
+        }
+    }
+
     /// An email that gives a light page no background keeps the app's, in the light app and in the
     /// reader: one set for the dark or for print alone is none there, and neither is a clear one.
     ///

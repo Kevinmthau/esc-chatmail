@@ -214,7 +214,8 @@ struct MessageFormatBuilder {
     private func buildHTMLForward(originalHTML: String, from: String, date: String, subject: String, to: String, cc: String) -> String {
         let headerHTML = """
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; \
-        padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; color: #555;">
+        padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; \
+        color: #555;\(HTMLPreviewPage.setsPageBackground(originalHTML) ? " background-color: #fff;" : "")">
         <div style="margin-bottom: 5px;"><strong>---------- Forwarded message ---------</strong></div>
         <div><strong>From:</strong> \(escapeHTML(from))</div>
         <div><strong>Date:</strong> \(escapeHTML(date))</div>
@@ -282,7 +283,12 @@ struct MessageFormatBuilder {
         }
 
         // Convert user's plain text to HTML
-        let userHTML = convertPlainTextToHTML(userMessage)
+        let noteHTML = convertPlainTextToHTML(userMessage)
+        // The note goes into the original's own body: over a page the original paints, dark or not,
+        // it brings its own colors. Any other email's forward is written as it always was.
+        let userHTML = HTMLPreviewPage.setsPageBackground(forwardedHTML)
+            ? "<div style=\"color: #222; background-color: #fff; padding: 10px;\">\(noteHTML)</div>"
+            : noteHTML
 
         // Insert user's content at the beginning of the body
         return insertContentAfterBodyTag(content: userHTML, into: forwardedHTML)

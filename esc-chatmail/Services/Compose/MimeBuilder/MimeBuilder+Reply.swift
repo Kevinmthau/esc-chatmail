@@ -103,8 +103,12 @@ extension MimeBuilder {
             : """
             <div class="esc-reply-content" style="font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #222; background-color: #fff; text-align: left;">\(convertPlainTextToReplyHTML(body))</div><div style="height: 10px;"></div>
             """
+        // Over a page the original paints, the line above the quote brings its own colors too.
+        let attributionStyle = HTMLPreviewPage.setsPageBackground(originalHTML)
+            ? " style=\"color: #222; background-color: #fff;\""
+            : ""
         let gmailQuotePrefix = """
-        \(userMessageHTML)<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">
+        \(userMessageHTML)<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr"\(attributionStyle)>On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">
         """
         let gmailQuoteSuffix = "</blockquote></div>"
 

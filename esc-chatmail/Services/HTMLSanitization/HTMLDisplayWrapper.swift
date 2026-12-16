@@ -156,7 +156,7 @@ struct HTMLDisplayWrapper {
             /* Minimal resets - don't override email's own styles */
             html {
                 -webkit-text-size-adjust: 100%;
-                \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, theme: theme))
+                \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, html: html, displayPurpose: displayPurpose, theme: theme))
                 \(originalColorSchemeCSS)
             }
             body {
@@ -447,7 +447,7 @@ struct HTMLDisplayWrapper {
                 }
                 html {
                     -webkit-text-size-adjust: 100%;
-                    \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, theme: theme))
+                    \(rootBackgroundCSS(for: darkModePage, keepsEmailPage: keepsEmailPage, html: html, displayPurpose: displayPurpose, theme: theme))
                     \(originalColorSchemeCSS)
                 }
                 body {
@@ -602,9 +602,21 @@ struct HTMLDisplayWrapper {
     /// background on `html` and stops a color set there: `<body bgcolor="#000000" text="#ffffff">`
     /// was white text on the light page, and black on black with the background alone left out.
     ///
+    /// A preview whose page is a picture keeps it: the body's background would move to the canvas,
+    /// which the preview's scaling does not shrink, and the picture was twice its size.
+    ///
     /// On the dark page it beats the email's own rules: that email sets no color, and an old CSS
     /// reset that clears `html` and `body` left its light text on the white behind a snapshot.
-    private func rootBackgroundCSS(for darkModePage: HTMLPreviewPage?, keepsEmailPage: Bool, theme: Theme) -> String {
+    private func rootBackgroundCSS(
+        for darkModePage: HTMLPreviewPage?,
+        keepsEmailPage: Bool,
+        html: String,
+        displayPurpose: HTMLDisplayPurpose,
+        theme: Theme
+    ) -> String {
+        if keepsEmailPage, displayPurpose == .preview, HTMLPreviewPage.paintsPageWithAPicture(html) {
+            return "background-color: \(theme.backgroundColorHex);"
+        }
         switch darkModePage {
         case .light, .darkWithOwnStyles:
             return ""

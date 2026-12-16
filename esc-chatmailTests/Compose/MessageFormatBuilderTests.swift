@@ -228,6 +228,44 @@ final class MessageFormatBuilderTests: XCTestCase {
         XCTAssertTrue(result.contains("Original HTML content"))
     }
 
+    /// The note and the header are written into the original's own body. One that paints its page
+    /// dark, with no text color there to inherit, left both dark on dark in the reader and in every
+    /// other client, so there they bring both of their colors.
+    ///
+    /// Revert-check: either `setsPageBackground` in `MessageFormatBuilder`.
+    func testForward_ofAnEmailThatPaintsItsPage_givesNoteAndHeaderTheirOwnColors() throws {
+        let forwarded = try XCTUnwrap(forward(of: "<html><body bgcolor=\"#222222\"><p style=\"color:#fff\">Sale</p></body></html>"))
+        let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
+
+        XCTAssertTrue(sent.contains("<div style=\"color: #222; background-color: #fff; padding: 10px;\"><div style=\"margin: 0;\">See below</div></div>"), sent)
+        XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; background-color: #fff;\">"), forwarded)
+        // The sheet's preview still finds the header to leave out.
+        XCTAssertFalse(ComposeForwardQuote.previewHTML(fromStored: forwarded).contains("Forwarded message"))
+    }
+
+    /// Any other email's forward is written as it always was.
+    func testForward_ofAnEmailThatPaintsNoPage_addsNoBackground() throws {
+        let forwarded = try XCTUnwrap(forward(of: "<html><body><p style=\"color:#333\">Sale</p></body></html>"))
+        let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
+
+        XCTAssertFalse(sent.contains("background-color"), sent)
+        XCTAssertTrue(sent.contains("\n<div style=\"margin: 0;\">See below</div>\n"), sent)
+    }
+
+    private func forward(of html: String) -> String? {
+        sut.formatForwardedMessage(.init(
+            id: "forward-source-message",
+            subject: "Sale",
+            internalDate: Date(timeIntervalSince1970: 1_704_326_400),
+            sender: .init(email: "shop@example.com", displayName: "Shop"),
+            bodyText: "Sale",
+            snippet: nil,
+            originalHTML: html,
+            to: [.init(email: "test@example.com", displayName: "Test User")],
+            cc: []
+        )).htmlBody
+    }
+
     func testBuildFinalHTMLForForward_withoutUserContent_returnsOriginalHTML() {
         let userContent = " \n\t "
         let forwardedHTML = """
