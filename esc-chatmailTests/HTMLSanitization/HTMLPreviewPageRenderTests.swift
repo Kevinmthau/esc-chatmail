@@ -60,6 +60,10 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
             "a dark query that only hides a logo": document(
                 head: "<style>body{color:#222}@media (prefers-color-scheme: dark){.logo{display:none}}</style>"
             ),
+            "a dark query that themes one button": document(
+                head: "<style>body{color:#222}@media (prefers-color-scheme: dark){.button{color:#fff;background:#123}}</style>",
+                "\(Self.text)<a class=\"button\">Open</a>"
+            ),
             "a dark query that only lightens text": document(
                 head: "<style>body{color:#222}@media (prefers-color-scheme: dark){p{color:#fff !important}}</style>"
             )

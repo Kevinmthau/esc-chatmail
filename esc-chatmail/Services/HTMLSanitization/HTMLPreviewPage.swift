@@ -10,8 +10,8 @@ import Foundation
 /// on white (a sign-in email showed a blank where its code was), and an email that set dark text
 /// and no background was dark on dark.
 ///
-/// The email's own dark styles are the one exception: where they set both text and background
-/// they are used, on the dark page, with nothing forced over them.
+/// The email's own dark styles are the one exception: where they set the whole page's text and
+/// background, they are used, on the dark page, with nothing forced over them.
 ///
 /// Decided in one place, `HTMLDisplayWrapper`, from the HTML it wraps. The page it chose is
 /// written into the HTML (`lightPageMarker`), because the web view that loads it has to be given
@@ -70,9 +70,17 @@ enum HTMLPreviewPage: Equatable, Sendable {
         matches(backgroundDeclaration, in: html) || matches(backgroundAttribute, in: html)
     }
 
-    /// Whether one `@media (prefers-color-scheme: dark)` block sets both a background and a text
-    /// color. Many templates carry the block to swap a logo or recolor one link, which is no
-    /// dark design.
+    /// A rule for `body` or `html` itself, alone or in a list of selectors (`body p` is none),
+    /// that sets the page's text color, or its background. The repeats are bounded, so a run of
+    /// either word costs a fixed amount each.
+    private static let pageTextRule = regex(pageRule + #"(?<![\w-])color\s{0,8}:"# + value)
+    private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + value)
+    private static let pageRule = #"(?<![\w.#-])(?:body|html)(?:[.#:\[][^\s{},]{0,60})?\s{0,8}(?:,[^{}]{0,200})?\{[^{}]{0,1000}?"#
+
+    /// Whether one `@media (prefers-color-scheme: dark)` block sets the page's own background and
+    /// text color. Many templates carry the block to swap a logo or recolor one button: the rest
+    /// of such an email keeps its light colors, which the dark page would make unreadable. An
+    /// email whose dark design hangs on classes alone is not told from those, and is drawn light.
     ///
     /// One forward pass: each search starts past the block or the words the last one read, and
     /// looks a bounded way ahead for the brace that opens a block. `<source media="(prefers-…)">`
@@ -93,7 +101,7 @@ enum HTMLPreviewPage: Equatable, Sendable {
             let end = blockEnd(from: stop, in: html.utf8)
             let block = String(html[stop..<end])
             if html[words.upperBound..<stop].range(of: "dark", options: .caseInsensitive) != nil,
-               matches(textDeclaration, in: block), matches(backgroundDeclaration, in: block) {
+               matches(pageTextRule, in: block), matches(pageBackgroundRule, in: block) {
                 return true
             }
             searchStart = end

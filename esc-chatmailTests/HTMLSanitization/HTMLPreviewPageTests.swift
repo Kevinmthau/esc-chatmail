@@ -34,8 +34,9 @@ final class HTMLPreviewPageTests: XCTestCase {
         }
     }
 
-    /// Only a block that sets both text and background is a dark design: templates carry the
-    /// media query to swap a logo or recolor a link.
+    /// Only a block that sets the page's own text and background is a dark design: templates carry
+    /// the media query to swap a logo or recolor a button, and the rest of those emails keeps its
+    /// light colors.
     ///
     /// Revert-check: either `matches` in `HTMLPreviewPage.bringsDarkStyles`.
     func testInDarkMode_ownDarkStyles_countOnlyWithTextAndBackground() {
@@ -45,21 +46,28 @@ final class HTMLPreviewPageTests: XCTestCase {
             """)
         }
 
-        XCTAssertEqual(page(".a{color:#eee !important} .b{background:#111 !important}"), .darkWithOwnStyles)
-        XCTAssertEqual(page(".a{color:#eee;background-color:#111}", query: "screen and (PREFERS-COLOR-SCHEME:dark)"), .darkWithOwnStyles)
+        XCTAssertEqual(page("body{background:#111 !important;color:#eee !important}"), .darkWithOwnStyles)
+        XCTAssertEqual(page("html, body { background-color: #111 } .x{} body.dark , td { color: #eee }"), .darkWithOwnStyles)
+        XCTAssertEqual(page("BODY{color:#eee;background-color:#111}", query: "screen and (PREFERS-COLOR-SCHEME:dark)"), .darkWithOwnStyles)
+        XCTAssertEqual(page(".button{color:#fff;background:#123}"), .light)
+        XCTAssertEqual(page("body p{color:#eee;background:#111}"), .light)
+        XCTAssertEqual(page(".body{color:#eee;background:#111}"), .light)
+        XCTAssertEqual(page("body{background:#111} .button{color:#fff}"), .light)
+        XCTAssertEqual(page("body{color:#eee} .button{background:#111}"), .light)
+        XCTAssertEqual(page("body{border-color:#111;background-image:none;margin:0}"), .light)
         XCTAssertEqual(page(".logo{display:none}"), .light)
         XCTAssertEqual(page("a{color:#9cf !important}"), .light)
         XCTAssertEqual(page(".b{background:#111}"), .light)
-        XCTAssertEqual(page(".a{color:#111;background:#fff}", query: "(prefers-color-scheme: light)"), .light)
+        XCTAssertEqual(page("body{color:#111;background:#fff}", query: "(prefers-color-scheme: light)"), .light)
     }
 
-    /// The query in a `<source>` opens no block, so the rules of the next one are not its own.
+    /// The query in a `<source>` opens no block, so the rules of the next `@media` are not its own.
     ///
     /// Revert-check: `openingOrMarkup`'s markup characters in `HTMLPreviewPage`.
     func testInDarkMode_queryInASourceTag_isNoDarkStyle() {
         XCTAssertEqual(HTMLPreviewPage.inDarkMode(for: """
         <picture><source media="(prefers-color-scheme: dark)" srcset="d.png"><img src="l.png"></picture>\
-        <style>.a{background:#fff;color:#222}</style><p class="a">Hello</p>
+        <style>@media screen{body{background:#fff;color:#222}}</style><p>Hello</p>
         """), .light)
     }
 
@@ -90,10 +98,12 @@ final class HTMLPreviewPageTests: XCTestCase {
     /// repeats something a scan could start over on; the bound is far above a linear pass and far
     /// below a quadratic one.
     func testInDarkMode_repeatedInput_isLinear() {
-        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{"] {
+        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{", "body,", "body{", "body{color "] {
             let html = String(repeating: unit, count: 1_000_000 / unit.utf8.count)
             let start = Date()
             _ = HTMLPreviewPage.inDarkMode(for: html + "<p style=\"color:#111\">Hello</p>")
+            // And inside a dark block, where the page's rules are looked for.
+            _ = HTMLPreviewPage.inDarkMode(for: "<style>.a{color:#111}@media (prefers-color-scheme: dark){" + html)
             XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
         }
     }
