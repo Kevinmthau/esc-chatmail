@@ -32,10 +32,17 @@ enum HTMLPreviewPage: Equatable, Sendable {
         return bringsDarkStyles(html) ? .darkWithOwnStyles : .light
     }
 
-    /// Whether the email gives its page a background: on the `<body>` or `<html>` tag, or in a
-    /// rule for either. The wrapper then adds none of its own on the light page.
+    /// Whether the email gives a light page its background: on the `<body>` or `<html>` tag, or in
+    /// a rule for either. The wrapper then adds none of its own, in the light app and in the reader
+    /// as well.
     static func setsPageBackground(_ html: String) -> Bool {
-        matches(pageBackgroundTag, in: html) || matches(pageBackgroundRule, in: html)
+        matches(pageBackgroundTag, in: html)
+            || (matches(pageBackgroundRule, in: html) && matches(pageBackgroundRule, in: withoutBlocksForOtherPages(html)))
+    }
+
+    /// Whether the page's background holds a picture or a gradient.
+    static func paintsPageWithAPicture(_ html: String) -> Bool {
+        matches(pagePictureTag, in: html) || matches(pagePictureRule, in: html)
     }
 
     // MARK: - The page wrapped HTML was given
@@ -77,8 +84,10 @@ enum HTMLPreviewPage: Equatable, Sendable {
     private static let backgroundAttribute = regex(bgcolorAttribute + #"|\sbackground\s{0,8}=\s{0,8}["']?\s{0,8}[a-z0-9./]"#)
     /// The scan stops at the next tag, so a run of unclosed ones costs each its own length.
     private static let pageBackgroundTag = regex(
-        #"<(?:body|html)\b[^<>]{0,2000}?(?:"# + bgcolorAttribute + #"|(?<![\w-])background(?:-color)?\s{0,8}:"# + backgroundValue + ")"
+        #"<(?:body|html)\b[^<>]{0,2000}?(?:"# + bgcolorAttribute + #"|(?<![\w-])background(?:-color)?\s{0,8}:"# + pageBackgroundValue + ")"
     )
+    /// Not a clear one, `rgba(0, 0, 0, 0)`: it leaves the page with no background.
+    private static let pageBackgroundValue = #"(?!\s{0,8}rgba\((?:[^(),]{1,12},){3}\s{0,4}0(?:\.0{1,4})?\s{0,4}\))"# + backgroundValue
 
     private static func setsTextColor(_ html: String) -> Bool {
         matches(textDeclaration, in: html) || matches(textAttribute, in: html)
@@ -92,8 +101,17 @@ enum HTMLPreviewPage: Equatable, Sendable {
     /// that sets the page's text color, or its background. The repeats are bounded, so a run of
     /// either word costs a fixed amount each.
     private static let pageTextRule = regex(pageRule + #"(?<![\w-])color\s{0,8}:"# + value)
-    private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + backgroundValue)
-    private static let pageRule = #"(?<![\w.#-])(?:body|html|:root)(?:[.#:\[][^\s{},]{0,60})?\s{0,8}(?:,[^{}]{0,200})?\{[^{}]{0,1000}?"#
+    private static let pageBackgroundRule = regex(pageRule + #"(?<![\w-])background(?:-color)?\s{0,8}:"# + pageBackgroundValue)
+    /// The steps up to the brace give nothing back (`+`): none can hold the character after it, and
+    /// "body," repeated cost three times as much with every shorter step tried.
+    private static let pageRule = #"(?<![\w.#-])(?:body|html|:root)(?:[.#:\[][^\s{},]{0,60}+)?\s{0,8}+(?:,[^{}]{0,200}+)?\{[^{}]{0,1000}?"#
+
+    private static let pagePictureTag = regex(
+        #"<body\b[^<>]{0,2000}?(?:\sbackground\s{0,8}=\s{0,8}["']?\s{0,8}[a-z0-9./]|(?<![\w-])background(?:-image)?\s{0,8}:[^;<>]{0,200}?(?:url|gradient)\()"#
+    )
+    private static let pagePictureRule = regex(
+        pageRule + #"(?<![\w-])background(?:-image)?\s{0,8}:[^;{}]{0,200}?(?:url|gradient)\("#
+    )
 
     /// Whether one `@media (prefers-color-scheme: dark)` block sets the page's own background and
     /// text color. Many templates carry the block to swap a logo or recolor one button: the rest
@@ -117,7 +135,7 @@ enum HTMLPreviewPage: Equatable, Sendable {
                 searchStart = words.upperBound
                 continue
             }
-            let end = blockEnd(from: stop, in: html.utf8)
+            let end = blockEnd(from: stop, in: html)
             let block = String(html[stop..<end])
             if html[words.upperBound..<stop].filter({ !$0.isWhitespace }).lowercased() == ":dark)",
                opensAPlainQuery(html[..<words.lowerBound]),
@@ -142,8 +160,10 @@ enum HTMLPreviewPage: Equatable, Sendable {
         UInt8(ascii: "{"), UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "\"")
     ]
 
-    /// Past the brace that closes the one at `start`, or the end of the HTML where none does.
-    private static func blockEnd(from start: String.Index, in bytes: String.UTF8View) -> String.Index {
+    /// Past the brace that closes the one at `start`, or where none does, the end of its style sheet
+    /// or of the HTML.
+    private static func blockEnd(from start: String.Index, in html: String) -> String.Index {
+        let bytes = html.utf8
         var depth = 0
         var index = start
         while index < bytes.endIndex {
@@ -152,9 +172,37 @@ enum HTMLPreviewPage: Equatable, Sendable {
                 depth -= 1
                 if depth == 0 { return bytes.index(after: index) }
             }
+            if bytes[index] == UInt8(ascii: "<"),
+               bytes[index...].prefix(7).elementsEqual("</style".utf8, by: { $0 | 0x20 == $1 | 0x20 }) {
+                return index
+            }
             index = bytes.index(after: index)
         }
         return bytes.endIndex
+    }
+
+    private static let mediaBlock = regex(#"@media([^{<>"]{0,200}+)\{"#)
+
+    /// The HTML without the `@media` blocks that a light page on a screen does not apply: the dark
+    /// ones and print's. Where only one of those sets a background, the page has none here, and
+    /// the wrapper's stays. One pass: a block inside one already left out is not looked at.
+    private static func withoutBlocksForOtherPages(_ html: String) -> String {
+        var kept = ""
+        var keptEnd = html.startIndex
+        for match in mediaBlock?.matches(in: html, range: NSRange(html.startIndex..., in: html)) ?? [] {
+            guard let opening = Range(match.range, in: html), opening.lowerBound >= keptEnd,
+                  let queries = Range(match.range(at: 1), in: html),
+                  html[queries].split(separator: ",", omittingEmptySubsequences: false).allSatisfy(isForAnotherPage) else { continue }
+            kept += html[keptEnd..<opening.lowerBound]
+            keptEnd = blockEnd(from: html.utf8.index(before: opening.upperBound), in: html)
+        }
+        return kept + html[keptEnd...]
+    }
+
+    private static func isForAnotherPage(_ query: Substring) -> Bool {
+        let query = query.filter { !$0.isWhitespace }.lowercased()
+        return query.hasPrefix("print") || query.hasPrefix("onlyprint")
+            || (query.contains("(prefers-color-scheme:dark)") && !query.contains("not"))
     }
 
     private static func regex(_ pattern: String) -> NSRegularExpression? {

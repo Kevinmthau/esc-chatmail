@@ -113,6 +113,9 @@ enum CacheVersioning {
     /// the `<body>` tag's own `style` (`HTMLPreviewBodyFloor`), so neither does one whose body
     /// marks its `min-width` important too. v12: in dark mode an email that sets its own colors is
     /// drawn on a light page (`HTMLPreviewPage`); one stored before could show white text on white.
-    /// A snapshot also takes the appearance it asks for, not the system's.
-    static let previewSnapshotRendererVersion = "snapshot-v12"
+    /// A snapshot also takes the appearance it asks for, not the system's. v13: in light mode too,
+    /// an email that gives its page a background is drawn on it
+    /// (`HTMLPreviewPage.setsPageBackground`); one stored before could show white text on the
+    /// card's light page, or end in a band of it.
+    static let previewSnapshotRendererVersion = "snapshot-v13"
 }

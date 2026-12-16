@@ -346,7 +346,7 @@ Use the `hitTest` override for every non-interactive web view. Like `isUserInter
 - **Gotchas:**
   - **Without the `hitTest` override, a card swallows scrolling.** In the spike, a transcript scroll also stopped when such a card slid under the pointer.
   - **Transparency needs private API.** Only `drawsBackground = false` makes the page see-through.
-    - The wrapper paints a theme color behind every preview and the full reader, so only compose's `.simplePreview` with no theme depends on transparency.
+    - The wrapper paints a theme color behind every preview and the full reader, unless the email paints its own page (PR 754), so only compose's `.simplePreview` with no theme depends on transparency.
     - Either use the guarded call or give that preview a theme color on the Mac.
   - **The offscreen pool window counts as hidden.** To macOS, a window that is off every screen isn't visible, so WebKit reports the warm page as `hidden`. On iOS, `OffscreenWebViewHost` relies on its offscreen window to keep the page painting.
     - `finalizeWarm`'s snapshot still returns, and the page turns `visible` once adopted.

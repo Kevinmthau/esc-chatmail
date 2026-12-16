@@ -74,20 +74,40 @@ final class HTMLPreviewPageTests: XCTestCase {
         XCTAssertEqual(page(dark, query: "only screen and (prefers-color-scheme: dark)"), .darkWithOwnStyles)
     }
 
-    /// Revert-check: either pattern in `HTMLPreviewPage.setsPageBackground`.
+    /// Revert-check: either pattern in `HTMLPreviewPage.setsPageBackground`; for the blocks and the
+    /// clear colors, `withoutBlocksForOtherPages`, each part of `isForAnotherPage`, and the
+    /// lookahead of `pageBackgroundValue`.
     func testSetsPageBackground_countsThePageAndNotWhatIsOnIt() {
         for html in [
             "<body bgcolor=\"#000000\" text=\"#ffffff\">Hello</body>",
             "<BODY class='a' BGCOLOR=black>Hello</BODY>",
             "<html style=\"background:#111\"><body>Hello</body></html>",
-            "<style>html, body { margin:0; background: none #111 }</style>Hello"
+            "<style>html, body { margin:0; background: none #111 }</style>Hello",
+            "<body style=\"background-color:rgba(0, 0, 0, 0.9)\">Hello</body>",
+            "<body style=\"background:rgb(20, 0, 0)\">Hello</body>",
+            "<style>@media screen{body{background:#111}}</style>Hello",
+            "<style>@media{body{background:#111}}</style>Hello",
+            "<style>@media print, screen{body{background:#111}}</style>Hello",
+            "<style>@media not print{body{background:#111}}</style>Hello",
+            "<style>@media not all and (prefers-color-scheme: dark){body{background:#eee}}</style>Hello",
+            "<style>@media (prefers-color-scheme: light){body{background:#eee}}</style>Hello",
+            "<style>body{background:#eee} @media (prefers-color-scheme: dark){body{background:#111}}</style>Hello",
+            "<style>@media print{p{color:#000} a{color:#000}} body{background:#eee}</style>Hello",
+            // A block left open ends with its style sheet, as it does for the browser.
+            "<style>@media print{.a{color:#000}</style><style>:root{background:#111;color:#eee}</style>Hello"
         ] {
             XCTAssertTrue(HTMLPreviewPage.setsPageBackground(html), html)
         }
         for html in [
             "<body style=\"color:#111\"><table bgcolor=\"#ffffff\"><tr><td>Hello</td></tr></table></body>",
             "<body style=\"background:transparent\"><p>Hello</p></body>",
-            "<style>.card{background:#fff} body p{background:#eee}</style>Hello"
+            "<style>.card{background:#fff} body p{background:#eee}</style>Hello",
+            "<body style=\"background-color: rgba(0, 0, 0, 0)\"><p>Hello</p></body>",
+            "<style>body{background:rgba(255,255,255,0.0)}</style>Hello",
+            "<style>@media (prefers-color-scheme: dark){p{color:#eee} body{background:#111}}</style>Hello",
+            "<style>@MEDIA only screen and (Prefers-Color-Scheme:dark){body{background:#111}}</style>Hello",
+            "<style>@media print{body{background:#fff}} @media only print{html{background:#fff}}</style>Hello",
+            "<style>@media print, (prefers-color-scheme: dark){body{background:#111}}</style>Hello"
         ] {
             XCTAssertFalse(HTMLPreviewPage.setsPageBackground(html), html)
         }
@@ -128,13 +148,17 @@ final class HTMLPreviewPageTests: XCTestCase {
 
     /// The sender writes this HTML, so nothing here may be worse than linear in it. Each input
     /// repeats something a scan could start over on; the bound is far above a linear pass and far
-    /// below a quadratic one.
+    /// below a quadratic one. At 1 MB the slowest took 5.3 s on CI, over the bound, with no step
+    /// worse than linear (2026-12-16).
     func testInDarkMode_repeatedInput_isLinear() {
-        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{", "body,", "body{", "body{color ", "<body ", "<body a", "background:none ", "background:0 0 "] {
-            let html = String(repeating: unit, count: 1_000_000 / unit.utf8.count)
+        for unit in ["prefers-color-scheme ", "prefers-color-scheme: dark {", "color ", "color:inherit;", " bgcolor", "background: ", "{", "body,", "body{", "body{color ", "<body ", "<body a", "background:none ", "background:0 0 ", "@media ", "@media print{", "@media print{}body{background:#fff}", "body{background:rgba(", "body{background:rgba(0,0,0,0)}", ":root,", "</style", "body{background:url("] {
+            let html = String(repeating: unit, count: 250_000 / unit.utf8.count)
             let start = Date()
             _ = HTMLPreviewPage.inDarkMode(for: html + "<p style=\"color:#111\">Hello</p>")
             _ = HTMLPreviewPage.setsPageBackground(html)
+            // A rule in front sends it on to the `@media` blocks.
+            _ = HTMLPreviewPage.setsPageBackground("body{background:#fff}" + html)
+            _ = HTMLPreviewPage.paintsPageWithAPicture(html)
             // And inside a dark block, where the page's rules are looked for.
             _ = HTMLPreviewPage.inDarkMode(for: "<style>.a{color:#111}@media (prefers-color-scheme: dark){" + html)
             XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
