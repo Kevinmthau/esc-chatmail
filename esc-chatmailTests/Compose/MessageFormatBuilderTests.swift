@@ -237,9 +237,10 @@ final class MessageFormatBuilderTests: XCTestCase {
         let forwarded = try XCTUnwrap(forward(of: "<html><body bgcolor=\"#222222\"><p style=\"color:#fff\">Sale</p></body></html>"))
         let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
 
-        func own(_ color: String) -> String { "color: \(color) !important; background: none !important;" }
+        func text(_ color: String) -> String { "color: \(color) !important; -webkit-text-fill-color: \(color) !important;" }
+        func own(_ color: String) -> String { "\(text(color)) background: none !important;" }
         func box(_ color: String) -> String {
-            "color: \(color); background-color: #fff; color: \(color) !important; background-color: #fff !important;"
+            "color: \(color); background-color: #fff; \(text(color)) background-color: #fff !important;"
         }
         XCTAssertTrue(sent.contains("<div style=\"padding: 10px; \(box("#222"))\"><div style=\"\(own("#222")) margin: 0;\">See below</div></div>"), sent)
         XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; \(box("#555"))\">"), forwarded)
