@@ -13,7 +13,7 @@ import Foundation
 /// A client may add links of its own to the text, which no `style` written here can reach: the iOS
 /// reader makes one of each address and phone number once the page has loaded, as Apple Mail does.
 /// The original's rule for links then left the sender's address near white on the white box, so
-/// each box has a class, and a rule gives every link in it the text's color (`linkRule`). Not a
+/// each box has a class, and a rule gives the links in it the text's color (`linkRule`). Not a
 /// `-webkit-text-fill-color`, which such a link would inherit: Thunderbird's dark mode takes a
 /// light box and a dark `color` away and leaves the fill, dark on its dark page (read in its
 /// `DarkReader.mjs`, review of PR 755).
@@ -28,9 +28,13 @@ enum TextOverOriginalPage {
     static let boxClass = "esc-own-colors"
 
     /// Written once into each message, inside the part that quotes the original, so that whatever
-    /// takes the quote out takes it out as well. The app's own links keep their blue: the important
-    /// color in their `style` beats it.
-    static let linkRule = "<style>.\(boxClass) a { color: inherit !important; background: none !important; }</style>"
+    /// takes the quote out takes it out as well. Beside what it quotes, never among it: as the first
+    /// child there it took that place from the original's own (`p:first-child`). The app's own links
+    /// keep their blue: the important color in their `style` beats it.
+    ///
+    /// The class three times outweighs any important rule of the original's with no ID and at most
+    /// two classes, a `:link` counting as one: `body.mail a:link`.
+    static let linkRule = "<style>.\(boxClass).\(boxClass).\(boxClass) a { color: inherit !important; background: none !important; }</style>"
 
     /// The box's declarations. The plain ones are for a client that drops important ones.
     static func box(color: String) -> String {

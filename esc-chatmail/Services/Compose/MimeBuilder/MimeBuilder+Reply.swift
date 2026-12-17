@@ -110,30 +110,15 @@ extension MimeBuilder {
             """
         let attributionStyle = needsItsOwnColors ? " style=\"\(TextOverOriginalPage.box(color: "#222"))\"" : ""
         let gmailQuotePrefix = """
-        \(userMessageHTML)<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr\(boxClass)"\(attributionStyle)>On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">\(needsItsOwnColors ? TextOverOriginalPage.linkRule : "")
+        \(userMessageHTML)<div class="gmail_quote gmail_quote_container">\(needsItsOwnColors ? TextOverOriginalPage.linkRule : "")<div dir="ltr" class="gmail_attr\(boxClass)"\(attributionStyle)>On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">
         """
         let gmailQuoteSuffix = "</blockquote></div>"
 
-        if let bodyTagRange = firstBodyTagRange(in: originalHTML) {
-            let prefixInsertionOffset = originalHTML.distance(
-                from: originalHTML.startIndex,
-                to: bodyTagRange.upperBound
-            )
-            var modifiedHTML = originalHTML
-            let prefixInsertionIndex = modifiedHTML.index(
-                modifiedHTML.startIndex,
-                offsetBy: prefixInsertionOffset
-            )
-            modifiedHTML.insert(contentsOf: gmailQuotePrefix, at: prefixInsertionIndex)
-            if let closingBodyRange = modifiedHTML.range(
-                of: "</body>",
-                options: [.caseInsensitive, .backwards]
-            ) {
-                modifiedHTML.insert(contentsOf: gmailQuoteSuffix, at: closingBodyRange.lowerBound)
-            } else {
-                modifiedHTML.append(gmailQuoteSuffix)
-            }
-            return modifiedHTML
+        if let bodyStart = OriginalBodyStart.index(in: originalHTML) {
+            let bodyEnd = originalHTML[bodyStart...].range(of: "</body>", options: [.caseInsensitive, .backwards])?.lowerBound
+                ?? originalHTML.endIndex
+            return String(originalHTML[..<bodyStart]) + gmailQuotePrefix
+                + String(originalHTML[bodyStart..<bodyEnd]) + gmailQuoteSuffix + String(originalHTML[bodyEnd...])
         }
 
         return wrapReplyHTMLDocument(
@@ -183,16 +168,6 @@ extension MimeBuilder {
 
         let withBreaks = normalized.replacingOccurrences(of: "\n", with: "<br>\n")
         return "<div style=\"margin: 0;\">\(withBreaks)</div>"
-    }
-
-    private static func firstBodyTagRange(in html: String) -> Range<String.Index>? {
-        guard let bodyTagPattern = try? NSRegularExpression(pattern: "<body[^>]*>", options: .caseInsensitive),
-              let match = bodyTagPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-              let range = Range(match.range, in: html) else {
-            return nil
-        }
-
-        return range
     }
 
     private static func canQuoteOriginalHTMLDocument(_ html: String) -> Bool {
