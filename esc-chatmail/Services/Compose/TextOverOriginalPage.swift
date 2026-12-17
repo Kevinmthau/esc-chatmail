@@ -32,9 +32,9 @@ enum TextOverOriginalPage {
     /// child there it took that place from the original's own (`p:first-child`). The app's own links
     /// keep their blue: the important color in their `style` beats it.
     ///
-    /// The class twice outweighs an original's important rule such as `body a:link` or
-    /// `.wrapper a:link`. One that names an ID, or more classes, still wins.
-    static let linkRule = "<style>.\(boxClass).\(boxClass) a { color: inherit !important; background: none !important; }</style>"
+    /// The class three times outweighs any important rule of the original's with no ID and at most
+    /// two classes, a `:link` counting as one: `body.mail a:link`.
+    static let linkRule = "<style>.\(boxClass).\(boxClass).\(boxClass) a { color: inherit !important; background: none !important; }</style>"
 
     /// The box's declarations. The plain ones are for a client that drops important ones.
     static func box(color: String) -> String {

@@ -132,7 +132,7 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// Revert-checks: `needsItsOwnColors`, `boxClass` and `linkRule` in `MessageFormatBuilder` and
     /// `MimeBuilder+Reply`; in `TextOverOriginalPage`, each element of `colored`, and each
     /// declaration and `!important` of it and of `linkRule`, but for the background of the app's own
-    /// links, which `linkRule` takes away as well; its class written once; and
+    /// links, which `linkRule` takes away as well; its class written twice; and
     /// `OriginalBodyStart.index(in:)` finding the first `<body` of the text.
     func testEverySurface_whatTheUserWritesOverAPaintedPage_isReadable() async throws {
         let cell = "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555 !important\">Your statement is ready.</td></tr></table>"
@@ -152,7 +152,8 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
                 head: "<style>body{background:#111;color:#eee} a{background:#06c !important}</style>", "<p>Your statement is ready.</p>"
             ),
             "a stronger rule for links": document(
-                head: "<style>body{background:#111;color:#eee} body a:link{color:#eee !important}</style>", "<p>Your statement is ready.</p>"
+                head: "<style>body{background:#111;color:#eee} html body.mail a:link{color:#eee !important}</style>",
+                body: "<body class=\"mail\">", "<p>Your statement is ready.</p>"
             ),
             // The reader finds no links where the text went into the first tag's comment.
             "a body opened twice": TwoBodyTagsEmail.html(bodyStyle: "background:#111;color:#eee")
