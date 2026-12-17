@@ -101,15 +101,16 @@ extension MimeBuilder {
         // the line above the quote are written so that the original's rules cannot beat them
         // (`TextOverOriginalPage`).
         let needsItsOwnColors = TextOverOriginalPage.needsItsOwnColors(over: originalHTML)
+        let boxClass = needsItsOwnColors ? " \(TextOverOriginalPage.boxClass)" : ""
         let replyHTML = convertPlainTextToReplyHTML(body)
         let userMessageHTML = body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? ""
             : """
-            <div class="esc-reply-content" style="font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #222; background-color: #fff; text-align: left;\(needsItsOwnColors ? " " + TextOverOriginalPage.box(color: "#222") : "")">\(needsItsOwnColors ? TextOverOriginalPage.colored(replyHTML, color: "#222") : replyHTML)</div><div style="height: 10px;"></div>
+            <div class="esc-reply-content\(boxClass)" style="font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #222; background-color: #fff; text-align: left;\(needsItsOwnColors ? " " + TextOverOriginalPage.box(color: "#222") : "")">\(needsItsOwnColors ? TextOverOriginalPage.colored(replyHTML, color: "#222") : replyHTML)</div><div style="height: 10px;"></div>
             """
         let attributionStyle = needsItsOwnColors ? " style=\"\(TextOverOriginalPage.box(color: "#222"))\"" : ""
         let gmailQuotePrefix = """
-        \(userMessageHTML)<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr"\(attributionStyle)>On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">
+        \(userMessageHTML)<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr\(boxClass)"\(attributionStyle)>On \(escapeHTML(dateString)), \(escapeHTML(senderDisplay)) wrote:<br></div><blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex;">\(needsItsOwnColors ? TextOverOriginalPage.linkRule : "")
         """
         let gmailQuoteSuffix = "</blockquote></div>"
 

@@ -124,8 +124,15 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// has a rule for the element (1.00:1 over Postmark's dark block). The threshold is under the
     /// link's blue on white, 4.02:1.
     ///
-    /// Revert-checks: `needsItsOwnColors` in `MessageFormatBuilder` and `MimeBuilder+Reply`; in
-    /// `TextOverOriginalPage.colored`, each `!important` and each of the elements.
+    /// The reader on iOS makes a link of each address and phone number in that text shortly after the
+    /// page has loaded. Such a link is no element of the app's: in the original's link color it was
+    /// 1.16:1 on the box, and a measurement made too soon missed it (main's CI run failed on it once,
+    /// after the pull request's own had passed).
+    ///
+    /// Revert-checks: `needsItsOwnColors`, `boxClass` and `linkRule` in `MessageFormatBuilder` and
+    /// `MimeBuilder+Reply`; in `TextOverOriginalPage`, each element of `colored`, and each
+    /// declaration and `!important` of it and of `linkRule`, but for the background of the app's own
+    /// links, which `linkRule` takes away as well.
     func testEverySurface_whatTheUserWritesOverAPaintedPage_isReadable() async throws {
         let cell = "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555 !important\">Your statement is ready.</td></tr></table>"
         let originals = [
@@ -136,12 +143,19 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
                 "<p>Your statement is ready.</p>"
             ),
             "a rule for each element": document(
-                head: "<style>body{background:#111;color:#eee} p{color:#eee} div{color:#eee;background:#111} strong,a{color:#eee !important}</style>",
+                head: "<style>body{background:#111;color:#eee} p{color:#eee} div{color:#eee;background:#111 !important} strong,a{color:#eee !important}</style>",
                 "<p>Your statement is ready.</p>"
+            ),
+            // Not in the one above: a link with both of the original's colors would be readable.
+            "a background for links": document(
+                head: "<style>body{background:#111;color:#eee} a{background:#06c !important}</style>", "<p>Your statement is ready.</p>"
             )
         ]
         let builder = MessageFormatBuilder(authSession: .shared)
-        let notes = ["one paragraph": "See below", "two and a link": "See below.\n\nMore at https://example.com/statement"]
+        let notes = [
+            "one paragraph": "See below, or call (212) 555-0142",
+            "two and a link": "See below, or call (212) 555-0142.\n\nMore at https://example.com/statement"
+        ]
 
         for (name, original) in originals {
             let forwarded = try XCTUnwrap(builder.formatForwardedMessage(.init(
@@ -152,13 +166,23 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
                 let sent = [
                     "forward": builder.buildFinalHTMLForForward(userContent: note, forwardedHTML: forwarded),
                     "reply": MimeBuilder.formatReplyHTMLBody(body: note, originalMessage: QuotedMessage(
-                        senderName: "Bank", senderEmail: "bank@example.com", date: Date(), body: "Your statement", originalHTML: original
+                        senderName: nil, senderEmail: "bank@example.com", date: Date(), body: "Your statement", originalHTML: original
                     ))
                 ]
                 for (kind, html) in sent {
                     for surface in [Surface.lightPreview, .darkPreview, .reader] {
-                        let rendered = try await render(html, on: surface)
-                        XCTAssertGreaterThan(rendered.worstContrast, 3.9, "\(kind) over \(name), \(length), \(surface)")
+                        let shape = "\(kind) over \(name), \(length), \(surface)"
+                        let shown = try await webView(showing: html, on: surface)
+                        // The note's phone number, and the sender's address in the header or the "wrote:" line.
+                        if surface == .reader { try await waitForDetectedLinks(2, in: shown, shape) }
+                        let contrast = try await measure(shown).worstContrast
+                        XCTAssertGreaterThan(contrast, 3.9, shape)
+
+                        guard note.contains("https") else { continue }
+                        let linkColor = try await shown.evaluateJavaScript(
+                            "getComputedStyle(document.querySelector('a[href^=\"https://example.com\"]')).color"
+                        ) as? String
+                        XCTAssertEqual(linkColor, kind == "forward" ? "rgb(0, 122, 255)" : "rgb(11, 87, 208)", shape)
                     }
                 }
             }
@@ -364,11 +388,31 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     }
 
     private func render(_ html: String, on surface: Surface = .darkPreview) async throws -> Rendered {
+        try await measure(webView(showing: html, on: surface))
+    }
+
+    private func webView(showing html: String, on surface: Surface) async throws -> WKWebView {
         switch surface {
-        case .darkPreview: return try await measure(load(html, inDarkMode: true))
-        case .lightPreview: return try await measure(load(html, inDarkMode: false))
-        case .reader: return try await measure(loadReader(html))
+        case .darkPreview: return try await load(html, inDarkMode: true)
+        case .lightPreview: return try await load(html, inDarkMode: false)
+        case .reader: return try await loadReader(html)
         }
+    }
+
+    /// Waits until the reader has made `count` links of its own, which it does after `didFinish`.
+    /// The Mac has no data detectors (`applyFullReaderMediaAndDataDetectorSettings`).
+    private func waitForDetectedLinks(_ count: Int, in webView: WKWebView, _ message: String) async throws {
+        #if os(iOS)
+        let deadline = Date().addingTimeInterval(20)
+        var found = 0
+        while found < count {
+            guard Date() < deadline else { return XCTFail("\(found) of \(count) links detected: \(message)") }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            found = try await webView.evaluateJavaScript(
+                "document.querySelectorAll('a[x-apple-data-detectors]').length"
+            ) as? Int ?? 0
+        }
+        #endif
     }
 
     /// The reader's own web view and settings, on the sanitizing and wrapping of its open path
