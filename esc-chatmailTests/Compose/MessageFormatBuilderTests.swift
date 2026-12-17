@@ -232,21 +232,23 @@ final class MessageFormatBuilderTests: XCTestCase {
     /// dark, with no text color there to inherit, left both dark on dark in the reader and in every
     /// other client, so there they bring both of their colors.
     ///
-    /// Revert-check: either `needsItsOwnColors` in `MessageFormatBuilder`.
+    /// Revert-check: either `needsItsOwnColors` in `MessageFormatBuilder`, and `linkRule` there.
     func testForward_ofAnEmailThatPaintsItsPage_givesNoteAndHeaderTheirOwnColors() throws {
         let forwarded = try XCTUnwrap(forward(of: "<html><body bgcolor=\"#222222\"><p style=\"color:#fff\">Sale</p></body></html>"))
         let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
 
-        func text(_ color: String) -> String { "color: \(color) !important; -webkit-text-fill-color: \(color) !important;" }
-        func own(_ color: String) -> String { "\(text(color)) background: none !important;" }
+        func own(_ color: String) -> String { "color: \(color) !important; background: none !important;" }
         func box(_ color: String) -> String {
-            "color: \(color); background-color: #fff; \(text(color)) background-color: #fff !important;"
+            "color: \(color); background-color: #fff; color: \(color) !important; background-color: #fff !important;"
         }
-        XCTAssertTrue(sent.contains("<div style=\"padding: 10px; \(box("#222"))\"><div style=\"\(own("#222")) margin: 0;\">See below</div></div>"), sent)
-        XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; \(box("#555"))\">"), forwarded)
+        XCTAssertTrue(sent.contains("<div style=\"padding: 10px; \(box("#222"))\" class=\"esc-own-colors\"><div style=\"\(own("#222")) margin: 0;\">See below</div></div>"), sent)
+        XCTAssertTrue(forwarded.contains("padding-left: 10px; color: #555; \(box("#555"))\" class=\"esc-own-colors\">"), forwarded)
         XCTAssertTrue(forwarded.contains("<div style=\"\(own("#555"))\"><strong style=\"\(own("#555"))\">From:</strong> Shop"), forwarded)
-        // The sheet's preview still finds the header to leave out.
-        XCTAssertFalse(ComposeForwardQuote.previewHTML(fromStored: forwarded).contains("Forwarded message"))
+        // The sheet's preview still finds the header to leave out, and the rule for its links goes with it.
+        let preview = ComposeForwardQuote.previewHTML(fromStored: forwarded)
+        XCTAssertFalse(preview.contains("Forwarded message"))
+        XCTAssertEqual(sent.components(separatedBy: TextOverOriginalPage.linkRule).count, 2, sent)
+        XCTAssertFalse(preview.contains("<style>"), preview)
     }
 
     /// Any other email's forward is written as it always was, to the character.
@@ -256,6 +258,7 @@ final class MessageFormatBuilderTests: XCTestCase {
 
         XCTAssertFalse(sent.contains("background"), sent)
         XCTAssertFalse(sent.contains("!important"), sent)
+        XCTAssertFalse(sent.contains("esc-own-colors"), sent)
         XCTAssertTrue(forwarded.contains("""
         padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; color: #555;">
         <div style="margin-bottom: 5px;"><strong>---------- Forwarded message ---------</strong></div>

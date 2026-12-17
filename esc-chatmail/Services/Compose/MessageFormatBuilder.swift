@@ -225,8 +225,8 @@ struct MessageFormatBuilder {
         let headerHTML = """
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; \
         padding: 10px 0; margin: 20px 0; border-left: 2px solid #ccc; padding-left: 10px; \
-        color: #555;\(needsItsOwnColors ? " " + TextOverOriginalPage.box(color: "#555") : "")">
-        \(needsItsOwnColors ? TextOverOriginalPage.colored(lines, color: "#555") : lines)
+        color: #555;\(needsItsOwnColors ? " \(TextOverOriginalPage.box(color: "#555"))\" class=\"\(TextOverOriginalPage.boxClass)" : "")">
+        \(needsItsOwnColors ? TextOverOriginalPage.colored(lines, color: "#555") + TextOverOriginalPage.linkRule : lines)
         </div>
         <hr style="border: none; border-top: 1px solid #ccc; margin: 10px 0;">
         """
@@ -289,9 +289,10 @@ struct MessageFormatBuilder {
 
         // Convert user's plain text to HTML
         let noteHTML = convertPlainTextToHTML(userMessage)
-        // The note goes into the original's own body (`TextOverOriginalPage`).
+        // The note goes into the original's own body (`TextOverOriginalPage`). The forwarded header
+        // below it brings the rule for its links.
         let userHTML = TextOverOriginalPage.needsItsOwnColors(over: forwardedHTML)
-            ? "<div style=\"padding: 10px; \(TextOverOriginalPage.box(color: "#222"))\">"
+            ? "<div style=\"padding: 10px; \(TextOverOriginalPage.box(color: "#222"))\" class=\"\(TextOverOriginalPage.boxClass)\">"
                 + TextOverOriginalPage.colored(noteHTML, color: "#222") + "</div>"
             : noteHTML
 

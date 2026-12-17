@@ -129,9 +129,10 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
     /// 1.16:1 on the box, and a measurement made too soon missed it (main's CI run failed on it once,
     /// after the pull request's own had passed).
     ///
-    /// Revert-checks: `needsItsOwnColors` in `MessageFormatBuilder` and `MimeBuilder+Reply`; in
-    /// `TextOverOriginalPage`, each `!important` of `text`, its fill color, each of the elements, and
-    /// the fill color of the app's own links, which would take the text's and lose their blue.
+    /// Revert-checks: `needsItsOwnColors`, `boxClass` and `linkRule` in `MessageFormatBuilder` and
+    /// `MimeBuilder+Reply`; in `TextOverOriginalPage`, each element of `colored`, and each
+    /// declaration and `!important` of it and of `linkRule`, but for the background of the app's own
+    /// links, which `linkRule` takes away as well.
     func testEverySurface_whatTheUserWritesOverAPaintedPage_isReadable() async throws {
         let cell = "<table bgcolor=\"#ffffff\"><tr><td style=\"color:#555555 !important\">Your statement is ready.</td></tr></table>"
         let originals = [
@@ -142,9 +143,12 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
                 "<p>Your statement is ready.</p>"
             ),
             "a rule for each element": document(
-                head: "<style>body{background:#111;color:#eee} p{color:#eee} div{color:#eee;background:#111} strong,a{color:#eee !important}"
-                    + " p,div,strong{-webkit-text-fill-color:#eee !important}</style>",
+                head: "<style>body{background:#111;color:#eee} p{color:#eee} div{color:#eee;background:#111 !important} strong,a{color:#eee !important}</style>",
                 "<p>Your statement is ready.</p>"
+            ),
+            // Not in the one above: a link with both of the original's colors would be readable.
+            "a background for links": document(
+                head: "<style>body{background:#111;color:#eee} a{background:#06c !important}</style>", "<p>Your statement is ready.</p>"
             )
         ]
         let builder = MessageFormatBuilder(authSession: .shared)
@@ -176,7 +180,7 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
 
                         guard note.contains("https") else { continue }
                         let linkColor = try await shown.evaluateJavaScript(
-                            "getComputedStyle(document.querySelector('a[href^=\"https://example.com\"]')).webkitTextFillColor"
+                            "getComputedStyle(document.querySelector('a[href^=\"https://example.com\"]')).color"
                         ) as? String
                         XCTAssertEqual(linkColor, kind == "forward" ? "rgb(0, 122, 255)" : "rgb(11, 87, 208)", shape)
                     }
@@ -496,15 +500,8 @@ final class HTMLPreviewPageRenderTests: XCTestCase {
             });
             if (!hasText || !element.getClientRects().length) { return; }
             texts += 1;
-            // The fill is what paints the text. `color`, the same unless a fill is set, has to be
-            // readable too, for a client that ignores the fill. Not a link the reader added: the
-            // app cannot set its `color`, and the reader does not ignore the fill.
-            var style = getComputedStyle(element), colors = [style.webkitTextFillColor];
-            if (!element.hasAttribute('x-apple-data-detectors')) { colors.push(style.color); }
-            var b = luminance(behind(element));
-            colors.map(luminance).forEach(function(a) {
-                worst = Math.min(worst, (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05));
-            });
+            var a = luminance(getComputedStyle(element).color), b = luminance(behind(element));
+            worst = Math.min(worst, (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05));
         });
         return { worst: worst, texts: texts, canvas: canvas };
     })();

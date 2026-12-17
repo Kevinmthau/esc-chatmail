@@ -10,11 +10,13 @@ import Foundation
 /// dark block's `p { color: #fff !important }`, beats a color the element only inherits, and left
 /// a note of two paragraphs white on its white box (review of PR 754).
 ///
-/// A client may add elements of its own, which nothing written here can color: the iOS reader makes a
-/// link of each address and phone number once the page has loaded, as Apple Mail does. A rule of the
-/// original's for links then left the sender's address near white on the white box. So the text has
-/// a fill color as well: it paints in place of `color`, and such a link inherits it. The app's own
-/// links bring their fill too, or they would take the text's.
+/// A client may add links of its own to the text, which no `style` written here can reach: the iOS
+/// reader makes one of each address and phone number once the page has loaded, as Apple Mail does.
+/// The original's rule for links then left the sender's address near white on the white box, so
+/// each box has a class, and a rule gives every link in it the text's color (`linkRule`). Not a
+/// `-webkit-text-fill-color`, which such a link would inherit: Thunderbird's dark mode takes a
+/// light box and a dark `color` away and leaves the fill, dark on its dark page (read in its
+/// `DarkReader.mjs`, review of PR 755).
 ///
 /// An email that paints no page is forwarded and answered exactly as it was before this type.
 enum TextOverOriginalPage {
@@ -22,26 +24,30 @@ enum TextOverOriginalPage {
         HTMLPreviewPage.setsPageBackground(originalHTML)
     }
 
+    /// The class of every box, for `linkRule`.
+    static let boxClass = "esc-own-colors"
+
+    /// Written once into each message, inside the part that quotes the original, so that whatever
+    /// takes the quote out takes it out as well. The app's own links keep their blue: the important
+    /// color in their `style` beats it.
+    static let linkRule = "<style>.\(boxClass) a { color: inherit !important; background: none !important; }</style>"
+
     /// The box's declarations. The plain ones are for a client that drops important ones.
     static func box(color: String) -> String {
-        "color: \(color); background-color: #fff; \(text(color)) background-color: #fff !important;"
-    }
-
-    private static func text(_ color: String) -> String {
-        "color: \(color) !important; -webkit-text-fill-color: \(color) !important;"
+        "color: \(color); background-color: #fff; color: \(color) !important; background-color: #fff !important;"
     }
 
     /// `html`, which the app built, with each of its elements colored. Text in it is escaped, so
     /// every tag is the app's own.
     static func colored(_ html: String, color: String) -> String {
-        let own = "\(text(color)) background: none !important;"
+        let own = "color: \(color) !important; background: none !important;"
         return html
             .replacingOccurrences(of: #"<(div|p|strong) style=""#, with: "<$1 style=\"\(own) ", options: .regularExpression)
             .replacingOccurrences(of: #"<(div|p|strong)>"#, with: "<$1 style=\"\(own)\">", options: .regularExpression)
             // A link has a color of its own.
             .replacingOccurrences(
-                of: ##"(<a href="[^"<>]*" style=")color: (#[0-9A-Fa-f]{6});"##,
-                with: "$1\(text("$2")) background: none !important;",
+                of: ##"(<a href="[^"<>]*" style="color: )(#[0-9A-Fa-f]{6});"##,
+                with: "$1$2 !important; background: none !important;",
                 options: .regularExpression
             )
     }

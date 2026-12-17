@@ -244,12 +244,15 @@ final class MimeBuilderReplyTests: XCTestCase {
         }
         let box = TextOverOriginalPage.box(color: "#222")
         let painted = reply(to: "<html><body bgcolor=\"#222222\"><p>Sale</p></body></html>")
-        XCTAssertTrue(painted.contains("<div dir=\"ltr\" class=\"gmail_attr\" style=\"\(box)\">On "), painted)
+        XCTAssertTrue(painted.contains("<div dir=\"ltr\" class=\"gmail_attr esc-own-colors\" style=\"\(box)\">On "), painted)
+        XCTAssertTrue(painted.contains("<div class=\"esc-reply-content esc-own-colors\" style="), painted)
+        XCTAssertTrue(painted.contains("padding-left:1ex;\">\(TextOverOriginalPage.linkRule)"), painted)
         XCTAssertTrue(painted.contains("text-align: left; \(box)\">\(TextOverOriginalPage.colored("<div style=\"margin: 0;\">Thanks!</div>", color: "#222"))</div>"), painted)
 
         // Any other email's reply is written as it always was.
         let plain = reply(to: "<html><body><p>Sale</p></body></html>")
         XCTAssertTrue(plain.contains("<div dir=\"ltr\" class=\"gmail_attr\">On "), plain)
+        XCTAssertTrue(plain.contains("<div class=\"esc-reply-content\" style="), plain)
         XCTAssertTrue(plain.contains("text-align: left;\"><div style=\"margin: 0;\">Thanks!</div></div>"), plain)
         XCTAssertFalse(plain.contains("!important"), plain)
     }
