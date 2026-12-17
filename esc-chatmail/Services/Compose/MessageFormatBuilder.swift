@@ -231,15 +231,10 @@ struct MessageFormatBuilder {
         <hr style="border: none; border-top: 1px solid #ccc; margin: 10px 0;">
         """
 
-        // Insert the forward header into the original HTML
-        // Try to insert after <body> tag if it exists, otherwise prepend
-        let bodyTagPattern = try? NSRegularExpression(pattern: "<body[^>]*>", options: .caseInsensitive)
-
-        if let match = bodyTagPattern?.firstMatch(in: originalHTML, range: NSRange(originalHTML.startIndex..., in: originalHTML)),
-           let range = Range(match.range, in: originalHTML) {
-            // Insert header right after the <body> tag
+        // Insert the forward header into the original HTML, at the start of its body if it has one,
+        // otherwise prepend
+        if let insertIndex = OriginalBodyStart.index(in: originalHTML) {
             var modifiedHTML = originalHTML
-            let insertIndex = range.upperBound
             modifiedHTML.insert(contentsOf: "\n\(headerHTML)\n", at: insertIndex)
             return modifiedHTML
         } else {
@@ -297,7 +292,7 @@ struct MessageFormatBuilder {
             : noteHTML
 
         // Insert user's content at the beginning of the body
-        return insertContentAfterBodyTag(content: userHTML, into: forwardedHTML)
+        return insertContentAtBodyStart(content: userHTML, into: forwardedHTML)
     }
 
     /// Generates a complete HTML document from plain text when no HTML version exists.
@@ -399,14 +394,10 @@ struct MessageFormatBuilder {
         return result
     }
 
-    /// Inserts HTML content after the body tag in an existing HTML document.
-    private func insertContentAfterBodyTag(content: String, into html: String) -> String {
-        let bodyTagPattern = try? NSRegularExpression(pattern: "<body[^>]*>", options: .caseInsensitive)
-
-        if let match = bodyTagPattern?.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-           let range = Range(match.range, in: html) {
+    /// Inserts HTML content at the start of an existing HTML document's body.
+    private func insertContentAtBodyStart(content: String, into html: String) -> String {
+        if let insertIndex = OriginalBodyStart.index(in: html) {
             var modifiedHTML = html
-            let insertIndex = range.upperBound
             // Add user content followed by a spacing div
             let spacedContent = "\n\(content)\n<div style=\"margin-bottom: 20px;\"></div>\n"
             modifiedHTML.insert(contentsOf: spacedContent, at: insertIndex)

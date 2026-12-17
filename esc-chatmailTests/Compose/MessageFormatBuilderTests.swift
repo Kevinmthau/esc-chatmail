@@ -1,3 +1,4 @@
+import SwiftSoup
 import XCTest
 @testable import esc_chatmail
 
@@ -249,6 +250,26 @@ final class MessageFormatBuilderTests: XCTestCase {
         XCTAssertFalse(preview.contains("Forwarded message"))
         XCTAssertEqual(sent.components(separatedBy: TextOverOriginalPage.linkRule).count, 2, sent)
         XCTAssertFalse(preview.contains("<style>"), preview)
+    }
+
+    /// The note and the header went into the comment that opens the body for Outlook alone, and no
+    /// other client showed them.
+    ///
+    /// Revert-check: `OriginalBodyStart.index(in:)` finding the first `<body` of the text, in
+    /// either place here, and its `pastConditionalEnd`, for what Outlook reads.
+    func testForward_ofAnEmailThatOpensItsBodyTwice_showsNoteAndHeaderInEveryClient() throws {
+        for style in ["", "background:#111;color:#eee"] {
+            let original = TwoBodyTagsEmail.html(bodyStyle: style)
+            let forwarded = try XCTUnwrap(forward(of: original))
+            let sent = sut.buildFinalHTMLForForward(userContent: "See below", forwardedHTML: forwarded)
+
+            for shown in [sent, TwoBodyTagsEmail.asOutlookReads(sent)] {
+                let text = try XCTUnwrap(SwiftSoup.parse(shown).body()?.text())
+                XCTAssertTrue(text.hasPrefix("See below ---------- Forwarded message --------- From: Shop"), text)
+                XCTAssertTrue(text.hasSuffix("Your statement is ready."), text)
+            }
+            XCTAssertFalse(ComposeForwardQuote.previewHTML(fromStored: forwarded).contains("Forwarded message"))
+        }
     }
 
     /// Any other email's forward is written as it always was, to the character.

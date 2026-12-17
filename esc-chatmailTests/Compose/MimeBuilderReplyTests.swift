@@ -246,7 +246,9 @@ final class MimeBuilderReplyTests: XCTestCase {
         let painted = reply(to: "<html><body bgcolor=\"#222222\"><p>Sale</p></body></html>")
         XCTAssertTrue(painted.contains("<div dir=\"ltr\" class=\"gmail_attr esc-own-colors\" style=\"\(box)\">On "), painted)
         XCTAssertTrue(painted.contains("<div class=\"esc-reply-content esc-own-colors\" style="), painted)
-        XCTAssertTrue(painted.contains("padding-left:1ex;\">\(TextOverOriginalPage.linkRule)"), painted)
+        // Beside the quote, where it is no `:first-child` ahead of the original's own.
+        XCTAssertTrue(painted.contains("gmail_quote_container\">\(TextOverOriginalPage.linkRule)<div "), painted)
+        XCTAssertTrue(painted.contains("padding-left:1ex;\"><p>Sale</p>"), painted)
         XCTAssertTrue(painted.contains("text-align: left; \(box)\">\(TextOverOriginalPage.colored("<div style=\"margin: 0;\">Thanks!</div>", color: "#222"))</div>"), painted)
 
         // Any other email's reply is written as it always was.
@@ -255,6 +257,30 @@ final class MimeBuilderReplyTests: XCTestCase {
         XCTAssertTrue(plain.contains("<div class=\"esc-reply-content\" style="), plain)
         XCTAssertTrue(plain.contains("text-align: left;\"><div style=\"margin: 0;\">Thanks!</div></div>"), plain)
         XCTAssertFalse(plain.contains("!important"), plain)
+    }
+
+    /// The reply and its "wrote:" line went into the comment that opens the body for Outlook alone,
+    /// and no other client showed them.
+    ///
+    /// Revert-check: `OriginalBodyStart.index(in:)` finding the first `<body` of the text, and its
+    /// `pastConditionalEnd`, for what Outlook reads.
+    func testFormatReplyHTMLBody_originalThatOpensItsBodyTwice_showsTheReplyInEveryClient() throws {
+        for style in ["", "background:#111;color:#eee"] {
+            let sent = MimeBuilder.formatReplyHTMLBody(body: "Thanks!", originalMessage: QuotedMessage(
+                senderName: "Shop",
+                senderEmail: "shop@example.com",
+                date: Date(timeIntervalSince1970: 1_700_000_000),
+                body: "Your statement is ready.",
+                originalHTML: TwoBodyTagsEmail.html(bodyStyle: style)
+            ))
+
+            for shown in [sent, TwoBodyTagsEmail.asOutlookReads(sent)] {
+                let document = try SwiftSoup.parse(shown)
+                let text = try XCTUnwrap(document.body()?.text())
+                XCTAssertTrue(text.hasPrefix("Thanks! On "), text)
+                XCTAssertEqual(try document.select("blockquote").text(), "Your statement is ready.", shown)
+            }
+        }
     }
 
     func testFormatReplyHTMLBody_withOriginalHTMLStripsExistingQuotedHistoryAndSignatures() {
