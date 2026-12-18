@@ -401,6 +401,60 @@ final class HTMLQuoteRemoverTests: XCTestCase {
         }
     }
 
+    /// A bordered `div` in the reply's own text whose lines read "from:", "Subject:" and
+    /// "Photo:": "photo:" is no To label, so the block is no gray header, and the quote starts
+    /// at the reference container below it (fourth review of PR 757).
+    ///
+    /// Revert-check: the look-behind in `EmailDOMQuoteRemover.headerLabelPatterns`. A plain
+    /// substring test reads "photo:" as a To label and cuts at the block, removing its lines.
+    func testRemoveQuotes_borderedBlockWithLabelInsideAWord_truncatesAtContainer() {
+        let html = """
+        <div class="WordSection1">
+            <p>Reply.</p>
+            <div style="border-top:solid #E1E1E1 1.0pt;padding-top:4px">
+                <p>Notes from: the site visit</p>
+                <p>Subject: roof</p>
+                <p>Photo: attached below</p>
+            </div>
+            <div id="mail-editor-reference-message-container">
+                <p>Older quoted history.</p>
+            </div>
+        </div>
+        """
+
+        let result = HTMLQuoteRemover.removeQuotes(from: html, mode: .quotedOnly)
+        XCTAssertTrue(result?.contains("Reply.") ?? false)
+        XCTAssertTrue(result?.contains("Photo: attached below") ?? false)
+        XCTAssertFalse(result?.contains("Older quoted history.") ?? true)
+    }
+
+    /// A bordered `div` whose "to" ends one paragraph and whose ":" starts the next: a block
+    /// edge is a space in a block's own text, as in `text()`, so there is no To label and the
+    /// quote starts at the reference container (fourth review of PR 757).
+    ///
+    /// Revert-check: the space a block element or `<br>` adds in `EmailDOMQuoteRemover.ownText`.
+    /// Joining the text with nothing reads "to:" and cuts at the block, removing its lines.
+    func testRemoveQuotes_borderedBlockWithLabelSplitAcrossParagraphs_truncatesAtContainer() {
+        let html = """
+        <div class="WordSection1">
+            <p>Reply.</p>
+            <div style="border-top:solid #E1E1E1 1.0pt;padding-top:4px">
+                <p>From: the site visit</p>
+                <p>Subject: roof</p>
+                <p>Forwarded to</p><p>: the crew, see the list</p>
+            </div>
+            <div id="mail-editor-reference-message-container">
+                <p>Older quoted history.</p>
+            </div>
+        </div>
+        """
+
+        let result = HTMLQuoteRemover.removeQuotes(from: html, mode: .quotedOnly)
+        XCTAssertTrue(result?.contains("Reply.") ?? false)
+        XCTAssertTrue(result?.contains("Forwarded to") ?? false)
+        XCTAssertFalse(result?.contains("Older quoted history.") ?? true)
+    }
+
     func testRemoveQuotes_strongFromSubjectHeaderWithoutContainer_truncatesQuotedThread() {
         let html = """
         <div>Current reply.</div>

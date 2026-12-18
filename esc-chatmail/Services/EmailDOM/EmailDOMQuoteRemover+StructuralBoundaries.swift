@@ -87,18 +87,31 @@ extension EmailDOMQuoteRemover {
         let ownTextByBlock = ownText(of: candidates, excludingSubtreeOf: referenceContainer, in: document)
         for element in candidates {
             let lower = (ownTextByBlock[ObjectIdentifier(element)] ?? "").lowercased()
-            guard lower.contains("from:"),
-                  lower.contains("subject:"),
-                  lower.contains("to:") else { continue }
+            guard holdsHeaderLabels(lower) else { continue }
             return element
         }
         return nil
+    }
+
+    private static let headerLabelPatterns = ["from:", "to:", "subject:"].map { label in
+        "(?<![\\p{L}\\p{N}])" + label
+    }
+
+    /// Whether lowercased text holds the From, To and Subject labels, each where a word
+    /// starts: "photo:" holds no To label (fourth review of PR 757, 2026-12-18). Each search
+    /// is one linear scan with a one-character look-behind.
+    private static func holdsHeaderLabels(_ lowercasedText: String) -> Bool {
+        headerLabelPatterns.allSatisfy { pattern in
+            lowercasedText.range(of: pattern, options: .regularExpression) != nil
+        }
     }
 
     /// Each block's own text: the text inside it that is inside no other of `blocks` it holds
     /// and not inside `excludedRoot`. One walk of the document reads each text node once, so
     /// it is linear in the body's text, where reading every block's `text()` cost its nesting
     /// depth times that. The walk keeps its own stack: a body may nest `maximumDepth` deep.
+    /// As `text()` does, a block element or a `<br>` puts a space between the words on either
+    /// side, so "to" ending one paragraph and ":" starting the next make no To label.
     private static func ownText(
         of blocks: [Element],
         excludingSubtreeOf excludedRoot: Element?,
@@ -119,12 +132,15 @@ extension EmailDOMQuoteRemover {
                 continue
             }
             var owner = inheritedOwner
-            if node is Element {
-                let id = ObjectIdentifier(node)
+            if let element = node as? Element {
+                let id = ObjectIdentifier(element)
                 if id == excludedID {
                     owner = nil
                 } else if blockIDs.contains(id) {
                     owner = id
+                }
+                if let owner, element.isBlock() || element.tagNameNormal() == "br" {
+                    text[owner, default: ""] += " "
                 }
             }
             for child in node.getChildNodes().reversed() {

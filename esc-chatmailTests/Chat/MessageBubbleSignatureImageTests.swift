@@ -2326,7 +2326,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// Revert-check: `EmailDOMQuoteRemover.firstInDocumentOrder` in
     /// `truncateAtStructuralBoundaries`. Asking the reference container first leaves the
     /// wordmark out of `nonDisplayableInlineContentIDs`.
-    func testHTMLAnalysisHidesSignatureWordmarkAboveQuotedOutlookMobileReply() {
+    func testHTMLAnalysis_signatureWordmarkAboveQuotedOutlookMobileReply_isHidden() {
         let wordmark = MessageBubbleAttachmentSnapshot(
             contentId: "image001.png@01DD8EC8.5E2B6AD0",
             filename: "image001.png",
@@ -2361,7 +2361,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// stays an attachment.
     ///
     /// Revert-check: `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`.
-    func testHTMLAnalysisHidesUnplacedCopyOfOutlookMobileSignatureImage() {
+    func testHTMLAnalysis_unplacedCopyOfOutlookMobileSignatureImage_isHidden() {
         let html = """
         <html><body>
         <div dir="ltr"><p>Did the inspection report come in?</p></div>
@@ -2402,7 +2402,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// unplaced image is the hidden one's copy only with the same type, byte count and, where
     /// both are measured, dimensions, so another image that merely shares a byte count stays
     /// an attachment.
-    func testHTMLAnalysisKeepsUnplacedImageThatOnlySharesSizeWithHiddenSignatureImage() {
+    func testHTMLAnalysis_unplacedImageSharingOnlySizeWithSignatureImage_staysShown() {
         let html = """
         <html><body>
         <div dir="ltr"><p>Photos from the visit attached.</p></div>
@@ -2442,7 +2442,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// Revert-check: `signatureImageIDs` in
     /// `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`. Matching
     /// against every hidden image instead hides "f_porch_again".
-    func testHTMLAnalysisKeepsAttachedCopyOfImageHiddenOnlyAsQuotedHistory() {
+    func testHTMLAnalysis_attachedCopyOfImageHiddenAsQuotedHistory_staysShown() {
         let html = """
         <html><body>
         <div dir="ltr"><p>Here it is again, attached.</p></div>
@@ -2488,7 +2488,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// Revert-check: `LikelySignatureInlineImages.beforeReplyOrSignatureWrapper` in
     /// `MessageBubbleHTMLAnalysisBuilder`. Giving the copy rule every image the heuristics
     /// hide (`.all`) hides "f_settings_again".
-    func testHTMLAnalysisKeepsAttachedCopyOfGeneratedImageQuotedBelowReplyHeader() {
+    func testHTMLAnalysis_attachedCopyOfGeneratedImageQuotedBelowReplyHeader_staysShown() {
         let html = """
         <html><body>
         <div class="WordSection1">

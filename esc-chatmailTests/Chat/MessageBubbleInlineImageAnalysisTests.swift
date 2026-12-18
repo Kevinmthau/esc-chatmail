@@ -136,7 +136,7 @@ final class MessageBubbleInlineImageAnalysisTests: XCTestCase {
     /// built from the old count (review of PR 757).
     ///
     /// Revert-check: the byte count in `MessageBubbleAttachmentSnapshot.analysisFingerprint`.
-    func testByteSizeChangeInvalidatesAnalysisFingerprint() {
+    func testAnalysisFingerprint_byteSizeChange_differs() {
         let before = snapshot(width: 79, height: 79, state: .downloaded)
         let after = MessageBubbleAttachmentSnapshot(
             contentId: before.contentId, filename: before.filename, mimeType: before.mimeType,

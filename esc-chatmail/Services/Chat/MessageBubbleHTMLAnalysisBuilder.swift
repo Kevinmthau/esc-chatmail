@@ -155,9 +155,13 @@ enum MessageBubbleHTMLAnalysisBuilder {
     /// Only a signature's images are matched: one referenced only inside a mail client's
     /// signature wrapper, or one the signature heuristics hide in a loose signature, above any
     /// reply or signature-wrapper boundary and inside no quoted-history container
-    /// (`looseSignatureImages`). An image hidden for sitting in quoted history is not, the
-    /// heuristics' hits below a reply boundary included, because a photo the quote shows and
-    /// the sender attached again is the sender's attachment (reviews of PR 757, 2026-12-18).
+    /// (`looseSignatureImages`). A wrapper counts wherever it sits, a quoted message's
+    /// included, because its logo or headshot is still a signature's. An image hidden only
+    /// for sitting in quoted history, outside any signature wrapper, is not, the heuristics'
+    /// hits below a reply boundary included, because a photo the quote shows and the sender
+    /// attached again is the sender's attachment (reviews of PR 757, 2026-12-18). Images in an
+    /// author-written `class="signature"` wrapper are not matched either: that wrapper is no
+    /// container here (`quotedOrSignatureContainerSelectors`), and their copies stay shown.
     private static func unplacedCopiesOfHiddenSignatureImages(
         html: String,
         hidden: Set<String>,
