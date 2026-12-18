@@ -2360,7 +2360,7 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
     /// the chat as an attachment of every such reply. A photo the HTML does not place either
     /// stays an attachment.
     ///
-    /// Revert-check: `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenImages`.
+    /// Revert-check: `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`.
     func testHTMLAnalysisHidesUnplacedCopyOfOutlookMobileSignatureImage() {
         let html = """
         <html><body>

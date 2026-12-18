@@ -28,7 +28,8 @@ extension EmailDOMQuoteRemover {
         // sender's signature, which the trailing signature pass then could not see as the
         // end of the message (a broker's logo stayed in the chat as an attachment). The
         // weaker header shapes below are still asked only when neither is found. A bordered
-        // `div` that holds the container is no gray header (`firstOutlookGrayHeaderBlock`).
+        // `div` that holds the container or another bordered `div` is no gray header
+        // (`firstOutlookGrayHeaderBlock`).
         var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
             if let first = try document.select(selector).first() {
@@ -63,42 +64,63 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Outlook desktop's border-top gray header block with From/Sent/To/Subject inside, the
-    /// first in the document that does not hold `referenceContainer`. SwiftSoup parses the
-    /// inline style attribute as a string; do a coarse substring match so we don't need a CSS
-    /// engine for `border-top: solid #E1E1E1`.
+    /// first in the document that is not a wrapper. SwiftSoup parses the inline style
+    /// attribute as a string; do a coarse substring match so we don't need a CSS engine for
+    /// `border-top: solid #E1E1E1`.
     ///
-    /// A gray header holds its header lines and nothing else. A bordered `div` around the
-    /// reference container passes the text test on the container's own From/To/Subject lines
-    /// and, as its ancestor, opens first in the document, so the cut would take the reply's
-    /// own text above the container with it (review of PR 757, 2026-12-18): such a `div` is
-    /// passed over, and the container, or a gray header beside it, is the boundary.
+    /// A gray header holds its header lines and nothing else, so two kinds of bordered `div`
+    /// are wrappers, passed over (review of PR 757, 2026-12-18). Each passes the text test on
+    /// header lines it only holds and opens before them, so the cut would take the reply's own
+    /// text above them with it:
+    /// - one that holds another bordered `div` (the real header, say);
+    /// - one that holds the reference container, whose own From/To/Subject lines it holds.
+    ///
+    /// Only blocks that hold no other bordered block have their text read. No two of them
+    /// nest, so the reads together cost one pass over the body's text, where reading every
+    /// bordered block cost its nesting depth times that.
     private static func firstOutlookGrayHeaderBlock(
         in document: Document,
         notHolding referenceContainer: Element?
     ) throws -> Element? {
-        let candidates = try document.select("div[style]")
-        for element in candidates.array() {
+        let candidates = try document.select("div[style]").array().filter { element in
             let style = (try? element.attr("style")) ?? ""
-            guard style.range(of: "border-top", options: .caseInsensitive) != nil,
-                  style.range(of: "#E1E1E1", options: .caseInsensitive) != nil else { continue }
-            if let referenceContainer, isAncestor(element, of: referenceContainer) { continue }
-            let text = (try? element.text()) ?? ""
-            let lower = text.lowercased()
+            return style.range(of: "border-top", options: .caseInsensitive) != nil &&
+                style.range(of: "#E1E1E1", options: .caseInsensitive) != nil
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Each block marks the nearest bordered block above it. That marks every block that
+        // holds another, because the closest bordered block below it has it as its nearest.
+        let candidateIDs = Set(candidates.map { ObjectIdentifier($0) })
+        var holdsAnotherBlock = Set<ObjectIdentifier>()
+        for candidate in candidates {
+            var current = candidate.parent()
+            while let ancestor = current {
+                if candidateIDs.contains(ObjectIdentifier(ancestor)) {
+                    holdsAnotherBlock.insert(ObjectIdentifier(ancestor))
+                    break
+                }
+                current = ancestor.parent()
+            }
+        }
+
+        var holdsReferenceContainer = Set<ObjectIdentifier>()
+        var current = referenceContainer?.parent()
+        while let ancestor = current {
+            holdsReferenceContainer.insert(ObjectIdentifier(ancestor))
+            current = ancestor.parent()
+        }
+
+        for element in candidates {
+            let id = ObjectIdentifier(element)
+            guard !holdsAnotherBlock.contains(id), !holdsReferenceContainer.contains(id) else { continue }
+            let lower = ((try? element.text()) ?? "").lowercased()
             guard lower.contains("from:"),
                   lower.contains("subject:"),
                   lower.contains("to:") else { continue }
             return element
         }
         return nil
-    }
-
-    private static func isAncestor(_ candidate: Element, of element: Element) -> Bool {
-        var current = element.parent()
-        while let ancestor = current {
-            if ancestor === candidate { return true }
-            current = ancestor.parent()
-        }
-        return false
     }
 
     /// Whichever of two elements opens first in the document (an ancestor before what it

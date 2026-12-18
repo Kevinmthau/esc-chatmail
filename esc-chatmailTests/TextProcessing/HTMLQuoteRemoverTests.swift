@@ -313,7 +313,7 @@ final class HTMLQuoteRemoverTests: XCTestCase {
     /// first in the document. It is no gray header: the cut is at the container, and the
     /// reply's own text above it stays (review of PR 757).
     ///
-    /// Revert-check: the `isAncestor(_:of:)` skip in
+    /// Revert-check: the `holdsReferenceContainer` skip in
     /// `EmailDOMQuoteRemover.firstOutlookGrayHeaderBlock`. Without it the outer `div` is the
     /// boundary and both modes remove "Thanks, see below." with the quote.
     func testRemoveQuotes_borderedWrapperHoldingReferenceContainer_truncatesAtContainer() {
@@ -332,6 +332,39 @@ final class HTMLQuoteRemoverTests: XCTestCase {
         for mode in [HTMLQuoteRemover.RemovalMode.quotedOnly, .quotedAndSignatures] {
             let result = HTMLQuoteRemover.removeQuotes(from: html, mode: mode)
             XCTAssertTrue(result?.contains("Thanks, see below.") ?? false, "\(mode)")
+            XCTAssertFalse(result?.contains("Older quoted history.") ?? true, "\(mode)")
+        }
+    }
+
+    /// A bordered `div` around the reply's own text and Outlook's real gray header, with the
+    /// reference container after it: the outer `div` passes the text test on the header it
+    /// holds and opens first, but a block that holds another bordered block is a wrapper. The
+    /// cut is at the real header, and the reply's text stays (second review of PR 757).
+    ///
+    /// Revert-check: the `holdsAnotherBlock` skip in
+    /// `EmailDOMQuoteRemover.firstOutlookGrayHeaderBlock`. Without it the outer `div` is the
+    /// boundary and both modes remove "My answer is yes." with the quote.
+    func testRemoveQuotes_borderedWrapperHoldingGrayHeader_truncatesAtInnerGrayHeader() {
+        let html = """
+        <div class="WordSection1">
+            <div style="border-top:solid #E1E1E1 1.0pt;padding-top:4px">
+                <p>My answer is yes.</p>
+                <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+                    <p><b>From:</b> Avery Example<br><b>To:</b> Jordan Example<br><b>Subject:</b> Inspection</p>
+                </div>
+                <p>Quoted reply above the older history.</p>
+            </div>
+            <div id="mail-editor-reference-message-container">
+                <p>Older quoted history.</p>
+            </div>
+        </div>
+        """
+
+        for mode in [HTMLQuoteRemover.RemovalMode.quotedOnly, .quotedAndSignatures] {
+            let result = HTMLQuoteRemover.removeQuotes(from: html, mode: mode)
+            XCTAssertTrue(result?.contains("My answer is yes.") ?? false, "\(mode)")
+            XCTAssertFalse(result?.contains("Avery Example") ?? true, "\(mode)")
+            XCTAssertFalse(result?.contains("Quoted reply above the older history.") ?? true, "\(mode)")
             XCTAssertFalse(result?.contains("Older quoted history.") ?? true, "\(mode)")
         }
     }
