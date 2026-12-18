@@ -27,7 +27,8 @@ extension EmailDOMQuoteRemover {
         // truncation kept the gray header, the quoted reply above that container, and the
         // sender's signature, which the trailing signature pass then could not see as the
         // end of the message (a broker's logo stayed in the chat as an attachment). The
-        // weaker header shapes below are still asked only when neither is found.
+        // weaker header shapes below are still asked only when neither is found. A bordered
+        // `div` that holds the container is no gray header (`firstOutlookGrayHeaderBlock`).
         var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
             if let first = try document.select(selector).first() {
@@ -36,7 +37,7 @@ extension EmailDOMQuoteRemover {
             }
         }
 
-        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document)
+        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document, notHolding: referenceContainer)
         if let boundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document) {
             try removeFromHereForward(boundary)
             return true
@@ -62,14 +63,25 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Outlook desktop's border-top gray header block with From/Sent/To/Subject inside, the
-    /// first in the document. SwiftSoup parses the inline style attribute as a string; do a
-    /// coarse substring match so we don't need a CSS engine for `border-top: solid #E1E1E1`.
-    private static func firstOutlookGrayHeaderBlock(in document: Document) throws -> Element? {
+    /// first in the document that does not hold `referenceContainer`. SwiftSoup parses the
+    /// inline style attribute as a string; do a coarse substring match so we don't need a CSS
+    /// engine for `border-top: solid #E1E1E1`.
+    ///
+    /// A gray header holds its header lines and nothing else. A bordered `div` around the
+    /// reference container passes the text test on the container's own From/To/Subject lines
+    /// and, as its ancestor, opens first in the document, so the cut would take the reply's
+    /// own text above the container with it (review of PR 757, 2026-12-18): such a `div` is
+    /// passed over, and the container, or a gray header beside it, is the boundary.
+    private static func firstOutlookGrayHeaderBlock(
+        in document: Document,
+        notHolding referenceContainer: Element?
+    ) throws -> Element? {
         let candidates = try document.select("div[style]")
         for element in candidates.array() {
             let style = (try? element.attr("style")) ?? ""
             guard style.range(of: "border-top", options: .caseInsensitive) != nil,
                   style.range(of: "#E1E1E1", options: .caseInsensitive) != nil else { continue }
+            if let referenceContainer, isAncestor(element, of: referenceContainer) { continue }
             let text = (try? element.text()) ?? ""
             let lower = text.lowercased()
             guard lower.contains("from:"),
@@ -78,6 +90,15 @@ extension EmailDOMQuoteRemover {
             return element
         }
         return nil
+    }
+
+    private static func isAncestor(_ candidate: Element, of element: Element) -> Bool {
+        var current = element.parent()
+        while let ancestor = current {
+            if ancestor === candidate { return true }
+            current = ancestor.parent()
+        }
+        return false
     }
 
     /// Whichever of two elements opens first in the document (an ancestor before what it

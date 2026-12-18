@@ -2434,6 +2434,52 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("other-type"))
     }
 
+    /// A photo the quoted history shows, and the same file attached again on purpose by the
+    /// sender, not yet downloaded so its dimensions are unknown: the quoted one is hidden, the
+    /// attached one is the sender's and stays. Only a signature's images have their unplaced
+    /// copies hidden (review of PR 757).
+    ///
+    /// Revert-check: `signatureImageIDs` in
+    /// `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`. Matching
+    /// against every hidden image instead hides "f_porch_again".
+    func testHTMLAnalysisKeepsAttachedCopyOfImageHiddenOnlyAsQuotedHistory() {
+        let html = """
+        <html><body>
+        <div dir="ltr"><p>Here it is again, attached.</p></div>
+        <div class="gmail_quote">
+          <div class="gmail_attr">On Fri, Dec 18, 2026 at 9:00 AM Alice Example &lt;alice@example.test&gt; wrote:</div>
+          <blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">
+            <p>The porch:</p>
+            <p><img src="cid:ii_porch01" alt="IMG_0042.jpeg" width="604" height="453"></p>
+          </blockquote>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Here it is again, attached.",
+            subject: "Re: Porch",
+            attachmentSnapshots: [
+                Self.image(
+                    contentID: "ii_porch01", filename: "IMG_0042.jpeg", mimeType: "image/jpeg",
+                    byteSize: 2_481_904, width: 4032, height: 3024
+                ),
+                Self.image(
+                    contentID: "f_porch_again", filename: "IMG_0042.jpeg", mimeType: "image/jpeg",
+                    byteSize: 2_481_904, width: 0, height: 0
+                )
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("ii_porch01"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_porch_again"))
+    }
+
     private static func image(
         contentID: String,
         filename: String,

@@ -43,6 +43,10 @@ struct MessageBubbleAttachmentSnapshot: Sendable, Equatable {
         stateRaw == Attachment.State.uploaded.rawValue
     }
 
+    /// Everything about the attachments that the HTML analysis reads. The byte count is in it
+    /// because an unplaced copy of a signature image is found by its byte count
+    /// (`MessageBubbleHTMLAnalysisBuilder.isSameImage`): a refetch or a restored original that
+    /// changes only the count would otherwise keep an analysis built from the old one.
     static func analysisFingerprint(for attachments: [MessageBubbleAttachmentSnapshot]) -> String {
         guard !attachments.isEmpty else { return "none" }
 
@@ -53,6 +57,7 @@ struct MessageBubbleAttachmentSnapshot: Sendable, Equatable {
                     attachment.filename.lowercased(),
                     attachment.mimeType.lowercased(),
                     "\(attachment.width)x\(attachment.height)",
+                    "\(attachment.byteSize)b",
                     attachment.width == 0 || attachment.height == 0 ? attachment.stateRaw : ""
                 ].joined(separator: "~")
             }

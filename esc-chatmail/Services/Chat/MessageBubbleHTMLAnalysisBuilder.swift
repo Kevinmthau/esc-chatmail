@@ -135,48 +135,74 @@ enum MessageBubbleHTMLAnalysisBuilder {
         let hidden = removedByHTMLCleanup
             .union(insideQuotedOrSignatureContainer)
             .union(likelySignatureInline)
-        return hidden.union(unplacedCopiesOfHiddenImages(
+        return hidden.union(unplacedCopiesOfHiddenSignatureImages(
+            html: html,
             hidden: hidden,
+            likelySignatureInline: likelySignatureInline,
             referenced: originalReferenced,
             attachments: attachments
         ))
     }
 
     /// Content-IDs of image parts the HTML never places whose type, size and (where both are
-    /// known) dimensions are those of an image this analysis hides: the same image again,
-    /// so hidden with it. Outlook for iOS sends its signature's image twice, the copy its
-    /// HTML shows (`image002.png`, inside `ms-outlook-mobile-signature`) and the original
-    /// file under its own name and a Content-ID nothing references (`Black_Circle.png`),
-    /// which the filter used to show as an attachment of every such reply.
-    private static func unplacedCopiesOfHiddenImages(
+    /// known) dimensions are those of an image this analysis hides as a signature's: the same
+    /// image again, so hidden with it. Outlook for iOS sends its signature's image twice, the
+    /// copy its HTML shows (`image002.png`, inside `ms-outlook-mobile-signature`) and the
+    /// original file under its own name and a Content-ID nothing references
+    /// (`Black_Circle.png`), which the filter used to show as an attachment of every such reply.
+    ///
+    /// Only a signature's images are matched: one referenced only inside a mail client's
+    /// signature wrapper, or one the signature heuristics hide (`likelySignatureInline`).
+    /// An image hidden for sitting in quoted history is not, because a photo the quote shows
+    /// and the sender attached again is the sender's attachment (review of PR 757, 2026-12-18).
+    private static func unplacedCopiesOfHiddenSignatureImages(
+        html: String,
         hidden: Set<String>,
+        likelySignatureInline: Set<String>,
         referenced: Set<String>,
         attachments: [MessageBubbleAttachmentSnapshot]
     ) -> Set<String> {
         guard !hidden.isEmpty else { return [] }
-        let hiddenImages = attachments.filter { attachment in
-            EmailDocument.normalizedContentID(attachment.contentId).map { hidden.contains($0) } ?? false
+        let unplacedImages = attachments.filter { attachment in
+            guard imageMIMEType(of: attachment) != nil,
+                  let contentID = EmailDocument.normalizedContentID(attachment.contentId) else { return false }
+            return !referenced.contains(contentID) && !hidden.contains(contentID)
         }
-        guard !hiddenImages.isEmpty else { return [] }
+        guard !unplacedImages.isEmpty else { return [] }
+
+        // Read only once an unplaced image is found: it parses the HTML again, because the
+        // containment read removes the subtrees it measures.
+        let signatureImageIDs = likelySignatureInline.union(inlineContentIDsReferencedOnlyInsideContainers(
+            from: html,
+            selectors: signatureContainerSelectors
+        ))
+        let hiddenSignatureImages = attachments.filter { attachment in
+            EmailDocument.normalizedContentID(attachment.contentId).map { signatureImageIDs.contains($0) } ?? false
+        }
+        guard !hiddenSignatureImages.isEmpty else { return [] }
 
         var copies = Set<String>()
-        for attachment in attachments {
-            guard let contentID = EmailDocument.normalizedContentID(attachment.contentId),
-                  !referenced.contains(contentID), !hidden.contains(contentID),
-                  hiddenImages.contains(where: { isSameImage(attachment, as: $0) }) else { continue }
-            copies.insert(contentID)
+        for attachment in unplacedImages
+        where hiddenSignatureImages.contains(where: { isSameImage(attachment, as: $0) }) {
+            if let contentID = EmailDocument.normalizedContentID(attachment.contentId) {
+                copies.insert(contentID)
+            }
         }
         return copies
+    }
+
+    private static func imageMIMEType(of attachment: MessageBubbleAttachmentSnapshot) -> String? {
+        let mimeType = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mimeType.hasPrefix("image/") ? mimeType : nil
     }
 
     private static func isSameImage(
         _ attachment: MessageBubbleAttachmentSnapshot,
         as hiddenImage: MessageBubbleAttachmentSnapshot
     ) -> Bool {
-        let mimeType = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard mimeType.hasPrefix("image/"), attachment.byteSize > 0,
+        guard let mimeType = imageMIMEType(of: attachment), attachment.byteSize > 0,
               attachment.byteSize == hiddenImage.byteSize,
-              mimeType == hiddenImage.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+              mimeType == imageMIMEType(of: hiddenImage)
         else { return false }
         let bothMeasured = attachment.width > 0 && attachment.height > 0 &&
             hiddenImage.width > 0 && hiddenImage.height > 0
@@ -184,12 +210,11 @@ enum MessageBubbleHTMLAnalysisBuilder {
     }
 
     private static func inlineContentIDsReferencedOnlyInsideContainers(
-        from html: String
+        from html: String,
+        selectors: [String] = quotedOrSignatureContainerSelectors
     ) -> Set<String> {
         guard let document = EmailDocument.tryParse(html) else { return [] }
-        return document.inlineContentIDsReferencedOnlyInside(
-            subtreesMatching: quotedOrSignatureContainerSelectors
-        )
+        return document.inlineContentIDsReferencedOnlyInside(subtreesMatching: selectors)
     }
 
     private static func cleanedHTMLForAttachmentFiltering(from html: String) -> String {
@@ -1145,8 +1170,12 @@ enum MessageBubbleHTMLAnalysisBuilder {
     //   - the marker-only `gmail_attr` / `moz-cite-prefix` / `OutlookMessageHeader`
     //     header divs, which hold the "On … wrote:" line but not the quoted
     //     images.
-    private static let quotedOrSignatureContainerSelectors = [
-        // Signature wrappers (mail-client generated)
+    private static let quotedOrSignatureContainerSelectors =
+        signatureContainerSelectors + quotedHistoryContainerSelectors
+
+    // Signature wrappers (mail-client generated). Also asked alone, for the images whose
+    // unplaced copies are hidden with them (`unplacedCopiesOfHiddenSignatureImages`).
+    private static let signatureContainerSelectors = [
         "div.gmail_signature",
         "div.gmail_signature_prefix",
         "div[data-smartmail=gmail_signature]",
@@ -1154,8 +1183,11 @@ enum MessageBubbleHTMLAnalysisBuilder {
         "div[id*=ms-outlook-mobile-signature]",
         "div[class*=ms-outlook-mobile-signature]",
         "div.ms-outlook-signature",
-        "div.AppleMailSignature",
-        // Quoted-history containers that wrap the quoted body and its images
+        "div.AppleMailSignature"
+    ]
+
+    // Quoted-history containers that wrap the quoted body and its images
+    private static let quotedHistoryContainerSelectors = [
         "div.gmail_quote",
         "blockquote[type=cite]",
         "[id*=mail-editor-reference-message-container]"
