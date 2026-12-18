@@ -246,6 +246,67 @@ final class HTMLQuoteRemoverTests: XCTestCase {
         XCTAssertFalse(result?.contains("Kevin and Brynn would like to move forward with a call.") ?? true)
     }
 
+    /// An Outlook desktop reply quoting an Outlook mobile reply (debug package 2026-12-18):
+    /// the gray header opens the quote, and the mobile reply's own reference container sits
+    /// further down, inside it.
+    ///
+    /// Revert-check: `EmailDOMQuoteRemover.firstInDocumentOrder` in
+    /// `truncateAtStructuralBoundaries`. Asking the container first truncates there and keeps
+    /// the gray header and the quoted reply above it.
+    func testRemoveQuotes_outlookGrayHeaderBeforeNestedReferenceContainer_truncatesAtGrayHeader() {
+        let html = """
+        <div class="WordSection1">
+            <p>The report has not come in yet.</p>
+            <div>
+            <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+                <p><b>From:</b> Jordan Example &lt;jordan@example.test&gt;<br>
+                <b>Sent:</b> Friday, December 18, 2026 7:23 AM<br>
+                <b>To:</b> Avery Example &lt;avery@example.com&gt;<br>
+                <b>Subject:</b> Re: Inspection</p>
+            </div>
+            </div>
+            <p>Did the inspection report come in?</p>
+            <div id="mail-editor-reference-message-container">
+                <p>Older quoted history.</p>
+            </div>
+        </div>
+        """
+
+        for mode in [HTMLQuoteRemover.RemovalMode.quotedOnly, .quotedAndSignatures] {
+            let result = HTMLQuoteRemover.removeQuotes(from: html, mode: mode)
+            XCTAssertTrue(result?.contains("The report has not come in yet.") ?? false, "\(mode)")
+            XCTAssertFalse(result?.contains("jordan@example.test") ?? true, "\(mode)")
+            XCTAssertFalse(result?.contains("Did the inspection report come in?") ?? true, "\(mode)")
+            XCTAssertFalse(result?.contains("Older quoted history.") ?? true, "\(mode)")
+        }
+    }
+
+    /// The other order: a reference container that opens the quote wins over a gray header
+    /// further down, the one inside it included.
+    ///
+    /// Revert-check: none for the 2026-12-18 change, which kept this. It guards
+    /// `firstInDocumentOrder`'s other branch: preferring the gray header wherever it is makes
+    /// it fail on "Quoted reply above the older header."
+    func testRemoveQuotes_referenceContainerBeforeGrayHeader_truncatesAtContainer() {
+        let html = """
+        <div class="WordSection1">
+            <p>Reply.</p>
+            <div id="mail-editor-reference-message-container">
+                <p>Quoted reply above the older header.</p>
+                <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+                    <p><b>From:</b> Avery Example<br><b>To:</b> Jordan Example<br><b>Subject:</b> Inspection</p>
+                </div>
+                <p>Older quoted history.</p>
+            </div>
+        </div>
+        """
+
+        let result = HTMLQuoteRemover.removeQuotes(from: html, mode: .quotedOnly)
+        XCTAssertTrue(result?.contains("Reply.") ?? false)
+        XCTAssertFalse(result?.contains("Quoted reply above the older header.") ?? true)
+        XCTAssertFalse(result?.contains("Older quoted history.") ?? true)
+    }
+
     func testRemoveQuotes_strongFromSubjectHeaderWithoutContainer_truncatesQuotedThread() {
         let html = """
         <div>Current reply.</div>

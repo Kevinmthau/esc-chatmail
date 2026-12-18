@@ -43,7 +43,12 @@ enum CacheVersioning {
     /// 2026-12-12: an emphasized paragraph in that tail longer than a notice goes too when it
     /// is fine print (`EmailDOMQuoteRemover.isFinePrintThroughout`): the real broker's notice
     /// and disclaimer ran past the notice-size cap.
-    static let chatPreviewDerivationVersion = "2026-12-12-signature-container-fine-print-v1"
+    /// 2026-12-18: the quote starts at whichever of the Outlook reference container and
+    /// Outlook desktop's gray header block comes first in the message
+    /// (`EmailDOMQuoteRemover.truncateAtStructuralBoundaries`), not at the container wherever
+    /// it is: a desktop reply quoting a mobile one kept its quoted header and reply, and so
+    /// its sender's signature.
+    static let chatPreviewDerivationVersion = "2026-12-18-earliest-outlook-quote-boundary-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -91,7 +96,10 @@ enum CacheVersioning {
     /// a notice's size, up to `EmailDOMQuoteRemover.maximumFinePrintTailLength` together.
     /// 14: an email that delivers a sign-in or verification code is rich however short
     /// (`VerificationCodePreviewBuilder.isCodeMail`), so it reaches its card and its Copy button.
-    static let richContentVerdictEpoch: Int16 = 14
+    /// 15: quoted history starts at the first of Outlook's reference container and gray header
+    /// block, so a desktop reply quoting a mobile one leaves its quoted reply and its signature
+    /// out of the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 15
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

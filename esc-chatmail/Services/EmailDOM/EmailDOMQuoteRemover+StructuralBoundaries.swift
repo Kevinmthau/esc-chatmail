@@ -19,28 +19,26 @@ extension EmailDOMQuoteRemover {
     ]
 
     static func truncateAtStructuralBoundaries(in document: Document) throws -> Bool {
+        // The Outlook reference container and Outlook desktop's gray header block are both
+        // certain starts of quoted history, so the quote starts at whichever comes first in
+        // the document. Each was asked in turn, the container first, until 2026-12-18: an
+        // Outlook desktop reply that quotes an Outlook mobile reply has its gray header first
+        // and the mobile reply's own container further down, inside the quote, so the
+        // truncation kept the gray header, the quoted reply above that container, and the
+        // sender's signature, which the trailing signature pass then could not see as the
+        // end of the message (a broker's logo stayed in the chat as an attachment). The
+        // weaker header shapes below are still asked only when neither is found.
+        var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
-            let elements = try document.select(selector)
-            if let first = elements.first() {
-                try removeFromHereForward(first)
-                return true
+            if let first = try document.select(selector).first() {
+                referenceContainer = first
+                break
             }
         }
 
-        // Outlook desktop border-top gray header block with From/Sent/To/Subject inside.
-        // SwiftSoup parses the inline style attribute as a string; do a coarse
-        // substring match so we don't need a CSS engine for `border-top: solid #E1E1E1`.
-        let candidates = try document.select("div[style]")
-        for element in candidates.array() {
-            let style = (try? element.attr("style")) ?? ""
-            guard style.range(of: "border-top", options: .caseInsensitive) != nil,
-                  style.range(of: "#E1E1E1", options: .caseInsensitive) != nil else { continue }
-            let text = (try? element.text()) ?? ""
-            let lower = text.lowercased()
-            guard lower.contains("from:"),
-                  lower.contains("subject:"),
-                  lower.contains("to:") else { continue }
-            try removeFromHereForward(element)
+        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document)
+        if let boundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document) {
+            try removeFromHereForward(boundary)
             return true
         }
 
@@ -61,6 +59,40 @@ extension EmailDOMQuoteRemover {
         }
 
         return false
+    }
+
+    /// Outlook desktop's border-top gray header block with From/Sent/To/Subject inside, the
+    /// first in the document. SwiftSoup parses the inline style attribute as a string; do a
+    /// coarse substring match so we don't need a CSS engine for `border-top: solid #E1E1E1`.
+    private static func firstOutlookGrayHeaderBlock(in document: Document) throws -> Element? {
+        let candidates = try document.select("div[style]")
+        for element in candidates.array() {
+            let style = (try? element.attr("style")) ?? ""
+            guard style.range(of: "border-top", options: .caseInsensitive) != nil,
+                  style.range(of: "#E1E1E1", options: .caseInsensitive) != nil else { continue }
+            let text = (try? element.text()) ?? ""
+            let lower = text.lowercased()
+            guard lower.contains("from:"),
+                  lower.contains("subject:"),
+                  lower.contains("to:") else { continue }
+            return element
+        }
+        return nil
+    }
+
+    /// Whichever of two elements opens first in the document (an ancestor before what it
+    /// holds), or the one that is not nil. `getAllElements` walks in that order.
+    private static func firstInDocumentOrder(
+        _ first: Element?,
+        _ second: Element?,
+        in document: Document
+    ) throws -> Element? {
+        guard let first, let second else { return first ?? second }
+        for element in try document.getAllElements().array() {
+            if element === first { return first }
+            if element === second { return second }
+        }
+        return first
     }
 
     private static func truncateAtStrongHeaderBoundary(in document: Document) throws -> Bool {

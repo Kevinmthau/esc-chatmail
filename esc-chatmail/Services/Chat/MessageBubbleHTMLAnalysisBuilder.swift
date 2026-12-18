@@ -132,9 +132,55 @@ enum MessageBubbleHTMLAnalysisBuilder {
             usesExpandedHeuristics: usesExpandedHeuristics
         )
 
-        return removedByHTMLCleanup
+        let hidden = removedByHTMLCleanup
             .union(insideQuotedOrSignatureContainer)
             .union(likelySignatureInline)
+        return hidden.union(unplacedCopiesOfHiddenImages(
+            hidden: hidden,
+            referenced: originalReferenced,
+            attachments: attachments
+        ))
+    }
+
+    /// Content-IDs of image parts the HTML never places whose type, size and (where both are
+    /// known) dimensions are those of an image this analysis hides: the same image again,
+    /// so hidden with it. Outlook for iOS sends its signature's image twice, the copy its
+    /// HTML shows (`image002.png`, inside `ms-outlook-mobile-signature`) and the original
+    /// file under its own name and a Content-ID nothing references (`Black_Circle.png`),
+    /// which the filter used to show as an attachment of every such reply.
+    private static func unplacedCopiesOfHiddenImages(
+        hidden: Set<String>,
+        referenced: Set<String>,
+        attachments: [MessageBubbleAttachmentSnapshot]
+    ) -> Set<String> {
+        guard !hidden.isEmpty else { return [] }
+        let hiddenImages = attachments.filter { attachment in
+            EmailDocument.normalizedContentID(attachment.contentId).map { hidden.contains($0) } ?? false
+        }
+        guard !hiddenImages.isEmpty else { return [] }
+
+        var copies = Set<String>()
+        for attachment in attachments {
+            guard let contentID = EmailDocument.normalizedContentID(attachment.contentId),
+                  !referenced.contains(contentID), !hidden.contains(contentID),
+                  hiddenImages.contains(where: { isSameImage(attachment, as: $0) }) else { continue }
+            copies.insert(contentID)
+        }
+        return copies
+    }
+
+    private static func isSameImage(
+        _ attachment: MessageBubbleAttachmentSnapshot,
+        as hiddenImage: MessageBubbleAttachmentSnapshot
+    ) -> Bool {
+        let mimeType = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mimeType.hasPrefix("image/"), attachment.byteSize > 0,
+              attachment.byteSize == hiddenImage.byteSize,
+              mimeType == hiddenImage.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        let bothMeasured = attachment.width > 0 && attachment.height > 0 &&
+            hiddenImage.width > 0 && hiddenImage.height > 0
+        return !bothMeasured || (attachment.width == hiddenImage.width && attachment.height == hiddenImage.height)
     }
 
     private static func inlineContentIDsReferencedOnlyInsideContainers(
