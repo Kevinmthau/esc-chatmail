@@ -19,28 +19,28 @@ extension EmailDOMQuoteRemover {
     ]
 
     static func truncateAtStructuralBoundaries(in document: Document) throws -> Bool {
+        // The Outlook reference container and Outlook desktop's gray header block are both
+        // certain starts of quoted history, so the quote starts at whichever comes first in
+        // the document. Each was asked in turn, the container first, until 2026-12-18: an
+        // Outlook desktop reply that quotes an Outlook mobile reply has its gray header first
+        // and the mobile reply's own container further down, inside the quote, so the
+        // truncation kept the gray header, the quoted reply above that container, and the
+        // sender's signature, which the trailing signature pass then could not see as the
+        // end of the message (a broker's logo stayed in the chat as an attachment). The
+        // weaker header shapes below are still asked only when neither is found. A bordered
+        // `div` is a gray header only on its own lines, never on those of the container or
+        // of another bordered `div` it holds (`firstOutlookGrayHeaderBlock`).
+        var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
-            let elements = try document.select(selector)
-            if let first = elements.first() {
-                try removeFromHereForward(first)
-                return true
+            if let first = try document.select(selector).first() {
+                referenceContainer = first
+                break
             }
         }
 
-        // Outlook desktop border-top gray header block with From/Sent/To/Subject inside.
-        // SwiftSoup parses the inline style attribute as a string; do a coarse
-        // substring match so we don't need a CSS engine for `border-top: solid #E1E1E1`.
-        let candidates = try document.select("div[style]")
-        for element in candidates.array() {
-            let style = (try? element.attr("style")) ?? ""
-            guard style.range(of: "border-top", options: .caseInsensitive) != nil,
-                  style.range(of: "#E1E1E1", options: .caseInsensitive) != nil else { continue }
-            let text = (try? element.text()) ?? ""
-            let lower = text.lowercased()
-            guard lower.contains("from:"),
-                  lower.contains("subject:"),
-                  lower.contains("to:") else { continue }
-            try removeFromHereForward(element)
+        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document, referenceContainer: referenceContainer)
+        if let boundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document) {
+            try removeFromHereForward(boundary)
             return true
         }
 
@@ -61,6 +61,108 @@ extension EmailDOMQuoteRemover {
         }
 
         return false
+    }
+
+    /// Outlook desktop's border-top gray header block with From/Sent/To/Subject in its own
+    /// text, the first in the document. SwiftSoup parses the inline style attribute as a
+    /// string; do a coarse substring match so we don't need a CSS engine for
+    /// `border-top: solid #E1E1E1`.
+    ///
+    /// A block is judged by its own text (`ownText(of:excludingSubtreeOf:in:)`), never by
+    /// header lines it only holds (reviews of PR 757, 2026-12-18): a bordered `div` around
+    /// the reply's own text and the real gray header, or around the reference container,
+    /// would pass on those lines and, opening before them, take the reply's text with the cut.
+    /// A gray header whose quote holds the next quote's header still passes on its own lines.
+    private static func firstOutlookGrayHeaderBlock(
+        in document: Document,
+        referenceContainer: Element?
+    ) throws -> Element? {
+        let candidates = try document.select("div[style]").array().filter { element in
+            let style = (try? element.attr("style")) ?? ""
+            return style.range(of: "border-top", options: .caseInsensitive) != nil &&
+                style.range(of: "#E1E1E1", options: .caseInsensitive) != nil
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let ownTextByBlock = ownText(of: candidates, excludingSubtreeOf: referenceContainer, in: document)
+        for element in candidates {
+            let lower = (ownTextByBlock[ObjectIdentifier(element)] ?? "").lowercased()
+            guard holdsHeaderLabels(lower) else { continue }
+            return element
+        }
+        return nil
+    }
+
+    private static let headerLabelPatterns = ["from:", "to:", "subject:"].map { label in
+        "(?<![\\p{L}\\p{N}])" + label
+    }
+
+    /// Whether lowercased text holds the From, To and Subject labels, each where a word
+    /// starts: "photo:" holds no To label (fourth review of PR 757, 2026-12-18). Each search
+    /// is one linear scan with a one-character look-behind.
+    private static func holdsHeaderLabels(_ lowercasedText: String) -> Bool {
+        headerLabelPatterns.allSatisfy { pattern in
+            lowercasedText.range(of: pattern, options: .regularExpression) != nil
+        }
+    }
+
+    /// Each block's own text: the text inside it that is inside no other of `blocks` it holds
+    /// and not inside `excludedRoot`. One walk of the document reads each text node once, so
+    /// it is linear in the body's text, where reading every block's `text()` cost its nesting
+    /// depth times that. The walk keeps its own stack: a body may nest `maximumDepth` deep.
+    /// As `text()` does, a block element or a `<br>` puts a space between the words on either
+    /// side, so "to" ending one paragraph and ":" starting the next make no To label.
+    private static func ownText(
+        of blocks: [Element],
+        excludingSubtreeOf excludedRoot: Element?,
+        in document: Document
+    ) -> [ObjectIdentifier: String] {
+        let blockIDs = Set(blocks.map { ObjectIdentifier($0) })
+        let excludedID = excludedRoot.map { ObjectIdentifier($0) }
+        var text = [ObjectIdentifier: String]()
+        // Each node with the innermost block it is in, nil outside every block and inside
+        // `excludedRoot`; children are pushed last-first so text joins in document order.
+        var pending: [(node: Node, owner: ObjectIdentifier?)] = [(document, nil)]
+        while let entry = pending.popLast() {
+            let (node, inheritedOwner) = entry
+            if let textNode = node as? TextNode {
+                if let inheritedOwner {
+                    text[inheritedOwner, default: ""] += textNode.getWholeText()
+                }
+                continue
+            }
+            var owner = inheritedOwner
+            if let element = node as? Element {
+                let id = ObjectIdentifier(element)
+                if id == excludedID {
+                    owner = nil
+                } else if blockIDs.contains(id) {
+                    owner = id
+                }
+                if let owner, element.isBlock() || element.tagNameNormal() == "br" {
+                    text[owner, default: ""] += " "
+                }
+            }
+            for child in node.getChildNodes().reversed() {
+                pending.append((child, owner))
+            }
+        }
+        return text
+    }
+
+    /// Whichever of two elements opens first in the document (an ancestor before what it
+    /// holds), or the one that is not nil. `getAllElements` walks in that order.
+    private static func firstInDocumentOrder(
+        _ first: Element?,
+        _ second: Element?,
+        in document: Document
+    ) throws -> Element? {
+        guard let first, let second else { return first ?? second }
+        for element in try document.getAllElements().array() {
+            if element === first { return first }
+            if element === second { return second }
+        }
+        return first
     }
 
     private static func truncateAtStrongHeaderBoundary(in document: Document) throws -> Bool {

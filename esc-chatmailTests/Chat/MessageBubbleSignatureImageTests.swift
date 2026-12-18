@@ -2314,4 +2314,313 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("draft-figure"))
         XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image001.png@outlook"))
     }
+
+    /// An Outlook desktop reply whose quote holds an Outlook mobile reply (debug packages
+    /// 2026-12-18, names and numbers changed): the broker's wordmark under her sign-off,
+    /// between a payment notice and a coverage disclaimer, showed in the chat as an
+    /// attachment. Quote removal stopped at the mobile reply's reference container further
+    /// down, so the gray header, the quoted reply and the signature above it stayed, the
+    /// signature was no longer the message's end, and the notice and disclaimer around the
+    /// wordmark read as body prose.
+    ///
+    /// Revert-check: `EmailDOMQuoteRemover.firstInDocumentOrder` in
+    /// `truncateAtStructuralBoundaries`. Asking the reference container first leaves the
+    /// wordmark out of `nonDisplayableInlineContentIDs`.
+    func testHTMLAnalysis_signatureWordmarkAboveQuotedOutlookMobileReply_isHidden() {
+        let wordmark = MessageBubbleAttachmentSnapshot(
+            contentId: "image001.png@01DD8EC8.5E2B6AD0",
+            filename: "image001.png",
+            mimeType: "image/png",
+            stateRaw: Attachment.State.downloaded.rawValue,
+            localURL: nil,
+            byteSize: 95_359,
+            pageCount: 0,
+            width: 4139,
+            height: 571
+        )
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: Self.brokerReplyQuotingOutlookMobileReplyHTML,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "The report will tell us if anything is needed.",
+            subject: "RE: Inspection",
+            attachmentSnapshots: [wordmark]
+        )
+
+        XCTAssertEqual(analysis.referencedInlineContentIDs, ["image001.png@01dd8ec8.5e2b6ad0"])
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image001.png@01dd8ec8.5e2b6ad0"))
+    }
+
+    /// Outlook for iOS sends its signature's image twice (debug package 2026-12-18, names and
+    /// numbers changed): the copy its HTML shows inside `ms-outlook-mobile-signature`, and the
+    /// original file under its own name and a Content-ID nothing references, which showed in
+    /// the chat as an attachment of every such reply. A photo the HTML does not place either
+    /// stays an attachment.
+    ///
+    /// Revert-check: `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`.
+    func testHTMLAnalysis_unplacedCopyOfOutlookMobileSignatureImage_isHidden() {
+        let html = """
+        <html><body>
+        <div dir="ltr"><p>Did the inspection report come in?</p></div>
+        <div id="ms-outlook-mobile-signature">
+          <p>Jordan Example</p>
+          <p><b>EXAMPLE PARTNERS</b></p>
+          <p>313-555-0161</p>
+          <p><a href="mailto:jordan@example.test">jordan@example.test</a></p>
+          <p><img src="cid:image002.png@01DD832E.AD400090" alt="Black_Circle.png" width="79" height="79"></p>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Did the inspection report come in?",
+            subject: "Re: Inspection",
+            attachmentSnapshots: [
+                Self.image(contentID: "image002.png@01DD832E.AD400090", filename: "image002.png"),
+                Self.image(contentID: "0C4FB77E-5D9A-4302-BB82-E92C5079F41C", filename: "Black_Circle.png"),
+                Self.image(
+                    contentID: "f_photo0042", filename: "IMG_0042.jpeg", mimeType: "image/jpeg",
+                    byteSize: 2_481_904, width: 4032, height: 3024
+                )
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image002.png@01dd832e.ad400090"))
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("0c4fb77e-5d9a-4302-bb82-e92c5079f41c"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_photo0042"))
+    }
+
+    /// HONEST SCOPE: passes without the copy rule too. It pins how narrow the rule is: an
+    /// unplaced image is the hidden one's copy only with the same type, byte count and, where
+    /// both are measured, dimensions, so another image that merely shares a byte count stays
+    /// an attachment.
+    func testHTMLAnalysis_unplacedImageSharingOnlySizeWithSignatureImage_staysShown() {
+        let html = """
+        <html><body>
+        <div dir="ltr"><p>Photos from the visit attached.</p></div>
+        <div id="ms-outlook-mobile-signature">
+          <p>Jordan Example</p>
+          <p>313-555-0161</p>
+          <p><img src="cid:image002.png@01DD832E.AD400090" alt="Black_Circle.png" width="79" height="79"></p>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Photos from the visit attached.",
+            subject: "Visit",
+            attachmentSnapshots: [
+                Self.image(contentID: "image002.png@01DD832E.AD400090", filename: "image002.png"),
+                Self.image(contentID: "other-dimensions", filename: "porch.png", width: 640, height: 480),
+                Self.image(contentID: "other-type", filename: "porch.jpeg", mimeType: "image/jpeg")
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image002.png@01dd832e.ad400090"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("other-dimensions"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("other-type"))
+    }
+
+    /// A photo the quoted history shows, and the same file attached again on purpose by the
+    /// sender, not yet downloaded so its dimensions are unknown: the quoted one is hidden, the
+    /// attached one is the sender's and stays. Only a signature's images have their unplaced
+    /// copies hidden (review of PR 757).
+    ///
+    /// Revert-check: `signatureImageIDs` in
+    /// `MessageBubbleHTMLAnalysisBuilder.unplacedCopiesOfHiddenSignatureImages`. Matching
+    /// against every hidden image instead hides "f_porch_again".
+    func testHTMLAnalysis_attachedCopyOfImageHiddenAsQuotedHistory_staysShown() {
+        let html = """
+        <html><body>
+        <div dir="ltr"><p>Here it is again, attached.</p></div>
+        <div class="gmail_quote">
+          <div class="gmail_attr">On Fri, Dec 18, 2026 at 9:00 AM Alice Example &lt;alice@example.test&gt; wrote:</div>
+          <blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">
+            <p>The porch:</p>
+            <p><img src="cid:ii_porch01" alt="IMG_0042.jpeg" width="604" height="453"></p>
+          </blockquote>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Here it is again, attached.",
+            subject: "Re: Porch",
+            attachmentSnapshots: [
+                Self.image(
+                    contentID: "ii_porch01", filename: "IMG_0042.jpeg", mimeType: "image/jpeg",
+                    byteSize: 2_481_904, width: 4032, height: 3024
+                ),
+                Self.image(
+                    contentID: "f_porch_again", filename: "IMG_0042.jpeg", mimeType: "image/jpeg",
+                    byteSize: 2_481_904, width: 0, height: 0
+                )
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("ii_porch01"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_porch_again"))
+    }
+
+    /// Outlook desktop quotes with no container: below its gray header the quote shows an
+    /// `image001.png` screenshot, which the signature heuristics also hide there (a generated
+    /// name below a reply boundary). The sender attaches the same file again, not yet
+    /// downloaded: it is the sender's attachment and stays (third review of PR 757).
+    ///
+    /// Revert-check: `LikelySignatureInlineImages.beforeReplyOrSignatureWrapper` in
+    /// `MessageBubbleHTMLAnalysisBuilder`. Giving the copy rule every image the heuristics
+    /// hide (`.all`) hides "f_settings_again".
+    func testHTMLAnalysis_attachedCopyOfGeneratedImageQuotedBelowReplyHeader_staysShown() {
+        let html = """
+        <html><body>
+        <div class="WordSection1">
+          <p>Here is the screenshot again, attached.</p>
+          <p>&nbsp;</p>
+          <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+            <p><b>From:</b> Avery Example &lt;avery@example.com&gt;<br>
+            <b>Sent:</b> Friday, December 18, 2026 7:23 AM<br>
+            <b>To:</b> Jordan Example &lt;jordan@example.test&gt;<br>
+            <b>Subject:</b> Settings</p>
+          </div>
+          <p>The settings page looks like this:</p>
+          <p><img src="cid:image001.png@01DD8EC8.5E2B6AD0" width="600" height="400"></p>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Here is the screenshot again, attached.",
+            subject: "RE: Settings",
+            attachmentSnapshots: [
+                Self.image(
+                    contentID: "image001.png@01DD8EC8.5E2B6AD0", filename: "image001.png",
+                    byteSize: 48_213, width: 600, height: 400
+                ),
+                Self.image(
+                    contentID: "f_settings_again", filename: "settings.png",
+                    byteSize: 48_213, width: 0, height: 0
+                )
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image001.png@01dd8ec8.5e2b6ad0"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_settings_again"))
+    }
+
+    private static func image(
+        contentID: String,
+        filename: String,
+        mimeType: String = "image/png",
+        byteSize: Int64 = 31_637,
+        width: Int16 = 980,
+        height: Int16 = 980
+    ) -> MessageBubbleAttachmentSnapshot {
+        MessageBubbleAttachmentSnapshot(
+            contentId: contentID,
+            filename: filename,
+            mimeType: mimeType,
+            stateRaw: Attachment.State.downloaded.rawValue,
+            localURL: nil,
+            byteSize: byteSize,
+            pageCount: 0,
+            width: width,
+            height: height
+        )
+    }
+
+    /// The broker's reply as it arrived (debug package 2026-12-18, names and numbers
+    /// changed, styles kept where the signature removal reads them): her signature, then
+    /// Outlook desktop's gray header, the quoted Outlook mobile reply, and that reply's own
+    /// reference container quoting her earlier message with the same wordmark.
+    private static let brokerReplyQuotingOutlookMobileReplyHTML = """
+    <html><head><style><!--
+    p.MsoNormal, li.MsoNormal, div.MsoNormal {margin:0in; font-size:12.0pt; font-family:"Aptos",sans-serif;}
+    --></style></head>
+    <body lang="EN-US" link="blue" vlink="purple" style="word-wrap:break-word">
+    <div class="WordSection1">
+    <p class="MsoNormal">The report will tell us if anything is needed, but we haven't received it yet. &nbsp;It may take a few weeks.<o:p></o:p></p>
+    <div>
+    <p class="MsoNormal" style="line-height:15.0pt"><b><span style="font-size:11.0pt;font-family:Roboto"><o:p>&nbsp;</o:p></span></b></p>
+    <p class="MsoNormal" style="line-height:15.0pt"><b><span style="font-size:14.0pt;font-family:&quot;Brush Script MT&quot;">Sincerely,<o:p></o:p></span></b></p>
+    <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt"><b><span style="font-size:10.5pt;font-family:&quot;Century Gothic&quot;,sans-serif">Avery Example<br>
+    </span></b><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif">Senior Account Manager | CA License #0A12345<br>
+    Personal Lines<br>
+    West Division<br>
+    <span style="color:#0070C0">CA Agency License:</span> 0K12345<br>
+    100 Example Blvd, #300 South<br>
+    Springfield, CA 91300<br>
+    Direct: 818-555-0100<br>
+    Fax: 818-555-0199<br>
+    Email: <a href="mailto:avery@example.com"><span style="color:#467886">avery@example.com</span></a><br>
+    <br>
+    Bill Pay Online: pay.example.com<o:p></o:p></span></p>
+    <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt"><b><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif;color:#3399FF">***Changes in premium payments to our customers***<br>
+    We may have contacted you in the past when a payment was due. &nbsp;Effective immediately, we will no longer contact our customers when premiums are due. &nbsp;You are responsible for making premium payments before the due date to avoid cancellation of your insurance
+     policies.<br>
+    </span></b><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif"><br>
+    </span><img border="0" width="229" height="27" style="width:2.3833in;height:.2833in" id="_x0000_i1039" src="cid:image001.png@01DD8EC8.5E2B6AD0" alt="A black background with a black square
+
+    AI-generated content may be incorrect."><span style="font-size:9.0pt;font-family:&quot;Century Gothic&quot;,sans-serif"><o:p></o:p></span></p>
+    <p class="MsoNormal" style="mso-margin-top-alt:auto;margin-bottom:6.0pt;vertical-align:baseline">
+    <i><span style="font-size:8.0pt;font-family:&quot;Century Gothic&quot;,sans-serif">Coverage may not be issued, bound, changed, &nbsp;modified, &nbsp;altered, canceled, or terminated without receiving written confirmation thereof from an authorized representative of Example, LLC,
+     or applicable insurer. &nbsp;Please contact your Example representative with any questions.
+    <o:p></o:p></span></i></p>
+    <p class="MsoNormal"><span style="mso-ligatures:standardcontextual"><o:p>&nbsp;</o:p></span></p>
+    </div>
+    <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+    <div>
+    <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+    <p class="MsoNormal"><b><span style="font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif">From:</span></b><span style="font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif"> Jordan Example &lt;jordan@example.test&gt;
+    <br>
+    <b>Sent:</b> Friday, December 18, 2026 7:23 AM<br>
+    <b>To:</b> Avery Example &lt;avery@example.com&gt;<br>
+    <b>Subject:</b> Re: Inspection<o:p></o:p></span></p>
+    </div>
+    </div>
+    <p class="MsoNormal"><o:p>&nbsp;</o:p></p>
+    <p class="MsoNormal"><span style="font-size:11.0pt;font-family:&quot;Arial&quot;,sans-serif;color:black">Avery, did you receive the report and is there anything you need from me?<o:p></o:p></span></p>
+    <div id="ms-outlook-mobile-body-separator-line">
+    <p class="MsoNormal"><span><o:p>&nbsp;</o:p></span></p>
+    </div>
+    <div id="mail-editor-reference-message-container">
+    <div class="MsoNormal" align="center"><hr size="2" width="98%" align="center"></div>
+    <p class="MsoNormal"><b><span>From: </span></b><span>Avery Example &lt;<a href="mailto:avery@example.com">avery@example.com</a>&gt;<br>
+    <b>Date: </b>Thursday, December 3, 2026 at 5:00 PM<br>
+    <b>To: </b>Jordan Example &lt;<a href="mailto:jordan@example.test">jordan@example.test</a>&gt;<br>
+    <b>Subject: </b>RE: Inspection<o:p></o:p></span></p>
+    <div id="mail-editor-reference-message-body">
+    <p class="MsoNormal">I will email the report as soon as I receive it.<o:p></o:p></p>
+    <p class="MsoNormal"><b><span>Sincerely,</span></b><o:p></o:p></p>
+    <p class="MsoNormal"><b><span>Avery Example<br></span></b><span>Senior Account Manager | CA License #0A12345<br>
+    Direct: 818-555-0100<br>
+    Email: <a href="mailto:avery@example.com">avery@example.com</a></span><o:p></o:p></p>
+    <p class="MsoNormal"><img border="0" width="228" height="27" id="Picture_x0020_231093888" src="cid:image001.png@01DD8EC8.5E2B6AD0" alt=""><o:p></o:p></p>
+    </div>
+    </div>
+    </div>
+    </body></html>
+    """
 }

@@ -132,18 +132,100 @@ enum MessageBubbleHTMLAnalysisBuilder {
             usesExpandedHeuristics: usesExpandedHeuristics
         )
 
-        return removedByHTMLCleanup
+        let hidden = removedByHTMLCleanup
             .union(insideQuotedOrSignatureContainer)
-            .union(likelySignatureInline)
+            .union(likelySignatureInline.all)
+        return hidden.union(unplacedCopiesOfHiddenSignatureImages(
+            html: html,
+            hidden: hidden,
+            looseSignatureImages: likelySignatureInline.beforeReplyOrSignatureWrapper
+                .subtracting(insideQuotedOrSignatureContainer),
+            referenced: originalReferenced,
+            attachments: attachments
+        ))
+    }
+
+    /// Content-IDs of image parts the HTML never places whose type, size and (where both are
+    /// known) dimensions are those of an image this analysis hides as a signature's: the same
+    /// image again, so hidden with it. Outlook for iOS sends its signature's image twice, the
+    /// copy its HTML shows (`image002.png`, inside `ms-outlook-mobile-signature`) and the
+    /// original file under its own name and a Content-ID nothing references
+    /// (`Black_Circle.png`), which the filter used to show as an attachment of every such reply.
+    ///
+    /// Only a signature's images are matched: one referenced only inside a mail client's
+    /// signature wrapper, or one the signature heuristics hide in a loose signature, above any
+    /// reply or signature-wrapper boundary and inside no quoted-history container
+    /// (`looseSignatureImages`). A wrapper counts wherever it sits, a quoted message's
+    /// included, because its logo or headshot is still a signature's. An image hidden only
+    /// for sitting in quoted history, outside any signature wrapper, is not, the heuristics'
+    /// hits below a reply boundary included, because a photo the quote shows and the sender
+    /// attached again is the sender's attachment (reviews of PR 757, 2026-12-18). Images in an
+    /// author-written `class="signature"` wrapper are not matched either: that wrapper is no
+    /// container here (`quotedOrSignatureContainerSelectors`), and their copies stay shown.
+    private static func unplacedCopiesOfHiddenSignatureImages(
+        html: String,
+        hidden: Set<String>,
+        looseSignatureImages: Set<String>,
+        referenced: Set<String>,
+        attachments: [MessageBubbleAttachmentSnapshot]
+    ) -> Set<String> {
+        guard !hidden.isEmpty else { return [] }
+        let hiddenImages = attachments.filter { attachment in
+            EmailDocument.normalizedContentID(attachment.contentId).map { hidden.contains($0) } ?? false
+        }
+        // Only an unplaced image that matches some hidden image can be a signature image's
+        // copy, which nearly no message has; any other message never parses its HTML again.
+        let unplacedCopies = attachments.filter { attachment in
+            guard let contentID = EmailDocument.normalizedContentID(attachment.contentId),
+                  !referenced.contains(contentID), !hidden.contains(contentID) else { return false }
+            return hiddenImages.contains(where: { isSameImage(attachment, as: $0) })
+        }
+        guard !unplacedCopies.isEmpty else { return [] }
+
+        // A second parse, because the containment read removes the subtrees it measures.
+        let signatureImageIDs = looseSignatureImages.union(inlineContentIDsReferencedOnlyInsideContainers(
+            from: html,
+            selectors: signatureContainerSelectors
+        ))
+        let hiddenSignatureImages = attachments.filter { attachment in
+            EmailDocument.normalizedContentID(attachment.contentId).map { signatureImageIDs.contains($0) } ?? false
+        }
+        guard !hiddenSignatureImages.isEmpty else { return [] }
+
+        var copies = Set<String>()
+        for attachment in unplacedCopies
+        where hiddenSignatureImages.contains(where: { isSameImage(attachment, as: $0) }) {
+            if let contentID = EmailDocument.normalizedContentID(attachment.contentId) {
+                copies.insert(contentID)
+            }
+        }
+        return copies
+    }
+
+    private static func imageMIMEType(of attachment: MessageBubbleAttachmentSnapshot) -> String? {
+        let mimeType = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mimeType.hasPrefix("image/") ? mimeType : nil
+    }
+
+    private static func isSameImage(
+        _ attachment: MessageBubbleAttachmentSnapshot,
+        as hiddenImage: MessageBubbleAttachmentSnapshot
+    ) -> Bool {
+        guard let mimeType = imageMIMEType(of: attachment), attachment.byteSize > 0,
+              attachment.byteSize == hiddenImage.byteSize,
+              mimeType == imageMIMEType(of: hiddenImage)
+        else { return false }
+        let bothMeasured = attachment.width > 0 && attachment.height > 0 &&
+            hiddenImage.width > 0 && hiddenImage.height > 0
+        return !bothMeasured || (attachment.width == hiddenImage.width && attachment.height == hiddenImage.height)
     }
 
     private static func inlineContentIDsReferencedOnlyInsideContainers(
-        from html: String
+        from html: String,
+        selectors: [String] = quotedOrSignatureContainerSelectors
     ) -> Set<String> {
         guard let document = EmailDocument.tryParse(html) else { return [] }
-        return document.inlineContentIDsReferencedOnlyInside(
-            subtreesMatching: quotedOrSignatureContainerSelectors
-        )
+        return document.inlineContentIDsReferencedOnlyInside(subtreesMatching: selectors)
     }
 
     private static func cleanedHTMLForAttachmentFiltering(from html: String) -> String {
@@ -166,15 +248,25 @@ enum MessageBubbleHTMLAnalysisBuilder {
         return EmailDocument.referencedContentIDs(in: html)
     }
 
+    /// What the signature heuristics hide: every image (`all`), and those hidden above any
+    /// reply or signature-wrapper boundary (`beforeReplyOrSignatureWrapper`), the only ones
+    /// the copy rule may treat as a signature's (`unplacedCopiesOfHiddenSignatureImages`).
+    /// Below a reply boundary an `image001.png` or any image up to 900×900 passes the same
+    /// identity gates, and there it is quoted history.
+    private struct LikelySignatureInlineImages {
+        var all = Set<String>()
+        var beforeReplyOrSignatureWrapper = Set<String>()
+    }
+
     private static func extractLikelySignatureInlineContentIDs(
         boundaries: SignatureBoundaryOffsets?,
         attachments: [MessageBubbleAttachmentSnapshot],
         usesExpandedHeuristics: Bool
-    ) -> Set<String> {
+    ) -> LikelySignatureInlineImages {
         // nil means the lowercased HTML holds no "cid:" reference, the case
         // this function's own guard used to return [] for.
         guard let boundaries else {
-            return []
+            return LikelySignatureInlineImages()
         }
 
         let lowercasedHTML = boundaries.lowercasedHTML
@@ -190,6 +282,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
             lowercasedHTML.distance(from: lowercasedHTML.startIndex, to: $0.lowerBound)
         }
         var nonDisplayable = Set<String>()
+        var nonDisplayableBeforeBoundaries = Set<String>()
         var bodyReferenced = Set<String>()
         EmailDocument.scanReferencedContentIDs(in: lowercasedHTML) { normalizedCID, valueStart in
             let cidOffset = lowercasedHTML.distance(from: lowercasedHTML.startIndex, to: valueStart)
@@ -250,10 +343,17 @@ enum MessageBubbleHTMLAnalysisBuilder {
             }
 
             nonDisplayable.insert(normalizedCID)
+            if !isAfterHardBoundary && !isAfterReplyBoundary {
+                nonDisplayableBeforeBoundaries.insert(normalizedCID)
+            }
         }
         nonDisplayable.subtract(bodyReferenced)
+        nonDisplayableBeforeBoundaries.subtract(bodyReferenced)
 
-        return nonDisplayable
+        return LikelySignatureInlineImages(
+            all: nonDisplayable,
+            beforeReplyOrSignatureWrapper: nonDisplayableBeforeBoundaries
+        )
     }
 
     private static func hasFollowingBodyProse(in html: String, at valueStart: String.Index, before replyOffset: Int?) -> Bool {
@@ -1099,8 +1199,12 @@ enum MessageBubbleHTMLAnalysisBuilder {
     //   - the marker-only `gmail_attr` / `moz-cite-prefix` / `OutlookMessageHeader`
     //     header divs, which hold the "On … wrote:" line but not the quoted
     //     images.
-    private static let quotedOrSignatureContainerSelectors = [
-        // Signature wrappers (mail-client generated)
+    private static let quotedOrSignatureContainerSelectors =
+        signatureContainerSelectors + quotedHistoryContainerSelectors
+
+    // Signature wrappers (mail-client generated). Also asked alone, for the images whose
+    // unplaced copies are hidden with them (`unplacedCopiesOfHiddenSignatureImages`).
+    private static let signatureContainerSelectors = [
         "div.gmail_signature",
         "div.gmail_signature_prefix",
         "div[data-smartmail=gmail_signature]",
@@ -1108,8 +1212,11 @@ enum MessageBubbleHTMLAnalysisBuilder {
         "div[id*=ms-outlook-mobile-signature]",
         "div[class*=ms-outlook-mobile-signature]",
         "div.ms-outlook-signature",
-        "div.AppleMailSignature",
-        // Quoted-history containers that wrap the quoted body and its images
+        "div.AppleMailSignature"
+    ]
+
+    // Quoted-history containers that wrap the quoted body and its images
+    private static let quotedHistoryContainerSelectors = [
         "div.gmail_quote",
         "blockquote[type=cite]",
         "[id*=mail-editor-reference-message-container]"

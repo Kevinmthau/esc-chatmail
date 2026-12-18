@@ -131,6 +131,24 @@ final class MessageBubbleInlineImageAnalysisTests: XCTestCase {
         XCTAssertNotEqual(MessageBubbleAttachmentSnapshot.analysisFingerprint(for: [queued]), MessageBubbleAttachmentSnapshot.analysisFingerprint(for: [failed]))
     }
 
+    /// An unplaced copy of a signature image is found by its byte count, so a row whose only
+    /// change is its byte count (a refetch, a restored original) must not keep the analysis
+    /// built from the old count (review of PR 757).
+    ///
+    /// Revert-check: the byte count in `MessageBubbleAttachmentSnapshot.analysisFingerprint`.
+    func testAnalysisFingerprint_byteSizeChange_differs() {
+        let before = snapshot(width: 79, height: 79, state: .downloaded)
+        let after = MessageBubbleAttachmentSnapshot(
+            contentId: before.contentId, filename: before.filename, mimeType: before.mimeType,
+            stateRaw: before.stateRaw, localURL: before.localURL, byteSize: before.byteSize + 1,
+            pageCount: before.pageCount, width: before.width, height: before.height
+        )
+        XCTAssertNotEqual(
+            MessageBubbleAttachmentSnapshot.analysisFingerprint(for: [before]),
+            MessageBubbleAttachmentSnapshot.analysisFingerprint(for: [after])
+        )
+    }
+
     private func analyze(
         prefix: String = "",
         cid: String = "image001.png@outlook",
