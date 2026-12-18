@@ -28,8 +28,8 @@ extension EmailDOMQuoteRemover {
         // sender's signature, which the trailing signature pass then could not see as the
         // end of the message (a broker's logo stayed in the chat as an attachment). The
         // weaker header shapes below are still asked only when neither is found. A bordered
-        // `div` that holds the container or another bordered `div` is no gray header
-        // (`firstOutlookGrayHeaderBlock`).
+        // `div` is a gray header only on its own lines, never on those of the container or
+        // of another bordered `div` it holds (`firstOutlookGrayHeaderBlock`).
         var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
             if let first = try document.select(selector).first() {
@@ -38,7 +38,7 @@ extension EmailDOMQuoteRemover {
             }
         }
 
-        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document, notHolding: referenceContainer)
+        let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document, referenceContainer: referenceContainer)
         if let boundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document) {
             try removeFromHereForward(boundary)
             return true
@@ -63,24 +63,19 @@ extension EmailDOMQuoteRemover {
         return false
     }
 
-    /// Outlook desktop's border-top gray header block with From/Sent/To/Subject inside, the
-    /// first in the document that is not a wrapper. SwiftSoup parses the inline style
-    /// attribute as a string; do a coarse substring match so we don't need a CSS engine for
+    /// Outlook desktop's border-top gray header block with From/Sent/To/Subject in its own
+    /// text, the first in the document. SwiftSoup parses the inline style attribute as a
+    /// string; do a coarse substring match so we don't need a CSS engine for
     /// `border-top: solid #E1E1E1`.
     ///
-    /// A gray header holds its header lines and nothing else, so two kinds of bordered `div`
-    /// are wrappers, passed over (review of PR 757, 2026-12-18). Each passes the text test on
-    /// header lines it only holds and opens before them, so the cut would take the reply's own
-    /// text above them with it:
-    /// - one that holds another bordered `div` (the real header, say);
-    /// - one that holds the reference container, whose own From/To/Subject lines it holds.
-    ///
-    /// Only blocks that hold no other bordered block have their text read. No two of them
-    /// nest, so the reads together cost one pass over the body's text, where reading every
-    /// bordered block cost its nesting depth times that.
+    /// A block is judged by its own text (`ownText(of:excludingSubtreeOf:in:)`), never by
+    /// header lines it only holds (reviews of PR 757, 2026-12-18): a bordered `div` around
+    /// the reply's own text and the real gray header, or around the reference container,
+    /// would pass on those lines and, opening before them, take the reply's text with the cut.
+    /// A gray header whose quote holds the next quote's header still passes on its own lines.
     private static func firstOutlookGrayHeaderBlock(
         in document: Document,
-        notHolding referenceContainer: Element?
+        referenceContainer: Element?
     ) throws -> Element? {
         let candidates = try document.select("div[style]").array().filter { element in
             let style = (try? element.attr("style")) ?? ""
@@ -89,38 +84,54 @@ extension EmailDOMQuoteRemover {
         }
         guard !candidates.isEmpty else { return nil }
 
-        // Each block marks the nearest bordered block above it. That marks every block that
-        // holds another, because the closest bordered block below it has it as its nearest.
-        let candidateIDs = Set(candidates.map { ObjectIdentifier($0) })
-        var holdsAnotherBlock = Set<ObjectIdentifier>()
-        for candidate in candidates {
-            var current = candidate.parent()
-            while let ancestor = current {
-                if candidateIDs.contains(ObjectIdentifier(ancestor)) {
-                    holdsAnotherBlock.insert(ObjectIdentifier(ancestor))
-                    break
-                }
-                current = ancestor.parent()
-            }
-        }
-
-        var holdsReferenceContainer = Set<ObjectIdentifier>()
-        var current = referenceContainer?.parent()
-        while let ancestor = current {
-            holdsReferenceContainer.insert(ObjectIdentifier(ancestor))
-            current = ancestor.parent()
-        }
-
+        let ownTextByBlock = ownText(of: candidates, excludingSubtreeOf: referenceContainer, in: document)
         for element in candidates {
-            let id = ObjectIdentifier(element)
-            guard !holdsAnotherBlock.contains(id), !holdsReferenceContainer.contains(id) else { continue }
-            let lower = ((try? element.text()) ?? "").lowercased()
+            let lower = (ownTextByBlock[ObjectIdentifier(element)] ?? "").lowercased()
             guard lower.contains("from:"),
                   lower.contains("subject:"),
                   lower.contains("to:") else { continue }
             return element
         }
         return nil
+    }
+
+    /// Each block's own text: the text inside it that is inside no other of `blocks` it holds
+    /// and not inside `excludedRoot`. One walk of the document reads each text node once, so
+    /// it is linear in the body's text, where reading every block's `text()` cost its nesting
+    /// depth times that. The walk keeps its own stack: a body may nest `maximumDepth` deep.
+    private static func ownText(
+        of blocks: [Element],
+        excludingSubtreeOf excludedRoot: Element?,
+        in document: Document
+    ) -> [ObjectIdentifier: String] {
+        let blockIDs = Set(blocks.map { ObjectIdentifier($0) })
+        let excludedID = excludedRoot.map { ObjectIdentifier($0) }
+        var text = [ObjectIdentifier: String]()
+        // Each node with the innermost block it is in, nil outside every block and inside
+        // `excludedRoot`; children are pushed last-first so text joins in document order.
+        var pending: [(node: Node, owner: ObjectIdentifier?)] = [(document, nil)]
+        while let entry = pending.popLast() {
+            let (node, inheritedOwner) = entry
+            if let textNode = node as? TextNode {
+                if let inheritedOwner {
+                    text[inheritedOwner, default: ""] += textNode.getWholeText()
+                }
+                continue
+            }
+            var owner = inheritedOwner
+            if node is Element {
+                let id = ObjectIdentifier(node)
+                if id == excludedID {
+                    owner = nil
+                } else if blockIDs.contains(id) {
+                    owner = id
+                }
+            }
+            for child in node.getChildNodes().reversed() {
+                pending.append((child, owner))
+            }
+        }
+        return text
     }
 
     /// Whichever of two elements opens first in the document (an ancestor before what it

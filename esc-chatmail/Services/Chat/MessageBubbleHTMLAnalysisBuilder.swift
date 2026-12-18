@@ -134,11 +134,12 @@ enum MessageBubbleHTMLAnalysisBuilder {
 
         let hidden = removedByHTMLCleanup
             .union(insideQuotedOrSignatureContainer)
-            .union(likelySignatureInline)
+            .union(likelySignatureInline.all)
         return hidden.union(unplacedCopiesOfHiddenSignatureImages(
             html: html,
             hidden: hidden,
-            likelySignatureInline: likelySignatureInline,
+            looseSignatureImages: likelySignatureInline.beforeReplyOrSignatureWrapper
+                .subtracting(insideQuotedOrSignatureContainer),
             referenced: originalReferenced,
             attachments: attachments
         ))
@@ -152,27 +153,33 @@ enum MessageBubbleHTMLAnalysisBuilder {
     /// (`Black_Circle.png`), which the filter used to show as an attachment of every such reply.
     ///
     /// Only a signature's images are matched: one referenced only inside a mail client's
-    /// signature wrapper, or one the signature heuristics hide (`likelySignatureInline`).
-    /// An image hidden for sitting in quoted history is not, because a photo the quote shows
-    /// and the sender attached again is the sender's attachment (review of PR 757, 2026-12-18).
+    /// signature wrapper, or one the signature heuristics hide in a loose signature, above any
+    /// reply or signature-wrapper boundary and inside no quoted-history container
+    /// (`looseSignatureImages`). An image hidden for sitting in quoted history is not, the
+    /// heuristics' hits below a reply boundary included, because a photo the quote shows and
+    /// the sender attached again is the sender's attachment (reviews of PR 757, 2026-12-18).
     private static func unplacedCopiesOfHiddenSignatureImages(
         html: String,
         hidden: Set<String>,
-        likelySignatureInline: Set<String>,
+        looseSignatureImages: Set<String>,
         referenced: Set<String>,
         attachments: [MessageBubbleAttachmentSnapshot]
     ) -> Set<String> {
         guard !hidden.isEmpty else { return [] }
-        let unplacedImages = attachments.filter { attachment in
-            guard imageMIMEType(of: attachment) != nil,
-                  let contentID = EmailDocument.normalizedContentID(attachment.contentId) else { return false }
-            return !referenced.contains(contentID) && !hidden.contains(contentID)
+        let hiddenImages = attachments.filter { attachment in
+            EmailDocument.normalizedContentID(attachment.contentId).map { hidden.contains($0) } ?? false
         }
-        guard !unplacedImages.isEmpty else { return [] }
+        // Only an unplaced image that matches some hidden image can be a signature image's
+        // copy, which nearly no message has; any other message never parses its HTML again.
+        let unplacedCopies = attachments.filter { attachment in
+            guard let contentID = EmailDocument.normalizedContentID(attachment.contentId),
+                  !referenced.contains(contentID), !hidden.contains(contentID) else { return false }
+            return hiddenImages.contains(where: { isSameImage(attachment, as: $0) })
+        }
+        guard !unplacedCopies.isEmpty else { return [] }
 
-        // Read only once an unplaced image is found: it parses the HTML again, because the
-        // containment read removes the subtrees it measures.
-        let signatureImageIDs = likelySignatureInline.union(inlineContentIDsReferencedOnlyInsideContainers(
+        // A second parse, because the containment read removes the subtrees it measures.
+        let signatureImageIDs = looseSignatureImages.union(inlineContentIDsReferencedOnlyInsideContainers(
             from: html,
             selectors: signatureContainerSelectors
         ))
@@ -182,7 +189,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
         guard !hiddenSignatureImages.isEmpty else { return [] }
 
         var copies = Set<String>()
-        for attachment in unplacedImages
+        for attachment in unplacedCopies
         where hiddenSignatureImages.contains(where: { isSameImage(attachment, as: $0) }) {
             if let contentID = EmailDocument.normalizedContentID(attachment.contentId) {
                 copies.insert(contentID)
@@ -237,15 +244,25 @@ enum MessageBubbleHTMLAnalysisBuilder {
         return EmailDocument.referencedContentIDs(in: html)
     }
 
+    /// What the signature heuristics hide: every image (`all`), and those hidden above any
+    /// reply or signature-wrapper boundary (`beforeReplyOrSignatureWrapper`), the only ones
+    /// the copy rule may treat as a signature's (`unplacedCopiesOfHiddenSignatureImages`).
+    /// Below a reply boundary an `image001.png` or any image up to 900×900 passes the same
+    /// identity gates, and there it is quoted history.
+    private struct LikelySignatureInlineImages {
+        var all = Set<String>()
+        var beforeReplyOrSignatureWrapper = Set<String>()
+    }
+
     private static func extractLikelySignatureInlineContentIDs(
         boundaries: SignatureBoundaryOffsets?,
         attachments: [MessageBubbleAttachmentSnapshot],
         usesExpandedHeuristics: Bool
-    ) -> Set<String> {
+    ) -> LikelySignatureInlineImages {
         // nil means the lowercased HTML holds no "cid:" reference, the case
         // this function's own guard used to return [] for.
         guard let boundaries else {
-            return []
+            return LikelySignatureInlineImages()
         }
 
         let lowercasedHTML = boundaries.lowercasedHTML
@@ -261,6 +278,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
             lowercasedHTML.distance(from: lowercasedHTML.startIndex, to: $0.lowerBound)
         }
         var nonDisplayable = Set<String>()
+        var nonDisplayableBeforeBoundaries = Set<String>()
         var bodyReferenced = Set<String>()
         EmailDocument.scanReferencedContentIDs(in: lowercasedHTML) { normalizedCID, valueStart in
             let cidOffset = lowercasedHTML.distance(from: lowercasedHTML.startIndex, to: valueStart)
@@ -321,10 +339,17 @@ enum MessageBubbleHTMLAnalysisBuilder {
             }
 
             nonDisplayable.insert(normalizedCID)
+            if !isAfterHardBoundary && !isAfterReplyBoundary {
+                nonDisplayableBeforeBoundaries.insert(normalizedCID)
+            }
         }
         nonDisplayable.subtract(bodyReferenced)
+        nonDisplayableBeforeBoundaries.subtract(bodyReferenced)
 
-        return nonDisplayable
+        return LikelySignatureInlineImages(
+            all: nonDisplayable,
+            beforeReplyOrSignatureWrapper: nonDisplayableBeforeBoundaries
+        )
     }
 
     private static func hasFollowingBodyProse(in html: String, at valueStart: String.Index, before replyOffset: Int?) -> Bool {

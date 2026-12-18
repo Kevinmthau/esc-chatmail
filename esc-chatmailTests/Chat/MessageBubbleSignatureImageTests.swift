@@ -2480,6 +2480,56 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_porch_again"))
     }
 
+    /// Outlook desktop quotes with no container: below its gray header the quote shows an
+    /// `image001.png` screenshot, which the signature heuristics also hide there (a generated
+    /// name below a reply boundary). The sender attaches the same file again, not yet
+    /// downloaded: it is the sender's attachment and stays (third review of PR 757).
+    ///
+    /// Revert-check: `LikelySignatureInlineImages.beforeReplyOrSignatureWrapper` in
+    /// `MessageBubbleHTMLAnalysisBuilder`. Giving the copy rule every image the heuristics
+    /// hide (`.all`) hides "f_settings_again".
+    func testHTMLAnalysisKeepsAttachedCopyOfGeneratedImageQuotedBelowReplyHeader() {
+        let html = """
+        <html><body>
+        <div class="WordSection1">
+          <p>Here is the screenshot again, attached.</p>
+          <p>&nbsp;</p>
+          <div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in">
+            <p><b>From:</b> Avery Example &lt;avery@example.com&gt;<br>
+            <b>Sent:</b> Friday, December 18, 2026 7:23 AM<br>
+            <b>To:</b> Jordan Example &lt;jordan@example.test&gt;<br>
+            <b>Subject:</b> Settings</p>
+          </div>
+          <p>The settings page looks like this:</p>
+          <p><img src="cid:image001.png@01DD8EC8.5E2B6AD0" width="600" height="400"></p>
+        </div>
+        </body></html>
+        """
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Here is the screenshot again, attached.",
+            subject: "RE: Settings",
+            attachmentSnapshots: [
+                Self.image(
+                    contentID: "image001.png@01DD8EC8.5E2B6AD0", filename: "image001.png",
+                    byteSize: 48_213, width: 600, height: 400
+                ),
+                Self.image(
+                    contentID: "f_settings_again", filename: "settings.png",
+                    byteSize: 48_213, width: 0, height: 0
+                )
+            ]
+        )
+
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains("image001.png@01dd8ec8.5e2b6ad0"))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_settings_again"))
+    }
+
     private static func image(
         contentID: String,
         filename: String,
