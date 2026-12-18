@@ -2,8 +2,10 @@ import CoreData
 import Foundation
 import os
 
-/// Rewrites persisted `Message.chatPreviewText` in ID-ordered batches. The
-/// caller owns the account lease, pending-send serialization, save, and durable
+/// Rewrites persisted `Message.chatPreviewText` in ID-ordered batches, and with
+/// it, in the re-derivation pass, `Message.cleanedSnippet`, the list's text,
+/// which a conversation whose list line is the row's follows (`ListLineFollow`).
+/// The caller owns the account lease, pending-send serialization, save, and durable
 /// cursor checkpoint. A batch is derived with no gate held (`deriveNextBatch`)
 /// and applied inside the cleanup-sensitive gate (`applyDerivation`), which
 /// reads the pending sends again and writes a preview only where the row still
@@ -25,12 +27,13 @@ import os
 ///   repair's error
 struct ChatPreviewRepair {
     enum Pass: Sendable {
-        /// Re-derives received previews from local HTML after a derivation
-        /// change (keyed by `CacheVersioning.chatPreviewDerivationVersion`).
-        /// Scans every received row, not just `bodyStorageURI` ones: recovery
-        /// stores HTML under the message ID alone, and those rows must not be
-        /// stranded on an old derivation. Rows with no local HTML derive
-        /// nothing and keep their saved preview.
+        /// Re-derives received previews and cleaned snippets from local HTML
+        /// after a derivation change (keyed by
+        /// `CacheVersioning.chatPreviewDerivationVersion`), each by ingest's
+        /// own derivation. Scans every received row, not just `bodyStorageURI`
+        /// ones: recovery stores HTML under the message ID alone, and those
+        /// rows must not be stranded on an old derivation. Rows with no local
+        /// HTML derive nothing and keep their saved preview and snippet.
         case receivedHTMLRederivation
         /// Fills blank previews with exactly the text the bubble loader's
         /// compatibility path already shows, from local sources only, so those
@@ -588,11 +591,15 @@ struct ChatPreviewRepair {
         generation: HTMLContentAccountGeneration
     ) throws -> Derivation.Row {
         let seenPreview = message.chatPreviewText
+        let seenCleanedSnippet = message.cleanedSnippet
         guard rowQuarantine?.isQuarantined(message.id) != true else {
-            return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: nil, wasDeferred: false)
+            return Derivation.Row(
+                messageID: message.id, seenPreview: seenPreview, derivedPreview: nil, wasDeferred: false,
+                seenCleanedSnippet: seenCleanedSnippet
+            )
         }
         rowQuarantine?.beginRow(message.id)
-        let derived = derivedPreview(for: message, generation: generation)
+        let derived = derivedText(for: message, generation: generation)
         rowQuarantine?.endRow()
         guard htmlContentHandler.isAccountGenerationCurrent(generation) else {
             throw RepairError.htmlStorageClosed
@@ -601,25 +608,91 @@ struct ChatPreviewRepair {
         didDeriveRow?(message.id)
 #endif
         // Missing files and empty derivations preserve the existing
-        // preview; a later source recovery re-enters the ingest path.
-        guard let preview = derived,
-              !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              preview != seenPreview else {
-            return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: nil, wasDeferred: false)
+        // preview and snippet; a later source recovery re-enters the ingest path.
+        func changed(_ value: String?, from seen: String?) -> String? {
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  value != seen else { return nil }
+            return value
         }
-        return Derivation.Row(messageID: message.id, seenPreview: seenPreview, derivedPreview: preview, wasDeferred: false)
+        return Derivation.Row(
+            messageID: message.id,
+            seenPreview: seenPreview,
+            derivedPreview: changed(derived.preview, from: seenPreview),
+            wasDeferred: false,
+            seenCleanedSnippet: seenCleanedSnippet,
+            derivedCleanedSnippet: changed(derived.cleanedSnippet, from: seenCleanedSnippet)
+        )
     }
 
     /// Compare-and-set: writes `row`'s derived preview only where the row still
-    /// holds the preview the derive step saw.
+    /// holds the preview the derive step saw, and its derived snippet only where
+    /// the row still holds that snippet, each on its own. A conversation whose
+    /// list line is this row's follows it (`ListLineFollow`).
     private static func write(
         _ row: Derivation.Row,
         to message: Message,
         recordingChangeIn batch: inout Batch
     ) {
-        guard let preview = row.derivedPreview, message.chatPreviewText == row.seenPreview else { return }
-        message.chatPreviewText = preview
+        let writesPreview = row.derivedPreview != nil && message.chatPreviewText == row.seenPreview
+        let writesSnippet = row.derivedCleanedSnippet != nil && message.cleanedSnippet == row.seenCleanedSnippet
+        guard writesPreview || writesSnippet else { return }
+        let listLine = ListLineFollow(before: message)
+        if writesPreview { message.chatPreviewText = row.derivedPreview }
+        if writesSnippet { message.cleanedSnippet = row.derivedCleanedSnippet }
         batch.changedMessageIDs.insert(message.id)
+        listLine?.follow(message)
+    }
+
+    /// A conversation's list line (`Conversation.snippet`) is the newest visible message's
+    /// `conversationPreviewText` whose text is not blank (`ConversationRollupSnapshot`), set
+    /// by the rollups sync runs on messages it writes. A row the repair rewrites is not one
+    /// of those, so without this its conversation went on showing the old text, the list
+    /// preferring `cleanedSnippet`, until another message arrived (debug package 2026-12-18:
+    /// a signature the cleanup now removes stayed in the list). The line follows the row only
+    /// where it is still the text the row gave it before the write, the row is visible, and
+    /// no visible message of the conversation is newer: then the row is the rollup's choice
+    /// before and after (its date is unchanged and its text not blank), and any other line,
+    /// one a send or a sync wrote, is left alone. A newer visible message whose text is blank
+    /// also leaves the line, for the next rollup. Not a rollup: nothing else of the
+    /// conversation is read or written, so no rollup turn is taken (the batch holds the
+    /// cleanup-sensitive gate, and a turn holder never asks for the gate).
+    private struct ListLineFollow {
+        let conversation: Conversation
+        let previousLine: String
+
+        /// Nil where the conversation's line cannot be this row's: no conversation, a
+        /// blank line, or a row in Drafts, Spam or Trash. Read before the write.
+        init?(before message: Message) {
+            guard let conversation = message.conversation, !conversation.isDeleted,
+                  let line = MessagePreviewText.nonEmpty(conversation.snippet),
+                  message.systemLabelIDs.isDisjoint(with: MessagePersister.excludedMailboxLabelIDs),
+                  message.conversationPreviewText == line else { return nil }
+            self.conversation = conversation
+            previousLine = line
+        }
+
+        func follow(_ message: Message) {
+            guard let line = MessagePreviewText.nonEmpty(message.conversationPreviewText), line != previousLine,
+                  let context = message.managedObjectContext else { return }
+            let newer = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
+            newer.resultType = .managedObjectIDResultType
+            newer.fetchLimit = 1
+            newer.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                MessagePredicates.visibleInChat(conversationObjectID: conversation.objectID),
+                NSPredicate(
+                    format: "internalDate > %@ OR (internalDate == %@ AND id > %@)",
+                    message.internalDate as NSDate, message.internalDate as NSDate, message.id
+                )
+            ])
+            do {
+                guard try context.count(for: newer) == 0 else { return }
+            } catch {
+                // A failed read is never "no newer message": the line waits for a rollup.
+                Log.error("Chat preview repair left a list line after a failed read", category: .conversation, error: error)
+                return
+            }
+            conversation.snippet = line
+        }
     }
 
     /// The rows `messageIDs` name, by ID, with their conversations. A row
@@ -651,18 +724,32 @@ struct ChatPreviewRepair {
         }
     }
 
-    private func derivedPreview(
+    /// What a pass derives for one row; nil fields keep the row's own.
+    private struct DerivedText {
+        var preview: String?
+        var cleanedSnippet: String?
+    }
+
+    /// The re-derivation reads the row's HTML once for both its preview and its
+    /// snippet, each by ingest's own derivation, so a cleanup fix reaches the
+    /// bubble and the list line of a row ingested before it. The blank backfill
+    /// fills the preview alone.
+    private func derivedText(
         for message: Message,
         generation: HTMLContentAccountGeneration
-    ) -> String? {
+    ) -> DerivedText {
         switch pass {
         case .receivedHTMLRederivation:
             let html = htmlContentHandler.loadHTML(for: message.id, expectedGeneration: generation) ??
                 message.bodyStorageURI.flatMap(StorageURIResolver.resolve)
                     .flatMap { htmlContentHandler.loadHTML(from: $0, expectedGeneration: generation) }
-            return MessageProcessor.deriveHTMLChatPreview(from: html)
+            guard let html else { return DerivedText() }
+            return DerivedText(
+                preview: MessageProcessor.deriveHTMLChatPreview(from: html),
+                cleanedSnippet: MessageProcessor.deriveHTMLCleanedSnippet(from: html)
+            )
         case .blankPreviewBackfill:
-            return Self.backfilledPreview(
+            return DerivedText(preview: Self.backfilledPreview(
                 messageId: message.id,
                 isFromMe: message.isFromMe,
                 subject: message.subject,
@@ -671,7 +758,7 @@ struct ChatPreviewRepair {
                 bodyText: message.bodyText,
                 handler: htmlContentHandler,
                 expectedAccountGeneration: generation
-            )
+            ))
         }
     }
 

@@ -2048,6 +2048,16 @@ final class GoldenCorpusReplayTests: XCTestCase {
             let processed = try await processor.processGmailMessage(message, myAliases: ["me@example.com"])
             XCTAssertNotNil(processed, scenario.id)
             XCTAssertEqual(processed?.cleanedSnippet, scenario.expected, scenario.id)
+            // The repair re-derives a stored row's snippet from its HTML alone
+            // (`ChatPreviewRepair.receivedHTMLRederivation`): where the HTML gives one, it is
+            // the one ingest stored, from the stored (trimmed) string too.
+            if let html = scenario.html, let fromHTML = MessageProcessor.deriveHTMLCleanedSnippet(from: html) {
+                XCTAssertEqual(fromHTML, scenario.expected, scenario.id)
+                XCTAssertEqual(
+                    MessageProcessor.deriveHTMLCleanedSnippet(from: html.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    fromHTML, scenario.id
+                )
+            }
         }
     }
 

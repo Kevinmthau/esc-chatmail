@@ -23,6 +23,14 @@ extension ChatPreviewRepair {
             /// Main scan: the row's conversation had a pending send when the derive
             /// step read it, so it was not derived and its conversation is deferred.
             let wasDeferred: Bool
+            /// The row's `cleanedSnippet` as the derive step read it, the snippet's
+            /// `seenPreview`: the apply step writes it only where the row still holds it.
+            var seenCleanedSnippet: String?
+            /// The snippet to store (`MessageProcessor.deriveHTMLCleanedSnippet`), non-blank
+            /// and different from `seenCleanedSnippet`. Only the re-derivation pass derives
+            /// one; nil wherever `derivedPreview` would be nil for want of a derivation, and
+            /// where the snippet is unchanged.
+            var derivedCleanedSnippet: String?
         }
 
         /// A deferred conversation the retry sweep examined, in sweep order.

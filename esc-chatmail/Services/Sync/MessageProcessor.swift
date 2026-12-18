@@ -829,23 +829,8 @@ class MessageProcessor: @unchecked Sendable {
     }
     
     private func createCleanedSnippet(html: String?, plainText: String?, snippet: String?, isFromMe: Bool) -> String? {
-        if let html = html {
-            let snippetReadyHTML = prepareHTMLForSnippet(html)
-            // First try to remove quoted content for snippets
-            let cleanedHTML = EmailTextProcessor.removeQuotedFromHTML(snippetReadyHTML) ?? snippetReadyHTML
-            let plainFromHTML = EmailTextProcessor.extractPlainFromHTML(cleanedHTML)
-            let result = EmailTextProcessor.createCleanSnippet(from: plainFromHTML, maxLength: Int.max, firstSentenceOnly: false)
-
-            // If quote removal stripped everything, try without HTML quote removal
-            if result.isEmpty {
-                let plainFromRawHTML = EmailTextProcessor.extractPlainFromHTML(snippetReadyHTML)
-                let fallbackResult = EmailTextProcessor.createCleanSnippet(from: plainFromRawHTML, maxLength: Int.max, firstSentenceOnly: false)
-                if !fallbackResult.isEmpty {
-                    return fallbackResult
-                }
-            } else {
-                return result
-            }
+        if let fromHTML = Self.deriveHTMLCleanedSnippet(from: html) {
+            return fromHTML
         }
 
         if let plainText = plainText {
@@ -905,6 +890,30 @@ class MessageProcessor: @unchecked Sendable {
             sanitizeRawEmailSource: true,
             formatsSignOffLineBreaks: formatsSignOffLineBreaks
         )
+    }
+
+    /// The HTML half of `createCleanedSnippet`: the conversation list's text for a body, with
+    /// its quote and signature removed, else the whole body's text where removal leaves
+    /// nothing; nil where the HTML has no text at all, for ingest to try the plain part and
+    /// Gmail's snippet. Shared by ingest and the versioned repair
+    /// (`ChatPreviewRepair.receivedHTMLRederivation`), which re-derives a stored row's
+    /// snippet with its preview: until 2026-12-18 only ingest derived it, so a row synced
+    /// before a cleanup fix kept the signature the fix removes in its list line.
+    static func deriveHTMLCleanedSnippet(from html: String?) -> String? {
+        guard let html else { return nil }
+        let snippetReadyHTML = prepareHTMLForSnippet(html)
+        // First try to remove quoted content for snippets
+        let cleanedHTML = EmailTextProcessor.removeQuotedFromHTML(snippetReadyHTML) ?? snippetReadyHTML
+        let plainFromHTML = EmailTextProcessor.extractPlainFromHTML(cleanedHTML)
+        let result = EmailTextProcessor.createCleanSnippet(from: plainFromHTML, maxLength: Int.max, firstSentenceOnly: false)
+        if !result.isEmpty {
+            return result
+        }
+
+        // If quote removal stripped everything, try without HTML quote removal
+        let plainFromRawHTML = EmailTextProcessor.extractPlainFromHTML(snippetReadyHTML)
+        let fallbackResult = EmailTextProcessor.createCleanSnippet(from: plainFromRawHTML, maxLength: Int.max, firstSentenceOnly: false)
+        return fallbackResult.isEmpty ? nil : fallbackResult
     }
 
     /// Shared by ingest and the versioned repair; never mutates canonical HTML.
@@ -1009,7 +1018,7 @@ class MessageProcessor: @unchecked Sendable {
 
     /// Prepares HTML for snippet extraction by removing metadata and hidden preheaders
     /// that frequently pollute conversation list previews (e.g., title tags, Outlook comments).
-    private func prepareHTMLForSnippet(_ html: String) -> String {
+    private static func prepareHTMLForSnippet(_ html: String) -> String {
         var cleaned = html
 
         // Remove HTML head content (title, meta, style, mso settings, etc.)

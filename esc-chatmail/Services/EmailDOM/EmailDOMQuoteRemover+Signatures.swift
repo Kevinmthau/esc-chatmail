@@ -450,7 +450,7 @@ extension EmailDOMQuoteRemover {
                 if hasNonEmailContactSignal(text) || linkedContact == true {
                     nonEmailContactLineCount += 1
                 }
-                if linkedContact == nil, matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+                if linkedContact == nil, isBareHostContactLine(text) {
                     bareHostContactLineCount += 1
                 }
                 signatureStart = scanIndex
@@ -1459,12 +1459,43 @@ extension EmailDOMQuoteRemover {
         return false
     }
 
+    /// A whole line of the company's sites with no scheme: one host (`URLPatterns.bareHostLine`),
+    /// or several separated by a bullet or a bar ("NWHI.FUND • NWRG.COM", debug package
+    /// 2026-12-18, names changed). Each segment must be a whole host by itself, so a sentence or a file list
+    /// with one host in it is not one. Like a lone host, it corroborates a contact block but
+    /// never anchors one: the scans count it as a bare host (`bareHostContactLineCount`).
+    static func isBareHostContactLine(_ text: String) -> Bool {
+        if matchesEntireLine(URLPatterns.bareHostLine, text: text) { return true }
+        let segments = text.split(omittingEmptySubsequences: false) { "|•│┃¦".contains($0) }
+        guard segments.count >= 2 else { return false }
+        return segments.allSatisfy { segment in
+            matchesEntireLine(
+                URLPatterns.bareHostLine,
+                text: segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
+    /// The label written before an address or a site it introduces ("E  AFENWICK@NWRG.COM",
+    /// "W: www.example.com"). Removed with the link it labels, it no longer reads as the
+    /// suffix of a phone number before it on the same row ("D  212.555.0147   E", debug
+    /// package 2026-12-18, numbers changed), which kept the row, and so the signature. The
+    /// label must stand apart from the link (a space, a colon or a period), so a link's own
+    /// letters never go. The look ahead for an address reads at most an address's 64-character
+    /// local part, so a line of labels and colons with no space is read in linear time.
+    private static let signatureLinkLabelPattern = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(?:e-?mail|e|w|web(?:site)?|url)(?:\s*[:.]\s*|\s+)(?=[^\s@]{1,64}@|https?://|www\.)"#,
+        options: [.caseInsensitive]
+    )
+
     /// Contact tokens may have labels or a name, but must not swallow an authored instruction.
     /// Keep the broader contact predicate unchanged for quote/header detection.
     static func isTrailingSignatureContactLine(_ text: String) -> Bool {
-        if matchesEntireLine(URLPatterns.bareHostLine, text: text) { return true }
+        if isBareHostContactLine(text) { return true }
         guard isContactSignatureLine(text) else { return false }
-        var remainder = text
+        var remainder = signatureLinkLabelPattern?.stringByReplacingMatches(
+            in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: ""
+        ) ?? text
         var hasLink = false
         for pattern in [signatureEmailPattern, signatureURLPattern].compactMap({ $0 }) {
             let range = NSRange(location: 0, length: remainder.utf16.count)
@@ -1845,7 +1876,7 @@ extension EmailDOMQuoteRemover {
         if signatureURLPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+        if isBareHostContactLine(text) {
             return true
         }
         if isSignaturePhoneLine(text) {
@@ -1873,7 +1904,7 @@ extension EmailDOMQuoteRemover {
     private static func hasNonEmailContactSignal(_ text: String) -> Bool {
         let range = NSRange(location: 0, length: text.utf16.count)
         if signatureURLPattern?.firstMatch(in: text, options: [], range: range) != nil ||
-            matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+            isBareHostContactLine(text) {
             return true
         }
         if isSignaturePhoneLine(text) {
