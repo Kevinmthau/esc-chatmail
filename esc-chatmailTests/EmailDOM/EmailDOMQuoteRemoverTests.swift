@@ -1730,6 +1730,93 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    // Revert-check: the host list in EmailDOMQuoteRemover.isBareHostContactLine (the site rows read as
+    // no contact), and signatureLinkLabelPattern (the phone row keeps the address's label as a suffix).
+    func testIsTrailingSignatureContactLine_siteRowsAndAnAddressLabel() {
+        for row in ["NWHI.FUND • NWRG.COM", "acme.com | acme.co.uk", "Web: acme.io • acme.com"] {
+            XCTAssertTrue(EmailDOMQuoteRemover.isBareHostContactLine(row), row)
+            XCTAssertTrue(EmailDOMQuoteRemover.isContactSignatureLine(row), row)
+            XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), row)
+        }
+        for notRow in ["photos.heic • video.mov", "acme.com • notes", "See acme.com • acme.co", "acme.com •", "• acme.com"] {
+            XCTAssertFalse(EmailDOMQuoteRemover.isBareHostContactLine(notRow), notRow)
+            XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine(notRow), notRow)
+        }
+        for row in ["D\u{A0} 212.555.0147\u{A0}\u{A0} E\u{A0} AFENWICK@NWRG.COM", "T 415-555-1212 W www.example.com",
+                    "415-555-1212 Email: jane@example.test", "T 415-555-1212 W www.example.com E jane@example.test"] {
+            XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), row)
+        }
+        for prose in ["Please write to jane@example.test", "Call 415-555-1212 then email jane@example.test",
+                      "Please email jane@example.test", "To RSVP, email jane@example.test",
+                      "Questions: email help@acme.com", "Write to jane@example.test or email help@acme.com"] {
+            XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine(prose), prose)
+        }
+    }
+
+    // The sender writes the row, so reading its labels may not be worse than linear in it. Each row
+    // is labels before something the label's look ahead takes and no link pattern does, so no link
+    // ends a stretch. The bound is far above a linear pass and far below a quadratic one: with each
+    // stretch read back to the row's start, a 60 KB row took 58 to 148 s on the iOS 27 simulator
+    // (2026-12-18), and well under a second as it is.
+    // Revert-check: `stretchStart = NSMaxRange(label.range)` in
+    // EmailDOMQuoteRemover.removingSignatureLinkLabels (every stretch reads back to the address).
+    func testIsTrailingSignatureContactLine_rowOfManyLabels_isReadInLinearTime() {
+        for unit in ["e x@ ", "w www. ", "Email: a@ ", "E\u{A0}x@\u{A0}"] {
+            let row = "jane@example.test " + String(repeating: unit, count: 60_000 / unit.utf16.count)
+            let start = Date()
+            _ = EmailDOMQuoteRemover.isTrailingSignatureContactLine(row)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3, unit)
+        }
+    }
+
+    // Revert-check: the stretch test in EmailDOMQuoteRemover.removingSignatureLinkLabels (with every
+    // label taken off, the RSVP line reads as "To RSVP" and an address, a contact row, and goes with
+    // the signature below it).
+    func testTrailingContactSignature_labeledAddressInTheAuthorsInstruction_isKept() throws {
+        let html = """
+        <p>The party is Saturday.</p><p>To RSVP, email jane@example.test</p>
+        <p>John Smith</p><p>Event Director</p><p>(415) 555-1212</p><p>john@acme.com</p>
+        """
+        let text = plainText(try trailingContactHTML(html))
+        XCTAssertTrue(text.contains("To RSVP, email jane@example.test"), text)
+    }
+
+    // An Outlook signature all in capitals, opened by no sign-off (debug package 2026-12-18, names
+    // and numbers changed): a name and title joined by a bullet, the firm's names, an address, a
+    // phone and a labeled address on one row, and a row of the firm's sites. Every row stayed.
+    // Revert-check (each alone keeps the signature): the bullet joiner in
+    // SignatureSignOffPolicy.isStrongSupportLine (the name row is kept), the host list in
+    // EmailDOMQuoteRemover.isBareHostContactLine and signatureLinkLabelPattern (nothing is removed).
+    func testTrailingContactSignature_capitalsWithNoSignOff_isRemoved() throws {
+        let row = #"<p class="MsoNormal"><span style="font-size:7.5pt;color:#7F7F7F">"#
+        let html = """
+        <p class="MsoNormal"><span style="font-size:12.0pt">Love it! <o:p></o:p></span></p>
+        <p class="MsoNormal"><span style="font-size:12.0pt"><o:p>&nbsp;</o:p></span></p>
+        \(row)<b>AVERY FENWICK • PRINCIPAL</b></span></p>
+        \(row)&nbsp;</span></p>
+        \(row)NORTHWIND HOSPITALITY INVESTMENTS</span></p>
+        \(row)NORTHWIND RESTAURANT GROUP</span></p>
+        \(row)&nbsp;</span></p>
+        \(row)500 BROADWAY, 12TH FLOOR, NEW YORK CITY 10012<br>D&nbsp; 212.555.0147&nbsp;&nbsp; E&nbsp; \
+        <a href="mailto:AFENWICK@NWRG.COM">AFENWICK@NWRG.COM</a><br>\
+        <a href="https://protect.example.net/url?a=nwhi.fund">NWHI.FUND</a> • \
+        <a href="https://protect.example.net/url?a=nwrg.com">NWRG.COM</a></span></p>
+        """
+        let cleaned = try trailingContactHTML(html)
+        XCTAssertEqual(plainText(cleaned), "Love it!", cleaned)
+    }
+
+    // Revert-check: isBareHostContactLine in place of URLPatterns.bareHostLine for
+    // `bareHostContactLineCount` in truncateTrailingContactSignature (a row listing two domains
+    // counts as a real contact row, and with the domain below it anchors a signature).
+    func testTrailingContactSignature_rowsOfDomainsAlone_neverAnchorOne() throws {
+        let html = """
+        <p>Here are the domains to register.</p><p>Thanks,</p><p>Kevin</p>
+        <p>kevinsbakery.com • kevinsbakery.co</p><p>kevinsbakery.shop</p>
+        """
+        XCTAssertEqual(plainText(try trailingContactHTML(html)), plainText(html))
+    }
+
     // Revert-check: the lowercase multi-word tail guard in isLikelyCombinedSignOffAndNameLine. "Best of
     // luck," is a closing sentence, not "Best" plus a person called "of luck"; without a recognised
     // closing the whole wrapper goes, instead of keeping the closing and dropping the name. Caseless

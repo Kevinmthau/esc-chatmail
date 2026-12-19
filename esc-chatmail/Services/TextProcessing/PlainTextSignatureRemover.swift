@@ -384,7 +384,7 @@ enum PlainTextSignatureRemover {
                     break
                 }
                 contacts += 1
-                if matchesRegex(URLPatterns.bareHostLine, in: line) { bareHostContacts += 1 }
+                if EmailDOMQuoteRemover.isBareHostContactLine(line) { bareHostContacts += 1 }
             } else if !EmailDOMQuoteRemover.isSignatureSupportLine(line) {
                 break
             }

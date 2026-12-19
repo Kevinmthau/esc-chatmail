@@ -20,6 +20,10 @@ enum CacheVersioning {
     /// (`ChatPreviewRepair.receivedHTMLRederivation`). At S2, about 105k rows
     /// and 3 GB of bodies, estimated at 10 to 35 minutes of CPU and not
     /// measured (`docs/scalability-review.md`, version-bump-full-mailbox-rederivation).
+    /// Since 2026-12-18 the pass also derives each row's `cleanedSnippet` from the
+    /// same read, a second run of the quote and signature cleanup, so about twice
+    /// that, also unmeasured: before, only ingest derived the snippet, and a row
+    /// synced before a cleanup fix kept the old text in its list line.
     /// It runs while the app is in use, 25 rows a lease, and stops under Low
     /// Power Mode or heat (`LaunchPassPowerPolicy`), so on an iPhone it spreads
     /// over sessions and days. It has no recency window: a bubble shows a stored
@@ -48,7 +52,13 @@ enum CacheVersioning {
     /// (`EmailDOMQuoteRemover.truncateAtStructuralBoundaries`), not at the container wherever
     /// it is: a desktop reply quoting a mobile one kept its quoted header and reply, and so
     /// its sender's signature.
-    static let chatPreviewDerivationVersion = "2026-12-18-earliest-outlook-quote-boundary-v1"
+    /// Same day, second change: a signature with no sign-off whose rows are in capitals is
+    /// removed: a name and title joined by a bullet ("AVERY FENWICK • PRINCIPAL") is a title
+    /// row (`SignatureSignOffPolicy.isStrongSupportLine`), a row of the company's sites
+    /// ("NWHI.FUND • NWRG.COM") a contact row (`EmailDOMQuoteRemover.isBareHostContactLine`),
+    /// and an address's label ("E  AFENWICK@NWRG.COM") goes with the address, so the phone
+    /// before it on the row reads as one. The pass now re-derives `cleanedSnippet` as well.
+    static let chatPreviewDerivationVersion = "2026-12-18-capitals-signature-and-snippet-v2"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -99,7 +109,9 @@ enum CacheVersioning {
     /// 15: quoted history starts at the first of Outlook's reference container and gray header
     /// block, so a desktop reply quoting a mobile one leaves its quoted reply and its signature
     /// out of the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 15
+    /// 16: a signature in capitals with no sign-off (a name and title joined by a bullet, a row
+    /// of the company's sites, a phone and a labeled address on one row) leaves the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 16
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

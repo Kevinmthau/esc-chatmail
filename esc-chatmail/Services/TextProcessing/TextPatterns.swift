@@ -239,7 +239,10 @@ enum SignatureSignOffPolicy {
         // A role mentioned in an instruction is not a removable title. Unknown
         // lowercase phrases stay visible; standalone roles still work in any case.
         if words.count == 1 { return true }
-        let joiners: Set<String> = ["and", "of", "at", "for", "the", "in", "de", "van", "von", "&", "/", "|", "-", "–"]
+        // A bullet separates a name from its title as a bar does ("AVERY FENWICK • PRINCIPAL",
+        // debug package 2026-12-18, name changed): read as a word with no capital, it ended the upward scan
+        // at the name and kept the whole signature below it.
+        let joiners: Set<String> = ["and", "of", "at", "for", "the", "in", "de", "van", "von", "&", "/", "|", "•", "-", "–"]
         return words.allSatisfy { word in
             if joiners.contains(word.lowercased()) { return true }
             return word.first(where: \.isLetter)?.isUppercase == true

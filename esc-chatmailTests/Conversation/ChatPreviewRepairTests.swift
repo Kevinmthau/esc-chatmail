@@ -918,6 +918,142 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // MARK: - The cleaned snippet and the list line (2026-12-18)
+
+    // Revert-check: `MessageProcessor.deriveHTMLCleanedSnippet` in `ChatPreviewRepair.derivedText`, or the
+    // `writesSnippet` write in `ChatPreviewRepair.write`: the snippets stay as ingest stored them.
+    func testBatch_rederivesTheCleanedSnippetFromTheSameHTML_andKeepsItWithoutLocalHTML() async throws {
+        let stale = try message("001")
+        stale.cleanedSnippet = "Keep this reply. Best, Alex Manager alex@example.com"
+        let currentPreview = try message("002")
+        currentPreview.chatPreviewText = try XCTUnwrap(MessageProcessor.deriveHTMLChatPreview(from: html))
+        currentPreview.cleanedSnippet = "Old snippet"
+        let noHTML = try message("003", storedHTML: false)
+        noHTML.cleanedSnippet = "Old snippet"
+        try viewContext.save()
+
+        let background = stack.newBackgroundContext()
+        let batch = try await ChatPreviewRepair(htmlContentHandler: handler).prepareBatch(in: background, after: nil)
+        XCTAssertTrue(stack.saveIfNeeded(context: background))
+
+        XCTAssertEqual(batch.changedMessageIDs, ["001", "002"])
+        viewContext.refreshAllObjects()
+        let derived = try XCTUnwrap(MessageProcessor.deriveHTMLCleanedSnippet(from: html))
+        XCTAssertEqual(derived, "Keep this reply. Best, Alex")
+        XCTAssertEqual(stale.cleanedSnippet, derived)
+        XCTAssertEqual(currentPreview.cleanedSnippet, derived, "A row whose preview is current still gets its snippet")
+        XCTAssertEqual(noHTML.cleanedSnippet, "Old snippet")
+        XCTAssertEqual(noHTML.chatPreviewText, "Old preview")
+    }
+
+    // Revert-check: dropping `message.cleanedSnippet == row.seenCleanedSnippet` from `ChatPreviewRepair.write` overwrites the snippet ingest wrote while the batch was derived.
+    func testCoordinatorApply_keepsASnippetWrittenWhileTheBatchWasDerived() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        try viewContext.save()
+        let probe = MidBatchProbe()
+        let repair = coordinator()
+        repair.chatPreviewRepairDidDeriveRow = { probe.didDeriveRow($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { probe.derivedMessageIDs.count == 1 }
+        row.cleanedSnippet = "Written by ingest"
+        try viewContext.save()
+        probe.resumeBatch()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Written by ingest")
+        XCTAssertEqual(row.chatPreviewText, MessageProcessor.deriveHTMLChatPreview(from: html), "The preview is set on its own")
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // The conversation list shows `Conversation.snippet`, which only a rollup sets, so a row's new
+    // snippet reached the list only with the conversation's next message.
+    // Revert-check: the `listLineConversationIDs` insert in `ChatPreviewRepair.write` (no line
+    // moves); `message.conversationPreviewText == line` in `ListLine.init` (a line a send wrote is
+    // replaced). The older row's conversation keeps its newer row's line by the rollup's own rule.
+    func testCoordinatorRepair_listLine_followsTheNewestRewrittenRowOnly() async throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let newest = try message("001")
+        newest.internalDate = date
+        newest.cleanedSnippet = "Old snippet"
+        let newestConversation = try XCTUnwrap(newest.conversation)
+        newestConversation.snippet = "Old snippet"
+
+        let older = try message("002")
+        older.internalDate = date.addingTimeInterval(-60)
+        older.cleanedSnippet = "Old snippet"
+        let olderConversation = try XCTUnwrap(older.conversation)
+        olderConversation.snippet = "Old snippet"
+        // Newer, with the same text and no local HTML: the line is its, and the repair leaves it.
+        let newerRow = MessageBuilder().withId("009").withDate(date).inConversation(olderConversation).build(in: viewContext)
+        newerRow.cleanedSnippet = "Old snippet"
+
+        let sent = try message("003")
+        sent.internalDate = date
+        sent.cleanedSnippet = "Old snippet"
+        let sentConversation = try XCTUnwrap(sent.conversation)
+        sentConversation.snippet = "Written by a send"
+        try viewContext.save()
+
+        let repair = coordinator()
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(newest.cleanedSnippet, "Keep this reply. Best, Alex")
+        XCTAssertEqual(newestConversation.snippet, "Keep this reply. Best, Alex")
+        XCTAssertEqual(olderConversation.snippet, "Old snippet")
+        XCTAssertEqual(sentConversation.snippet, "Written by a send")
+        withExtendedLifetime(repair) {}
+    }
+
+    // The list line is a rollup's, so it is written in the conversation's turn, as a sync's rollup
+    // is, after the batch's cleanup-sensitive hold, which shares no key with a turn (code review
+    // of PR 758: written by the apply step inside the hold, a sync rollup of a newer message saved
+    // between the step's read and its save was overwritten with the older row's text).
+    // Revert-check: `rollUpListLinesInTurn` called from `rollUpListLines` without
+    // `performConversationMutation` (the line moves while another mutation holds the turn).
+    // HONEST SCOPE: the revert is seen only if its rollup has run within the 300 ms the test
+    // gives it after the batch saved; with the turn taken, the assertion holds however long.
+    func testCoordinatorRepair_listLineRollup_waitsForTheConversationsTurn() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let conversationID = conversation.objectID
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let repair = coordinator(serializer: serializer)
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil {
+            self.viewContext.refreshAllObjects()
+            return row.cleanedSnippet == "Keep this reply. Best, Alex"
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(conversation.snippet, "Old snippet", "The line moved while another mutation held the conversation's turn")
+
+        await holderRelease.open()
+        await holder.value
+        await repair.waitForChatPreviewRepairCompletion()
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(conversation.snippet, "Keep this reply. Best, Alex")
+        withExtendedLifetime(repair) {}
+    }
+
     // Revert-check: the `isAccountGenerationCurrent` guard in `ChatPreviewRepair.derivedRow` advances the checkpoint past the row whose read the closed boundary refused.
     func testCoordinatorRepair_htmlBoundaryClosedMidBatch_advancesNothing_andDerivesOnceReopened() async throws {
         let rows = try ["001", "002"].map { try message($0) }

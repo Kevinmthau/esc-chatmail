@@ -196,6 +196,17 @@ final class ConversationManager: Sendable {
         )
     }
 
+    /// The rollup snapshot alone, without the title
+    /// (`ConversationRollupUpdater.applyRollupSnapshots(toConversationsWithIDs:in:)`),
+    /// for a caller that holds the conversations' turns and saves `context` itself
+    /// (the chat-preview repair's list lines). Call on `context`'s queue.
+    func applyRollupSnapshots(
+        toConversationsWithIDs conversationIDs: Set<NSManagedObjectID>,
+        in context: NSManagedObjectContext
+    ) {
+        rollupUpdater.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
+    }
+
     /// Updates rollups for conversations by keyHash.
     @MainActor
     func updateRollupsForConversations(

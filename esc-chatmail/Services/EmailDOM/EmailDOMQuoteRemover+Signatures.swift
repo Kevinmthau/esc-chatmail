@@ -450,7 +450,7 @@ extension EmailDOMQuoteRemover {
                 if hasNonEmailContactSignal(text) || linkedContact == true {
                     nonEmailContactLineCount += 1
                 }
-                if linkedContact == nil, matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+                if linkedContact == nil, isBareHostContactLine(text) {
                     bareHostContactLineCount += 1
                 }
                 signatureStart = scanIndex
@@ -1459,12 +1459,91 @@ extension EmailDOMQuoteRemover {
         return false
     }
 
+    /// A whole line of the company's sites with no scheme: one host (`URLPatterns.bareHostLine`),
+    /// or several separated by a bullet or a bar ("NWHI.FUND • NWRG.COM", debug package
+    /// 2026-12-18, names changed). Each segment must be a whole host by itself, so a sentence or a file list
+    /// with one host in it is not one. Like a lone host, it corroborates a contact block but
+    /// never anchors one: the scans count it as a bare host (`bareHostContactLineCount`).
+    static func isBareHostContactLine(_ text: String) -> Bool {
+        if matchesEntireLine(URLPatterns.bareHostLine, text: text) { return true }
+        let segments = text.split(omittingEmptySubsequences: false) { "|•│┃¦".contains($0) }
+        guard segments.count >= 2 else { return false }
+        return segments.allSatisfy { segment in
+            matchesEntireLine(
+                URLPatterns.bareHostLine,
+                text: segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
+    /// The label written before an address or a site it introduces ("E  AFENWICK@NWRG.COM",
+    /// "W: www.example.com"). Removed with the link it labels, it no longer reads as the
+    /// suffix of a phone number before it on the same row ("D  212.555.0147   E", debug
+    /// package 2026-12-18, numbers changed), which kept the row, and so the signature. The
+    /// label must stand apart from the link (a space, a colon or a period), so a link's own
+    /// letters never go. The look ahead for an address reads at most an address's 64-character
+    /// local part, so a line of labels and colons with no space is read in linear time.
+    private static let signatureLinkLabelPattern = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(?:e-?mail|e|w|web(?:site)?|url)(?:\s*[:.]\s*|\s+)(?=[^\s@]{1,64}@|https?://|www\.)"#,
+        options: [.caseInsensitive]
+    )
+
+    /// The line with each `signatureLinkLabelPattern` label taken off where the words before it
+    /// are contact text: its stretch of the row, back to a separator, the end of the link before
+    /// it or the line's start, is empty or is itself a phone, postal or city row ("D 212.555.0147
+    /// E addr"). A label after anything else stays, so the words before it are read with it:
+    /// taken off everywhere, "Please email jane@example.test", "To RSVP, email …" and
+    /// "Questions: email …" left a capitalized word that read as a name, and the author's
+    /// instruction went with the signature (code review of PR 758). A stretch also ends at the
+    /// label before it, kept or taken off, so no two stretches overlap: separators, link ends,
+    /// labels and stretches are each read once, and a row in linear time. A stretch back to the
+    /// last link alone re-read the whole row for every label on a row of labels before
+    /// something no link pattern takes ("e x@ e x@ …"), quadratically (code review of PR 758).
+    private static func removingSignatureLinkLabels(from text: String) -> String {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        guard let labels = signatureLinkLabelPattern?.matches(in: text, range: fullRange),
+              !labels.isEmpty else { return text }
+        let linkEnds = [signatureEmailPattern, signatureURLPattern].compactMap { $0 }
+            .flatMap { $0.matches(in: text, range: fullRange) }
+            .map { NSMaxRange($0.range) }
+            .sorted()
+        let separatorUnits = Set("|•│┃¦".utf16)
+        let stretchPunctuation = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>()[]:;,."))
+        var result = ""
+        var copiedUpTo = 0
+        var stretchStart = 0
+        var scannedUpTo = 0
+        var linkIndex = 0
+        for label in labels {
+            let labelStart = label.range.location
+            while scannedUpTo < labelStart {
+                if separatorUnits.contains(nsText.character(at: scannedUpTo)) {
+                    stretchStart = max(stretchStart, scannedUpTo + 1)
+                }
+                scannedUpTo += 1
+            }
+            while linkIndex < linkEnds.count, linkEnds[linkIndex] <= labelStart {
+                stretchStart = max(stretchStart, linkEnds[linkIndex])
+                linkIndex += 1
+            }
+            let stretch = nsText.substring(with: NSRange(location: stretchStart, length: labelStart - stretchStart))
+                .trimmingCharacters(in: stretchPunctuation)
+            stretchStart = NSMaxRange(label.range)
+            guard stretch.isEmpty || isSignaturePhoneLine(stretch) || isSignaturePostalLine(stretch) ||
+                matchesEntireLine(signatureCityStateZipPattern, text: stretch) else { continue }
+            result += nsText.substring(with: NSRange(location: copiedUpTo, length: labelStart - copiedUpTo))
+            copiedUpTo = NSMaxRange(label.range)
+        }
+        return result + nsText.substring(from: copiedUpTo)
+    }
+
     /// Contact tokens may have labels or a name, but must not swallow an authored instruction.
     /// Keep the broader contact predicate unchanged for quote/header detection.
     static func isTrailingSignatureContactLine(_ text: String) -> Bool {
-        if matchesEntireLine(URLPatterns.bareHostLine, text: text) { return true }
+        if isBareHostContactLine(text) { return true }
         guard isContactSignatureLine(text) else { return false }
-        var remainder = text
+        var remainder = removingSignatureLinkLabels(from: text)
         var hasLink = false
         for pattern in [signatureEmailPattern, signatureURLPattern].compactMap({ $0 }) {
             let range = NSRange(location: 0, length: remainder.utf16.count)
@@ -1845,7 +1924,7 @@ extension EmailDOMQuoteRemover {
         if signatureURLPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+        if isBareHostContactLine(text) {
             return true
         }
         if isSignaturePhoneLine(text) {
@@ -1873,7 +1952,7 @@ extension EmailDOMQuoteRemover {
     private static func hasNonEmailContactSignal(_ text: String) -> Bool {
         let range = NSRange(location: 0, length: text.utf16.count)
         if signatureURLPattern?.firstMatch(in: text, options: [], range: range) != nil ||
-            matchesEntireLine(URLPatterns.bareHostLine, text: text) {
+            isBareHostContactLine(text) {
             return true
         }
         if isSignaturePhoneLine(text) {
