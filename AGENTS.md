@@ -2,7 +2,7 @@
 
 ## Repo Overview
 
-`esc-chatmail` is an iOS app that makes email feel like chat while preserving original-message fidelity where it matters.
+`esc-chatmail` is an iOS and Mac app that makes email feel like chat while preserving original-message fidelity where it matters. One target builds both; the Mac product is `MushMail.app` (`docs/mac-app-plan.md`).
 
 Optimize for:
 1. correctness
@@ -13,7 +13,7 @@ Optimize for:
 The repo uses:
 - project: `esc-chatmail.xcodeproj`
 - scheme: `esc-chatmail`
-- deployment target: iOS `17.6`
+- deployment targets: iOS `17.6`, macOS `26.0`
 - package dependencies resolved through SwiftPM in the project
 
 ## Git Workflow

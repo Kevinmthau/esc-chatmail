@@ -48,7 +48,7 @@ Find the smallest safe change or the highest-signal review findings without dest
    - Conversation/inbox lists depend on stable row identity and batched Core Data fetches.
 
 7. Run targeted validation.
-   - Compose work: `esc-chatmailTests/Compose/ComposeViewModelTests`
+   - Compose work: `esc-chatmailTests/ComposeViewModelTests`
    - Chat bubble/loading work: `esc-chatmailTests/MessageBubbleLoaderTests`, `esc-chatmailTests/MessageBubbleViewModelTests`
    - Preview routing work: preview tests plus HTML tests
 

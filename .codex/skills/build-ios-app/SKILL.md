@@ -63,9 +63,10 @@ bash Scripts/run-tests.sh
 ./Scripts/codex-test.sh -only-testing 'esc-chatmailTests/<SuiteName>'
 ```
 
-   - HTML/rendering changes: `esc-chatmailTests/HTMLSanitization/HTMLContentLoaderTests`, `esc-chatmailTests/HTMLSanitization/HTMLDisplayWrapperTests`, `esc-chatmailTests/HTMLSanitization/HTMLSanitizerServiceTests`, `esc-chatmailTests/HTMLSanitization/HTMLRemoteImageAttachmentFallbackTests`, `esc-chatmailTests/HTMLPreviewScaleCalculatorTests`
-   - Preview routing changes: `esc-chatmailTests/Preview/NewsletterPreviewBuilderTests`, `esc-chatmailTests/Preview/TransactionalPreviewBuilderTests`, `esc-chatmailTests/Preview/EmailPreviewClassifierTests`
-   - Compose changes: `esc-chatmailTests/Compose/ComposeViewModelTests`, `esc-chatmailTests/Compose/ComposeSendOrchestratorTests`
+   - Name the suite's class, never its folder: `-only-testing` reads `Target/Class/Method`, so `esc-chatmailTests/Compose/ComposeViewModelTests` asks for a class named `Compose` and runs no tests.
+   - HTML/rendering changes: `esc-chatmailTests/HTMLContentLoaderTests`, `esc-chatmailTests/HTMLDisplayWrapperTests`, `esc-chatmailTests/HTMLSanitizerServiceTests`, `esc-chatmailTests/HTMLRemoteImageAttachmentFallbackTests`, `esc-chatmailTests/HTMLPreviewScaleCalculatorTests`
+   - Preview routing changes: `esc-chatmailTests/NewsletterPreviewBuilderTests`, `esc-chatmailTests/TransactionalPreviewBuilderTests`, `esc-chatmailTests/EmailPreviewClassifierTests`
+   - Compose changes: `esc-chatmailTests/ComposeViewModelTests`, `esc-chatmailTests/ComposeSendOrchestratorTests`
    - Chat bubble/thread changes: `esc-chatmailTests/MessageBubbleLoaderTests`, `esc-chatmailTests/MessageBubbleViewModelTests`
 
 7. Use the repo test wrapper for tests.
