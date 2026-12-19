@@ -1494,9 +1494,11 @@ extension EmailDOMQuoteRemover {
     /// E addr"). A label after anything else stays, so the words before it are read with it:
     /// taken off everywhere, "Please email jane@example.test", "To RSVP, email …" and
     /// "Questions: email …" left a capitalized word that read as a name, and the author's
-    /// instruction went with the signature (code review of PR 758). Separators, link ends and
-    /// labels are each walked once in order, and each stretch is read once, so a row is read in
-    /// linear time.
+    /// instruction went with the signature (code review of PR 758). A stretch also ends at the
+    /// label before it, kept or taken off, so no two stretches overlap: separators, link ends,
+    /// labels and stretches are each read once, and a row in linear time. A stretch back to the
+    /// last link alone re-read the whole row for every label on a row of labels before
+    /// something no link pattern takes ("e x@ e x@ …"), quadratically (code review of PR 758).
     private static func removingSignatureLinkLabels(from text: String) -> String {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
@@ -1516,7 +1518,9 @@ extension EmailDOMQuoteRemover {
         for label in labels {
             let labelStart = label.range.location
             while scannedUpTo < labelStart {
-                if separatorUnits.contains(nsText.character(at: scannedUpTo)) { stretchStart = scannedUpTo + 1 }
+                if separatorUnits.contains(nsText.character(at: scannedUpTo)) {
+                    stretchStart = max(stretchStart, scannedUpTo + 1)
+                }
                 scannedUpTo += 1
             }
             while linkIndex < linkEnds.count, linkEnds[linkIndex] <= labelStart {
@@ -1525,6 +1529,7 @@ extension EmailDOMQuoteRemover {
             }
             let stretch = nsText.substring(with: NSRange(location: stretchStart, length: labelStart - stretchStart))
                 .trimmingCharacters(in: stretchPunctuation)
+            stretchStart = NSMaxRange(label.range)
             guard stretch.isEmpty || isSignaturePhoneLine(stretch) || isSignaturePostalLine(stretch) ||
                 matchesEntireLine(signatureCityStateZipPattern, text: stretch) else { continue }
             result += nsText.substring(with: NSRange(location: copiedUpTo, length: labelStart - copiedUpTo))

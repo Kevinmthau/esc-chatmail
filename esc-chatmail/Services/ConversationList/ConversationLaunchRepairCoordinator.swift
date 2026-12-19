@@ -633,6 +633,10 @@ final class ConversationLaunchRepairCoordinator {
     ) async {
         guard await batchMayWrite(lease, for: request) else { return }
         let context = storage.makeBackgroundContext()
+        // Store-trump, as for the pass's other contexts: the turn keeps sync's rollups out, but
+        // not a merge's (`ConversationMerger` rolls up its winner under the cleanup-sensitive
+        // gate alone), which must win over the snapshot this read before it saved.
+        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
         let conversationManager = conversationManager
         await context.perform {
             conversationManager.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)

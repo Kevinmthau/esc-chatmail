@@ -1753,6 +1753,22 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    // The sender writes the row, so reading its labels may not be worse than linear in it. Each row
+    // is labels before something the label's look ahead takes and no link pattern does, so no link
+    // ends a stretch. The bound is far above a linear pass and far below a quadratic one: with each
+    // stretch read back to the row's start, a 60 KB row took 58 to 148 s on the iOS 27 simulator
+    // (2026-12-18), and well under a second as it is.
+    // Revert-check: `stretchStart = NSMaxRange(label.range)` in
+    // EmailDOMQuoteRemover.removingSignatureLinkLabels (every stretch reads back to the address).
+    func testIsTrailingSignatureContactLine_rowOfManyLabels_isReadInLinearTime() {
+        for unit in ["e x@ ", "w www. ", "Email: a@ ", "E\u{A0}x@\u{A0}"] {
+            let row = "jane@example.test " + String(repeating: unit, count: 60_000 / unit.utf16.count)
+            let start = Date()
+            _ = EmailDOMQuoteRemover.isTrailingSignatureContactLine(row)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3, unit)
+        }
+    }
+
     // Revert-check: the stretch test in EmailDOMQuoteRemover.removingSignatureLinkLabels (with every
     // label taken off, the RSVP line reads as "To RSVP" and an address, a contact row, and goes with
     // the signature below it).
