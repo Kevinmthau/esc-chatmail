@@ -241,9 +241,13 @@ enum SignatureSignOffPolicy {
         if words.count == 1 { return true }
         // A bullet separates a name from its title as a bar does ("AVERY FENWICK • PRINCIPAL",
         // debug package 2026-12-18, name changed): read as a word with no capital, it ended the upward scan
-        // at the name and kept the whole signature below it.
+        // at the name and kept the whole signature below it. Only between two words: a line it
+        // opens or ends is a list item ("• Sales Update"), which as a title went with a contact
+        // block below it and was the strong line that let the block go (code review of PR 758).
         let joiners: Set<String> = ["and", "of", "at", "for", "the", "in", "de", "van", "von", "&", "/", "|", "•", "-", "–"]
-        return words.allSatisfy { word in
+        return words.indices.allSatisfy { index in
+            let word = words[index]
+            if word == "•" { return index != words.startIndex && index != words.index(before: words.endIndex) }
             if joiners.contains(word.lowercased()) { return true }
             return word.first(where: \.isLetter)?.isUppercase == true
         }

@@ -1732,7 +1732,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
 
     // Revert-check: the host list in EmailDOMQuoteRemover.isBareHostContactLine (the site rows read as
     // no contact), and signatureLinkLabelPattern (the phone row keeps the address's label as a suffix).
-    func testIsTrailingSignatureContactLine_siteRowsAndAnAddressLabel() {
+    func testIsTrailingSignatureContactLine_siteRowsAndLabeledAddresses_areContactRows() {
         for row in ["NWHI.FUND • NWRG.COM", "acme.com | acme.co.uk", "Web: acme.io • acme.com"] {
             XCTAssertTrue(EmailDOMQuoteRemover.isBareHostContactLine(row), row)
             XCTAssertTrue(EmailDOMQuoteRemover.isContactSignatureLine(row), row)
@@ -1804,6 +1804,47 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         """
         let cleaned = try trailingContactHTML(html)
         XCTAssertEqual(plainText(cleaned), "Love it!", cleaned)
+    }
+
+    // A bullet joins a name and a title only between two words. A line it opens or ends is a list
+    // item, which as a title row went with a contact block below it and was the strong line that
+    // let a block with no sign-off go (code review of PR 758).
+    // Revert-check: the position test for "•" in SignatureSignOffPolicy.isStrongSupportLine.
+    func testIsStrongSupportLine_bulletOpeningOrEndingTheLine_isNotATitle() {
+        XCTAssertTrue(SignatureSignOffPolicy.isStrongSupportLine("AVERY FENWICK • PRINCIPAL"))
+        for item in ["• Sales Update", "• Partner Meeting", "Sales Update •"] {
+            XCTAssertFalse(SignatureSignOffPolicy.isStrongSupportLine(item), item)
+        }
+    }
+
+    // Revert-check: the position test for "•" in SignatureSignOffPolicy.isStrongSupportLine (the
+    // agenda's last item becomes the block's title row and goes with it).
+    func testTrailingContactSignature_bulletedListItemAboveAContactBlock_isKept() throws {
+        let html = """
+        <p>Agenda:</p><p>• Budget Review</p><p>• Sales Update</p>
+        <p>John Smith</p><p>555-555-1212</p><p>john@acme.com</p>
+        """
+        let text = plainText(try trailingContactHTML(html))
+        XCTAssertTrue(text.contains("• Sales Update"), text)
+    }
+
+    // An address's label is never read from inside the address: with a period alone after it, the
+    // "e." that opens an address's local part was taken for one. One further in is not ("john.e."),
+    // because the words before it are no contact text (`removingSignatureLinkLabels`' stretch).
+    // Revert-check: `\s*\.\s+` in place of `\s*[:.]\s*` in signatureLinkLabelPattern (the first two
+    // addresses lose their "e.").
+    func testRemovingSignatureLinkLabels_letterInsideAnAddress_isNoLabel() {
+        for address in ["e.smith@example.test", "E.SMITH@EXAMPLE.TEST", "john.e.smith@example.test"] {
+            XCTAssertEqual(EmailDOMQuoteRemover.removingSignatureLinkLabels(from: address), address)
+        }
+        XCTAssertEqual(
+            EmailDOMQuoteRemover.removingSignatureLinkLabels(from: "D 212.555.0147 E. jane@example.test"),
+            "D 212.555.0147 jane@example.test"
+        )
+        XCTAssertEqual(
+            EmailDOMQuoteRemover.removingSignatureLinkLabels(from: "Please email jane@example.test"),
+            "Please email jane@example.test"
+        )
     }
 
     // Revert-check: isBareHostContactLine in place of URLPatterns.bareHostLine for

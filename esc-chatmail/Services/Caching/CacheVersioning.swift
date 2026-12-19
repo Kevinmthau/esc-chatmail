@@ -58,7 +58,11 @@ enum CacheVersioning {
     /// ("NWHI.FUND • NWRG.COM") a contact row (`EmailDOMQuoteRemover.isBareHostContactLine`),
     /// and an address's label ("E  AFENWICK@NWRG.COM") goes with the address, so the phone
     /// before it on the row reads as one. The pass now re-derives `cleanedSnippet` as well.
-    static let chatPreviewDerivationVersion = "2026-12-18-capitals-signature-and-snippet-v2"
+    /// Quote detection reads such a row of sites as a contact row too, as it read one site.
+    /// Third, from that change's code review: a bullet joins a name and a title only between
+    /// two words, so a list item ("• Sales Update") above a contact block stays, and an
+    /// address's label is never read from inside an address ("e.smith@…").
+    static let chatPreviewDerivationVersion = "2026-12-18-capitals-signature-review-v3"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -111,7 +115,9 @@ enum CacheVersioning {
     /// out of the cleaned text.
     /// 16: a signature in capitals with no sign-off (a name and title joined by a bullet, a row
     /// of the company's sites, a phone and a labeled address on one row) leaves the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 16
+    /// 17: from that change's code review, a list item opened by a bullet ("• Sales Update")
+    /// above a contact block with no sign-off stays in the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 17
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the
