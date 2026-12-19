@@ -2363,6 +2363,111 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertTrue(cleaned.contains("chart.png"), cleaned)
     }
 
+    // MARK: - Exclaimer signature (debug package 2026-12-19)
+
+    private static let exclaimerRemovedRows = [
+        "Avery", "Fenwick", "Director", "Northwind", "Example Ave", "Fort Wayne", "46802", "555", "northwind.example"
+    ]
+
+    func testRemoveQuotes_signatureMode_exclaimerSignatureBelowReply_isRemoved() {
+        // Revert-check: removeSignatureWrappers' call of removeExclaimerSignatures (the heuristic
+        // route reads "Fort Wayne," and "46802", cells of one row, as lines that are neither a
+        // contact nor a name row, ends its walk there, and every row stays).
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: ExclaimerSignatureFixture.html, mode: .quotedAndSignatures)
+        let text = plainText(cleaned)
+        XCTAssertTrue(text.hasPrefix("Thanks - once it is signed, I will send it to the lender to countersign."), text)
+        XCTAssertTrue(text.hasSuffix("once they have reviewed them."), text)
+        for removed in Self.exclaimerRemovedRows + ["No problem - just sent!"] {
+            XCTAssertFalse(text.contains(removed), "\(removed) left in: \(text)")
+        }
+        XCTAssertFalse(cleaned?.contains("remialcxesans") ?? true, "the marker goes with its table")
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerSignatureAfterSignOff_keepsSignOffAndName() {
+        // Revert-check: removeExclaimerSignatures routing the nest through removeSignatureContainer
+        // (a bare remove drops the name the wrapper route keeps after a typed sign-off).
+        let html = "<div>See you Thursday.</div><div>Thanks,</div>" + ExclaimerSignatureFixture.signatureBlockHTML
+        let text = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+        XCTAssertTrue(text.hasPrefix("See you Thursday."), text)
+        XCTAssertTrue(text.contains("Thanks,"), text)
+        XCTAssertTrue(text.contains("Avery Fenwick"), text)
+        for removed in Self.exclaimerRemovedRows.dropFirst(2) {
+            XCTAssertFalse(text.contains(removed), "\(removed) left in: \(text)")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerMarkerWrappedByAQuotingClient_isStillItsCells() {
+        // Revert-check: exclaimerSignatureTable's climb past what wraps the marker inside its
+        // cell (22 of the thread's 26 copies had a `<p>` there, one a `<div>`).
+        for wrapper in ["p", "div"] {
+            let marker = ExclaimerSignatureFixture.markerHTML
+            let html = ExclaimerSignatureFixture.html.replacingOccurrences(of: marker, with: "<\(wrapper)>\(marker)</\(wrapper)>")
+            XCTAssertNotEqual(html, ExclaimerSignatureFixture.html)
+            let text = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+            XCTAssertTrue(text.hasSuffix("once they have reviewed them."), "\(wrapper): \(text)")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerMarkerNotAloneInACell_claimsNothing() {
+        // Revert-check: the empty-cell test in exclaimerSignatureTable (without it the first
+        // shape's table goes, and the sentence beside the marker with it). The second shape is
+        // HONEST SCOPE, passing at HEAD too: a marker in no table has no nest to remove.
+        let marker = ExclaimerSignatureFixture.markerHTML
+        let besideText = ExclaimerSignatureFixture.html.replacingOccurrences(of: marker, with: marker + "Fees are due Friday.")
+        XCTAssertNotEqual(besideText, ExclaimerSignatureFixture.html)
+        let plainLines = "<div>Here is the draft.</div><div>Avery Fenwick\(marker)</div><div>Fees are due Friday.</div>"
+        for html in [besideText, plainLines] {
+            let text = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+            XCTAssertTrue(text.contains("Fees are due Friday."), text)
+            XCTAssertTrue(text.contains("Fenwick"), text)
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerFontNamedInsideAnotherFamily_claimsNothing() {
+        // Revert-check: exclaimerMarkerStylePattern reading the family's first name (the
+        // selector alone matches the word anywhere in a style).
+        for style in ["font-family:Arial,remialcxesans", "font-family:notremialcxesans", "color:red;x:remialcxesans"] {
+            let html = ExclaimerSignatureFixture.html.replacingOccurrences(
+                of: "font-family:remialcxesans", with: style
+            )
+            let text = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+            XCTAssertTrue(text.contains("Director"), "\(style): \(text)")
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerNestHoldingTheMessagesOpening_isKept() throws {
+        // Revert-check: the `holds(table, opening)` test in removeExclaimerSignatures (without
+        // it the nest goes with the reply written in its first row, and nothing is left).
+        let block = ExclaimerSignatureFixture.signatureBlockHTML
+        let firstRow = try XCTUnwrap(block.range(of: "<tr")).lowerBound
+        let html = String(block[..<firstRow]) +
+            "<tr><td style=\"font-size:14px\">Sounds good, sending it now.</td></tr>" +
+            String(block[firstRow...])
+        let text = plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures))
+        XCTAssertTrue(text.hasPrefix("Sounds good, sending it now."), text)
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerSignatureInALayoutTablesCell_goesAlone() {
+        // Revert-check: exclaimerSignatureTable ending its climb at the `<div>` around the nest
+        // (a climb through it reaches the layout table, which holds the opening and is kept, the
+        // signature with it), and invalidateSerializedAncestors in removeSignatureContainer
+        // (without it the layout table, written with no `<tbody>`, comes out as it was parsed).
+        let html = "<table><tr><td><div>Sounds good, sending it now.</div>" +
+            ExclaimerSignatureFixture.signatureBlockHTML + "</td></tr></table>"
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), "Sounds good, sending it now.", cleaned ?? "")
+    }
+
+    func testRemoveQuotes_signatureMode_signatureWrapperInATableCell_leavesTheOutput() {
+        // Revert-check: invalidateSerializedAncestors in removeSignatureContainer. In a body with
+        // no `<html>` or `<body>` tag, SwiftSoup wrote a table with no `<tbody>` as it was
+        // parsed, and the wrapper removed from its cell was still in the bubble.
+        let html = "<table><tr><td><div>Sounds good, see you at 3.</div>" +
+            "<div class=\"gmail_signature\">Jane Doe<br>CFO, Acme</div></td></tr></table>"
+        let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+        XCTAssertEqual(plainText(cleaned), "Sounds good, see you at 3.", cleaned ?? "")
+    }
+
     // MARK: - Signature container whose tail ends the message (debug package 2026-12-11)
 
     /// The shape of an Outlook reply from an insurance broker (observed in a debug package,
