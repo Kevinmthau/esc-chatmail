@@ -1057,6 +1057,51 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // A sync can save the conversation's line between the batch's read and its turn (here, the
+    // old text again, as a rollup after a label change on the same row writes it). The rollup
+    // in the turn reads the store as it is then, so its line is the one saved.
+    // Revert-check: the refresh of the context's objects in
+    // `ConversationLaunchRepairCoordinator.rollUpListLinesAndSave` (the store-trump save keeps
+    // the sync's line).
+    func testCoordinatorRepair_lineASyncSavesBeforeTheTurn_isRolledUpAgain() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let conversationID = conversation.objectID
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let applied = DerivedRowLog()
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { applied.messageIDs == ["001"] }
+        let sync = stack.newBackgroundContext()
+        try await sync.perform {
+            let stored = try XCTUnwrap(try sync.existingObject(with: conversationID) as? Conversation)
+            stored.snippet = "Written by a sync"
+            try sync.save()
+        }
+        await holderRelease.open()
+        await holder.value
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Keep this reply. Best, Alex")
+        XCTAssertEqual(conversation.snippet, "Keep this reply. Best, Alex")
+        withExtendedLifetime(repair) {}
+    }
+
     // The rows and the list line are one save, so nothing can leave the line behind its row: a
     // launch that ended between two saves, or a second save that failed, left it on the old text
     // for good, because the batch's checkpoint was persisted and its rewritten rows derive nothing

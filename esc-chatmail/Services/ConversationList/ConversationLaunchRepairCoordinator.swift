@@ -637,6 +637,15 @@ final class ConversationLaunchRepairCoordinator {
         guard await batchMayWrite(lease, for: request) else { return false }
         let conversationManager = conversationManager
         await context.perform {
+            // The batch read its rows and their conversations before the turn, and a sync can
+            // have saved either since (a rollup of the conversation, a label change on a row).
+            // Refreshed, keeping the batch's pending changes, the rollup reads them as the store
+            // has them now, and the save's store-trump policy has nothing older of this context's
+            // to set against them: unrefreshed, a sync's line saved in that gap won over this
+            // rollup's, and kept the old text until the conversation's next rollup.
+            for object in context.registeredObjects {
+                context.refresh(object, mergeChanges: true)
+            }
             conversationManager.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
         }
         return await Self.saveOffMainActor(context, using: storage.saveIfNeeded)
