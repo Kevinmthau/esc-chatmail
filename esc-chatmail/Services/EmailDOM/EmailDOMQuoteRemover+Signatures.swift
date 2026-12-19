@@ -155,6 +155,10 @@ extension EmailDOMQuoteRemover {
     /// alone and ends at the first element that is none of those: Exclaimer nests its tables
     /// directly, cell to table, so the nest is the signature, and a layout table further out,
     /// around a `<div>` that holds the signature beside the message's text, is not part of it.
+    ///
+    /// HONEST SCOPE: the 26 copies this was measured on were two senders' at one firm, so one
+    /// template. A template that writes the marker beside text, or in no table, gets nothing
+    /// from this rule, and its signature is left to the heuristic route as before.
     private static func exclaimerSignatureTable(around marker: Element) -> Element? {
         var current = marker.parent()
         while let element = current, !tableStructureTags.contains(element.tagNameNormal()) {
