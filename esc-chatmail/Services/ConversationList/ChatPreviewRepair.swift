@@ -71,7 +71,7 @@ struct ChatPreviewRepair {
         var changedMessageIDs: Set<String> = []
         /// The conversations whose list line was the text of a row this batch
         /// rewrote, and may now be its new text (`ListLine`). The coordinator
-        /// rolls them up after the cleanup-sensitive hold, in their turns.
+        /// rolls them up in their turns before the batch's save, in its context.
         var listLineConversationIDs: Set<NSManagedObjectID> = []
         /// Main scan: no rows remain after the cursor. Deferred retry: this
         /// batch is done with the last deferred conversation.
@@ -656,12 +656,14 @@ struct ChatPreviewRepair {
     /// `cleanedSnippet`, until another message arrived (debug package 2026-12-18: a signature
     /// the cleanup now removes stayed in the list). A conversation whose line is still the
     /// text the row gave it before the write, where the row is visible and its text changed,
-    /// is rolled up by the coordinator after the batch's hold, in the conversation's turn
-    /// (`ConversationLaunchRepairCoordinator.rollUpListLines`). A line a send or a sync wrote
-    /// is another row's and is left alone. Until the code review of PR 758 the apply step set
-    /// the line itself inside the cleanup-sensitive hold, which shares no key with a
-    /// conversation's turn: a sync rollup of a newer message saved between its read and its
-    /// save was overwritten with the older row's text.
+    /// is rolled up by the coordinator in the conversation's turn and saved with the batch
+    /// (`ConversationLaunchRepairCoordinator.saveChatPreviewBatch`). A line a send or a sync
+    /// wrote is another row's and is left alone. Either pass notes one: a blank preview the
+    /// backfill fills can change a row's list text too (`Message.conversationPreviewText`
+    /// falls back to it). Until the code review of PR 758 the apply step set the line itself
+    /// inside the cleanup-sensitive hold, which shares no key with a conversation's turn: a
+    /// sync rollup of a newer message saved between its read and its save was overwritten
+    /// with the older row's text.
     private struct ListLine {
         let conversationID: NSManagedObjectID
         let previousLine: String

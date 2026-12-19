@@ -1480,11 +1480,13 @@ extension EmailDOMQuoteRemover {
     /// "W: www.example.com"). Removed with the link it labels, it no longer reads as the
     /// suffix of a phone number before it on the same row ("D  212.555.0147   E", debug
     /// package 2026-12-18, numbers changed), which kept the row, and so the signature. The
-    /// label must stand apart from the link (a space, a colon or a period), so a link's own
-    /// letters never go. The look ahead for an address reads at most an address's 64-character
-    /// local part, so a line of labels and colons with no space is read in linear time.
+    /// label must stand apart from the link (a space, a colon, or a period and a space), so a
+    /// link's own letters never go: with a period alone, the "e." that opens
+    /// "e.smith@example.com" was read as a label (code review of PR 758). The look ahead for an
+    /// address reads at most an address's 64-character local part, so a line of labels and
+    /// colons with no space is read in linear time.
     private static let signatureLinkLabelPattern = try? NSRegularExpression(
-        pattern: #"(?<![\p{L}\p{N}])(?:e-?mail|e|w|web(?:site)?|url)(?:\s*[:.]\s*|\s+)(?=[^\s@]{1,64}@|https?://|www\.)"#,
+        pattern: #"(?<![\p{L}\p{N}])(?:e-?mail|e|w|web(?:site)?|url)(?:\s*:\s*|\s*\.\s+|\s+)(?=[^\s@]{1,64}@|https?://|www\.)"#,
         options: [.caseInsensitive]
     )
 
@@ -1499,7 +1501,8 @@ extension EmailDOMQuoteRemover {
     /// labels and stretches are each read once, and a row in linear time. A stretch back to the
     /// last link alone re-read the whole row for every label on a row of labels before
     /// something no link pattern takes ("e x@ e x@ …"), quadratically (code review of PR 758).
-    private static func removingSignatureLinkLabels(from text: String) -> String {
+    /// Internal for its tests.
+    static func removingSignatureLinkLabels(from text: String) -> String {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         guard let labels = signatureLinkLabelPattern?.matches(in: text, range: fullRange),
@@ -1539,7 +1542,10 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Contact tokens may have labels or a name, but must not swallow an authored instruction.
-    /// Keep the broader contact predicate unchanged for quote/header detection.
+    /// This is the narrow reading, for the trailing scans; quote/header detection reads the
+    /// broader `isContactSignatureLine`, which since 2026-12-18 takes a row of the company's
+    /// sites ("acme.com | acme.io", `isBareHostContactLine`) as it took a single site, so a
+    /// header block right below such a row is read as quoted history too.
     static func isTrailingSignatureContactLine(_ text: String) -> Bool {
         if isBareHostContactLine(text) { return true }
         guard isContactSignatureLine(text) else { return false }

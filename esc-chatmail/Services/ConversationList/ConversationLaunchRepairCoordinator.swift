@@ -489,9 +489,6 @@ final class ConversationLaunchRepairCoordinator {
             } else {
                 batch = nil
             }
-            if let batch, !batch.listLineConversationIDs.isEmpty {
-                await rollUpListLines(of: batch.listLineConversationIDs, lease: lease, request: request)
-            }
             var isComplete = false
             var isFinished = true
             if let batch {
@@ -578,7 +575,7 @@ final class ConversationLaunchRepairCoordinator {
         do {
             let batch = try await pass.repair.applyDerivation(derivation, in: context)
             guard !Task.isCancelled, await batchMayWrite(lease, for: request),
-                  await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
+                  await saveChatPreviewBatch(batch, in: context, lease: lease, request: request) else {
                 await context.perform { context.rollback() }
                 return nil
             }
@@ -604,48 +601,84 @@ final class ConversationLaunchRepairCoordinator {
         }
     }
 
-    /// Rolls up the conversations whose list line was the text of a row the batch rewrote
-    /// (`ChatPreviewRepair.Batch.listLineConversationIDs`), so the list shows the row's new
-    /// text without waiting for the conversation's next message. A rollup like any other:
-    /// in the conversations' turns, which every rollup takes, and after the cleanup-sensitive
-    /// hold, because the order is the gate, then the turn, and nothing asks for both in one
-    /// call. Until the code review of PR 758 the apply step set the line itself inside the
-    /// hold, which shares no key with a turn, so a sync rollup of a newer message that saved
-    /// between its read and its save was overwritten with the older row's text. The snapshot
-    /// alone (no title), on a context of its own, so every message is read as the store has
-    /// it now. Under the batch's lease, asked again before the save; a refusal or a failed
-    /// save leaves the line to the conversation's next rollup. The batch's checkpoint is
-    /// already persisted, so a launch that ends first leaves it there too.
-    private func rollUpListLines(
-        of conversationIDs: Set<NSManagedObjectID>,
+    /// The batch's save, made inside the cleanup-sensitive hold. A conversation whose list
+    /// line was the text of a row the batch rewrote (`ChatPreviewRepair.Batch.listLineConversationIDs`)
+    /// is rolled up first, in `context` and in the conversation's turn, so the rows and the
+    /// line are one save. The turn because every rollup takes one, and inside the hold because
+    /// the order is the gate, then the turn, as a send takes them (nothing here asks for both in
+    /// one call, and no turn holder asks for the gate). The snapshot alone (no title), over the
+    /// store's other messages and the batch's rewritten rows. Until the code review of PR 758
+    /// the apply step set the line itself, outside any turn, and then the line was rolled up
+    /// after the hold in a save of its own: a launch that ended, or a save that failed, between
+    /// the two left the line on the old text for good, because the batch's checkpoint was
+    /// already persisted and its rows, already rewritten, derive nothing again. A refusal in
+    /// the turn saves nothing, as before the save, and so does a cancellation: the turn's
+    /// operation runs in this task (`performThrowingConversationMutation`), where `cancel()`
+    /// reaches it, as it reaches the batch's apply (code review of PR 759: in the
+    /// non-throwing `performConversationMutation` it ran in a task of its own, and a batch
+    /// cancelled while it waited for a turn still saved and advanced its checkpoint).
+    private func saveChatPreviewBatch(
+        _ batch: ChatPreviewRepair.Batch,
+        in context: NSManagedObjectContext,
         lease: SyncRun,
         request: AccountWorkRequest
-    ) async {
-        await conversationMutationSerializer.performConversationMutation(conversationIDs: conversationIDs) { [self] in
-            await self.rollUpListLinesInTurn(of: conversationIDs, lease: lease, request: request)
+    ) async -> Bool {
+        let conversationIDs = batch.listLineConversationIDs
+        guard !conversationIDs.isEmpty else {
+            return await Self.saveOffMainActor(context, using: storage.saveIfNeeded)
+        }
+        do {
+            return try await conversationMutationSerializer.performThrowingConversationMutation(
+                conversationIDs: conversationIDs
+            ) { [self] in
+                await self.rollUpListLinesAndSave(of: conversationIDs, in: context, lease: lease, request: request)
+            }
+        } catch {
+            // Cancelled while queued for the turn (the only error the serializer throws here):
+            // nothing was saved, and the caller rolls the batch back.
+            return false
         }
     }
 
-    private func rollUpListLinesInTurn(
+    private func rollUpListLinesAndSave(
         of conversationIDs: Set<NSManagedObjectID>,
+        in context: NSManagedObjectContext,
         lease: SyncRun,
         request: AccountWorkRequest
-    ) async {
-        guard await batchMayWrite(lease, for: request) else { return }
-        let context = storage.makeBackgroundContext()
-        // Store-trump, as for the pass's other contexts: the turn keeps sync's rollups out, but
-        // not a merge's (`ConversationMerger` rolls up its winner under the cleanup-sensitive
-        // gate alone), which must win over the snapshot this read before it saved.
-        context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
+    ) async -> Bool {
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return false }
         let conversationManager = conversationManager
         await context.perform {
+            // The batch read its rows and their conversations before the turn, and a sync can
+            // have saved either since (a rollup of the conversation, a label change on a row).
+            // Refreshed, keeping the batch's pending changes, the rollup reads them as the store
+            // has them now, and the save's store-trump policy has nothing older of this context's
+            // to set against them: unrefreshed, a sync's line saved in that gap won over this
+            // rollup's, and kept the old text until the conversation's next rollup.
+            //
+            // The refresh keeps the batch's own changes too, and moves the snapshot the save
+            // checks them against, so a value a sync saved in that gap is put back over the
+            // batch's here, as the batch's compare-and-set (`ChatPreviewRepair.write`) and the
+            // store-trump save would have had it (code review of PR 759: ingest's newer preview
+            // or snippet was overwritten with the batch's older derivation).
+            var readBeforeTheTurn: [NSManagedObjectID: [String: Any]] = [:]
+            for object in context.updatedObjects {
+                readBeforeTheTurn[object.objectID] = object.committedValues(forKeys: Array(object.changedValues().keys))
+            }
+            for object in context.registeredObjects {
+                context.refresh(object, mergeChanges: true)
+            }
+            for object in context.updatedObjects {
+                guard let earlier = readBeforeTheTurn[object.objectID] else { continue }
+                for (key, stored) in object.committedValues(forKeys: Array(earlier.keys))
+                where !(stored as AnyObject).isEqual(earlier[key]) {
+                    object.setValue(stored is NSNull ? nil : stored, forKey: key)
+                }
+            }
             conversationManager.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
         }
-        guard await batchMayWrite(lease, for: request),
-              await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
-            await context.perform { context.rollback() }
-            return
-        }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return false }
+        return await Self.saveOffMainActor(context, using: storage.saveIfNeeded)
     }
 
     private func persistChatPreviewCheckpoint(

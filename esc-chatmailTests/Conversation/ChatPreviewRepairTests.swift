@@ -947,7 +947,7 @@ final class ChatPreviewRepairTests: XCTestCase {
     }
 
     // Revert-check: dropping `message.cleanedSnippet == row.seenCleanedSnippet` from `ChatPreviewRepair.write` overwrites the snippet ingest wrote while the batch was derived.
-    func testCoordinatorApply_keepsASnippetWrittenWhileTheBatchWasDerived() async throws {
+    func testCoordinatorApply_snippetWrittenDuringDerivation_isKept() async throws {
         let row = try message("001")
         row.cleanedSnippet = "Old snippet"
         try viewContext.save()
@@ -1011,13 +1011,15 @@ final class ChatPreviewRepairTests: XCTestCase {
     }
 
     // The list line is a rollup's, so it is written in the conversation's turn, as a sync's rollup
-    // is, after the batch's cleanup-sensitive hold, which shares no key with a turn (code review
-    // of PR 758: written by the apply step inside the hold, a sync rollup of a newer message saved
-    // between the step's read and its save was overwritten with the older row's text).
-    // Revert-check: `rollUpListLinesInTurn` called from `rollUpListLines` without
-    // `performConversationMutation` (the line moves while another mutation holds the turn).
-    // HONEST SCOPE: the revert is seen only if its rollup has run within the 300 ms the test
-    // gives it after the batch saved; with the turn taken, the assertion holds however long.
+    // is, never by the apply step on its own under the cleanup-sensitive hold, which shares no key
+    // with a turn (code review of PR 758: a sync rollup of a newer message saved between the step's
+    // read and its save was overwritten with the older row's text). The batch's save waits for the
+    // turn, line and rows together.
+    // Revert-check: `rollUpListLinesAndSave` called from `saveChatPreviewBatch` without
+    // `performThrowingConversationMutation` (the batch saves, line and all, while another
+    // mutation holds the turn).
+    // HONEST SCOPE: the revert is seen only if its save has run within the 300 ms the test gives it
+    // after the batch's rows were applied; with the turn taken, the assertions hold however long.
     func testCoordinatorRepair_listLineRollup_waitsForTheConversationsTurn() async throws {
         let row = try message("001")
         row.cleanedSnippet = "Old snippet"
@@ -1035,22 +1037,214 @@ final class ChatPreviewRepairTests: XCTestCase {
             }
         }
         await waitUntil { holderStarted.isSet }
+        let applied = DerivedRowLog()
         let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
 
         repair.repairPersistedChatPreviews()
-        await waitUntil {
-            self.viewContext.refreshAllObjects()
-            return row.cleanedSnippet == "Keep this reply. Best, Alex"
-        }
+        await waitUntil { applied.messageIDs == ["001"] }
         try await Task.sleep(nanoseconds: 300_000_000)
         viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Old snippet", "The batch saved while another mutation held the conversation's turn")
         XCTAssertEqual(conversation.snippet, "Old snippet", "The line moved while another mutation held the conversation's turn")
 
         await holderRelease.open()
         await holder.value
         await repair.waitForChatPreviewRepairCompletion()
         viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Keep this reply. Best, Alex")
         XCTAssertEqual(conversation.snippet, "Keep this reply. Best, Alex")
+        withExtendedLifetime(repair) {}
+    }
+
+    // A sync can save the conversation's line between the batch's read and its turn (here, the
+    // old text again, as a rollup after a label change on the same row writes it). The rollup
+    // in the turn reads the store as it is then, so its line is the one saved.
+    // Revert-check: the refresh of the context's objects in
+    // `ConversationLaunchRepairCoordinator.rollUpListLinesAndSave` (the store-trump save keeps
+    // the sync's line).
+    func testCoordinatorRepair_lineASyncSavesBeforeTheTurn_isRolledUpAgain() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let conversationID = conversation.objectID
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let applied = DerivedRowLog()
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { applied.messageIDs == ["001"] }
+        let sync = stack.newBackgroundContext()
+        try await sync.perform {
+            let stored = try XCTUnwrap(try sync.existingObject(with: conversationID) as? Conversation)
+            stored.snippet = "Written by a sync"
+            try sync.save()
+        }
+        await holderRelease.open()
+        await holder.value
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Keep this reply. Best, Alex")
+        XCTAssertEqual(conversation.snippet, "Keep this reply. Best, Alex")
+        withExtendedLifetime(repair) {}
+    }
+
+    // A preview or snippet a sync saves on a row between the batch's read and its turn wins over
+    // the batch's older derivation, as the batch's compare-and-set would have had it: the refresh
+    // before the rollup keeps the batch's change and moves the snapshot the save checks against.
+    // Revert-check: the loop that puts back what the store holds since the batch's read, in
+    // `ConversationLaunchRepairCoordinator.rollUpListLinesAndSave` (the row takes the batch's text).
+    func testCoordinatorRepair_rowTextASyncSavesBeforeTheTurn_isKept() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let rowID = row.objectID
+        let serializer = ConversationRollupMutationSerializer()
+        let conversationID = conversation.objectID
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let applied = DerivedRowLog()
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
+
+        repair.repairPersistedChatPreviews()
+        await waitUntil { applied.messageIDs == ["001"] }
+        let sync = stack.newBackgroundContext()
+        try await sync.perform {
+            let stored = try XCTUnwrap(try sync.existingObject(with: rowID) as? Message)
+            stored.cleanedSnippet = "Written by ingest"
+            stored.chatPreviewText = "Written by ingest"
+            try sync.save()
+        }
+        await holderRelease.open()
+        await holder.value
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Written by ingest")
+        XCTAssertEqual(row.chatPreviewText, "Written by ingest")
+        XCTAssertEqual(conversation.snippet, "Written by ingest")
+        withExtendedLifetime(repair) {}
+    }
+
+    // `cancel()` stops a batch waiting for a conversation's turn before its save, as it stops the
+    // batch's apply: nothing is saved and no checkpoint moves.
+    // Revert-check: `performConversationMutation` in place of `performThrowingConversationMutation`
+    // in `ConversationLaunchRepairCoordinator.saveChatPreviewBatch` (its operation runs in a task of
+    // its own, and the cancelled batch saves once the turn comes free).
+    // HONEST SCOPE: the revert is seen only if the batch has queued for the turn within the 300 ms
+    // the test gives it after its rows were applied; a cancellation that lands before then is
+    // stopped by the check before the save either way.
+    func testCoordinatorCancel_whileTheBatchWaitsForATurn_savesNothing() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let serializer = ConversationRollupMutationSerializer()
+        let conversationID = conversation.objectID
+        let holderStarted = TestFlag()
+        let holderRelease = ChatPreviewRepairGate()
+        let holder = Task {
+            await serializer.performConversationMutation(conversationIDs: [conversationID]) {
+                holderStarted.set()
+                await holderRelease.wait()
+            }
+        }
+        await waitUntil { holderStarted.isSet }
+        let applied = DerivedRowLog()
+        let repair = coordinator(serializer: serializer)
+        repair.chatPreviewRepairDidApplyRow = { applied.append($0) }
+
+        repair.repairPersistedChatPreviews()
+        // `cancel()` drops the worker from the coordinator's task manager, so the join handle is
+        // taken first.
+        let worker = Task { await repair.waitForChatPreviewRepairCompletion() }
+        await waitUntil { applied.messageIDs == ["001"] }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        repair.cancel()
+        await holderRelease.open()
+        await holder.value
+        await worker.value
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Old snippet")
+        XCTAssertEqual(conversation.snippet, "Old snippet")
+        XCTAssertNil(flags.string(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairCheckpointKey))
+        XCTAssertFalse(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        withExtendedLifetime(repair) {}
+    }
+
+    // The rows and the list line are one save, so nothing can leave the line behind its row: a
+    // launch that ended between two saves, or a second save that failed, left it on the old text
+    // for good, because the batch's checkpoint was persisted and its rewritten rows derive nothing
+    // again (code review of PR 758).
+    // Revert-check: the line rolled up after the hold in a save of its own, as
+    // `ConversationLaunchRepairCoordinator` did at a24e6e537 (with every save after the first
+    // failing, the row is rewritten and the line is not).
+    func testCoordinatorRepair_listLine_isSavedWithItsRow() async throws {
+        let row = try message("001")
+        row.cleanedSnippet = "Old snippet"
+        let conversation = try XCTUnwrap(row.conversation)
+        conversation.snippet = "Old snippet"
+        try viewContext.save()
+        let seam = LockedSaveSeam(stack: stack)
+        seam.failSaves(fromAttempt: 2)
+        let repair = coordinator(saveSeam: seam)
+
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertEqual(row.cleanedSnippet, "Keep this reply. Best, Alex", "Precondition: the batch saved")
+        XCTAssertEqual(conversation.snippet, "Keep this reply. Best, Alex")
+        withExtendedLifetime(repair) {}
+    }
+
+    // A preview the blank backfill fills is a row's list text where the row has no cleaned snippet
+    // (`Message.conversationPreviewText` takes it before Gmail's snippet), so that pass notes a
+    // list line too.
+    // Revert-check: the `listLineConversationIDs` insert in `ChatPreviewRepair.write` (the line
+    // stays Gmail's snippet).
+    func testCoordinatorBlankBackfill_listLine_followsTheFilledPreview() async throws {
+        let sent = try blankMessage("001", storedHTML: false)
+        sent.isFromMe = true
+        sent.bodyText = "Sent body text."
+        sent.snippet = "Gmail's snippet"
+        let conversation = try XCTUnwrap(sent.conversation)
+        conversation.snippet = "Gmail's snippet"
+        try viewContext.save()
+        let repair = coordinator()
+
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+
+        viewContext.refreshAllObjects()
+        XCTAssertNotNil(sent.chatPreviewText, "Precondition: the backfill filled the preview")
+        XCTAssertNotEqual(conversation.snippet, "Gmail's snippet")
+        XCTAssertEqual(conversation.snippet, sent.conversationPreviewText)
         withExtendedLifetime(repair) {}
     }
 

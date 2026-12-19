@@ -233,6 +233,27 @@ actor ConversationRollupMutationSerializer {
         )
     }
 
+    /// `performConversationMutation` for a caller that must stop on its own cancellation: the
+    /// operation runs in the caller's task, so a cancellation reaches it, and a caller cancelled
+    /// while queued gets `CancellationError` and the operation never runs. The chat-preview
+    /// repair's batch save takes it inside the cleanup-sensitive gate (gate, then turn, as a
+    /// send does), and `cancel()` must stop that save as it stops the batch's apply.
+    func performThrowingConversationMutation<Value: Sendable>(
+        conversationIDs: Set<NSManagedObjectID>,
+        onEnqueued: (@Sendable () async -> Void)? = nil,
+        fileID: StaticString = #fileID,
+        line: UInt = #line,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await performThrowing(
+            conversationKeys: Self.conversationKeys(for: conversationIDs),
+            onEnqueued: onEnqueued,
+            fileID: fileID,
+            line: line,
+            operation: operation
+        )
+    }
+
     func performCleanupSensitiveMutation<Value: Sendable>(
         onEnqueued: (@Sendable () async -> Void)? = nil,
         fileID: StaticString = #fileID,
