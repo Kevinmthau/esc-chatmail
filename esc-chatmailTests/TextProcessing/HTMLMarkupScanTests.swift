@@ -81,7 +81,7 @@ final class HTMLMarkupScanTests: XCTestCase {
 
     /// The regex `HTMLMarkupScan.removingHiddenElements` replaced.
     private static let hiddenElementRegex = try? NSRegularExpression(
-        pattern: "<([a-zA-Z0-9]+)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0|font-size\\s*:\\s*0)[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
+        pattern: "<([a-zA-Z0-9]+)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0)[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
         options: [.caseInsensitive]
     )
 
@@ -123,6 +123,22 @@ final class HTMLMarkupScanTests: XCTestCase {
         for html in shapes {
             XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), Self.replacing(regex, in: html, with: ""), html)
         }
+    }
+
+    /// A `font-size:0` wrapper is no hidden element: table templates set the size again on
+    /// what it holds (an Exclaimer signature's rows, debug package 2026-12-19).
+    /// Revert-check: `font-size:0` out of `HiddenElementRule.snippet`'s declarations (with it
+    /// each wrapper goes through the first `</tr>` after it, the sized row inside included).
+    func testHiddenElements_zeroFontSizeWrapperAroundSizedRows_isLeftInPlace() {
+        let html = "<table style=\"font-size:1px;\"><tr style=\"font-size:0;\"><td><table>" +
+            "<tr style=\"font-size:13.33px;\"><td>Avery Fenwick</td></tr></table></td></tr>" +
+            "<tr style=\"font-size:13.33px;\"><td>Director</td></tr></table>"
+        XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), html)
+        // The declarations that do hide an element still do.
+        XCTAssertEqual(
+            HTMLMarkupScan.removingHiddenElements(from: "<div style=\"display:none;font-size:0\">Preheader</div>Hello"),
+            "Hello"
+        )
     }
 
     /// `HTMLMeaningfulContentChecker`'s three hidden-element regexes, which

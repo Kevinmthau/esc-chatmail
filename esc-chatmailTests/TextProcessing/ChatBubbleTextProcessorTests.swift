@@ -231,6 +231,26 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
         XCTAssertFalse(result.mainText?.contains("Are you free for lunch tomorrow?") ?? true)
     }
 
+    /// An Outlook reply ending in an Exclaimer signature (debug package 2026-12-19, names and
+    /// numbers changed): the bubble is the reply, and so is the conversation list's line.
+    /// Revert-check: `EmailDOMQuoteRemover.removeExclaimerSignatures` for the bubble (it is
+    /// `ExclaimerSignatureFixture.leakedChatText`), and `font-size:0` out of
+    /// `HiddenElementRule.snippet` for the list line (it is `leakedSnippet`). The list line
+    /// needs only the second: with the rows whole, the plain-text signature pass that the
+    /// snippet runs after the HTML one removes them without the Exclaimer rule.
+    func testChatBubbleTextProcessor_exclaimerSignatureBelowReply_bubbleAndListLineAreTheReply() {
+        let result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
+            from: ExclaimerSignatureFixture.html,
+            classifyRichContent: true
+        )
+        XCTAssertEqual(result.mainText, ExclaimerSignatureFixture.expectedChatText)
+        XCTAssertFalse(result.hasRichContent, "two lines of reply are a text bubble, with or without the signature's tables")
+        XCTAssertEqual(
+            MessageProcessor.deriveHTMLCleanedSnippet(from: ExclaimerSignatureFixture.html),
+            ExclaimerSignatureFixture.expectedSnippet
+        )
+    }
+
     func testChatBubbleTextProcessor_htmlDiagram_preservesSignatureLikeText() {
         let html = """
         <p>Project organization:</p><svg><text>Best,</text>

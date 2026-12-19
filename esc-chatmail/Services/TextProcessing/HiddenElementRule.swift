@@ -47,11 +47,21 @@ struct HiddenElementRule {
     let attribute: Attribute
 
     /// `MessageProcessor.prepareHTMLForSnippet`'s rule:
-    /// `<([a-zA-Z0-9]+)\b[^>]*style\s*=\s*['"][^'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all|max-height\s*:\s*0|opacity\s*:\s*0|font-size\s*:\s*0)[^'"]*['"][^>]*>[\s\S]*?</\1>`.
+    /// `<([a-zA-Z0-9]+)\b[^>]*style\s*=\s*['"][^'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all|max-height\s*:\s*0|opacity\s*:\s*0)[^'"]*['"][^>]*>[\s\S]*?</\1>`.
+    ///
+    /// Not `font-size:0`, which it held until 2026-12-19: table templates put it on visible
+    /// wrappers and set the size again on what is inside (`meaningfulContentRules` leaves it
+    /// out for the same reason). A generated signature's rows wrapped that way were removed
+    /// through the first `</tr>` after each wrapper, and the two rows left ran together in
+    /// the conversation list as "…provide feedback. DirectorNorthwind Capital Markets"
+    /// (debug package 2026-12-19, names changed), past the signature passes, which no longer
+    /// saw a signature. HONEST SCOPE: a preheader hidden by `font-size:0` alone now reaches
+    /// the list line. How many do is not measured; the preheader snippets in wide use also
+    /// set `display:none`, `max-height:0` or `opacity:0`, which still hide them.
     static let snippet = HiddenElementRule(
         elementStart: "<([a-zA-Z0-9]+)\\b",
         quotedWord: "style",
-        declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0|font-size\\s*:\\s*0"
+        declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0"
     )
 
     /// `HTMLMeaningfulContentChecker`'s three rules, in its order: an explicit

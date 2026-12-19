@@ -4,8 +4,8 @@ import SwiftSoup
 // Signature removal — two coupled passes that share sign-off / name-line
 // detection, so they live in one file:
 //   1. Signature wrappers — remove gmail_signature / ms-outlook-signature /
-//      .signature containers and WiseStamp's marker-closed tables, preserving a
-//      bare sign-off (+ name) line.
+//      .signature containers, WiseStamp's marker-closed tables and the tables
+//      around Exclaimer's marker, preserving a bare sign-off (+ name) line.
 //   2. Signature text markers — truncate at "Sent from my iPhone" / "Sent from
 //      Outlook", confidentiality / wire-fraud boilerplate, and trailing
 //      contact-card signatures detected heuristically.
@@ -42,6 +42,7 @@ extension EmailDOMQuoteRemover {
             }
         }
         try removeWiseStampSignatures(in: document)
+        try removeExclaimerSignatures(in: document)
     }
 
     private static func removeSignatureContainer(_ element: Element, in document: Document) throws {
@@ -49,6 +50,8 @@ extension EmailDOMQuoteRemover {
         if replacement.isEmpty {
             replacement = preservedNameAfterOutsideSignOffHTML(forSignatureElement: element, in: document)
         }
+        // A wrapper inside a table's cell is otherwise still in the table's output.
+        try invalidateSerializedAncestors(of: element)
         if replacement.isEmpty {
             try element.remove()
         } else {
@@ -100,6 +103,82 @@ extension EmailDOMQuoteRemover {
               row.children().array().filter({ ["td", "th"].contains($0.tagNameNormal()) }).count == 1 else { return false }
         let text = ((try? cell.text()) ?? "").replacingOccurrences(of: "\u{00a0}", with: " ")
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: - Exclaimer signatures
+
+    /// Exclaimer (a signature manager for Microsoft 365 and Google Workspace) has no wrapper
+    /// class either. Inside the signature it renders it writes one span set in
+    /// `font-family:remialcxesans` ("exclaimer" backwards), 1px and white, in a table cell of
+    /// its own, holding zero-width spaces and spans that name the template and its zones and
+    /// nothing a reader sees. Observed in a debug package (2026-12-19): an Outlook reply whose
+    /// signature (name, title, firm, street, city, two phones and an address) stayed in the
+    /// bubble under two lines of reply. It opens with no sign-off, and the generator lays each
+    /// field out in a cell of its own ("Fort Wayne," | "IN" | "46802", "T" | "+1 212 …", names
+    /// and numbers changed), which the heuristic route reads as a line each: "Fort Wayne," and
+    /// "46802" are neither a contact nor a name row, so the walk up from the last line ended
+    /// there. That thread held 26 copies of the marker from two senders, each alone in its
+    /// cell (clients that quote the message put a `<p>` or a `<div>` around it) inside five to
+    /// seven directly nested tables that held the signature and nothing else.
+    private static let exclaimerMarkerStylePattern = try? NSRegularExpression(
+        pattern: #"(?:^|;)\s*font-family\s*:\s*['"]?remialcxesans(?![\p{L}\p{N}_-])"#, options: [.caseInsensitive]
+    )
+
+    private static let tableStructureTags: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "td", "th"]
+
+    /// Removes the nest of tables an Exclaimer marker sits in, as the wrapper route removes a
+    /// wrapper (a sign-off and name the author typed just above it are kept). A nest that
+    /// holds the text the message opens with is left alone: that text is the author's.
+    private static func removeExclaimerSignatures(in document: Document) throws {
+        let markers = try document.select("[style*=remialcxesans]").array().filter {
+            matchesPattern(exclaimerMarkerStylePattern, in: (try? $0.attr("style")) ?? "")
+        }
+        guard !markers.isEmpty, let body = document.body() else { return }
+        // Read once, before any table is removed.
+        let opening = firstVisibleTextNode(in: body)
+        for marker in markers {
+            // A marker inside a table an earlier marker already removed is gone with it.
+            guard signatureAncestor(of: marker, tags: ["body"]) != nil,
+                  let table = exclaimerSignatureTable(around: marker),
+                  !holds(table, opening) else { continue }
+            try removeSignatureContainer(table, in: document)
+        }
+    }
+
+    /// The outermost table of the unbroken nest of tables around `marker`, or nil where the
+    /// marker is not the whole of a table cell.
+    ///
+    /// The marker's cell is the first table element above it and holds no visible text, so
+    /// text set in a font of that name, or a marker a sender pasted into a cell beside their
+    /// own words, claims nothing; a signature of plain lines has no cell, and the heuristic
+    /// route still reads it. From that cell the climb passes tables, sections, rows and cells
+    /// alone and ends at the first element that is none of those: Exclaimer nests its tables
+    /// directly, cell to table, so the nest is the signature, and a layout table further out,
+    /// around a `<div>` that holds the signature beside the message's text, is not part of it.
+    private static func exclaimerSignatureTable(around marker: Element) -> Element? {
+        var current = marker.parent()
+        while let element = current, !tableStructureTags.contains(element.tagNameNormal()) {
+            guard element.tagNameNormal() != "body" else { return nil }
+            current = element.parent()
+        }
+        guard let cell = current, ["td", "th"].contains(cell.tagNameNormal()),
+              firstVisibleTextNode(in: cell) == nil else { return nil }
+        var outermost: Element?
+        while let element = current, tableStructureTags.contains(element.tagNameNormal()) {
+            if element.tagNameNormal() == "table" { outermost = element }
+            current = element.parent()
+        }
+        return outermost
+    }
+
+    /// Whether `text` is inside `element`.
+    private static func holds(_ element: Element, _ text: TextNode?) -> Bool {
+        var current = text?.parent() as? Element
+        while let ancestor = current {
+            if ancestor === element { return true }
+            current = ancestor.parent()
+        }
+        return false
     }
 
     /// Vendor wrappers often start at the name while the author typed the sign-off
@@ -1374,16 +1453,11 @@ extension EmailDOMQuoteRemover {
                 allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound
             ) { return }
         }
-        // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes.
-        // Reassigning the unchanged tag invalidates that snapshot without changing markup or attributes.
+        // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes
+        // (`invalidateSerializedAncestors`).
         var invalidatedAncestors = Set<ObjectIdentifier>()
         for line in lines[start...end] {
-            var ancestor = line.element.parent()
-            while let element = ancestor, element.tagNameNormal() != "body" {
-                guard invalidatedAncestors.insert(ObjectIdentifier(element)).inserted else { break }
-                try element.tagName(element.tagName())
-                ancestor = element.parent()
-            }
+            try invalidateSerializedAncestors(of: line.element, visited: &invalidatedAncestors)
         }
         let hasPrefix = lines[..<start].contains { $0.element === first.element && !$0.text.isEmpty } ||
             hasMediaBeforeSignature(first.startTextNode, in: first.element)

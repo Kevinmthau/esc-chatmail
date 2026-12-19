@@ -390,6 +390,39 @@ extension EmailDOMQuoteRemover {
         try element.remove()
     }
 
+    /// Makes SwiftSoup write `node`'s ancestors out from the tree, not from the text it parsed.
+    ///
+    /// With pretty printing off, SwiftSoup (2.13.5) writes an element it holds to be unchanged
+    /// as the bytes it was parsed from, and a change does not always reach the ancestors that
+    /// say so. Measured 2026-12-19: in a body with no `<html>` or `<body>` tag, a node removed
+    /// below a `<table>` written without a `<tbody>` was still in that table's output (a
+    /// `div.gmail_signature` taken out of a table cell stayed in the bubble); with a `<tbody>`
+    /// written out, the same removal showed. Reassigning an element's own tag marks that
+    /// element as changed, so every ancestor is marked in turn, up to the body.
+    ///
+    /// Call it before removing `node` or changing what is below it, while `node` still has its
+    /// parent. `visited` lets a caller that changes many nodes walk each ancestor once.
+    ///
+    /// HONEST SCOPE: only the signature paths call it (`removeSignatureLines`,
+    /// `removeSignatureContainer`). Measured the same day and not changed here: a quote
+    /// container, a quote or signature text marker and a legal disclaimer cut out from below
+    /// such a table (`truncateAtTextNode`, `removeFromHereForward`, `removeQuotedContainers`)
+    /// are still in its output. Any other code that parses, removes and writes out the same
+    /// way needs the same check.
+    static func invalidateSerializedAncestors(of node: Node, visited: inout Set<ObjectIdentifier>) throws {
+        var ancestor = node.parent() as? Element
+        while let element = ancestor, element.tagNameNormal() != "body" {
+            guard visited.insert(ObjectIdentifier(element)).inserted else { break }
+            try element.tagName(element.tagName())
+            ancestor = element.parent()
+        }
+    }
+
+    static func invalidateSerializedAncestors(of node: Node) throws {
+        var visited = Set<ObjectIdentifier>()
+        try invalidateSerializedAncestors(of: node, visited: &visited)
+    }
+
     private static func removeAllSiblingsAfter(_ node: Node) throws {
         guard let parent = node.parent() as? Element else { return }
         var found = false
