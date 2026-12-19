@@ -1743,12 +1743,26 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
             XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine(notRow), notRow)
         }
         for row in ["D\u{A0} 212.555.0147\u{A0}\u{A0} E\u{A0} AFENWICK@NWRG.COM", "T 415-555-1212 W www.example.com",
-                    "415-555-1212 Email: jane@example.test"] {
+                    "415-555-1212 Email: jane@example.test", "T 415-555-1212 W www.example.com E jane@example.test"] {
             XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), row)
         }
-        for prose in ["Please write to jane@example.test", "Call 415-555-1212 then email jane@example.test"] {
+        for prose in ["Please write to jane@example.test", "Call 415-555-1212 then email jane@example.test",
+                      "Please email jane@example.test", "To RSVP, email jane@example.test",
+                      "Questions: email help@acme.com", "Write to jane@example.test or email help@acme.com"] {
             XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine(prose), prose)
         }
+    }
+
+    // Revert-check: the stretch test in EmailDOMQuoteRemover.removingSignatureLinkLabels (with every
+    // label taken off, the RSVP line reads as "To RSVP" and an address, a contact row, and goes with
+    // the signature below it).
+    func testTrailingContactSignature_labeledAddressInTheAuthorsInstruction_isKept() throws {
+        let html = """
+        <p>The party is Saturday.</p><p>To RSVP, email jane@example.test</p>
+        <p>John Smith</p><p>Event Director</p><p>(415) 555-1212</p><p>john@acme.com</p>
+        """
+        let text = plainText(try trailingContactHTML(html))
+        XCTAssertTrue(text.contains("To RSVP, email jane@example.test"), text)
     }
 
     // An Outlook signature all in capitals, opened by no sign-off (debug package 2026-12-18, names

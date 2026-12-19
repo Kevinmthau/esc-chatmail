@@ -1488,14 +1488,57 @@ extension EmailDOMQuoteRemover {
         options: [.caseInsensitive]
     )
 
+    /// The line with each `signatureLinkLabelPattern` label taken off where the words before it
+    /// are contact text: its stretch of the row, back to a separator, the end of the link before
+    /// it or the line's start, is empty or is itself a phone, postal or city row ("D 212.555.0147
+    /// E addr"). A label after anything else stays, so the words before it are read with it:
+    /// taken off everywhere, "Please email jane@example.test", "To RSVP, email …" and
+    /// "Questions: email …" left a capitalized word that read as a name, and the author's
+    /// instruction went with the signature (code review of PR 758). Separators, link ends and
+    /// labels are each walked once in order, and each stretch is read once, so a row is read in
+    /// linear time.
+    private static func removingSignatureLinkLabels(from text: String) -> String {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        guard let labels = signatureLinkLabelPattern?.matches(in: text, range: fullRange),
+              !labels.isEmpty else { return text }
+        let linkEnds = [signatureEmailPattern, signatureURLPattern].compactMap { $0 }
+            .flatMap { $0.matches(in: text, range: fullRange) }
+            .map { NSMaxRange($0.range) }
+            .sorted()
+        let separatorUnits = Set("|•│┃¦".utf16)
+        let stretchPunctuation = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>()[]:;,."))
+        var result = ""
+        var copiedUpTo = 0
+        var stretchStart = 0
+        var scannedUpTo = 0
+        var linkIndex = 0
+        for label in labels {
+            let labelStart = label.range.location
+            while scannedUpTo < labelStart {
+                if separatorUnits.contains(nsText.character(at: scannedUpTo)) { stretchStart = scannedUpTo + 1 }
+                scannedUpTo += 1
+            }
+            while linkIndex < linkEnds.count, linkEnds[linkIndex] <= labelStart {
+                stretchStart = max(stretchStart, linkEnds[linkIndex])
+                linkIndex += 1
+            }
+            let stretch = nsText.substring(with: NSRange(location: stretchStart, length: labelStart - stretchStart))
+                .trimmingCharacters(in: stretchPunctuation)
+            guard stretch.isEmpty || isSignaturePhoneLine(stretch) || isSignaturePostalLine(stretch) ||
+                matchesEntireLine(signatureCityStateZipPattern, text: stretch) else { continue }
+            result += nsText.substring(with: NSRange(location: copiedUpTo, length: labelStart - copiedUpTo))
+            copiedUpTo = NSMaxRange(label.range)
+        }
+        return result + nsText.substring(from: copiedUpTo)
+    }
+
     /// Contact tokens may have labels or a name, but must not swallow an authored instruction.
     /// Keep the broader contact predicate unchanged for quote/header detection.
     static func isTrailingSignatureContactLine(_ text: String) -> Bool {
         if isBareHostContactLine(text) { return true }
         guard isContactSignatureLine(text) else { return false }
-        var remainder = signatureLinkLabelPattern?.stringByReplacingMatches(
-            in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: ""
-        ) ?? text
+        var remainder = removingSignatureLinkLabels(from: text)
         var hasLink = false
         for pattern in [signatureEmailPattern, signatureURLPattern].compactMap({ $0 }) {
             let range = NSRange(location: 0, length: remainder.utf16.count)
