@@ -489,6 +489,9 @@ final class ConversationLaunchRepairCoordinator {
             } else {
                 batch = nil
             }
+            if let batch, !batch.listLineConversationIDs.isEmpty {
+                await rollUpListLines(of: batch.listLineConversationIDs, lease: lease, request: request)
+            }
             var isComplete = false
             var isFinished = true
             if let batch {
@@ -598,6 +601,46 @@ final class ConversationLaunchRepairCoordinator {
             await context.perform { context.rollback() }
             Log.error("Chat preview repair will retry after an incomplete batch", category: .conversation, error: error)
             return nil
+        }
+    }
+
+    /// Rolls up the conversations whose list line was the text of a row the batch rewrote
+    /// (`ChatPreviewRepair.Batch.listLineConversationIDs`), so the list shows the row's new
+    /// text without waiting for the conversation's next message. A rollup like any other:
+    /// in the conversations' turns, which every rollup takes, and after the cleanup-sensitive
+    /// hold, because the order is the gate, then the turn, and nothing asks for both in one
+    /// call. Until the code review of PR 758 the apply step set the line itself inside the
+    /// hold, which shares no key with a turn, so a sync rollup of a newer message that saved
+    /// between its read and its save was overwritten with the older row's text. The snapshot
+    /// alone (no title), on a context of its own, so every message is read as the store has
+    /// it now. Under the batch's lease, asked again before the save; a refusal or a failed
+    /// save leaves the line to the conversation's next rollup. The batch's checkpoint is
+    /// already persisted, so a launch that ends first leaves it there too.
+    private func rollUpListLines(
+        of conversationIDs: Set<NSManagedObjectID>,
+        lease: SyncRun,
+        request: AccountWorkRequest
+    ) async {
+        await conversationMutationSerializer.performConversationMutation(conversationIDs: conversationIDs) { [self] in
+            await self.rollUpListLinesInTurn(of: conversationIDs, lease: lease, request: request)
+        }
+    }
+
+    private func rollUpListLinesInTurn(
+        of conversationIDs: Set<NSManagedObjectID>,
+        lease: SyncRun,
+        request: AccountWorkRequest
+    ) async {
+        guard await batchMayWrite(lease, for: request) else { return }
+        let context = storage.makeBackgroundContext()
+        let conversationManager = conversationManager
+        await context.perform {
+            conversationManager.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
+        }
+        guard await batchMayWrite(lease, for: request),
+              await Self.saveOffMainActor(context, using: storage.saveIfNeeded) else {
+            await context.perform { context.rollback() }
+            return
         }
     }
 

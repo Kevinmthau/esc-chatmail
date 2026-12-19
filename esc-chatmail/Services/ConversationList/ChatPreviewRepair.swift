@@ -3,8 +3,8 @@ import Foundation
 import os
 
 /// Rewrites persisted `Message.chatPreviewText` in ID-ordered batches, and with
-/// it, in the re-derivation pass, `Message.cleanedSnippet`, the list's text,
-/// which a conversation whose list line is the row's follows (`ListLineFollow`).
+/// it, in the re-derivation pass, `Message.cleanedSnippet`, the list's text; a
+/// conversation whose list line was the row's is rolled up after (`ListLine`).
 /// The caller owns the account lease, pending-send serialization, save, and durable
 /// cursor checkpoint. A batch is derived with no gate held (`deriveNextBatch`)
 /// and applied inside the cleanup-sensitive gate (`applyDerivation`), which
@@ -69,6 +69,10 @@ struct ChatPreviewRepair {
         /// Main scan only: the scan cursor.
         var lastMessageID: String?
         var changedMessageIDs: Set<String> = []
+        /// The conversations whose list line was the text of a row this batch
+        /// rewrote, and may now be its new text (`ListLine`). The coordinator
+        /// rolls them up after the cleanup-sensitive hold, in their turns.
+        var listLineConversationIDs: Set<NSManagedObjectID> = []
         /// Main scan: no rows remain after the cursor. Deferred retry: this
         /// batch is done with the last deferred conversation.
         var didDrain = false
@@ -627,7 +631,7 @@ struct ChatPreviewRepair {
     /// Compare-and-set: writes `row`'s derived preview only where the row still
     /// holds the preview the derive step saw, and its derived snippet only where
     /// the row still holds that snippet, each on its own. A conversation whose
-    /// list line is this row's follows it (`ListLineFollow`).
+    /// list line was this row's text is noted for a rollup (`ListLine`).
     private static func write(
         _ row: Derivation.Row,
         to message: Message,
@@ -636,28 +640,30 @@ struct ChatPreviewRepair {
         let writesPreview = row.derivedPreview != nil && message.chatPreviewText == row.seenPreview
         let writesSnippet = row.derivedCleanedSnippet != nil && message.cleanedSnippet == row.seenCleanedSnippet
         guard writesPreview || writesSnippet else { return }
-        let listLine = ListLineFollow(before: message)
+        let listLine = ListLine(before: message)
         if writesPreview { message.chatPreviewText = row.derivedPreview }
         if writesSnippet { message.cleanedSnippet = row.derivedCleanedSnippet }
         batch.changedMessageIDs.insert(message.id)
-        listLine?.follow(message)
+        if let conversationID = listLine?.conversationToRollUp(after: message) {
+            batch.listLineConversationIDs.insert(conversationID)
+        }
     }
 
     /// A conversation's list line (`Conversation.snippet`) is the newest visible message's
     /// `conversationPreviewText` whose text is not blank (`ConversationRollupSnapshot`), set
     /// by the rollups sync runs on messages it writes. A row the repair rewrites is not one
-    /// of those, so without this its conversation went on showing the old text, the list
-    /// preferring `cleanedSnippet`, until another message arrived (debug package 2026-12-18:
-    /// a signature the cleanup now removes stayed in the list). The line follows the row only
-    /// where it is still the text the row gave it before the write, the row is visible, and
-    /// no visible message of the conversation is newer: then the row is the rollup's choice
-    /// before and after (its date is unchanged and its text not blank), and any other line,
-    /// one a send or a sync wrote, is left alone. A newer visible message whose text is blank
-    /// also leaves the line, for the next rollup. Not a rollup: nothing else of the
-    /// conversation is read or written, so no rollup turn is taken (the batch holds the
-    /// cleanup-sensitive gate, and a turn holder never asks for the gate).
-    private struct ListLineFollow {
-        let conversation: Conversation
+    /// of those, so its conversation went on showing the old text, the list preferring
+    /// `cleanedSnippet`, until another message arrived (debug package 2026-12-18: a signature
+    /// the cleanup now removes stayed in the list). A conversation whose line is still the
+    /// text the row gave it before the write, where the row is visible and its text changed,
+    /// is rolled up by the coordinator after the batch's hold, in the conversation's turn
+    /// (`ConversationLaunchRepairCoordinator.rollUpListLines`). A line a send or a sync wrote
+    /// is another row's and is left alone. Until the code review of PR 758 the apply step set
+    /// the line itself inside the cleanup-sensitive hold, which shares no key with a
+    /// conversation's turn: a sync rollup of a newer message saved between its read and its
+    /// save was overwritten with the older row's text.
+    private struct ListLine {
+        let conversationID: NSManagedObjectID
         let previousLine: String
 
         /// Nil where the conversation's line cannot be this row's: no conversation, a
@@ -667,31 +673,15 @@ struct ChatPreviewRepair {
                   let line = MessagePreviewText.nonEmpty(conversation.snippet),
                   message.systemLabelIDs.isDisjoint(with: MessagePersister.excludedMailboxLabelIDs),
                   message.conversationPreviewText == line else { return nil }
-            self.conversation = conversation
+            conversationID = conversation.objectID
             previousLine = line
         }
 
-        func follow(_ message: Message) {
-            guard let line = MessagePreviewText.nonEmpty(message.conversationPreviewText), line != previousLine,
-                  let context = message.managedObjectContext else { return }
-            let newer = NSFetchRequest<NSManagedObjectID>(entityName: "Message")
-            newer.resultType = .managedObjectIDResultType
-            newer.fetchLimit = 1
-            newer.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-                MessagePredicates.visibleInChat(conversationObjectID: conversation.objectID),
-                NSPredicate(
-                    format: "internalDate > %@ OR (internalDate == %@ AND id > %@)",
-                    message.internalDate as NSDate, message.internalDate as NSDate, message.id
-                )
-            ])
-            do {
-                guard try context.count(for: newer) == 0 else { return }
-            } catch {
-                // A failed read is never "no newer message": the line waits for a rollup.
-                Log.error("Chat preview repair left a list line after a failed read", category: .conversation, error: error)
-                return
-            }
-            conversation.snippet = line
+        /// The conversation to roll up, where the row's text has changed and is not blank.
+        func conversationToRollUp(after message: Message) -> NSManagedObjectID? {
+            guard let line = MessagePreviewText.nonEmpty(message.conversationPreviewText),
+                  line != previousLine else { return nil }
+            return conversationID
         }
     }
 
