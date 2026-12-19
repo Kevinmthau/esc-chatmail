@@ -612,7 +612,11 @@ final class ConversationLaunchRepairCoordinator {
     /// after the hold in a save of its own: a launch that ended, or a save that failed, between
     /// the two left the line on the old text for good, because the batch's checkpoint was
     /// already persisted and its rows, already rewritten, derive nothing again. A refusal in
-    /// the turn saves nothing, as before the save.
+    /// the turn saves nothing, as before the save, and so does a cancellation: the turn's
+    /// operation runs in this task (`performThrowingConversationMutation`), where `cancel()`
+    /// reaches it, as it reaches the batch's apply (code review of PR 759: in the
+    /// non-throwing `performConversationMutation` it ran in a task of its own, and a batch
+    /// cancelled while it waited for a turn still saved and advanced its checkpoint).
     private func saveChatPreviewBatch(
         _ batch: ChatPreviewRepair.Batch,
         in context: NSManagedObjectContext,
@@ -623,8 +627,16 @@ final class ConversationLaunchRepairCoordinator {
         guard !conversationIDs.isEmpty else {
             return await Self.saveOffMainActor(context, using: storage.saveIfNeeded)
         }
-        return await conversationMutationSerializer.performConversationMutation(conversationIDs: conversationIDs) { [self] in
-            await self.rollUpListLinesAndSave(of: conversationIDs, in: context, lease: lease, request: request)
+        do {
+            return try await conversationMutationSerializer.performThrowingConversationMutation(
+                conversationIDs: conversationIDs
+            ) { [self] in
+                await self.rollUpListLinesAndSave(of: conversationIDs, in: context, lease: lease, request: request)
+            }
+        } catch {
+            // Cancelled while queued for the turn (the only error the serializer throws here):
+            // nothing was saved, and the caller rolls the batch back.
+            return false
         }
     }
 
@@ -634,7 +646,7 @@ final class ConversationLaunchRepairCoordinator {
         lease: SyncRun,
         request: AccountWorkRequest
     ) async -> Bool {
-        guard await batchMayWrite(lease, for: request) else { return false }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return false }
         let conversationManager = conversationManager
         await context.perform {
             // The batch read its rows and their conversations before the turn, and a sync can
@@ -643,11 +655,29 @@ final class ConversationLaunchRepairCoordinator {
             // has them now, and the save's store-trump policy has nothing older of this context's
             // to set against them: unrefreshed, a sync's line saved in that gap won over this
             // rollup's, and kept the old text until the conversation's next rollup.
+            //
+            // The refresh keeps the batch's own changes too, and moves the snapshot the save
+            // checks them against, so a value a sync saved in that gap is put back over the
+            // batch's here, as the batch's compare-and-set (`ChatPreviewRepair.write`) and the
+            // store-trump save would have had it (code review of PR 759: ingest's newer preview
+            // or snippet was overwritten with the batch's older derivation).
+            var readBeforeTheTurn: [NSManagedObjectID: [String: Any]] = [:]
+            for object in context.updatedObjects {
+                readBeforeTheTurn[object.objectID] = object.committedValues(forKeys: Array(object.changedValues().keys))
+            }
             for object in context.registeredObjects {
                 context.refresh(object, mergeChanges: true)
             }
+            for object in context.updatedObjects {
+                guard let earlier = readBeforeTheTurn[object.objectID] else { continue }
+                for (key, stored) in object.committedValues(forKeys: Array(earlier.keys))
+                where !(stored as AnyObject).isEqual(earlier[key]) {
+                    object.setValue(stored is NSNull ? nil : stored, forKey: key)
+                }
+            }
             conversationManager.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
         }
+        guard !Task.isCancelled, await batchMayWrite(lease, for: request) else { return false }
         return await Self.saveOffMainActor(context, using: storage.saveIfNeeded)
     }
 
