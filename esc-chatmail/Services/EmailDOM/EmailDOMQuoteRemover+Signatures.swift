@@ -34,32 +34,42 @@ extension EmailDOMQuoteRemover {
         "div.front-signature"
     ]
 
-    static func removeSignatureWrappers(in document: Document) throws {
-        // One set for the pass, so each ancestor is marked once however many wrappers it holds
-        // (`invalidateSerializedAncestors`). Marked again for every wrapper, the cost was
-        // wrappers times depth times depth, since SwiftSoup walks to the root for each element
-        // marked: a sender's 1,000 wrappers inside 400 nested `<div>`s held a cleanup for 12.7 s
-        // where they take 1.9 s (iOS 27 simulator, 2026-12-19; code review of PR 760).
+    /// What one pass over the signature wrappers keeps from one wrapper to the next, so that
+    /// a sender's many wrappers cost the body once and not once each.
+    private struct WrapperRemovalPass {
+        /// One set for the pass, so each ancestor is marked once however many wrappers it holds
+        /// (`invalidateSerializedAncestors`). Marked again for every wrapper, the cost was
+        /// wrappers times depth times depth, since SwiftSoup walks to the root for each element
+        /// marked: a sender's 1,000 wrappers inside 400 nested `<div>`s held a cleanup for 12.7 s
+        /// where they take 1.9 s (iOS 27 simulator, 2026-12-19; code review of PR 760).
         var invalidatedAncestors = Set<ObjectIdentifier>()
+        /// The line above each wrapper, read back from it (`VisibleLineLookback`).
+        var lineLookback = VisibleLineLookback()
+    }
+
+    static func removeSignatureWrappers(in document: Document) throws {
+        var pass = WrapperRemovalPass()
         for selector in signatureWrapperSelectors {
             let elements = try document.select(selector)
             for element in elements.array() {
-                try removeSignatureContainer(element, in: document, invalidatedAncestors: &invalidatedAncestors)
+                try removeSignatureContainer(element, in: document, pass: &pass)
             }
         }
-        try removeWiseStampSignatures(in: document, invalidatedAncestors: &invalidatedAncestors)
-        try removeExclaimerSignatures(in: document, invalidatedAncestors: &invalidatedAncestors)
+        try removeWiseStampSignatures(in: document, pass: &pass)
+        try removeExclaimerSignatures(in: document, pass: &pass)
     }
 
     private static func removeSignatureContainer(
-        _ element: Element, in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
+        _ element: Element, in document: Document, pass: inout WrapperRemovalPass
     ) throws {
         var replacement = preservedSignOffHTML(fromSignatureElement: element)
         if replacement.isEmpty {
-            replacement = preservedNameAfterOutsideSignOffHTML(forSignatureElement: element, in: document)
+            replacement = preservedNameAfterOutsideSignOffHTML(
+                forSignatureElement: element, in: document, lineLookback: &pass.lineLookback
+            )
         }
         // A wrapper inside a table's cell is otherwise still in the table's output.
-        try invalidateSerializedAncestors(of: element, visited: &invalidatedAncestors)
+        try invalidateSerializedAncestors(of: element, visited: &pass.invalidatedAncestors)
         if replacement.isEmpty {
             try element.remove()
         } else {
@@ -89,23 +99,21 @@ extension EmailDOMQuoteRemover {
     /// (a sign-off and name the author typed just above it are kept), and every image served from
     /// WiseStamp's host. The marker must be the only cell of its row and hold no text or element,
     /// so a cell that merely names the font in an authored table does not claim it.
-    private static func removeWiseStampSignatures(
-        in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
-    ) throws {
+    private static func removeWiseStampSignatures(in document: Document, pass: inout WrapperRemovalPass) throws {
         for cell in try document.select("td[style*=ws-id]").array() {
             // A marker inside a table an earlier marker already removed is gone with it.
             guard isWiseStampMarkerCell(cell),
                   let row = cell.parent(), row.tagNameNormal() == "tr",
                   let table = signatureAncestor(of: row, tags: ["table"]),
                   signatureAncestor(of: table, tags: ["body"]) != nil else { continue }
-            try removeSignatureContainer(table, in: document, invalidatedAncestors: &invalidatedAncestors)
+            try removeSignatureContainer(table, in: document, pass: &pass)
         }
         // An image inside a table's cell is otherwise still in the table's output
         // (`invalidateSerializedAncestors`).
         for image in try document.select("img[src]").array() {
             let source = ((try? image.attr("src")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard matchesPattern(wiseStampHostPattern, in: source) else { continue }
-            try invalidateSerializedAncestors(of: image, visited: &invalidatedAncestors)
+            try invalidateSerializedAncestors(of: image, visited: &pass.invalidatedAncestors)
             try image.remove()
         }
     }
@@ -170,9 +178,7 @@ extension EmailDOMQuoteRemover {
     /// template. A template that writes the marker beside text, in no table, or below the
     /// signature's first rows, or whose signature holds a sentence (a disclaimer, a slogan),
     /// gets nothing from this rule, and its signature is left to the heuristic route as before.
-    private static func removeExclaimerSignatures(
-        in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
-    ) throws {
+    private static func removeExclaimerSignatures(in document: Document, pass: inout WrapperRemovalPass) throws {
         let markers = try document.select("[style*=remialcxesans]").array().filter {
             matchesPattern(exclaimerMarkerStylePattern, in: (try? $0.attr("style")) ?? "")
         }
@@ -188,7 +194,7 @@ extension EmailDOMQuoteRemover {
                   own.textBefore == nest.textBefore else { continue }
             settled.insert(own.outermost)
             guard signatureAncestor(of: nest.element, tags: ["body"]) != nil else { continue }
-            try removeSignatureContainer(nest.element, in: document, invalidatedAncestors: &invalidatedAncestors)
+            try removeSignatureContainer(nest.element, in: document, pass: &pass)
         }
     }
 
@@ -401,16 +407,21 @@ extension EmailDOMQuoteRemover {
     /// The name test is the shared `SignatureSignOffPolicy.shouldPreserveNameLine`, so a
     /// company line without a legal-form keyword passes here exactly as it does on the
     /// heuristic route; tightening that belongs in the policy, for both routes at once.
+    ///
+    /// The line above the wrapper is read back from it (`VisibleLineLookback`), never by a
+    /// walk of the body down to it: every wrapper then read every line above it, and a
+    /// sender's wrappers cost wrappers times body.
     private static func preservedNameAfterOutsideSignOffHTML(
         forSignatureElement element: Element,
-        in document: Document
+        in document: Document,
+        lineLookback: inout VisibleLineLookback
     ) -> String {
         guard let body = document.body(),
               let firstLine = inlineHeaderLines(in: element, splitBlockLines: true).first(where: { !$0.text.isEmpty }),
               SignatureSignOffPolicy.shouldPreserveNameLine(firstLine.text),
               !isContactSignatureLine(firstLine.text),
               linkedContactEvidence(links: firstLine.links, nonLinkText: firstLine.nonLinkText) == nil,
-              let previousLine = visibleLineElements(in: body, includingEmpty: false, stoppingBefore: element).last,
+              let previousLine = lineLookback.lastLine(before: element, in: body),
               isLikelySignOffLine(previousLine.text) else { return "" }
         return "<div>\(escapedHTML(firstLine.text))</div>"
     }
