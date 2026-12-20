@@ -142,6 +142,29 @@ final class EmailDOMParseAdmissionTests: XCTestCase {
         XCTAssertNotNil(results.isRich)
     }
 
+    /// The same body holding an Exclaimer marker, which has the quote remover survey the whole
+    /// tree (`EmailDOMQuoteRemover.ExclaimerSurvey`), where the body above never reaches that
+    /// walk. Revert-check: the survey's own array of the elements it is inside (code review of
+    /// PR 760: as a function that called itself for each child element it kept too much at
+    /// each level for this stack in a debug build, and the test host crashed here).
+    func testQuoteRemoval_exclaimerMarkerNearTheLimit_completesOnA512KBStack() {
+        let html = String(repeating: "<div>", count: EmailDOMParseAdmission.maximumDepth - 12) +
+            "<span style=\"font-family:remialcxesans\"></span>" + Self.sentinel
+        XCTAssertLessThanOrEqual(EmailDOMParseAdmission.estimatedDepth(of: html), EmailDOMParseAdmission.maximumDepth)
+        let done = expectation(description: "quote removal on a 512 KB thread")
+        let results = LockedResults()
+        let thread = Thread {
+            results.quoteRemoved = EmailDOMQuoteRemover.removeQuotes(from: html)
+            results.preview = MessageProcessor.deriveHTMLChatPreview(from: html)
+            done.fulfill()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        wait(for: [done], timeout: 120)
+        XCTAssertEqual(results.quoteRemoved.map { $0.contains(Self.sentinel) }, true)
+        XCTAssertEqual(results.preview.map { $0.contains(Self.sentinel) }, true)
+    }
+
     // MARK: - Cost
 
     /// Most tags make SwiftSoup search the open elements, so a body of

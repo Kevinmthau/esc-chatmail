@@ -71,6 +71,11 @@ enum CacheVersioning {
     /// (`EmailDOMQuoteRemover.invalidateSerializedAncestors`), and the list line keeps what
     /// a `font-size:0` wrapper holds (`HiddenElementRule.snippet`), where it had cut such a
     /// signature down to two rows run together.
+    /// From that change's code review, before it shipped: whatever else the cleanup removes
+    /// from below a table written with no `<tbody>` leaves the output as well (quoted
+    /// history, a text marker's cut, a legal disclaimer, a footer), an Exclaimer nest that
+    /// holds text above the marker's table or a typed cell is left alone, and the list line
+    /// keeps an element whose `opacity` or `max-height` only starts with 0.
     static let chatPreviewDerivationVersion = "2026-12-19-exclaimer-signature-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
@@ -126,8 +131,9 @@ enum CacheVersioning {
     /// of the company's sites, a phone and a labeled address on one row) leaves the cleaned text.
     /// 17: from that change's code review, a list item opened by a bullet ("• Sales Update")
     /// above a contact block with no sign-off stays in the cleaned text.
-    /// 18: an Exclaimer signature's nested tables, and a signature wrapper inside a table's
-    /// cell, leave the cleaned text.
+    /// 18: an Exclaimer signature's nested tables, and whatever the cleanup removes from
+    /// below a table written with no `<tbody>` (a signature wrapper, quoted history, a legal
+    /// disclaimer, a footer), leave the cleaned text.
     static let richContentVerdictEpoch: Int16 = 18
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

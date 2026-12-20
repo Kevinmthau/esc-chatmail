@@ -35,23 +35,31 @@ extension EmailDOMQuoteRemover {
     ]
 
     static func removeSignatureWrappers(in document: Document) throws {
+        // One set for the pass, so each ancestor is marked once however many wrappers it holds
+        // (`invalidateSerializedAncestors`). Marked again for every wrapper, the cost was
+        // wrappers times depth times depth, since SwiftSoup walks to the root for each element
+        // marked: a sender's 1,000 wrappers inside 400 nested `<div>`s held a cleanup for 12.7 s
+        // where they take 1.9 s (iOS 27 simulator, 2026-12-19; code review of PR 760).
+        var invalidatedAncestors = Set<ObjectIdentifier>()
         for selector in signatureWrapperSelectors {
             let elements = try document.select(selector)
             for element in elements.array() {
-                try removeSignatureContainer(element, in: document)
+                try removeSignatureContainer(element, in: document, invalidatedAncestors: &invalidatedAncestors)
             }
         }
-        try removeWiseStampSignatures(in: document)
-        try removeExclaimerSignatures(in: document)
+        try removeWiseStampSignatures(in: document, invalidatedAncestors: &invalidatedAncestors)
+        try removeExclaimerSignatures(in: document, invalidatedAncestors: &invalidatedAncestors)
     }
 
-    private static func removeSignatureContainer(_ element: Element, in document: Document) throws {
+    private static func removeSignatureContainer(
+        _ element: Element, in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
+    ) throws {
         var replacement = preservedSignOffHTML(fromSignatureElement: element)
         if replacement.isEmpty {
             replacement = preservedNameAfterOutsideSignOffHTML(forSignatureElement: element, in: document)
         }
         // A wrapper inside a table's cell is otherwise still in the table's output.
-        try invalidateSerializedAncestors(of: element)
+        try invalidateSerializedAncestors(of: element, visited: &invalidatedAncestors)
         if replacement.isEmpty {
             try element.remove()
         } else {
@@ -81,18 +89,24 @@ extension EmailDOMQuoteRemover {
     /// (a sign-off and name the author typed just above it are kept), and every image served from
     /// WiseStamp's host. The marker must be the only cell of its row and hold no text or element,
     /// so a cell that merely names the font in an authored table does not claim it.
-    private static func removeWiseStampSignatures(in document: Document) throws {
+    private static func removeWiseStampSignatures(
+        in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
+    ) throws {
         for cell in try document.select("td[style*=ws-id]").array() {
             // A marker inside a table an earlier marker already removed is gone with it.
             guard isWiseStampMarkerCell(cell),
                   let row = cell.parent(), row.tagNameNormal() == "tr",
                   let table = signatureAncestor(of: row, tags: ["table"]),
                   signatureAncestor(of: table, tags: ["body"]) != nil else { continue }
-            try removeSignatureContainer(table, in: document)
+            try removeSignatureContainer(table, in: document, invalidatedAncestors: &invalidatedAncestors)
         }
+        // An image inside a table's cell is otherwise still in the table's output
+        // (`invalidateSerializedAncestors`).
         for image in try document.select("img[src]").array() {
             let source = ((try? image.attr("src")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if matchesPattern(wiseStampHostPattern, in: source) { try image.remove() }
+            guard matchesPattern(wiseStampHostPattern, in: source) else { continue }
+            try invalidateSerializedAncestors(of: image, visited: &invalidatedAncestors)
+            try image.remove()
         }
     }
 
@@ -127,62 +141,257 @@ extension EmailDOMQuoteRemover {
     private static let tableStructureTags: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "td", "th"]
 
     /// Removes the nest of tables an Exclaimer marker sits in, as the wrapper route removes a
-    /// wrapper (a sign-off and name the author typed just above it are kept). A nest that
-    /// holds the text the message opens with is left alone: that text is the author's.
-    private static func removeExclaimerSignatures(in document: Document) throws {
-        let markers = try document.select("[style*=remialcxesans]").array().filter {
-            matchesPattern(exclaimerMarkerStylePattern, in: (try? $0.attr("style")) ?? "")
-        }
-        guard !markers.isEmpty, let body = document.body() else { return }
-        // Read once, before any table is removed.
-        let opening = firstVisibleTextNode(in: body)
-        for marker in markers {
-            // A marker inside a table an earlier marker already removed is gone with it.
-            guard signatureAncestor(of: marker, tags: ["body"]) != nil,
-                  let table = exclaimerSignatureTable(around: marker),
-                  !holds(table, opening) else { continue }
-            try removeSignatureContainer(table, in: document)
-        }
-    }
-
-    /// The outermost table of the unbroken nest of tables around `marker`, or nil where the
-    /// marker is not the whole of a table cell.
+    /// wrapper (a sign-off and name the author typed just above it are kept).
     ///
     /// The marker's cell is the first table element above it and holds no visible text, so
     /// text set in a font of that name, or a marker a sender pasted into a cell beside their
     /// own words, claims nothing; a signature of plain lines has no cell, and the heuristic
-    /// route still reads it. From that cell the climb passes tables, sections, rows and cells
-    /// alone and ends at the first element that is none of those: Exclaimer nests its tables
-    /// directly, cell to table, so the nest is the signature, and a layout table further out,
-    /// around a `<div>` that holds the signature beside the message's text, is not part of it.
+    /// route still reads it. The nest is the outermost table of the unbroken nest of tables
+    /// around that cell: from the cell up, tables, sections, rows and cells alone, ending at
+    /// the first element that is none of those. Exclaimer nests its tables directly, cell to
+    /// table, so the nest is the signature, and a layout table further out, around a `<div>`
+    /// that holds the signature beside the message's text, is not part of it.
+    ///
+    /// A layout table that holds the signature's tables directly in a cell is the nest too,
+    /// with whatever its other cells hold, so a nest is left alone, signature and all, where
+    /// it holds more than a signature (code review of PR 760: such a table went whole, the
+    /// message's second line with it, once a greeting stood above it):
+    /// - the text the message opens with, which is the author's;
+    /// - visible text above the marker's own table: where this was measured the marker is in
+    ///   the signature's first row, so text above it is not known to be the signature's;
+    /// - a cell that reads as typed (`readsAsTypedText`), which catches a line below the
+    ///   signature, or text in one of its tables and in no cell (a caption's).
+    ///
+    /// Everything a marker asks is answered from one walk of the body, made before any table
+    /// is removed (`ExclaimerSurvey`), so the opening is the message's own and the cost is the
+    /// body's size, whatever the number of markers.
     ///
     /// HONEST SCOPE: the 26 copies this was measured on were two senders' at one firm, so one
-    /// template. A template that writes the marker beside text, or in no table, gets nothing
-    /// from this rule, and its signature is left to the heuristic route as before.
-    private static func exclaimerSignatureTable(around marker: Element) -> Element? {
-        var current = marker.parent()
-        while let element = current, !tableStructureTags.contains(element.tagNameNormal()) {
-            guard element.tagNameNormal() != "body" else { return nil }
-            current = element.parent()
+    /// template. A template that writes the marker beside text, in no table, or below the
+    /// signature's first rows, or whose signature holds a sentence (a disclaimer, a slogan),
+    /// gets nothing from this rule, and its signature is left to the heuristic route as before.
+    private static func removeExclaimerSignatures(
+        in document: Document, invalidatedAncestors: inout Set<ObjectIdentifier>
+    ) throws {
+        let markers = try document.select("[style*=remialcxesans]").array().filter {
+            matchesPattern(exclaimerMarkerStylePattern, in: (try? $0.attr("style")) ?? "")
         }
-        guard let cell = current, ["td", "th"].contains(cell.tagNameNormal()),
-              firstVisibleTextNode(in: cell) == nil else { return nil }
-        var outermost: Element?
-        while let element = current, tableStructureTags.contains(element.tagNameNormal()) {
-            if element.tagNameNormal() == "table" { outermost = element }
-            current = element.parent()
+        guard !markers.isEmpty, let body = document.body() else { return }
+        let survey = ExclaimerSurvey(of: body, markers: Set(markers.map { ObjectIdentifier($0) }))
+        // Nests removed, or found gone with one an earlier marker removed: each is asked once.
+        var settled = Set<Int>()
+        for markerTable in survey.markerTables {
+            let own = survey.tables[markerTable]
+            let nest = survey.tables[own.outermost]
+            guard !settled.contains(own.outermost),
+                  !nest.holdsTheOpening, nest.typedCells == 0,
+                  own.textBefore == nest.textBefore else { continue }
+            settled.insert(own.outermost)
+            guard signatureAncestor(of: nest.element, tags: ["body"]) != nil else { continue }
+            try removeSignatureContainer(nest.element, in: document, invalidatedAncestors: &invalidatedAncestors)
         }
-        return outermost
     }
 
-    /// Whether `text` is inside `element`.
-    private static func holds(_ element: Element, _ text: TextNode?) -> Bool {
-        var current = text?.parent() as? Element
-        while let ancestor = current {
-            if ancestor === element { return true }
-            current = ancestor.parent()
+    /// What the Exclaimer rule reads, in one walk of the body: each table's place in its nest
+    /// with the visible text before and in it, and the own table of each marker that is alone
+    /// in its cell. Until this walk each marker read its whole cell for visible text, so the
+    /// markers a sender wrote into one cell cost markers times cell (code review of PR 760).
+    private struct ExclaimerSurvey {
+        struct Table {
+            let element: Element
+            /// The outermost table of the unbroken nest of tables this one is in, by its place
+            /// in `tables`: its own where no table's cell holds it directly.
+            let outermost: Int
+            /// The visible text nodes before the table, in document order.
+            let textBefore: Int
+            /// The visible text nodes in the table.
+            var text = 0
+            /// The cells in the table whose own text reads as typed (`readsAsTypedText`), and
+            /// the visible text nodes in it that are in no cell.
+            var typedCells = 0
+
+            /// Whether the message's first visible text is in the table.
+            var holdsTheOpening: Bool { textBefore == 0 && text > 0 }
         }
-        return false
+
+        /// Every table, in document order.
+        private(set) var tables: [Table] = []
+        /// The own table of each marker alone in its cell, by its place in `tables`, in the
+        /// markers' document order.
+        private(set) var markerTables: [Int] = []
+
+        /// Where the walk is.
+        private struct Place {
+            /// The nearest table above.
+            var table: Int?
+            /// Whether table elements alone lie between that table and here.
+            var unbroken = false
+            /// The first table element above, where it is a cell.
+            var cell: Int?
+            /// Whether an element here or above hides its text (`isHiddenOrUnrendered`).
+            var hidden = false
+        }
+
+        private struct Cell {
+            /// The table the cell is a cell of.
+            let table: Int?
+            /// The visible text nodes in the cell, a table in it included.
+            var text = 0
+            /// The cell's own visible text, a table in it left out, up to `maximumOwnTextLength`.
+            var ownText = ""
+            var ownTextLength = 0
+        }
+
+        /// A cell's own text past this many UTF-16 units is read as typed without being kept:
+        /// no field of a signature is that long, and a sender's cell can be the whole body.
+        private static let maximumOwnTextLength = 600
+
+        /// One element the walk is inside, with what its end needs.
+        private struct OpenElement {
+            let children: [Node]
+            var nextChild = 0
+            let place: Place
+            let textAtStart: Int
+            let typedAtStart: Int
+            let table: Int?
+            let cell: Int?
+        }
+
+        /// The walk keeps the elements it is inside in an array of its own and calls nothing
+        /// for a level: as a function that called itself for each child element, it kept
+        /// enough at each level to pass a 512 KB thread's stack in a debug build well inside
+        /// `EmailDOMParseAdmission.maximumDepth` (code review of PR 760).
+        init(of body: Element, markers: Set<ObjectIdentifier>) {
+            var tables: [Table] = []
+            var cells: [Cell] = []
+            var markerCells: [Int] = []
+            var textCount = 0
+            var typedCount = 0
+
+            func entered(_ element: Element, below above: Place) -> OpenElement {
+                var place = above
+                place.hidden = above.hidden || isHiddenOrUnrendered(element)
+                // The marker's own place is its parent's: a marker that is a cell is in none.
+                if let cell = above.cell, markers.contains(ObjectIdentifier(element)) {
+                    markerCells.append(cell)
+                }
+                let tag = element.tagNameNormal()
+                var ownTable: Int?
+                var ownCell: Int?
+                if tag == "table" {
+                    let index = tables.count
+                    var outermost = index
+                    if above.unbroken, let outer = above.table { outermost = tables[outer].outermost }
+                    tables.append(Table(element: element, outermost: outermost, textBefore: textCount))
+                    ownTable = index
+                    place.table = index
+                    place.unbroken = true
+                    place.cell = nil
+                } else if tag == "td" || tag == "th" {
+                    ownCell = cells.count
+                    cells.append(Cell(table: above.unbroken ? above.table : nil))
+                    place.cell = ownCell
+                } else if tableStructureTags.contains(tag) {
+                    place.cell = nil
+                } else {
+                    place.unbroken = false
+                }
+                return OpenElement(
+                    children: element.getChildNodes(), place: place, textAtStart: textCount,
+                    typedAtStart: typedCount, table: ownTable, cell: ownCell
+                )
+            }
+
+            var inside = [entered(body, below: Place())]
+            while let innermost = inside.indices.last {
+                guard inside[innermost].nextChild < inside[innermost].children.count else {
+                    let ended = inside.removeLast()
+                    if let cell = ended.cell {
+                        cells[cell].text = textCount - ended.textAtStart
+                        if cells[cell].ownTextLength > Self.maximumOwnTextLength || readsAsTypedText(cells[cell].ownText) {
+                            typedCount += 1
+                        }
+                        cells[cell].ownText = ""
+                    }
+                    if let table = ended.table {
+                        tables[table].text = textCount - ended.textAtStart
+                        tables[table].typedCells = typedCount - ended.typedAtStart
+                    }
+                    continue
+                }
+                let child = inside[innermost].children[inside[innermost].nextChild]
+                inside[innermost].nextChild += 1
+                let place = inside[innermost].place
+                if let element = child as? Element {
+                    inside.append(entered(element, below: place))
+                    continue
+                }
+                guard !place.hidden, let text = child as? TextNode else { continue }
+                let visible = text.text().trimmingCharacters(in: visibleTextTrimSet)
+                guard !visible.isEmpty else { continue }
+                textCount += 1
+                guard let cell = place.cell else {
+                    // In a table and in no cell: no field of a generated signature.
+                    if place.table != nil { typedCount += 1 }
+                    continue
+                }
+                cells[cell].ownTextLength += visible.utf16.count + 1
+                if cells[cell].ownTextLength <= Self.maximumOwnTextLength {
+                    cells[cell].ownText += cells[cell].ownText.isEmpty ? visible : " " + visible
+                }
+            }
+
+            self.tables = tables
+            self.markerTables = markerCells.compactMap { cells[$0].text == 0 ? cells[$0].table : nil }
+        }
+    }
+
+    /// The most words a field of a generated signature runs to: an address with its city and
+    /// its country is about twelve.
+    private static let maximumSignatureFieldWords = 12
+
+    /// The words a field of a signature writes in lowercase, which are not counted as typed:
+    /// those that join the words of a title or a firm's name ("Head of Sales and Marketing",
+    /// "Banque de France") and the labels of its contact rows ("tel … fax …").
+    private static let signatureFieldLowercaseWords: Set<String> = [
+        "and", "at", "da", "de", "der", "des", "di", "du", "et", "for", "in", "la", "le", "of",
+        "on", "the", "to", "und", "van", "von",
+        "cell", "e-mail", "email", "ext", "fax", "mobile", "office", "phone", "tel", "telephone",
+        "url", "web", "website"
+    ]
+
+    /// What may stand at a word's edges ("attached.", "(see"); a digit there is part of the
+    /// word, so "4th" is not the word "th".
+    private static let wordEdgePunctuation = CharacterSet.punctuationCharacters.union(.symbols)
+
+    /// Whether a cell's own text reads as words someone typed, where the fields of a generated
+    /// signature are a name, a title, a firm, an address, a number: more words than a field
+    /// runs to (`maximumSignatureFieldWords`), a sentence's end after a typed word ("See
+    /// attached."), or two typed words ("Please confirm receipt"). A typed word is two or
+    /// more lowercase letters, with an apostrophe or a hyphen inside, that a field does not
+    /// write in lowercase itself (`signatureFieldLowercaseWords`): an address, a site, a
+    /// number, "4th" and a one-letter label ("t", "m") are none, and an abbreviation's full
+    /// stop ("12 Example Blvd.") ends no sentence.
+    ///
+    /// HONEST SCOPE: a few typed words that are capitalized, or one lowercase word with no
+    /// full stop after it ("Call Sam", "See attached"), read as a field, and so does text in a
+    /// script with no letter case or no spaces between words. A field in a language that
+    /// writes titles in lowercase ("Responsable des ressources humaines") reads as typed, and
+    /// its signature stays.
+    private static func readsAsTypedText(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count > 1 else { return false }
+        if words.count > maximumSignatureFieldWords { return true }
+        func isTypedWord(_ word: Substring) -> Bool {
+            let bare = word.trimmingCharacters(in: wordEdgePunctuation)
+            guard bare.count > 1, let first = bare.first, first.isLowercase,
+                  bare.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "\u{2019}" || $0 == "-" }) else { return false }
+            return !signatureFieldLowercaseWords.contains(bare)
+        }
+        if let last = words.last, let end = last.last, ".!?\u{2026}".contains(end), isTypedWord(last) {
+            return true
+        }
+        return words.filter(isTypedWord).count >= 2
     }
 
     /// Vendor wrappers often start at the name while the author typed the sign-off

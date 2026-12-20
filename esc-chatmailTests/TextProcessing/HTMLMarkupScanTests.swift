@@ -81,7 +81,7 @@ final class HTMLMarkupScanTests: XCTestCase {
 
     /// The regex `HTMLMarkupScan.removingHiddenElements` replaced.
     private static let hiddenElementRegex = try? NSRegularExpression(
-        pattern: "<([a-zA-Z0-9]+)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0)[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
+        pattern: "<([a-zA-Z0-9]+)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|(?:max-height\\s*:\\s*0(?:\\.0+)?[a-z%]*|opacity\\s*:\\s*0(?:\\.0+)?%?)(?:\\s*!\\s*important)?\\s*(?=[;'\"]))[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
         options: [.caseInsensitive]
     )
 
@@ -117,6 +117,9 @@ final class HTMLMarkupScanTests: XCTestCase {
             "<p style=\"display:none>\" style='opacity:0'>x</p>y</p>",
             "<span style = \"mso-hide:all\">x</Span><span>y</span>",
             "<td style=\"max-height:0\" style=\"display:none\">x</td>",
+            "<td style=\"max-height:0px !important\" style=\"opacity:0.8\">x</td>y</td>",
+            "<p style='opacity:0.5\" style=\"opacity:0%;'>x</p>y</p>",
+            "<p style=\"max-height:0\n\">x</p><p style=\"opacity:0 ! important;\">y</p><p style=\"opacity:0.0.1\">z</p>",
             "<div style=\"display:none\">x",
             "<kbd style=\"display:none\">x</KBD>",
         ]
@@ -138,6 +141,39 @@ final class HTMLMarkupScanTests: XCTestCase {
         XCTAssertEqual(
             HTMLMarkupScan.removingHiddenElements(from: "<div style=\"display:none;font-size:0\">Preheader</div>Hello"),
             "Hello"
+        )
+    }
+
+    /// An opacity or a maximum height that only starts with 0 hides nothing: the values had
+    /// no end, so `opacity:0.8` and `max-height:0.5em` read as `opacity:0` and `max-height:0`,
+    /// and the element went through the first close tag of its name (code review of PR 760).
+    /// Revert-check: the values' end in `HiddenElementRule.snippet`'s declarations (with
+    /// `max-height\s*:\s*0|opacity\s*:\s*0` each of the first shapes loses its element).
+    func testHiddenElements_valuesThatOnlyStartWithZero_areLeftInPlace() {
+        for style in [
+            "opacity:0.8", "opacity: 0.25; color:red", "OPACITY:0.5 !important", "opacity:05",
+            "max-height:0.5em", "max-height: 05px; overflow:hidden", "max-height:0.75rem"
+        ] {
+            for quote in ["\"", "'"] {
+                let html = "<div style=\(quote)\(style)\(quote)>Your order has shipped.</div><div>Track it here.</div>"
+                XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), html, style)
+            }
+        }
+        // Zero itself still hides the element, with a unit, a priority or more declarations.
+        for style in [
+            "opacity:0", "opacity: 0;", "opacity:0.0", "opacity:0%", "opacity:0 !important", "color:red;opacity : 0 ! important ; x:y",
+            "max-height:0", "max-height:0px;overflow:hidden", "max-height: 0 !important", "max-height:0.0em", "MAX-HEIGHT:0PX"
+        ] {
+            for quote in ["\"", "'"] {
+                let html = "<div style=\(quote)\(style)\(quote)>Preheader</div>Hello"
+                XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), "Hello", style)
+            }
+        }
+        XCTAssertEqual(
+            MessageProcessor.deriveHTMLCleanedSnippet(
+                from: "<div style=\"opacity:0.8\">Your order has shipped.</div><div>Track it here.</div>"
+            ),
+            "Your order has shipped. Track it here."
         )
     }
 
@@ -424,7 +460,7 @@ private struct MarkupGenerator {
         "<x", "<x>", "</x>", "<a1>", "</a1>", "<p>", "</p>", "<kbd>", "</\u{212A}bd>",
         "style", "style=", "style=\"", "style='", " style=\"display:none\"", " style='opacity:0'",
         "display:none", "display : none", "font-size:0", "mso-hide:all", "visibility:hidden", "max-height:0",
-        "opacity:0.00", " hidden", "hidden>", "Hidden", "class=", " class=\"preheader\"", " class='m-hide x'", "preview-text", "<a1 ",
+        "opacity:0.00", "opacity:0", "opacity:0.8", "max-height:0.5em", "px", "%", ";", " !important", "! important", " hidden", "hidden>", "Hidden", "class=", " class=\"preheader\"", " class='m-hide x'", "preview-text", "<a1 ",
         "On ", "on ", " wrote:", "On Jan 30, 2026 at 7:32 PM,", "Le ", " a écrit:", "Am ", " schrieb:",
         "-----Original Message-----", "-- Original Message --",
     ]
