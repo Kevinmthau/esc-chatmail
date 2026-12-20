@@ -2461,10 +2461,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     /// The signature's tables as a layout table's cell holds them, with no `<div>` between, so
     /// the unbroken nest of tables is the layout table: `above` and `below` are its other rows.
     private func exclaimerNestInALayoutTable(above: String = "", below: String = "") throws -> String {
-        let block = ExclaimerSignatureFixture.signatureBlockHTML
-        let start = try XCTUnwrap(block.range(of: "<table")).lowerBound
-        let end = try XCTUnwrap(block.range(of: "</table>", options: .backwards)).upperBound
-        return "<div>Hi Jordan,</div><table>" + above + "<tr><td>" + String(block[start..<end]) + "</td></tr>" + below + "</table>"
+        ExclaimerSignatureFixture.nestInALayoutTable(above: above, below: below)
     }
 
     func testRemoveQuotes_signatureMode_exclaimerNestBelowTextInItsOuterTable_keepsThatText() throws {
@@ -2484,12 +2481,15 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_exclaimerNestAboveTypedTextInItsOuterTable_keepsThatText() throws {
         // Revert-check: `typedCells` in removeExclaimerSignatures, and for each shape its own
         // part of what is counted there: in `readsAsTypedText` two lowercase words, a
-        // sentence's end after a lowercase word, and more words than a field has (no lowercase
-        // word, no full stop); in ExclaimerSurvey, text in a table and in no cell (a caption's
-        // two capitalized words are no typed cell's).
+        // sentence's end after a lowercase word, the same where that word is the cell's only
+        // one (review comment on PR 761: a guard there returned for fewer than two words, so
+        // "confirmed." was a field and went with the table), and more words than a field has
+        // (no lowercase word, no full stop); in ExclaimerSurvey, text in a table and in no
+        // cell (a caption's two capitalized words are no typed cell's).
         for (below, typed) in [
             ("<tr><td><p>Please confirm receipt by Friday</p></td></tr>", "Please confirm receipt by Friday"),
             ("<tr><td>See attached.</td></tr>", "See attached."),
+            ("<tr><td>confirmed.</td></tr>", "confirmed."),
             ("<tr><td>NDA, LOI, SPA, TSA, MSA, DPA, SOW, APA, IRA, ROFR, CIM, QOE, DD</td></tr>", "ROFR, CIM, QOE, DD"),
             ("<caption>Closing Friday</caption>", "Closing Friday")
         ] {
@@ -2503,13 +2503,16 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     func testRemoveQuotes_signatureMode_exclaimerNestOfFieldRows_isStillRemoved() throws {
         // The typed-cell test must not keep a signature for a field: a title with "of" and
         // "and", two lowercase labels, two one-letter labels, one lowercase word, an address
-        // that ends in a full stop.
+        // that ends in a full stop, and a cell that is one label or one abbreviation with a
+        // full stop.
         // Revert-check: none for a fix; this pins what `readsAsTypedText` lets through (count
         // the words in `signatureFieldLowercaseWords` or a one-letter word, take one lowercase
-        // word for typing, or take any full stop for a sentence's end, and it fails).
+        // word for typing, or take any full stop for a sentence's end, and it fails; take
+        // "mob" out of `signatureFieldLowercaseWords` and "mob." fails).
         for field in [
             "Head of Sales and Marketing", "tel +1 212 555 0147 fax +1 212 555 0148",
-            "t +1 212 555 0147 m +1 516 555 0199", "Partner emeritus", "12 Example Blvd."
+            "t +1 212 555 0147 m +1 516 555 0199", "Partner emeritus", "12 Example Blvd.",
+            "mob.", "tel.", "Esq.", "t."
         ] {
             let html = ExclaimerSignatureFixture.html.replacingOccurrences(of: ">Director<", with: ">\(field)<")
             XCTAssertNotEqual(html, ExclaimerSignatureFixture.html)
@@ -2519,6 +2522,48 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         // A layout table whose other rows are fields is the signature's too.
         let html = try exclaimerNestInALayoutTable(below: "<tr><td>Northwind Capital Markets LLC</td></tr>")
         XCTAssertEqual(plainText(EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)), "Hi Jordan,")
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerNestBelowAPictureInItsOuterTable_keepsThatPicture() throws {
+        // Review comment on PR 761: a screenshot in a row above the signature's tables is no
+        // text, so nothing counted it, the layout table was the nest and it went whole; the
+        // bubble hides an inline image the cleanup removes.
+        // Revert-check: the `picturesBefore` comparison in removeExclaimerSignatures, for each
+        // shape: sized as Outlook writes a pasted screenshot, written with no size, and a
+        // `<picture>` (whose own `<img>` is icon-sized, so only the element's kind keeps it).
+        for picture in [
+            #"<img src="cid:screenshot@example.test" width="620" height="410">"#,
+            #"<img src="cid:screenshot@example.test">"#,
+            #"<picture><img src="cid:screenshot@example.test" width="24" height="24"></picture>"#
+        ] {
+            let html = try exclaimerNestInALayoutTable(above: "<tr><td>\(picture)</td></tr>")
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures) ?? ""
+            XCTAssertTrue(cleaned.contains("cid:screenshot@example.test"), "\(picture) removed from: \(cleaned)")
+            XCTAssertTrue(plainText(cleaned).hasPrefix("Hi Jordan,"), cleaned)
+        }
+    }
+
+    func testRemoveQuotes_signatureMode_exclaimerNestWithImagesOfItsOwn_isStillRemoved() throws {
+        // The picture test must not keep a signature for its own images: an icon and a
+        // tracking pixel above the name, a wordmark above it, an image no reader sees, and a
+        // banner below the signature's tables.
+        // Revert-check: none for a fix; this pins what `isPictureNoSignatureExplains` and the
+        // survey let through (count an icon-sized image, a wordmark or a hidden one, and it
+        // fails). HONEST SCOPE: the banner passes under each of those; it pins that only
+        // pictures above the marker's table are counted.
+        let icon = #"<img src="https://cdn.example.test/icon.png" width="32" height="32">"#
+        let pixel = #"<img src="https://cdn.example.test/open.gif" width="1" height="1">"#
+        for (above, below) in [
+            ("<tr><td>\(icon)\(pixel)</td></tr>", ""),
+            (#"<tr><td><img src="cid:logo@example.test" width="240" height="50"></td></tr>"#, ""),
+            (#"<tr><td style="display:none"><img src="cid:hidden@example.test" width="620" height="410"></td></tr>"#, ""),
+            ("", #"<tr><td><img src="https://cdn.example.test/banner.png" width="600" height="120"></td></tr>"#)
+        ] {
+            let html = try exclaimerNestInALayoutTable(above: above, below: below)
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+            XCTAssertEqual(plainText(cleaned), "Hi Jordan,", above + below)
+            XCTAssertFalse(cleaned?.contains("<img") ?? true, above + below)
+        }
     }
 
     // The sender writes the markers, so reading them may not be worse than linear in the body.
