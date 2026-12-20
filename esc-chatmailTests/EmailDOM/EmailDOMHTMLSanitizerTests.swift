@@ -3,6 +3,129 @@ import XCTest
 
 final class EmailDOMHTMLSanitizerTests: XCTestCase {
 
+    // MARK: - What the sanitizer removes leaves its output
+
+    private static let sanitizers: [(name: String, run: (String) throws -> String)] = [
+        ("bubble", { try EmailDOMHTMLSanitizer.removeDangerousElementsAndEventHandlers(from: $0) }),
+        ("reader", { try EmailDOMHTMLSanitizer.removeOriginalReaderActiveMarkupAndEventHandlers(from: $0) })
+    ]
+
+    /// Each kind of change the sanitizer makes, below a table written with no `<tbody>`, with
+    /// and without a `<p>` around it, as a body alone and inside `<html><body>`: SwiftSoup
+    /// wrote such a table out as it was parsed, with what the sanitizer had removed.
+    /// Revert-check: `writtenFromTheTree` in removeElementsAndEventHandlers (written from the
+    /// parsed document itself, every shape here keeps what was removed, in one form of the
+    /// body or both).
+    func testEveryChange_belowATableWithNoTbody_leavesTheOutput() throws {
+        let shapes: [(change: String, markup: String, gone: [String])] = [
+            ("removeElements", "<script>alert(1)</script>", ["<script", "alert(1)"]),
+            ("removeElements", "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">", ["<meta", "evil.example"]),
+            ("removeElements", "<iframe src=\"https://evil.example/frame\"></iframe>", ["<iframe", "evil.example"]),
+            ("removeElements", "<input name=\"password\">", ["<input"]),
+            ("removeEventHandlerAttributes", "<b onclick=\"y()\">bold</b>", ["onclick"]),
+            ("removeEventHandlerAttributes", "<img src=\"x.png\" onerror=\"y()\">", ["onerror"]),
+            ("removeElements or unwrapElements", "<form action=\"https://evil.example/post\">kept</form>", ["<form", "evil.example"]),
+            ("removeElements or replaceElementsWithEscapedText", "<textarea>typed</textarea>", ["<textarea"])
+        ]
+        for shape in shapes {
+            let bodies = [
+                "<div>hi</div><table><tr><td>cell " + shape.markup + "</td></tr></table>",
+                "<div>hi</div><table><tr><td><p>cell " + shape.markup + "</p></td></tr></table>"
+            ]
+            for body in bodies {
+                for html in [body, "<html><body>" + body + "</body></html>"] {
+                    for sanitizer in Self.sanitizers {
+                        let result = try sanitizer.run(html).lowercased()
+                        for gone in shape.gone {
+                            XCTAssertFalse(result.contains(gone), "\(sanitizer.name), \(shape.change): \(gone) left in \(result)")
+                        }
+                        XCTAssertTrue(result.contains("cell"), result)
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the parser moves is not below what its bytes are in: an element written directly
+    /// inside `<table>` is placed in front of the table, a second `<body>` tag gives its
+    /// attributes to the first, and a table's or a `<div>`'s bytes still hold them. No
+    /// ancestor of the removed node says so, which is why the output is written from a copy
+    /// of the tree and not from the parsed document with its changed parts marked.
+    /// Revert-check: `writtenFromTheTree` in removeElementsAndEventHandlers (both shapes keep
+    /// what was removed). Marking the ancestors of each change, which was tried first, still
+    /// left the first.
+    func testWhatTheParserMoved_isNotInTheOutputEither() throws {
+        let shapes: [(html: String, gone: String)] = [
+            ("<p>hi</p><table><embed src=\"m.swf\"><tr><td>cell</td></tr></table>", "<embed"),
+            ("<html><body><div>cell <body onload=\"y()\">more</div><iframe></iframe></body></html>", "onload")
+        ]
+        for shape in shapes {
+            for sanitizer in Self.sanitizers {
+                let result = try sanitizer.run(shape.html).lowercased()
+                XCTAssertFalse(result.contains(shape.gone), "\(sanitizer.name): \(result)")
+                XCTAssertTrue(result.contains("cell"), result)
+            }
+        }
+    }
+
+    /// What is written is the tree's, whatever the body's own spelling: tags in capitals and a
+    /// table with no `<tbody>` come back in SwiftSoup's, as every element with an attribute
+    /// already did.
+    /// Revert-check: `writtenFromTheTree` (the table comes back as it was written).
+    func testOutput_isTheTreesSpelling() throws {
+        for sanitizer in Self.sanitizers {
+            XCTAssertEqual(
+                try sanitizer.run("<TABLE><TR><TD>Kept</TD></TR></TABLE><script>alert(1)</script>"),
+                "<table><tbody><tr><td>Kept</td></tr></tbody></table>",
+                sanitizer.name
+            )
+        }
+    }
+
+    /// The same question of bodies nobody wrote by hand: markup put together at random from
+    /// tables with and without their sections and end tags, paragraphs, lists and misnested
+    /// formatting, with the elements and handlers the sanitizer removes among them. Whatever
+    /// the parser makes of one, the output read again holds none of them.
+    /// Revert-check: `writtenFromTheTree` in removeElementsAndEventHandlers (474 of these
+    /// 12,000 runs then keep something). Marking the ancestors of each change, which was
+    /// tried first, still left over a hundred of an earlier 12,000.
+    func testGeneratedBodies_outputReadAgain_holdsNothingTheSanitizerRemoves() throws {
+        var generator = SanitizerMarkupGenerator(seed: 0x5A17)
+        var leftCount = 0
+        var examples: [String] = []
+        for index in 0..<6_000 {
+            let body = generator.next()
+            let html = index.isMultiple(of: 3) ? "<html><head><title>t</title></head><body>" + body + "</body></html>" : body
+            for sanitizer in Self.sanitizers {
+                let result = try sanitizer.run(html)
+                let left = try Self.removableMarkup(in: result, sanitizer: sanitizer.name)
+                guard !left.isEmpty else { continue }
+                leftCount += 1
+                if examples.count < 3 {
+                    examples.append("\(sanitizer.name) left \(left) in \(result.debugDescription) from \(html.debugDescription)")
+                }
+            }
+        }
+        XCTAssertEqual(leftCount, 0, examples.joined(separator: "\n"))
+    }
+
+    /// What a second reading of `html` finds that the named sanitizer removes: the tags it
+    /// removes, unwraps or turns into text, and attributes that start with "on".
+    private static func removableMarkup(in html: String, sanitizer: String) throws -> [String] {
+        let tags = sanitizer == "bubble"
+            ? EmailDOMHTMLSanitizer.dangerousTags
+            : EmailDOMHTMLSanitizer.originalReaderActiveMarkupTags + EmailDOMHTMLSanitizer.originalReaderUnwrappedTags +
+                EmailDOMHTMLSanitizer.originalReaderEscapedTextTags
+        let document = try EmailDOMParseAdmission.parseDocument(html)
+        var found = try document.select(tags.joined(separator: ",")).array().map { "<" + $0.tagName() + ">" }
+        for element in try document.select("*").array() {
+            for attribute in element.getAttributes()?.asList() ?? [] where attribute.getKey().lowercased().hasPrefix("on") {
+                found.append(attribute.getKey())
+            }
+        }
+        return found
+    }
+
     func testRemoveDangerousElements_removesConfiguredSubtrees() throws {
         let html = """
         <p>Safe before</p>
@@ -638,5 +761,51 @@ final class EmailDOMHTMLSanitizerPipelineTests: XCTestCase {
         XCTAssertFalse(result.contains("alt=\"Tracker\""), file: file, line: line)
         XCTAssertFalse(lowercasedResult.contains("@import"), file: file, line: line)
         XCTAssertFalse(lowercasedResult.contains("behavior:"), file: file, line: line)
+    }
+}
+
+/// Seeded markup for `testGeneratedBodies_outputReadAgain_holdsNothingTheSanitizerRemoves`:
+/// structure a parser has to repair, and what the sanitizer removes. No comments and no
+/// element whose content is read as text (`style`, `title`, `noscript`), so what the
+/// output holds on a second reading is what the first reading's tree held.
+private struct SanitizerMarkupGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    private static let pieces: [String] = [
+        "<table>", "</table>", "<tbody>", "</tbody>", "<tr>", "</tr>", "<td>", "</td>", "<th>", "<td colspan=2>",
+        "<p>", "</p>", "<div>", "</div>", "<ul>", "</ul>", "<li>", "</li>", "<blockquote>", "</blockquote>",
+        "<b>", "</b>", "<i>", "</i>", "<a href=\"https://example.com/a\">", "</a>", "<span>", "</span>", "<font size=2>", "</font>",
+        "<center>", "</center>", "<h2>", "</h2>", "<br>", "<hr>", "<img src=\"a.png\">",
+        "text ", "more words ", "x", " ",
+        "<script>alert(1)</script>", "<iframe src=\"https://evil.example/f\"></iframe>",
+        "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">", "<link rel=\"stylesheet\" href=\"https://evil.example/s.css\">",
+        "<input name=\"q\">", "<form action=\"https://evil.example/post\">", "</form>", "<button>", "</button>",
+        "<object data=\"m.swf\"></object>", "<embed src=\"m.swf\">", "<base href=\"https://evil.example/\">",
+        "<label>", "</label>", "<select><option>one</option></select>", "<textarea>typed</textarea>",
+        "<b onclick=\"y()\">", "<img src=\"a.png\" onerror=\"y()\">", "<td onmouseover=\"y()\">", "<p onclick=\"y()\">",
+        "<div onload=\"y()\">", "<a href=\"https://example.com/b\" onclick=\"y()\">", "<tr onclick=\"y()\">", "<table onclick=\"y()\">",
+        "<body onload=\"y()\">", "<html onclick=\"y()\">", "</body>", "<caption>", "<col>"
+    ]
+
+    mutating func next() -> String {
+        let length = 3 + Int(random() % 28)
+        var text = ""
+        for _ in 0..<length {
+            text += Self.pieces[Int(random() % UInt64(Self.pieces.count))]
+        }
+        return text
+    }
+
+    /// SplitMix64.
+    private mutating func random() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 }

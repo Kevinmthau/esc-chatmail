@@ -170,9 +170,15 @@ final class EmailDocument {
         let inside = referencedInlineContentIDs(inSubtreesMatching: containerSelectors)
         guard !inside.isEmpty else { return [] }
 
+        // The remainder is read from the document as it is written out (the `url(cid:…)`
+        // scan), and a container removed from below an element SwiftSoup holds to be
+        // unchanged is still in that output (`invalidateSerializedAncestors`): an image
+        // referenced only by a quoted container's style then read as referenced outside it.
+        var invalidatedAncestors = Set<ObjectIdentifier>()
         for selector in containerSelectors {
             let containers = (try? document.select(selector)) ?? Elements()
             for container in containers.array() {
+                try? EmailDOMQuoteRemover.invalidateSerializedAncestors(of: container, visited: &invalidatedAncestors)
                 try? container.remove()
             }
         }

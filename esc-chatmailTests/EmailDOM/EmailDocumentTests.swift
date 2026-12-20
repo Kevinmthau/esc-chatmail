@@ -240,6 +240,31 @@ final class EmailDocumentTests: XCTestCase {
 
     // MARK: - Normalization helper
 
+    /// The remainder is read from the document as it is written out, and a container removed
+    /// from below an element SwiftSoup held to be unchanged was still in that output: the
+    /// image its style referenced read as referenced outside it, and was not hidden with the
+    /// quoted history. The first shape was always right, and pins what the answer is.
+    /// Revert-check: `invalidateSerializedAncestors` in
+    /// EmailDocument.inlineContentIDsReferencedOnlyInside (the last two shapes answer nothing).
+    func testInlineContentIDsReferencedOnlyInside_containerBelowAnElementTheParserClosed_isStillCounted() {
+        let style = "style=\"background:url(cid:quoted@x)\""
+        let shapes = [
+            "<html><body><div>hi</div><div class=\"gmail_quote\" \(style)>old words</div></body></html>",
+            "<html><body><ul><li>item <div class=\"gmail_quote\" \(style)>old words</div><li>next</ul></body></html>",
+            "<html><body><table><tr><td><p>cell <span id=\"x-mail-editor-reference-message-container\" \(style)>old</span></p></td></tr></table></body></html>"
+        ]
+        for html in shapes {
+            let document = EmailDocument.tryParse(html)
+            XCTAssertEqual(
+                document?.inlineContentIDsReferencedOnlyInside(
+                    subtreesMatching: ["div.gmail_quote", "[id*=mail-editor-reference-message-container]"]
+                ),
+                ["quoted@x"],
+                html
+            )
+        }
+    }
+
     func testNormalizedContentID_strips_angle_brackets_and_lowercases() {
         XCTAssertEqual(EmailDocument.normalizedContentID("<ABC.JPG>"), "abc.jpg")
     }

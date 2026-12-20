@@ -409,7 +409,9 @@ extension EmailDOMQuoteRemover {
     /// written out, the same removal showed. Inside `<html><body>` most such removals showed
     /// and one did not (the text cut out of a `<p>` in such a table's cell). Reassigning an
     /// element's own tag marks that element as changed, so every ancestor is marked here in
-    /// turn, up to the body, whichever of them the parser had marked.
+    /// turn, up to the document, whichever of them the parser had marked. `<body>` and
+    /// `<html>` are marked with the rest: a node in `<head>` has them or `<head>` above it,
+    /// and nothing here depends on SwiftSoup never writing those two from their bytes.
     ///
     /// Call it before removing `node` or changing what is below it, while `node` still has its
     /// parent. `visited` lets a caller that changes many nodes walk each ancestor once, and a
@@ -422,12 +424,22 @@ extension EmailDOMQuoteRemover {
     /// still in its output): `removeQuotedContainers`, `removeCommentDelimitedRegions`,
     /// `removeFromHereForward`, `truncateAtTextNode`, the footer pass, `removeSignatureLines`,
     /// `removeSignatureContainer` and `removeWiseStampSignatures`. A new removal here calls it
-    /// too, and `EmailDOMQuoteRemoverTests` has a shape for each. HONEST SCOPE: the quote
-    /// remover alone; any other code that parses, removes and writes out the same way needs
-    /// the same check.
+    /// too, and `EmailDOMQuoteRemoverTests` has a shape for each.
+    ///
+    /// `EmailDocument.inlineContentIDsReferencedOnlyInside` calls it too, before the
+    /// containers it removes. `HTMLDisplayWrapper` adds to `<head>` alone, and an element
+    /// that is itself changed is written from the tree whatever its ancestors read as.
+    /// Anything new that parses, changes and writes out this way needs the same call.
+    ///
+    /// HONEST SCOPE: this reaches a node's ancestors, and a node's bytes are not always in
+    /// one. The parser moves what is written directly inside `<table>` (text, or an element
+    /// that is no row or cell) out in front of the table, and the table's bytes still hold
+    /// it: removed from the tree, it is still in the table's output. `EmailDOMHTMLSanitizer`
+    /// therefore does not rely on this and writes its output from a copy of the tree
+    /// (`writtenFromTheTree`); a quote or a signature written that way is still in the bubble.
     static func invalidateSerializedAncestors(of node: Node, visited: inout Set<ObjectIdentifier>) throws {
         var ancestor = node.parent() as? Element
-        while let element = ancestor, element.tagNameNormal() != "body" {
+        while let element = ancestor, !(element is Document) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { break }
             try element.tagName(element.tagName())
             ancestor = element.parent()

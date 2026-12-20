@@ -159,6 +159,8 @@ enum CacheVersioning {
     /// A snapshot also takes the appearance it asks for, not the system's. v13: in light mode too,
     /// an email that gives its page a background is drawn on it
     /// (`HTMLPreviewPage.setsPageBackground`); one stored before could show white text on the
-    /// card's light page, or end in a band of it.
-    static let previewSnapshotRendererVersion = "snapshot-v13"
+    /// card's light page, or end in a band of it. v14: the sanitizer's output is written from
+    /// the tree alone (`EmailDOMHTMLSanitizer.writtenFromTheTree`); one stored before could show
+    /// a form field, a button or a frame the sanitizer had removed from a table's cell.
+    static let previewSnapshotRendererVersion = "snapshot-v14"
 }

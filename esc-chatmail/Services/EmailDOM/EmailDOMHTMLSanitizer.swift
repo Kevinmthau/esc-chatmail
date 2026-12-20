@@ -103,11 +103,42 @@ enum EmailDOMHTMLSanitizer {
         try unwrapElements(in: document, matching: selector(for: unwrappingTags))
         try removeEventHandlerAttributes(in: document)
 
-        if inputIsFragment, let body = document.body() {
+        return try writtenFromTheTree(document, asFragment: inputIsFragment, originalHTML: html)
+    }
+
+    /// The document written out from its tree alone, never from the bytes it was parsed from.
+    ///
+    /// With pretty printing off, SwiftSoup (2.13.5) writes an element it holds to be unchanged
+    /// as the bytes it was parsed from, and those bytes are not always that element's
+    /// subtree. A change below it does not always mark it
+    /// (`EmailDOMQuoteRemover.invalidateSerializedAncestors`): a `<script>` or a
+    /// `<meta http-equiv="refresh">` removed from a cell of a table written with no `<tbody>`
+    /// was still in that table's output. And the parser moves what is written directly
+    /// inside `<table>` out in front of it, so an `<embed>` there is in the table's bytes and
+    /// below no element of the table: removed from the tree, it has no ancestor to mark, and
+    /// marking the ancestors of every change still left such markup in the output
+    /// (`EmailDOMHTMLSanitizerTests` reads generated bodies again). What this pass returns
+    /// is given to a web view, so it is written from a copy of the tree, which keeps none of
+    /// the parsed bytes (`Node.copy` drops them): what is not in the tree is not in the
+    /// output.
+    ///
+    /// The spelling of the output changes little by this. Reading an element's attributes
+    /// for handlers already had SwiftSoup write every element that has one from the tree,
+    /// with its ancestors, so only runs of elements with no attribute at all came back as
+    /// they were written (`<TR><TD>`, a table with no `<tbody>`).
+    private static func writtenFromTheTree(_ document: Document, asFragment: Bool, originalHTML: String) throws -> String {
+        guard let tree = document.copy() as? Document else {
+            throw TreeCopyFailure()
+        }
+        tree.outputSettings().prettyPrint(pretty: false)
+        if asFragment, let body = tree.body() {
             return try body.html()
         }
-        return preserveOriginalDoctypeCasing(in: try document.outerHtml(), originalHTML: html)
+        return preserveOriginalDoctypeCasing(in: try tree.outerHtml(), originalHTML: originalHTML)
     }
+
+    /// `Document.copy()` is declared to return `Any`; it returns a document.
+    private struct TreeCopyFailure: Error {}
 
     private static func removeElements(in document: Document, matching selector: String?) throws {
         guard let selector else { return }
