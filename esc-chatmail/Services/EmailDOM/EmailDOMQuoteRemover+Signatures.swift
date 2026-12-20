@@ -168,7 +168,11 @@ extension EmailDOMQuoteRemover {
     /// - visible text above the marker's own table: where this was measured the marker is in
     ///   the signature's first row, so text above it is not known to be the signature's;
     /// - a cell that reads as typed (`readsAsTypedText`), which catches a line below the
-    ///   signature, or text in one of its tables and in no cell (a caption's).
+    ///   signature, or text in one of its tables and in no cell (a caption's);
+    /// - a picture above the marker's own table that a signature's sizes do not explain
+    ///   (`isPictureNoSignatureExplains`): a screenshot in a row of its own went with the
+    ///   table, and the bubble hides an inline image the cleanup removes (review comments on
+    ///   PR 761).
     ///
     /// Everything a marker asks is answered from one walk of the body, made before any table
     /// is removed (`ExclaimerSurvey`), so the opening is the message's own and the cost is the
@@ -177,7 +181,10 @@ extension EmailDOMQuoteRemover {
     /// HONEST SCOPE: the 26 copies this was measured on were two senders' at one firm, so one
     /// template. A template that writes the marker beside text, in no table, or below the
     /// signature's first rows, or whose signature holds a sentence (a disclaimer, a slogan),
+    /// or a logo or a photo before its name row that is neither an icon nor a wordmark,
     /// gets nothing from this rule, and its signature is left to the heuristic route as before.
+    /// A picture below the marker's table is read as the signature's (a banner), an
+    /// author's there too: nothing measured tells the two apart.
     private static func removeExclaimerSignatures(in document: Document, pass: inout WrapperRemovalPass) throws {
         let markers = try document.select("[style*=remialcxesans]").array().filter {
             matchesPattern(exclaimerMarkerStylePattern, in: (try? $0.attr("style")) ?? "")
@@ -191,7 +198,8 @@ extension EmailDOMQuoteRemover {
             let nest = survey.tables[own.outermost]
             guard !settled.contains(own.outermost),
                   !nest.holdsTheOpening, nest.typedCells == 0,
-                  own.textBefore == nest.textBefore else { continue }
+                  own.textBefore == nest.textBefore,
+                  own.picturesBefore == nest.picturesBefore else { continue }
             settled.insert(own.outermost)
             guard signatureAncestor(of: nest.element, tags: ["body"]) != nil else { continue }
             try removeSignatureContainer(nest.element, in: document, pass: &pass)
@@ -199,9 +207,10 @@ extension EmailDOMQuoteRemover {
     }
 
     /// What the Exclaimer rule reads, in one walk of the body: each table's place in its nest
-    /// with the visible text before and in it, and the own table of each marker that is alone
-    /// in its cell. Until this walk each marker read its whole cell for visible text, so the
-    /// markers a sender wrote into one cell cost markers times cell (code review of PR 760).
+    /// with the visible text before and in it and the pictures before it, and the own table
+    /// of each marker that is alone in its cell. Until this walk each marker read its whole
+    /// cell for visible text, so the markers a sender wrote into one cell cost markers times
+    /// cell (code review of PR 760).
     private struct ExclaimerSurvey {
         struct Table {
             let element: Element
@@ -210,6 +219,9 @@ extension EmailDOMQuoteRemover {
             let outermost: Int
             /// The visible text nodes before the table, in document order.
             let textBefore: Int
+            /// The pictures before the table, in document order, that are not hidden and that
+            /// a signature's sizes do not explain (`isPictureNoSignatureExplains`).
+            let picturesBefore: Int
             /// The visible text nodes in the table.
             var text = 0
             /// The cells in the table whose own text reads as typed (`readsAsTypedText`), and
@@ -273,6 +285,7 @@ extension EmailDOMQuoteRemover {
             var markerCells: [Int] = []
             var textCount = 0
             var typedCount = 0
+            var pictureCount = 0
 
             func entered(_ element: Element, below above: Place) -> OpenElement {
                 var place = above
@@ -282,13 +295,16 @@ extension EmailDOMQuoteRemover {
                     markerCells.append(cell)
                 }
                 let tag = element.tagNameNormal()
+                if !place.hidden, isPictureNoSignatureExplains(element, tag: tag) { pictureCount += 1 }
                 var ownTable: Int?
                 var ownCell: Int?
                 if tag == "table" {
                     let index = tables.count
                     var outermost = index
                     if above.unbroken, let outer = above.table { outermost = tables[outer].outermost }
-                    tables.append(Table(element: element, outermost: outermost, textBefore: textCount))
+                    tables.append(Table(
+                        element: element, outermost: outermost, textBefore: textCount, picturesBefore: pictureCount
+                    ))
                     ownTable = index
                     place.table = index
                     place.unbroken = true
@@ -352,18 +368,39 @@ extension EmailDOMQuoteRemover {
         }
     }
 
+    /// The elements a picture arrives as.
+    private static let pictureTags: Set<String> = ["img", "picture", "svg", "video", "audio", "object", "embed"]
+
+    /// Whether an element is a picture that the sizes of a signature's own images do not
+    /// explain: any but an `<img>` that is hidden from assistive technology, a tracking
+    /// pixel or icon-sized (`isSignatureOwnedMediaByItself`), or shaped as a wordmark
+    /// (`isSignatureWordmark`). A photo or a screenshot is neither, and one written with no
+    /// size is neither. Each test reads the image's own attributes and nothing around it,
+    /// so `ExclaimerSurvey` can ask it of every element of the body: the linked-image test
+    /// of `isSignatureOwnedMedia` reads the whole link around an image, once for each image
+    /// in it, and is left out.
+    ///
+    /// HONEST SCOPE: a linked logo of 49 to 100 px that is no wordmark, which
+    /// `isSignatureOwnedMedia` takes for the signature's, is not explained here.
+    private static func isPictureNoSignatureExplains(_ element: Element, tag: String) -> Bool {
+        guard pictureTags.contains(tag) else { return false }
+        guard tag == "img" else { return true }
+        return !isSignatureOwnedMediaByItself(element) && !isSignatureWordmark(element)
+    }
+
     /// The most words a field of a generated signature runs to: an address with its city and
     /// its country is about twelve.
     private static let maximumSignatureFieldWords = 12
 
     /// The words a field of a signature writes in lowercase, which are not counted as typed:
     /// those that join the words of a title or a firm's name ("Head of Sales and Marketing",
-    /// "Banque de France") and the labels of its contact rows ("tel … fax …").
+    /// "Banque de France") and the labels of its contact rows ("tel … fax …"), which a
+    /// template may write with a full stop in a cell of their own ("mob." | number).
     private static let signatureFieldLowercaseWords: Set<String> = [
         "and", "at", "da", "de", "der", "des", "di", "du", "et", "for", "in", "la", "le", "of",
         "on", "the", "to", "und", "van", "von",
-        "cell", "e-mail", "email", "ext", "fax", "mobile", "office", "phone", "tel", "telephone",
-        "url", "web", "website"
+        "cell", "e-mail", "email", "ext", "fax", "mob", "mobile", "office", "ph", "phone", "tel",
+        "telephone", "url", "web", "website"
     ]
 
     /// What may stand at a word's edges ("attached.", "(see"); a digit there is part of the
@@ -373,20 +410,22 @@ extension EmailDOMQuoteRemover {
     /// Whether a cell's own text reads as words someone typed, where the fields of a generated
     /// signature are a name, a title, a firm, an address, a number: more words than a field
     /// runs to (`maximumSignatureFieldWords`), a sentence's end after a typed word ("See
-    /// attached."), or two typed words ("Please confirm receipt"). A typed word is two or
-    /// more lowercase letters, with an apostrophe or a hyphen inside, that a field does not
-    /// write in lowercase itself (`signatureFieldLowercaseWords`): an address, a site, a
-    /// number, "4th" and a one-letter label ("t", "m") are none, and an abbreviation's full
-    /// stop ("12 Example Blvd.") ends no sentence.
+    /// attached.", or "confirmed." as the cell's one word: review comments on PR 761, where
+    /// one word was a field whatever ended it), or two typed words ("Please confirm
+    /// receipt"). A typed word is two or more lowercase letters, with an apostrophe or a
+    /// hyphen inside, that a field does not write in lowercase itself
+    /// (`signatureFieldLowercaseWords`): an address, a site, a number, "4th" and a
+    /// one-letter label ("t", "m") are none, and an abbreviation's full stop ("12 Example
+    /// Blvd.") ends no sentence.
     ///
     /// HONEST SCOPE: a few typed words that are capitalized, or one lowercase word with no
-    /// full stop after it ("Call Sam", "See attached"), read as a field, and so does text in a
+    /// full stop after it ("Call Sam", "See attached"), read as a field, and so do one
+    /// capitalized word with a full stop ("Confirmed.", as "Esq." must) and text in a
     /// script with no letter case or no spaces between words. A field in a language that
     /// writes titles in lowercase ("Responsable des ressources humaines") reads as typed, and
     /// its signature stays.
     private static func readsAsTypedText(_ text: String) -> Bool {
         let words = text.split(whereSeparator: \.isWhitespace)
-        guard words.count > 1 else { return false }
         if words.count > maximumSignatureFieldWords { return true }
         func isTypedWord(_ word: Substring) -> Bool {
             let bare = word.trimmingCharacters(in: wordEdgePunctuation)
@@ -1978,11 +2017,9 @@ extension EmailDOMQuoteRemover {
     /// (vendor icons often declare width alone); height-only never does.
     static func isSignatureOwnedMedia(_ element: Element) -> Bool {
         guard element.tagNameNormal() == "img" else { return false }
-        if ((try? element.attr("aria-hidden")) ?? "").lowercased() == "true" { return true }
+        if isSignatureOwnedMediaByItself(element) { return true }
         let width = declaredPixelDimension(of: element, named: "width")
         let height = declaredPixelDimension(of: element, named: "height")
-        if let width, let height, width <= 1, height <= 1 { return true }
-        if let width, width <= 48, height.map({ $0 <= 48 }) ?? true { return true }
         // Linked media needs a declared size: an unsized screenshot linked to someone's
         // profile is authored content, and vendor icons declare their size for Outlook.
         let declared = [width, height].compactMap { $0 }
@@ -1993,6 +2030,18 @@ extension EmailDOMQuoteRemover {
             return declared.allSatisfy { $0 <= 64 }
         }
         return matchesPattern(signatureHTTPTargetPattern, in: href) && declared.allSatisfy { $0 <= 100 }
+    }
+
+    /// The part of `isSignatureOwnedMedia` an `<img>` answers from its own attributes: hidden
+    /// from assistive technology, a tracking pixel, or icon-sized. `ExclaimerSurvey` asks it
+    /// alone (`isPictureNoSignatureExplains`).
+    private static func isSignatureOwnedMediaByItself(_ image: Element) -> Bool {
+        if ((try? image.attr("aria-hidden")) ?? "").lowercased() == "true" { return true }
+        let width = declaredPixelDimension(of: image, named: "width")
+        let height = declaredPixelDimension(of: image, named: "height")
+        if let width, let height, width <= 1, height <= 1 { return true }
+        if let width, width <= 48, height.map({ $0 <= 48 }) ?? true { return true }
+        return false
     }
 
     private static func matchesPattern(_ pattern: NSRegularExpression?, in text: String) -> Bool {
@@ -2029,10 +2078,13 @@ extension EmailDOMQuoteRemover {
     /// tall (a 240 × 50 logo). It is asked only about an image-only row strictly between rows
     /// of a signature already found from its text (`removeSignatureLines`), or about an image
     /// on a line of its own in the tail of a signature container (`signOffContainerTail`,
-    /// `mediaOnLinesOfTheirOwn`), so it never claims an image above a signature, nor one below it
-    /// outside such a container. A photo or screenshot is neither that small
-    /// nor that wide; a `<picture>`, CSS background or `cid:` href still vetoes (a `cid:`
-    /// `src` does not, as for the small icons `isSignatureOwnedMedia` already removes).
+    /// `mediaOnLinesOfTheirOwn`), so there it never claims an image above a signature, nor one
+    /// below it outside such a container. The Exclaimer rule asks it as well, only about an
+    /// image above the marker's table inside the nest of tables the marker names
+    /// (`isPictureNoSignatureExplains`), where a logo over the name is the signature's.
+    /// A photo or screenshot is neither that small nor that wide; a `<picture>`, CSS
+    /// background or `cid:` href still vetoes (a `cid:` `src` does not, as for the small
+    /// icons `isSignatureOwnedMedia` already removes).
     static func isSignatureWordmark(_ element: Element) -> Bool {
         guard element.tagNameNormal() == "img",
               let width = declaredPixelDimension(of: element, named: "width"),

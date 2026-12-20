@@ -291,6 +291,33 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-20-exclaimer-nest-v1"
+    // re-derives a preview the Exclaimer version already completed: under that version a
+    // layout table holding the signature's tables went whole, and a one-word sentence in
+    // another of its rows with it. Only the saved text changes, never the canonical HTML bytes.
+    func testRepairPersistedChatPreviews_exclaimerNestVersion_rederivesPreviewThatLostATypedCell() async throws {
+        let received = try message("001")
+        let html = ExclaimerSignatureFixture.nestInALayoutTable(below: "<tr><td>confirmed.</td></tr>")
+        let canonicalURL = try XCTUnwrap(handler.saveHTML(html, for: "001"))
+        received.bodyStorageURI = canonicalURL.absoluteString
+        received.chatPreviewText = "Hi Jordan,"
+        let canonicalData = try Data(contentsOf: canonicalURL)
+        try viewContext.save()
+        flags.set(true, forKey: "chatPreviewRepair.2026-12-19-exclaimer-signature-v1")
+
+        let repair = coordinator()
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        viewContext.refreshAllObjects()
+
+        let preview = try XCTUnwrap(received.chatPreviewText)
+        XCTAssertTrue(preview.hasPrefix("Hi Jordan,"), preview)
+        XCTAssertTrue(preview.hasSuffix("confirmed."), preview)
+        XCTAssertEqual(try Data(contentsOf: canonicalURL), canonicalData)
+        withExtendedLifetime(repair) {}
+    }
+
     func testRepeatedFooterVersionRepairsPreviouslyCompletedPreviewWithoutChangingSource() async throws {
         let received = try message("001")
         let source = RepeatedCorporateSignatureFixture.html()

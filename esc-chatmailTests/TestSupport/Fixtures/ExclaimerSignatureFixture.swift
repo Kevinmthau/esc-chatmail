@@ -80,6 +80,16 @@ We were waiting on the signed NDA before sharing the diligence files, and will k
         return String(html[start..<end])
     }
 
+    /// The signature's tables as a layout table's cell holds them, with no `<div>` between, so
+    /// the unbroken nest of tables is the layout table, under a greeting: `above` and `below`
+    /// are its other rows.
+    static func nestInALayoutTable(above: String = "", below: String = "") -> String {
+        let block = signatureBlockHTML
+        let start = block.range(of: "<table")!.lowerBound
+        let end = block.range(of: "</table>", options: .backwards)!.upperBound
+        return "<div>Hi Jordan,</div><table>" + above + "<tr><td>" + String(block[start..<end]) + "</td></tr>" + below + "</table>"
+    }
+
     /// The marker as it is written: one span holding zero-width spaces and three empty spans.
     static var markerHTML: String {
         let start = html.range(of: #"<span style="font-family:remialcxesans"#)!.lowerBound

@@ -2530,6 +2530,35 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_settings_again"))
     }
 
+    /// Review comment on PR 761: a screenshot in a row above an Exclaimer signature's tables,
+    /// in the one layout table, went with them, and an inline image the cleanup removes is
+    /// hidden from the bubble.
+    /// Revert-check: the `picturesBefore` comparison in
+    /// `EmailDOMQuoteRemover.removeExclaimerSignatures`.
+    func testHTMLAnalysis_screenshotAboveAnExclaimerSignatureInOneTable_staysShown() {
+        let html = ExclaimerSignatureFixture.nestInALayoutTable(
+            above: #"<tr><td><img src="cid:image001.png@01DD9A11.4C7E2B30" width="620" height="410"></td></tr>"#
+        )
+
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html,
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Hi Jordan,",
+            subject: "RE: Introduction",
+            attachmentSnapshots: [
+                Self.image(
+                    contentID: "image001.png@01DD9A11.4C7E2B30", filename: "image001.png",
+                    byteSize: 184_320, width: 1240, height: 820
+                )
+            ]
+        )
+
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("image001.png@01dd9a11.4c7e2b30"))
+    }
+
     private static func image(
         contentID: String,
         filename: String,

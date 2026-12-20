@@ -76,7 +76,12 @@ enum CacheVersioning {
     /// history, a text marker's cut, a legal disclaimer, a footer), an Exclaimer nest that
     /// holds text above the marker's table or a typed cell is left alone, and the list line
     /// keeps an element whose `opacity` or `max-height` only starts with 0.
-    static let chatPreviewDerivationVersion = "2026-12-19-exclaimer-signature-v1"
+    /// 2026-12-20, from review comments on that change, after it merged: an Exclaimer nest
+    /// is left alone as well where a picture stands above the marker's table that is neither
+    /// icon-sized nor a wordmark (a screenshot in a row of its own went with the nest, and
+    /// the bubble hid it), and a cell whose one word ends a sentence ("confirmed.") is typed.
+    /// A row the version before derived in either shape lost that row with the signature.
+    static let chatPreviewDerivationVersion = "2026-12-20-exclaimer-nest-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -134,7 +139,9 @@ enum CacheVersioning {
     /// 18: an Exclaimer signature's nested tables, and whatever the cleanup removes from
     /// below a table written with no `<tbody>` (a signature wrapper, quoted history, a legal
     /// disclaimer, a footer), leave the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 18
+    /// 19: an Exclaimer nest that holds a picture above the marker's table, or a cell whose
+    /// one word ends a sentence, stays in the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 19
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the
