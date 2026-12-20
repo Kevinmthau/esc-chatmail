@@ -15,7 +15,13 @@ green / 90-minute timeout") are no longer true.
 - `performance-review-2026-12.md` and `performance-review-2026-12-evidence.md`:
   the December 2026 performance review and implementation plan (65 clusters,
   44 work items in 4 phases), written at `265aa4bf`. Every item but 3.10 and 3.11
-  merged as PRs #676–#731 on 2026-12-05. Those two wait on a decision.
+  has a merged PR among #676–#731, of 2026-12-04 and 2026-12-05. Those two wait on
+  a decision. Item 1.10's PR, #685, changed tests only: mail taken out of Spam or
+  Trash in Gmail is still fetched only inside the missed-message check's window
+  of a few minutes, four strict `XCTExpectFailure`s in
+  `FakeGmailIncrementalSyncTests` (`sync-persist-7`) pin the gap, and the fix
+  waits on a capture of Gmail's history records for Not spam and untrash and on
+  the two questions in the item's "Kevin decides".
 - `consolidation.md`: phase-3 cross-cutting consolidation campaign. ORG2's
   `ProcessedTextCache` retirement later shipped; that section is a snapshot of
   the investigation, not current status. `ChatPreviewRepair` is the remaining
