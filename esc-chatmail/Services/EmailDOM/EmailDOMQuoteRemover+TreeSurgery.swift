@@ -97,6 +97,133 @@ extension EmailDOMQuoteRemover {
         return result
     }
 
+    /// Finds the visible line before an element by reading back from it, where
+    /// `visibleLineElements(in:includingEmpty:stoppingBefore:)` reads forward from the root.
+    ///
+    /// The wrapper route asks for the line above each signature wrapper it removes, to keep a
+    /// name under a sign-off the author typed. Asked of the forward walk, every wrapper read
+    /// every line of the body above it: a sender's 4,000 wrappers, each after a line of text,
+    /// held a cleanup for 27.7 s where the same body without them took 0.7 s (iOS 27
+    /// simulator, 2026-12-19). Read back, the line is a few nodes away.
+    ///
+    /// One value serves a whole pass, and remembers what it worked out about the elements
+    /// it met: whether each is hidden, and the text of each line. Both hold for the pass.
+    /// A style does not change, and a line holds no `<div>` or table, so no wrapper is
+    /// removed from inside one and no kept name is put there. Each answer is remembered
+    /// with its element, which keeps the element alive: one the pass removes cannot give
+    /// its place in memory, and so its answer, to an element made later in the pass (the
+    /// `<div>` of a kept name, which is the line above the next wrapper).
+    struct VisibleLineLookback {
+        /// The most nodes one question reads before it answers that there is no line: the
+        /// sign-off a wrapper's name is kept under is the line just above it, and what a
+        /// sender writes between two lines is not otherwise bounded. Each node is read in
+        /// constant time once its element's answers are remembered, so a pass costs the
+        /// body once and this much for each wrapper.
+        static let nodeBudget = 512
+
+        private var hidden: [ObjectIdentifier: (element: Element, isHidden: Bool)] = [:]
+        private var lineTexts: [ObjectIdentifier: (element: Element, text: String)] = [:]
+
+        /// The last visible line with text before `target` in `rootElement`, as
+        /// `visibleLineElements(in: rootElement, includingEmpty: false, stoppingBefore:
+        /// target).last` answers, where `target` is a `<div>` or a table that is not hidden
+        /// (an element no line can hold, so none of its ancestors is one).
+        ///
+        /// It differs from the forward walk in two ways. It answers nil where more than
+        /// `nodeBudget` nodes lie between the line and `target`. And where the forward walk
+        /// never met the target, it answered with the body's last line, which is no line
+        /// above it: for a target below a hidden element, or not in `rootElement` (a wrapper
+        /// inside one already removed), this answers nil, and for a hidden target inside a
+        /// line, the line above it.
+        mutating func lastLine(before target: Element, in rootElement: Element) -> VisibleLineElement? {
+            var ancestor = target.parent()
+            while let element = ancestor {
+                if isHidden(element) { return nil }
+                if element === rootElement { break }
+                ancestor = element.parent()
+            }
+            guard ancestor != nil else { return nil }
+
+            var remaining = Self.nodeBudget
+            var current: Node = target
+            while current !== rootElement {
+                var sibling = current.previousSibling()
+                while let candidate = sibling {
+                    remaining -= 1
+                    guard remaining >= 0 else { return nil }
+                    switch lastLine(in: candidate, remaining: &remaining) {
+                    case .found(let line): return line
+                    case .gaveUp: return nil
+                    case .none: break
+                    }
+                    sibling = candidate.previousSibling()
+                }
+                guard let parent = current.parent() else { return nil }
+                current = parent
+            }
+            return nil
+        }
+
+        private enum Search {
+            case found(VisibleLineElement)
+            case none
+            case gaveUp
+        }
+
+        /// The last line with text in `subtree`. Its elements are read last child first, and
+        /// an element is judged once its children have been: it is a line where it has a
+        /// line's tag and nothing below it has one or is a table (what
+        /// `hasDescendantVisibleLineElement` and `elementContainsDescendantTable` ask of the
+        /// forward walk), and the first line met this way is the last in the document.
+        private mutating func lastLine(in subtree: Node, remaining: inout Int) -> Search {
+            guard let top = subtree as? Element, !isHidden(top) else { return .none }
+            var inside: [(element: Element, children: [Node], next: Int, holdsLineOrTable: Bool)] = [
+                (top, top.getChildNodes(), top.childNodeSize() - 1, false)
+            ]
+            while let innermost = inside.indices.last {
+                if inside[innermost].next >= 0 {
+                    let child = inside[innermost].children[inside[innermost].next]
+                    inside[innermost].next -= 1
+                    remaining -= 1
+                    guard remaining >= 0 else { return .gaveUp }
+                    if let element = child as? Element, !isHidden(element) {
+                        inside.append((element, element.getChildNodes(), element.childNodeSize() - 1, false))
+                    }
+                    continue
+                }
+                let ended = inside.removeLast()
+                let tag = ended.element.tagNameNormal()
+                let hasLineTag = visibleLineElementTags.contains(tag)
+                if hasLineTag, !ended.holdsLineOrTable {
+                    let lineText = textOfLine(ended.element)
+                    if !lineText.isEmpty {
+                        return .found(VisibleLineElement(element: ended.element, text: lineText))
+                    }
+                }
+                if let parent = inside.indices.last, hasLineTag || tag == "table" || ended.holdsLineOrTable {
+                    inside[parent].holdsLineOrTable = true
+                }
+            }
+            return .none
+        }
+
+        private mutating func isHidden(_ element: Element) -> Bool {
+            let key = ObjectIdentifier(element)
+            if let known = hidden[key] { return known.isHidden }
+            let answer = isHiddenFromVisibleText(element)
+            hidden[key] = (element, answer)
+            return answer
+        }
+
+        private mutating func textOfLine(_ element: Element) -> String {
+            let key = ObjectIdentifier(element)
+            if let known = lineTexts[key] { return known.text }
+            let text = normalizedVisibleLineText(element)
+            lineTexts[key] = (element, text)
+            return text
+        }
+    }
+
     static func inlineHeaderBlockElements(in rootElement: Element) -> [Element] {
         var result: [Element] = []
 
@@ -409,7 +536,9 @@ extension EmailDOMQuoteRemover {
     /// written out, the same removal showed. Inside `<html><body>` most such removals showed
     /// and one did not (the text cut out of a `<p>` in such a table's cell). Reassigning an
     /// element's own tag marks that element as changed, so every ancestor is marked here in
-    /// turn, up to the body, whichever of them the parser had marked.
+    /// turn, up to the document, whichever of them the parser had marked. `<body>` and
+    /// `<html>` are marked with the rest: a node in `<head>` has them or `<head>` above it,
+    /// and nothing here depends on SwiftSoup never writing those two from their bytes.
     ///
     /// Call it before removing `node` or changing what is below it, while `node` still has its
     /// parent. `visited` lets a caller that changes many nodes walk each ancestor once, and a
@@ -422,12 +551,22 @@ extension EmailDOMQuoteRemover {
     /// still in its output): `removeQuotedContainers`, `removeCommentDelimitedRegions`,
     /// `removeFromHereForward`, `truncateAtTextNode`, the footer pass, `removeSignatureLines`,
     /// `removeSignatureContainer` and `removeWiseStampSignatures`. A new removal here calls it
-    /// too, and `EmailDOMQuoteRemoverTests` has a shape for each. HONEST SCOPE: the quote
-    /// remover alone; any other code that parses, removes and writes out the same way needs
-    /// the same check.
+    /// too, and `EmailDOMQuoteRemoverTests` has a shape for each.
+    ///
+    /// `EmailDocument.inlineContentIDsReferencedOnlyInside` calls it too, before the
+    /// containers it removes. `HTMLDisplayWrapper` adds to `<head>` alone, and an element
+    /// that is itself changed is written from the tree whatever its ancestors read as.
+    /// Anything new that parses, changes and writes out this way needs the same call.
+    ///
+    /// HONEST SCOPE: this reaches a node's ancestors, and a node's bytes are not always in
+    /// one. The parser moves what is written directly inside `<table>` (text, or an element
+    /// that is no row or cell) out in front of the table, and the table's bytes still hold
+    /// it: removed from the tree, it is still in the table's output. `EmailDOMHTMLSanitizer`
+    /// therefore does not rely on this and writes its output from a copy of the tree
+    /// (`writtenFromTheTree`); a quote or a signature written that way is still in the bubble.
     static func invalidateSerializedAncestors(of node: Node, visited: inout Set<ObjectIdentifier>) throws {
         var ancestor = node.parent() as? Element
-        while let element = ancestor, element.tagNameNormal() != "body" {
+        while let element = ancestor, !(element is Document) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { break }
             try element.tagName(element.tagName())
             ancestor = element.parent()

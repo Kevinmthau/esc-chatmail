@@ -2563,6 +2563,91 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertEqual(plainText(cleaned), "Sounds good, see you at 3.", cleaned ?? "")
     }
 
+    // MARK: - The line above a wrapper, read back from it
+
+    /// The line read back from an element is the line the forward walk ends on, for every
+    /// `<div>` and table of bodies put together at random from lines, tables, inline runs,
+    /// empty and hidden elements.
+    /// Revert-check: none for a fix; this is what lets `VisibleLineLookback.lastLine` stand in
+    /// for `visibleLineElements(…, stoppingBefore:).last` (forget what an element holds below
+    /// it, read a hidden element's lines, or stop at a line with no text, and it fails).
+    func testVisibleLineLookback_answersAsTheForwardWalk() throws {
+        var generator = LineMarkupGenerator(seed: 0x11E5)
+        var compared = 0
+        for _ in 0..<3_000 {
+            let html = generator.next()
+            let document = try SwiftSoup.parseBodyFragment(html)
+            guard let body = document.body() else { continue }
+            var lookback = EmailDOMQuoteRemover.VisibleLineLookback()
+            for target in try body.select("div, table").array() {
+                // Below a hidden element the forward walk never meets the target and answers
+                // with the body's last line; read back, there is no line above it. A target
+                // that is hidden itself can sit in a line (it is no line to the walk), which
+                // the walk then takes whole without meeting it either: not compared.
+                var ancestor = target.parent()
+                var isBelowHidden = false
+                while let element = ancestor, element !== body {
+                    isBelowHidden = isBelowHidden || EmailDOMQuoteRemover.isHiddenFromVisibleText(element)
+                    ancestor = element.parent()
+                }
+                let back = lookback.lastLine(before: target, in: body)
+                guard !isBelowHidden else {
+                    XCTAssertNil(back, html)
+                    continue
+                }
+                guard !EmailDOMQuoteRemover.isHiddenFromVisibleText(target) else { continue }
+                let forward = EmailDOMQuoteRemover.visibleLineElements(in: body, includingEmpty: false, stoppingBefore: target).last
+                XCTAssertTrue(back?.element === forward?.element, "\(back?.text ?? "nil") / \(forward?.text ?? "nil") in \(html)")
+                XCTAssertEqual(back?.text, forward?.text, html)
+                compared += 1
+            }
+        }
+        XCTAssertGreaterThan(compared, 4_000)
+    }
+
+    func testRemoveQuotes_signatureMode_nameUnderASignOffFarAbove_isKeptOnlyWithinTheLookback() {
+        // Revert-check: `VisibleLineLookback.nodeBudget` (with no bound both names are kept, and
+        // a sender's nodes between two lines are read again for every wrapper below them).
+        // HONEST SCOPE: the second shape is the bound's cost, a name that was kept before.
+        let wrapper = "<div class=\"gmail_signature\">Avery Fenwick<br>CFO, Acme</div>"
+        let breaks = { (count: Int) in String(repeating: "<br>", count: count) }
+        let near = plainText(EmailDOMQuoteRemover.removeQuotes(
+            from: "<div>See you at 3.</div><div>Thanks,</div>" + breaks(EmailDOMQuoteRemover.VisibleLineLookback.nodeBudget - 2) + wrapper
+        ))
+        XCTAssertTrue(near.contains("Thanks,") && near.contains("Avery Fenwick"), near)
+        XCTAssertFalse(near.contains("Acme"), near)
+        let far = plainText(EmailDOMQuoteRemover.removeQuotes(
+            from: "<div>See you at 3.</div><div>Thanks,</div>" + breaks(EmailDOMQuoteRemover.VisibleLineLookback.nodeBudget + 2) + wrapper
+        ))
+        XCTAssertTrue(far.contains("Thanks,"), far)
+        XCTAssertFalse(far.contains("Avery Fenwick"), far)
+    }
+
+    // The sender writes the wrappers, so finding the line above each may not cost the body
+    // above it. Each wrapper here opens with a name under a line of text, which is what sent
+    // the old code to the body's first line for every one of them: 4,000 held a cleanup for
+    // 27.7 s where the same body with another class took 0.7 s (iOS 27 simulator, 2026-12-19).
+    // Read against that body, not against a clock.
+    // Revert-check: `lineLookback.lastLine` in preservedNameAfterOutsideSignOffHTML (with
+    // `visibleLineElements(in: body, …, stoppingBefore: element).last` these 2,000 took 7.2 s
+    // against 0.4 s without them; as it is, 0.7 s).
+    func testRemoveQuotes_signatureMode_manyWrappersEachUnderALine_readTheLineAboveNotTheBody() {
+        func cleanup(divClass: String) -> (seconds: TimeInterval, text: String) {
+            let html = "<div>Hello there.</div>" + String(
+                repeating: "<div>A line of the message.</div><div class=\"\(divClass)\">Avery Fenwick</div>", count: 2_000
+            )
+            let start = Date()
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html, mode: .quotedAndSignatures)
+            return (Date().timeIntervalSince(start), plainText(cleaned))
+        }
+        let plain = cleanup(divClass: "note")
+        let wrapped = cleanup(divClass: "gmail_signature")
+        print(String(format: "wrappers under lines: %.2f s plain, %.2f s with wrappers", plain.seconds, wrapped.seconds))
+        XCTAssertLessThan(wrapped.seconds, plain.seconds * 6)
+        XCTAssertFalse(wrapped.text.contains("Avery Fenwick"), "every wrapper must be removed")
+        XCTAssertTrue(wrapped.text.contains("A line of the message."))
+    }
+
     // The sender writes the wrappers and the nesting around them, so marking the ancestors of
     // each wrapper removed may not cost more for every wrapper already removed below them.
     // The cleanup of a body this deep takes seconds whatever it holds, so the wrappers' cost
@@ -3871,5 +3956,41 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         let pass1 = EmailDOMQuoteRemover.removeQuotes(from: html)
         let pass2 = EmailDOMQuoteRemover.removeQuotes(from: pass1)
         XCTAssertEqual(plainText(pass1), plainText(pass2))
+    }
+}
+
+/// Seeded bodies for `testVisibleLineLookback_answersAsTheForwardWalk`: lines (`div`, `p`,
+/// `li`, `tr`) with and without text, nested and beside tables, inline runs, and hidden
+/// elements, closed or left for the parser to close.
+private struct LineMarkupGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    private static let pieces: [String] = [
+        "<div>", "</div>", "<div>", "</div>", "<p>", "</p>", "<ul>", "<li>", "</li>", "</ul>",
+        "<table>", "<tr>", "<td>", "</td>", "</tr>", "</table>", "<span>", "</span>", "<b>", "</b>", "<br>",
+        "<div style=\"display:none\">", "<span hidden>", "<p style=\"visibility: hidden\">", "<div class=\"gmail_signature\">",
+        "text ", "Thanks,", "Avery Fenwick", "\u{00A0}", " ", "x"
+    ]
+
+    mutating func next() -> String {
+        let length = 4 + Int(random() % 30)
+        var text = ""
+        for _ in 0..<length {
+            text += Self.pieces[Int(random() % UInt64(Self.pieces.count))]
+        }
+        return text
+    }
+
+    /// SplitMix64.
+    private mutating func random() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 }
