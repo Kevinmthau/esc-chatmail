@@ -32,11 +32,16 @@ extension EmailDOMQuoteRemover {
     @discardableResult
     static func removeQuotedContainers(in document: Document) throws -> Int {
         var removedCount = 0
+        // A container inside a table's cell is otherwise still in the table's output
+        // (`invalidateSerializedAncestors`); one set for the pass, so each ancestor is
+        // marked once however many containers it holds.
+        var invalidatedAncestors = Set<ObjectIdentifier>()
 
         // border-left styled divs are commonly used as quote blocks; match by
         // attribute value substring rather than encoded inline style strings.
         let borderLeftDivs = try document.select("div[style*=border-left]")
         for element in borderLeftDivs.array() {
+            try invalidateSerializedAncestors(of: element, visited: &invalidatedAncestors)
             try element.remove()
             removedCount += 1
         }
@@ -44,6 +49,7 @@ extension EmailDOMQuoteRemover {
         for selector in quotedContainerSelectors {
             let elements = try document.select(selector)
             for element in elements.array() {
+                try invalidateSerializedAncestors(of: element, visited: &invalidatedAncestors)
                 try element.remove()
                 removedCount += 1
             }

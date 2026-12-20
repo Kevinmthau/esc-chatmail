@@ -46,40 +46,52 @@ extension EmailDOMQuoteRemover {
         // Baseline measured once against the original document so earlier
         // removals in this pass don't inflate later elements' share.
         let documentTextLength = try visibleTextLength(of: document)
+        // One set for the pass, so each ancestor is marked once however many footers it holds.
+        var invalidatedAncestors = Set<ObjectIdentifier>()
 
         for selector in footerSelectors {
             let elements = try document.select(selector)
             for element in elements.array() {
-                try removeUnlessMajorityText(element, documentTextLength: documentTextLength)
+                try removeUnlessMajorityText(
+                    element, documentTextLength: documentTextLength, invalidatedAncestors: &invalidatedAncestors
+                )
             }
         }
-        try removeSignatureTokenDivs(in: document, documentTextLength: documentTextLength)
+        try removeSignatureTokenDivs(
+            in: document, documentTextLength: documentTextLength, invalidatedAncestors: &invalidatedAncestors
+        )
     }
 
-    private static func removeSignatureTokenDivs(in document: Document, documentTextLength: Int) throws {
+    private static func removeSignatureTokenDivs(
+        in document: Document, documentTextLength: Int, invalidatedAncestors: inout Set<ObjectIdentifier>
+    ) throws {
         for element in try document.select("div[class]").array() {
             let classAttribute = try element.attr("class").lowercased()
             let tokens = classAttribute.split { character in
                 character == "-" || character == "_" || character.isWhitespace
             }
             if tokens.contains(where: signatureClassTokens.contains) {
-                try removeUnlessMajorityText(element, documentTextLength: documentTextLength)
+                try removeUnlessMajorityText(
+                    element, documentTextLength: documentTextLength, invalidatedAncestors: &invalidatedAncestors
+                )
             }
         }
     }
 
-    private static func removeUnlessMajorityText(_ element: Element, documentTextLength: Int) throws {
+    private static func removeUnlessMajorityText(
+        _ element: Element, documentTextLength: Int, invalidatedAncestors: inout Set<ObjectIdentifier>
+    ) throws {
         // Text-free documents (hero-image newsletters) keep unguarded removal:
         // there is no text majority to protect.
-        guard documentTextLength > 0 else {
-            try element.remove()
-            return
+        if documentTextLength > 0 {
+            let elementTextLength = try visibleTextLength(of: element)
+            if Double(elementTextLength) >= Double(documentTextLength) * majorityTextGuardRatio {
+                return
+            }
         }
-
-        let elementTextLength = try visibleTextLength(of: element)
-        if Double(elementTextLength) >= Double(documentTextLength) * majorityTextGuardRatio {
-            return
-        }
+        // A footer inside a table's cell is otherwise still in the table's output
+        // (`invalidateSerializedAncestors`).
+        try invalidateSerializedAncestors(of: element, visited: &invalidatedAncestors)
         try element.remove()
     }
 

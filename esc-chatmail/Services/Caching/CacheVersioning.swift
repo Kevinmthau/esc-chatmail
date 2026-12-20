@@ -62,7 +62,21 @@ enum CacheVersioning {
     /// Third, from that change's code review: a bullet joins a name and a title only between
     /// two words, so a list item ("• Sales Update") above a contact block stays, and an
     /// address's label is never read from inside an address ("e.smith@…").
-    static let chatPreviewDerivationVersion = "2026-12-18-capitals-signature-review-v3"
+    /// 2026-12-19: an Exclaimer signature, which has no wrapper class, is removed by the
+    /// hidden marker in a cell of its nested tables
+    /// (`EmailDOMQuoteRemover.removeExclaimerSignatures`): the heuristic route reads each
+    /// cell of such a row as a line and stops at a city's cells ("Fort Wayne," | "IN" |
+    /// "46802", names changed). A signature
+    /// wrapper inside a table's cell now leaves the output too
+    /// (`EmailDOMQuoteRemover.invalidateSerializedAncestors`), and the list line keeps what
+    /// a `font-size:0` wrapper holds (`HiddenElementRule.snippet`), where it had cut such a
+    /// signature down to two rows run together.
+    /// From that change's code review, before it shipped: whatever else the cleanup removes
+    /// from below a table written with no `<tbody>` leaves the output as well (quoted
+    /// history, a text marker's cut, a legal disclaimer, a footer), an Exclaimer nest that
+    /// holds text above the marker's table or a typed cell is left alone, and the list line
+    /// keeps an element whose `opacity` or `max-height` only starts with 0.
+    static let chatPreviewDerivationVersion = "2026-12-19-exclaimer-signature-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -117,7 +131,10 @@ enum CacheVersioning {
     /// of the company's sites, a phone and a labeled address on one row) leaves the cleaned text.
     /// 17: from that change's code review, a list item opened by a bullet ("• Sales Update")
     /// above a contact block with no sign-off stays in the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 17
+    /// 18: an Exclaimer signature's nested tables, and whatever the cleanup removes from
+    /// below a table written with no `<tbody>` (a signature wrapper, quoted history, a legal
+    /// disclaimer, a footer), leave the cleaned text.
+    static let richContentVerdictEpoch: Int16 = 18
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

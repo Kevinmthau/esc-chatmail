@@ -47,11 +47,30 @@ struct HiddenElementRule {
     let attribute: Attribute
 
     /// `MessageProcessor.prepareHTMLForSnippet`'s rule:
-    /// `<([a-zA-Z0-9]+)\b[^>]*style\s*=\s*['"][^'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all|max-height\s*:\s*0|opacity\s*:\s*0|font-size\s*:\s*0)[^'"]*['"][^>]*>[\s\S]*?</\1>`.
+    /// `<([a-zA-Z0-9]+)\b[^>]*style\s*=\s*['"][^'"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all|(?:max-height\s*:\s*0(?:\.0+)?[a-z%]*|opacity\s*:\s*0(?:\.0+)?%?)(?:\s*!\s*important)?\s*(?=[;'"]))[^'"]*['"][^>]*>[\s\S]*?</\1>`.
+    ///
+    /// A maximum height or an opacity hides the element only where the value is zero: the
+    /// value must end the declaration, at a `;` or at the quote that ends the style (the
+    /// look ahead reads the quote past the value, as the bounds let it). Until 2026-12-19
+    /// the two values had no end, so `opacity:0.8` and `max-height:0.5em` read as zero and
+    /// visible text left the conversation list's line through the first close tag of its
+    /// element's name (code review of PR 760; `EmailDocument`'s own reading of `opacity`
+    /// ends the value the same way).
+    ///
+    /// Not `font-size:0`, which it held until 2026-12-19: table templates put it on visible
+    /// wrappers and set the size again on what is inside (`meaningfulContentRules` leaves it
+    /// out for the same reason). A generated signature's rows wrapped that way were removed
+    /// through the first `</tr>` after each wrapper, and the two rows left ran together in
+    /// the conversation list as "…provide feedback. DirectorNorthwind Capital Markets"
+    /// (debug package 2026-12-19, names changed), past the signature passes, which no longer
+    /// saw a signature. HONEST SCOPE: a preheader hidden by `font-size:0` alone now reaches
+    /// the list line. How many do is not measured; the preheader snippets in wide use also
+    /// set `display:none`, `max-height:0` or `opacity:0`, which still hide them.
     static let snippet = HiddenElementRule(
         elementStart: "<([a-zA-Z0-9]+)\\b",
         quotedWord: "style",
-        declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|max-height\\s*:\\s*0|opacity\\s*:\\s*0|font-size\\s*:\\s*0"
+        declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|" +
+            "(?:max-height\\s*:\\s*0(?:\\.0+)?[a-z%]*|opacity\\s*:\\s*0(?:\\.0+)?%?)(?:\\s*!\\s*important)?\\s*(?=[;'\"])"
     )
 
     /// `HTMLMeaningfulContentChecker`'s three rules, in its order: an explicit

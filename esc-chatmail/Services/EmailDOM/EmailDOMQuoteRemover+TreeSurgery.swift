@@ -340,6 +340,9 @@ extension EmailDOMQuoteRemover {
     ///   appearing after the ancestor are removed; the ancestor itself is kept
     ///   because it may contain preserved-prefix content above the match.
     static func truncateAtTextNode(_ textNode: TextNode, matchStartUTF16: Int, in fullText: String, stoppingAt boundary: Element? = nil) throws {
+        // Everything removed below is under one of the text node's ancestors, past `boundary` too.
+        try invalidateSerializedAncestors(of: textNode)
+
         // Remove siblings AFTER textNode at its level.
         try removeAllSiblingsAfter(textNode)
 
@@ -372,6 +375,9 @@ extension EmailDOMQuoteRemover {
     /// Removes the given element and every node that appears after it in
     /// document order, up to (but not including) `<body>`.
     static func removeFromHereForward(_ element: Element) throws {
+        // Everything removed below is under one of the element's ancestors.
+        try invalidateSerializedAncestors(of: element)
+
         // First, remove later siblings at this level.
         try removeAllSiblingsAfter(element)
 
@@ -388,6 +394,49 @@ extension EmailDOMQuoteRemover {
         // Finally remove the element itself (parent links are still valid because
         // we only removed siblings, never ancestors).
         try element.remove()
+    }
+
+    /// Makes SwiftSoup write `node`'s ancestors out from the tree, not from the text it parsed.
+    ///
+    /// With pretty printing off, SwiftSoup (2.13.5) writes an element it holds to be unchanged
+    /// as the bytes it was parsed from. A change marks the changed element and each ancestor
+    /// in turn and stops at the first one already marked (`Node.markSourceDirty`, as its
+    /// source reads), so an element the parser left marked while it built the tree keeps the
+    /// mark from the ancestors above it, which still read as unchanged.
+    /// Measured 2026-12-19: in a body with no `<html>` or `<body>` tag, a node removed below a
+    /// `<table>` written without a `<tbody>` was still in that table's output (a
+    /// `div.gmail_signature` taken out of a table cell stayed in the bubble); with a `<tbody>`
+    /// written out, the same removal showed. Inside `<html><body>` most such removals showed
+    /// and one did not (the text cut out of a `<p>` in such a table's cell). Reassigning an
+    /// element's own tag marks that element as changed, so every ancestor is marked here in
+    /// turn, up to the body, whichever of them the parser had marked.
+    ///
+    /// Call it before removing `node` or changing what is below it, while `node` still has its
+    /// parent. `visited` lets a caller that changes many nodes walk each ancestor once, and a
+    /// pass that removes many nodes must share one set: SwiftSoup walks to the root for each
+    /// element marked, so a set for each node costs nodes times depth times depth.
+    ///
+    /// Every removal of the quote remover calls it (code review of PR 760; until then only
+    /// the signature paths did, and a quote container, a quote or signature text marker, a
+    /// legal disclaimer, a footer and WiseStamp's pixel cut out from below such a table were
+    /// still in its output): `removeQuotedContainers`, `removeCommentDelimitedRegions`,
+    /// `removeFromHereForward`, `truncateAtTextNode`, the footer pass, `removeSignatureLines`,
+    /// `removeSignatureContainer` and `removeWiseStampSignatures`. A new removal here calls it
+    /// too, and `EmailDOMQuoteRemoverTests` has a shape for each. HONEST SCOPE: the quote
+    /// remover alone; any other code that parses, removes and writes out the same way needs
+    /// the same check.
+    static func invalidateSerializedAncestors(of node: Node, visited: inout Set<ObjectIdentifier>) throws {
+        var ancestor = node.parent() as? Element
+        while let element = ancestor, element.tagNameNormal() != "body" {
+            guard visited.insert(ObjectIdentifier(element)).inserted else { break }
+            try element.tagName(element.tagName())
+            ancestor = element.parent()
+        }
+    }
+
+    static func invalidateSerializedAncestors(of node: Node) throws {
+        var visited = Set<ObjectIdentifier>()
+        try invalidateSerializedAncestors(of: node, visited: &visited)
     }
 
     private static func removeAllSiblingsAfter(_ node: Node) throws {

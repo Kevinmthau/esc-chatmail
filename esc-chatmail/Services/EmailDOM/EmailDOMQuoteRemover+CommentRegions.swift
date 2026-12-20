@@ -29,6 +29,10 @@ extension EmailDOMQuoteRemover {
             }
         }
         guard let open = openComment, let close = closeComment else { return false }
+        // A region inside a table's cell is otherwise still in the table's output
+        // (`invalidateSerializedAncestors`).
+        try? invalidateSerializedAncestors(of: open)
+        try? invalidateSerializedAncestors(of: close)
         // Best-effort: if open and close share a parent, remove nodes between.
         // Otherwise just remove the two comments and let other passes handle the body.
         let openParent = open.parent() as? Element
