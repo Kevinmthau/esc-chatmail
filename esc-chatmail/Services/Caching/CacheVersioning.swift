@@ -161,6 +161,8 @@ enum CacheVersioning {
     /// (`HTMLPreviewPage.setsPageBackground`); one stored before could show white text on the
     /// card's light page, or end in a band of it. v14: the sanitizer's output is written from
     /// the tree alone (`EmailDOMHTMLSanitizer.writtenFromTheTree`); one stored before could show
-    /// a form field, a button or a frame the sanitizer had removed from a table's cell.
+    /// a form field, a button or a frame the sanitizer had removed from a table's cell. And
+    /// `<math>`, `<xmp>` and `<noembed>` leave the output: one stored before could be of the
+    /// page a `<meta http-equiv="refresh">` written inside one had sent the web view to.
     static let previewSnapshotRendererVersion = "snapshot-v14"
 }

@@ -19,16 +19,38 @@ enum EmailDOMHTMLSanitizer {
         // reference elements (`use`, `image`, `feImage`) whose safe subset is
         // not needed by the app today, so we do not attempt a partial allowlist.
         "svg", "foreignobject", "animate", "animatemotion", "animatetransform",
-        "set", "use", "image", "feimage"
+        "set", "use", "image", "feimage",
+        // SwiftSoup (2.13.5) and WebKit do not read every element's content alike, and
+        // what this pass writes is read by WebKit. Three elements are removed whole for
+        // that reason alone (measured in WebKit on macOS 27, 2026-12-19):
+        // - `math`: SwiftSoup has no rules for foreign content, so to it a `<style>` below
+        //   `<math>` holds text, which it writes back as it stands. In MathML `<style>` is
+        //   an element like any other: WebKit reads the same bytes as markup, and a
+        //   `<meta>` or a `<div>` there ends the MathML and lands in the page. `<svg>` and
+        //   `<math>` are the only ways into foreign content, so with both gone no
+        //   `<style>` this writes is read as anything but a style sheet.
+        // - `xmp` and `noembed`: SwiftSoup reads their content as markup, WebKit as text
+        //   up to the element's end tag wherever that is written, in an attribute's value
+        //   or a comment too, and SwiftSoup writes both with their `<` and `>` as they
+        //   are. What follows that end tag is markup to WebKit.
+        // A `<meta http-equiv="refresh">` written either way passed both passes, and the
+        // web view asked to go where it said, which both navigation policies allow.
+        // `EmailDOMHTMLSanitizerWebKitReadingTests` has a web view read the output, since
+        // a second reading by SwiftSoup cannot see any of this.
+        "math", "xmp", "noembed"
     ]
 
+    /// `noscript` stays for the reader, whose web views have JavaScript off
+    /// (`allowsContentJavaScript`): there WebKit reads its content as markup, as SwiftSoup
+    /// does. With JavaScript on it would be text up to its end tag, as `xmp`'s is.
     static let originalReaderActiveMarkupTags = [
         "script", "object", "embed", "applet",
         "frame", "frameset", "iframe", "base", "basefont",
         "input",
         "meta", "link",
         "svg", "foreignobject", "animate", "animatemotion", "animatetransform",
-        "set", "use", "image", "feimage"
+        "set", "use", "image", "feimage",
+        "math", "noembed"
     ]
 
     private static let dangerousTagSet = Set(dangerousTags)
@@ -36,7 +58,9 @@ enum EmailDOMHTMLSanitizer {
         "form", "button", "select", "option", "optgroup",
         "fieldset", "legend", "label"
     ]
-    static let originalReaderEscapedTextTags = ["textarea"]
+    /// `xmp` is shown as the text it holds, as it is in a browser, and never written as an
+    /// element (see `dangerousTags`).
+    static let originalReaderEscapedTextTags = ["textarea", "xmp"]
     private static let dangerousTagsRequiringMarkupEvidence: Set<String> = [
         "foreignobject", "animate", "animatemotion", "animatetransform",
         "set", "use", "image", "feimage"

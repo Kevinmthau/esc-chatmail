@@ -369,6 +369,53 @@ final class EmailDOMHTMLSanitizerTests: XCTestCase {
         XCTAssertTrue(result.contains("<p>Safe after</p>"))
     }
 
+    /// `<math>`, `<xmp>` and `<noembed>` leave the output with what they hold: SwiftSoup and
+    /// WebKit do not read their content alike, and each carried a
+    /// `<meta http-equiv="refresh">` past both passes (`EmailDOMHTMLSanitizerWebKitReadingTests`
+    /// has a web view read these). SwiftSoup holds the first `<meta>` as a style sheet's
+    /// text and the others inside an attribute's value and a comment.
+    /// Revert-check: "math", "xmp" and "noembed" in `EmailDOMHTMLSanitizer.dangerousTags`, and
+    /// "math" and "noembed" in `originalReaderActiveMarkupTags` with "xmp" in
+    /// `originalReaderEscapedTextTags` (each one's shape then keeps its element).
+    func testElementsWebKitReadsAnotherWay_leaveTheOutput() throws {
+        let shapes: [(tag: String, html: String)] = [
+            ("math", #"<math><style><meta http-equiv="refresh" content="0;url=https://evil.example"></style></math>"#),
+            ("math", #"<MATH><annotation-xml><STYLE><div><iframe src="https://evil.example/f"></iframe></div></STYLE></annotation-xml></MATH>"#),
+            ("xmp", #"<xmp><p title="</xmp><meta http-equiv=refresh content=0;url=https://evil.example>">x</p></xmp>"#),
+            ("xmp", #"<xmp><!--</xmp><meta http-equiv=refresh content=0;url=https://evil.example>--></xmp>"#),
+            ("noembed", #"<noembed><p title="</noembed><meta http-equiv=refresh content=0;url=https://evil.example>">x</p></noembed>"#)
+        ]
+        for shape in shapes {
+            for body in ["<p>Safe before</p>" + shape.html + "<p>Safe after</p>", "<table><tr><td>Safe before" + shape.html + "Safe after</td></tr></table>"] {
+                for html in [body, "<html><body>" + body + "</body></html>"] {
+                    for sanitizer in Self.sanitizers {
+                        let result = try sanitizer.run(html)
+                        let lowercasedResult = result.lowercased()
+                        XCTAssertFalse(lowercasedResult.contains("<" + shape.tag), "\(sanitizer.name): \(result)")
+                        XCTAssertFalse(lowercasedResult.contains("<meta"), "\(sanitizer.name): \(result)")
+                        XCTAssertFalse(lowercasedResult.contains("<iframe"), "\(sanitizer.name): \(result)")
+                        XCTAssertTrue(result.contains("Safe before"), "\(sanitizer.name): \(result)")
+                        XCTAssertTrue(result.contains("Safe after"), "\(sanitizer.name): \(result)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The reader shows what an `<xmp>` holds as text, as a browser shows it, and the bubble's
+    /// pass removes it whole, as it removes a `<textarea>`.
+    /// Revert-check: "xmp" in `originalReaderEscapedTextTags` (the reader's output keeps
+    /// the `<b>`), and "xmp" in `dangerousTags` (the bubble's keeps the element).
+    func testXmp_isTextToTheReaderAndGoneFromTheBubble() throws {
+        let html = "<p>Safe before</p><xmp>if a < b: <b>bold</b></xmp><p>Safe after</p>"
+
+        let reader = try EmailDOMHTMLSanitizer.removeOriginalReaderActiveMarkupAndEventHandlers(from: html)
+        XCTAssertEqual(reader, "<p>Safe before</p>if a &lt; b: &lt;b&gt;bold&lt;/b&gt;<p>Safe after</p>")
+
+        let bubble = try EmailDOMHTMLSanitizer.removeDangerousElementsAndEventHandlers(from: html)
+        XCTAssertEqual(bubble, "<p>Safe before</p><p>Safe after</p>")
+    }
+
     func testSafeLayoutAndEmailAttributes_preserved() throws {
         let html = """
         <table id="container" class="layout" role="presentation" data-template="receipt" aria-label="Receipt" width="600" cellpadding="0" cellspacing="0" border="0" style="width: 100%">
