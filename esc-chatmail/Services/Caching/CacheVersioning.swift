@@ -89,7 +89,10 @@ enum CacheVersioning {
     /// hold its organization's name and an emphasized notice between the name and the contact
     /// rows (`EmailDOMQuoteRemover.isSignatureBannerLine`): a club's signature below "Best
     /// regards," and a first name, a bold promotion over the club's name and address, stayed whole.
-    static let chatPreviewDerivationVersion = "2026-12-21-signature-banner-lines-v1"
+    /// Third: a logo-sized image on a line of its own in the element of a strong signature's last
+    /// row goes with it (`EmailDOMQuoteRemover.isSignatureLogo`): the club's crest closed the
+    /// paragraph of its site, kept the signature whole, and the bubble showed the crest.
+    static let chatPreviewDerivationVersion = "2026-12-21-signature-logo-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -151,7 +154,7 @@ enum CacheVersioning {
     /// one word ends a sentence, stays in the cleaned text.
     /// 20: a signature whose city and state carry no ZIP leaves the cleaned text, and so does
     /// a signature's block whose organization's name and emphasized notice sit between a
-    /// sign-off's name and the contact rows.
+    /// sign-off's name and the contact rows, and one whose last row's paragraph ends in its logo.
     static let richContentVerdictEpoch: Int16 = 20
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

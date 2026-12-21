@@ -1975,6 +1975,46 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    private static let clubCrest = #"<img border="0" width="111" height="72" style="width:1.1562in;height:.75in" src="cid:image001.png@01DD9A20.5B7C3D10">"#
+
+    // Outlook set the club's crest after a line break in the paragraph of the club's site, so the
+    // signature's last row shared its element with an image no rule explained, and that image kept
+    // the whole signature, crest and all.
+    // Revert-check: allowingLogosOnTheirOwnLine in EmailDOMQuoteRemover.removeSignatureLines (every
+    // row and the crest stay).
+    func testTrailingContactSignature_logoClosingTheLastRowsParagraph_goesWithIt() throws {
+        let cleaned = try trailingContactHTML(Self.clubSignatureReplyHTML(websiteRowEnd: "<br>\(Self.clubCrest)"))
+        XCTAssertEqual(plainText(cleaned), Self.clubReplyAboveTheSignature, cleaned)
+        XCTAssertFalse(cleaned.contains("cid:"), cleaned)
+    }
+
+    // An image there that no logo explains keeps the signature, and itself: one declared at a
+    // photo's size, one linking to a page, one on the line of the site's text, and the crest below
+    // a signature with no sign-off and no title.
+    // Revert-check: the size bounds in EmailDOMQuoteRemover.isSignatureLogo (the photo goes), the
+    // page-link test in containsSignatureTailMedia's logo branch (the linked crest goes), the
+    // own-line test there (the crest beside the site goes), and hasStrongSignatureSignal passed to
+    // removeSignatureLines (the last crest goes).
+    func testTrailingContactSignature_imageNoLogoExplainsInTheLastRow_keepsTheSignature() throws {
+        let photo = Self.clubCrest.replacingOccurrences(of: #"width="111" height="72""#, with: #"width="640" height="427""#)
+        for websiteRowEnd in [
+            "<br>\(photo)",
+            #"<br><a href="https://www.example.org/book?court=2">\#(Self.clubCrest)</a>"#,
+            " \(Self.clubCrest)",
+        ] {
+            let html = Self.clubSignatureReplyHTML(websiteRowEnd: websiteRowEnd)
+            let cleaned = try trailingContactHTML(html)
+            XCTAssertEqual(plainText(cleaned), plainText(html), websiteRowEnd)
+            XCTAssertTrue(cleaned.contains("cid:"), websiteRowEnd)
+        }
+
+        let weak = Self.appleMailCityStateSignatureHTML(above: "<div>Done.</div>")
+            .replacingOccurrences(of: "Cell: 707-555-0142</div>", with: "Cell: 707-555-0142<br>\(Self.clubCrest)</div>")
+        let cleaned = try trailingContactHTML(weak)
+        XCTAssertEqual(plainText(cleaned), plainText(weak))
+        XCTAssertTrue(cleaned.contains("cid:"))
+    }
+
     // Revert-check: the lowercase multi-word tail guard in isLikelyCombinedSignOffAndNameLine. "Best of
     // luck," is a closing sentence, not "Best" plus a person called "of luck"; without a recognised
     // closing the whole wrapper goes, instead of keeping the closing and dropping the name. Caseless

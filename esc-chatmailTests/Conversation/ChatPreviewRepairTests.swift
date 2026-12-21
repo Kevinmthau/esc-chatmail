@@ -318,6 +318,35 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-21-signature-logo-v1"
+    // re-derives a preview the Exclaimer-nest version already completed: under that version the
+    // club's signature, with its name and promotion between the sign-off's name and the contact
+    // rows and its crest in the site's paragraph, stayed whole. Only the saved text changes, never
+    // the canonical HTML bytes.
+    func testRepairPersistedChatPreviews_signatureLogoVersion_rederivesPreviewThatKeptAClubSignature() async throws {
+        let received = try message("001")
+        let html = try ClubSignatureFixture.html()
+        let canonicalURL = try XCTUnwrap(handler.saveHTML(html, for: "001"))
+        received.bodyStorageURI = canonicalURL.absoluteString
+        received.chatPreviewText = try ClubSignatureFixture.leakedChatText()
+        let canonicalData = try Data(contentsOf: canonicalURL)
+        try viewContext.save()
+        flags.set(true, forKey: "chatPreviewRepair.2026-12-20-exclaimer-nest-v1")
+
+        let repair = coordinator()
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        viewContext.refreshAllObjects()
+
+        XCTAssertEqual(received.chatPreviewText, try ClubSignatureFixture.expectedChatText())
+        let snippet = try XCTUnwrap(received.cleanedSnippet)
+        XCTAssertFalse(snippet.contains("Harbor Club"), snippet)
+        XCTAssertEqual(handler.loadHTML(for: "001"), html)
+        XCTAssertEqual(try Data(contentsOf: canonicalURL), canonicalData)
+        withExtendedLifetime(repair) {}
+    }
+
     func testRepeatedFooterVersionRepairsPreviouslyCompletedPreviewWithoutChangingSource() async throws {
         let received = try message("001")
         let source = RepeatedCorporateSignatureFixture.html()

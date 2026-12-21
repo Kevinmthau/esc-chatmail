@@ -1078,7 +1078,8 @@ extension EmailDOMQuoteRemover {
         // own their images.
         try removeSignatureLines(
             lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
-            allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container
+            allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container,
+            allowingLogoInLastRow: hasStrongSignatureSignal
         )
     }
 
@@ -1830,9 +1831,12 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Trim within a shared block; only remove whole rows when no authored prefix shares that row.
+    /// `allowingLogoInLastRow` lets the element of the last row end in the signature's logo
+    /// (`isSignatureLogo`) on a line of its own: the caller passes it for a strong signature alone,
+    /// one under a sign-off or with a title.
     private static func removeSignatureLines(
         _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
-        allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil
+        allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil, allowingLogoInLastRow: Bool = false
     ) throws {
         let first = lines[start]
         // Text embedded in a diagram is part of the media, not a safe signature boundary.
@@ -1858,7 +1862,9 @@ extension EmailDOMQuoteRemover {
             // A wordmark on a row of its own between the signature's rows is the signature's
             // logo (`isSignatureWordmark`); the same image above the rows is not judged here,
             // and below them only in a signature container's tail (`signOffContainerTail`),
-            // where it must sit on a line of its own (`mediaOnLinesOfTheirOwn`).
+            // where it must sit on a line of its own (`mediaOnLinesOfTheirOwn`). A logo of any
+            // shape (`isSignatureLogo`) on a line of its own is the signature's in the last row's
+            // own element, where the caller allows it (`allowingLogoInLastRow`).
             // The row's element must hold no text row of the signature, or the allowance would
             // reach images beside text that share it (one cell split by <br>s).
             let element = lines[index].element
@@ -1867,7 +1873,8 @@ extension EmailDOMQuoteRemover {
             let isInContainerTail = tailStart.map { index > $0 } ?? false
             if try containsSignatureTailMedia(
                 lines[index].element, allowingWordmarks: isBetweenSignatureRows,
-                allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound
+                allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound,
+                allowingLogosOnTheirOwnLine: allowingLogoInLastRow && element === lines[end].element
             ) { return }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes
@@ -2233,7 +2240,8 @@ extension EmailDOMQuoteRemover {
     /// of a signature already found from its text (`removeSignatureLines`), or about an image
     /// on a line of its own in the tail of a signature container (`signOffContainerTail`,
     /// `mediaOnLinesOfTheirOwn`), so there it never claims an image above a signature, nor one
-    /// below it outside such a container. The Exclaimer rule asks it as well, only about an
+    /// below it outside such a container (but for a logo in the last row's own element,
+    /// `isSignatureLogo`). The Exclaimer rule asks it as well, only about an
     /// image above the marker's table inside the nest of tables the marker names
     /// (`isPictureNoSignatureExplains`), where a logo over the name is the signature's.
     /// A photo or screenshot is neither that small nor that wide; a `<picture>`, CSS
@@ -2247,32 +2255,41 @@ extension EmailDOMQuoteRemover {
         return height <= 64 && width <= 320 && width >= height * 3
     }
 
+    /// A signature's logo of any shape: an `<img>` with both dimensions declared, at most 100 px
+    /// tall and 320 px wide (a club's 111 × 72 crest, debug package 2026-12-20). It is asked only
+    /// about an image on a line of its own in the element of a strong signature's last row
+    /// (`removeSignatureLines`, `allowingLogosOnTheirOwnLine`): Outlook set the crest after a
+    /// line break in the paragraph of the club's site, so it vetoed the removal of the whole
+    /// signature, and the bubble showed the crest above the text. A photo or screenshot pasted
+    /// there is declared larger, and one in a paragraph of its own below the signature is never
+    /// asked about.
+    ///
+    /// HONEST SCOPE: an image the author shrinks to that size and sets on its own line in the
+    /// last row's paragraph, by a line break after the signature's last row, goes with it.
+    static func isSignatureLogo(_ element: Element) -> Bool {
+        guard element.tagNameNormal() == "img",
+              let width = declaredPixelDimension(of: element, named: "width"),
+              let height = declaredPixelDimension(of: element, named: "height"),
+              width > 0, height > 0 else { return false }
+        return height <= 100 && width <= 320
+    }
+
     /// `linkBound` is how far up a tail wordmark's enclosing link is looked for: the signature's
     /// container, so a link wrapping the image's whole paragraph is seen.
+    /// `allowingLogosOnTheirOwnLine` admits the signature's logo (`isSignatureLogo`) on a line of its
+    /// own in the element of a strong signature's last row (`removeSignatureLines`).
     private static func containsSignatureTailMedia(
         _ element: Element, allowingWordmarks: Bool = false, allowingWordmarksOnTheirOwnLine: Bool = false,
-        linkBound: Element? = nil
+        linkBound: Element? = nil, allowingLogosOnTheirOwnLine: Bool = false
     ) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
         var ownLineMedia: Set<ObjectIdentifier>?
-        if try element.select(mediaSelector).array().contains(where: { media in
-            // In a container's tail any image that links to a page is the author's ("Pay now" to an
-            // invoice), an icon-sized one too, which `isSignatureOwnedMedia` would claim.
-            if allowingWordmarksOnTheirOwnLine,
-               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
-            if isSignatureOwnedMedia(media) { return false }
-            let isWordmark = isSignatureWordmark(media)
-            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
-            // author's: in a container's signature between its rows too (`linkBound` set).
-            if isWordmark, allowingWordmarksOnTheirOwnLine || (allowingWordmarks && linkBound != nil),
-               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
-            if allowingWordmarks && isWordmark { return false }
-            guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
-            // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
-            // table row the whole row is one line: a label in another cell, even in a `<p>` of its
-            // own, reads beside the image, so the row must hold no visible text. HONEST SCOPE: a
-            // wordmark under a notice in the same cell of a table-laid signature therefore keeps
-            // the whole signature.
+        // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
+        // table row the whole row is one line: a label in another cell, even in a `<p>` of its
+        // own, reads beside the image, so the row must hold no visible text. HONEST SCOPE: a
+        // wordmark under a notice in the same cell of a table-laid signature therefore keeps
+        // the whole signature.
+        func isOnALineOfItsOwn(_ media: Element) throws -> Bool {
             if ownLineMedia == nil {
                 if let row = enclosingRow(of: element, within: linkBound) {
                     ownLineMedia = firstVisibleTextNode(in: row) == nil ? Set(try row.select("img").array().map(ObjectIdentifier.init)) : []
@@ -2280,7 +2297,28 @@ extension EmailDOMQuoteRemover {
                     ownLineMedia = mediaOnLinesOfTheirOwn(in: element)
                 }
             }
-            return ownLineMedia?.contains(ObjectIdentifier(media)) != true
+            return ownLineMedia?.contains(ObjectIdentifier(media)) == true
+        }
+        if try element.select(mediaSelector).array().contains(where: { media in
+            // In a container's tail any image that links to a page is the author's ("Pay now" to an
+            // invoice), an icon-sized one too, which `isSignatureOwnedMedia` would claim.
+            if allowingWordmarksOnTheirOwnLine,
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if isSignatureOwnedMedia(media) { return false }
+            // The last row's logo goes with the signature unless it links to a page ("Book a court"
+            // to a booking page) or shares its line with text.
+            if allowingLogosOnTheirOwnLine, isSignatureLogo(media) {
+                if let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+                return try !isOnALineOfItsOwn(media)
+            }
+            let isWordmark = isSignatureWordmark(media)
+            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
+            // author's: in a container's signature between its rows too (`linkBound` set).
+            if isWordmark, allowingWordmarksOnTheirOwnLine || (allowingWordmarks && linkBound != nil),
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if allowingWordmarks && isWordmark { return false }
+            guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
+            return try !isOnALineOfItsOwn(media)
         }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
         // attributes rather than the serialized HTML so Outlook's VML conditional
