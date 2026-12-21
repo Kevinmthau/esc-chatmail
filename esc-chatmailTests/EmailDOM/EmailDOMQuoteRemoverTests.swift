@@ -2001,6 +2001,27 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertEqual(plainText(try trailingContactHTML(nameOverEmail)), plainText(nameOverEmail))
     }
 
+    // The second person's name under the first person's title, not phone, passes both neighbour
+    // tests: a title above it and its own email row below. Read as a city row it let the scan run
+    // into the first record, and the bubble lost the first person's title and the second person's
+    // whole record. A city of one word before such a code is still a city ("Bethesda, MD" under
+    // the name of an Apple Mail signature goes with it).
+    // Revert-check: readsAsNameWithCredential in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow
+    // (both lists lose those rows), and its two-word floor (the Bethesda signature stays whole).
+    func testTrailingContactSignature_personWithACredentialUnderTheTitleBeforeIt_isNoCityRow() throws {
+        for (credentialed, title) in [("Robert Lee, MD", "Pediatric Cardiology"), ("Ann Park, PA", "Pediatrics")] {
+            let html = """
+            <div>Both are taking new patients.</div><div>Jane Smith, MD</div><div>\(title)</div>\
+            <div>\(credentialed)</div><div><a href="mailto:office@clinic.example">office@clinic.example</a></div>\
+            <div>Office: 217-555-0199</div>
+            """
+            XCTAssertEqual(plainText(try trailingContactHTML(html)), plainText(html), credentialed)
+        }
+
+        let bethesda = Self.appleMailCityStateSignatureHTML(above: "<div>Done.</div>", cityRow: "Bethesda, MD")
+        XCTAssertEqual(plainText(try trailingContactHTML(bethesda)), "Done.")
+    }
+
     /// An Outlook reply signed "Best regards," and "Dana", then the club's signature in a `<div>` of
     /// its own: a notice, the club's name over its address and phone, its email address and its site
     /// (debug package 2026-12-20, names and numbers changed). `inSignatureBlock: false` writes the

@@ -709,22 +709,50 @@ extension EmailDOMQuoteRemover {
     /// as a city row it no longer counted as the signature's strong row, and a signature with no
     /// sign-off whose only strong row it was stayed whole, in a table of two cells or above email
     /// rows alone (code review of PR 764). Such a row is no city row here, and the scan takes it
-    /// as the title it is.
+    /// as the title it is. So is a person's name before a credential that is also a state's code
+    /// (`readsAsNameWithCredential`: "Robert Lee, MD"), which the neighbour tests let through
+    /// where it sits under the title of the person listed before it and over its own contact row.
     ///
     /// HONEST SCOPE: such a row that is the signature's last line, that a blank line parts from
     /// its neighbours, that sits under a street row ("12 Elm Street" over "Sonoma, CA") or over
     /// a title, still stops the scan; a full state name ("Sonoma, California") or a country is
-    /// not read; and a person with a credential that is a state's code, directly under a name or
+    /// not read; and a person with a credential that is a state's code but none of
+    /// `credentialStateCodes` ("Priya Shah, CA", a chartered accountant), directly under a name or
     /// title and over a contact row, is still read as a city.
     private static func isCityStateRowUnderSignatureRow(_ index: Int, in lines: [SignatureLine]) -> Bool {
         guard index > 0, index + 1 < lines.count,
               matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet)),
-              !isSignatureSupportLine(lines[index].text)
+              !isSignatureSupportLine(lines[index].text), !readsAsNameWithCredential(lines[index].text)
         else { return false }
         let above = lines[index - 1]
         let below = lines[index + 1]
         return !above.text.isEmpty && isSignatureSupportLine(above.text) &&
             !below.text.isEmpty && isTrailingSignatureContactLine(below)
+    }
+
+    /// The state codes that are also a credential written after a person's name: a doctor of
+    /// medicine (MD), a master of arts (MA) or science (MS), a physician assistant (PA), a doctor
+    /// of chiropractic (DC) or of naturopathy (ND).
+    private static let credentialStateCodes: Set<String> = ["MD", "MA", "MS", "PA", "DC", "ND"]
+
+    /// A person's name of two or more words before one of `credentialStateCodes` ("Robert Lee,
+    /// MD"), which has a city row's shape. Under the title of the person listed before it ("Jane
+    /// Smith, MD", "Pediatric Cardiology") and over its own email row, in a list the author
+    /// typed, it passed both neighbour tests as a city row: the scan ran on into the first
+    /// record, and the bubble lost the first person's title and the second person's whole
+    /// record (code review of PR 764).
+    ///
+    /// HONEST SCOPE: a city of two or more words that reads as a name, before one of these codes
+    /// ("Silver Spring, MD", "New Bedford, MA", "State College, PA"), is read as a name too, and
+    /// stops the scan as it did before city rows were read. A one-word city ("Bethesda, MD") is
+    /// read as a city.
+    private static func readsAsNameWithCredential(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: visibleTextTrimSet)
+        guard let comma = trimmed.lastIndex(of: ","),
+              credentialStateCodes.contains(trimmed[trimmed.index(after: comma)...].trimmingCharacters(in: .whitespaces))
+        else { return false }
+        let name = String(trimmed[..<comma])
+        return name.split(whereSeparator: \.isWhitespace).count >= 2 && isSignaturePersonNameLine(name)
     }
 
     /// How many banner lines (`isSignatureBannerLine`) one signature may hold: an organization's
