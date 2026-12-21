@@ -1909,6 +1909,72 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    /// An Outlook reply signed "Best regards," and "Dana", then the club's signature in a `<div>` of
+    /// its own: a notice, the club's name over its address and phone, its email address and its site
+    /// (debug package 2026-12-20, names and numbers changed). `inSignatureBlock: false` writes the
+    /// signature's paragraphs straight after the sign-off's, with no `<div>` of their own.
+    private static func clubSignatureReplyHTML(
+        notice: String = #"<b><span style="color:red">Promotion: Tuesday through Thursday, starting 8pm court rental is 25% Off.</span></b>"#,
+        inSignatureBlock: Bool = true,
+        websiteRowEnd: String = ""
+    ) -> String {
+        let signature = """
+        <p class="MsoNormal">\(notice)</p>
+        <p class="MsoNormal">&nbsp;</p>
+        <p class="MsoNormal">The Harbor Club of Springfield<br>12 Elm&nbsp;Street<br>Springfield, IL 62701<br>217.555.0100 ext. 210</p>
+        <p class="MsoNormal"><a href="mailto:Courts@example.org">Courts@example.org</a></p>
+        <p class="MsoNormal"><a href="http://www.example.org/">www.Example.org</a>\(websiteRowEnd)</p>
+        """
+        return """
+        <div class="WordSection1">
+        <p class="MsoNormal">Dear Mr. Lee,</p>
+        <p class="MsoNormal">&nbsp;</p>
+        <p class="MsoNormal">Thanks for letting us know.</p>
+        <p class="MsoNormal">&nbsp;</p>
+        <p class="MsoNormal">Best regards,</p>
+        <p class="MsoNormal">Dana</p>
+        <p class="MsoNormal">&nbsp;</p>
+        \(inSignatureBlock ? "<div>\n\(signature)\n</div>" : signature)
+        </div>
+        """
+    }
+
+    private static let clubReplyAboveTheSignature = "Dear Mr. Lee,\n\nThanks for letting us know.\n\nBest regards,\nDana"
+
+    // The club's name is no name or title and the notice no row of any kind, so the scan stopped at
+    // the club's name, short of the sign-off, and the contact rows alone made no signature.
+    // Revert-check: takesBannerLine in EmailDOMQuoteRemover.truncateTrailingContactSignature and
+    // readsAsOrganizationName in isSignatureBannerLine (each case keeps every row); the emphasized
+    // notice in isSignatureBannerLine (the first and third keep every row).
+    func testTrailingContactSignature_clubNameAndNoticeBetweenTheNameAndTheContactRows_areRemoved() throws {
+        for notice in [
+            #"<b><span style="color:red">Promotion: Tuesday through Thursday, starting 8pm court rental is 25% Off.</span></b>"#,
+            "",
+            "<i>Members save 25% on courts after 8pm.</i>",
+        ] {
+            let cleaned = try trailingContactHTML(Self.clubSignatureReplyHTML(notice: notice))
+            XCTAssertEqual(plainText(cleaned), Self.clubReplyAboveTheSignature, notice)
+        }
+    }
+
+    // A line the author typed between the name and the contact rows is no banner, so the scan ends
+    // there, short of the sign-off, and nothing goes: a bold note in the first person and a plain
+    // one inside the signature's block, and a bold note in another language among the reply's own
+    // paragraphs, where no block of the signature's holds it apart from the sign-off.
+    // Revert-check: isInTheAuthorsVoice in EmailDOMQuoteRemover.isSignatureBannerLine (the first
+    // goes), the emphasis test there (the second goes), and sharesContainerWithout in
+    // truncateTrailingContactSignature (the third goes).
+    func testTrailingContactSignature_linesTheAuthorTypedBetweenTheNameAndTheContactRows_stay() throws {
+        for (notice, inSignatureBlock) in [
+            ("<b>I’m away until January 5; the front desk can rebook your lesson.</b>", true),
+            ("Courts are closed on Friday.", true),
+            ("<b>Je serai absente jusqu’au 5 janvier.</b>", false),
+        ] {
+            let html = Self.clubSignatureReplyHTML(notice: notice, inSignatureBlock: inSignatureBlock)
+            XCTAssertEqual(plainText(try trailingContactHTML(html)), plainText(html), notice)
+        }
+    }
+
     // Revert-check: the lowercase multi-word tail guard in isLikelyCombinedSignOffAndNameLine. "Best of
     // luck," is a closing sentence, not "Best" plus a person called "of luck"; without a recognised
     // closing the whole wrapper goes, instead of keeping the closing and dropping the name. Caseless

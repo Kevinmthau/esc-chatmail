@@ -85,7 +85,11 @@ enum CacheVersioning {
     /// name, title or contact row is a postal row (`EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow`):
     /// an Apple Mail signature with no sign-off, a name in capitals over the city, an email
     /// address and a "Cell:" row, stayed whole.
-    static let chatPreviewDerivationVersion = "2026-12-21-city-state-row-v1"
+    /// Same day, second change: under a sign-off the author typed, the signature's block may
+    /// hold its organization's name and an emphasized notice between the name and the contact
+    /// rows (`EmailDOMQuoteRemover.isSignatureBannerLine`): a club's signature below "Best
+    /// regards," and a first name, a bold promotion over the club's name and address, stayed whole.
+    static let chatPreviewDerivationVersion = "2026-12-21-signature-banner-lines-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -145,7 +149,9 @@ enum CacheVersioning {
     /// disclaimer, a footer), leave the cleaned text.
     /// 19: an Exclaimer nest that holds a picture above the marker's table, or a cell whose
     /// one word ends a sentence, stays in the cleaned text.
-    /// 20: a signature whose city and state carry no ZIP leaves the cleaned text.
+    /// 20: a signature whose city and state carry no ZIP leaves the cleaned text, and so does
+    /// a signature's block whose organization's name and emphasized notice sit between a
+    /// sign-off's name and the contact rows.
     static let richContentVerdictEpoch: Int16 = 20
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

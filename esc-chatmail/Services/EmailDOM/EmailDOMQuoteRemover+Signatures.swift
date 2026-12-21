@@ -706,6 +706,83 @@ extension EmailDOMQuoteRemover {
         return !above.text.isEmpty && (isSignatureSupportLine(above.text) || isTrailingSignatureContactLine(above))
     }
 
+    /// How many banner lines (`isSignatureBannerLine`) one signature may hold: an organization's
+    /// name and a notice above it.
+    private static let maximumSignatureBannerLines = 2
+
+    /// The signature's own copy between a sign-off's name and its contact rows (debug package
+    /// 2026-12-20, names and numbers changed): "Best regards," and "Dana" typed by the author,
+    /// then the signature's `<div>`, a bold "Promotion: Tuesday through Thursday, starting 8pm
+    /// court rental is 25% Off.", and "The Harbor Club of Springfield" over the club's address,
+    /// phone, email address and site. Neither line is a name, title or contact row, so the scan
+    /// stopped at the club's name, short of the sign-off, found no name or title above the
+    /// contact rows, and the bubble kept every row.
+    ///
+    /// A banner line is the organization's name (`readsAsOrganizationName`) or a notice: in
+    /// emphasis of its own throughout (`isEmphasizedThroughout`, below the element it shares
+    /// with the contact rows, which it must not be) and a notice's size (`isNoticeSized`).
+    /// Either way it is no sign-off, is not in the first person and asks nothing
+    /// (`isInTheAuthorsVoice`), is no postscript, introduces nothing below it
+    /// (`SignatureSignOffPolicy.isAuthoredLeadInLine`), and carries no contact detail and no link
+    /// to a page. The notice need not read as English (`readsAsEnglish`, which the club's
+    /// promotion does not): the scan takes banner lines only where it then reaches a sign-off
+    /// that the container they share with the contact rows does not hold, the signature's own
+    /// block below a sign-off the author typed (`truncateTrailingContactSignature`).
+    ///
+    /// HONEST SCOPE: a note the author types inside that block, between the name and the contact
+    /// rows, goes with the signature when it is in bold or italics throughout, one sentence or
+    /// less, and not in the first person as English writes it: "Office closed Friday." in bold
+    /// goes, and so does a note in another language in its first person.
+    private static func isSignatureBannerLine(_ line: SignatureLine, contactElement: Element) -> Bool {
+        let text = line.text
+        guard !text.isEmpty, !isLikelySignOffLine(text), !SignatureSignOffPolicy.isAuthoredLeadInLine(text),
+              !isInTheAuthorsVoice(text), !LegalDisclaimerPolicy.evidence(for: text).isPostscript,
+              text.range(of: #"^\s*(?:p\.?\s?){2,}s(?:\.|:|\s|$)"#, options: [.regularExpression, .caseInsensitive]) == nil,
+              !isContactSignatureLine(text), linkedContactEvidence(in: line) == nil, !containsPhoneNumberRun(text)
+        else { return false }
+        let bound = commonAncestor(line.element, contactElement) ?? line.element
+        guard line.links.allSatisfy({ $0.rawTarget.trimmingCharacters(in: .whitespaces).isEmpty || isSiteAddress($0.rawTarget) }),
+              linkTarget(enclosing: line.element, within: bound).map(isSiteAddress) ?? true
+        else { return false }
+        if readsAsOrganizationName(text) { return true }
+        return line.element !== contactElement && line.element !== bound &&
+            isEmphasizedThroughout(line.element, below: bound) && isNoticeSized(text)
+    }
+
+    /// An organization's name on a line of its own: two to seven words, each capitalized but for
+    /// the words a name joins them with (`SignatureSignOffPolicy.titleJoiners`: "The Harbor Club
+    /// of Springfield", "Smith & Rowe"), opening and closing with a capital, with no digit, no
+    /// sentence punctuation and none of the words an instruction is made of
+    /// (`SignaturePatterns.supportProse`). Asked only of a banner line (`isSignatureBannerLine`).
+    private static func readsAsOrganizationName(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: visibleTextTrimSet)
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+        guard (2...7).contains(words.count),
+              trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: ".,:;!?").union(.decimalDigits)) == nil,
+              words.first?.first?.isUppercase == true, words.last?.first?.isUppercase == true,
+              !matchesPattern(SignaturePatterns.supportProse, in: trimmed)
+        else { return false }
+        return words.allSatisfy { word in
+            SignatureSignOffPolicy.titleJoiners.contains(word.lowercased()) || word.first(where: \.isLetter)?.isUppercase == true
+        }
+    }
+
+    /// Whether `elements` share a container that does not hold `excluded`: the nearest element
+    /// holding all of them, which `excluded` is neither inside nor the same as.
+    private static func sharesContainerWithout(_ excluded: Element, _ elements: [Element]) -> Bool {
+        guard var container = elements.first else { return false }
+        for element in elements.dropFirst() {
+            guard let common = commonAncestor(container, element) else { return false }
+            container = common
+        }
+        var current: Element? = excluded
+        while let candidate = current {
+            if candidate === container { return false }
+            current = candidate.parent()
+        }
+        return true
+    }
+
     // The inclusive DOM window includes lastNonEmpty - 80; blank separators consume slots.
     private static let trailingSignatureLookback = 80
 
@@ -787,8 +864,36 @@ extension EmailDOMQuoteRemover {
             if case .some(.some) = licenseSignOff { return true }
             return false
         }
-        var beforeLicenseRows: (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
-                                bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)?
+        typealias ScanState = (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
+                               bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)
+        func scanState() -> ScanState {
+            (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount, bareHostContactLineCount,
+             signatureSupportLineCount, strongSupportLineCount, fillerCount)
+        }
+        func rewind(to before: ScanState) {
+            scanIndex = before.scanIndex
+            signatureStart = before.signatureStart
+            contactLineCount = before.contacts
+            nonEmailContactLineCount = before.nonEmailContacts
+            bareHostContactLineCount = before.bareHostContacts
+            signatureSupportLineCount = before.support
+            strongSupportLineCount = before.strongSupport
+            fillerCount = before.filler
+            sawSignOffBeforeSignature = false
+            precedingBodyLine = lines[before.scanIndex].text
+        }
+        var beforeLicenseRows: ScanState?
+        // Banner lines (`isSignatureBannerLine`: the organization's name, a notice in emphasis of
+        // its own) between a sign-off's name and the contact rows are taken the same way, at most
+        // `maximumSignatureBannerLines` of them: the scan must still reach a sign-off, and the
+        // container the banner lines share with the contact rows must not hold it
+        // (`sharesContainerWithout`), or the scan rewinds to the first one (`beforeBannerLines`).
+        var bannerElements: [Element] = []
+        var beforeBannerLines: ScanState?
+        func takesBannerLine(_ index: Int) -> Bool {
+            bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
+                isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
+        }
 
         while scanIndex >= scanStart {
             let text = lines[scanIndex].text
@@ -806,7 +911,8 @@ extension EmailDOMQuoteRemover {
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
                     (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) ||
-                    isCityStateRowUnderSignatureRow(previousNonEmptyIndex, in: lines) else {
+                    isCityStateRowUnderSignatureRow(previousNonEmptyIndex, in: lines) ||
+                    takesBannerLine(previousNonEmptyIndex) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -864,11 +970,14 @@ extension EmailDOMQuoteRemover {
                 // Asked only after the support test, so a license row that is support ("Broker
                 // License #0G12345") still counts as one.
                 if isSignatureLicenseLine(text, namingJurisdiction: true), takesLicenseRows() {
-                    if beforeLicenseRows == nil {
-                        beforeLicenseRows = (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount,
-                                             bareHostContactLineCount, signatureSupportLineCount, strongSupportLineCount,
-                                             fillerCount)
-                    }
+                    if beforeLicenseRows == nil { beforeLicenseRows = scanState() }
+                    signatureStart = scanIndex
+                    scanIndex -= 1
+                    continue
+                }
+                if takesBannerLine(scanIndex) {
+                    if beforeBannerLines == nil { beforeBannerLines = scanState() }
+                    bannerElements.append(lines[scanIndex].element)
                     signatureStart = scanIndex
                     scanIndex -= 1
                     continue
@@ -886,16 +995,14 @@ extension EmailDOMQuoteRemover {
         }
         if let before = beforeLicenseRows, case .some(.some(let signOff)) = licenseSignOff,
            !(sawSignOffBeforeSignature && scanIndex == signOff) {
-            scanIndex = before.scanIndex
-            signatureStart = before.signatureStart
-            contactLineCount = before.contacts
-            nonEmailContactLineCount = before.nonEmailContacts
-            bareHostContactLineCount = before.bareHostContacts
-            signatureSupportLineCount = before.support
-            strongSupportLineCount = before.strongSupport
-            fillerCount = before.filler
-            sawSignOffBeforeSignature = false
-            precedingBodyLine = lines[before.scanIndex].text
+            rewind(to: before)
+        }
+        // Banner lines below where the scan now ends (a license rewind may already have gone
+        // back past them) stand only under a sign-off outside their container.
+        if let before = beforeBannerLines, before.scanIndex > scanIndex,
+           !(sawSignOffBeforeSignature &&
+             sharesContainerWithout(lines[scanIndex].element, bannerElements + [lines[lastContact].element])) {
+            rewind(to: before)
         }
 
         // A whole-line host corroborates a contact block but never anchors one: a list

@@ -244,14 +244,17 @@ enum SignatureSignOffPolicy {
         // at the name and kept the whole signature below it. Only between two words: a line it
         // opens or ends is a list item ("• Sales Update"), which as a title went with a contact
         // block below it and was the strong line that let the block go (code review of PR 758).
-        let joiners: Set<String> = ["and", "of", "at", "for", "the", "in", "de", "van", "von", "&", "/", "|", "•", "-", "–"]
         return words.indices.allSatisfy { index in
             let word = words[index]
             if word == "•" { return index != words.startIndex && index != words.index(before: words.endIndex) }
-            if joiners.contains(word.lowercased()) { return true }
+            if titleJoiners.contains(word.lowercased()) { return true }
             return word.first(where: \.isLetter)?.isUppercase == true
         }
     }
+
+    /// The words and marks a title or a company's name may hold in lowercase between its
+    /// capitalized words ("Vice President of Sales", "The Harbor Club of Springfield").
+    static let titleJoiners: Set<String> = ["and", "of", "at", "for", "the", "in", "de", "van", "von", "&", "/", "|", "•", "-", "–"]
 
     /// The pronouns a sender prints after their name ("she/her/hers", "(they/them)") are
     /// not part of the name and are lowercase, so a name test reads the line without them.
