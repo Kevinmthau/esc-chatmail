@@ -669,6 +669,169 @@ extension EmailDOMQuoteRemover {
 
     private static let signatureStandaloneContactLabelPattern = SignaturePatterns.standaloneContactLabel
 
+    /// A row naming a city and a US state or territory by its postal code, with no ZIP
+    /// ("Sonoma, CA": an Apple Mail signature of a name in capitals, the city, an email address
+    /// and a "Cell:" row, debug package 2026-12-21, names and numbers changed). The scan knew only
+    /// the row with a ZIP (`signatureCityStateZipPattern`), stopped at this one, and two
+    /// contact rows below it were too few, so the whole signature stayed. The city is one to
+    /// three words, each opening with a capital ("St. Louis", "Winston-Salem", "SONOMA"); the
+    /// code is a listed one, in capitals, so "Sure, ok" is no row.
+    ///
+    /// A code is also a word ("Sure, OK", "Thanks, ME") and a city alone may be the answer to
+    /// a question ("Where are you based?"), so the row is read only between a signature's rows
+    /// (`isCityStateRowUnderSignatureRow`), never as a contact row of its own: the quote and
+    /// header passes and the plain-text pass never see it.
+    private static let signatureCityStatePattern: NSRegularExpression? = {
+        let states = "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
+            "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
+        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
+        return try? NSRegularExpression(pattern: "^" + word + #"(?:\s+"# + word + "){0,2},\\s*(?:" + states + ")$")
+    }()
+
+    /// A city-and-state row (`signatureCityStatePattern`) between a name or title directly
+    /// above it (`isSignatureSupportLine`) and a contact row directly below it, with no blank
+    /// line on either side: inside one block of the signature's rows, where the upward scan has
+    /// already taken the contact row below it. It counts as neither a contact nor a support
+    /// row: the block must still make a signature without it. "Sonoma, CA" typed as an answer
+    /// above a signature has no name or title above it and stays.
+    ///
+    /// Both neighbours are asked (code review of PR 764). With only a name, title or contact row
+    /// asked above it, a venue or a person the author typed over a city, above the signature
+    /// ("Blue Bottle Coffee" over "Oakland, CA", a phone number over "Napa, CA"), let the scan
+    /// cross from the signature into the author's lines and take them with it, across a blank
+    /// line or with none (the city then sits over the signature's name, not a contact row). And
+    /// a person whose credential is also a state's code ("Robert Lee, MD", "Ann Park, PA") under
+    /// another person's phone in a list of two, read as a city row, joined the two records into
+    /// one signature, and the first person's phone and the second's whole record went.
+    ///
+    /// A title or company row that ends in a state's code ("Regional Director, CA", "Rowe Law
+    /// Group, PA") has the pattern's shape too, and it is a title (`isSignatureSupportLine`): read
+    /// as a city row it no longer counted as the signature's strong row, and a signature with no
+    /// sign-off whose only strong row it was stayed whole, in a table of two cells or above email
+    /// rows alone (code review of PR 764). Such a row is no city row here, and the scan takes it
+    /// as the title it is. So is a person's name before a credential that is also a state's code
+    /// (`readsAsNameWithCredential`: "Robert Lee, MD"), which the neighbour tests let through
+    /// where it sits under the title of the person listed before it and over its own contact row.
+    ///
+    /// HONEST SCOPE: such a row that is the signature's last line, that a blank line parts from
+    /// its neighbours, that sits under a street row ("12 Elm Street" over "Sonoma, CA") or over
+    /// a title, still stops the scan; a full state name ("Sonoma, California") or a country is
+    /// not read; and a person with a credential that is a state's code but none of
+    /// `credentialStateCodes` ("Priya Shah, CA", a chartered accountant), directly under a name or
+    /// title and over a contact row, is still read as a city.
+    private static func isCityStateRowUnderSignatureRow(_ index: Int, in lines: [SignatureLine]) -> Bool {
+        guard index > 0, index + 1 < lines.count,
+              matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet)),
+              !isSignatureSupportLine(lines[index].text), !readsAsNameWithCredential(lines[index].text)
+        else { return false }
+        let above = lines[index - 1]
+        let below = lines[index + 1]
+        return !above.text.isEmpty && isSignatureSupportLine(above.text) &&
+            !below.text.isEmpty && isTrailingSignatureContactLine(below)
+    }
+
+    /// The state codes that are also a credential written after a person's name: a doctor of
+    /// medicine (MD), a master of arts (MA) or science (MS), a physician assistant (PA), a doctor
+    /// of chiropractic (DC) or of naturopathy (ND).
+    private static let credentialStateCodes: Set<String> = ["MD", "MA", "MS", "PA", "DC", "ND"]
+
+    /// A person's name of two or more words before one of `credentialStateCodes` ("Robert Lee,
+    /// MD"), which has a city row's shape. Under the title of the person listed before it ("Jane
+    /// Smith, MD", "Pediatric Cardiology") and over its own email row, in a list the author
+    /// typed, it passed both neighbour tests as a city row: the scan ran on into the first
+    /// record, and the bubble lost the first person's title and the second person's whole
+    /// record (code review of PR 764).
+    ///
+    /// HONEST SCOPE: a city of two or more words that reads as a name, before one of these codes
+    /// ("Silver Spring, MD", "New Bedford, MA", "State College, PA"), is read as a name too, and
+    /// stops the scan as it did before city rows were read. A one-word city ("Bethesda, MD") is
+    /// read as a city.
+    private static func readsAsNameWithCredential(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: visibleTextTrimSet)
+        guard let comma = trimmed.lastIndex(of: ","),
+              credentialStateCodes.contains(trimmed[trimmed.index(after: comma)...].trimmingCharacters(in: .whitespaces))
+        else { return false }
+        let name = String(trimmed[..<comma])
+        return name.split(whereSeparator: \.isWhitespace).count >= 2 && isSignaturePersonNameLine(name)
+    }
+
+    /// How many banner lines (`isSignatureBannerLine`) one signature may hold: an organization's
+    /// name and a notice above it.
+    private static let maximumSignatureBannerLines = 2
+
+    /// The signature's own copy between a sign-off's name and its contact rows (debug package
+    /// 2026-12-20, names and numbers changed): "Best regards," and "Dana" typed by the author,
+    /// then the signature's `<div>`, a bold "Promotion: Tuesday through Thursday, starting 8pm
+    /// court rental is 25% Off.", and "The Harbor Club of Springfield" over the club's address,
+    /// phone, email address and site. Neither line is a name, title or contact row, so the scan
+    /// stopped at the club's name, short of the sign-off, found no name or title above the
+    /// contact rows, and the bubble kept every row.
+    ///
+    /// A banner line is the organization's name (`readsAsOrganizationName`) or a notice: in
+    /// emphasis of its own throughout (`isEmphasizedThroughout`, below the element it shares
+    /// with the contact rows, which it must not be) and a notice's size (`isNoticeSized`).
+    /// Either way it is no sign-off, is not in the first person and asks nothing
+    /// (`isInTheAuthorsVoice`), is no postscript, introduces nothing below it
+    /// (`SignatureSignOffPolicy.isAuthoredLeadInLine`), and carries no contact detail and no link
+    /// to a page. The notice need not read as English (`readsAsEnglish`, which the club's
+    /// promotion does not): the scan takes banner lines only where it then reaches a sign-off
+    /// that the container they share with the contact rows does not hold, the signature's own
+    /// block below a sign-off the author typed (`truncateTrailingContactSignature`).
+    ///
+    /// HONEST SCOPE: a note the author types inside that block, between the name and the contact
+    /// rows, goes with the signature when it is in bold or italics throughout, one sentence or
+    /// less, and not in the first person as English writes it: "Office closed Friday." in bold
+    /// goes, and so does a note in another language in its first person.
+    private static func isSignatureBannerLine(_ line: SignatureLine, contactElement: Element) -> Bool {
+        let text = line.text
+        guard !text.isEmpty, !isLikelySignOffLine(text), !SignatureSignOffPolicy.isAuthoredLeadInLine(text),
+              !isInTheAuthorsVoice(text), !LegalDisclaimerPolicy.evidence(for: text).isPostscript,
+              text.range(of: #"^\s*(?:p\.?\s?){2,}s(?:\.|:|\s|$)"#, options: [.regularExpression, .caseInsensitive]) == nil,
+              !isContactSignatureLine(text), linkedContactEvidence(in: line) == nil, !containsPhoneNumberRun(text)
+        else { return false }
+        let bound = commonAncestor(line.element, contactElement) ?? line.element
+        guard line.links.allSatisfy({ $0.rawTarget.trimmingCharacters(in: .whitespaces).isEmpty || isSiteAddress($0.rawTarget) }),
+              linkTarget(enclosing: line.element, within: bound).map(isSiteAddress) ?? true
+        else { return false }
+        if readsAsOrganizationName(text) { return true }
+        return line.element !== contactElement && line.element !== bound &&
+            isEmphasizedThroughout(line.element, below: bound) && isNoticeSized(text)
+    }
+
+    /// An organization's name on a line of its own: two to seven words, each capitalized but for
+    /// the words a name joins them with (`SignatureSignOffPolicy.titleJoiners`: "The Harbor Club
+    /// of Springfield", "Smith & Rowe"), opening and closing with a capital, with no digit, no
+    /// sentence punctuation and none of the words an instruction is made of
+    /// (`SignaturePatterns.supportProse`). Asked only of a banner line (`isSignatureBannerLine`).
+    private static func readsAsOrganizationName(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: visibleTextTrimSet)
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+        guard (2...7).contains(words.count),
+              trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: ".,:;!?").union(.decimalDigits)) == nil,
+              words.first?.first?.isUppercase == true, words.last?.first?.isUppercase == true,
+              !matchesPattern(SignaturePatterns.supportProse, in: trimmed)
+        else { return false }
+        return words.allSatisfy { word in
+            SignatureSignOffPolicy.titleJoiners.contains(word.lowercased()) || word.first(where: \.isLetter)?.isUppercase == true
+        }
+    }
+
+    /// Whether `elements` share a container that does not hold `excluded`: the nearest element
+    /// holding all of them, which `excluded` is neither inside nor the same as.
+    private static func sharesContainerWithout(_ excluded: Element, _ elements: [Element]) -> Bool {
+        guard var container = elements.first else { return false }
+        for element in elements.dropFirst() {
+            guard let common = commonAncestor(container, element) else { return false }
+            container = common
+        }
+        var current: Element? = excluded
+        while let candidate = current {
+            if candidate === container { return false }
+            current = candidate.parent()
+        }
+        return true
+    }
+
     // The inclusive DOM window includes lastNonEmpty - 80; blank separators consume slots.
     private static let trailingSignatureLookback = 80
 
@@ -750,8 +913,36 @@ extension EmailDOMQuoteRemover {
             if case .some(.some) = licenseSignOff { return true }
             return false
         }
-        var beforeLicenseRows: (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
-                                bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)?
+        typealias ScanState = (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
+                               bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)
+        func scanState() -> ScanState {
+            (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount, bareHostContactLineCount,
+             signatureSupportLineCount, strongSupportLineCount, fillerCount)
+        }
+        func rewind(to before: ScanState) {
+            scanIndex = before.scanIndex
+            signatureStart = before.signatureStart
+            contactLineCount = before.contacts
+            nonEmailContactLineCount = before.nonEmailContacts
+            bareHostContactLineCount = before.bareHostContacts
+            signatureSupportLineCount = before.support
+            strongSupportLineCount = before.strongSupport
+            fillerCount = before.filler
+            sawSignOffBeforeSignature = false
+            precedingBodyLine = lines[before.scanIndex].text
+        }
+        var beforeLicenseRows: ScanState?
+        // Banner lines (`isSignatureBannerLine`: the organization's name, a notice in emphasis of
+        // its own) between a sign-off's name and the contact rows are taken the same way, at most
+        // `maximumSignatureBannerLines` of them: the scan must still reach a sign-off, and the
+        // container the banner lines share with the contact rows must not hold it
+        // (`sharesContainerWithout`), or the scan rewinds to the first one (`beforeBannerLines`).
+        var bannerElements: [Element] = []
+        var beforeBannerLines: ScanState?
+        func takesBannerLine(_ index: Int) -> Bool {
+            bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
+                isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
+        }
 
         while scanIndex >= scanStart {
             let text = lines[scanIndex].text
@@ -768,7 +959,8 @@ extension EmailDOMQuoteRemover {
                 guard isContactSignatureLine(previousText) || linkedContactEvidence(in: lines[previousNonEmptyIndex]) != nil ||
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
-                    (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) else {
+                    (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) ||
+                    takesBannerLine(previousNonEmptyIndex) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -780,6 +972,15 @@ extension EmailDOMQuoteRemover {
             if isLikelySignOffLine(text) {
                 sawSignOffBeforeSignature = true
                 break
+            }
+
+            // A city and state with no ZIP between the signature's rows counts as neither a contact
+            // nor a support row (`isCityStateRowUnderSignatureRow`). Asked before the contact test,
+            // which reads "St." as a street's and then stops at a row with no number.
+            if isCityStateRowUnderSignatureRow(scanIndex, in: lines) {
+                signatureStart = scanIndex
+                scanIndex -= 1
+                continue
             }
 
             let linkedContact = linkedContactEvidence(in: lines[scanIndex])
@@ -817,11 +1018,14 @@ extension EmailDOMQuoteRemover {
                 // Asked only after the support test, so a license row that is support ("Broker
                 // License #0G12345") still counts as one.
                 if isSignatureLicenseLine(text, namingJurisdiction: true), takesLicenseRows() {
-                    if beforeLicenseRows == nil {
-                        beforeLicenseRows = (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount,
-                                             bareHostContactLineCount, signatureSupportLineCount, strongSupportLineCount,
-                                             fillerCount)
-                    }
+                    if beforeLicenseRows == nil { beforeLicenseRows = scanState() }
+                    signatureStart = scanIndex
+                    scanIndex -= 1
+                    continue
+                }
+                if takesBannerLine(scanIndex) {
+                    if beforeBannerLines == nil { beforeBannerLines = scanState() }
+                    bannerElements.append(lines[scanIndex].element)
                     signatureStart = scanIndex
                     scanIndex -= 1
                     continue
@@ -839,93 +1043,115 @@ extension EmailDOMQuoteRemover {
         }
         if let before = beforeLicenseRows, case .some(.some(let signOff)) = licenseSignOff,
            !(sawSignOffBeforeSignature && scanIndex == signOff) {
-            scanIndex = before.scanIndex
-            signatureStart = before.signatureStart
-            contactLineCount = before.contacts
-            nonEmailContactLineCount = before.nonEmailContacts
-            bareHostContactLineCount = before.bareHostContacts
-            signatureSupportLineCount = before.support
-            strongSupportLineCount = before.strongSupport
-            fillerCount = before.filler
-            sawSignOffBeforeSignature = false
-            precedingBodyLine = lines[before.scanIndex].text
+            rewind(to: before)
+        }
+        // Dropping the banner lines ends the scan at the first of them, short of any sign-off, as
+        // it ended before banner lines were taken; false where none are left to drop.
+        func dropBannerLines() -> Bool {
+            guard let before = beforeBannerLines, before.scanIndex > scanIndex else { return false }
+            rewind(to: before)
+            beforeBannerLines = nil
+            return true
+        }
+        // Banner lines below where the scan now ends (a license rewind may already have gone
+        // back past them) stand only under a sign-off outside their container.
+        if beforeBannerLines != nil,
+           !(sawSignOffBeforeSignature &&
+             sharesContainerWithout(lines[scanIndex].element, bannerElements + [lines[lastContact].element])) {
+            _ = dropBannerLines()
         }
 
-        // A whole-line host corroborates a contact block but never anchors one: a list
-        // of filenames whose extensions double as country codes ("main.tf", "Logo.ai")
-        // must not read as two contact rows.
-        guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
-              !isSignatureProductList(lines[signatureStart].text) else { return }
-        // The container's tail is the signature's only when its rows run unbroken from the
-        // sign-off that opens the container down to its last contact row.
-        if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return }
+        // Judges the range the scan ended with and removes it: false where a test below keeps it.
+        func removeSignature() throws -> Bool {
+            // A whole-line host corroborates a contact block but never anchors one: a list
+            // of filenames whose extensions double as country codes ("main.tf", "Logo.ai")
+            // must not read as two contact rows.
+            guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
+                  !isSignatureProductList(lines[signatureStart].text) else { return false }
+            // The container's tail is the signature's only when its rows run unbroken from the
+            // sign-off that opens the container down to its last contact row.
+            if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return false }
 
-        if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
-            (text: $0.text, isContact: isTrailingSignatureContactLine($0))
-        }) {
-            return
-        }
-
-        if try shouldPreserveContactTable(
-            Array(lines[signatureStart...lastNonEmpty]),
-            hasStrongSignal: sawSignOffBeforeSignature || strongSupportLineCount > 0
-        ) {
-            return
-        }
-
-        let nonEmptyRemovalCount = (signatureStart...lastNonEmpty).filter { !lines[$0].text.isEmpty }.count
-        guard nonEmptyRemovalCount >= 3 else { return }
-        if let precedingBodyLine, SignatureSignOffPolicy.isAuthoredLeadInLine(precedingBodyLine) {
-            return
-        }
-        let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0
-        let hasWeakSinglePersonSignature = signatureSupportLineCount == 1 && nonEmailContactLineCount > 0
-        guard hasStrongSignatureSignal || hasWeakSinglePersonSignature else {
-            return
-        }
-
-        // Widening the range for metadata must not claim unmarked body media,
-        // including images between the contacts and footer or inside a footer line.
-        // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
-        // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
-        if tailCount > 0 {
-            // An element shared by several lines is asked once for each pair of allowances.
-            var checked: [Int: Set<ObjectIdentifier>] = [:]
-            for index in signatureStart...lastNonEmpty {
-                let element = lines[index].element
-                let allowsWordmarks = containerTail != nil && index > lastContact
-                // In a container's signature, a logo on a row of its own between the rows is
-                // the signature's too, as `removeSignatureLines` judges it.
-                let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
-                    lines[index].text.isEmpty &&
-                    !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
-                let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
-                guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
-                guard try !containsSignatureTailMedia(
-                    element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks,
-                    linkBound: containerTail?.container
-                ) else { return }
+            if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
+                (text: $0.text, isContact: isTrailingSignatureContactLine($0))
+            }) {
+                return false
             }
-        }
-        var preservedHTML = ""
-        if sawSignOffBeforeSignature {
-            if SignatureSignOffPolicy.shouldPreserveNameLine(lines[signatureStart].text),
-               !isContactSignatureLine(lines[signatureStart].text), linkedContactEvidence(in: lines[signatureStart]) == nil {
-                preservedHTML = "<div>\(escapedHTML(lines[scanIndex].text))<br>\(escapedHTML(lines[signatureStart].text))</div>"
-                // Only hoist onto the closing when the name is actually re-emitted.
-                // An unpaired closing ("Thank you so much!" above "Name | Title") must
-                // stay in the body; claiming it empties a gratitude-only reply and
-                // HTMLCleanupFallback then leaks the uncleaned signature.
-                signatureStart = scanIndex
+
+            if try shouldPreserveContactTable(
+                Array(lines[signatureStart...lastNonEmpty]),
+                hasStrongSignal: sawSignOffBeforeSignature || strongSupportLineCount > 0
+            ) {
+                return false
             }
+
+            let nonEmptyRemovalCount = (signatureStart...lastNonEmpty).filter { !lines[$0].text.isEmpty }.count
+            guard nonEmptyRemovalCount >= 3 else { return false }
+            if let precedingBodyLine, SignatureSignOffPolicy.isAuthoredLeadInLine(precedingBodyLine) {
+                return false
+            }
+            let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0
+            let hasWeakSinglePersonSignature = signatureSupportLineCount == 1 && nonEmailContactLineCount > 0
+            guard hasStrongSignatureSignal || hasWeakSinglePersonSignature else {
+                return false
+            }
+
+            // Widening the range for metadata must not claim unmarked body media,
+            // including images between the contacts and footer or inside a footer line.
+            // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
+            // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
+            if tailCount > 0 {
+                // An element shared by several lines is asked once for each pair of allowances.
+                var checked: [Int: Set<ObjectIdentifier>] = [:]
+                for index in signatureStart...lastNonEmpty {
+                    let element = lines[index].element
+                    let allowsWordmarks = containerTail != nil && index > lastContact
+                    // In a container's signature, a logo on a row of its own between the rows is
+                    // the signature's too, as `removeSignatureLines` judges it.
+                    let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
+                        lines[index].text.isEmpty &&
+                        !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
+                    let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
+                    guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
+                    guard try !containsSignatureTailMedia(
+                        element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks,
+                        linkBound: containerTail?.container
+                    ) else { return false }
+                }
+            }
+            var preservedHTML = ""
+            if sawSignOffBeforeSignature {
+                if SignatureSignOffPolicy.shouldPreserveNameLine(lines[signatureStart].text),
+                   !isContactSignatureLine(lines[signatureStart].text), linkedContactEvidence(in: lines[signatureStart]) == nil {
+                    preservedHTML = "<div>\(escapedHTML(lines[scanIndex].text))<br>\(escapedHTML(lines[signatureStart].text))</div>"
+                    // Only hoist onto the closing when the name is actually re-emitted.
+                    // An unpaired closing ("Thank you so much!" above "Name | Title") must
+                    // stay in the body; claiming it empties a gratitude-only reply and
+                    // HTMLCleanupFallback then leaks the uncleaned signature.
+                    signatureStart = scanIndex
+                }
+            }
+            // Preserve unmarked media after the signature; only explicit wrappers and
+            // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
+            // own their images.
+            return try removeSignatureLines(
+                lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
+                allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container,
+                allowingLogoInLastRow: hasStrongSignatureSignal
+            )
         }
-        // Preserve unmarked media after the signature; only explicit wrappers and
-        // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
-        // own their images.
-        try removeSignatureLines(
-            lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
-            allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container
-        )
+        if try removeSignature() { return }
+        // Banner lines widen the range up to the sign-off, so it holds rows the scan never took
+        // before they were read: a picture between the signature's rows (a club's crest over its
+        // name, which only a wordmark may be), or the sender's own record over the club's
+        // (`hasRepeatedContactRecords`). Where that range is refused, the rows below the banner
+        // lines are judged alone, as they were before banner lines were taken: the club's rows
+        // below its name went, and with the wider range refused the whole signature stayed
+        // (code review of PR 764). A refused range has changed nothing (`removeSignatureLines`
+        // refuses before it removes), and the rewind puts back the hoist's `signatureStart`.
+        if dropBannerLines() {
+            _ = try removeSignature()
+        }
     }
 
     /// Where a sign-off's own container ends the message: the sign-off that opens it, and the
@@ -1676,35 +1902,41 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Trim within a shared block; only remove whole rows when no authored prefix shares that row.
+    /// False where it refuses the range, before it changes anything; true once it is removed.
+    /// `allowingLogoInLastRow` lets the element of the last row end in the signature's logo
+    /// (`isSignatureLogo`) on a line of its own: the caller passes it for a strong signature alone,
+    /// one under a sign-off or with a title.
     private static func removeSignatureLines(
         _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
-        allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil
-    ) throws {
+        allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil, allowingLogoInLastRow: Bool = false
+    ) throws -> Bool {
         let first = lines[start]
         // Text embedded in a diagram is part of the media, not a safe signature boundary.
         if let parent = first.startTextNode?.parent() as? Element,
            signatureAncestor(of: parent, tags: ["svg", "video", "audio", "object", "iframe", "canvas"]) != nil {
-            return
+            return false
         }
         // A CID link or background on the boundary's ancestor owns content too.
         var parent = first.startTextNode?.parent() as? Element
         while let element = parent {
-            if hasSignatureMediaAttributes(element) { return }
+            if hasSignatureMediaAttributes(element) { return false }
             if element === first.element { break }
             parent = element.parent()
         }
         // Sub-line truncation must preserve the same unmarked trailing media as whole-block cleanup.
         if let boundary = first.startTextNode {
-            if try containsMediaAfterSignature(boundary, in: first.element) { return }
+            if try containsMediaAfterSignature(boundary, in: first.element) { return false }
         } else if try containsSignatureTailMedia(first.element) {
-            return
+            return false
         }
         var checked = Set<ObjectIdentifier>([ObjectIdentifier(first.element)])
         for index in start...end where checked.insert(ObjectIdentifier(lines[index].element)).inserted {
             // A wordmark on a row of its own between the signature's rows is the signature's
             // logo (`isSignatureWordmark`); the same image above the rows is not judged here,
             // and below them only in a signature container's tail (`signOffContainerTail`),
-            // where it must sit on a line of its own (`mediaOnLinesOfTheirOwn`).
+            // where it must sit on a line of its own (`mediaOnLinesOfTheirOwn`). A logo of any
+            // shape (`isSignatureLogo`) on a line of its own is the signature's in the last row's
+            // own element, where the caller allows it (`allowingLogoInLastRow`).
             // The row's element must hold no text row of the signature, or the allowance would
             // reach images beside text that share it (one cell split by <br>s).
             let element = lines[index].element
@@ -1713,8 +1945,9 @@ extension EmailDOMQuoteRemover {
             let isInContainerTail = tailStart.map { index > $0 } ?? false
             if try containsSignatureTailMedia(
                 lines[index].element, allowingWordmarks: isBetweenSignatureRows,
-                allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound
-            ) { return }
+                allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound,
+                allowingLogosOnTheirOwnLine: allowingLogoInLastRow && element === lines[end].element
+            ) { return false }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes
         // (`invalidateSerializedAncestors`).
@@ -1748,6 +1981,7 @@ extension EmailDOMQuoteRemover {
             let element = lines[index].element
             if removed.insert(ObjectIdentifier(element)).inserted { try element.remove() }
         }
+        return true
     }
 
     /// Internal (not private) because the trailing legal disclaimer pass guards its
@@ -2079,7 +2313,8 @@ extension EmailDOMQuoteRemover {
     /// of a signature already found from its text (`removeSignatureLines`), or about an image
     /// on a line of its own in the tail of a signature container (`signOffContainerTail`,
     /// `mediaOnLinesOfTheirOwn`), so there it never claims an image above a signature, nor one
-    /// below it outside such a container. The Exclaimer rule asks it as well, only about an
+    /// below it outside such a container (but for a logo in the last row's own element,
+    /// `isSignatureLogo`). The Exclaimer rule asks it as well, only about an
     /// image above the marker's table inside the nest of tables the marker names
     /// (`isPictureNoSignatureExplains`), where a logo over the name is the signature's.
     /// A photo or screenshot is neither that small nor that wide; a `<picture>`, CSS
@@ -2093,32 +2328,41 @@ extension EmailDOMQuoteRemover {
         return height <= 64 && width <= 320 && width >= height * 3
     }
 
+    /// A signature's logo of any shape: an `<img>` with both dimensions declared, at most 100 px
+    /// tall and 320 px wide (a club's 111 × 72 crest, debug package 2026-12-20). It is asked only
+    /// about an image on a line of its own in the element of a strong signature's last row
+    /// (`removeSignatureLines`, `allowingLogosOnTheirOwnLine`): Outlook set the crest after a
+    /// line break in the paragraph of the club's site, so it vetoed the removal of the whole
+    /// signature, and the bubble showed the crest above the text. A photo or screenshot pasted
+    /// there is declared larger, and one in a paragraph of its own below the signature is never
+    /// asked about.
+    ///
+    /// HONEST SCOPE: an image the author shrinks to that size and sets on its own line in the
+    /// last row's paragraph, by a line break after the signature's last row, goes with it.
+    static func isSignatureLogo(_ element: Element) -> Bool {
+        guard element.tagNameNormal() == "img",
+              let width = declaredPixelDimension(of: element, named: "width"),
+              let height = declaredPixelDimension(of: element, named: "height"),
+              width > 0, height > 0 else { return false }
+        return height <= 100 && width <= 320
+    }
+
     /// `linkBound` is how far up a tail wordmark's enclosing link is looked for: the signature's
     /// container, so a link wrapping the image's whole paragraph is seen.
+    /// `allowingLogosOnTheirOwnLine` admits the signature's logo (`isSignatureLogo`) on a line of its
+    /// own in the element of a strong signature's last row (`removeSignatureLines`).
     private static func containsSignatureTailMedia(
         _ element: Element, allowingWordmarks: Bool = false, allowingWordmarksOnTheirOwnLine: Bool = false,
-        linkBound: Element? = nil
+        linkBound: Element? = nil, allowingLogosOnTheirOwnLine: Bool = false
     ) throws -> Bool {
         let mediaSelector = "img, picture, svg, video, audio, object, embed, iframe, [src], [srcset], [background], [poster]"
         var ownLineMedia: Set<ObjectIdentifier>?
-        if try element.select(mediaSelector).array().contains(where: { media in
-            // In a container's tail any image that links to a page is the author's ("Pay now" to an
-            // invoice), an icon-sized one too, which `isSignatureOwnedMedia` would claim.
-            if allowingWordmarksOnTheirOwnLine,
-               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
-            if isSignatureOwnedMedia(media) { return false }
-            let isWordmark = isSignatureWordmark(media)
-            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
-            // author's: in a container's signature between its rows too (`linkBound` set).
-            if isWordmark, allowingWordmarksOnTheirOwnLine || (allowingWordmarks && linkBound != nil),
-               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
-            if allowingWordmarks && isWordmark { return false }
-            guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
-            // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
-            // table row the whole row is one line: a label in another cell, even in a `<p>` of its
-            // own, reads beside the image, so the row must hold no visible text. HONEST SCOPE: a
-            // wordmark under a notice in the same cell of a table-laid signature therefore keeps
-            // the whole signature.
+        // One walk answers for all the element's images (`mediaOnLinesOfTheirOwn(in:)`). Inside a
+        // table row the whole row is one line: a label in another cell, even in a `<p>` of its
+        // own, reads beside the image, so the row must hold no visible text. HONEST SCOPE: a
+        // wordmark under a notice in the same cell of a table-laid signature therefore keeps
+        // the whole signature.
+        func isOnALineOfItsOwn(_ media: Element) throws -> Bool {
             if ownLineMedia == nil {
                 if let row = enclosingRow(of: element, within: linkBound) {
                     ownLineMedia = firstVisibleTextNode(in: row) == nil ? Set(try row.select("img").array().map(ObjectIdentifier.init)) : []
@@ -2126,7 +2370,28 @@ extension EmailDOMQuoteRemover {
                     ownLineMedia = mediaOnLinesOfTheirOwn(in: element)
                 }
             }
-            return ownLineMedia?.contains(ObjectIdentifier(media)) != true
+            return ownLineMedia?.contains(ObjectIdentifier(media)) == true
+        }
+        if try element.select(mediaSelector).array().contains(where: { media in
+            // In a container's tail any image that links to a page is the author's ("Pay now" to an
+            // invoice), an icon-sized one too, which `isSignatureOwnedMedia` would claim.
+            if allowingWordmarksOnTheirOwnLine,
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if isSignatureOwnedMedia(media) { return false }
+            // The last row's logo goes with the signature unless it links to a page ("Book a court"
+            // to a booking page) or shares its line with text.
+            if allowingLogosOnTheirOwnLine, isSignatureLogo(media) {
+                if let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+                return try !isOnALineOfItsOwn(media)
+            }
+            let isWordmark = isSignatureWordmark(media)
+            // A wordmark-shaped image that links to a page ("Pay now" to an invoice) is the
+            // author's: in a container's signature between its rows too (`linkBound` set).
+            if isWordmark, allowingWordmarksOnTheirOwnLine || (allowingWordmarks && linkBound != nil),
+               let href = linkTarget(enclosing: media, within: linkBound ?? element), !isSiteAddress(href) { return true }
+            if allowingWordmarks && isWordmark { return false }
+            guard allowingWordmarksOnTheirOwnLine, isWordmark else { return true }
+            return try !isOnALineOfItsOwn(media)
         }) { return true }
         // CID references also include linked attachments (href/xlink:href). Walk the
         // attributes rather than the serialized HTML so Outlook's VML conditional

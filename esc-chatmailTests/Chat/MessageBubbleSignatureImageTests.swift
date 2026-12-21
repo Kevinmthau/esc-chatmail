@@ -2559,6 +2559,50 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("image001.png@01dd9a11.4c7e2b30"))
     }
 
+    /// The club's crest closed the paragraph of its site, kept the whole signature, and the bubble
+    /// drew it above the text (debug package 2026-12-20). It now goes with the signature, so the
+    /// bubble hides it. The forwarded reservation below the gray header matters: with the quote
+    /// cut short, the position heuristics hid the crest whatever the signature removal did.
+    /// Revert-check: `allowingLogosOnTheirOwnLine` in `EmailDOMQuoteRemover.removeSignatureLines`.
+    func testHTMLAnalysis_crestClosingAClubSignaturesLastRow_isHidden() throws {
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: try ClubSignatureFixture.html(),
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Dear Mr. Lee, Thanks for letting us know.",
+            subject: "RE: The Harbor Club: Court Reservation Confirmation",
+            attachmentSnapshots: [
+                Self.image(contentID: ClubSignatureFixture.imageContentID, filename: "image001.png", byteSize: 21_203, width: 333, height: 216)
+            ]
+        )
+
+        XCTAssertTrue(analysis.referencedInlineContentIDs.contains(ClubSignatureFixture.imageContentID.lowercased()))
+        XCTAssertTrue(analysis.nonDisplayableInlineContentIDs.contains(ClubSignatureFixture.imageContentID.lowercased()))
+    }
+
+    /// The near case: a photo declared at a photo's size in the crest's place is no logo, keeps the
+    /// signature, and stays shown.
+    /// Revert-check: the size bounds in `EmailDOMQuoteRemover.isSignatureLogo`.
+    func testHTMLAnalysis_photoClosingAClubSignaturesLastRow_staysShown() throws {
+        let analysis = MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: try ClubSignatureFixture.html(caseID: ClubSignatureFixture.photoCaseID),
+            hasHTMLSourceHint: true,
+            isForwardedEmail: false,
+            isLikelyCalendarInvite: false,
+            bodyText: nil,
+            cleanedSnippet: "Dear Mr. Lee, Thanks for letting us know.",
+            subject: "RE: The Harbor Club: Court Reservation Confirmation",
+            attachmentSnapshots: [
+                Self.image(contentID: ClubSignatureFixture.imageContentID, filename: "image001.png", byteSize: 184_320, width: 1280, height: 854)
+            ]
+        )
+
+        XCTAssertTrue(analysis.referencedInlineContentIDs.contains(ClubSignatureFixture.imageContentID.lowercased()))
+        XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains(ClubSignatureFixture.imageContentID.lowercased()))
+    }
+
     private static func image(
         contentID: String,
         filename: String,

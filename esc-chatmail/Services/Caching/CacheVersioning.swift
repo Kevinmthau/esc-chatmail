@@ -81,7 +81,18 @@ enum CacheVersioning {
     /// icon-sized nor a wordmark (a screenshot in a row of its own went with the nest, and
     /// the bubble hid it), and a cell whose one word ends a sentence ("confirmed.") is typed.
     /// A row the version before derived in either shape lost that row with the signature.
-    static let chatPreviewDerivationVersion = "2026-12-20-exclaimer-nest-v1"
+    /// 2026-12-21: a city and state with no ZIP ("Sonoma, CA") directly under a signature's
+    /// name or title and over its contact row is a postal row (`EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow`):
+    /// an Apple Mail signature with no sign-off, a name in capitals over the city, an email
+    /// address and a "Cell:" row, stayed whole.
+    /// Same day, second change: under a sign-off the author typed, the signature's block may
+    /// hold its organization's name and an emphasized notice between the name and the contact
+    /// rows (`EmailDOMQuoteRemover.isSignatureBannerLine`): a club's signature below "Best
+    /// regards," and a first name, a bold promotion over the club's name and address, stayed whole.
+    /// Third: a logo-sized image on a line of its own in the element of a strong signature's last
+    /// row goes with it (`EmailDOMQuoteRemover.isSignatureLogo`): the club's crest closed the
+    /// paragraph of its site, kept the signature whole, and the bubble showed the crest.
+    static let chatPreviewDerivationVersion = "2026-12-21-signature-logo-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -141,7 +152,10 @@ enum CacheVersioning {
     /// disclaimer, a footer), leave the cleaned text.
     /// 19: an Exclaimer nest that holds a picture above the marker's table, or a cell whose
     /// one word ends a sentence, stays in the cleaned text.
-    static let richContentVerdictEpoch: Int16 = 19
+    /// 20: a signature whose city and state carry no ZIP leaves the cleaned text, and so does
+    /// a signature's block whose organization's name and emphasized notice sit between a
+    /// sign-off's name and the contact rows, and one whose last row's paragraph ends in its logo.
+    static let richContentVerdictEpoch: Int16 = 20
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the
