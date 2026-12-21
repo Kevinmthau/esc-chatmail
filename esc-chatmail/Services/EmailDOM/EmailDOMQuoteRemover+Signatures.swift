@@ -695,12 +695,20 @@ extension EmailDOMQuoteRemover {
     /// a support row: the block must still make a signature without it. "Sonoma, CA" typed as
     /// an answer above a signature has no such row above it and stays.
     ///
+    /// A title or company row that ends in a state's code ("Regional Director, CA", "Rowe Law
+    /// Group, PA") has the pattern's shape too, and it is a title (`isSignatureSupportLine`): read
+    /// as a city row it no longer counted as the signature's strong row, and a signature with no
+    /// sign-off whose only strong row it was stayed whole, in a table of two cells or above email
+    /// rows alone (code review of PR 764). Such a row is no city row here, and the scan takes it
+    /// as the title it is.
+    ///
     /// HONEST SCOPE: such a row that is the signature's last line, or that a blank line parts
     /// from the name above it, still stops the scan, and a full state name ("Sonoma,
     /// California") or a country is not read.
     private static func isCityStateRowUnderSignatureRow(_ index: Int, in lines: [SignatureLine]) -> Bool {
         guard index > 0,
-              matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet))
+              matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet)),
+              !isSignatureSupportLine(lines[index].text)
         else { return false }
         let above = lines[index - 1]
         return !above.text.isEmpty && (isSignatureSupportLine(above.text) || isTrailingSignatureContactLine(above))

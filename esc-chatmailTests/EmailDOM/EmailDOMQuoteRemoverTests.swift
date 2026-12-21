@@ -1909,6 +1909,30 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    // A title or company ending in a state's code under the name has the city row's shape. Read as
+    // a city row it was no longer the signature's strong row, and a signature with no sign-off whose
+    // only strong row it was stayed whole: in a table of two cells, and above email rows alone. Both
+    // went before the city row was read (code review of PR 764).
+    // Revert-check: the support-row refusal in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow
+    // (every case keeps the signature whole).
+    func testTrailingContactSignature_titleEndingInAStateCodeUnderTheName_isRemoved() throws {
+        for title in ["Regional Director, CA", "Managing Partner, NY", "Rowe Law Group, PA"] {
+            let table = """
+            <div>Sounds good, see you then.</div><div><br></div>\
+            <table><tr><td>Avery Fenwick<br>\(title)</td>\
+            <td><a href="mailto:avery@example.net">avery@example.net</a><br>Cell: 707-555-0142</td></tr></table>
+            """
+            XCTAssertEqual(plainText(try trailingContactHTML(table)), "Sounds good, see you then.", "table: \(title)")
+
+            let emailRows = """
+            <div>Sounds good, see you then.</div><div><br></div><div>Avery Fenwick</div><div>\(title)</div>\
+            <div><a href="mailto:avery@example.net">avery@example.net</a></div>\
+            <div><a href="mailto:office@example.net">office@example.net</a></div>
+            """
+            XCTAssertEqual(plainText(try trailingContactHTML(emailRows)), "Sounds good, see you then.", "email rows: \(title)")
+        }
+    }
+
     /// An Outlook reply signed "Best regards," and "Dana", then the club's signature in a `<div>` of
     /// its own: a notice, the club's name over its address and phone, its email address and its site
     /// (debug package 2026-12-20, names and numbers changed). `inSignatureBlock: false` writes the
