@@ -688,12 +688,21 @@ extension EmailDOMQuoteRemover {
         return try? NSRegularExpression(pattern: "^" + word + #"(?:\s+"# + word + "){0,2},\\s*(?:" + states + ")$")
     }()
 
-    /// A city-and-state row (`signatureCityStatePattern`) directly under a row the scan takes
-    /// as a signature's, a name or title (`isSignatureSupportLine`) or a contact row, with no
-    /// blank line between. The upward scan meets it with contact rows below it already taken,
-    /// so it sits inside one block of the signature's rows. It counts as neither a contact nor
-    /// a support row: the block must still make a signature without it. "Sonoma, CA" typed as
-    /// an answer above a signature has no such row above it and stays.
+    /// A city-and-state row (`signatureCityStatePattern`) between a name or title directly
+    /// above it (`isSignatureSupportLine`) and a contact row directly below it, with no blank
+    /// line on either side: inside one block of the signature's rows, where the upward scan has
+    /// already taken the contact row below it. It counts as neither a contact nor a support
+    /// row: the block must still make a signature without it. "Sonoma, CA" typed as an answer
+    /// above a signature has no name or title above it and stays.
+    ///
+    /// Both neighbours are asked (code review of PR 764). With only a name, title or contact row
+    /// asked above it, a venue or a person the author typed over a city, above the signature
+    /// ("Blue Bottle Coffee" over "Oakland, CA", a phone number over "Napa, CA"), let the scan
+    /// cross from the signature into the author's lines and take them with it, across a blank
+    /// line or with none (the city then sits over the signature's name, not a contact row). And
+    /// a person whose credential is also a state's code ("Robert Lee, MD", "Ann Park, PA") under
+    /// another person's phone in a list of two, read as a city row, joined the two records into
+    /// one signature, and the first person's phone and the second's whole record went.
     ///
     /// A title or company row that ends in a state's code ("Regional Director, CA", "Rowe Law
     /// Group, PA") has the pattern's shape too, and it is a title (`isSignatureSupportLine`): read
@@ -702,16 +711,20 @@ extension EmailDOMQuoteRemover {
     /// rows alone (code review of PR 764). Such a row is no city row here, and the scan takes it
     /// as the title it is.
     ///
-    /// HONEST SCOPE: such a row that is the signature's last line, or that a blank line parts
-    /// from the name above it, still stops the scan, and a full state name ("Sonoma,
-    /// California") or a country is not read.
+    /// HONEST SCOPE: such a row that is the signature's last line, that a blank line parts from
+    /// its neighbours, that sits under a street row ("12 Elm Street" over "Sonoma, CA") or over
+    /// a title, still stops the scan; a full state name ("Sonoma, California") or a country is
+    /// not read; and a person with a credential that is a state's code, directly under a name or
+    /// title and over a contact row, is still read as a city.
     private static func isCityStateRowUnderSignatureRow(_ index: Int, in lines: [SignatureLine]) -> Bool {
-        guard index > 0,
+        guard index > 0, index + 1 < lines.count,
               matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet)),
               !isSignatureSupportLine(lines[index].text)
         else { return false }
         let above = lines[index - 1]
-        return !above.text.isEmpty && (isSignatureSupportLine(above.text) || isTrailingSignatureContactLine(above))
+        let below = lines[index + 1]
+        return !above.text.isEmpty && isSignatureSupportLine(above.text) &&
+            !below.text.isEmpty && isTrailingSignatureContactLine(below)
     }
 
     /// How many banner lines (`isSignatureBannerLine`) one signature may hold: an organization's
@@ -919,7 +932,6 @@ extension EmailDOMQuoteRemover {
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
                     (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) ||
-                    isCityStateRowUnderSignatureRow(previousNonEmptyIndex, in: lines) ||
                     takesBannerLine(previousNonEmptyIndex) else {
                     precedingBodyLine = previousText
                     break

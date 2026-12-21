@@ -1889,9 +1889,12 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
     // A city and state the author typed is no signature row: as an answer on a line of its own
     // above the signature, and as a code that is also a word on the line right above the name.
     // Either read as a row would go with the signature.
-    // Revert-check: the row-above test in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow (each
-    // line goes with the signature), and the capitals signatureCityStatePattern asks of the code and
-    // of each word of the city (read caselessly, "Sure, ok" and "Back to Sonoma, CA" go).
+    // Revert-check: the capitals signatureCityStatePattern asks of the code and of each word of the
+    // city (read caselessly, "Sure, ok" and "Back to Sonoma, CA" go). HONEST SCOPE: the answer and
+    // "Sure, OK" are each held by both of EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow's
+    // neighbour tests, the name or title above and the contact row below (code review of PR 764), so
+    // neither test alone is pinned here: with neither neighbour asked (and the blank-line branch's
+    // city clause of 1a84499e8 back), each goes with the signature.
     func testTrailingContactSignature_cityAndStateTheAuthorTyped_stays() throws {
         let answer = Self.appleMailCityStateSignatureHTML(above: "We moved last spring.<div><br></div><div>Sonoma, CA</div>")
             .replacingOccurrences(of: "<div style=\"font-weight: normal;\">Sonoma, CA&nbsp;</div>", with: "")
@@ -1931,6 +1934,71 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
             """
             XCTAssertEqual(plainText(try trailingContactHTML(emailRows)), "Sounds good, see you then.", "email rows: \(title)")
         }
+    }
+
+    private static let titledSignatureHTML = """
+    <div>Avery Fenwick</div><div>Regional Director</div>\
+    <div><a href="mailto:avery@example.net">avery@example.net</a></div><div>Cell: 707-555-0142</div>
+    """
+
+    private static let appleMailNameSignatureHTML = """
+    <div><b>AVERY FENWICK</b></div>\
+    <div><a href="mailto:avery@example.net">avery@example.net</a></div><div>Cell: 707-555-0142</div>
+    """
+
+    // A venue, a person or a phone number the author typed over a city, above the signature, has the
+    // shape of a name or contact row over a city row. Read as the signature's city row, it let the
+    // scan cross from the signature into the author's lines and take them, across a blank line or
+    // with none (code review of PR 764). The typed lines stay; the signature below them may go.
+    // Revert-check: the row-below test in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow (the
+    // case with no blank line loses its lines), and with the rule of 1a84499e8 put back whole (any
+    // name, title or contact row above, nothing asked below, and the blank-line branch's city clause)
+    // every case loses them.
+    func testTrailingContactSignature_cityTheAuthorTypedAboveTheSignature_staysWithTheLinesAboveIt() throws {
+        let cases: [(typed: String, separator: String, signature: String)] = [
+            ("<div>See you there tomorrow.</div><div>Blue Bottle Coffee</div><div>Oakland, CA</div>", "<div><br></div>", Self.titledSignatureHTML),
+            ("<div>Blue Bottle Coffee</div><div>Oakland, CA</div>", "<div><br></div>", Self.titledSignatureHTML),
+            ("<div>The contractor we used was great.</div><div>707-555-0100</div><div>Napa, CA</div>", "<div><br></div>",
+             Self.appleMailNameSignatureHTML),
+            ("<div>Please mail the check to my sister.</div><div>Jordan Fenwick</div><div>Sonoma, CA</div>", "<div><br></div>",
+             Self.titledSignatureHTML),
+            ("<div>See you there tomorrow.</div><div>Blue Bottle Coffee</div><div>Oakland, CA</div>", "", Self.titledSignatureHTML),
+        ]
+        for (typed, separator, signature) in cases {
+            let cleaned = plainText(try trailingContactHTML(typed + separator + signature))
+            XCTAssertTrue(cleaned.hasPrefix(plainText(typed)), "\(typed) | \(separator): \(cleaned)")
+        }
+    }
+
+    // A person whose credential is also a state's code ("Robert Lee, MD") under another person's phone,
+    // in a list of two the author typed, has the shape of a city row under a contact row. Read as one,
+    // it joined the two records into one signature: the first person's phone and the second person's
+    // name went with the second person's rows (code review of PR 764). Neither person's name goes now.
+    // Revert-check: the row-above test in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow taking
+    // a name or title alone (with a contact row above taken too, the third list loses Jane's specialty
+    // and phone and Robert's whole record). HONEST SCOPE: in the first two, Robert's title sits under
+    // his name, so the row-below test refuses the row as well, and neither test alone is pinned there.
+    func testTrailingContactSignature_personWithAStateCodeCredentialInAList_isNoCityRow() throws {
+        let list = """
+        <div>Both are taking new patients.</div><div>Jane Smith, MD</div><div>(217) 555-0100</div>\
+        <div>Robert Lee, MD</div><div>Director of Pediatrics</div>\
+        <div><a href="mailto:robert@example.org">robert@example.org</a></div>
+        """
+        XCTAssertEqual(plainText(try trailingContactHTML(list)), plainText(list))
+
+        let withOffice = list + "<div>Office: 217-555-0199</div>"
+        let cleaned = plainText(try trailingContactHTML(withOffice))
+        XCTAssertTrue(
+            cleaned.hasPrefix(plainText("<div>Both are taking new patients.</div><div>Jane Smith, MD</div><div>(217) 555-0100</div><div>Robert Lee, MD</div>")),
+            cleaned
+        )
+
+        let nameOverEmail = """
+        <div>Both are taking new patients.</div><div>Jane Smith, MD</div><div>Pediatrician</div><div>(217) 555-0100</div>\
+        <div>Robert Lee, MD</div><div><a href="mailto:robert@example.org">robert@example.org</a></div>\
+        <div>Office: 217-555-0199</div>
+        """
+        XCTAssertEqual(plainText(try trailingContactHTML(nameOverEmail)), plainText(nameOverEmail))
     }
 
     /// An Outlook reply signed "Best regards," and "Dana", then the club's signature in a `<div>` of

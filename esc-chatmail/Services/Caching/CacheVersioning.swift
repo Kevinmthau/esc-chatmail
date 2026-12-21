@@ -82,7 +82,7 @@ enum CacheVersioning {
     /// the bubble hid it), and a cell whose one word ends a sentence ("confirmed.") is typed.
     /// A row the version before derived in either shape lost that row with the signature.
     /// 2026-12-21: a city and state with no ZIP ("Sonoma, CA") directly under a signature's
-    /// name, title or contact row is a postal row (`EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow`):
+    /// name or title and over its contact row is a postal row (`EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow`):
     /// an Apple Mail signature with no sign-off, a name in capitals over the city, an email
     /// address and a "Cell:" row, stayed whole.
     /// Same day, second change: under a sign-off the author typed, the signature's block may
