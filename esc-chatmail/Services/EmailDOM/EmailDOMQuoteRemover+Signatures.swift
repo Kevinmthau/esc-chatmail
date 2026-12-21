@@ -1045,90 +1045,113 @@ extension EmailDOMQuoteRemover {
            !(sawSignOffBeforeSignature && scanIndex == signOff) {
             rewind(to: before)
         }
+        // Dropping the banner lines ends the scan at the first of them, short of any sign-off, as
+        // it ended before banner lines were taken; false where none are left to drop.
+        func dropBannerLines() -> Bool {
+            guard let before = beforeBannerLines, before.scanIndex > scanIndex else { return false }
+            rewind(to: before)
+            beforeBannerLines = nil
+            return true
+        }
         // Banner lines below where the scan now ends (a license rewind may already have gone
         // back past them) stand only under a sign-off outside their container.
-        if let before = beforeBannerLines, before.scanIndex > scanIndex,
+        if beforeBannerLines != nil,
            !(sawSignOffBeforeSignature &&
              sharesContainerWithout(lines[scanIndex].element, bannerElements + [lines[lastContact].element])) {
-            rewind(to: before)
+            _ = dropBannerLines()
         }
 
-        // A whole-line host corroborates a contact block but never anchors one: a list
-        // of filenames whose extensions double as country codes ("main.tf", "Logo.ai")
-        // must not read as two contact rows.
-        guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
-              !isSignatureProductList(lines[signatureStart].text) else { return }
-        // The container's tail is the signature's only when its rows run unbroken from the
-        // sign-off that opens the container down to its last contact row.
-        if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return }
+        // Judges the range the scan ended with and removes it: false where a test below keeps it.
+        func removeSignature() throws -> Bool {
+            // A whole-line host corroborates a contact block but never anchors one: a list
+            // of filenames whose extensions double as country codes ("main.tf", "Logo.ai")
+            // must not read as two contact rows.
+            guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
+                  !isSignatureProductList(lines[signatureStart].text) else { return false }
+            // The container's tail is the signature's only when its rows run unbroken from the
+            // sign-off that opens the container down to its last contact row.
+            if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return false }
 
-        if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
-            (text: $0.text, isContact: isTrailingSignatureContactLine($0))
-        }) {
-            return
-        }
-
-        if try shouldPreserveContactTable(
-            Array(lines[signatureStart...lastNonEmpty]),
-            hasStrongSignal: sawSignOffBeforeSignature || strongSupportLineCount > 0
-        ) {
-            return
-        }
-
-        let nonEmptyRemovalCount = (signatureStart...lastNonEmpty).filter { !lines[$0].text.isEmpty }.count
-        guard nonEmptyRemovalCount >= 3 else { return }
-        if let precedingBodyLine, SignatureSignOffPolicy.isAuthoredLeadInLine(precedingBodyLine) {
-            return
-        }
-        let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0
-        let hasWeakSinglePersonSignature = signatureSupportLineCount == 1 && nonEmailContactLineCount > 0
-        guard hasStrongSignatureSignal || hasWeakSinglePersonSignature else {
-            return
-        }
-
-        // Widening the range for metadata must not claim unmarked body media,
-        // including images between the contacts and footer or inside a footer line.
-        // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
-        // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
-        if tailCount > 0 {
-            // An element shared by several lines is asked once for each pair of allowances.
-            var checked: [Int: Set<ObjectIdentifier>] = [:]
-            for index in signatureStart...lastNonEmpty {
-                let element = lines[index].element
-                let allowsWordmarks = containerTail != nil && index > lastContact
-                // In a container's signature, a logo on a row of its own between the rows is
-                // the signature's too, as `removeSignatureLines` judges it.
-                let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
-                    lines[index].text.isEmpty &&
-                    !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
-                let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
-                guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
-                guard try !containsSignatureTailMedia(
-                    element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks,
-                    linkBound: containerTail?.container
-                ) else { return }
+            if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
+                (text: $0.text, isContact: isTrailingSignatureContactLine($0))
+            }) {
+                return false
             }
-        }
-        var preservedHTML = ""
-        if sawSignOffBeforeSignature {
-            if SignatureSignOffPolicy.shouldPreserveNameLine(lines[signatureStart].text),
-               !isContactSignatureLine(lines[signatureStart].text), linkedContactEvidence(in: lines[signatureStart]) == nil {
-                preservedHTML = "<div>\(escapedHTML(lines[scanIndex].text))<br>\(escapedHTML(lines[signatureStart].text))</div>"
-                // Only hoist onto the closing when the name is actually re-emitted.
-                // An unpaired closing ("Thank you so much!" above "Name | Title") must
-                // stay in the body; claiming it empties a gratitude-only reply and
-                // HTMLCleanupFallback then leaks the uncleaned signature.
-                signatureStart = scanIndex
+
+            if try shouldPreserveContactTable(
+                Array(lines[signatureStart...lastNonEmpty]),
+                hasStrongSignal: sawSignOffBeforeSignature || strongSupportLineCount > 0
+            ) {
+                return false
             }
+
+            let nonEmptyRemovalCount = (signatureStart...lastNonEmpty).filter { !lines[$0].text.isEmpty }.count
+            guard nonEmptyRemovalCount >= 3 else { return false }
+            if let precedingBodyLine, SignatureSignOffPolicy.isAuthoredLeadInLine(precedingBodyLine) {
+                return false
+            }
+            let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0
+            let hasWeakSinglePersonSignature = signatureSupportLineCount == 1 && nonEmailContactLineCount > 0
+            guard hasStrongSignatureSignal || hasWeakSinglePersonSignature else {
+                return false
+            }
+
+            // Widening the range for metadata must not claim unmarked body media,
+            // including images between the contacts and footer or inside a footer line.
+            // A container's tail may also hold a wordmark (`isSignatureWordmark`) on a line of its
+            // own (`mediaOnLinesOfTheirOwn`); any other media there still keeps the whole signature.
+            if tailCount > 0 {
+                // An element shared by several lines is asked once for each pair of allowances.
+                var checked: [Int: Set<ObjectIdentifier>] = [:]
+                for index in signatureStart...lastNonEmpty {
+                    let element = lines[index].element
+                    let allowsWordmarks = containerTail != nil && index > lastContact
+                    // In a container's signature, a logo on a row of its own between the rows is
+                    // the signature's too, as `removeSignatureLines` judges it.
+                    let isBetweenSignatureRows = containerTail != nil && index > signatureStart && index < lastContact &&
+                        lines[index].text.isEmpty &&
+                        !lines[signatureStart...lastNonEmpty].contains { $0.element === element && !$0.text.isEmpty }
+                    let allowances = (allowsWordmarks ? 1 : 0) + (isBetweenSignatureRows ? 2 : 0)
+                    guard checked[allowances, default: []].insert(ObjectIdentifier(element)).inserted else { continue }
+                    guard try !containsSignatureTailMedia(
+                        element, allowingWordmarks: isBetweenSignatureRows, allowingWordmarksOnTheirOwnLine: allowsWordmarks,
+                        linkBound: containerTail?.container
+                    ) else { return false }
+                }
+            }
+            var preservedHTML = ""
+            if sawSignOffBeforeSignature {
+                if SignatureSignOffPolicy.shouldPreserveNameLine(lines[signatureStart].text),
+                   !isContactSignatureLine(lines[signatureStart].text), linkedContactEvidence(in: lines[signatureStart]) == nil {
+                    preservedHTML = "<div>\(escapedHTML(lines[scanIndex].text))<br>\(escapedHTML(lines[signatureStart].text))</div>"
+                    // Only hoist onto the closing when the name is actually re-emitted.
+                    // An unpaired closing ("Thank you so much!" above "Name | Title") must
+                    // stay in the body; claiming it empties a gratitude-only reply and
+                    // HTMLCleanupFallback then leaks the uncleaned signature.
+                    signatureStart = scanIndex
+                }
+            }
+            // Preserve unmarked media after the signature; only explicit wrappers and
+            // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
+            // own their images.
+            return try removeSignatureLines(
+                lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
+                allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container,
+                allowingLogoInLastRow: hasStrongSignatureSignal
+            )
         }
-        // Preserve unmarked media after the signature; only explicit wrappers and
-        // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
-        // own their images.
-        try removeSignatureLines(
-            lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
-            allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container,
-            allowingLogoInLastRow: hasStrongSignatureSignal
-        )
+        if try removeSignature() { return }
+        // Banner lines widen the range up to the sign-off, so it holds rows the scan never took
+        // before they were read: a picture between the signature's rows (a club's crest over its
+        // name, which only a wordmark may be), or the sender's own record over the club's
+        // (`hasRepeatedContactRecords`). Where that range is refused, the rows below the banner
+        // lines are judged alone, as they were before banner lines were taken: the club's rows
+        // below its name went, and with the wider range refused the whole signature stayed
+        // (code review of PR 764). A refused range has changed nothing (`removeSignatureLines`
+        // refuses before it removes), and the rewind puts back the hoist's `signatureStart`.
+        if dropBannerLines() {
+            _ = try removeSignature()
+        }
     }
 
     /// Where a sign-off's own container ends the message: the sign-off that opens it, and the
@@ -1879,31 +1902,32 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Trim within a shared block; only remove whole rows when no authored prefix shares that row.
+    /// False where it refuses the range, before it changes anything; true once it is removed.
     /// `allowingLogoInLastRow` lets the element of the last row end in the signature's logo
     /// (`isSignatureLogo`) on a line of its own: the caller passes it for a strong signature alone,
     /// one under a sign-off or with a title.
     private static func removeSignatureLines(
         _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
         allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil, allowingLogoInLastRow: Bool = false
-    ) throws {
+    ) throws -> Bool {
         let first = lines[start]
         // Text embedded in a diagram is part of the media, not a safe signature boundary.
         if let parent = first.startTextNode?.parent() as? Element,
            signatureAncestor(of: parent, tags: ["svg", "video", "audio", "object", "iframe", "canvas"]) != nil {
-            return
+            return false
         }
         // A CID link or background on the boundary's ancestor owns content too.
         var parent = first.startTextNode?.parent() as? Element
         while let element = parent {
-            if hasSignatureMediaAttributes(element) { return }
+            if hasSignatureMediaAttributes(element) { return false }
             if element === first.element { break }
             parent = element.parent()
         }
         // Sub-line truncation must preserve the same unmarked trailing media as whole-block cleanup.
         if let boundary = first.startTextNode {
-            if try containsMediaAfterSignature(boundary, in: first.element) { return }
+            if try containsMediaAfterSignature(boundary, in: first.element) { return false }
         } else if try containsSignatureTailMedia(first.element) {
-            return
+            return false
         }
         var checked = Set<ObjectIdentifier>([ObjectIdentifier(first.element)])
         for index in start...end where checked.insert(ObjectIdentifier(lines[index].element)).inserted {
@@ -1923,7 +1947,7 @@ extension EmailDOMQuoteRemover {
                 lines[index].element, allowingWordmarks: isBetweenSignatureRows,
                 allowingWordmarksOnTheirOwnLine: isInContainerTail, linkBound: linkBound,
                 allowingLogosOnTheirOwnLine: allowingLogoInLastRow && element === lines[end].element
-            ) { return }
+            ) { return false }
         }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes
         // (`invalidateSerializedAncestors`).
@@ -1957,6 +1981,7 @@ extension EmailDOMQuoteRemover {
             let element = lines[index].element
             if removed.insert(ObjectIdentifier(element)).inserted { try element.remove() }
         }
+        return true
     }
 
     /// Internal (not private) because the trailing legal disclaimer pass guards its

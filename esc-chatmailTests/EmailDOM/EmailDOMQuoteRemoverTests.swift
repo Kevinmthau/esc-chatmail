@@ -2088,6 +2088,40 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    // The club's name is a banner line, which widens the range up to the sign-off. That range held
+    // what the scan never took before banner lines were read: the club's crest on a paragraph of its
+    // own over or under the club's name (no wordmark, so it vetoed the removal), or the sender's own
+    // record over the club's (`hasRepeatedContactRecords`). The wider range was refused and the whole
+    // signature stayed, where the rows below the club's name went before (code review of PR 764).
+    // They go again, and the club's name and crest stay as they did.
+    // Revert-check: the fallback to the rows below the banner lines (`dropBannerLines`, then
+    // `removeSignature` again) in EmailDOMQuoteRemover.truncateTrailingContactSignature (every case
+    // keeps the whole signature).
+    func testTrailingContactSignature_clubSignatureWhoseBannerRangeIsRefused_losesTheRowsBelowTheClubsName() throws {
+        let paragraph = { (text: String) in "<p class=\"MsoNormal\">\(text)</p>" }
+        let reply = ["Thanks for letting us know.", "&nbsp;", "Best regards,", "Dana", "&nbsp;"].map(paragraph).joined()
+        let crest = paragraph(#"<img width="120" height="80" src="cid:crest@example.org">"#)
+        let club = paragraph("The Harbor Club of Springfield")
+        let clubRows = ["Membership Director", "217.555.0100 ext. 210", #"<a href="mailto:dana@example.org">dana@example.org</a>"#]
+            .map(paragraph).joined()
+        let rows = paragraph("Dana Lee") + clubRows
+        let document = { (above: String, signature: String) in "<div class=\"WordSection1\">\(above)<div>\(signature)</div></div>" }
+
+        for (name, above, kept, removed) in [
+            ("crest over the club's name", reply, crest + club, rows),
+            ("crest under the club's name", reply, club + crest, rows),
+        ] {
+            let cleaned = try trailingContactHTML(document(above, kept + removed))
+            XCTAssertEqual(plainText(cleaned), plainText(document(above, kept)), name)
+            XCTAssertTrue(cleaned.contains("cid:crest@example.org"), name)
+        }
+
+        let ownRecord = ["Thanks for letting us know.", "&nbsp;", "Best regards,", "Dana Lee", "Cell: 217-555-0101", "&nbsp;"]
+            .map(paragraph).joined()
+        let cleaned = try trailingContactHTML(document(ownRecord, club + clubRows))
+        XCTAssertEqual(plainText(cleaned), plainText(document(ownRecord, club)), "the sender's own record over the club's")
+    }
+
     private static let clubCrest = #"<img border="0" width="111" height="72" style="width:1.1562in;height:.75in" src="cid:image001.png@01DD9A20.5B7C3D10">"#
 
     // Outlook set the club's crest after a line break in the paragraph of the club's site, so the
