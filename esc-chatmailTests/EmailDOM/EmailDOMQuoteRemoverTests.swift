@@ -1858,6 +1858,57 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         XCTAssertEqual(plainText(try trailingContactHTML(html)), plainText(html))
     }
 
+    /// An Apple Mail signature with no sign-off: a name in capitals, a city and state with no ZIP,
+    /// an email address and a "Cell:" row (debug package 2026-12-21, names and numbers changed).
+    private static func appleMailCityStateSignatureHTML(above reply: String, cityRow: String = "Sonoma, CA&nbsp;") -> String {
+        """
+        \(reply)<div><br id="lineBreakAtBeginningOfMessage"><div><span class="Apple-style-span">\
+        <div style="overflow-wrap: break-word;"><div><br class="Apple-interchange-newline"><b>AVERY FENWICK</b></div>\
+        <div style="font-weight: normal;">\(cityRow)</div>\
+        <div style="font-weight: normal;"><a href="mailto:avery@example.net">avery@example.net</a></div>\
+        <div style="font-weight: normal;">Cell: 707-555-0142</div><div style="font-weight: normal;"><br></div></div>\
+        </span></div></div>
+        """
+    }
+
+    // The city row stopped the scan, and the email address and phone below it were too few rows
+    // to make a signature, so all four rows stayed.
+    // Revert-check: EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow in
+    // truncateTrailingContactSignature's scan (the whole signature stays).
+    func testTrailingContactSignature_cityAndStateWithNoZIPUnderTheName_isRemoved() throws {
+        for cityRow in ["Sonoma, CA&nbsp;", "St. Louis, MO", "Winston-Salem, NC", "SONOMA, CA"] {
+            let html = Self.appleMailCityStateSignatureHTML(
+                above: "Funny, they made it look like the note came from me.<div><br></div><div>❤️</div>",
+                cityRow: cityRow
+            )
+            let cleaned = try trailingContactHTML(html)
+            XCTAssertEqual(plainText(cleaned), "Funny, they made it look like the note came from me.\n\n❤️", cityRow)
+        }
+    }
+
+    // A city and state the author typed is no signature row: as an answer on a line of its own
+    // above the signature, and as a code that is also a word on the line right above the name.
+    // Either read as a row would go with the signature.
+    // Revert-check: the row-above test in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow (each
+    // line goes with the signature), and the capitals signatureCityStatePattern asks of the code and
+    // of each word of the city (read caselessly, "Sure, ok" and "Back to Sonoma, CA" go).
+    func testTrailingContactSignature_cityAndStateTheAuthorTyped_stays() throws {
+        let answer = Self.appleMailCityStateSignatureHTML(above: "We moved last spring.<div><br></div><div>Sonoma, CA</div>")
+            .replacingOccurrences(of: "<div style=\"font-weight: normal;\">Sonoma, CA&nbsp;</div>", with: "")
+        XCTAssertEqual(plainText(try trailingContactHTML(answer)), "We moved last spring.\n\nSonoma, CA")
+
+        let word = """
+        <div>Can you send the forms?</div><div>Sure, OK</div><div><b>AVERY FENWICK</b></div>\
+        <div><a href="mailto:avery@example.net">avery@example.net</a></div><div>Cell: 707-555-0142</div>
+        """
+        XCTAssertEqual(plainText(try trailingContactHTML(word)), "Can you send the forms?\n\nSure, OK")
+
+        for typed in ["Sure, ok", "Back to Sonoma, CA", "Sonoma, California"] {
+            let html = Self.appleMailCityStateSignatureHTML(above: "<div>Done.</div>", cityRow: typed)
+            XCTAssertEqual(plainText(try trailingContactHTML(html)), plainText(html), typed)
+        }
+    }
+
     // Revert-check: the lowercase multi-word tail guard in isLikelyCombinedSignOffAndNameLine. "Best of
     // luck," is a closing sentence, not "Best" plus a person called "of luck"; without a recognised
     // closing the whole wrapper goes, instead of keeping the closing and dropping the name. Caseless

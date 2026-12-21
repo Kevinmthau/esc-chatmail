@@ -669,6 +669,43 @@ extension EmailDOMQuoteRemover {
 
     private static let signatureStandaloneContactLabelPattern = SignaturePatterns.standaloneContactLabel
 
+    /// A row naming a city and a US state or territory by its postal code, with no ZIP
+    /// ("Sonoma, CA": an Apple Mail signature of a name in capitals, the city, an email address
+    /// and a "Cell:" row, debug package 2026-12-21, names and numbers changed). The scan knew only
+    /// the row with a ZIP (`signatureCityStateZipPattern`), stopped at this one, and two
+    /// contact rows below it were too few, so the whole signature stayed. The city is one to
+    /// three words, each opening with a capital ("St. Louis", "Winston-Salem", "SONOMA"); the
+    /// code is a listed one, in capitals, so "Sure, ok" is no row.
+    ///
+    /// A code is also a word ("Sure, OK", "Thanks, ME") and a city alone may be the answer to
+    /// a question ("Where are you based?"), so the row is read only between a signature's rows
+    /// (`isCityStateRowUnderSignatureRow`), never as a contact row of its own: the quote and
+    /// header passes and the plain-text pass never see it.
+    private static let signatureCityStatePattern: NSRegularExpression? = {
+        let states = "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
+            "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
+        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
+        return try? NSRegularExpression(pattern: "^" + word + #"(?:\s+"# + word + "){0,2},\\s*(?:" + states + ")$")
+    }()
+
+    /// A city-and-state row (`signatureCityStatePattern`) directly under a row the scan takes
+    /// as a signature's, a name or title (`isSignatureSupportLine`) or a contact row, with no
+    /// blank line between. The upward scan meets it with contact rows below it already taken,
+    /// so it sits inside one block of the signature's rows. It counts as neither a contact nor
+    /// a support row: the block must still make a signature without it. "Sonoma, CA" typed as
+    /// an answer above a signature has no such row above it and stays.
+    ///
+    /// HONEST SCOPE: such a row that is the signature's last line, or that a blank line parts
+    /// from the name above it, still stops the scan, and a full state name ("Sonoma,
+    /// California") or a country is not read.
+    private static func isCityStateRowUnderSignatureRow(_ index: Int, in lines: [SignatureLine]) -> Bool {
+        guard index > 0,
+              matchesEntireLine(signatureCityStatePattern, text: lines[index].text.trimmingCharacters(in: visibleTextTrimSet))
+        else { return false }
+        let above = lines[index - 1]
+        return !above.text.isEmpty && (isSignatureSupportLine(above.text) || isTrailingSignatureContactLine(above))
+    }
+
     // The inclusive DOM window includes lastNonEmpty - 80; blank separators consume slots.
     private static let trailingSignatureLookback = 80
 
@@ -768,7 +805,8 @@ extension EmailDOMQuoteRemover {
                 guard isContactSignatureLine(previousText) || linkedContactEvidence(in: lines[previousNonEmptyIndex]) != nil ||
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
-                    (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) else {
+                    (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) ||
+                    isCityStateRowUnderSignatureRow(previousNonEmptyIndex, in: lines) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -780,6 +818,15 @@ extension EmailDOMQuoteRemover {
             if isLikelySignOffLine(text) {
                 sawSignOffBeforeSignature = true
                 break
+            }
+
+            // A city and state with no ZIP between the signature's rows counts as neither a contact
+            // nor a support row (`isCityStateRowUnderSignatureRow`). Asked before the contact test,
+            // which reads "St." as a street's and then stops at a row with no number.
+            if isCityStateRowUnderSignatureRow(scanIndex, in: lines) {
+                signatureStart = scanIndex
+                scanIndex -= 1
+                continue
             }
 
             let linkedContact = linkedContactEvidence(in: lines[scanIndex])
