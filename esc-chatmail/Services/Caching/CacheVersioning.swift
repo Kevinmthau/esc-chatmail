@@ -96,6 +96,8 @@ enum CacheVersioning {
     /// as an attribute's name (`HiddenElementRule.meaningfulContentRules`). An email laid out in
     /// `aria-hidden="true"` tables, or inside `overflow:hidden`, read as empty after every
     /// cleanup mode, so its text was derived from the uncleaned body, quotes and signature included.
+    /// The check also reads a `style` by its declarations (`HiddenElementStyle`), so a cleanup that
+    /// leaves only text hidden after a font name in quotes no longer counts as one that left content.
     static let chatPreviewDerivationVersion = "2026-12-22-hidden-attribute-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
@@ -161,7 +163,8 @@ enum CacheVersioning {
     /// sign-off's name and the contact rows, and one whose last row's paragraph ends in its logo.
     /// 21: an email laid out in `aria-hidden="true"` tables or inside `overflow:hidden` is
     /// classified on its cleaned HTML: the meaningful-content check read it as empty and the
-    /// cleanup was dropped (`HiddenElementRule.meaningfulContentRules`).
+    /// cleanup was dropped (`HiddenElementRule.meaningfulContentRules`). The same check reads a
+    /// `style` by its declarations (`HiddenElementStyle`).
     static let richContentVerdictEpoch: Int16 = 21
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

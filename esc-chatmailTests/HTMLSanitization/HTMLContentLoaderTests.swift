@@ -1754,7 +1754,7 @@ final class HTMLContentLoaderTests: XCTestCase {
     /// An email whose layout tables are all `aria-hidden="true"` opens as itself in the reader
     /// and has a preview: read as empty, it opened as its plain text, link targets and all
     /// (debug package 2026-12-22, content changed).
-    /// Revert-check: `HiddenElementRule.startTags(in:carrying:)`.
+    /// Revert-check: `HiddenElementRule.startTags(in:carrying:where:)`.
     func testLoadContent_layoutTablesMarkedAriaHidden_keepsTheEmailsHTML() async throws {
         let messageId = "html-loader-aria-hidden-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }
@@ -1789,6 +1789,33 @@ final class HTMLContentLoaderTests: XCTestCase {
             XCTAssertTrue(shown.contains("12 Orchard Lane"), displayPurpose.rawValue)
             XCTAssertTrue(shown.contains("https://shop.example/track"), displayPurpose.rawValue)
         }
+    }
+
+    /// An email whose HTML draws nothing opens as its plain text, not as a blank page: all this
+    /// one's HTML holds is a preheader of no height (code review of PR 765).
+    /// Revert-check: `HiddenElementStyle.clipsToNoHeight(element:declarations:)`.
+    func testLoadContent_readerHTMLHoldsOnlyAZeroHeightPreheader_opensThePlainText() async {
+        let messageId = "html-loader-zero-height-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        _ = contentHandler.saveHTML(
+            "<html><body><div style=\"max-height:0;overflow:hidden\">Your parcel is on its way</div></body></html>",
+            for: messageId
+        )
+
+        let result = await loader.loadContent(
+            messageId: messageId,
+            bodyStorageURI: nil,
+            bodyText: "Your parcel leaves the depot today.\n\nThe courier will ring twice.",
+            senderEmail: "orders@shop.example",
+            subject: "Your parcel",
+            isDarkMode: false,
+            cleanupMode: .none,
+            displayPurpose: .original,
+            originalHTMLPreference: .preferHTML
+        )
+
+        let shown = [result.nativeText, result.html].compactMap { $0 }.joined()
+        XCTAssertTrue(shown.contains("The courier will ring twice."), shown)
     }
 
     func testLoadContent_originalDisplay_hiddenCTAContentTriggersReadableFallback() async {

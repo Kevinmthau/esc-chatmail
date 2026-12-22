@@ -1,9 +1,9 @@
 import Foundation
 
 /// An element an attribute hides, removed through its close tag, linearly. The
-/// attribute is either named (`hidden`), read as a browser reads a tag's attributes
-/// (`startTags(in:carrying:)`), or a quoted value holding a declaration, where the rule is
-/// what a regex of the shape `<(NAME)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>`
+/// attribute is either named (`hidden`, or a `style` that hides), read as a browser reads a
+/// tag's attributes (`startTags(in:carrying:where:)`), or a quoted value holding a
+/// declaration, where the rule is what a regex of the shape `<(NAME)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>`
 /// (case-insensitive) removed, ATTRIBUTE being
 /// `style\s*=\s*['"][^'"]*(?:display\s*:\s*none|…)[^'"]*['"]`.
 ///
@@ -33,13 +33,13 @@ import Foundation
 /// follows, removed through that one (`<s hidden>a</ſ>b</s>c` leaves `c`
 /// where the regex left `b</s>c`). Handing those names back to the regex kept it quadratic for a whole message
 /// whenever one such character appeared (`HTMLMarkupScanTests` pins the
-/// difference, compares the rest with each regex, and the named attribute with a
+/// difference, compares the rest with each regex, and the named attributes with a
 /// regex of a whole tag).
 struct HiddenElementRule {
     enum Attribute {
-        /// An attribute of this name, in lowercase, on the element's own tag, with or
-        /// without a value (`hidden`, `hidden=""`).
-        case named(String)
+        /// The attribute of this name, in lowercase, on the element's own tag, where `hides`
+        /// says so of the element's name and the attribute's value ("" where it has none).
+        case named(String, hides: @Sendable (_ element: String, _ value: String) -> Bool)
         /// `word\s*=\s*['"]`, then a value that holds `declaration` and no quote.
         case quoted(word: NSRegularExpression, declaration: NSRegularExpression)
     }
@@ -77,9 +77,8 @@ struct HiddenElementRule {
     )
 
     /// `HTMLMeaningfulContentChecker`'s three rules, in its order: an explicit
-    /// `hidden` attribute; a style that does not render (not `font-size:0` or
-    /// `line-height:0` alone, which table templates put on visible wrappers);
-    /// the hidden-class conventions of email templates. The last two are
+    /// `hidden` attribute; a style that does not render (`HiddenElementStyle`);
+    /// the hidden-class conventions of email templates, which is
     /// `<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>`.
     ///
     /// The first asks for an attribute named `hidden`. Until 2026-12-22 it was the word
@@ -88,13 +87,14 @@ struct HiddenElementRule {
     /// shipping notice whose layout tables are all `aria-hidden="true"` lost everything
     /// between them, read as an email with no content, and the reader showed its plain text
     /// (debug package 2026-12-22).
+    ///
+    /// The word had also caught two styles that do hide, which the style's own pattern did
+    /// not: `max-height:0;overflow:hidden`, and `visibility:hidden` after a font name in
+    /// quotes or in a value with none. So the style is an attribute of the tag too, its whole
+    /// value read by declaration (code review of PR 765).
     static let meaningfulContentRules: [HiddenElementRule] = ([
-        HiddenElementRule(attributeNamed: "hidden"),
-        HiddenElementRule(
-            elementStart: "<([a-zA-Z][a-zA-Z0-9]*)\\b",
-            quotedWord: "style",
-            declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|opacity\\s*:\\s*0(?:\\.0+)?"
-        ),
+        HiddenElementRule(attributeNamed: "hidden") { _, _ in true },
+        HiddenElementRule(attributeNamed: "style") { HiddenElementStyle.hides(element: $0, style: $1) },
         HiddenElementRule(
             elementStart: "<([a-zA-Z][a-zA-Z0-9]*)\\b",
             quotedWord: "class",
@@ -102,9 +102,9 @@ struct HiddenElementRule {
         ),
     ] as [HiddenElementRule?]).compactMap { $0 }
 
-    init(attributeNamed name: String) {
+    init(attributeNamed name: String, hides: @escaping @Sendable (_ element: String, _ value: String) -> Bool) {
         self.elementStart = nil
-        self.attribute = .named(name.lowercased())
+        self.attribute = .named(name.lowercased(), hides: hides)
     }
 
     init?(elementStart: String, quotedWord: String, declaration: String) {
@@ -123,8 +123,8 @@ struct HiddenElementRule {
     /// Every element this rule hides removed, with its close tag.
     func removing(from text: String) -> String {
         switch attribute {
-        case .named(let name):
-            return Self.removingElements(withAttributeNamed: name, from: text)
+        case .named(let name, let hides):
+            return Self.removingElements(startingAt: Self.startTags(in: text, carrying: name, where: hides), from: text)
         case .quoted(let word, let declaration):
             guard let elementStart else { return text }
             return Self.removingElements(
@@ -135,10 +135,9 @@ struct HiddenElementRule {
         }
     }
 
-    /// Each element whose own tag carries the attribute, through the first close tag of its
-    /// name after that tag. An element with no close tag after it (an `img`) is left in place.
-    private static func removingElements(withAttributeNamed name: String, from text: String) -> String {
-        let tags = startTags(in: text, carrying: name)
+    /// Each element that starts at one of the tags, through the first close tag of its name
+    /// after that tag. An element with no close tag after it (an `img`) is left in place.
+    private static func removingElements(startingAt tags: [StartTag], from text: String) -> String {
         guard !tags.isEmpty else { return text }
 
         let nsText = text as NSString
@@ -163,12 +162,17 @@ struct HiddenElementRule {
         let end: Int
     }
 
-    /// The start tags that carry an attribute of this name, read in one pass as a browser
-    /// reads them: a value, quoted or not, is no attribute's name, a quoted `>` ends no tag,
-    /// and markup inside a value is no tag. A tag still open at the end of the text (an
+    /// The start tags that carry an attribute of this name whose value `hides` the element, read
+    /// in one pass as a browser reads them: a value, quoted or not, is no attribute's name, a
+    /// quoted `>` ends no tag, markup inside a value is no tag, and of two attributes of one
+    /// name the first is the element's. A tag still open at the end of the text (an
     /// unclosed quote) is none, and nothing after its `<` is one either, which is also what
     /// keeps the pass linear.
-    private static func startTags(in text: String, carrying name: String) -> [StartTag] {
+    private static func startTags(
+        in text: String,
+        carrying name: String,
+        where hides: (_ element: String, _ value: String) -> Bool
+    ) -> [StartTag] {
         let units = Array(text.utf16)
         let wanted = Array(name.utf16)
         let count = units.count
@@ -198,7 +202,7 @@ struct HiddenElementRule {
             }
             let nameEnd = index
 
-            var carriesAttribute = false
+            var value: Range<Int>?
             while true {
                 while index < count, isSpace(units[index]) || units[index] == slash { index += 1 }
                 guard index < count, units[index] != greaterThan else { break }
@@ -210,9 +214,8 @@ struct HiddenElementRule {
                       units[index] != greaterThan, units[index] != equals {
                     index += 1
                 }
-                if units[attributeStart..<index].lazy.map(lowercased).elementsEqual(wanted) {
-                    carriesAttribute = true
-                }
+                let isWanted = value == nil && units[attributeStart..<index].lazy.map(lowercased).elementsEqual(wanted)
+                if isWanted { value = index..<index }
 
                 while index < count, isSpace(units[index]) { index += 1 }
                 guard index < count, units[index] == equals else { continue }
@@ -222,20 +225,23 @@ struct HiddenElementRule {
                 let quote = units[index]
                 if quote == doubleQuote || quote == singleQuote {
                     index += 1
+                    let valueStart = index
                     while index < count, units[index] != quote { index += 1 }
+                    if isWanted { value = valueStart..<index }
                     // Past the closing quote, or past the end where nothing closes it.
                     index += 1
                 } else {
+                    let valueStart = index
                     while index < count, !isSpace(units[index]), units[index] != greaterThan { index += 1 }
+                    if isWanted { value = valueStart..<index }
                 }
             }
             guard index < count else { break }
-            if carriesAttribute {
-                tags.append(StartTag(
-                    name: String(decoding: units[(location + 1)..<nameEnd], as: UTF16.self),
-                    location: location,
-                    end: index
-                ))
+            if let value {
+                let element = String(decoding: units[(location + 1)..<nameEnd], as: UTF16.self)
+                if hides(element, String(decoding: units[value], as: UTF16.self)) {
+                    tags.append(StartTag(name: element, location: location, end: index))
+                }
             }
             index += 1
         }

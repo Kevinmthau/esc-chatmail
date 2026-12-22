@@ -6,7 +6,9 @@ enum HTMLMeaningfulContentChecker {
     /// The hidden-element rules (an explicit `hidden` attribute; a style that
     /// does not render; the hidden-class conventions of email templates) are
     /// `HiddenElementRule.meaningfulContentRules`, and the comment and head
-    /// rules `HTMLBlockRule`s: each removes what its regex did, read once. The
+    /// rules `HTMLBlockRule`s, each read once: the class, comment and head rules
+    /// remove what their regexes did, the attribute and style rules what a
+    /// browser hides (`HiddenElementStyle`). The
     /// regexes read to the end of the text at every start with nothing to
     /// close it, and SwiftSoup writes `<` and `>` in attribute values back out
     /// as they came, so markup a sender hid in one attribute reached them
