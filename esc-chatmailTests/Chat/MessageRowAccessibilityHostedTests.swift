@@ -422,8 +422,11 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
         return rowLabel.contains(subject)
     }
 
+    /// Waits 20 s, not 5: the renderer gives one attempt 5 s (`startTimeout`) and the preview then
+    /// tries once more after a second, so a 5 s wait left no room for a slow render and failed on
+    /// CI (2026-12-22) with nothing wrong. It returns as soon as the snapshot is recorded.
     private func waitForSnapshot(messageID: String) async -> RenderedMessageSnapshotMetadata? {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(20)
         repeat {
             if let snapshot = await RenderedMessageCache.shared.latestSnapshotMetadata(messageId: messageID) {
                 return snapshot
