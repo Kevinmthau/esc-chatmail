@@ -41,7 +41,8 @@ final class HTMLMeaningfulContentCheckerTests: XCTestCase {
     /// 2026-12-22, content changed). `overflow:hidden` and the word in a class or another
     /// attribute's name hide nothing either.
     /// Revert-check: `HiddenElementRule.startTags(in:carrying:where:)` (with the word anywhere in the
-    /// tag, `\bhidden\b`, every one of these is stripped and reads as empty).
+    /// tag, `\bhidden\b`, every one of these but the last, whose `>` ended the tag for it, is
+    /// stripped and reads as empty).
     func testHasMeaningfulContent_wordHiddenThatIsNotTheAttribute_returnsTrue() {
         let nestedTables = """
         <table class="document" role="presentation" aria-hidden="true"><tbody><tr><td>
@@ -91,6 +92,7 @@ final class HTMLMeaningfulContentCheckerTests: XCTestCase {
         for attribute in [
             "style=\"max-height:0;overflow:hidden\"", "style='height:0;width:0;overflow:hidden;'", "style=max-height:0;overflow:hidden",
             "style=\"font-family:'Helvetica Neue',Arial; visibility:hidden\"", "style='font-family:\"Helvetica Neue\"; visibility:hidden'",
+            "style=\"display:none/* hide */\"", "style=\"max-height:0;overflow:hidden;padding:0 20px\"",
             "style=visibility:hidden", "style=\"font-family:'Helvetica Neue',Arial; display:none\"", "title=\"a > b\" style=display:none"
         ] {
             let preheader = "<div \(attribute)>Preview copy.</div>"
